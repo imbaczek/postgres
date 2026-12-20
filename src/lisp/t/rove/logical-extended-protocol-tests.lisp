@@ -867,6 +867,40 @@
          (= 255 (aref buffer 1))
          (string= expected (bytes->string buffer :start 2)))))
 
+(cl-spec:defproperty float-text-matches-sql-output
+    ((bits (range integer 0 18446744073709551615))
+     (precision (range integer -15 3)) (single-p boolean))
+  (:about try-store-float-text)
+  (:trials (:normal 300))
+  (let* ((*backend* (make-backend))
+         (type (if single-p :float4 :float8))
+         (value (sql-float-from-bits (if single-p (ldb (byte 32 0) bits) bits) type))
+         (expected (sql-float-output value type precision))
+         (end (+ 2 (length expected)))
+         (buffer (make-array end :element-type '(unsigned-byte 8) :initial-element 255)))
+    (setf (gethash "extra_float_digits" (backend-settings *backend*)) precision)
+    (and (null (try-store-float-text value type buffer 3))
+         (every (lambda (octet) (= octet 255)) buffer)
+         (eql end (try-store-float-text value type buffer 2))
+         (= 255 (aref buffer 1))
+         (string= expected (bytes->string buffer :start 2)))))
+
+(rove:deftest float-text-row-boundaries
+    (unit-check-property 'float-text-matches-sql-output)
+  (let ((*backend* nil) (*select-result-formats* #(0)))
+    (dolist (type '(:float4 :float8))
+      (dolist (expected '("0" "-0" "0.0001" "-0.0125" "125.25" "-1000"
+                          "1e-05" "-1e+20" "NaN" "Infinity" "-Infinity"))
+        (let* ((value (vector (sql-float-input expected type)))
+               (target (list (list :type type)))
+               (end (+ 14 (length expected)))
+               (buffer (make-array end :element-type '(unsigned-byte 8) :initial-element 255)))
+          (rove:ok (eql end (encode-small-select-data-row value target buffer 3)))
+          (rove:ok (= (length expected) (bytes-to-u32 buffer 10)))
+          (rove:ok (string= expected (bytes->string buffer :start 14)))
+          (rove:ok (null (encode-small-select-data-row value target buffer 4)))
+          (rove:ok (= 255 (aref buffer 2))))))))
+
 (rove:deftest numeric-text-row-boundaries
     (unit-check-property 'numeric-text-matches-decimal-printing)
   (let ((*select-result-formats* #(0)))

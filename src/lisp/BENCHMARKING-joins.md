@@ -2,6 +2,47 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Floating-point text in DataRow buffers
+
+On `063b26b8437`, [float output](backend/utils/adt/float.lisp) built
+strings for fixed-point values before the [wire encoder](backend/executor/exec_result.lisp)
+copied them into DataRow buffers. The encoder now uses the rounded digits
+and point position directly. SQL and wire output share notation selection
+and read the current integer `extra_float_digits` setting without a text
+round trip, as in [float8out_internal](../backend/utils/adt/float.c).
+
+Use the [same six cases and four controls](#exact-integer-casts-in-ordered-arithmetic)
+with ten alternating pairs each. CPU includes GC. On CPU 8 all 20
+float batches allocated less and 17 used less CPU. Neither width met
+3×. The table shows median ratios and paired changes before the final
+cleanup that combined precision calculations.
+
+| Division | Parent | Candidate | CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|---:|
+| Float4 | 5.254× | 4.416× | −13.91% | −4.22% | −30.52% |
+| Float8 | 5.411× | 4.799× | −12.57% | −2.60% | −29.70% |
+
+Across all six cases CPU passes held at 25/60 within 3×. Integer
+division lost one pass and nullable division gained one. The separate
+decimal controls on CPU 12 went from 28 to 29 of 40. No arm reached
+2× CPU. The CPU 6 profile attributed 62/351 CPU and 134/763 allocation
+samples to small-row encoding, down from 162/585 and 464/1,106.
+
+Fresh runs on CPU 12 used three pairs per case. All RSS growth pairs
+met 2× and no CPU pair met 2×. Peak and maximum growth are in KiB.
+
+| Build | Float4 CPU | Float8 CPU | CPU pairs ≤3× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| Parent | 5.255× | 6.042× | 6/18 | 161,240 / 1,012 | 17,824 / 3,364 |
+| Candidate | 3.503× | 3.746× | 9/18 | 161,300 / 1,036 | 17,696 / 3,364 |
+| Final | 3.905× | 4.182× | 9/18 | 161,048 / 788 | 17,496 / 3,236 |
+
+C CPU varied and runs overlapped work on separate cores. In the final
+sequence GC moved from float8 to the decimal product expression, which
+missed twice at 3.099× median. All 864 fields in the precision comparison
+matched C, including both setting extremes, reset and rollback. See
+supplemental archive `pg-float-wire.qhPZeZ`. Suite v1 is unchanged.
+
 ## Exact integer casts in ordered arithmetic
 
 Starting at `4cc0033464f`, compare the [six ordered expressions](#typed-arithmetic-in-ordered-projections)

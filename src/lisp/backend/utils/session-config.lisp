@@ -20,11 +20,13 @@
                     (return nil)))
           finally (return (not component-start-p)))))
 
+(defconstant +default-extra-float-digits+ 1)
+
 (defparameter *session-setting-specs*
   (list
    (make-startup-setting-descriptor "datestyle" :user :datestyle "ISO, MDY")
    (make-startup-setting-descriptor "intervalstyle" :user :intervalstyle "postgres")
-   (make-startup-setting-descriptor "extra_float_digits" :user :integer 1 -15 3)
+   (make-startup-setting-descriptor "extra_float_digits" :user :integer +default-extra-float-digits+ -15 3)
    (make-startup-setting-descriptor "bytea_output" :user :bytea-output "hex")
    (make-startup-setting-descriptor "log_statement" :user :disabled-logging "none")
    (make-startup-setting-descriptor "log_min_duration_statement" :user :disabled-logging "-1")
@@ -447,6 +449,14 @@ The saved settings allow an abort to restore the values in effect at transaction
                 (session-normalize-extra-setting name value)
                 (gethash (list :source name) settings) "session")))
     (session-extra-setting-value name)))
+
+(defun session-extra-float-digits ()
+  "Read the normalized integer on every use so SET and rollback take effect.
+SESSION-EXTRA-SETTING-VALUE renders text for SHOW, which would require
+printing and parsing the same integer for each floating-point field."
+  (if *backend*
+      (gethash "extra_float_digits" (backend-settings *backend*) +default-extra-float-digits+)
+      +default-extra-float-digits+))
 
 (defun session-extra-setting-value (name &optional (root nil root-p))
   "Return the effective setting text and a presence flag.

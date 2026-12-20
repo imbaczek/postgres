@@ -154,7 +154,7 @@
      (sql-bytea-output v (or (session-extra-setting-value "bytea_output") "hex")))
     ((eq type :jsonb) (sql-jsonb-output v))
     ((member type '(:float4 :float8))
-     (sql-float-output v type (if *backend* (parse-integer (session-extra-setting-value "extra_float_digits")) 1)))
+     (sql-float-output v type (pg::session-extra-float-digits)))
     ((eq type :bool) (if v "t" "f"))
     ((eq type :uuid) (sql-uuid-output v))
     ((eq type :date) (sql-date-output v (sql-session-date-style) (sql-session-date-order)))

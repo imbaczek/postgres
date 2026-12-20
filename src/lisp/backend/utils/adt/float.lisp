@@ -205,32 +205,40 @@ behavior of the supported C peer's libc and is not portable across all hosts."
       (loop while (zerop (rem rounded 10)) do (setf rounded (truncate rounded 10)))
       (values (1+ exponent) (format nil "~d" rounded)))))
 
-(defun sql-float-output (value type &optional (extra-digits 1))
-  "Format an IEEE value with PostgreSQL's default shortest output mode."
+(defun sql-float-output-parts (value type extra-digits)
+  "Return complete text for zero, special values and scientific notation.
+For fixed notation return the digits, point position and negative flag so
+both the SQL text and wire encoders use the same rounding and thresholds."
   (cond ((sb-ext:float-nan-p value) "NaN")
         ((sb-ext:float-infinity-p value) (if (minusp value) "-Infinity" "Infinity"))
         ((zerop value) (if (minusp (float-sign value)) "-0" "0"))
         (t
-         (multiple-value-bind (position digits)
-             (if (plusp extra-digits) (sb-impl::flonum-to-digits (abs value))
-                 (sql-float-significant-digits value (+ extra-digits (if (eq type :float4) 6 15))))
-           (let* ((exponent (1- position))
-                  (scientific (or (< exponent -4)
-                                  (>= exponent (if (plusp extra-digits)
-                                                   (if (eq type :float4) 6 15)
-                                                   (max 1 (+ extra-digits (if (eq type :float4) 6 15)))))))
-                  (sign (if (minusp value) "-" ""))
-                  (length (length digits)))
-             (if scientific
-                 (format nil "~a~a~ae~a~2,'0d" sign (subseq digits 0 1)
-                         (if (= length 1) "" (concatenate 'string "." (subseq digits 1)))
-                         (if (minusp exponent) "-" "+") (abs exponent))
-                 (concatenate 'string sign
-                              (cond ((<= position 0)
-                                     (concatenate 'string "0." (make-string (- position) :initial-element #\0) digits))
-                                    ((>= position length)
-                                     (concatenate 'string digits (make-string (- position length) :initial-element #\0)))
-                                    (t (concatenate 'string (subseq digits 0 position) "." (subseq digits position)))))))))))
+         (let* ((negative-p (minusp value))
+                (shortest-p (plusp extra-digits))
+                (base (if (eq type :float4) 6 15))
+                (precision (if shortest-p base (max 1 (+ extra-digits base)))))
+           (multiple-value-bind (position digits)
+               (if shortest-p (sb-impl::flonum-to-digits (abs value))
+                   (sql-float-significant-digits value precision))
+             (let ((exponent (1- position)))
+               (if (or (< exponent -4) (>= exponent precision))
+                   (format nil "~a~a~ae~a~2,'0d" (if negative-p "-" "") (char digits 0)
+                           (if (= (length digits) 1) "" (concatenate 'string "." (subseq digits 1)))
+                           (if (minusp exponent) "-" "+") (abs exponent))
+                   (values digits position negative-p))))))))
+
+(defun sql-float-output (value type &optional (extra-digits 1))
+  "Format an IEEE value with PostgreSQL's default shortest output mode."
+  (multiple-value-bind (digits position negative-p) (sql-float-output-parts value type extra-digits)
+    (if position
+        (let ((length (length digits)))
+          (concatenate 'string (if negative-p "-" "")
+                       (cond ((<= position 0)
+                              (concatenate 'string "0." (make-string (- position) :initial-element #\0) digits))
+                             ((>= position length)
+                              (concatenate 'string digits (make-string (- position length) :initial-element #\0)))
+                             (t (concatenate 'string (subseq digits 0 position) "." (subseq digits position))))))
+        digits)))
 
 (defun sql-float-compare (left right)
   "Use PostgreSQL's NaN ordering and equality for IEEE floats."

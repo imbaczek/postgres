@@ -737,8 +737,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   C CPU. Preserve overflow, underflow, special values and text precision.
   [Exact integer casts](BENCHMARKING-joins.md#exact-integer-casts-in-ordered-arithmetic)
   reduced paired CPU by 15.36% and 20.97% respectively, with medians
-  still at 5.034× and 5.280×. Profile text formatting and the repeated
-  conversion of `extra_float_digits` before changing arithmetic traps.
+  still at 5.034× and 5.280×. [Direct fixed-point output](BENCHMARKING-joins.md#floating-point-text-in-datarow-buffers)
+  reduced allocation about 30% for both widths and CPU by 13.91%
+  and 12.57%. Fresh medians remain at 3.905× and 4.182×. Keep the
+  full sequence as a control since GC moved to decimal multiplication.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

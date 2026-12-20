@@ -252,6 +252,16 @@ position in a local variable."
                                  (setf position end))))
     position))
 
+(defun place-wire-decimal-point (buffer first point end digits)
+  "Insert a decimal point before the fraction in right-aligned ASCII digits.
+FIRST excludes any sign. POINT has room for at least one integral digit."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum first point end digits))
+  (if (<= (- end digits) point)
+      (replace buffer buffer :start1 first :end1 point :start2 (1+ first) :end2 (1+ point))
+      (fill buffer (char-code #\0) :start first :end (- end digits)))
+  (setf (aref buffer point) (char-code #\.)))
+
 (defun try-store-numeric-text (value buffer start)
   "Use the wire integer writer for finite coefficients of up to 64 bits.
 Unlike SQL-NUMERIC-OUTPUT this writes directly into a bounded DataRow.
@@ -271,13 +281,32 @@ Return NIL without writing for special values, larger magnitudes or short buffer
             (when (minusp coefficient) (setf (aref buffer start) (char-code #\-)))
             (store-wire-integer magnitude buffer end)
             (when (plusp scale)
-              ;; The integer writer ends flush with the fractional digits.
-              ;; Shift the integral digits left one place or pad a fraction.
-              (if (> digits scale)
-                  (replace buffer buffer :start1 first :end1 point :start2 (1+ first) :end2 (1+ point))
-                  (fill buffer (char-code #\0) :start first :end (- end digits)))
-              (setf (aref buffer point) (char-code #\.)))
+              (place-wire-decimal-point buffer first point end digits))
             end))))))
+
+(defun try-store-float-text (value type buffer start)
+  "Emit digits directly without constructing a complete fixed-point field string.
+Use the complete ASCII spelling for other formats. Leave short buffers untouched."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start))
+  (multiple-value-bind (text position negative-p)
+      (sql-float-output-parts value type (session-extra-float-digits))
+    (unless position
+      (return-from try-store-float-text (try-copy-ascii-string-to-octets text buffer start (length buffer))))
+    (let* ((digits (length text))
+           (first (+ start (if negative-p 1 0)))
+           (point (+ first (max 1 position)))
+           (end (if (< position digits) (+ point 1 (- digits position)) point)))
+      (when (<= end (length buffer))
+        (when negative-p (setf (aref buffer start) (char-code #\-)))
+        (if (< position digits)
+            (progn
+              (try-copy-ascii-string-to-octets text buffer (- end digits) end)
+              (place-wire-decimal-point buffer first point end digits))
+            (progn
+              (try-copy-ascii-string-to-octets text buffer first end)
+              (fill buffer (char-code #\0) :start (+ first digits) :end end)))
+        end))))
 
 (defun encode-small-select-data-row (values targets buffer &optional (start 0))
   "Build a bounded text or binary DataRow at START in BUFFER and return its exclusive end.
@@ -313,6 +342,10 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                     (let ((end (+ position (wire-integer-size value))))
                       (when (> end limit) (return-from encode-small-select-data-row nil))
                       (store-wire-integer value buffer end)
+                      (setf position end)))
+                   ((and (= format 0) (member type '(:float4 :float8)))
+                    (let ((end (try-store-float-text value type buffer position)))
+                      (unless end (return-from encode-small-select-data-row nil))
                       (setf position end)))
                    ((= format 0)
                     (let ((end (and (eq type :numeric) (try-store-numeric-text value buffer position))))
