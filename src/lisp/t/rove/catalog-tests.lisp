@@ -3709,12 +3709,15 @@
         (rove:ok (equal demand (list table 1)))
         (rove:ok (null slices)))))
 
-(rove:deftest analyze-integer-correlation-follows-physical-order
+(rove:deftest analyze-key-correlation-follows-physical-order
     (let ((sample (vector 20 +null+ 10 20 30)))
-      (rove:ok (= 1.0d0 (analyze-integer-correlation sample #(2 0 1 3 4))))
-      (rove:ok (= -1.0d0 (analyze-integer-correlation #(1 2 3) #(2 1 0))))
-      (rove:ok (= 0.0d0 (analyze-integer-correlation #(2 4 1 3) #(0 1 2 3))))
-      (rove:ok (null (analyze-integer-correlation (vector +null+ 1) #(0 1))))))
+      (rove:ok (= 1.0d0 (analyze-key-correlation sample #(2 0 1 3 4) :int4)))
+      (rove:ok (= -1.0d0 (analyze-key-correlation #(1 2 3) #(2 1 0) :int8)))
+      (rove:ok (= 0.0d0 (analyze-key-correlation #(2 4 1 3) #(0 1 2 3) :int2)))
+      (rove:ok (null (analyze-key-correlation (vector +null+ 1) #(0 1) :int4))))
+  (let ((low (sql-uuid-from-octets (make-array 16 :initial-element 0)))
+        (high (sql-uuid-from-octets (make-array 16 :initial-element 255))))
+    (rove:ok (= 1d0 (analyze-key-correlation (vector high low +null+ low) #(3 2 1 0) :uuid)))))
 
 (rove:deftest ordered-index-heap-cost-uses-correlation-magnitude
     (let* ((column (make-pg-column-statistics))

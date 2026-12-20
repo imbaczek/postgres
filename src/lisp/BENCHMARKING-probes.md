@@ -1618,6 +1618,73 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Scattered probes and compact hash builds
+
+Compared with `49b83ed8668` on the same 72 cases at 64 kB. Original
+SQL, data, expected answers, C plans and server orders are checked in
+`../pg-ha-artifacts/pg-uuid.ohjlTv`. The driver admits an additional
+Hash Left Join plan and verifies each change against its indexed loop.
+Suite v1 remains frozen.
+
+First isolate the crossover on Lisp by omitting the probe index.
+On UUID pairs, churn and prefix, forcing a hash join increased CPU by
+11–29% at 64 kB. With 4 MB for hashing it saved 32–38%. The original
+build charged each key for a row vector and boxed value. Keep the
+integer or owned UUID bytes directly in the compact table and expose
+one scratch row for candidate checks and spill writes. Non-preserved
+UUID probes can reuse their decode buffer until a candidate needs it.
+As in PostgreSQL's `ExecChooseHashTableSize`, include the bucket array
+in the fit estimate. Use the same array layout at execution.
+
+The planner accounts for repeated keys, index range overlap and
+correlation between key order and physical order. The mixed integer
+control cost 40% extra CPU before discounting out-of-range misses.
+It kept the loop after that change (+1.6%). UUID cycles kept the loop
+too (+11.4% in alternating batches, +0.06% allocation).
+
+On the eight switches, two live servers alternated eight batches of
+64 queries per case. The compact builds won 64/64 CPU comparisons.
+Across case medians, CPU fell 37.9%, elapsed time 32.2% and allocation
+25.5%. Summed GC CPU was 69.9 ms before and 51.1 ms after.
+
+| Case | CPU change | Allocation change |
+|---|---:|---:|
+| UUID pairs | −44.3% | −39.2% |
+| UUID prefix | −39.6% | −19.1% |
+| UUID burst | −39.3% | −24.3% |
+| UUID churn | −33.2% | −42.0% |
+| UUID hot | −27.8% | −22.9% |
+| int4 prefix | −39.8% | −26.7% |
+| int4 hot | −21.9% | −20.5% |
+| int8 burst | −36.6% | −42.6% |
+
+In both server orders combined, 3× CPU medians rose from 49 to 52
+of 72. Two gains came from changed plans, int4 prefix (4.86× → 2.76×)
+and int8 burst (4.66× → 2.70×). Four changed UUID medians still
+missed at 3.22–3.63×. The maximum over all 72 fell from 6.19×
+(UUID pairs) to 4.10× (ordered UUID walk, previously 4.03×).
+
+| Metric | Baseline | Compact build candidate |
+|---|---:|---:|
+| 3× / 2× CPU pairs | 285 / 63 of 432 | 293 / 78 of 432 |
+| Median CPU ratio | 2.63× | 2.66× |
+| 3× / 2× CPU pairs on changed plans | 12 / 4 of 48 | 23 / 12 of 48 |
+| Median CPU ratio on changed plans | 5.065× | 3.113× |
+| 2× RSS growth pairs | 432/432 | 432/432 |
+| Max Lisp ready / peak / growth KiB | 159692 / 174704 / 15300 | 159812 / 174656 / 15296 |
+| Max C ready / peak / growth KiB | 14528 / 29464 / 15008 | 14524 / 29592 / 15328 |
+
+On the other 384 pairs, 3× CPU passes fell from 273 to 270, while
+2× passes rose from 59 to 66. Median paired Lisp CPU fell 1.0% and
+allocation was flat. UUID cycles showed +0.47% CPU in this comparison.
+
+The 15 frozen P05 join controls passed 45/45 at 3× CPU, 23/45 at
+2× CPU and 45/45 at 2× RSS growth. Maximum ready / peak / growth
+in KiB was 159388 / 165628 / 6392 for Lisp and 14772 / 27848 / 13480
+for C. All 13 P05/P06 diagnostics passed. The C differential test
+checks that sorted output retains both UUIDs through later probes with
+a resident and a spilled left build.
+
 ### Ordered index merge for left joins
 
 Compare against `5ead98d0371` on the same 72 cases and server orders

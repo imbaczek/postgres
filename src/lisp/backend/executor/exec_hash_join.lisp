@@ -250,12 +250,13 @@ use strings. Equal values within each family therefore share an SXHASH."
   (matched #* :type simple-bit-vector)
   (count 0 :type fixnum)
   (charge 0 :type fixnum)
+  (scalar (vector nil) :type simple-vector)
   (entry (make-hash-join-row)))
 
 (defconstant +compact-null-hash+ #xffffffff
   "Mark a preserved NULL key outside the 30-bit domain of HASH-JOIN-ROW-HASH.")
 
-(defun bounded-hash-build (limit estimated-rows)
+(defun compact-hash-layout (limit estimated-rows)
   "Estimate capacity from a two-field vector (32 bytes), a pointer, two
 32-bit words and a rounded-up match bit. Charge heads and actual row sizes
 against LIMIT separately. Reserve 512 bytes for headers and scan metadata."
@@ -263,11 +264,15 @@ against LIMIT separately. Reserve 512 bytes for headers and scan metadata."
                         (1- +compact-null-hash+) (floor (- limit 512) (+ 32 8 4 4 1))))
          (size (1+ capacity))
          (buckets (ash 1 (1- (integer-length capacity)))))
+    (values size buckets (+ 512 (* 4 buckets) (* 16 size) (ceiling size 8)))))
+
+(defun bounded-hash-build (limit estimated-rows)
+  (multiple-value-bind (size buckets charge) (compact-hash-layout limit estimated-rows)
     (flet ((words (n) (make-array n :element-type '(unsigned-byte 32) :initial-element 0)))
       (make-compact-hash-build
        (make-array size :initial-element nil) (words buckets) (words size) (words size)
        (make-array size :element-type 'bit :initial-element 0)
-       (+ 512 (* 4 buckets) (* 16 size) (ceiling size 8))))))
+       charge))))
 
 (defun compact-hash-row (row prior)
   "Copy a borrowed row, sharing immutable duplicate fields with its bucket head.
@@ -290,19 +295,42 @@ overhead even for unboxed integers stored directly in the row vector."
     (if same (values prior 0)
         (values copy (+ bytes (sb-ext:primitive-object-size copy))))))
 
+(defun compact-hash-payload (table row previous)
+  "Store a lone scalar directly. UUID octets are owned by the scan datum,
+so the table can keep them without retaining the wrapper or row vector.
+Reconstruct both at the boundary where normal join processing needs them."
+  (let* ((rows (compact-hash-build-rows table))
+         (prior (svref rows previous))
+         (value (and (= (length row) 1) (svref row 0))))
+    (cond ((or (eq value +null+) (typep value 'fixnum)) (values value 0))
+          ((integerp value) (values value (sb-ext:primitive-object-size value)))
+          ((sql-uuid-p value)
+           (let ((bytes (sql-uuid-bytes value)))
+             (values bytes (sb-ext:primitive-object-size bytes))))
+          (t (compact-hash-row row (and (simple-vector-p prior) (= (length prior) (length row)) prior))))))
+
+(defun compact-hash-values (table index)
+  "Expose a retained row until the next bucket step or partition write."
+  (let ((datum (svref (compact-hash-build-rows table) index))
+        (row (compact-hash-build-scalar table)))
+    (if (simple-vector-p datum) datum
+        (progn
+          (setf (svref row 0) (if (typep datum '(simple-array (unsigned-byte 8) (16)))
+                                  (%make-sql-uuid datum) datum))
+          row))))
+
 (defun compact-hash-insert (table hash row origins presence limit)
   (let* ((index (1+ (compact-hash-build-count table)))
          (rows (compact-hash-build-rows table))
          (heads (compact-hash-build-heads table))
          (bucket (logand (or hash 0) (1- (length heads))))
          (previous (aref heads bucket))
-         (prior (svref rows previous))
          (entry (compact-hash-build-entry table)))
     (when (or origins (not (simple-vector-p row)) (>= index (length rows)) (> (length presence) 1)
               (and (> index 1) (not (eq presence (hash-join-row-presence entry)))))
       (return-from compact-hash-insert nil))
     (multiple-value-bind (copy bytes)
-        (compact-hash-row row (and prior (= (length prior) (length row)) prior))
+        (compact-hash-payload table row previous)
       (when (<= (+ (compact-hash-build-charge table) bytes) limit)
         (setf (hash-join-row-presence entry) presence
               (svref rows index) copy
@@ -324,7 +352,7 @@ overhead even for unboxed integers stored directly in the row vector."
 
 (defun compact-hash-entry (table index)
   (let ((entry (compact-hash-build-entry table)))
-    (setf (hash-join-row-values entry) (svref (compact-hash-build-rows table) index)
+    (setf (hash-join-row-values entry) (compact-hash-values table index)
           (hash-join-row-matched-p entry) (= 1 (sbit (compact-hash-build-matched table) index)))
     entry))
 
@@ -336,7 +364,8 @@ overhead even for unboxed integers stored directly in the row vector."
         do (check-for-interrupts)
            (record-hash-join-spill-hash filter hash)
            (append-hash-join-partition partitions (logand (or hash 0) (1- (length partitions)))
-                                       hash (shiftf (svref (compact-hash-build-rows table) index) nil)
+                                       hash (prog1 (compact-hash-values table index)
+                                              (setf (svref (compact-hash-build-rows table) index) nil))
                                        nil (hash-join-row-presence (compact-hash-build-entry table)) t)))
 
 (defun spill-hash-join-build-table (buckets partitions filter)
@@ -607,8 +636,15 @@ overhead even for unboxed integers stored directly in the row vector."
                     (compact-hash-chain table (aref (compact-hash-build-hashes table) cursor) cursor))))
       (values (car cursor) (cdr cursor))))
 
+(defun hash-probe-candidates (table row slots types probe-key)
+  "Detach the scan's scratch UUID before a candidate can expose it to
+the join qualification or result. Only non-preserved probes use scratch."
+  (let ((chain (hash-join-chain table (hash-join-row-hash row slots types))))
+    (when (and chain probe-key) (setf (cdr probe-key) nil))
+    chain))
+
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
-                                &key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
+                                &key probe-key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
                                   (memory-limit (effective-query-work-memory-bytes)))
   "Join keys with a common hash and equality implementation. The iterator owns both children and all spill files.
 Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or close."
@@ -717,8 +753,7 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
                             ((read-probe)
                              (when (and match-map (= probe-index (query-match-map-count match-map)))
                                (query-match-map-append match-map))
-                             (let ((hash (hash-join-row-hash probe-row probe-slots types)))
-                               (setf chain (hash-join-chain buckets hash))))
+                             (setf chain (hash-probe-candidates buckets probe-row probe-slots types probe-key)))
                             (null-probe (setf phase :unmatched-build))
                             (t (finish-block))))))))
              (close-join ()

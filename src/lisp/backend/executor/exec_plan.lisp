@@ -170,8 +170,8 @@ physical two-way nested loop can apply checked integer comparisons at the join."
                                              (select-scan-path-row-estimate table path)))))))))
       (setf paths (nreverse paths))
       (when (second paths)
-        (let ((ordered (choose-index-merge-path prepared paths)))
-          (when ordered (setf (second paths) ordered))))
+        (let ((alternative (choose-index-join-alternative prepared paths)))
+          (when alternative (setf (second paths) alternative))))
       paths)))
 
 (defun select-plan-path-candidates (prepared &key outer-relations physical-only-p)
@@ -361,7 +361,8 @@ statistics on every key so a default distinct count cannot drive the choice."
                 (when (or large-p
                           (and residual (null (getf prepared :limit))
                                (pg-class-statistics left) (pg-class-statistics right)))
-                  (let* ((left-bytes (estimate-hash-build-bytes left left-rows))
+                  (let* ((left-bytes (or (select-scan-path-hash-build-bytes (second paths))
+                                         (estimate-hash-build-bytes left left-rows)))
                          (right-bytes (estimate-hash-build-bytes right right-rows))
                          (build-left-p (< left-bytes right-bytes))
                          (preserve-probe-p (member (getf join :type)

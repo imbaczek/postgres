@@ -1218,7 +1218,7 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                (member (pg-column-type (aref columns slot)) '(:text :varchar :uuid)))
       cutoff)))
 
-(defun make-scan-fixed-layout (columns scratch cutoff)
+(defun make-scan-fixed-layout (columns scratch cutoff &optional probe-key)
   "Install a UUID reader only on this scan's private layout."
   (let ((layout (make-fixed-heap-row-layout columns)))
     (when (and layout cutoff)
@@ -1229,6 +1229,15 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                   (sql-uuid-from-octets page offset
                                         (when (active-top-n-reuse-slot cutoff)
                                           (aref (car scratch) slot))))))))
+    ;; A hash probe relinquishes its scratch datum before a match can escape.
+    ;; Keep this independent of the destination row and any missing value
+    ;; supplied by deformation of an older tuple.
+    (when (and layout probe-key)
+      (let ((slot (car probe-key)))
+        (when (eq (pg-column-type (aref columns slot)) :uuid)
+          (setf (cdr (aref (cdr layout) slot))
+                (lambda (page offset)
+                  (setf (cdr probe-key) (sql-uuid-from-octets page offset (cdr probe-key))))))))
     layout))
 
 (defstruct count-join-probe
@@ -1270,10 +1279,19 @@ requires the physical column count to equal the number of decoded slots."
                (fill-fixed-heap-row row page start slots 0 (length slots))
                row))))))
 
+(defun prepare-scan-rejector (columns values-mode fixed-layout page-predicate scratch)
+  "Set up top-N rejection and its retained-item bound on the same scan layout."
+  (let* ((cutoff (cdr scratch))
+         (reject (unless page-predicate (make-top-n-integer-rejector columns fixed-layout cutoff))))
+    (when (and cutoff (or fixed-layout (eq values-mode :inline)))
+      (setf (top-n-key-cutoff-item-size-bound cutoff)
+            (top-n-item-size-bound columns (top-n-key-cutoff-slot cutoff))))
+    (when reject (make-adaptive-page-rejector reject))))
+
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector borrow-text-p page-count reuse-row-p prefix-layout)
+                                               rejector borrow-text-p page-count reuse-row-p prefix-layout probe-key)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1306,7 +1324,7 @@ requires the physical column count to equal the number of decoded slots."
                                                 (and reuse-row-p (not capture-p) (not slice-plan)))))
          (reuse-key (top-n-reusable-key columns scratch))
          (fixed-layout (when (eq values-mode :fixed)
-                         (make-scan-fixed-layout columns scratch reuse-key)))
+                         (make-scan-fixed-layout columns scratch reuse-key probe-key)))
          (slot-reader (when (and scratch (not (eq values-mode :int4)))
                         (make-scan-slot-reader columns (car scratch) ephemeral-slot octet-slots prefix-layout)))
          (canonical-reader
@@ -1317,26 +1335,19 @@ requires the physical column count to equal the number of decoded slots."
          (page-predicate
            (or rejector (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                          pattern-slot span-compare (cdr scratch))))
-         (integer-rejector
-           (unless page-predicate
-             (let ((reject (make-top-n-integer-rejector columns fixed-layout (cdr scratch))))
-               (when reject (make-adaptive-page-rejector reject)))))
+         (integer-rejector (prepare-scan-rejector columns values-mode fixed-layout page-predicate scratch))
          (key-projection
            (or (when (and page-predicate (eq values-mode :inline))
                  (make-inline-text-key-reader columns filter-slot key-slot))
                key-slot)))
-    (when (and rejector placement)
+    (when (or (and rejector placement)
+              (and accept-value
+                   (not (and (or fixed-layout page-predicate (and count-only-p (member values-mode '(:inline :toast-count))))
+                             (not placement) (not source)
+                             (< filter-slot (length columns))
+                             (or (null pattern-slot)
+                                 (< pattern-slot (length columns)))))))
       (return-from make-sequential-select-scan-iterator nil))
-    (when (and accept-value
-               (not (and (or fixed-layout page-predicate (and count-only-p (member values-mode '(:inline :toast-count))))
-                         (not placement) (not source)
-                         (< filter-slot (length columns))
-                         (or (null pattern-slot)
-                             (< pattern-slot (length columns))))))
-      (return-from make-sequential-select-scan-iterator nil))
-    (when (and (cdr scratch) (or fixed-layout (eq values-mode :inline)))
-      (setf (top-n-key-cutoff-item-size-bound (cdr scratch))
-            (top-n-item-size-bound columns (top-n-key-cutoff-slot (cdr scratch)))))
     (make-sql-iterator
      (lambda ()
        (unless initialized
@@ -2764,15 +2775,15 @@ that can be reused on the next pull. Copy any values retained after the callback
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
-(defun make-hash-join-input (node relations only-slot)
+(defun make-hash-join-input (node relations only-slot &optional probe-key)
   "Reuse the scan vector like a TupleTableSlot. Both build tables copy
 retained rows, partition writers consume them synchronously and a probe
-finishes its bucket before the next pull. Keep individual datums owned."
+finishes its bucket before the next pull. Only a non-preserved probe can borrow a UUID until its first candidate."
   (if (eq (first node) :seq-scan)
       (instrument-physical-plan-iterator
        node (make-sequential-select-scan-iterator
              node relations (physical-scan-relation node relations) :reuse-row-p t
-                                                                    :ephemeral-slot only-slot))
+                                                                    :ephemeral-slot only-slot :probe-key probe-key))
       (make-physical-plan-iterator node relations)))
 
 (defun make-physical-hash-join-iterator (node relations &key reuse-row-p count-only-p)
@@ -2794,6 +2805,7 @@ finishes its bucket before the next pull. Keep individual datums owned."
                                     copy)
                                   relation))
                             relations))
+         (probe-key nil)
          (probe-node (third node))
          (build-node (fourth node))
          (probe nil)
@@ -2809,12 +2821,14 @@ finishes its bucket before the next pull. Keep individual datums owned."
                (rotatef probe-node build-node)
                (rotatef probe-slots build-slots)
                (rotatef probe-width build-width))
-             (setf probe (make-hash-join-input probe-node relations (and key-only-p (aref probe-slots 0)))
+             (when (and (null probe-width) (not key-only-p) (= 1 (length types)) (eq (aref types 0) :uuid))
+               (setf probe-key (cons (aref probe-slots 0) nil)))
+             (setf probe (make-hash-join-input probe-node relations (and key-only-p (aref probe-slots 0)) probe-key)
                    build (make-hash-join-input build-node relations (and key-only-p (aref build-slots 0))))
              (setf iterator
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
-                    :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
+                    :probe-key probe-key :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
                     :output-row (when (and (or reuse-row-p count-only-p) (or (null qual) test)
                                            (not *datum-origin-capture*))
                                   (make-array (+ (getf join :left-width) (getf join :right-width))))

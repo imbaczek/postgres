@@ -9,7 +9,7 @@
   key
   parameter-expr
   range
-  selectivity merge)
+  selectivity merge hash-build-bytes)
 
 (defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p (loop-count 1))
 
@@ -225,13 +225,16 @@ Use cost_index's first random visit plus sequential visits for a clustered scan.
           (+ random-cost (* correlation correlation (- sequential-cost random-cost))))
         random-cost)))
 
+(defun index-descent-cpu-cost (rows levels)
+  (* 0.0025d0 (+ (* 50 levels) (ceiling (log (max 1 rows) 2d0)))))
+
 (defun repeated-index-scan-cost (rows pages index-pages levels selectivity index-rows loops)
   "Amortize distinct page reads as in cost_index and genericcostestimate.
 B-tree descent CPU follows btcostestimate and is paid on every probe."
   (let* ((leaf-visits (max 1 (ceiling (* index-pages selectivity))))
          (index-reads (planner-random-heap-page-estimate index-pages (* loops leaf-visits)))
          (heap-reads (planner-random-heap-page-estimate pages (* loops index-rows)))
-         (descent (* 0.0025d0 (+ (* 50 levels) (ceiling (log (max 1 rows) 2d0)))))
+         (descent (index-descent-cpu-cost rows levels))
          (startup (+ descent (* 4.0d0 (/ index-reads loops)))))
     (values (+ startup (* 4.0d0 (/ heap-reads loops)) (* 0.015d0 index-rows))
             index-rows startup)))

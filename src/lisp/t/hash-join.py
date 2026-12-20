@@ -1266,6 +1266,44 @@ def verify_network_and_uuid_hash_equality(connection, reference):
             peer.query("RESET work_mem")
 
 
+def verify_scalar_hash_build(connection, reference):
+    """Keep projected UUIDs stable across later probes and a compact build spill."""
+    def key(i):
+        return f"'80000000-0000-0000-0000-{i:012x}'"
+
+    def insert(peer, table, values):
+        for offset in range(0, len(values), 200):
+            part = values[offset:offset + 200]
+            peer.query(f"INSERT INTO {table} VALUES " + ",".join(f"({k})" for k in part))
+
+    query = "SELECT l.k, r.k FROM key_build l LEFT JOIN key_probe r ON l.k = r.k"
+    for peer in (connection, reference):
+        peer.query("SET work_mem = '64kB'")
+        peer.query("CREATE TABLE key_build (k uuid)")
+        peer.query("CREATE TABLE key_probe (k uuid)")
+        insert(peer, "key_build", ["NULL", key(7), key(7), key(5000)] +
+               [key(i * 301 % 887) for i in range(887)])
+        insert(peer, "key_probe", [key(i) for i in range(2300)] + [key(7), "NULL"])
+        peer.query("CREATE INDEX key_probe_idx ON key_probe (k)")
+        peer.query("ANALYZE key_build")
+        peer.query("ANALYZE key_probe")
+    for spilling in (False, True):
+        if spilling:
+            for peer in (connection, reference):
+                peer.query("DROP INDEX key_probe_idx")
+                insert(peer, "key_build", [key(i) for i in range(900, 1400)])
+                peer.query("ANALYZE key_build")
+        plan, temp = hash_join_metrics(connection, query)
+        assert plan["Join Type"] == plan["Build Side"] == "Left", plan
+        assert 0 < plan["Native Hash Peak Build Bytes"] <= 65536, plan
+        assert (temp > 0) == spilling and (plan["Native Hash Spill Batches"] > 0) == spilling, plan
+        ordered = query + " ORDER BY l.k, r.k"
+        assert connection.query(ordered) == reference.query(ordered)
+    for peer in (connection, reference):
+        peer.query("DROP TABLE key_build, key_probe")
+        peer.query("RESET work_mem")
+
+
 def verify_ordered_left_join(server, connection, reference):
     """Compare both sides of duplicate groups, NULL extension and sort overflow."""
     for peer in (connection, reference):
@@ -1317,6 +1355,7 @@ def main(reference_bin=None):
                 reference_server = runpy.run_path(str(Path(__file__).with_name("btree-range.py")))["reference_server"]
                 with reference_server(reference_bin) as reference:
                     verify_ordered_left_join(server, connection, reference)
+                    verify_scalar_hash_build(connection, reference)
                     verify_reference_keys(connection, reference)
                     verify_cross_type_keys(connection, reference)
                     verify_added_join_key(connection, reference)

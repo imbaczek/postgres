@@ -1442,8 +1442,12 @@ reproduce and compare results.
     cut median paired CPU 17.4% on the 14 retained switches. The first
     comparison moved from 36 to 47 of 72 passing medians. Charging
     repeated row copies restored the loop on smallint cycles. Keep
-    stride and varchar churn as controls. Investigate scattered UUID
-    and wide text next. Require matching sort and B-tree semantics
+    stride and varchar churn as controls.
+    [Compact hash builds for scattered probes](BENCHMARKING-probes.md#scattered-probes-and-compact-hash-builds)
+    moved 49 to 52 of 72 medians under 3×. Eight switches won 64/64
+    alternating CPU comparisons. UUID pairs, prefix, burst and churn
+    still cost 3.22–3.63× C. Profile probe decoding and hashing
+    alongside wide text. Require matching sort and B-tree semantics
     before extending merge eligibility. Large duplicate groups may
     also need explicit spill I/O costing.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N

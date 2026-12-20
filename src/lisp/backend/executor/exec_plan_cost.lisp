@@ -108,10 +108,57 @@ keys as though it could retain every completed result."
                         :preserved-rows (ceiling rows) :rows (round output) :run-cost (- merge sort startup)))
             ordered))))))
 
-(defun choose-index-merge-path (prepared paths)
+(defun resident-key-build-bytes (left rows type limit)
+  "Price the executor's initial table including alignment for boxed keys.
+Reject estimates requiring another batch or more rows than array slots."
+  (when (>= limit 8192)
+    (if (> (* rows (hash-join-row-charge #() nil nil)) limit)
+        (multiple-value-bind (size buckets charge) (compact-hash-layout limit rows)
+          (declare (ignore buckets))
+          (let ((bytes (+ charge (* rows (case type ((:int8 :uuid) 32) (otherwise 0))))))
+            (when (and (< rows size) (<= bytes limit)) bytes)))
+        (let ((bytes (estimate-hash-build-bytes left rows)))
+          (when (<= bytes limit) bytes)))))
+
+(defun index-probe-overlap (left right attnum)
+  "Discount probes beyond the sampled index endpoints. Such misses can
+reuse the boundary leaf and require no heap fetch. Without a scalar
+histogram use the full probe count."
+  (let* ((stats (table-statistics-column right attnum))
+         (bounds (and stats (pg-column-statistics-histogram-bounds stats))))
+    (if bounds
+        (let ((type (pg-column-type (aref (pg-class-columns right) (1- attnum))))
+              (low (first bounds)) (high (car (last bounds))))
+          (dolist (entry (pg-column-statistics-most-common-values stats))
+            (setf low (min low (car entry)) high (max high (car entry))))
+          (max 0d0 (- (planner-scalar-range-selectivity left 1 "<=" high type)
+                      (planner-scalar-range-selectivity left 1 "<" low type))))
+        1d0)))
+
+(defun scattered-key-hash-path (left right type attnum)
+  "Prefer a resident key build when scattered descents dominate a full scan.
+Discount ordered probes by squared rank correlation. Assume cached upper
+levels. Include the second search before the direct memo admits a
+repeated key, capped by the number of input rows."
+  (let* ((rows (table-row-estimate left))
+         (inner (table-row-estimate right))
+         (groups (explain-column-groups left 1 rows))
+         (stats (table-statistics-column left 1))
+         (corr (and stats (pg-column-statistics-correlation stats)))
+         (limit (hash-join-initial-build-memory (effective-query-work-memory-bytes) nil)))
+    (when (and groups corr (< rows inner) (> (* rows inner) (* 64 (+ rows inner)))
+               (not *datum-origin-capture*)
+               (every (lambda (col) (member (pg-column-type col) '(:int2 :int4 :int8 :uuid)))
+                      (pg-class-columns right)))
+      (let* ((probes (* (index-probe-overlap left right attnum) (min rows (* groups 2))))
+             (descents (* probes (+ 0.015d0 (* (- 1d0 (* corr corr)) (index-descent-cpu-cost inner 1))))))
+        (when (> descents (+ (* +hash-join-input-cpu-cost+ inner) (* 0.01d0 rows)))
+          (let ((bytes (resident-key-build-bytes left rows type limit)))
+            (when bytes (make-select-scan-path :kind :seq-scan :hash-build-bytes bytes))))))))
+
+(defun choose-index-join-alternative (prepared paths)
   "Consider a simple LEFT equality with an existing parameterized B-tree.
-A partial result may prefer cheap startup. Keep that choice and any path
-whose physical order cannot be proved from the two base columns."
+A partial result may prefer cheap startup. Keep that choice for bounded queries."
   (let* ((relations (getf prepared :relations))
          (joins (getf prepared :joins))
          (join (first joins))
@@ -133,12 +180,16 @@ whose physical order cannot be proved from the two base columns."
              (attnum (first (pg-index-columns index)))
              (type (expr-type outer))
              (right-type (first (index-types index right))))
-        (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz))
-                   (planner-scalar-range-types-compatible-p right-type type)
-                   (not (eq right-type :numeric)))
-          (let ((fraction (merge-index-scan-fraction left column right attnum type)))
-            (when fraction
-              (cost-index-merge-path left right probe column attnum fraction))))))))
+        (or (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz))
+                       (planner-scalar-range-types-compatible-p right-type type)
+                       (not (eq right-type :numeric)))
+              (let ((fraction (merge-index-scan-fraction left column right attnum type)))
+                (when fraction
+                  (cost-index-merge-path left right probe column attnum fraction))))
+            (when (and (= 1 (length (pg-class-columns left)))
+                       (member type '(:int2 :int4 :int8 :uuid))
+                       (common-hash-join-key-type type right-type))
+              (scattered-key-hash-path left right type attnum)))))))
 
 (defun explain-window-group-size (table keys rows)
   "Estimate rows per partition or peer group from the underlying columns.
