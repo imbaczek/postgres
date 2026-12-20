@@ -144,6 +144,49 @@ growth pairs passed 2×. Absolute peaks reached 19,540 KiB on C and
 160,748 KiB on Lisp. The local archive is
 `../pg-ha-artifacts/pg-key-analysis.glZdah`.
 
+## P01 mixed transaction message boundaries
+
+[Mixed transactions](t/mixed-reference.py) reuse the P01 mixed_serial
+settings and table. Each sample starts fresh C and Lisp servers per mode.
+One connection runs 192 transactions over 2,048 rows in the same four
+passes over interleaved keys as mixed_serial. The workers field counts
+these passes. Serial waits for each command.
+Pipeline sends four simple query messages before reading any reply.
+Batch sends one message with four statements. Each transaction finishes
+before the next starts. Timing includes checking the returned key, command
+tags and transaction status. An ordered check of all rows follows timing.
+These are supplemental diagnostics outside Suite v1.
+
+```sh
+taskset -c 6 python3 -B src/lisp/t/mixed-reference.py \
+    --postgres-bin "$PG_C_BINDIR" >mixed.jsonl
+python3 -B src/lisp/t/mixed-reference.py --report mixed.jsonl
+```
+
+At `ef598f1eba1` the median paired CPU ratios rose as both engines
+finished faster. CPU and elapsed times are separate medians in ms for
+Lisp / C. CPU covers all Lisp server threads and the C session backend.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 79.53 / 28.39 | 184.36 / 132.16 | 2.801× / 2.914× | 3/3 | 5,734,928 | 0.082× | 160,748 / 19,608 |
+| Pipeline | 71.57 / 23.19 | 140.38 / 84.14 | 3.054× / 3.087× | 1/3 | 5,710,432 | 0.081× | 160,980 / 19,520 |
+| Batch | 61.32 / 15.79 | 104.05 / 48.44 | 3.983× / 4.282× | 0/3 | 5,690,800 | 0.095× | 161,104 / 19,400 |
+
+All nine pairs passed 2× RSS growth above ready including setup.
+None met 2× CPU. Measured Lisp GC CPU was zero throughout.
+Batch needs about 14 ms less CPU per sample to meet 3×
+at the median C time.
+In a separate trace of the batch workload, Lisp issued 1,344 TCP writes,
+960 pg_xact reads, 192 WAL fsyncs and 192 control-file renames.
+[C flushes at ReadyForQuery](../backend/tcop/dest.c). Lisp preserves
+[earlier command delivery](BENCHMARKING-writes.md#p01-simple-query-response-buffering)
+for multi-statement messages. Syscall counts alone do not establish how
+much CPU batching could save. The [commit stage profile](#p01-commit-stages-and-p01p03-verification)
+also puts the whole control-file update below the required saving.
+Local raw measurements and trace are in
+`../pg-ha-artifacts/pg-transaction-frames.4NpOHP`.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

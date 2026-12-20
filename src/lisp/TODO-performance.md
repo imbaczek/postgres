@@ -336,6 +336,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   put page image append at 1.75 ms of 88.60 ms. Three fresh serial
   samples passed at 2.58–2.83× C and all nine concurrent CPU pairs
   passed. This run alone cannot establish consistent headroom.
+  [Fresh message comparisons](BENCHMARKING-diagnostics.md#p01-mixed-transaction-message-boundaries)
+  passed all three serial pairs at 2.801× median. The same transactions
+  reached 3.054× pipelined and 3.983× batched with zero measured GC CPU.
+  Keep both as supplemental controls for changes to shared transaction costs.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
