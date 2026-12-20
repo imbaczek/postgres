@@ -2,6 +2,61 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Sharing scan identity across nested-loop replays
+
+The [unkeyed OR case](#disjunctions-in-join-filters) below spilled
+after retaining 231 of 240 inner rows at 64kB. Both COUNT and the
+projected query copied the same source identity into every tuple.
+In C, [ExecMaterial](../backend/executor/nodeMaterial.c) stores tuple
+data in a [tuplestore](../backend/utils/sort/tuplestore.c). The Lisp
+join now retains and charges one immutable identity vector for an
+inner sequential or index scan. Per-row metadata remains necessary
+for variable sources and datum origin capture. The 240 rows now
+occupy 37,000 charged bytes plus that vector. Neither query spills.
+
+The initial version reduced CPU 41.92% at 64kB but cost 5.37% at 4MB,
+where resident rows went through general replay decoding. The final
+version reads sealed, read-only rows by the join's inner ordinal.
+The first pass, candidate filters, spills and final unmatched rows
+still use the reader. A FULL join test checks source presence after
+rewind and null extension under both resident and forced-spill budgets.
+
+On CPU 10, alternate the two join constructors from `b269e9faac1`
+with their compiled replacements on the same fixtures as below.
+Each arm gets a warmup and six samples of 12 counts per query.
+
+| Unkeyed OR | Lower CPU | Paired CPU | Elapsed | Allocation | Median CPU ms before → after | Median bytes before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| 64kB | 6/6 | −47.32% | −45.16% | −98.21% | 99.26 → 52.04 | 57,221,520 → 1,025,640 |
+| 4MB | 5/6 | −8.57% | −6.22% | −13.95% | 55.25 → 50.83 | 1,182,792 → 1,019,928 |
+
+Across all 18 pairs at each budget, shared Lisp peaks reached 163,956
+and 162,008 KiB. GC CPU changed from 19.70 to 0 ms and 2.58 to 4.03 ms.
+The two unchanged hash controls had median paired CPU changes of −0.28%
+and +0.08% at 64kB, −1.62% and +2.35% at 4MB.
+
+The independent 64kB C comparison passed 9/9 CPU and RSS growth at
+3×, 5/9 CPU and 9/9 RSS growth at 2×. Median CPU ratios for the two
+hash cases were 1.968× and 1.853×. The unkeyed loop fell from 4.740×
+to 2.596×, worst 2.642×. Median Lisp / C CPU was 52.37 / 20.18 ms
+and elapsed was 56.38 / 24.34 ms. No Lisp sample recorded GC CPU.
+Across all nine pairs, worst RSS growth was 0.155× with absolute
+peaks of 160,504 / 18,312 KiB.
+
+The supplemental join diagnostics passed 39/39 CPU and RSS growth
+pairs at 3× and 29/39 CPU and 39/39 RSS growth at 2×. Absolute peaks
+were 189,348 / 101,340 KiB. Frozen P05.join passed 44/45 CPU and
+45/45 RSS growth at 3×, 23/45 CPU and 45/45 RSS growth at 2×.
+Absolute peaks were 164,976 / 28,052 KiB. The int8_residual hash
+join took 3.607 / 1.139 ms once (3.166×, median 2.059×). Its plan
+does not use nested-loop replay. The initial version also passed
+39/39 and 44/45 CPU, with one int4_residual miss at 3.017×.
+Neither run changes the full Suite v1 qualification.
+
+Strict compilation, 2,499 Rove tests, 1,177 legacy checks and the
+hash join C differential passed. The local archive is
+`../pg-ha-artifacts/pg-replay.LyLqmP`.
+
 ## Disjunctions in join filters
 
 On the existing 240 × 240 analyzed integer fixture in

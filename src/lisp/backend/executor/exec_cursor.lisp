@@ -2238,10 +2238,30 @@ a second reader and doing no extra work on the inner producer."
                    (make-integer-join-frequencies probe (query-replay-store-spool store)))))
           (collect (setf (count-join-probe-counts probe) collect)))))
 
+(defun make-nested-loop-replay (right memory fixed-presence)
+  "Keep a single scan's immutable presence vector in the join, outside its rows.
+A compact replay otherwise copies and spills that vector for every tuple.
+For varying presence or datum origins, retain the full per-row metadata."
+  (if fixed-presence
+      (progn
+        (assert (not *datum-origin-capture*))
+        (%make-query-replay-store
+         :producer right
+         :spool (make-compact-query-row-spool (max 1 (- memory (query-spill-value-size fixed-presence))))))
+      (make-query-replay-store right memory nil t)))
+
+(defun pull-nested-loop-inner (reader polled-p rows index)
+  "Use the join's ordinal directly for sealed read-only rows without metadata.
+The first pass, spills and candidate filters require the replay reader."
+  (unless polled-p (check-for-interrupts))
+  (if rows
+      (when (< index (length rows)) (values (aref rows index) t))
+      (sql-iterator-next-after-poll reader)))
+
 ;; The join owns LEFT and a replay store owning RIGHT.  A fresh reader scans
 ;; RIGHT for each left row; right/full joins make one final pass for unmatched
 ;; rows.  Closing the join closes the active reader, both inputs and match map.
-(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p probe)
+(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p probe fixed-presence)
   "Join LEFT with RIGHT, retaining the inner rows for successive outer rows.
 The iterator owns both inputs and its replay store. A sealed replay reader can
 rewind for reuse, and closing the iterator releases the reader and store.
@@ -2251,9 +2271,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (outer-p (member (getf join :type) '(:right :full)))
          (spool-memory (nested-loop-spool-memory outer-p))
          (match-memory (nested-loop-match-memory spool-memory))
-         ;; Every outer row can rescan the inner spill. Use the same
-         ;; compact frames as sort, including its wide-value fallback.
-         (store (make-query-replay-store right spool-memory nil t))
+         (store (make-nested-loop-replay right spool-memory fixed-presence))
          (reader nil) (rewind-reader nil) (current-left nil) (left-origins nil) (left-presence nil) (left-present nil)
          (key-offsets (integer-join-key-offsets join qual))
          (probe (when (and count-only-p key-offsets (eq (getf join :type) :inner))
@@ -2268,7 +2286,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
                             (setf candidate-proven-p proven)
                             (if (and candidate proven count-only-p) :count-match candidate)))))
          (left-done nil) (left-seen nil) (matched nil) (right-phase nil)
-         (right-index 0)
+         (right-index 0) (resident nil)
          (matches nil)
          (qualify nil) (join-mode nil) (extend nil)
          (null-left (make-array (getf join :left-width) :initial-element +null+))
@@ -2301,7 +2319,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
                  (make-query-replay-reader store :candidate-p candidate-p :rewind-p t :row-mode join-mode)))))
          (when (and left-done (not outer-p)) (return (values nil nil)))
          (when (and left-done (not right-phase))
-           (setf right-phase t right-index 0)
+           (setf right-phase t right-index 0 resident nil)
            (when left-seen
              (close-sql-iterator reader)
              (setf reader (make-query-replay-reader store)
@@ -2309,9 +2327,10 @@ retain a replayed datum since refilling the row overwrites only its slots."
              (query-match-map-finish matches)))
          ;; With no left rows, nothing will replay the right input or consult the match map.
          (multiple-value-bind (row present right-origins toast right-presence)
-             (if polled-p (sql-iterator-next-after-poll reader)
-                 (sql-iterator-next (if left-seen reader right)))
+             (pull-nested-loop-inner (if left-seen reader right) polled-p resident right-index)
            (declare (ignore toast))
+           (when (and fixed-presence present left-seen)
+             (setf right-presence fixed-presence))
            (cond
              (right-phase
               (unless present
@@ -2341,8 +2360,10 @@ retain a replayed datum since refilling the row overwrites only its slots."
                          (incf (plan-node-metadata-filtered-row-count metadata)))))))
              (t
               (if (and rewind-reader (funcall rewind-reader))
-                  (when (and probe (count-join-probe-collect probe))
-                    (finish-integer-join-pass probe store (cdr key-offsets)))
+                  (cond ((and probe (count-join-probe-collect probe))
+                         (finish-integer-join-pass probe store (cdr key-offsets)))
+                        ((and fixed-presence (eq join-mode :read-only) (not candidate-p))
+                         (setf resident (query-replay-store-memory-rows store))))
                   (progn
                     (close-sql-iterator reader)
                     (setf reader nil rewind-reader nil)))
@@ -2358,7 +2379,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (close-query-match-map matches)
          (when (query-match-map-pathname matches)
            (delete-query-temp-file (query-match-map-pathname matches))))
-       (setf range-count nil current-left nil left-origins nil)))))
+       (setf resident nil range-count nil current-left nil left-origins nil)))))
 
 (defmacro with-plan-resource-target ((metadata usage) &body body)
   "Keep inclusive counters for this pull, including on nonlocal exit.
@@ -2954,6 +2975,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
            metadata offset index-kind reuse-row-p))
         (let* ((join (second node))
                (left-node (third node))
+               (right-node (fourth node))
                (offsets (when (and count-only-p (eq (getf join :type) :inner)
                                    (not *datum-origin-capture*))
                           (integer-join-key-offsets join (getf join :qual))))
@@ -2962,9 +2984,11 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
            join (if probe
                     (make-count-join-probe-iterator left-node relations probe)
                     (make-physical-plan-iterator left-node relations))
-           (make-physical-plan-iterator (fourth node) relations)
+           (make-physical-plan-iterator right-node relations)
            ;; COUNT consumes each match before the next pull.
-           metadata count-only-p (or count-only-p reuse-row-p) probe)))))
+           metadata count-only-p (or count-only-p reuse-row-p) probe
+           (when (and (not *datum-origin-capture*) (member (first right-node) '(:seq-scan :index-scan)))
+             (vector (ensure-select-source-identity (physical-scan-relation right-node relations)))))))))
 
 (defun make-distinct-on-sort-filter (order indices)
   "Keep the first sorted item for each DISTINCT ON key, detaching only its key values."

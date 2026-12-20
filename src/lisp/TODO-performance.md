@@ -491,7 +491,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [disjunctions in join filters](BENCHMARKING-joins.md#disjunctions-in-join-filters)
   across both inputs. Integer OR filters now execute at the join,
   saving 66–76% CPU on the differential fixture. Both keyed cases
-  passed 3×. The unkeyed loop still took 4.740× C at 64kB.
+  passed 3×. [Sharing scan identity during replay](BENCHMARKING-joins.md#sharing-scan-identity-across-nested-loop-replays)
+  brought the unkeyed loop from 4.740× to 2.596× C at 64kB and
+  eliminated the spill. All nine CPU and RSS growth pairs passed 3×.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

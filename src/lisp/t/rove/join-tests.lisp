@@ -131,6 +131,33 @@
                                         (rove:ng (bind-range-join-count join store)))
                                    (close-query-replay-store store)))))))
 
+(rove:deftest full-join-restores-scan-presence-across-rewinds
+    (let ((*backend* nil)
+          (*datum-origin-capture* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (join '(:type :full :left-width 1 :right-width 1
+                  :qual (:binop "=" (:binop "+" (:col 1 :type :int4) (:const 0 :type :int4) :type :int4)
+                         (:col 2 :type :int4) :type :bool))))
+      (flet ((scan (rows presence)
+               (make-sql-iterator
+                (lambda () (when rows (values (vector (pop rows)) t nil nil presence))))))
+        (dolist (*query-work-memory-bytes* '(1 65536))
+          (with-query-temp-files ()
+                                 (let ((iterator (make-nested-loop-iterator
+                                                  join (scan '(1 2) #(11)) (scan '(2 3) #(12))
+                                                  nil nil t nil #(12))))
+                                   (unwind-protect
+                                        (progn
+                                          (dolist (expected (list (list (vector 1 +null+) #(11))
+                                                                  (list #(2 2) #(11 12))
+                                                                  (list (vector +null+ 3) #(12))))
+                                            (multiple-value-bind (row present origins toast presence) (sql-iterator-next iterator)
+                                              (declare (ignore origins toast))
+                                              (rove:ok (and present (equalp row (first expected))
+                                                            (equalp presence (second expected))))))
+                                          (rove:ng (nth-value 1 (sql-iterator-next iterator))))
+                                     (close-sql-iterator iterator))))))))
+
 (rove:deftest test-lazy-join-skips-inner-for-empty-outer
     (let ((right-opened 0)
           (emitted 0))

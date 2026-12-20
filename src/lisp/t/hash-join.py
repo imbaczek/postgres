@@ -868,6 +868,9 @@ def verify_computed_comparisons(connection, reference, keyed):
             expected = json.loads(reference.query(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
             assert expected["Node Type"] == kind, (sql, expected)
+            if kind == "Nested Loop":
+                # The 240 inner tuples fit in 64kB with one shared scan identity.
+                assert actual["Native Spill Written Bytes"] == actual["Native Spill Read Bytes"] == 0, actual
             for field in ("Plan Rows", "Actual Rows"):
                 assert actual[field] == expected[field], (sql, field, actual, expected)
             difference = actual["Total Cost"] - expected["Total Cost"]
