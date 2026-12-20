@@ -217,9 +217,12 @@ class Qualification(unittest.TestCase):
                 for sample, size in enumerate((30, 10, 80), 1)
                 for engine, scale in (("c", 1), ("lisp", 100))]
         points = mixed["RECOVERY_POINTS"]
+        traces = {"serial": "QZQZQZQZ", "pipeline": "QQQQZZZZ", "batch": "QZ"}
         for row in rows:
             if row["engine"] == "lisp":
                 row["recovery"] = points[row["sample"] - 1]
+                trace = traces[row["phase"]]
+                row["recovery_io"] = trace if row["recovery"] == "acknowledged" else trace[:-1]
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "samples.jsonl"
 
@@ -245,6 +248,13 @@ class Qualification(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing recovery"):
                         report()
                     row["recovery"] = point
+                    trace = row.pop("recovery_io")
+                    with self.assertRaisesRegex(ValueError, "message boundaries"):
+                        report()
+                    row["recovery_io"] = trace[:-1] if point == "acknowledged" else trace + "Z"
+                    with self.assertRaisesRegex(ValueError, "message boundaries"):
+                        report()
+                    row["recovery_io"] = trace
             for row in rows[:2]:
                 size = row.pop("wal_insert_bytes")
                 with self.assertRaisesRegex(ValueError, "wal_insert_bytes"):

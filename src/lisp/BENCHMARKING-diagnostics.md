@@ -1283,21 +1283,56 @@ the same engine code. The local archive is
 
 The [mixed diagnostic](t/mixed-reference.py) checks all 2,048 rows
 on both engines before testing recovery on the disposable Lisp server.
-The three samples per mode each add one untimed update to key zero.
+Key zero starts each recovery check with group 1. Samples 1 and 2
+first check UPDATE RETURNING and interrupt a standalone COMMIT.
+After restart they repeat the crash at the same point using the
+measured transaction's BEGIN, SELECT, UPDATE and COMMIT messages.
+Sample 3 crashes only after the client receives all successful replies.
+These probes are outside the timed interval.
 
-| Sample | Stop the Lisp process | Expected group after restart |
-|---|---|---:|
-| 1 | After page images, before appending COMMIT | 1 |
-| 2 | After durable WAL flush, before applying the commit locally | 2 |
-| 3 | After the client receives the extra transaction's successful replies in the measured mode | 2 |
+| Sample | Stop the Lisp process | Group after standalone restart | Group after measured-mode restart |
+|---|---|---:|---:|
+| 1 | After page images, before appending COMMIT | 1 | 1 |
+| 2 | After durable WAL flush, before applying the commit locally | 2 | 3 |
+| 3 | After acknowledgment | — | 2 |
 
-The first two probes check UPDATE RETURNING before sending COMMIT
-and stop at the same barriers used for catalog recovery. The third
-uses the original transaction messages. All require SIGKILL, restart,
-full table comparison, an index scan on `items_id` returning the
-expected version and successful fast shutdown. The report rejects
-missing or misplaced recovery markers. Previously archived reports
-without these markers cannot establish recovery coverage.
+The report checks the order of Query sends (`Q`) and ReadyForQuery
+receives (`Z`). Acknowledged transactions require `QZQZQZQZ` for serial,
+`QQQQZZZZ` for pipeline and `QZ` for batch. At either pause the final
+`Z` must be absent. The harness also checks for socket silence at the
+barrier after consuming all preceding replies. In the small batch
+the entire reply stays buffered through the pause.
+
+Every crash requires SIGKILL, restart, full table comparison and an
+index scan on `items_id` returning the expected version. Each sample
+ends with a successful fast shutdown. Earlier archives without wire
+traces only establish their original coverage.
+
+On engine `d1c39a74b16`, all 18 measured-mode and 12 standalone
+crash checks passed across CPUs 6 and 11. All 18 samples shut down
+cleanly after replay. Each timed pair used 192 transactions. The
+table gives paired median / worst server CPU ratios and pass counts.
+
+| Mode | CPU 6 | CPU 11 | ≤3× CPU | Median Lisp allocation MB on each core |
+|---|---:|---:|---:|---:|
+| Serial | 2.341× / 2.669× | 2.563× / 2.687× | 6/6 | 3.47 |
+| Pipeline | 2.774× / 2.831× | 2.782× / 3.181× | 5/6 | 3.47 |
+| Batch | 2.566× / 3.580× | 3.333× / 3.734× | 3/6 | 3.31 |
+
+CPU passed 14/18 at 3× and 0/18 at 2×. Batch median CPU on CPUs
+6 and 11 was 46.49 and 45.85 ms for Lisp versus 17.93 and 14.11 ms
+for C. The largest miss cost 8.96 ms above target. WAL volume stayed
+at 4,771,584 Lisp bytes and 44,704 C bytes per pair. All 18 RSS
+growth pairs passed 2×. Maximum growth was 468 / 5,176 KiB and
+absolute peaks were 160,256 / 19,636 KiB for Lisp / C.
+
+The separate serial and bulk UPDATE controls passed 12/12 at 3× CPU
+and 2× RSS growth. Their absolute peaks were 160,356 / 19,604 KiB.
+No sample recorded Lisp GC CPU. This harness change leaves the engine
+and Suite v1 unchanged. The local archive is
+`../pg-ha-artifacts/pg-mixed-wire.ZiJDaO`.
+
+#### Original recovery coverage
 
 On engine `2b63abd4395` all nine recovery checks passed. CPU and
 elapsed times are medians in ms on CPU 6. Ratios use paired samples.

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 
 HERE = Path(__file__).resolve().parent
@@ -24,7 +25,7 @@ def configuration(mode):
     return dict(rows=OPTIONS.rows, repeat=OPTIONS.repeat, workers=memory["CLIENT_COUNT"], mode=mode)
 
 
-def transaction(conn, key, mode):
+def transaction(conn, key, mode, *, await_commit=True):
     statements = ("BEGIN", f"SELECT id FROM items WHERE id={key}",
                   f"UPDATE items SET grp=grp+1 WHERE id={key}", "COMMIT")
     value = str(key).encode()
@@ -38,6 +39,9 @@ def transaction(conn, key, mode):
     for group in responses[:-1]:
         group.append((b"Z", b"T"))
     responses[-1].append((b"Z", b"I"))
+    if not await_commit:
+        # A paused COMMIT withholds the entire final simple-query response.
+        responses[-1].clear()
 
     def receive(group):
         for kind, body in group:
@@ -71,45 +75,90 @@ def measure(conn, server, sample, mode):
     return record
 
 
-def check_table(conn, mode, extra_update=False):
-    """Check all measured commits and, after a durable probe, one more change to key zero."""
+def check_table(conn, mode, extra_updates=0):
+    """Check all measured commits and any durable recovery probes on key zero."""
     def expected_row(i):
         step, worker = divmod(i, 16)
         updated = step < OPTIONS.repeat * 16 and worker < memory["CLIENT_COUNT"]
-        return [str(i), str(i % 64 + updated + (extra_update and i == 0)), "x" * 80]
+        return [str(i), str(i % 64 + updated + (extra_updates if i == 0 else 0)), "x" * 80]
 
     expected = [expected_row(i) for i in range(OPTIONS.rows)]
     if conn.query("SELECT id,grp,payload FROM items ORDER BY id") != expected:
         raise ValueError(f"{mode} final table mismatch")
 
 
+class RecoveryWire:
+    """Record the untimed probe's actual send and reply boundaries."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.events = ""
+
+    def send(self, kind, body):
+        self.conn.send(kind, body)
+        self.events += kind.decode()
+
+    def receive(self):
+        kind, body = self.conn.receive()
+        if kind == b"Z":
+            self.events += "Z"
+        return kind, body
+
+
+def crash_in_mode(server, conn, mode, point):
+    wire = RecoveryWire(conn)
+    if point == "acknowledged":
+        transaction(wire, 0, mode)
+        server.stop(immediate=True)
+    else:
+        marker = server.data / f"pg_wal/test-paused-{point}"
+        marker.unlink(missing_ok=True)
+        server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
+        transaction(wire, 0, mode, await_commit=False)
+        memory["fixture"]["wait_for_file"](marker, server.process)
+        if select.select([conn.socket], [], [], 0.1)[0]:
+            raise ValueError(f"{mode} premature final response at {point}")
+        server.stop(immediate=True)
+        marker.unlink()
+    return wire.events
+
+
+def check_restart(server, process, mode, point, extra_updates):
+    if process.returncode != -signal.SIGKILL:
+        raise RuntimeError(f"{mode} expected immediate stop at {point}, got {process.returncode}")
+    server.start()
+    with contextlib.closing(memory["connect"](server)) as reader:
+        check_table(reader, f"{mode} recovery at {point}", extra_updates)
+        query = "SELECT grp FROM items WHERE id=0"
+        plan = memory["explain_text"](reader, "EXPLAIN " + query)
+        if "Index Scan using items_id on items" not in plan:
+            raise ValueError(f"{mode} recovered index probe failed at {point}: {plan}")
+        if reader.query(query) != [[str(1 + extra_updates)]]:
+            raise ValueError(f"{mode} recovered index returned wrong version at {point}")
+
+
 def verify_recovery(server, conn, mode, point):
-    """Crash the disposable Lisp server only after both engines finish timing."""
+    """Retain the standalone COMMIT check and replay the measured wire pattern."""
     process = server.process
     if point == "acknowledged":
-        transaction(conn, 0, mode)
-        server.stop(immediate=True)
+        events = crash_in_mode(server, conn, mode, point)
+        check_restart(server, process, mode, point, 1)
     else:
         conn.query("BEGIN")
         if conn.query("UPDATE items SET grp=grp+1 WHERE id=0 RETURNING grp") != [["2"]]:
             raise ValueError(f"{mode} recovery probe missed its row at {point}")
         memory["fixture"]["crash_during_statement"](server, conn, point, "COMMIT")
-    if process.returncode != -signal.SIGKILL:
-        raise RuntimeError(f"{mode} expected immediate stop at {point}, got {process.returncode}")
-    server.start()
-    with contextlib.closing(memory["connect"](server)) as reader:
-        committed = point != "after-page-images"
-        check_table(reader, f"{mode} recovery at {point}", extra_update=committed)
-        query = "SELECT grp FROM items WHERE id=0"
-        plan = memory["explain_text"](reader, "EXPLAIN " + query)
-        if "Index Scan using items_id on items" not in plan:
-            raise ValueError(f"{mode} recovered index probe failed at {point}: {plan}")
-        if reader.query(query) != [["2" if committed else "1"]]:
-            raise ValueError(f"{mode} recovered index returned wrong version at {point}")
+        durable = int(point == "after-wal-flush")
+        check_restart(server, process, mode, point, durable)
+        process = server.process
+        with contextlib.closing(memory["connect"](server)) as reader:
+            events = crash_in_mode(server, reader, mode, point)
+        check_restart(server, process, mode, point, 2 * durable)
     process = server.process
     server.stop()
     if process.returncode != 0:
         raise RuntimeError(f"{mode} shutdown after {point} exited {process.returncode}")
+    return events
 
 
 def report(path):
@@ -123,6 +172,10 @@ def report(path):
             point = RECOVERY_POINTS[record["sample"] - 1]
             if record.get("recovery") != point:
                 raise ValueError(f"{record['phase']} missing recovery check for {point}")
+            prefix = {"serial": "QZQZQZQ", "pipeline": "QQQQZZZ", "batch": "Q"}[record["phase"]]
+            expected_io = prefix + ("Z" if point == "acknowledged" else "")
+            if record.get("recovery_io") != expected_io:
+                raise ValueError(f"{record['phase']} wrong recovery message boundaries for {point}")
     for result in results.values():
         result["cpu"]["scope"] = "One C session backend versus all Lisp server threads"
         result["lisp"]["recovery"] = list(RECOVERY_POINTS)
@@ -146,7 +199,7 @@ def main():
                 records = [measure(conns[0], server, sample, mode) for conns, server in engines]
                 for (conns, server), record in zip(engines, records, strict=True):
                     if server:
-                        verify_recovery(server, conns[0], mode, point)
+                        record["recovery_io"] = verify_recovery(server, conns[0], mode, point)
                         record["recovery"] = point
             for record in records:
                 print(json.dumps(record), flush=True)
