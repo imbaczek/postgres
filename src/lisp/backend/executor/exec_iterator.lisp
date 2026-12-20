@@ -165,7 +165,8 @@ iterator into the vacated slot and update its slot index."
 (defun make-indexed-replay-view (count fetch-entry)
   "Expose an immutable, already materialized sequence to replay readers.
 FETCH-ENTRY decodes a private (row . presence) pair at the requested
-ordinal. No producer or second in-memory index is needed."
+ordinal. Its second argument is NIL for owned results or a reader-local
+scratch cell for read-only access until the next pull."
   (let ((spool (make-compact-query-row-spool (effective-query-work-memory-bytes) t)))
     (query-row-spool-seal spool)
     (setf (query-row-spool-count spool) count)
@@ -424,7 +425,7 @@ In both modes presence is immutable. No caller may mutate a borrowed value.
 VALUES-ONLY-P omits origin and presence output and permits borrowing the row payload of a metadata spool.
 WIRE-TEXT-SLOTS is for synchronous terminal wire output. Marked fields read from
 compact records can borrow octets until the next pull from this reader.
-Borrowed rows are read-only and valid while the store is open. CANDIDATE-P may inspect, but must not retain or modify,
+Indexed :READ-ONLY rows expire on the next pull. CANDIDATE-P may inspect, but must not retain or modify,
 the borrowed row before copying it. A rejected row advances the position and
 returns NIL with PRESENT-P true, preserving its ordinal for callers tracking
 matches across replays. :COUNT-MATCH returns an empty vector without copying the row.
@@ -436,6 +437,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
          (block-reader nil) (stream-index nil)
+         (scratch (when (and (eq row-mode :read-only) (query-replay-store-fetch-entry store)) (list nil)))
          (direct-p (and (eq row-mode :read-only) (not candidate-p) (not values-only-p)
                         (replay-presence-pair-p store))))
     (check-query-replay-reader-options store bookmark-p borrow-memory-p values-only-p)
@@ -457,7 +459,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                           (cond
                             (recent (decode-recent-spool-frame spool recent))
                             ((query-replay-store-fetch-entry store)
-                             (funcall (query-replay-store-fetch-entry store) local-index))
+                             (funcall (query-replay-store-fetch-entry store) local-index scratch))
                             ((query-row-spool-pathname spool)
                              (flet ((read-row ()
                                       (cond (block-reader (funcall block-reader))

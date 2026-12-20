@@ -4156,6 +4156,59 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Partition slices over resident window sorts
+
+PostgreSQL's [spool_tuples](../backend/executor/nodeWindowAgg.c)
+checks partition equality while collecting input. For one resident
+integer sort run the [window executor](backend/executor/exec_cursor_window.lisp)
+can instead search the sorted partition keys for the next boundary.
+Each partition gets local bookmarks into the same permutation. Each
+lookup reader reuses its own decoded vectors until its next pull.
+Writable output rows keep independent values and presence vectors.
+External sorts, origin capture and unsupported layouts keep ordinary replay.
+All seven partition queries below went from 1,000 replay appends to zero.
+
+Compare with `1d8e79b2767` on CPU 9 at 64 kB, checking every result
+against C. Alternate six pairs of ten executions, then reverse server
+startup and alternate eight pairs of 24. Median paired changes follow.
+The second run used less CPU in all 56 partition batches.
+
+| Partition case | CPU change, first | CPU change, reversed | Allocation change, reversed |
+|---|---:|---:|---:|
+| Fixed LEAD | −28.45% | −26.61% | −20.41% |
+| Frame values | −16.28% | −12.69% | −13.27% |
+| LAG, SUM and RANK | −12.67% | −15.39% | −13.48% |
+| Two equal partitions | −52.44% | −52.62% | −41.44% |
+| Skewed partitions | −50.24% | −48.49% | −36.78% |
+| 334 small partitions | −18.19% | −19.67% | −18.23% |
+| LAG, LEAD and SUM | −15.39% | −14.69% | −13.03% |
+
+Without reader-local buffers, frame and mixed queries allocated
+29–44% more than the parent. The buffers also cut allocation for the
+two unpartitioned dynamic offsets by 23% on reversal. The out-of-range
+integer key still took ordinary replay and used 3.78% and 2.33% more
+CPU across the two runs with allocation within 0.05%. Varchar LAG
+moved −1.54% then +3.04%. No consistent improvement there.
+
+Fresh C comparisons used three server pairs after compiler warmup.
+Keep the original controls, dynamic offsets and four new partition
+checks separate. These supplemental results leave Suite v1 unchanged.
+
+| Case | Median CPU vs C, before → after | CPU pairs ≤3×, before → after | Final elapsed ms Lisp / C | Final Lisp bytes/query |
+|---|---:|---:|---:|---:|
+| Six original controls | 2.75× → 2.29× | 16/18 → 18/18 | 5.07 / 4.06 | 943,256 |
+| Two dynamic offsets | 2.36× → 2.11× | 6/6 → 6/6 | 4.30 / 3.59 | 569,808 |
+| Two equal partitions | 4.62× → 2.05× | 0/3 → 3/3 | 4.69 / 3.77 | 859,008 |
+| Skewed partitions | 5.18× → 2.67× | 0/3 → 3/3 | 4.83 / 3.82 | 1,039,888 |
+| 334 small partitions | 3.68× → 3.29× | 0/3 → 1/3 | 4.92 / 3.73 | 1,602,784 |
+| LAG, LEAD and SUM | 2.26× → 2.22× | 3/3 → 3/3 | 5.41 / 4.40 | 1,134,576 |
+
+CPU pairs at 2× rose from 3 to 8 of 36. All 36 RSS growth pairs
+passed 2× before and after. Absolute peak KiB in Lisp / C went from
+161,480 / 20,376 to 161,664 / 20,388. Timed Lisp GC CPU fell from
+6.89 ms on varchar LAG to zero across the run.
+Logs and scripts are in `../pg-ha-artifacts/pg-window-slices.yhoJO8`.
+
 ## Reusing a resident sort for window lookups
 
 The [window executor](backend/executor/exec_cursor_window.lisp)

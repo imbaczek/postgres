@@ -511,6 +511,60 @@
 (rove:deftest sorted-window-index-replay-check
     (unit-check-property 'sorted-window-index-replay))
 
+(cl-spec:defproperty sorted-window-partition-slices
+    ((size (range integer 140 175)))
+  (:about make-window-partition-store-reader)
+  (:trials (:normal 5))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* 65536)
+         (*query-temp-file-limit-bytes* 0)
+         (*statement-resource-usage* (make-statement-resource-usage))
+         (left (* 4 size))
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (plusp left)
+                     (let ((i (decf left)))
+                       (values (vector (mod i 2) (mod (floor i 2) 2) i) t nil nil (vector 7)))))))
+         (stage '(:partition ((:col 1 :type :int4) (:col 2 :type :int4)) :width 4))
+         (cursor (cons nil 0))
+         (source (make-window-stage-source input stage nil cursor))
+         (next (make-window-partition-store-reader source 2 :indexed-p t :lazy-p t :sorted-index cursor)))
+    (with-query-temp-files ()
+                           (unwind-protect
+                                (and
+                                 (loop for group below 4
+                                       for expected = (vector (floor group 2) (mod group 2))
+                                       always
+                                       (multiple-value-bind (store key) (funcall next)
+                                         (unwind-protect
+                                              (let* ((a (make-window-partition-reader store :mode :lookup))
+                                                     (b (make-window-partition-reader store :mode :lookup))
+                                                     (output (make-window-partition-reader store :mode :output))
+                                                     (first (sql-iterator-next a))
+                                                     (saved (copy-seq (cdr first))))
+                                                (multiple-value-bind (owned present origins toast presence) (sql-iterator-next output)
+                                                  (declare (ignore origins toast))
+                                                  (setf (svref (cdr owned) 2) -1 (svref presence 0) 99)
+                                                  (and present (query-replay-store-fetch-entry store)
+                                                       (equalp key expected) (equalp (car first) key)
+                                                       (= size (query-row-spool-count (query-replay-store-spool store)))
+                                                       (loop repeat size
+                                                             always (multiple-value-bind (item found o buffers p) (sql-iterator-next b)
+                                                                      (declare (ignore o buffers))
+                                                                      (and found (equalp p #(7)) (equalp (car item) expected)
+                                                                           (not (minusp (svref (cdr item) 2))))))
+                                                       (not (nth-value 1 (sql-iterator-next b)))
+                                                       (equalp (cdr first) saved)
+                                                       (= -1 (svref (cdr owned) 2)))))
+                                           (close-query-replay-store store))))
+                                 (null (funcall next)))
+                             (close-sql-iterator source)))))
+
+(rove:deftest sorted-window-partition-slices-check
+    (unit-check-property 'sorted-window-partition-slices))
+
 (cl-spec:defproperty mixed-window-prefix-replay
     ((peers (range integer 2 5)) (back (range integer 1 4)))
   (:about make-window-plan-iterator)

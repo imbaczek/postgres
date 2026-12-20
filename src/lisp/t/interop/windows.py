@@ -425,6 +425,18 @@ def check_resumed_relative_windows(peers, base, socket):
     expect_kinds(compare(peers, [execute(0, name)], "resident window completion"),
                  [b"D"] * 403 + [b"C", b"Z"])
     assert spill_counter(base, socket) == before
+    # Resume three rows before the boundary and cross it in a single Execute.
+    sql = ("SELECT id, lead(id, id % 17, -1) OVER w, lag(id, id % 23, -id) OVER w, "
+           "sum(id) OVER w FROM generate_series(1,800) AS rows(id) "
+           "WINDOW w AS (PARTITION BY id % 2 ORDER BY id DESC)")
+    name = b"resident_partitions"
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(397, name)],
+                         "first resident partition"), [b"1", b"2"] + [b"D"] * 397 + [b"s", b"Z"])
+    expect_kinds(compare(peers, [execute(13, name)], "cross resident partition"),
+                 [b"D"] * 13 + [b"s", b"Z"])
+    expect_kinds(compare(peers, [execute(0, name)], "finish resident partitions"),
+                 [b"D"] * 390 + [b"C", b"Z"])
+    assert spill_counter(base, socket) == before
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)

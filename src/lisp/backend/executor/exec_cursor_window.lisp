@@ -38,7 +38,9 @@ Scalar payloads survive a spill unchanged. Detach mutable values first."
 Ordinary replay must copy the entire payload for writable consumers. Here
 the CAR of each output item is read-only. The store owns these readers
 and their borrowed keys until partition close. Lookups also need source
-presence and detached mutable values for expression evaluation."
+presence and detached mutable values for expression evaluation.
+On packed integer runs, keys and lookup rows expire on this reader's
+next pull. Only output rows may escape or be modified."
   (let* ((spool (query-replay-store-spool store))
          (sealed-p (query-row-spool-sealed-p spool))
          (rows (query-replay-store-memory-rows store))
@@ -47,7 +49,9 @@ presence and detached mutable values for expression evaluation."
       (return-from make-window-partition-reader
         (make-query-replay-reader store :bookmark-p bookmark-p
                                         :copy-resident-row (if (eq mode :output) #'window-output-item #'window-lookup-item)
-                                        :row-mode (when (eq mode :lookup) :copy-slots)
+                                        :row-mode (cond ((and (not (eq mode :output))
+                                                              (query-replay-store-fetch-entry store)) :read-only)
+                                                        ((eq mode :lookup) :copy-slots))
                                         :values-only-p (eq mode :keys)
                                         :borrow-memory-p (and sealed-p (eq mode :keys)))))
     (let ((reader
@@ -228,18 +232,54 @@ The caller consumes the borrowed result vector before advancing either reader."
   "Stage decoration owns both vectors, but mutable slots can belong to the source."
   (and (scalar-replay-row-p (car item)) (scalar-replay-row-p (cdr item))))
 
-(defun adopt-window-sort-index (source index)
-  "Use the completed sort as a sealed partition for all its readers.
-Without partition keys, ordinal zero is the first row already pulled.
-Closing the sequential iterator leaves its immutable run with FETCH."
-  (let ((fetch (shiftf (car index) nil))
+(defun window-sort-partition-bounds (index start key-count)
+  "Find the end of one partition without decoding any row payload.
+The integer window run sorts on the partition prefix first. Equal keys
+are contiguous even when the remaining order key is descending."
+  (let* ((indices (compact-sort-index-indices index))
+         (run (compact-sort-index-run index))
+         (end (length indices)))
+    (assert (and (<= 0 key-count 2) (or (< key-count 2) (compact-sort-run-trailing run))))
+    (when (zerop key-count)
+      (return-from window-sort-partition-bounds (values end #())))
+    (let* ((leading (compact-sort-run-leading run))
+           (trailing (when (= key-count 2) (compact-sort-run-trailing run)))
+           (first (aref indices start))
+           (a (aref leading first))
+           (b (when trailing (aref trailing first)))
+           (next (1+ start)))
+      (flet ((same-p (ordinal)
+               (let ((i (aref indices ordinal)))
+                 (and (= a (aref leading i))
+                      (or (not trailing) (= b (aref trailing i)))))))
+        (when (and (< next end) (same-p next))
+          (incf next)
+          (loop while (< next end)
+                for mid = (ash (+ next end) -1)
+                do (if (same-p mid) (setf next (1+ mid)) (setf end mid))))
+        (values next (if trailing (vector a b) (vector a)))))))
+
+(defun adopt-window-sort-index (source cursor key-count)
+  "Hand each partition a sealed slice with local, zero-based bookmarks.
+Closing the sequential iterator leaves the immutable run with CURSOR.
+The first row pulled during sort setup is included at ordinal zero."
+  (let ((index (car cursor))
+        (start (cdr cursor))
         (envelope nil))
-    (close-sql-iterator source)
-    (make-indexed-replay-view
-     (cdr index)
-     (lambda (ordinal)
-       (setf envelope (funcall fetch ordinal envelope))
-       (cons (query-sort-item-row envelope) (query-sort-item-with-metadata-presence envelope))))))
+    (when (zerop start) (close-sql-iterator source))
+    (multiple-value-bind (end key) (window-sort-partition-bounds index start key-count)
+      (setf (cdr cursor) end)
+      (when (= end (length (compact-sort-index-indices index)))
+        (setf (car cursor) nil))
+      (values
+       (make-indexed-replay-view
+        (- end start)
+        (lambda (ordinal scratch)
+          (let ((item (compact-sort-index-item index (+ start ordinal)
+                                               (if scratch (car scratch) envelope) scratch)))
+            (if scratch (setf (car scratch) item) (setf envelope item))
+            (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
+       key))))
 
 (defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p sorted-index)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
@@ -266,8 +306,8 @@ outside the replay store. Decoration owns the row and its immutable key."
             (declare (ignore toast))
             (cond
               ((car sorted-index)
-               (assert (and present (zerop key-count) (not *datum-origin-capture*)))
-               (values (adopt-window-sort-index source sorted-index) #()))
+               (assert (and (or present (plusp (cdr sorted-index))) (not *datum-origin-capture*)))
+               (adopt-window-sort-index source sorted-index key-count))
               (present
                (let* ((key (subseq (car first) 0 key-count))
                       (producer (make-sql-iterator (lambda () (next-row key))))
@@ -798,8 +838,7 @@ and its error timing."
          (loop for entry in order for position from 1
                collect (cons (list :sort-output position) (cdr entry)))
          :resident-index-consumer (when sorted-index
-                                    (lambda (fetch count)
-                                      (setf (car sorted-index) fetch (cdr sorted-index) count)))
+                                    (lambda (index) (setf (car sorted-index) index)))
          :resident-items-consumer resident-items-consumer :window-p (null resident-items-consumer))
         decorated)))
 
@@ -1156,8 +1195,7 @@ error timing. Range offsets require separate frame validation."
                (some #'window-row-value-function-p functions)
                (and aggregates (eq (first (getf stage :frame)) :range-offset)))
            (or (and (not aggregates) (make-window-history-iterator input stage functions))
-               (let* ((index (when (and (not *datum-origin-capture*) (null (getf stage :partition)))
-                               (cons nil nil)))
+               (let* ((index (unless *datum-origin-capture* (cons nil 0)))
                       (source (make-window-stage-source input stage nil index)))
                  (make-window-buffered-frame-iterator source stage aggregates index))))
           (t (make-window-group-iterator input stage functions aggregates invalid)))))

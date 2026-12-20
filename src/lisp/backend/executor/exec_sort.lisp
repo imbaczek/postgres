@@ -750,7 +750,7 @@ advancing the count so ordinary sorting can resume with the same item."
                      (when second-key (setf (aref second-key index) (aref key 1)))
                      :accepted))
                  (unpack (index &optional envelope private-p)
-                   ;; Only the synchronous writer owns every field after a call.
+                   ;; Only synchronous writers and read-only readers retain private buffers.
                    (let* ((item (or envelope (make-query-sort-item-with-metadata 0 nil nil nil nil)))
                           (reuse (and private-p envelope))
                           (pair (if reuse (query-sort-item-row item)
@@ -769,9 +769,9 @@ advancing the count so ordinary sorting can resume with the same item."
           (make-compact-sort-run :leading first-key :trailing second-key
                                  :pack-row #'pack :unpack-row #'unpack))))))
 
-(defun read-compact-sort-run-item (run index &optional envelope)
+(defun read-compact-sort-run-item (run index &optional envelope private-p)
   (when (compact-sort-run-unpack-row run)
-    (return-from read-compact-sort-run-item (funcall (compact-sort-run-unpack-row run) index envelope)))
+    (return-from read-compact-sort-run-item (funcall (compact-sort-run-unpack-row run) index envelope private-p)))
   (multiple-value-bind (start end) (compact-sort-run-frame-bounds run index)
     (decode-query-sort-spill-item (compact-sort-run-frames run) end nil start)))
 
@@ -991,20 +991,29 @@ for a full run and fall back without evaluating input expressions again."
   (disable-compact-sort-run buffer)
   nil)
 
+(defstruct (compact-sort-index (:constructor make-compact-sort-index (run indices)))
+  "The immutable permutation of a single resident sort run."
+  (run nil :read-only t) (indices nil :read-only t))
+
+(defun compact-sort-index-item (index ordinal &optional scratch private-p)
+  "Reuse the envelope and, for private scratch only, its row buffers."
+  (read-compact-sort-run-item (compact-sort-index-run index)
+                              (aref (compact-sort-index-indices index) ordinal) scratch private-p))
+
 (defun make-compact-sort-run-reader (run order)
-  "Return a sequential reader and independent access by sorted ordinal.
-Indexed reads can reuse a caller's envelope but own all decoded fields."
-  (let ((indices (compact-sort-run-permutation run order))
-        (envelope nil)
-        (position 0))
+  "Share the immutable permutation with independent readers."
+  (let* ((indices (compact-sort-run-permutation run order))
+         (index (make-compact-sort-index run indices))
+         (envelope nil)
+         (position 0))
     (values
      (make-sql-iterator
       (lambda ()
         (when (< position (length indices))
-          (let ((index (aref indices (prog1 position (incf position)))))
-            (values (setf envelope (read-compact-sort-run-item run index envelope)) t)))))
-     (lambda (ordinal &optional scratch)
-       (read-compact-sort-run-item run (aref indices ordinal) scratch)))))
+          (setf envelope (compact-sort-index-item index position envelope))
+          (incf position)
+          (values envelope t))))
+     index)))
 
 (defun copy-sort-run-into-arena (items arena)
   ;; Batch allocations to avoid switching arenas for each item.
@@ -1074,11 +1083,11 @@ that would need another pass must first write the remaining rows."
     (when compact
       (if (query-sort-run-buffer-runs buffer)
           (flush-compact-sort-run buffer)
-          (multiple-value-bind (reader fetch) (make-compact-sort-run-reader compact order)
+          (multiple-value-bind (reader index) (make-compact-sort-run-reader compact order)
             (setf (query-sort-run-buffer-compact-run buffer) nil
                   (query-sort-run-buffer-compact-key-slots buffer) nil
                   (query-sort-run-buffer-spill-buffer buffer) nil)
-            (return-from finish-query-sort-run-buffer (values reader :in-memory nil fetch (compact-sort-run-count compact)))))
+            (return-from finish-query-sort-run-buffer (values reader :in-memory nil index))))
       (setf (query-sort-run-buffer-compact-run buffer) nil
             (query-sort-run-buffer-compact-key-slots buffer) nil))
     (cond

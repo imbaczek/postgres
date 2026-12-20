@@ -3078,7 +3078,7 @@ RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
 when a full sort fits in memory. Keep the keys and list structure intact
 and advance the second cursor only after the primary reader passes each row.
-RESIDENT-INDEX-CONSUMER receives a private-item accessor and count for a
+RESIDENT-INDEX-CONSUMER receives the sorted permutation and backing data for a
 single resident compact run. Its ordinal space precedes filtering.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
 The reader retains its runs until close. If there is no enclosing temporary
@@ -3111,7 +3111,7 @@ owner, the iterator creates one and closes it after the reader and input."
                               (values (make-query-sort-item-with-metadata
                                        0 #() row (datum-origins-for-spill origins) presence)
                                       t))))))
-                 (multiple-value-bind (sorted method items fetch count)
+                 (multiple-value-bind (sorted method items index)
                      (call-with-query-sort-arena
                       (lambda (arena)
                         (prepare-select-sort (or hash-input input) order arena limit
@@ -3119,8 +3119,8 @@ owner, the iterator creates one and closes it after the reader and input."
                                              (lambda (iterator) (setf reader iterator))
                                              (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source)))
                    (setf reader sorted)
-                   (when (and fetch resident-index-consumer)
-                     (funcall resident-index-consumer fetch count))
+                   (when (and index resident-index-consumer)
+                     (funcall resident-index-consumer index))
                    (when (and items resident-items-consumer (eq method :in-memory))
                      (funcall resident-items-consumer items))
                    (when metadata
