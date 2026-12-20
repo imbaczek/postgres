@@ -610,6 +610,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   over resident replay and estimate bare column `<>` filters. Computed
   equality fell from 13.24× to 1.02× C. Both unequal counts used
   90–92% less CPU. All 45 P05.join and 39 supplemental pairs met 3×.
+- [x] [Reuse computed inputs in moving aggregates](BENCHMARKING-joins.md#computed-inputs-in-moving-window-aggregates).
+  All five computed CPU medians fell from 10.76–16.68× C to 2.02–2.20×.
+  Keep the original five controls. In reverse order, plain SUM/COUNT
+  incurred GC on all three fresh servers and reached 4.17× median.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need multi-column offsets,

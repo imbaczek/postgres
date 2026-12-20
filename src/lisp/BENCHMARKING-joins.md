@@ -2,6 +2,59 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Computed inputs in moving window aggregates
+
+The [window executor](backend/executor/exec_cursor_window.lisp) used to
+replay each moving frame if any aggregate argument was computed. It now
+uses the existing integer expression binder to check whether the argument
+can be evaluated again on a row leaving the frame. As in PostgreSQL's
+[`advance_windowaggregate_base`](../backend/executor/nodeWindowAgg.c),
+FILTER runs before the argument on both boundaries. This covers integer
+SUM and AVG and supported COUNT expressions. Ordered aggregates, volatile
+arguments and expressions the binder cannot handle retain general replay.
+The [cost model](backend/executor/exec_plan_cost.lisp) uses the same check.
+
+Use the 1,000-row [moving average fixture](#moving-integer-averages)
+with RANGE from 100 preceding through the current row. On CPU 10,
+alternate `520a959ab23` and the candidate around C for six blocks per
+case, each measuring three queries after warmup. Every row matched C.
+All 30 computed blocks used less CPU. Median paired changes follow.
+
+| Input | CPU | Elapsed | Allocation | Median CPU / C before → after |
+|---|---:|---:|---:|---:|
+| Filtered AVG(v + k) | −80.56% | −57.14% | −22.09% | 10.756× → 2.099× |
+| Bigint SUM(b × 2) | −83.50% | −58.85% | −26.43% | 12.493× → 2.016× |
+| Filtered smallint arithmetic, SUM and COUNT | −87.44% | −69.24% | −24.92% | 16.680× → 2.203× |
+| SUM of CASE | −82.75% | −55.63% | −22.38% | 13.053× → 2.136× |
+| COUNT(v − k) | −81.38% | −53.62% | −18.65% | 11.218× → 2.105× |
+
+The five original controls passed 28/30 CPU pairs at 3× on both builds.
+Median changes ranged from −8.55% for int2 to +6.41% for int8. Including
+computed inputs, 3× CPU passes rose from 28/60 to 55/60 and 2× passes
+from 8/60 to 15/60. Four of five candidate misses recorded GC CPU.
+Lisp GC totaled 11.01 ms before and 12.80 ms after. All RSS growth
+pairs met 2×. Maximum absolute peak / growth above ready in KiB was
+162,976 / 3,200 before, 162,456 / 3,316 after and 17,572 / 3,252 for C.
+
+Three fresh server pairs in reverse query order passed 23/30 CPU pairs
+at 3× and 30/30 RSS growth pairs at 2×. All five computed medians
+passed 3× (2.29–2.53×). The second server missed four computed cases
+without measured GC. The original SUM/COUNT control missed on all
+three servers at 4.17× median, with 2.40–2.56 ms GC CPU per block.
+Maximum peak / growth was 160,952 / 1,676 KiB Lisp and 17,776 / 3,380 C.
+
+The separate P06 control kept all eight medians below 2×. CPU pairs
+went from 24/24 to 23/24 at 3× and 24/24 to 22/24 at 2×.
+Range EXPLAIN took 144.49 ms against 42.62 ms once (3.39×).
+It has no window node. All 24 RSS growth pairs passed 2× on both
+builds. Suite v1 is unchanged.
+
+The [window differential](t/interop/windows.py) passed 342 cases.
+Tracing the overlapping frame confirmed that two filtered peers leave
+through the inverse reader for each of int2, int4 and int8. The archive
+`../pg-ha-artifacts/pg-moving-input.0VhJM5` contains the trace, benchmark
+scripts, raw records and test logs.
+
 ## Counting duplicate and unequal integer keys
 
 The [range counter](backend/executor/exec_cursor.lisp) can now count

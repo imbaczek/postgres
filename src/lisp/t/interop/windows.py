@@ -298,7 +298,6 @@ CASES += [
 ]
 
 for datatype, high in (("int2", 32767), ("int4", 2147483647), ("int8", 9223372036854775807)):
-    # Keep the input a column so that moving frames can use inverse transitions.
     # The first peer total exceeds the input width, including for bigint.
     source = (f"(VALUES (1,1,{high}::{datatype}),(2,1,{high}::{datatype}),"
               f"(3,2,NULL::{datatype}),(4,4,(-7)::{datatype}),(5,5,2::{datatype}),"
@@ -306,6 +305,12 @@ for datatype, high in (("int2", 32767), ("int4", 2147483647), ("int8", 922337203
     for frame in ("1 PRECEDING AND CURRENT ROW", "1 FOLLOWING AND 2 FOLLOWING"):
         CASES.append(f"SELECT id,avg(v) OVER w,avg(v) FILTER (WHERE id > 2) OVER w,"
                      f"sum(v) OVER w,count(v) OVER w FROM {source} "
+                     f"WINDOW w AS (ORDER BY k RANGE BETWEEN {frame}) ORDER BY id")
+        # At key 3 the frame retains key 2 while removing both key-1 peers.
+        # FILTER must also protect outgoing rows from overflowing v + 1.
+        overlapping = source.replace("(4,4,", "(4,3,")
+        CASES.append(f"SELECT id,avg(v + 1) FILTER (WHERE id > 2) OVER w,"
+                     f"sum(coalesce(v - 1,-1)) OVER w,count(v * 1) OVER w FROM {overlapping} "
                      f"WINDOW w AS (ORDER BY k RANGE BETWEEN {frame}) ORDER BY id")
 
 for mode in ("ROWS", "RANGE"):
@@ -635,9 +640,13 @@ def check_window_costs(peers):
     reference, native = [costs(peer, "lead(v, 300) OVER (ORDER BY k)") for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
     assert abs((native[1] - native[0]) - (reference[1] - reference[0]) * 700 / 900) <= 0.02, (reference, native)
-    moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
-    reference, native = [costs(peer, moving) for peer in peers]
-    assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
+    for call in ("avg(v) FILTER (WHERE k > 1)", "avg(v + k) FILTER (WHERE k > 1)",
+                 "sum(v * 2)", "count(v - k)"):
+        moving = call + " OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
+        reference, native = [costs(peer, moving) for peer in peers]
+        assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
+    node = window_node(peers[1], "sum(win_add(v)) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)")
+    assert "Total Cost" not in node, node
     for expression in ("lead(v, k + v) OVER ()", "lead(v, v % 17) OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node

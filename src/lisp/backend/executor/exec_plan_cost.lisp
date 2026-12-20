@@ -444,7 +444,7 @@ Count retained operators even if C would fold constant operands. Return
 NIL for unpriced expressions or a moving frame requiring aggregate replay."
   (unless (or (not (window-aggregate-descriptor-p function))
               (if moving-offset-p
-                  (invertible-window-range-aggregate-p function)
+                  (bind-moving-aggregate-value function)
                   (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
     (return-from window-function-cost-units nil))
   ;; Two finite pg_proc costs can exceed the single-float range.

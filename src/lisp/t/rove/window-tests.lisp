@@ -23,9 +23,25 @@
                (setf rank next-rank dense next-dense))
           always (and (= rank start) (= dense groups)))))
 
+(cl-spec:defproperty moving-input-evaluates-only-selected-rows
+    ((amount (range integer -1000000 1000000)) (divisor (range integer -4 4)))
+  (:about bind-moving-aggregate-input)
+  (:trials (:normal 64))
+  (let* ((input '(:binop "/" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4))
+         (filter '(:binop "<>" (:col 2 :type :int4) (:const 0 :type :int4) :type :bool)))
+    (loop for kind in '(:sum :avg :count-expr)
+          for reader = (bind-moving-aggregate-input
+                        (list :kind kind :input input :aggregate-filter filter))
+          always (and reader
+                      (eq +null+ (funcall reader (vector amount 0)))
+                      (eq +null+ (funcall reader (vector amount +null+)))
+                      (eq +null+ (funcall reader (vector +null+ 1)))
+                      (or (zerop divisor)
+                          (= (truncate amount divisor) (funcall reader (vector amount divisor))))))))
+
 (rove:deftest moving-average-requires-replayable-integer-input
     (flet ((admitted (input &optional filter)
-             (invertible-window-range-aggregate-p
+             (bind-moving-aggregate-value
               (list :kind :avg :input input :type :numeric :aggregate-filter filter))))
       (dolist (type '(:int2 :int4 :int8))
         (rove:ok (admitted (list :col 1 :type type))))
@@ -35,21 +51,22 @@
       (rove:ok (not (admitted '(:col 1 :type :int4) '(:func "random" nil :type :float8))))))
 
 (rove:deftest moving-aggregate-input-preserves-filter-and-null-semantics
-    (let* ((comparison '(:binop ">" (:col 1 :type :int4) (:const 0 :type :int4) :type :bool))
-           (column (bind-moving-aggregate-input
-                    (list :kind :avg :input '(:col 2 :type :int4) :aggregate-filter comparison)))
-           (star (bind-moving-aggregate-input
-                  '(:kind :count :aggregate-filter (:col 1 :type :bool))))
-           (constant (bind-moving-aggregate-input '(:kind :count-expr :input (:const nil :type :bool)))))
-      ;; A rejected row never needs the second column.
-      (rove:ok (eq +null+ (funcall column (vector +null+))))
-      (rove:ok (eq +null+ (funcall column #(0))))
-      (rove:ok (= 9 (funcall column #(1 9))))
-      (rove:ok (eq +null+ (funcall column (vector 1 +null+))))
-      (rove:ok (eq t (funcall star #(t))))
-      (rove:ok (eq +null+ (funcall star #(nil))))
-      (rove:ok (eq +null+ (funcall star (vector +null+))))
-      (rove:ok (null (funcall constant #())))))
+    (unit-check-property 'moving-input-evaluates-only-selected-rows)
+  (let* ((comparison '(:binop ">" (:col 1 :type :int4) (:const 0 :type :int4) :type :bool))
+         (column (bind-moving-aggregate-input
+                  (list :kind :avg :input '(:col 2 :type :int4) :aggregate-filter comparison)))
+         (star (bind-moving-aggregate-input
+                '(:kind :count :aggregate-filter (:col 1 :type :bool))))
+         (constant (bind-moving-aggregate-input '(:kind :count-expr :input (:const nil :type :bool)))))
+    ;; A rejected row never needs the second column.
+    (rove:ok (eq +null+ (funcall column (vector +null+))))
+    (rove:ok (eq +null+ (funcall column #(0))))
+    (rove:ok (= 9 (funcall column #(1 9))))
+    (rove:ok (eq +null+ (funcall column (vector 1 +null+))))
+    (rove:ok (eq t (funcall star #(t))))
+    (rove:ok (eq +null+ (funcall star #(nil))))
+    (rove:ok (eq +null+ (funcall star (vector +null+))))
+    (rove:ok (null (funcall constant #())))))
 
 (rove:deftest moving-window-small-integer-sum-checks-each-input
     (flet ((transition (start type direction &rest input)

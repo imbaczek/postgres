@@ -100,16 +100,22 @@ values-only reader also rules out expressions that need source presence."
                                       :is-null :is-bool))))
         filter)))
 
-(defun invertible-window-range-aggregate-p (descriptor)
-  "Recognize exact inverse transitions whose input can be reread without side effects."
+(defun bind-moving-aggregate-value (descriptor)
+  "Return a values-only argument reader when inverse transitions are safe.
+The window expression binder admits only replayable computations. COUNT
+also accepts any direct column or constant because it only tests for NULL."
   (let ((input (getf descriptor :input)))
-    (and (not (getf descriptor :aggregate-sort))
-         (window-filter-replayable-p (getf descriptor :aggregate-filter))
-         (case (getf descriptor :kind)
-           (:count t)
-           (:count-expr (member (first input) '(:col :const)))
-           ((:sum :avg) (and (member (first input) '(:col :const))
-                             (member (expr-type input) '(:int2 :int4 :int8))))))))
+    (when (and (not (getf descriptor :aggregate-sort))
+               (window-filter-replayable-p (getf descriptor :aggregate-filter)))
+      (case (getf descriptor :kind)
+        (:count (constantly t))
+        (:count-expr
+         (if (member (first input) '(:col :const))
+             (make-simple-routine-expression-evaluator input :row)
+             (bind-integer-aggregate-expression input t)))
+        ((:sum :avg)
+         (when (member (expr-type input) '(:int2 :int4 :int8))
+           (bind-integer-aggregate-expression input t)))))))
 
 (declaim (inline adjust-window-integer-sum))
 
@@ -121,17 +127,14 @@ values-only reader also rules out expressions that need source presence."
           (t (ereport "22003" "bigint out of range")))))
 
 (defun bind-moving-aggregate-input (descriptor)
-  "Prepare a replayable input for both entering and leaving rows.
-Like advance_windowaggregate, reject a filtered row before reading the
-argument. COUNT(*) supplies a non-null value without reading a column."
-  (let* ((input (getf descriptor :input))
-         (read-value (if input (make-simple-routine-expression-evaluator input :row)
-                         (constantly t)))
-         (filter (getf descriptor :aggregate-filter))
-         (test (and filter (or (bind-integer-row-comparison filter)
-                               (lambda (row) (aggregate-filter-passes-p filter row))))))
-    (if test
-        (lambda (row) (if (funcall test row) (funcall read-value row) +null+))
+  "Like advance_windowaggregate, apply FILTER before evaluating the argument.
+Return NIL if an entering or leaving row would need general frame replay."
+  (let ((read-value (bind-moving-aggregate-value descriptor))
+        (filter (getf descriptor :aggregate-filter)))
+    (if (and read-value filter)
+        (let ((test (or (bind-integer-row-comparison filter)
+                        (lambda (row) (aggregate-filter-passes-p filter row)))))
+          (lambda (row) (if (funcall test row) (funcall read-value row) +null+)))
         read-value)))
 
 (defun adjust-integer-window-frame (reader rows input-readers accumulator-types counts totals direction)
@@ -148,15 +151,14 @@ argument. COUNT(*) supplies a non-null value without reading a column."
                    (setf (aref totals slot)
                          (adjust-window-integer-sum (aref totals slot) value accumulator-type direction)))))))
 
-(defun make-invertible-window-range-aggregator (store aggregates)
+(defun make-invertible-window-range-aggregator (store aggregates input-readers)
   "Maintain COUNT, integer SUM and integer AVG with one forward reader per boundary.
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
       (make-window-partition-reader store :bookmark-p t)
     (multiple-value-bind (leaving leave-position)
         (make-window-partition-reader store :bookmark-p t)
-      (let* ((input-readers (map 'simple-vector #'bind-moving-aggregate-input aggregates))
-             (accumulator-types (map 'simple-vector (lambda (item)
+      (let* ((accumulator-types (map 'simple-vector (lambda (item)
                                                       ;; AVG returns numeric even with a checked int8 accumulator.
                                                       (case (getf item :kind)
                                                         (:sum (getf item :type))
@@ -202,10 +204,11 @@ The caller consumes the borrowed result vector before advancing either reader."
       (return-from make-window-frame-aggregator
         (lambda (head tail)
           (fill results (max 0 (- tail (car head))))))))
-  (when (and moving-head-p
-             (every #'invertible-window-range-aggregate-p aggregates))
-    (return-from make-window-frame-aggregator
-      (make-invertible-window-range-aggregator store aggregates)))
+  (when moving-head-p
+    (let ((readers (map 'simple-vector #'bind-moving-aggregate-input aggregates)))
+      (when (every #'identity readers)
+        (return-from make-window-frame-aggregator
+          (make-invertible-window-range-aggregator store aggregates readers)))))
   (multiple-value-bind (reader position)
       (make-window-partition-reader store :bookmark-p t :mode :lookup)
     (let ((head nil) (next 0)
