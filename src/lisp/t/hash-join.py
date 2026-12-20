@@ -853,8 +853,11 @@ def verify_computed_comparisons(connection, reference, keyed):
 
     for kind, base, terms in (
         ("Hash Join", keyed, ("l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
-                              "l.id + 1 < r.id AND r.id - 2 <= l.id")),
-        ("Nested Loop", keyed.replace("l.k = r.k", "l.id < r.id"), ("l.id * 2 < r.id + 1",)),
+                               "l.id + 1 < r.id AND r.id - 2 <= l.id",
+                               "(l.id < r.id OR l.id > r.id + 1)",
+                               "(l.id < r.id OR (l.id >= r.id AND r.id + 2 > l.id))")),
+        ("Nested Loop", keyed.replace("l.k = r.k", "l.id < r.id"),
+         ("l.id * 2 < r.id + 1", "(l.id < r.id OR r.id + 1 < l.id)")),
     ):
         for term in (None, *terms):
             sql = base
@@ -864,6 +867,7 @@ def verify_computed_comparisons(connection, reference, keyed):
             actual = next(n for n in nodes if n["Node Type"] == kind)
             expected = json.loads(reference.query(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
+            assert expected["Node Type"] == kind, (sql, expected)
             for field in ("Plan Rows", "Actual Rows"):
                 assert actual[field] == expected[field], (sql, field, actual, expected)
             difference = actual["Total Cost"] - expected["Total Cost"]

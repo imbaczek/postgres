@@ -339,10 +339,8 @@ term because no other predicate bounds its candidates."
          (terms (where-conjuncts (if keys (getf join :hash-residual qual) qual)))
          (pairs (when keys (planner-equality-key-pairs join keys))) (factor 1.0d0) (units 0))
     (dolist (term terms)
-      (let ((cost (join-inequality-cost-units join term))
-            (routine (explain-routine-qual-selectivity term)))
-        (cond (cost (incf units cost) (setf factor (/ factor 3)))
-              (routine (setf factor (* factor routine)))
+      (multiple-value-bind (fraction cost) (explain-boolean-qual-estimates term join)
+        (cond (fraction (incf units cost) (setf factor (* factor fraction)))
               ((and (eq (first term) :bool) (eq (second term) t)))
               ((not keys)
                (let ((pair (equality-join-key-offsets join term #'common-hash-join-key-type)))
@@ -436,26 +434,36 @@ term because no other predicate bounds its candidates."
         (if cost (values rows startup (+ total (* rows cost))) rows))
       (values rows startup total)))
 
-(defun explain-routine-qual-selectivity (qual)
-  "Estimate Boolean trees whose leaves are stored routine calls."
+(defun explain-boolean-qual-estimates (qual &optional join)
+  "Return selectivity and operator count for a fully recognized Boolean tree.
+Without JOIN only stored routines qualify. Their calls are charged separately.
+Combine OR branches as in clauselist_selectivity_or, charging both branches
+as cost_qual_eval does even when execution can short-circuit."
   (case (first qual)
-    (:func (when (getf (cdddr qual) :routine-oid) (/ 1.0d0 3)))
-    (:not (let ((child (explain-routine-qual-selectivity (second qual))))
-            (when child (- 1.0d0 child))))
+    (:func (when (getf (cdddr qual) :routine-oid) (values (/ 1.0d0 3) 0)))
+    (:binop
+     (let ((units (and join (join-inequality-cost-units join qual))))
+       (when units (values (/ 1.0d0 3) units))))
+    (:not
+     ;; C can push NOT into a comparison and estimate its negator instead.
+     (let ((child (explain-boolean-qual-estimates (second qual))))
+       (when child (values (- 1.0d0 child) 0))))
     ((:and :or)
-     (let ((left (explain-routine-qual-selectivity (second qual)))
-           (right (explain-routine-qual-selectivity (third qual))))
-       (when (and left right)
-         (if (eq (first qual) :and)
-             (* left right)
-             (- (+ left right) (* left right))))))))
+     (multiple-value-bind (left left-units) (explain-boolean-qual-estimates (second qual) join)
+       (when left
+         (multiple-value-bind (right right-units) (explain-boolean-qual-estimates (third qual) join)
+           (when right
+             (values (if (eq (first qual) :and)
+                         (* left right)
+                         (- (+ left right) (* left right)))
+                     (+ left-units right-units)))))))))
 
 (defun planner-filter-selectivity-with-routines (table conjuncts)
   "Combine column statistics with the default estimates for routine predicates."
   (let ((routine-selectivity 1.0d0)
         (column-quals nil))
     (dolist (qual conjuncts)
-      (let ((factor (explain-routine-qual-selectivity qual)))
+      (let ((factor (explain-boolean-qual-estimates qual)))
         (if factor
             (setf routine-selectivity (* routine-selectivity factor))
             (push qual column-quals))))
@@ -469,7 +477,7 @@ term because no other predicate bounds its candidates."
                         conjuncts))
          (routine-cost (explain-stored-scalar-cost uncovered)))
     (when routine-cost
-      (- routine-cost (planner-filter-cpu-cost 1 (count-if #'explain-routine-qual-selectivity uncovered))))))
+      (- routine-cost (planner-filter-cpu-cost 1 (count-if #'explain-boolean-qual-estimates uncovered))))))
 
 (defun explain-scan-filter-estimates (node rows startup total relations)
   "Estimate the separate filter on a base scan and charge its CPU cost."
@@ -506,7 +514,7 @@ term because no other predicate bounds its candidates."
     (if (member (first child) '(:seq-scan :index-scan))
         (explain-scan-filter-estimates node rows startup total relations)
         (when rows
-          (let ((selectivity (explain-routine-qual-selectivity qual)))
+          (let ((selectivity (explain-boolean-qual-estimates qual)))
             (when selectivity
               (let ((output-rows (max 1 (round (* rows selectivity))))
                     (cost (explain-stored-scalar-cost (list qual))))

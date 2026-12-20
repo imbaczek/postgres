@@ -295,17 +295,9 @@ INTEGER-ONLY-P requires the batch integer qualification proof for EXPRESSION."
          (lambda (values) (sql-3val-not (funcall evaluate values))))))
     (:in (prepared-row-membership expression))
     ((:and :or)
-     (let ((left (prepared-row-qualification (second expression) integer-only-p))
-           (right (prepared-row-qualification (third expression) integer-only-p)))
-       (when (and left right)
-         (if (eq (first expression) :and)
-             (lambda (values)
-               (let ((value (funcall left values)))
-                 (when value (sql-3val-and value (funcall right values)))))
-             (lambda (values)
-               (let ((value (funcall left values)))
-                 (if (eq value t) t
-                     (sql-3val-or value (funcall right values)))))))))))
+     (bind-row-boolean-operation (first expression)
+                                 (prepared-row-qualification (second expression) integer-only-p)
+                                 (prepared-row-qualification (third expression) integer-only-p)))))
 
 (defun validate-merge-when-clauses (arms)
   "Reject arms after an unconditional arm of the same match kind."

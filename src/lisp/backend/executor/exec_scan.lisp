@@ -126,11 +126,23 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
      (or right-origins (make-array (length right) :initial-element nil))
      offset)))
 
+(defun bind-row-boolean-operation (operator left right)
+  "Compose two row predicates, preserving SQL UNKNOWN and evaluation order.
+A missing evaluator on either side declines the entire optimization."
+  (when (and left right)
+    (ecase operator
+      (:and (lambda (row)
+              (let ((value (funcall left row)))
+                (when value (sql-3val-and value (funcall right row))))))
+      (:or (lambda (row)
+             (let ((value (funcall left row)))
+               (if (eq value t) t (sql-3val-or value (funcall right row)))))))))
+
 (defun integer-row-comparison-p (expression)
   "Recognize integer comparison trees safe to evaluate on a borrowed join row."
   (case (and (consp expression) (first expression))
-    (:and (and (integer-row-comparison-p (second expression))
-               (integer-row-comparison-p (third expression))))
+    ((:and :or) (and (integer-row-comparison-p (second expression))
+                     (integer-row-comparison-p (third expression))))
     (:binop (and (eq (expr-type expression) :bool)
                  (simple-routine-expression-p expression t t)))))
 
@@ -138,14 +150,13 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
   "Bind the checked comparisons once. Preserve SQL UNKNOWN until the final test."
   (when (integer-row-comparison-p expression)
     (labels ((bind-term (term)
-               (if (eq (first term) :and)
-                   (let ((left (bind-term (second term))) (right (bind-term (third term))))
-                     (lambda (row)
-                       (let ((value (funcall left row)))
-                         (when value (sql-3val-and value (funcall right row))))))
-                   (make-simple-routine-expression-evaluator term :row))))
+               (if (eq (first term) :binop)
+                   (make-simple-routine-expression-evaluator term :row)
+                   (bind-row-boolean-operation (first term)
+                                               (bind-term (second term))
+                                               (bind-term (third term))))))
       (let ((evaluate (bind-term expression)))
-        (lambda (row) (true-p (funcall evaluate row)))))))
+        (when evaluate (lambda (row) (true-p (funcall evaluate row))))))))
 
 (defun bind-select-join-pair (join &optional reuse-row-p)
   "Bind the row layout and qualification once per nested or lateral join.

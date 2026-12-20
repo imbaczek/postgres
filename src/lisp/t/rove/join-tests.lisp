@@ -936,6 +936,30 @@
            (null (cost (1+ right) (+ left right)))
            (null (cost 1 (1+ (+ left right))))))))
 
+(rove:deftest join-disjunction-needs-two-estimable-branches
+    (let ((join '(:left-width 1 :right-width 1))
+          (comparison '(:binop "<" (:col 1) (:col 2)))
+          (routine '(:func "predicate" nil :routine-oid 42)))
+      (let ((mixed (list :or comparison routine)))
+        (multiple-value-bind (fraction units) (explain-boolean-qual-estimates mixed join)
+          (rove:ok (< (abs (- fraction (/ 5.0d0 9))) 1.0d-12))
+          (rove:ok (eql units 1)))
+        (rove:ok (null (explain-boolean-qual-estimates mixed))))
+      (dolist (term (list '(:binop "<" (:col 1) (:const 7)) (list :not comparison)))
+        (rove:ok (null (explain-boolean-qual-estimates (list :or comparison term) join)))
+        (rove:ok (null (explain-boolean-qual-estimates (list :or term comparison) join))))))
+
+(rove:deftest join-disjunction-keeps-unknown-and-skips-unreachable-errors
+    (let ((test (bind-integer-row-comparison
+                 '(:or (:binop "<" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool)
+                   (:binop ">" (:binop "+" (:col 3 :type :int4) (:const 1 :type :int4) :type :int4)
+                    (:const 0 :type :int4) :type :bool) :type :bool))))
+      (rove:ok (funcall test (vector 1 2 +int4-max+)))
+      (rove:ok (funcall test (vector +null+ 2 0)))
+      (rove:ok (null (funcall test (vector +null+ 2 -1))))
+      (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
+                 (pg-error (condition) (equal (pg-error-sqlstate condition) "22003"))))))
+
 (rove:deftest join-comparisons-preserve-unknown-and-short-circuit
     (unit-check-property 'comparison-cost-follows-reordered-inputs)
   (let ((test (bind-integer-row-comparison

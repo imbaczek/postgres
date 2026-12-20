@@ -492,6 +492,35 @@ index lock contention, physical replay and shutdown also passed.
 The local archive is `../pg-ha-artifacts/pg-simple-terminal.7gP9td`.
 These targeted runs leave the Suite v1 qualification score unchanged.
 
+### P08 prepared read attribution
+
+At `aa30e8b278a`, five batches of 3,000 depth-32 hits per key on CPU 6
+showed the following median timestamp-counter ticks per lookup.
+The instrumented scopes overlap and include wrapper overhead.
+
+| Scope | UUID | int4 |
+|---|---:|---:|
+| All three extended frames | 53,780 | 48,285 |
+| Bind | 15,433 | 12,986 |
+| Create query owner | 907 | 874 |
+| Execute | 20,785 | 18,393 |
+| Terminal index probe including output and leases | 18,930 | 16,247 |
+| Raw CLOG read | 1,796 | 2,022 |
+| Close query owner | 1,055 | 977 |
+
+Each hit read one raw CLOG byte. Inspired by C's
+[TransactionLogFetch](../backend/access/transam/transam.c), a disposable
+single-client REPL experiment extended the terminal visibility cache
+across frames on an unchanged table. The five prepared key types
+used three pairs per hit and miss at each depth. CPU fell in 16/30
+serial and 19/30 pipeline pairs. Median CPU changes were −0.22% and
+−2.31%, elapsed +0.09% and −0.45%. Median allocation changed by
+0.03% or less at each depth.
+The shared process peaked at 250,260 KiB. Discarded the experiment.
+Neither longer cache lifetime nor pooling query owners looks promising
+for a large CPU gain. Profiles and samples are in
+`../pg-ha-artifacts/pg-bind-profile.2GABZa`.
+
 ### P01 heap placement during mixed updates
 
 At `33eb6f05728` the [message diagnostic](t/mixed-reference.py) changes

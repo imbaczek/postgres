@@ -2,6 +2,66 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Disjunctions in join filters
+
+On the existing 240 × 240 analyzed integer fixture in
+[hash-join.py](t/hash-join.py), the hash join ignored an OR filter in
+its estimate. It predicted 7,200 rows against 4,000 in C and 3,200
+actual. The reordered nested loop sent all 57,600 pairs to a separate
+filter. C estimated 32,000 rows and returned 25,600 at the join.
+
+The planner now combines recognized comparison and routine branches
+using [clauselist_selectivity_or](../backend/optimizer/path/clausesel.c)
+and charges both sides. A one-sided restriction or unrecognized branch
+declines the estimate. The executor binds integer OR trees at the join
+and shares the short-circuit logic with DML. The C differential checks
+join kind, estimated and actual rows, and incremental cost within 0.02.
+
+For diagnosis, count the same results 12 times per sample at 64kB.
+On CPU 10 alternate the functions from `aa30e8b278a` with the compiled
+version after one warmup per arm. All 18 comparisons saved CPU.
+The shared process peaked at 167,832 KiB. GC CPU totaled 35.02 ms
+before and 23.05 ms after.
+
+| Filter | Count | Median paired CPU | Elapsed | Allocation | Median bytes before → after |
+|---|---:|---:|---:|---:|---:|
+| Key and OR | 3,200 | −72.28% | −67.44% | −82.84% | 4,970,744 → 855,608 |
+| Key and OR containing AND | 6,400 | −76.26% | −71.46% | −82.70% | 5,019,328 → 869,320 |
+| Unkeyed OR | 25,600 | −66.04% | −65.05% | −36.68% | 90,360,120 → 57,211,856 |
+
+Separate C comparisons used three pairs per filter. The first script
+took RSS after setup. The corrected script captured each server at
+ready before creating tables. Both are archived. The latter gave
+the following results, with times in ms for Lisp / C.
+
+| Filter | CPU | Elapsed | CPU median / worst | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Key and OR | 9.41 / 4.56 | 12.04 / 6.98 | 2.101× / 2.206× | 0.155× | 160,392 / 18,312 |
+| Key and OR containing AND | 10.38 / 5.47 | 12.71 / 7.78 | 1.921× / 1.988× | 0.482× | 161,672 / 18,316 |
+| Unkeyed OR | 96.10 / 20.39 | 99.03 / 23.05 | 4.740× / 4.796× | 0.483× | 161,672 / 18,312 |
+
+The unkeyed loop missed all three CPU pairs and spent 1.13–3.48 ms
+in GC per sample. Both hash cases passed all six CPU pairs at 3× with zero GC.
+All nine RSS growth pairs were within 2×.
+
+The independent [join diagnostics](t/join-reference.py) passed 38/39
+CPU and 39/39 RSS growth at 3×, 28 and 39 at 2×. The 64kB loops hash
+control reached 3.115× once (1.078 / 0.346 ms), with median 2.169×
+and identical allocation each time. It uses no OR. Absolute peaks
+were 189,888 / 101,448 KiB.
+
+Frozen P05.join passed 45/45 CPU and 42/45 RSS growth at 3×, 26 and
+42 at 2×. Formatting rewrote a Lisp source during the control run.
+All three text_join samples shared a 335,316 KiB peak already reached
+before timing, giving 24.703× RSS growth. C peaked at 28,184 KiB
+across controls. A separate warm text_join check passed 3/3 at 2×
+on both metrics, with peaks of 160,488 / 18,812 KiB. The original
+counts stand. These diagnostics leave Suite v1 unchanged.
+
+Strict compilation, 2,498 Rove tests, 1,177 legacy checks, the C
+join differential and DML regressions passed. The local archive
+is `../pg-ha-artifacts/pg-bind-profile.2GABZa`.
+
 ## Private index rescans after join reordering
 
 In the P05.loops parameterized control, 36.2% of allocation samples

@@ -488,6 +488,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation 38–45%. All nine control pairs and 24 default
   pairs passed 3× CPU and 2× RSS growth. Numeric reached 2.393× median
   with no GC during the measured control batches.
+- [x] Estimate [disjunctions in join filters](BENCHMARKING-joins.md#disjunctions-in-join-filters)
+  across both inputs. Integer OR filters now execute at the join,
+  saving 66–76% CPU on the differential fixture. Both keyed cases
+  passed 3×. The unkeyed loop still took 4.740× C at 64kB.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent
