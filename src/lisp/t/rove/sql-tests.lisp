@@ -2404,6 +2404,21 @@
                   (rove:ok (search (format nil "\"Subplan Name\":~s" label) json))))))
         (reset-backend-transaction *backend*))))
 
+(rove:deftest explain-json-escapes-dependent-plan-names
+    (let* ((*backend* (make-backend))
+           (statement (first (parse-statements
+                              "with \"q\"\"é\" as materialized (select 2 as x) select (select x from \"q\"\"é\")")))
+           (plan (plan-select-query statement)))
+      (unwind-protect
+           (call-with-admitted-select-plan
+            plan
+            (lambda (relations)
+              (let ((json (format-query-plan-json plan relations nil nil 0.0d0)))
+                (rove:ok (equal (sql-json-input json) json))
+                (rove:ok (search "\"CTE Name\":\"q\\\"é\"" json))
+                (rove:ok (search "\"Subplan Name\":\"CTE q\\\"é (shared)\"" json)))))
+        (reset-backend-transaction *backend*))))
+
 (rove:deftest test-explain-filtered-rows
     (let* ((*backend* (make-backend))
            (ast (first (parse-statements

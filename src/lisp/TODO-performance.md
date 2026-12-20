@@ -101,6 +101,10 @@ two P01 controls passed 18/18 CPU pairs at 3× and RSS growth at 2×.
 The timed scan still came close to the limit at 2.998× worst.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
+  [Direct JSON plan rendering](BENCHMARKING-diagnostics.md#p02-json-plan-rendering)
+  saved 9.43% CPU and 23.44% allocation on timed point reads. All
+  48 fresh P02 CPU pairs passed 3×, eight passed 2×. Timed scans
+  remain at 2.74×. Check per-row timing and visibility costs together.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

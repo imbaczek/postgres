@@ -441,20 +441,26 @@
                       (= seen (explain-window-startup-rows stage rows table)))
               (close-sql-iterator reader))))))
 
-(cl-spec:defproperty explain-cost-matches-fixed-format
+(cl-spec:defproperty explain-decimal-matches-fixed-format
     ((n (range integer 0 999999999)) (scale (range integer 0 9)))
-  (:about write-explain-cost)
+  (:about write-explain-decimal)
   (:trials (:normal 256))
-  (loop for x in (list (/ n (expt 10.0d0 scale)) (/ (+ n 0.5d0) 100.0d0))
-        always (string= (format nil "~,2f" x)
-                        (with-output-to-string (s) (write-explain-cost s x)))))
+  (loop for x in (list (/ n (expt 10.0d0 scale)) (/ (+ n 0.5d0) 100.0d0)
+                       (/ (+ n 0.5d0) 1000.0d0))
+        always (and (string= (format nil "~,2f" x)
+                             (with-output-to-string (s) (write-explain-decimal s x)))
+                    (string= (format nil "~,3f" x)
+                             (with-output-to-string (s) (write-explain-decimal s x 3))))))
 
-(rove:deftest explain-cost-decimal-boundaries
-    (unit-check-property 'explain-cost-matches-fixed-format)
+(rove:deftest explain-decimal-boundaries
+    (unit-check-property 'explain-decimal-matches-fixed-format)
   (dolist (x '(0.0d0 -0.0d0 0.00499d0 0.005d0 0.00501d0 9.999d0
+               0.000499d0 0.0005d0 0.000501d0 999999999.9995d0 1.0d9
                9999999999.995d0 1.0d10 1.0d30 -12.25d0 1.25 1/4 300))
     (rove:ok (string= (format nil "~,2f" x)
-                      (with-output-to-string (s) (write-explain-cost s x))))))
+                      (with-output-to-string (s) (write-explain-decimal s x))))
+    (rove:ok (string= (format nil "~,3f" x)
+                      (with-output-to-string (s) (write-explain-decimal s x 3))))))
 
 (cl-spec:defproperty window-unknown-range-peer-demand
     ((groups (range integer 2 80)) (peers (range integer 1 12)))

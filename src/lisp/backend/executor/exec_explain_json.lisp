@@ -10,16 +10,15 @@
        (let* ((relation (physical-scan-relation node relations))
               (table (getf relation :table))
               (index-p (eq kind :index-scan)))
-         (format stream "~s:~s,~s:~a"
-                 "Node Type" (if index-p "Index Scan" "Seq Scan")
-                 "Relation Name" (sql-typed-to-json :text (pg-class-name table)))
+         (write-string (if index-p "\"Node Type\":\"Index Scan\",\"Relation Name\":"
+                           "\"Node Type\":\"Seq Scan\",\"Relation Name\":") stream)
+         (sql-jsonb-write-string (pg-class-name table) stream)
          (when index-p
-           (format stream ",~s:~s" "Scan Direction"
-                   (if (eq (eighth node) :backward) "Backward" "Forward"))
-           (format stream ",~s:~a" "Index Name"
-                   (sql-typed-to-json
-                    :text (pg-index-name (select-scan-path-index
-                                          (physical-scan-path node relation))))))))
+           (write-string (if (eq (eighth node) :backward)
+                             ",\"Scan Direction\":\"Backward\",\"Index Name\":"
+                             ",\"Scan Direction\":\"Forward\",\"Index Name\":") stream)
+           (sql-jsonb-write-string (pg-index-name (select-scan-path-index
+                                                   (physical-scan-path node relation))) stream))))
       ((:cte-scan :worktable-scan :subquery-scan)
        (let* ((relation (physical-scan-relation node relations))
               (node-type (ecase kind
@@ -28,11 +27,14 @@
                            (:subquery-scan "Subquery Scan")))
               (cte (getf relation :cte))
               (alias (getf relation :alias)))
-         (format stream "~s:~s" "Node Type" node-type)
+         (write-string "\"Node Type\":" stream)
+         (sql-jsonb-write-string node-type stream)
          (when cte
-           (format stream ",~s:~a" "CTE Name" (sql-typed-to-json :text (sql-cte-name cte))))
+           (write-string ",\"CTE Name\":" stream)
+           (sql-jsonb-write-string (sql-cte-name cte) stream))
          (when alias
-           (format stream ",~s:~a" "Alias" (sql-typed-to-json :text alias)))))
+           (write-string ",\"Alias\":" stream)
+           (sql-jsonb-write-string alias stream))))
       (:hash-join (format stream "~s:~s,~s:~s,~s:~s" "Node Type" "Hash Join" "Join Type"
                           (string-capitalize (getf (second node) :type))
                           "Build Side" (if (getf (second node) :build-left-p) "Left" "Right")))
@@ -51,8 +53,8 @@
       (:hash-distinct-on
        (write-string "\"Node Type\":\"Aggregate\",\"Strategy\":\"Hashed\"" stream))
       (otherwise
-       (format stream "~s:~a" "Node Type"
-               (sql-typed-to-json :text (physical-plan-node-label node relations)))))))
+       (write-string "\"Node Type\":" stream)
+       (sql-jsonb-write-string (physical-plan-node-label node relations) stream)))))
 
 (defun format-query-plan-json (plan relations analyze-p timing-p execution-time &optional planning-time resources query-id temp-peak)
   "Encode the selected physical plan and its available execution statistics."
@@ -62,25 +64,28 @@
                (write-char #\{ stream)
                (write-explain-json-node-identity stream node relations)
                (when relationship
-                 (format stream ",~s:~a" "Parent Relationship" (sql-typed-to-json :text relationship)))
+                 (write-string ",\"Parent Relationship\":" stream)
+                 (sql-jsonb-write-string relationship stream))
                (when label
-                 (format stream ",~s:~a" "Subplan Name" (sql-typed-to-json :text label)))
+                 (write-string ",\"Subplan Name\":" stream)
+                 (sql-jsonb-write-string label stream))
                (let* ((metadata (gethash node (query-plan-metadata plan)))
                       (estimated (and metadata (plan-node-metadata-estimated-rows metadata))))
                  (when estimated
                    (let ((cost (plan-node-metadata-estimated-cost metadata)))
                      (when cost
                        (write-string ",\"Startup Cost\":" stream)
-                       (write-explain-cost stream (plan-node-metadata-estimated-startup-cost metadata))
+                       (write-explain-decimal stream (plan-node-metadata-estimated-startup-cost metadata))
                        (write-string ",\"Total Cost\":" stream)
-                       (write-explain-cost stream cost)))
+                       (write-explain-decimal stream cost)))
                    (format stream ",\"Plan Rows\":~d" estimated)))
                (when analyze-p
                  (let* ((metadata (gethash node (query-plan-metadata plan)))
                         (loops (if metadata (plan-node-metadata-actual-loops metadata) 0))
                         (rows (if (plusp loops) (plan-node-metadata-actual-rows metadata) 0)))
-                   (format stream ",~s:~,2f,~s:~d" "Actual Rows" (float rows 1.0d0)
-                           "Actual Loops" loops)
+                   (write-string ",\"Actual Rows\":" stream)
+                   (write-explain-decimal stream (float rows 1.0d0))
+                   (format stream ",\"Actual Loops\":~d" loops)
                    ;; Native B-tree quals are exact. Heap visibility skips are
                    ;; not failures of an index predicate recheck.
                    (when (and (eq (first node) :index-scan) (fifth node))
@@ -106,24 +111,23 @@
                                "Native Hash Build Blocks" (hash-join-stats-build-blocks stats)
                                "Native Hash Peak Build Bytes" (hash-join-stats-peak-build-bytes stats))))
                    (when timing-p
-                     (format stream ",~s:~,3f,~s:~,3f"
-                             "Actual Startup Time"
-                             (if (plusp loops)
-                                 (plan-node-average-time-ms
-                                  (plan-node-metadata-actual-startup-time-ticks metadata) loops)
-                                 0.0d0)
-                             "Actual Total Time"
-                             (if (plusp loops)
-                                 (plan-node-average-time-ms
-                                  (plan-node-metadata-actual-total-time-ticks metadata) loops)
-                                 0.0d0)))))
+                     (write-string ",\"Actual Startup Time\":" stream)
+                     (write-explain-decimal stream
+                                            (if (plusp loops)
+                                                (plan-node-average-time-ms (plan-node-metadata-actual-startup-time-ticks metadata) loops)
+                                                0.0d0) 3)
+                     (write-string ",\"Actual Total Time\":" stream)
+                     (write-explain-decimal stream
+                                            (if (plusp loops)
+                                                (plan-node-average-time-ms (plan-node-metadata-actual-total-time-ticks metadata) loops)
+                                                0.0d0) 3))))
                (let ((opened-p nil))
                  (flet ((write-child (child child-plan child-relations
                                       &optional child-root-p child-relationship child-label)
                           (if opened-p
                               (write-char #\, stream)
                               (progn
-                                (format stream ",~s:[" "Plans")
+                                (write-string ",\"Plans\":[" stream)
                                 (setf opened-p t)))
                           (write-node child child-plan child-relations
                                       child-root-p child-relationship child-label)))
@@ -143,15 +147,17 @@
                       plan relations)))
                  (when opened-p (write-char #\] stream)))
                (write-char #\} stream)))
-      (format stream "[{~s:" "Plan")
+      (write-string "[{\"Plan\":" stream)
       (write-node (explain-execution-tree (query-plan-physical plan)) plan relations t)
       (when query-id
         (format stream ",\"Query Identifier\":~d,\"Plan Identifier\":~d"
                 query-id (explain-plan-shape-id plan relations)))
       (when planning-time
-        (format stream ",~s:~,3f" "Planning Time" planning-time))
+        (write-string ",\"Planning Time\":" stream)
+        (write-explain-decimal stream planning-time 3))
       (when analyze-p
-        (format stream ",~s:~,3f" "Execution Time" execution-time))
+        (write-string ",\"Execution Time\":" stream)
+        (write-explain-decimal stream execution-time 3))
       (when resources
         (write-explain-resource-usage stream resources t))
       (when temp-peak

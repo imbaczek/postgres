@@ -2,6 +2,50 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 JSON plan rendering
+
+At `f9ffa48db50`, profiles showed temporary strings and float formatting
+during EXPLAIN ANALYZE. Following the [C JSON writer](../backend/commands/explain_format.c),
+[EXPLAIN](backend/executor/exec_explain_json.lisp) writes scan names and
+dependent plan labels through the existing JSON string encoder directly
+into the output. The cost formatter now handles two-place row counts and
+three-place times. Values near rounding boundaries still use FORMAT.
+
+For each of four workloads and four modes, alternate the original and
+revised JSON renderers around one C sample in eight triples after warm-up.
+Use CPU 6 for 768 indexed reads per batch and CPU 8 for 12 executions of
+each other query. These paired medians include GC. The table covers
+rows-only, resource counters and timing. Plain queries bypass the change.
+
+| Workload | CPU wins | CPU change | Elapsed change | Allocation change |
+|---|---:|---:|---:|---:|
+| Indexed reads | 22/24 | −7.10% | −4.26% | −16.14% |
+| Aggregate scan | 16/24 | −4.68% | −4.03% | −13.24% |
+| Sort | 16/24 | −11.09% | −9.65% | −0.77% |
+| Join | 13/24 | −0.50% | −1.29% | −11.76% |
+
+Across 96 instrumented triples, 3× CPU passes held at 92 and 2× passes
+rose from 29 to 36. GC CPU fell from 55.12 to 45.68 ms. Timed point reads
+saved 9.43% CPU and 23.44% allocation. Plain controls passed 31 → 32/32
+at 3×. Timed sorts rose 13.09% in the short comparison with 10.05 ms
+of GC on the revised side alone. Over 16 pairs of 96 executions, GC CPU
+was 65.87 versus 64.04 ms and median CPU changed −0.73%. Both passed
+16/16 at 3×. No sustained sort speedup established.
+
+On CPU 11 the fresh [single-session comparison](t/workload-reference.py)
+passed 48/48 P02 CPU pairs at 3× and 8/48 at 2×. Timed point reads
+reached 2.35× with 34,077 bytes per query, down from 44,446 in the
+previous qualification. Timed scans reached 2.74×. Across all 30 cases,
+89/90 CPU pairs and all medians passed 3×. One P01 serial mixed sample
+reached 3.046×. All 90 RSS growth pairs passed 2×. Median ready,
+maximum peak and maximum growth in KiB were 160,192 / 163,000 / 2,780
+for Lisp and 14,396 / 29,808 / 15,548 for C.
+
+In 21 JSON comparisons, plan structure matched the original after
+excluding times and native counters. Root row counts matched C.
+Archive `pg-observed-scan.4tW0Zm` contains profiles, raw batches and
+plan comparisons. These supplemental checks leave Suite v1 unchanged.
+
 ## P08 portal binding reuse
 
 At `4889f555ac9`, allocation profiles of both int4 and varchar pipeline

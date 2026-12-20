@@ -171,19 +171,19 @@
           (format stream ",\"Sort Method\":~s,\"Sort Space Type\":~s" name space)
           (format stream "Sort Method: ~a  Space Type: ~a" name space)))))
 
-(defun write-explain-cost (stream cost)
-  "Write a two-place cost without FORMAT's per-node float conversion buffers.
-Use the normal formatter for signed values, other numeric types and
-large costs. Below 2^40 scaled units a double's spacing is at most
-2^-13. Leave a guard band around half cents to preserve FORMAT rounding."
-  (when (and (typep cost 'double-float) (plusp (float-sign cost))
-             (< cost 1.0d10))
-    (multiple-value-bind (cents remainder) (round (* cost 100.0d0))
-      (when (< (abs remainder) 0.499d0)
-        (multiple-value-bind (whole fraction) (floor cents 100)
-          (format stream "~d.~2,'0d" whole fraction))
-        (return-from write-explain-cost))))
-  (format stream "~,2f" cost))
+(defun write-explain-decimal (stream value &optional (places 2))
+  "Write costs, rows and milliseconds without FORMAT's float conversion buffers.
+Below 2^40 scaled units the spacing is at most 2^-13. Use FORMAT near
+halfway cases, for larger magnitudes, signed values and other types."
+  (let ((scale (ecase places (2 100) (3 1000))))
+    (when (and (typep value 'double-float) (plusp (float-sign value))
+               (< value (if (= places 2) 1.0d10 1.0d9)))
+      (multiple-value-bind (units remainder) (round (* value scale))
+        (when (< (abs remainder) 0.499d0)
+          (multiple-value-bind (whole fraction) (floor units scale)
+            (format stream "~d.~v,'0d" whole places fraction))
+          (return-from write-explain-decimal))))
+    (format stream "~,vf" places value)))
 
 (defun format-query-plan (plan &optional registered-relations analyze-p
                                  execution-time nested-p)
@@ -202,9 +202,9 @@ large costs. Below 2^40 scaled units a double's spacing is at most
                        (if cost
                            (progn
                              (write-string " (cost=" stream)
-                             (write-explain-cost stream (plan-node-metadata-estimated-startup-cost metadata))
+                             (write-explain-decimal stream (plan-node-metadata-estimated-startup-cost metadata))
                              (write-string ".." stream)
-                             (write-explain-cost stream cost)
+                             (write-explain-decimal stream cost)
                              (format stream " rows=~d)" estimated))
                            (format stream " (rows=~d)" estimated)))))
                  (when analyze-p
