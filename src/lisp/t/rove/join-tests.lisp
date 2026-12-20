@@ -1329,6 +1329,34 @@
              (eq resident (fixed-hash-counter blocks width t)))
         (and (> blocks 1) (fixed-hash-counter blocks width t) t))))
 
+(cl-spec:defproperty resident-hash-prices-cached-descents
+    ((rows (range integer 820 900)))
+  (:about resident-key-hash-path)
+  (:trials (:normal 12))
+  (labels ((relation (n groups correlation)
+             (make-pg-class
+              :columns (vector (make-pg-column :attnum 1 :type :uuid))
+              :statistics (make-pg-table-statistics
+                           :row-count n :sample-count n
+                           :columns (vector (make-pg-column-statistics
+                                             :null-fraction 0d0 :distinct-count groups :correlation correlation)))))
+           (choice (groups correlation &optional (budget 65536) origins)
+             (let ((*query-work-memory-bytes* budget)
+                   (*datum-origin-capture* origins))
+               (resident-key-hash-path (relation rows groups correlation)
+                                       (relation 5000 5000 1d0) :uuid 1))))
+    (and (loop for corr in '(-1d0 0d0 1d0)
+               always (multiple-value-bind (path bypass) (choice rows corr)
+                        (and path (plusp (select-scan-path-hash-build-bytes path))
+                             (eq bypass (zerop corr)))))
+         (not (choice 4 0d0))
+         (not (choice rows nil))
+         (not (choice rows 0d0 4096))
+         (not (choice rows 0d0 65536 t)))))
+
+(rove:deftest resident-key-lookup-costs
+    (unit-check-property 'resident-hash-prices-cached-descents))
+
 (rove:deftest fixed-hash-count-admission
     (unit-check-property 'resident-hash-capacity-bounds-physical-keys)
   (dolist (width '(4 8 16))

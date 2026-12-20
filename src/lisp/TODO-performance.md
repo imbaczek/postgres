@@ -1473,11 +1473,15 @@ reproduce and compare results.
     [Checking resident hash buckets before heap decoding](BENCHMARKING-probes.md#checking-resident-hash-buckets-before-heap-decoding)
     closed all four UUID hash gaps (24/24 CPU pairs) and raised the
     supplemental run from 59 to 64 of 72 passing CPU medians. The
-    eight remaining misses all used nested loops. Start with smallint
-    cycles (3.76×), distinct varchar (3.60×), churn (3.54×) and late
-    UUID (3.27×). Keep bigint stride, bigint triples, UUID cycles and
-    wide varchar (3.01–3.10×) in the same comparison. Preserve the
-    resident and spill results.
+    eight remaining misses all used nested loops.
+    [Pricing cached index descents](BENCHMARKING-probes.md#pricing-cached-index-descents)
+    moved five cases to resident hash plans (17 to 30/30 CPU pairs).
+    The paired comparison held at 67/72 passing medians and raised
+    2× medians from 19 to 25. Prioritize the persistent nested-loop
+    misses on smallint cycles (4.56×), varchar churn (3.98×) and
+    distinct varchar (3.64×). Investigate repeated probe work and
+    variable-width key comparison. Keep indexed UUID repeats (3.45×)
+    and split varchar (3.11×) in the same comparison.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

@@ -137,11 +137,13 @@ histogram use the full probe count."
                       (planner-scalar-range-selectivity left 1 "<" low type))))
         1d0)))
 
-(defun scattered-key-hash-path (left right type attnum)
-  "Prefer a resident key build when scattered descents dominate a full scan.
-Discount ordered probes by squared rank correlation. Assume cached upper
-levels. Include the second search before the direct memo admits a
-repeated key, capped by the number of input rows."
+(defun resident-key-hash-path (left right type attnum)
+  "Compare a resident build with repeated parameterized B-tree lookups.
+Even ordered probes pay descent CPU on cached pages. As in btcostestimate,
+charge each estimated overlapping search, including the second before
+direct memo admission.
+The second value discounts correlated work only when deciding whether
+to bypass the ordered merge alternative for UUIDs."
   (let* ((rows (table-row-estimate left))
          (inner (table-row-estimate right))
          (groups (explain-column-groups left 1 rows))
@@ -153,10 +155,15 @@ repeated key, capped by the number of input rows."
                (every (lambda (col) (member (pg-column-type col) '(:int2 :int4 :int8 :uuid)))
                       (pg-class-columns right)))
       (let* ((probes (* (index-probe-overlap left right attnum) (min rows (* groups 2))))
-             (descents (* probes (+ 0.015d0 (* (- 1d0 (* corr corr)) (index-descent-cpu-cost inner 1))))))
-        (when (> descents (+ (* +hash-join-input-cpu-cost+ inner) (* 0.01d0 rows)))
+             (lookup (* probes (+ 0.015d0 (index-descent-cpu-cost inner 1))))
+             ;; One tuple plus a hash operation per build row. The fixed
+             ;; probe scan checks the hash and bucket before decoding hits.
+             (hash-cost (+ (* 0.0125d0 rows) (* 0.015d0 inner))))
+        (when (> lookup hash-cost)
           (let ((bytes (resident-key-build-bytes left rows type limit)))
-            (when bytes (make-select-scan-path :kind :seq-scan :hash-build-bytes bytes))))))))
+            (when bytes
+              (values (make-select-scan-path :kind :seq-scan :hash-build-bytes bytes)
+                      (> (* lookup (- 1d0 (* corr corr))) hash-cost)))))))))
 
 (defun choose-index-join-alternative (prepared paths)
   "Consider a simple LEFT equality with an existing parameterized B-tree.
@@ -186,7 +193,7 @@ A partial result may prefer cheap startup. Keep that choice for bounded queries.
                  (when (and (= 1 (length (pg-class-columns left)))
                             (member type '(:int2 :int4 :int8 :uuid))
                             (common-hash-join-key-type type right-type))
-                   (scattered-key-hash-path left right type attnum)))
+                   (resident-key-hash-path left right type attnum)))
                (merge-path ()
                  (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :uuid))
                             (planner-scalar-range-types-compatible-p right-type type)
@@ -197,7 +204,8 @@ A partial result may prefer cheap startup. Keep that choice for bounded queries.
           ;; Sorting scattered UUIDs requires full-width comparisons. Give
           ;; a resident build first refusal when correlation favors hashing.
           (if (eq type :uuid)
-              (or (hash-path) (merge-path))
+              (multiple-value-bind (hash bypass-merge-p) (hash-path)
+                (if bypass-merge-p hash (or (merge-path) hash)))
               (or (merge-path) (hash-path))))))))
 
 (defun explain-window-group-size (table keys rows)

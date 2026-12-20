@@ -1618,6 +1618,70 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Pricing cached index descents
+
+The [previous comparison](#checking-resident-hash-buckets-before-heap-decoding)
+left eight nested loops above 3× C. The planner used squared correlation
+to discount B-tree search CPU. With perfectly ordered input, even a
+sparse walk paid nothing for comparisons during descent. PostgreSQL's
+[btcostestimate](../backend/utils/adt/selfuncs.c) charges CPU for those
+comparisons even on cached pages.
+
+On `c2725295297`, forcing a resident hash build won 30/30 CPU
+comparisons across three integer strides, bigint triples and late UUIDs.
+It cost 56% more CPU on the ordered UUID walk and 18–24% more on the
+two repeated integer cases. The revised estimate charges descent for
+overlapping probes, capped at two searches per distinct key for memo
+admission. It prices one tuple and hash per build row and includes
+bucket lookup on the probe side. Correlation still influences whether
+hashing takes precedence over an eligible ordered UUID merge.
+
+Eight alternating batches of 64 checked queries per case gave these
+median changes. Each row weights cases equally.
+
+| Input | CPU wins | CPU | Elapsed | Allocation | GC CPU before / after |
+|---|---:|---:|---:|---:|---:|
+| Five plan changes | 40/40 | −16.42% | −11.93% | −26.62% | 28.1 / 17.9 ms |
+| Fifteen controls | 59/120 | +0.31% | +1.00% | +0.02% | 95.7 / 96.4 ms |
+
+The 72-case supplemental comparison preserved all SQL and C plans.
+Exactly those five nested loops became hash joins. Their 3× CPU
+passes increased from 17 to 30/30 across both orders. Their median
+Lisp CPU fell 24.2%, elapsed time 20.2% and allocation 26.2%.
+Late UUIDs moved from 3.52× to 2.41× C CPU. The four integer cases
+finished at 1.99–2.50×. The sparse ordered UUID differential test
+also verifies a left build with no spill at 64 KiB.
+
+| Supplemental CPU | Before | After |
+|---|---:|---:|
+| Cases with median ≤3× | 67/72 | 67/72 |
+| Cases with median ≤2× | 19/72 | 25/72 |
+| Pairs ≤3× | 368/432 | 378/432 |
+| Pairs ≤2× | 122/432 | 129/432 |
+
+Unchanged plans lost three 3× CPU pairs (351 to 348 of 402).
+Bigint repeats and lateral index lost every alternating batch, by
+4.1% and 2.8% on median. In the matrix bigint repeats used 4.4% less
+CPU and lateral index rose 7.6% on both engines. UUID shuffle moved
+below 3× while split varchar and indexed UUID repeats moved above it.
+In a separate check of those two newly missing cases, alternating
+the same SQL and plans gave split varchar +1.9% CPU (4/8 wins) and
+indexed UUID repeats −1.7% (7/8 wins). Both misses remain in the
+matrix totals.
+
+All 432 RSS growth pairs passed 2×, with a maximum ratio of 1.214×.
+Candidate C / Lisp absolute peaks were 29,704 / 174,740 KiB and
+maximum growth was 15,204 / 15,176 KiB.
+
+The frozen P05 join subset passed 45/45 at 3× CPU, 24/45 at 2× CPU
+and 45/45 at 2× RSS growth. All 27 P05 spill pairs passed 2× CPU
+and RSS growth. All 13 P05/P06 diagnostics passed.
+This supplemental run leaves the full Suite v1 scoreboard unchanged.
+The archive at `../pg-ha-artifacts/pg-resident-cost.RwIme3` includes
+SQL, plans, both orders, alternating controls and checks. The measured
+planner differs from the final source only in a local variable name
+and docstring.
+
 ### Checking resident hash buckets before heap decoding
 
 The [preceding run](#borrowing-rows-for-column-equality) left four

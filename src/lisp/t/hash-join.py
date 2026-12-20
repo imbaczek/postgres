@@ -1318,15 +1318,25 @@ def verify_uuid_merge(server, connection, reference):
         insert_join_keys(peer, "uuid_probe", [uuid_key(i) for i in range(2400)] + [uuid_key(7), "NULL"])
         peer.query("CREATE INDEX uuid_probe_key ON uuid_probe (k)")
         peer.query("ANALYZE uuid_probe")
-    for phase in ("ordered", "inversion", "overflow"):
+    for phase in ("ordered", "inversion", "overflow", "sparse"):
         for peer in (connection, reference):
             if phase == "inversion":
                 insert_join_keys(peer, "ordered_keys",
                                  [uuid_key(7), "NULL", uuid_key(7), "'7fffffff-ffff-ffff-ffff-ffffffffffff'"])
             elif phase == "overflow":
                 insert_join_keys(peer, "ordered_keys", [uuid_key(i) for i in range(1499, 800, -1)] + [uuid_key(7)])
+            elif phase == "sparse":
+                # Perfect correlation still requires a descent per key.
+                peer.query("DROP TABLE ordered_keys")
+                peer.query("CREATE TABLE ordered_keys (k uuid)")
+                insert_join_keys(peer, "ordered_keys", [uuid_key(i) for i in range(2, 2400, 3)])
             peer.query("ANALYZE ordered_keys")
-        assert "Merge Left Join" in explain_text(connection, "EXPLAIN " + query)
+        if phase == "sparse":
+            plan, temp = hash_join_metrics(connection, query)
+            assert plan["Join Type"] == plan["Build Side"] == "Left", plan
+            assert temp == plan["Native Hash Spill Batches"] == 0, plan
+        else:
+            assert "Merge Left Join" in explain_text(connection, "EXPLAIN " + query)
         expected = Counter(map(tuple, reference.query(query)))
         if phase == "overflow":
             verify_spill_quota_cleanup(server, connection, query, expected)
