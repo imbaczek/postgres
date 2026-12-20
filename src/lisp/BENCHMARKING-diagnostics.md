@@ -2846,6 +2846,74 @@ queries separately from construction. Suite v1 is unchanged.
 See `../pg-ha-artifacts/pg-build-routing.rkpOWo` for raw pairs,
 controls, crash checks, physical replay and logical replication.
 
+## P03 adaptive posting batches
+
+The [C bulk writer](../backend/access/nbtree/nbtsort.c) consumes
+sorted tuples and emits completed pages. On the million-row P03
+fixture, the Lisp writer at `c2bab0f3d9b` packed repeated tenants
+within each 256-row batch, then revisited the same leaves in the
+next batch. Process I/O counters recorded 4.73 GB read and 1.67 GB
+written for the tenant index. These are bytes transferred through
+system calls, including scratch traffic on the RAM filesystem.
+
+An unconditional 4,096-row batch cut the tenant build from 3.37 to
+0.66 s of CPU but pushed the composite build from 3.07 to 7.28 s
+as splits invalidated routes. The [inserter](backend/executor/exec_table_index.lisp)
+now expands the next batch only if packing halved the item count.
+The cap is 4,096 rows or one row per 256 bytes of work memory,
+whichever is smaller. At 64 KiB the ordinary 256-row batch remains.
+An unpacked batch restores the original capacity. Unique builds
+never expand.
+
+| Million-row tenant build | Parent | Adaptive |
+|---|---:|---:|
+| Batches | 3,907 | 246 |
+| Dirty references created | 258,652 | 23,814 |
+| Spill writes | 196,404 | 14,439 |
+| Spill reads | 568,072 | 43,002 |
+| Median CPU | 3.744 s | 0.725 s |
+| Median allocation | 5.798 GB | 0.752 GB |
+| Median GC CPU | 347 ms | 63 ms |
+| Median growth from ready | 130,716 KiB | 112,900 KiB |
+| Median absolute peak | 290,816 KiB | 273,076 KiB |
+
+Separate instrumented builds counted calls. The composite build
+had identical counts in both versions, including 279,835 spill
+writes and 476,981 spill reads. Three fresh CPU 11 pairs alternated
+the parent and adaptive writer. Tenant CPU fell in all three pairs
+(−82.38% paired median), allocation fell 87.02% and growth fell
+13.38%. Composite CPU measured +2.59% with flat allocation. Both
+arms checked all 15 plans and results per index. Six 16,000-row
+controls each ran eight pairs after warmup. All 96 lookups used
+the index and matched expected results. Paired CPU changes ranged
+from −0.08% to +4.17%.
+
+The supplemental query matrix passed 135/135 CPU pairs at 3×,
+89/135 at 2× and 135/135 RSS growth pairs at 2×. Absolute peaks
+were 286,340 / 99,632 KiB for Lisp / C. These measurements preceded
+the removal of an unused vector resize at end of input. Suite v1
+remains unchanged.
+
+On the final code three fresh pairs timed construction directly
+against C on CPU 11 with parallel query and maintenance workers
+disabled. Both engines built the tenant index first, checked 15
+plans and results, dropped it and repeated for the composite index.
+The second peak thus includes the first build. Times and absolute
+peaks are per-engine medians. Ratios are medians of paired ratios.
+
+| Index | CPU ms Lisp / C | CPU ratio | Growth ratio | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|
+| Tenant | 726 / 223 | 3.113× | 1.317× | 272,652 / 99,980 |
+| Tenant and ID | 3,402 / 294 | 11.557× | 1.114× | 284,744 / 126,460 |
+
+All six builds missed 3× CPU and passed 2× growth. Among the 13
+4,000-row controls, CPU changes ranged from −7.57% to +5.24%.
+Four and eight repeated keys saved 14% and 24% allocation but
+measured +2.83% and +3.11% CPU respectively. All 15 tenant queries
+passed after immediate stop and restart. Concurrent build contention,
+physical replay and logical replication passed. The archive is
+`../pg-ha-artifacts/pg-build-traffic.r32EAK`.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

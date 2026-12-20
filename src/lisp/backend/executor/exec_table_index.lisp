@@ -106,20 +106,36 @@ Ordinary builds hold the table gate. Concurrent builds finish this scan
 before publishing readiness. For a unique index, only an increasing
 prefix above the old right edge can omit visibility probes. Flush before
 checking the first out-of-order key, then keep checking in scan order.
+Only a batch that halves its item count through posting lists earns
+a larger next batch. Cap it at 4096 rows to bound the writer lock
+and charge the larger vector against work memory. Plain keys need
+short batches because splits invalidate their precomputed routes.
+The first plain batch after a packed run restores the small capacity.
 Neither expression evaluation nor heap access runs under the batch lock."
   (let* ((node (pg-index-relfilenode index))
          (keys (make-array 256))
          (count 0) (tids nil)
-         (limit (min (* 8 +blcksz+) (effective-query-work-memory-bytes)))
+         (memory (effective-query-work-memory-bytes))
+         (limit (min (* 8 +blcksz+) memory))
+         ;; 256 bytes per row allows a short key, TID, vector slot and
+         ;; the packing workspace. Actual key sizes still limit the run.
+         (posting-capacity (min 4096 (floor memory 256)))
          (remaining limit)
          (last nil)
          (batching-p t))
-    (labels ((flush-run ()
+    (labels ((write-run ()
+               (with-btree-relation-lock (node)
+                 (btree-insert-build-batch node keys count (nreverse tids) unique remaining)))
+             (flush-run ()
                (when tids
-                 (with-btree-relation-lock (node)
-                   (btree-insert-build-batch node keys count (nreverse tids) unique remaining))
-                 (fill keys nil :end count)
-                 (setf tids nil count 0 remaining limit)))
+                 (let* ((posting-p (write-run))
+                        (expanded-p (and posting-p (> posting-capacity 256)))
+                        (capacity (if expanded-p posting-capacity 256)))
+                   (if (= capacity (length keys))
+                       (fill keys nil :end count)
+                       (setf keys (make-array capacity)))
+                   (setf tids nil count 0
+                         remaining (if expanded-p (- (* capacity 256) (* capacity 8) 16) limit)))))
              (add-key (block offset key tuple values)
                (when (and batching-p (btree-private-build-key-p key))
                  ;; TID list cell, TID pair, vector header and aligned key data.
@@ -145,7 +161,7 @@ Neither expression evaluation nor heap access runs under the batch lock."
                  (check-index-build-uniqueness index table snapshot key name))
                (btree-insert node key block offset)))
       (funcall scan #'add-key)
-      (flush-run))))
+      (when tids (write-run)))))
 
 (defun map-concurrent-index-keys (index table snapshot function &optional built-snapshot)
   "Read through the last key or predicate input. During validation, test

@@ -2317,7 +2317,9 @@ already handles runs of rightmost appends without probing every key."
 Sample both halves before packing. Group unordered plain keys by leaf
 when there is room for the sort and routing vectors. Allow
 128 bytes per row for the three-cell entry, list cells and posting groups.
-Unique checks and ordinary DML require their original insertion order."
+Unique checks and ordinary DML require their original insertion order.
+Return true only when packing halved the item count, so the caller
+can amortize later descents over longer runs of repeated keys."
   (flet ((repeats-p (start)
            (loop for i from (1+ start) below (min count (+ start 17))
                    thereis (key= (svref keys start) (svref keys i)))))
@@ -2333,7 +2335,8 @@ Unique checks and ordinary DML require their original insertion order."
              (dolist (entry packed)
                (if (btree-leaf-posting-p entry)
                    (btree-insert-build-posting node entry)
-                   (btree-insert-unlocked node (first entry) (second entry) (third entry)))))
+                   (btree-insert-unlocked node (first entry) (second entry) (third entry))))
+             t)
             ((and (not unique) (not packed)
                   ;; Two conses and two pointer slots per key. A spilled
                   ;; branch can require one shared scratch page.
@@ -2342,8 +2345,10 @@ Unique checks and ordinary DML require their original insertion order."
                   ;; duplicates the rightmost writer's comparisons.
                   (loop for i from 1 below (min count 17)
                           thereis (key< (svref keys i) (svref keys (1- i)))))
-             (btree-insert-grouped-build-batch node keys count tids))
-            (t (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil))))))
+             (btree-insert-grouped-build-batch node keys count tids)
+             nil)
+            (t (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil)
+               nil)))))
 
 (defun btree-private-build-key-p (key)
   "Keep compressed keys on the posting-aware path and leave room for

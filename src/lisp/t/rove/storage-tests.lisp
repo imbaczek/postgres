@@ -606,6 +606,45 @@
            (smgr-close-all)
            (btree-forget node))))))
 
+(rove:deftest posting-build-adapts-to-budget-and-key-distribution
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (write-batch (symbol-function 'btree-insert-build-batch))
+              (batches nil))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'btree-insert-build-batch)
+                      (lambda (node keys count tids unique remaining)
+                        (push count batches)
+                        (funcall write-batch node keys count tids unique remaining)))
+                (loop for node in '(8820 8821)
+                      for kib in '(64 128)
+                      for expected in '((256 256 256 256 256 256 44) (256 512 512 256 44))
+                      do (btree-init node)
+                         (setf batches nil (gethash "work_mem" (backend-settings *backend*)) kib)
+                         (call-with-index-build-inserter
+                          (make-pg-index :relfilenode node) nil nil nil nil
+                          (lambda (insert)
+                            ;; Pack 768 TIDs before distinct keys
+                            ;; restore the short batch before the final tail.
+                            (dotimes (i 1580)
+                              (let ((key (encode-index-key (list (if (< i 768) 0 i)) '(:int4))))
+                                (funcall insert i 1 key nil nil)))))
+                         (rove:ok (equal expected (reverse batches)))
+                         (with-btree-relation-lock (node)
+                           (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                             (rove:ok (loop for i below 1580
+                                            always (equal (cons i 1) (btree-scan-next-tid cursor))))
+                             (rove:ok (null (btree-scan-next-tid cursor)))))))
+           (setf (symbol-function 'btree-insert-build-batch) write-batch)
+           (smgr-close-all)
+           (btree-forget 8820)
+           (btree-forget 8821))))))
+
 (rove:deftest dense-build-postings-preserve-every-tid-across-splits
     (call-with-wal-scan-test-files
      nil 0

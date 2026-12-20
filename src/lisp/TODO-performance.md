@@ -190,9 +190,14 @@ Text lost five pairs in one round. The cause remains open.
   reduced build allocation another 23% and paired CPU 7.72%.
   [Refreshing scattered suffixes](BENCHMARKING-diagnostics.md#p03-refreshing-sorted-build-routes)
   cut individual insertions from 663,501 to 70,913 per million TIDs,
-  saving another 45% CPU and 18% allocation. Construction still
-  takes 3.24 s of CPU and allocates 1.03 GB. Compare page writes
-  and spill traffic with C's bottom-up build before changing the writer.
+  saving another 45% CPU and 18% allocation.
+  [Adaptive posting batches](BENCHMARKING-diagnostics.md#p03-adaptive-posting-batches)
+  saved 82% CPU and 87% allocation on the tenant index. All 135
+  query pairs passed 3× CPU and 2× RSS growth. Construction still
+  costs 3.11× C CPU for tenant and 11.56× for tenant and ID.
+  The composite build made 279,835 spill writes for 6,832 distinct
+  dirty pages. Investigate feeding bounded sorted runs into a
+  bottom-up writer instead of rewriting those leaves.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
