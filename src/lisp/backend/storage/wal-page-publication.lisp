@@ -154,8 +154,12 @@ Record the current maps and WAL identity while the caller holds *WAL-LOCK*."
                                  (>= count pg::+wal-transaction-images-per-record+))
                             (+ count pg::+wal-transaction-images-per-record+)
                             count)))
-         (replacement-pages (pg::make-wal-page-map size))
-         (replacement-contributors (pg::make-wal-page-map size)))
+         (buffers (when (eq kind :transaction) (pg::wal-transaction-buffers-under-lock)))
+         (maps (when buffers (pg::wal-transaction-buffers-maps buffers)))
+         (reuse (and (car maps) (<= size (hash-table-size (car maps)))
+                     (<= size (hash-table-size (cdr maps)))))
+         (replacement-pages (if reuse (shiftf (car maps) nil) (pg::make-wal-page-map size)))
+         (replacement-contributors (if reuse (shiftf (cdr maps) nil) (pg::make-wal-page-map size))))
     (setf (wal-page-publication-pages owner) *wal-page-cache*
           (wal-page-publication-contributors owner) *wal-page-cache-xids*
           (wal-page-publication-resets owner) resets
@@ -271,13 +275,25 @@ fail-stop handling."
                    (wal-dirty-release-reference reference)
                    (remhash key (wal-page-publication-pages owner))
                    (remhash key (wal-page-publication-contributors owner)))
-                 (wal-page-publication-pages owner))))
-    (wal-dirty-close-empty-store)
-    (let ((next (wal-page-publication-next owner)))
-      (setf (wal-page-publication-state owner) :released
-            *wal-pending-page-publication* next
-            (wal-page-publication-next owner) nil)
-      (unless next (setf *wal-pending-page-publication-tail* nil))))
+                 (wal-page-publication-pages owner)))
+      (wal-dirty-close-empty-store)
+      (let ((next (wal-page-publication-next owner)))
+        (setf (wal-page-publication-state owner) :released
+              *wal-pending-page-publication* next
+              (wal-page-publication-next owner) nil)
+        (unless next (setf *wal-pending-page-publication-tail* nil)))
+      ;; Never return a map before the last reference and spool have retired.
+      ;; Retain one small pair per primary lock, independent of FIFO length.
+      (when buffers
+        (let ((pages (wal-page-publication-pages owner))
+              (contributors (wal-page-publication-contributors owner))
+              (maps (pg::wal-transaction-buffers-maps buffers)))
+          (when (and (<= (max (hash-table-size pages) (hash-table-size contributors)) 16)
+                     (zerop (hash-table-count contributors)))
+            (setf (car maps) (clrhash pages)
+                  (cdr maps) (clrhash contributors)
+                  (wal-page-publication-pages owner) nil
+                  (wal-page-publication-contributors owner) nil))))))
   (values))
 
 (defun wal-drain-page-publication-prefix-under-lock (target &key include-target-p fault-on-first-write)

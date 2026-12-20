@@ -825,10 +825,12 @@ OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
   "Scratch for the primary WAL lock. Retain at most 4 MiB each of retired
 page vectors and record payloads. A page must be retired and unborrowed.
 Taking it transfers exclusive ownership. A record is eligible only after
-its transaction spool closes."
+its transaction spool closes. MAPS holds one pair of small empty page and
+contributor tables after the corresponding transaction has retired."
   (lock *wal-lock*)
   (pages (make-array 512 :fill-pointer 0 :initial-element nil))
   (events (cons 0 nil))
+  (maps (cons nil nil))
   control-template)
 
 (defvar *wal-transaction-buffers* (make-wal-transaction-buffers))
@@ -1783,6 +1785,13 @@ The sync covers the whole current inserted stream, possibly beyond the request."
            *wal-replication-slots*)
   (values))
 
+(defun wal-record-active-page-contributor (xid batch-start-lsn)
+  "Keep the earliest batch for an active contributor under the WAL and XID locks."
+  (when (member xid *active-xids* :test #'eql)
+    (let ((first-lsn (or (gethash xid *wal-xid-first-lsn*)
+                         (setf (gethash xid *wal-xid-first-lsn*) batch-start-lsn))))
+      (wal-slot-record-xid-batch-under-wal-lock xid first-lsn))))
+
 (defun wal-record-page-xids-at-batch-start (images batch-start-lsn)
   "Retain the first batch position for each active page contributor in IMAGES.
 
@@ -1797,33 +1806,27 @@ the transaction (see SnapBuildCommitTxn and CreateInitDecodingContext)."
     (when xids
       (sb-thread:with-mutex (*xid-lock*)
         (dolist (xid xids)
-          (when (member xid *active-xids* :test #'eql)
-            (multiple-value-bind (first-lsn present-p)
-                (gethash xid *wal-xid-first-lsn*)
-              (unless present-p
-                (setf first-lsn batch-start-lsn
-                      (gethash xid *wal-xid-first-lsn*) first-lsn))
-              (wal-slot-record-xid-batch-under-wal-lock xid first-lsn))))))
+          (wal-record-active-page-contributor xid batch-start-lsn))))
     (values)))
 
 (defun wal-primary-record-page-xids (keys batch-start-lsn)
-  "Record each contributor once, without constructing a page-image list."
-  (let ((xids (make-hash-table :test #'eql)))
+  "Record each contributor once. A single writer needs no deduplication table."
+  (let ((first-xid nil) (other-xids nil))
     (dolist (key keys)
       (dolist (xid (gethash key *wal-page-cache-xids*))
-        (when (>= xid 3) (setf (gethash xid xids) t))))
-    (when (plusp (hash-table-count xids))
+        (when (>= xid 3)
+          (cond ((null first-xid) (setf first-xid xid))
+                ((/= first-xid xid)
+                 (unless other-xids (setf other-xids (make-hash-table :test #'eql)))
+                 (setf (gethash xid other-xids) t))))))
+    (when first-xid
       (sb-thread:with-mutex (*xid-lock*)
-        (maphash
-         (lambda (xid present)
-           (declare (ignore present))
-           (when (member xid *active-xids* :test #'eql)
-             (multiple-value-bind (first-lsn present-p) (gethash xid *wal-xid-first-lsn*)
-               (unless present-p
-                 (setf first-lsn batch-start-lsn
-                       (gethash xid *wal-xid-first-lsn*) first-lsn))
-               (wal-slot-record-xid-batch-under-wal-lock xid first-lsn))))
-         xids))))
+        (wal-record-active-page-contributor first-xid batch-start-lsn)
+        (when other-xids
+          (maphash (lambda (xid present)
+                     (declare (ignore present))
+                     (wal-record-active-page-contributor xid batch-start-lsn))
+                   other-xids)))))
   (values))
 
 (defun wal-apply-page-images (images &key split-p fault-on-first-write)

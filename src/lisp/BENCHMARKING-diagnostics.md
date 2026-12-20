@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 reusing retired WAL publication maps
+
+On `47c274e1d4c`, 192 batch transactions spent 17.55 ms of 47.09 ms
+instrumented median CPU in COMMIT, including 6.59 ms admitting WAL.
+Parsing took 0.67 ms. The primary now keeps one pair of empty tables
+of capacity at most 16 each after the last reference, spool and queue
+entry retire. A single contributing XID needs no deduplication table.
+The [logical decoding](../backend/replication/logical/snapbuild.c)
+restart position still uses the first batch for each active contributor.
+Commit flush and control-file replacement are unchanged. Restart the
+Lisp image for the scratch structure change.
+
+In a separate trace of the same 192 transactions, page map creations
+fell from 384 in both parent batches to 0 and 8. Alternating primary
+functions in one process gave these paired median changes after warmup.
+
+| Mode | CPU | Allocated | Lower allocation |
+|---|---:|---:|---:|
+| Serial | +0.66% | −6.55% | 6/8 |
+| Pipeline | +0.96% | −6.84% | 6/8 |
+| Batch | −3.67% | −6.87% | 8/8 |
+
+WAL volume varied between runs. Only allocation improved consistently.
+On CPU 6 the fresh comparisons with C passed 7/9 CPU and 7/9 RSS growth
+pairs at 3×. Serial, pipeline and batch CPU medians were 2.21×, 2.79×
+and 3.09×. Both RSS misses had reached their peak before timing, during
+a run sharing a compiler cache with concurrent checks. Absolute peak
+and maximum growth were 338,160 / 77,868 KiB for Lisp and 19,628 / 5,176
+KiB for C. All nine recovery probes passed.
+
+With a private warmed cache and identical compiled-file timestamps
+before and after, the same nine probes passed recovery, 8/9 passed
+3× CPU and 9/9 passed 2× growth. Serial, pipeline and batch CPU medians
+were 2.58×, 2.64× and 2.80×. Batch peaked at 3.002×. Peak / growth
+was 160,812 / 472 KiB for Lisp and 19,588 / 5,140 KiB for C.
+
+Bulk UPDATE and mixed serial controls on CPUs 6 and 11 passed 12/12
+at 3× CPU and 2× growth. Maximum peak / growth in KiB was 161,080 / 672
+for Lisp and 19,412 / 5,152 for C. Strict compilation, 2,536 Rove test
+groups, 1,177 legacy checks, portal snapshots, concurrent UPDATE, commit
+boundaries, async commit and settings, WAL crash recovery and physical
+replay passed. Logical backpressure exceeded the subscriber RSS limit
+on both revisions. With the server's GC interval, both reached a stale
+expectation of `reserved` for an over-cap slot reporting `unreserved`.
+Evidence lives in `../pg-ha-artifacts/pg-mixed-trace.DIYBV8`.
+
 ## P01 filtering UPDATE before decoding payloads
 
 On `8e4f76846ca`, moving 512 keys into an empty range took 2.91 ms

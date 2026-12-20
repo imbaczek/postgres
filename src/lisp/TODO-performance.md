@@ -453,6 +453,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   CPU 11 peaked at 3.054×. All 18 recovery checks passed.
   The [UPDATE prefix comparison](BENCHMARKING-diagnostics.md#p01-filtering-update-before-decoding-payloads)
   measured 2.52× and 3.18× batch medians on CPU 6 in separate runs.
+  [Retired WAL maps](BENCHMARKING-diagnostics.md#p01-reusing-retired-wal-publication-maps)
+  reduced median allocation by 6.6–6.9% across the three transaction
+  modes. Batch was still at 3.09× in the shared-cache recovery run.
+  With an isolated warm cache it reached 2.80× median and 3.002×
+  worst. All 12 bulk UPDATE and serial controls across two cores passed.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)
