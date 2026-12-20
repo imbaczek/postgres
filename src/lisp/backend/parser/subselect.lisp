@@ -135,6 +135,21 @@ references expose the operand evaluated in the outer frame."
   (unless (gethash node seen)
     (setf (gethash node seen) t)))
 
+(defmacro do-insert-value-expressions ((place prepared) &body body)
+  "Visit writable assignment locations before ON CONFLICT and RETURNING.
+Multi-row subscript assignments first evaluate the input vectors in source
+order. Walking the actual cells avoids building a second target list and
+keeps rewrites visible to execution."
+  (let ((query (gensym)) (row (gensym)) (cell (gensym)))
+    `(let ((,query ,prepared))
+       (when (eq (getf ,query :dml-type) :insert)
+         (dolist (,row (getf ,query :indirect-input-rows))
+           (loop for ,cell across ,row
+                 do (symbol-macrolet ((,place (cdr ,cell))) ,@body)))
+         (dolist (,row (getf ,query :rows))
+           (loop for ,cell on ,row
+                 do (symbol-macrolet ((,place (car ,cell))) ,@body)))))))
+
 (defun map-prepared-query-expressions
     (function prepared &optional (depth 0) (seen (make-hash-table :test #'eq)) before-children
                          include-window-validation-keys-p)
@@ -173,6 +188,8 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
                      (mapcar (lambda (form) (expression form level)) (getf state :group-keys))
                      (getf state :set-functions)
                      (mapcar (lambda (form) (expression form level)) (getf state :set-functions)))
+               (do-insert-value-expressions (value state)
+                 (setf value (expression value level)))
                (dolist (target (getf state :targets))
                  (setf (getf target :expr) (expression (getf target :expr) level)))
                (dolist (join (getf state :joins))
@@ -225,6 +242,7 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
     (funcall function (getf prepared :having))
     (dolist (key '(:group-keys :set-functions))
       (mapc function (getf prepared key)))
+    (do-insert-value-expressions (value prepared) (funcall function value))
     (dolist (target (getf prepared :targets)) (funcall function (getf target :expr)))
     (dolist (join (getf prepared :joins)) (funcall function (getf join :qual)))
     (mapc function (getf prepared :window-keys))

@@ -681,6 +681,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   1.189× and 1.291× C. All 28 CPU medians and 868 RSS growth pairs
   met 2×. Eight CPU samples still exceeded 3×.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
+  [Direct INSERT walks](BENCHMARKING-writes.md#walking-insert-assignments-directly)
+  saved about 1.7 MB per setup. GC traces showed collections moving
+  into measured int8 reads as setup shrank. Track this across full runs.
   All 868 Suite v1 pairs passed at 3× on both December 19 and 20.
   Investigate repeatable regressions across matched runs. Across three
   [paired sweeps](BENCHMARKING-storage.md#bounded-sort-and-ascii-validation),

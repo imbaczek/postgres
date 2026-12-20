@@ -2,6 +2,63 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Walking INSERT assignments directly
+
+The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
+was inside VALUES analysis. Each expression had a second reference
+in a two-element target property list and an outer list cell. Removing
+three conses per value saves about 1.73 MB across 36,003 values.
+As in PostgreSQL's `transformInsertStmt` in `parser/analyze.c` and
+the VALUES walk in `nodes/nodeFuncs.c`, the walkers can use the rows.
+One macro visits indirect input cells in source order and then the
+assignment rows. Rewriting changes the cells execution reads.
+INSERT SELECT, conflict and RETURNING targets retain their own walks.
+
+Against `af9a7c202a0`, profiled setup allocation fell from 16.47 to
+14.75 MB for int4, 16.81 to 15.16 for int8, 20.52 to 18.75 for UUID
+and 24.97 to 23.23 for varchar(127). The ten P04 controls covered plain heaps,
+sparse and full expression indexes, several scalar widths and mixed
+strings. After 10,000 warmup rows per case, each build inserted two
+500-row batches per block, alternating first build for eight blocks.
+Reversing startup and query order gave 160 paired blocks altogether.
+Allocation fell in 159 (median −7.98%), CPU in 95 (−3.11%) and wall
+time in 94 (−5.05%). Boolean CPU was about 2% higher in both orders.
+
+The following are supplemental C comparisons. Suite v1 is unchanged.
+CPU columns count passes at 3× and 2× respectively. Peak and maximum
+growth above ready are in KiB. All RSS growth pairs passed 2×.
+
+| Workload | Build | CPU medians | CPU pairs | C peak / growth | Lisp peak / growth |
+|---|---|---|---|---|---|
+| P10 | Parent | 64, 54 of 66 | 180, 151 of 198 | 27972 / 15188 | 165072 / 5420 |
+| P10 | Direct | 66, 50 of 66 | 187, 141 of 198 | 28160 / 15192 | 165556 / 6460 |
+| P11 | Parent | 28, 26 of 28 | 848, 807 of 868 | 25832 / 11372 | 163952 / 4328 |
+| P11 | Direct | 28, 27 of 28 | 846, 751 of 868 | 25896 / 11372 | 164076 / 4888 |
+
+P10 ran primary, width, work and holdout with allocation probes and
+three samples each. Median paired allocation fell 3.95% for plain and
+2.34% for FK inserts. CPU rose 3.5% and 3.7% respectively, with a 7.3%
+increase on the unchanged cascade control. These runs show less 2×
+headroom and do not establish a P10 CPU improvement.
+
+P11 ran the 12 original jobs with 31 samples and no probes. Across
+separate sweeps Lisp CPU rose 12.74% and C CPU rose 9.84% on median.
+Interleaving parent and candidate on CPU 6 with identical query order
+and alternating the first server did not reproduce that slowdown.
+The candidate won 440/868 pairs with a median change of −0.44%.
+Total server CPU rose from 970 to 979 ms including tails.
+
+Separate diagnostic servers enabled SBCL GC logging before startup
+collection. Checking log offsets around each query found collections
+in three int4 queries on the parent. With smaller setups the int4
+collections moved later and three int8 collections moved into measured
+reads. RSS rose 1,436–1,756 KiB during these nine queries. Logging adds
+substantial CPU cost. These traces show why setup allocation can move
+spikes between phases, without identifying individual Suite v1 outliers.
+
+Scripts, raw measurements, GC logs and checks are in
+`../pg-ha-artifacts/pg-view-attribution.ZuAjJe`.
+
 ## Compact SQL tokens for multi-row inserts
 
 The allocation profile of the 1,000-row varchar setup attributed 28.7%

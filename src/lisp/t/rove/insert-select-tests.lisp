@@ -112,13 +112,14 @@
            (scope (make-select-scope))
            (raw (getf (first (parse-statements "INSERT INTO dst VALUES ($1,7),(DEFAULT,$2),('abc',9)")) :rows))
            (original (copy-tree raw)))
-      (multiple-value-bind (rows targets)
-          (analyze-insert-values-rows raw '(2 1) columns scope)
+      (let ((rows (analyze-insert-values-rows raw '(2 1) columns scope)))
         (rove:ok (equal original raw))
         (rove:ok (equalp #(:varchar :int8) *query-parameter-types*))
         (rove:ok (eq :default (first (second rows))))
-        (rove:ok (equal (mapcar (lambda (item) (getf item :expr)) (reverse targets))
-                        (apply #'append rows)))
+        (let ((seen nil))
+          (visit-prepared-query-local-expressions
+           (lambda (expr) (when expr (push expr seen))) (list :dml-type :insert :rows rows))
+          (rove:ok (equal (nreverse seen) (apply #'append rows))))
         (rove:ok (equal '((:varchar 9) (:int8 -1) (:default) (:int8 -1) (:varchar 9) (:int8 -1))
                         (loop for row in rows append
                                               (loop for expr in row
@@ -134,6 +135,26 @@
           (rove:ok (equal "42P08"
                           (handler-case (analyze "INSERT INTO dst VALUES ($1,$1::int),($1,DEFAULT)")
                             (pg-error (condition) (pg-error-sqlstate condition)))))))))
+
+(rove:deftest insert-value-walks-use-executable-locations
+    (let* ((column (make-pg-column :attnum 1 :type :int4))
+           (input (cons column (list :const 1 :type :int4)))
+           (row (list (list :const 2 :type :int4)))
+           (target (list :expr (list :const 3 :type :int4)))
+           (prepared (list :dml-type :insert :indirect-input-rows (list (vector input))
+                           :rows (list row) :targets (list target)))
+           (seen nil))
+      (visit-prepared-query-local-expressions
+       (lambda (expr) (when expr (push (second expr) seen))) prepared)
+      (rove:ok (equal (nreverse seen) '(1 2 3)))
+      (map-prepared-query-expressions
+       (lambda (expr depth)
+         (declare (ignore depth))
+         (list :const (+ 10 (second expr)) :type :int4))
+       prepared)
+      (rove:ok (equal (mapcar #'second (list (cdr input) (car row) (getf target :expr)))
+                      '(11 12 13)))
+      (rove:ok (eq column (car input)))))
 
 (rove:deftest insert-select-analysis
     (let* ((*catalog* (make-catalog))

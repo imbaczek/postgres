@@ -45,21 +45,16 @@ shares the read-only type and typmod of its column within this statement."
     inputs))
 
 (defun analyze-insert-values-rows (raw-rows attnums columns scope)
-  "Return assignment rows and the reversed targets for DML analysis."
+  "Keep assignments in row order for both execution and expression walks."
   (let ((destinations (loop for attnum in attnums
                             for column = (aref columns (1- attnum))
                             collect (list column :type (pg-column-type column)
                                                  :typmod (pg-column-typmod column))))
-        (width (length attnums))
-        (targets nil))
-    (values (loop for row in raw-rows
-                  do (unless (= (length row) width)
-                       (ereport "42601" "VALUES lists must all be the same length"))
-                  collect (let ((expressions (analyze-insert-values-row row destinations scope)))
-                            (dolist (expression expressions)
-                              (push (list :expr expression) targets))
-                            expressions))
-            targets)))
+        (width (length attnums)))
+    (loop for row in raw-rows
+          do (unless (= (length row) width)
+               (ereport "42601" "VALUES lists must all be the same length"))
+          collect (analyze-insert-values-row row destinations scope))))
 
 (defun analyze-dml-set-subquery (source width scope)
   "Analyze a SET subquery once and expose its typed fields in output order."
@@ -751,11 +746,7 @@ and run before the destination coercion."
                 (when (getf ast :column-targets)
                   (multiple-value-setq (attnums rows source source-assignments indirect-input-rows)
                     (analyze-indirect-insert ast table columns scope))
-                  (dolist (item source-assignments) (push item targets))
-                  (dolist (row indirect-input-rows)
-                    (loop for cell across row do (push (list :expr (cdr cell)) targets)))
-                  (dolist (row rows)
-                    (dolist (expression row) (push (list :expr expression) targets))))
+                  (dolist (item source-assignments) (push item targets)))
                 (when (and (eq (getf ast :type) :insert) (not (getf ast :column-targets)))
                   (let ((names (getf ast :columns)))
                     (when (and names (/= (length names)
@@ -785,8 +776,7 @@ and run before the destination coercion."
                       (t
                        (let ((raw-rows (getf ast :rows)))
                          (check-arity (length (first raw-rows)) names)
-                         (multiple-value-setq (rows targets)
-                           (analyze-insert-values-rows raw-rows attnums columns scope)))))))
+                         (setf rows (analyze-insert-values-rows raw-rows attnums columns scope)))))))
                 (setf sets (analyze-dml-update-assignments
                             (getf ast :sets) table scope (or (getf ast :alias) (pg-class-name table)) scope-table))
                 (dolist (assignment sets) (push (list :expr (cdr assignment)) targets)))
