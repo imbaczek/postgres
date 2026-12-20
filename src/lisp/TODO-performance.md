@@ -367,6 +367,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   was discarded. Pipeline and batch reached 3.122× and 3.387× on the
   unchanged engine. Any heap-only design must also preserve indexed
   traversal under old snapshots and handle standby replay conflicts.
+  [Immediate literal reads](BENCHMARKING-diagnostics.md#p01-and-p08-immediate-literal-reads)
+  saved 32% of P01 point-read allocation and 5–8% in mixed transactions.
+  Before the final callback changes, warm serial, pipeline and batch
+  CPU medians against C were 2.334×, 2.959× and
+  2.971×. Pipeline and batch each missed one of three pairs.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
@@ -490,6 +495,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
+  [Immediate literal reads](BENCHMARKING-diagnostics.md#p01-and-p08-immediate-literal-reads)
+  cut median CPU 12.56% and allocation 26.03% across 30 paired comparisons.
+  Before the final callback changes, all 30 fresh simple read pairs
+  passed 3× CPU and RSS growth against C.
   Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
   met both limits after the iterator changes.

@@ -517,6 +517,32 @@ def check_literal_dml(server, reader, writer):
         writer.query("DROP TABLE literal_write")
 
 
+def check_literal_versions(server, reader, writer, query):
+    """A second physical TID must resume with the same snapshot and one description."""
+    def lookup(expected, status):
+        reader.send(b"Q", (query + "'1'").encode() + b"\0")
+        kind, description = reader.receive()
+        assert kind == b"T", (kind, description)
+        kind, body = reader.receive()
+        assert kind == b"D" and reader.data_row(body) == [expected], (kind, body)
+        assert reader.receive() == (b"C", b"SELECT 1\0")
+        assert reader.receive() == (b"Z", status)
+        return description
+
+    before = snapshot_count(server)
+    reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    description = lookup("12", b"T")
+    writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
+    server.control("(setf *probe-handled* nil *probe-owned* nil)")
+    assert lookup("12", b"T") == description
+    reader.query("COMMIT")
+    assert lookup("90", b"I") == description
+    server.control("""
+        (assert (equal *probe-handled* '(nil nil)))
+        (assert (equal *probe-owned* '(nil nil)))""")
+    assert snapshot_count(server) == before
+
+
 def check_simple_scan(server, reader, writer):
     """Reuse a plan across literals while resolving every value and admission anew."""
     writer.query("CREATE TABLE literal_probe(k int, v int)")
@@ -528,6 +554,8 @@ def check_simple_scan(server, reader, writer):
     server.control("""
         (defparameter *probe-plans* nil)
         (defparameter *probe-keys* nil)
+        (defparameter *probe-owned* nil)
+        (defparameter *probe-handled* nil)
         (defparameter *probe-activity* nil)
         (defparameter *probe-template-hits* 0)
         (defparameter *probe-prepare* (symbol-function 'prepare-simple-scan-result))
@@ -541,11 +569,14 @@ def check_simple_scan(server, reader, writer):
               (symbol-function 'probe-terminal-index-row)
               (lambda (table index layout slot value)
                 (push value *probe-keys*)
+                (push (not (null *query-execution-owner*)) *probe-owned*)
                 (push (backend-activity-query *backend*) *probe-activity*)
-                (funcall *probe-row* table index layout slot value)))""")
+                (multiple-value-bind (row handled) (funcall *probe-row* table index layout slot value)
+                  (push handled *probe-handled*)
+                  (values row handled))))""")
     try:
         check_literal_inputs(server, reader, writer)
-        server.control("(setf *probe-plans* nil *probe-keys* nil *probe-template-hits* 0)")
+        server.control("(setf *probe-plans* nil *probe-keys* nil *probe-owned* nil *probe-template-hits* 0)")
         assert reader.query(query + "'1'") == [["12"]]
         assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'700'") == []
@@ -553,6 +584,7 @@ def check_simple_scan(server, reader, writer):
             (assert (= 3 (length *probe-plans*)))
             (assert (= 2 *probe-template-hits*))
             (assert (equal *probe-keys* '(700 2)))
+            (assert (equal *probe-owned* '(nil nil)))
             (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
         # Activity text differs for each batched statement. Reuse the plan,
         # but observe writes made by an earlier command in the same message.
@@ -571,7 +603,7 @@ def check_simple_scan(server, reader, writer):
         assert reader.query("SELECT k FROM literal_probe WHERE k = 6; "
                             "SELECT k FROM literal_probe WHERE k = 7") == [["6"], ["7"]]
         server.control("(assert (= 1 *probe-template-hits*))")
-        writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
+        check_literal_versions(server, reader, writer, query)
         assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'1'") == [["90"]]
         assert reader.query("SELECT v, k, v FROM literal_probe WHERE k = '1'") == [["90", "1", "90"]]
@@ -644,6 +676,8 @@ def check_simple_scan(server, reader, writer):
             (makunbound '*probe-plans*)
             (makunbound '*probe-template-hits*)
             (makunbound '*probe-keys*)
+            (makunbound '*probe-owned*)
+            (makunbound '*probe-handled*)
             (makunbound '*probe-prepare*)
             (makunbound '*probe-row*)""")
         writer.query("DROP TABLE literal_probe")

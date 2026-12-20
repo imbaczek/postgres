@@ -363,6 +363,135 @@ Absolute peaks reached 197,320 KiB Lisp and 48,612 KiB C.
 The local archive is `../pg-ha-artifacts/pg-wal-retire.NuQcy7`.
 Suite v1 remains unchanged.
 
+### P01 and P08 immediate literal reads
+
+The [simple query executor](backend/tcop/extended-query.lisp) can finish
+a cached single-column lookup under the statement's active snapshot.
+It still matches the complete literal template, registers the readers,
+checks the plan and storage identities and takes an index read lease.
+Like [C simple queries](../backend/tcop/postgres.c), the lookup runs to
+completion before the next statement. No portal needs to retain state
+after a singleton hit or miss.
+
+Several physical TIDs can share a unique key across snapshots. When
+the direct reader finds them, a transient portal takes over with the
+same plan, registered readers, bound key and snapshot. The
+[wire test](t/portal-snapshot.py) checks that the direct probe declined,
+the old and new snapshots saw their respective values and each lookup
+sent exactly one description and completion. Suspended portals still
+own their execution state.
+
+On CPU 6, paired runs alternated six SELECT functions from
+`25bc1daeb30` loaded through the control REPL with the compiled changes.
+The first measurements and C comparisons preceded the final callback
+lifetime declarations. The last paired run below includes them.
+Each arm had a warmup. The P08 runs used the five simple query workloads
+with 50,000 rows, 3,000 reads per sample and three measured pairs per
+outcome. The table shows median paired changes for hits / misses.
+
+| Key | CPU | Allocation | Lower CPU |
+|---|---:|---:|---:|
+| int4 | −11.97% / −17.02% | −25.70% / −25.97% | 6/6 |
+| int8 | −12.81% / −12.58% | −24.98% / −25.58% | 6/6 |
+| UUID | −13.93% / −9.10% | −24.67% / −25.07% | 4/6 |
+| text | −12.99% / −11.30% | −22.38% / −22.85% | 6/6 |
+| varchar(127) | −11.66% / −10.61% | −23.73% / −24.15% | 6/6 |
+
+Across 30 pairs, median CPU fell 12.20%, elapsed time 5.01% and
+allocation 24.88%. GC CPU totaled 25.00 ms before and 22.44 ms after.
+Both arms shared a Lisp process with a peak of 253,196 KiB.
+
+An earlier paired run before the final scope and assertion changes used
+fresh 2,048-row tables, 768 point reads, 192 ordered range queries or
+192 mixed transactions per sample. Deferring spill setup alone in a
+separate prototype saved only 2.78% of point-read allocation.
+
+| Workload | Lower CPU | CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Point reads | 8/8 | −18.54% | −6.53% | −29.42% |
+| Composite range | 7/8 | −1.63% | −1.59% | +0.27% |
+| Serial | 4/8 | +1.39% | +1.48% | −6.25% |
+| Pipeline | 5/8 | −0.24% | +1.25% | −6.76% |
+| Batch | 5/8 | −6.12% | −5.99% | −5.62% |
+
+Mixed transaction CPU was inconsistent. One serial sample used 142.69 ms
+on the new path and one batch sample used 104.63 ms on the old path,
+both with zero GC CPU. GC CPU over all 40 pairs totaled 14.64 ms before
+and 5.50 ms after. The shared peak reached 173,304 KiB.
+
+Fresh comparisons with C used CPU 6. The five frozen simple P08 jobs
+passed 30/30 CPU and RSS growth pairs at 3×. At 2×, CPU passed 29/30
+and RSS growth passed 24/30. The CPU medians ranged from 1.229× to
+1.684×. One text hit reached 2.010×. Five P01–P03 controls passed
+15/15 CPU pairs and 12/15 RSS growth pairs at 3×. Mixed transactions
+passed 8/9 CPU and 7/9 RSS growth pairs at 3×.
+
+These runs overlapped reload tests on another core that rebuilt the
+shared compilation cache. Absolute peaks in KiB for Lisp / C reached
+349,928 / 48,736 on P08, 351,176 / 30,004 on P01–P03 and
+339,420 / 19,560 on mixed transactions. The pipeline and serial
+second samples reached 22.613× and 3.713× RSS growth. All five RSS
+growth misses at 3× had already reached their peaks before timing. Isolate reload
+tests from benchmark caches. Keep the affected results above.
+
+After reload tests finished, separate warm checks of varchar(127)
+simple reads, P01 point reads and P03 sequential composite ranges
+passed all 12 CPU and RSS pairs at 2×. The varchar peak fell to
+197,692 KiB. Warm mixed results follow, with median times in ms for
+Lisp / C.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 72.22 / 31.51 | 178.31 / 140.02 | 2.334× / 2.752× | 3/3 | 4,323,104 | 0.083× | 161,088 / 19,484 |
+| Pipeline | 59.32 / 20.13 | 122.60 / 69.72 | 2.959× / 3.142× | 2/3 | 4,347,328 | 0.095× | 160,480 / 19,612 |
+| Batch | 48.74 / 16.41 | 83.56 / 49.37 | 2.971× / 3.468× | 2/3 | 4,208,448 | 0.084× | 161,076 / 19,692 |
+
+All nine warm mixed pairs met 2× RSS growth and none met 2× CPU.
+Both mixed runs recorded zero GC CPU and 4,771,584 / 44,704 WAL bytes
+per sample. Pipeline and batch still have little CPU headroom.
+
+The other 14 frozen P08 point jobs exercise the prepared protocol.
+They passed 77/84 CPU pairs at 3×, 12/84 at 2× and 84/84 RSS pairs
+at 2×. Absolute peaks reached 205,884 / 51,072 KiB. Three CPU medians
+exceeded 3×. Int4 serial misses reached 3.0003× and UUID pipeline hits
+and misses reached 3.348× and 3.054×. Int4 serial hits had two unusually
+slow C samples at 243.59 and 225.18 ms versus 61.16 ms on the third.
+Across the full set of point jobs, 107/114 CPU and 114/114 RSS growth
+pairs met 3×. At 2×, CPU passed 41/114 and RSS growth passed 108/114.
+
+The first paired prepared checks found a 1.35% allocation increase
+at both depths. Portal installation and the index lease callback now
+declare dynamic extent. Neither callback survives its caller. The
+final comparison uses the same keys, warmup and three measured pairs
+per outcome. The 30 serial pairs had median CPU +0.64% and allocation
+−4.87%. The 30 depth-32 pairs had CPU −1.37% and allocation −4.60%.
+The shared peak was 255,816 KiB. These controls show a consistent
+allocation saving and mixed CPU results.
+
+With the final callback declarations, all 30 simple P08 pairs used
+less CPU. Median paired changes were −12.56% CPU, −5.79% elapsed and
+−26.03% allocation. GC CPU totaled 24.37 ms before and 22.80 ms after.
+The shared peak was 258,032 KiB. The same final comparison for P01
+and the composite range control gave the following paired changes.
+
+| Workload | Lower CPU | CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Point reads | 8/8 | −13.62% | −4.38% | −31.95% |
+| Composite range | 5/8 | −2.75% | −2.60% | −1.14% |
+| Serial | 4/8 | −0.36% | +1.30% | −8.30% |
+| Pipeline | 8/8 | −4.67% | −3.13% | −4.90% |
+| Batch | 6/8 | −3.46% | −2.02% | −6.19% |
+
+Across these 40 pairs, GC CPU totaled 12.50 ms before and 5.39 ms
+after. The shared peak was 172,816 KiB. Serial mixed CPU remains
+inconclusive. Strict compilation, 2,496 Rove tests and 1,177 legacy
+tests passed. The wire and portal checks covered snapshot fallback,
+command completion, statement statistics and portal lifetime. DML,
+index lock contention, physical replay and shutdown also passed.
+
+The local archive is `../pg-ha-artifacts/pg-simple-terminal.7gP9td`.
+These targeted runs leave the Suite v1 qualification score unchanged.
+
 ### P01 heap placement during mixed updates
 
 At `33eb6f05728` the [message diagnostic](t/mixed-reference.py) changes
