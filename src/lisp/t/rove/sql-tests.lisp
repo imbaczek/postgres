@@ -2449,7 +2449,7 @@
                                           (format-query-plan-json plan relations t nil 0.0d0)))))))
         (reset-backend-transaction *backend*))))
 
-(rove:deftest ordinary-portal-builds-only-the-executable-root
+(rove:deftest ordinary-portal-builds-only-executable-plans
     (flet ((portal-plan ()
              (prepare-select-result (first (parse-statements "select count(*)")))))
       (let* ((plan (portal-plan))
@@ -2469,7 +2469,8 @@
              (source (first relations))
              (rows nil))
         (rove:ok (null (query-plan-logical plan)))
-        (rove:ok (getf source :subquery-logical))
+        (rove:ng (getf source :subquery-logical))
+        (rove:ng (query-plan-alternatives (getf source :subquery-plan)))
         (rove:ok (getf source :subquery-physical))
         (map-query-plan-rows plan relations (lambda (row) (push (aref (car row) 0) rows)))
         (rove:ok (equal rows '(7))))
@@ -2485,6 +2486,35 @@
               (progn
                 (map-query-plan-rows plan nil (lambda (row) (declare (ignore row))))
                 (rove:ok (= 1 (plan-node-metadata-actual-rows (gethash root (query-plan-metadata plan)))))))))))
+
+(rove:deftest portal-set-arms-keep-executable-relation-handles
+    (dolist (mode '(:ordinary :rows :estimates))
+      (let* ((*query-plan-instrumentation-p* (and (eq mode :rows) :rows))
+             (*explain-estimates-p* (eq mode :estimates))
+             (ast (first (parse-statements
+                          "select a.x from (select 7 as x) a union all select b.x from (select 9 as x) b")))
+             (plan (prepare-select-result ast))
+             (relations (getf (query-plan-prepared plan) :relations))
+             (nodes (collect-query-plan-nodes (query-plan-physical plan)))
+             (handles (mapcar #'second (remove-if-not #'query-plan-relation-node-p nodes)))
+             (rows nil))
+        (rove:ok (equal handles '(0 1)))
+        (rove:ok (= 2 (length relations)))
+        (if (eq mode :ordinary)
+            (progn
+              (rove:ng (query-plan-logical plan))
+              (rove:ok (zerop (hash-table-count (query-plan-metadata plan))))
+              (dolist (relation relations)
+                (rove:ng (getf relation :subquery-logical))
+                (rove:ng (query-plan-alternatives (getf relation :subquery-plan)))))
+            (progn
+              (rove:ok (query-plan-logical plan))
+              (rove:ok (every (lambda (node) (gethash node (query-plan-metadata plan))) nodes))
+              (dolist (relation relations)
+                (rove:ok (getf relation :subquery-logical))
+                (rove:ok (query-plan-alternatives (getf relation :subquery-plan))))))
+        (map-query-plan-rows plan relations (lambda (row) (push (aref (car row) 0) rows)))
+        (rove:ok (equal (nreverse rows) '(7 9))))))
 
 (rove:deftest test-query-plan-ir-and-count-aggregate
     (let* ((ast (first (parse-statements

@@ -319,16 +319,14 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          '(:ctes :set-operation :sublinks :set-functions :windows)))
         body))))
 
-(defun plan-prepared-select (prepared &key outer-relations portal-root-p
-                             &aux (*planner-relation-sizes* nil)
-                               (physical-only-p (and portal-root-p (not *query-plan-instrumentation-p*)
-                                                     (not *explain-estimates-p*))))
+(defun plan-prepared-select (prepared &key outer-relations physical-only-p
+                             &aux (*planner-relation-sizes* nil))
   "Build child plans without the catalog lock, then flatten their registration.
 OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
 The resulting scan range retains only the estimated probe count.
-An ordinary portal executes only the winning physical tree. Child plans
-still need their logical trees for rebasing into the parent. Set operations
-use the full union planner to combine the arms."
+Ordinary portals need only the chosen physical tree, including FROM
+subqueries and set-operation arms. Inspection and instrumentation still
+build full child plans in their own relation domains."
   ;; A false or null gate suppresses input; retain it above grouping when it
   ;; came from HAVING.  An all-true HAVING becomes a canonical true qual.
   (when (getf prepared :has-having)
@@ -354,7 +352,7 @@ use the full union planner to combine the arms."
     (setf (getf prepared :window-keys) (mapcar #'fold-window-key-constant (getf prepared :window-keys))))
   (plan-query-ctes prepared)
   (when (getf prepared :set-operation)
-    (return-from plan-prepared-select (plan-prepared-union prepared)))
+    (return-from plan-prepared-select (plan-prepared-union prepared physical-only-p)))
   (plan-expression-subqueries prepared)
   (plan-cte-reference-filters prepared)
   (push-view-reference-filters prepared)
@@ -364,13 +362,14 @@ use the full union planner to combine the arms."
              (pull-up-body (or body (plain-derived-sum-body relation)))
              (pulled (and pull-up-body (pull-up-inline-set-sum prepared relation pull-up-body))))
         (when pulled
-          (return-from plan-prepared-select (plan-prepared-select pulled :portal-root-p portal-root-p)))
+          (return-from plan-prepared-select (plan-prepared-select pulled :physical-only-p physical-only-p)))
         (when (and body
                    (notany (lambda (key) (getf body key)) '(:order :aggregate-p :distinct :has-having))
                    (inline-set-output-unused-p prepared))
           (prune-inline-set-output body))
         (setf (getf relation :subquery-plan)
               (plan-prepared-select (or body (getf relation :subquery-prepared))
+                                    :physical-only-p physical-only-p
                                     :outer-relations
                                     ;; Earlier joins, filters or early stops can change the probe count.
                                     (when (and (getf relation :lateral-dependent)

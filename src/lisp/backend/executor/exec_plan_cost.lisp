@@ -983,7 +983,7 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   (setf (getf prepared :relations) registered)
   (let ((plan (%make-query-plan :logical logical :physical physical
                                 :alternatives alternatives :prepared prepared)))
-    ;; Only an uninstrumented portal root omits its logical tree.
+    ;; Uninstrumented portal plans omit their logical trees.
     ;; Admission still consults the map when it downgrades an index scan.
     (unless logical (return-from finish-query-plan plan))
     (dolist (node (collect-query-plan-nodes physical))
@@ -1073,17 +1073,18 @@ as well. A physical ordered limit can use the bounded top-N node."
                :detail "Some of the datatypes only support hashing, while others only support sorting."))
     (list kind (if sort-p :sorted :hashed) keys)))
 
-(defun plan-prepared-union (prepared)
+(defun plan-prepared-union (prepared physical-only-p)
   (let* ((relations nil) (logical-arms nil) (physical-arms nil)
                          (kind (getf prepared :set-operation))
                          (spec (when (member kind '(:intersect :intersect-all :except :except-all))
                                  (set-operation-plan-specification prepared))))
     (loop for arm in (list (getf prepared :left) (getf prepared :right))
           for coercions in (getf prepared :coercions)
-          for child = (plan-prepared-select arm)
+          for child = (plan-prepared-select arm :physical-only-p physical-only-p)
           for offset = (length relations)
-          do (push (list coercions (rebase-select-plan-tree (query-plan-logical child) offset))
-                   logical-arms)
+          do (unless physical-only-p
+               (push (list coercions (rebase-select-plan-tree (query-plan-logical child) offset))
+                     logical-arms))
              (push (list coercions (rebase-select-plan-tree (query-plan-physical child) offset))
                    physical-arms)
              (setf relations (append relations (getf (query-plan-prepared child) :relations))))
@@ -1102,5 +1103,5 @@ as well. A physical ordered limit can use the bounded top-N node."
                                     (select-distinct-keys prepared)
                                     tree)))
                  (finish-select-plan-tree tree prepared physical-p))))
-      (finish-query-plan prepared relations (union-tree logical-arms nil)
+      (finish-query-plan prepared relations (unless physical-only-p (union-tree logical-arms nil))
                          (union-tree physical-arms t) nil))))

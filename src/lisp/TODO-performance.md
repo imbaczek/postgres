@@ -701,6 +701,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   supplemental medians passed 2×, with 859/868 CPU pairs at 3×.
   Track slower int8 counts separately. Tracing showed the primary
   counts bypassing the changed decoder.
+  [Planning through derived tables and set operations](BENCHMARKING-storage.md#p11-planning-through-derived-tables-and-set-operations)
+  reduced nested count allocation 12.57% and set-operation allocation
+  17.87%. All 28 supplemental CPU medians passed 2×. Count CPU
+  changes varied across interleaved and separate runs.
 
 ### Prioritized performance investigation
 

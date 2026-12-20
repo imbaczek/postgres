@@ -2,6 +2,57 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 planning through derived tables and set operations
+
+The nested varchar allocation profile in the preceding scan investigation
+attributed 37.2% of samples to PLAN-PREPARED-SELECT, including 16.1% to
+rebasing child plan trees. Ordinary portals already omitted the root's
+logical plan. Their derived tables still built logical trees, alternatives
+and node metadata, then copied logical trees into the parent.
+
+Following the separation of path selection and plan creation in C
+`standard_planner` and relation numbering in `set_plan_references`,
+propagate the portal's request for just the selected physical tree into
+FROM children and set-operation arms. Keep physical relation offsets,
+registration and access-path reconciliation. Plan inspection, row
+instrumentation and estimates retain full trees. CTE producers and
+expression subplans still use their own planning contexts.
+
+Two builds alternated first position on CPU 6 against `eab44e77cf8`.
+Each P11 primary type ran eight blocks of 32 queries per phase.
+Three independent UNION ALL controls from `limit-numeric.py` and
+`scalar-functions-from.py` ran eight blocks of 128 queries each.
+Changes are medians of paired block differences relative to the parent.
+
+| Workload | Lower allocation | Allocation | Lower CPU | CPU |
+|---|---:|---:|---:|---:|
+| Direct count | 16/32 | +0.03% | 14/32 | +1.71% |
+| Single view | 30/32 | −6.14% | 13/32 | +0.81% |
+| Nested view | 32/32 | −12.57% | 13/32 | +1.84% |
+| Set operations | 24/24 | −17.87% | 17/24 | −4.08% |
+
+Across count blocks GC CPU totaled 8.77 vs 7.91 ms. Set operations
+used 8.90 vs 9.12 ms. In an interleaved comparison of all 12 P11 jobs
+the candidate won 475/868 CPU pairs, with median change −2.63% and
+total CPU 979 vs 970 ms. Int8 direct rose 8.38% while view and nested
+fell 5.29% and 4.58%. These measurements support lower planning
+allocation. Count CPU changes varied between experiments.
+
+Separate supplemental C runs used 31 samples per phase. Both passed
+28/28 CPU medians and 868/868 ready-relative RSS pairs at 2×.
+Individual CPU passes went from 845 to 859 at 3× and 769 to 826 at 2×.
+Peak RSS / maximum growth in KiB was 25,764 / 11,312 for C in both
+runs and 164,488 / 4,752 then 164,052 / 4,956 for Lisp. Absolute int8
+direct CPU medians varied from 1.09 to 0.43 ms across these runs, so
+use interleaved measurements for attribution. Suite v1 is unchanged.
+
+The differential check covered UNION, INTERSECT and EXCEPT with and
+without ALL, both directly and under a count. EXPLAIN and EXPLAIN
+ANALYZE each showed two index scans for the indexed UNION ALL.
+SQL PREPARE returned 42601 on Lisp. A named wire statement returned
+17 and 25, then just 17 after replacing the view, matching PostgreSQL.
+Scripts, logs and samples are in `../pg-ha-artifacts/pg-plan-rebase.UGI0UF`.
+
 ## P11 fixed columns after inline text
 
 On `12cdc726cfc` the ordered varchar(127) bounded sort spent 42.7% of

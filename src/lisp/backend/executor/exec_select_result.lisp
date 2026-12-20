@@ -17,7 +17,9 @@ Compare the advertised column shape, independently of result format codes."
 
 (defun prepare-select-result (ast &optional prepared)
   "Plan AST or its analyzed query and derive the final wire descriptor."
-  (let* ((plan (plan-prepared-select (or prepared (prepare-select ast)) :portal-root-p t))
+  (let* ((plan (plan-prepared-select (or prepared (prepare-select ast))
+                                     :physical-only-p (not (or *query-plan-instrumentation-p*
+                                                               *explain-estimates-p*))))
          (targets (getf (query-plan-prepared plan) :targets)))
     (values plan targets (mapcar #'target->result-column targets))))
 
