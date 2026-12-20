@@ -756,7 +756,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   at 3.034×. [Reverse-ordered projections](BENCHMARKING-joins.md#reverse-ordered-projections)
   brought the paired float4/float8 DESC medians to 2.430×/2.404× and
   fresh DESC medians to 2.671×/2.876×. Keep both directions as controls.
-- [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
+- [x] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the
   skewed and small partition controls still exceeded 3× in both runs.
@@ -771,6 +771,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The [ordered input check](BENCHMARKING-joins.md#already-ordered-window-inputs)
   saved 20.49% allocation on four cases at 4 MiB. Fresh small
   partitions missed with GC at 4 MiB and wide partitions at 64 KiB.
+  [Sorting on scan rows](BENCHMARKING-joins.md#sorting-relative-windows-on-scan-rows)
+  brought all 72 fresh pairs within 3× CPU and 2× RSS growth across
+  both settings. All 64 longer low-memory pairs passed 3× CPU.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.

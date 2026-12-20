@@ -5448,14 +5448,16 @@ the sort because sampled correlation cannot prove monotonicity."
                                   (eq (or distinct-node node) *select-terminal-sort-node*)
                                   (null deferred)
                                   (not *datum-origin-capture*))))
-      (multiple-value-bind (input scratch source)
+      (multiple-value-bind (input scratch source window-order)
           (if bounded-p
               (make-top-n-input-iterator child relations (second node) projected-only-p)
-              (or (and projected-only-p (not distinct-node) (not sorted-item-consumer)
-                       (make-sorted-relative-window-input child relations (second node)))
-                  (make-physical-plan-iterator child relations)))
+              (multiple-value-bind (relative order)
+                  (when (and projected-only-p (not distinct-node) (not sorted-item-consumer))
+                    (make-sorted-relative-window-input child relations (second node)))
+                (if relative (values relative nil nil order)
+                    (make-physical-plan-iterator child relations))))
         (let ((buffer (make-select-sort-iterator
-                       input (second node) :scratch scratch :source source
+                       input (or window-order (second node)) :scratch scratch :source source
                        :limit (and bounded-p (third node))
                        :metadata metadata :sorted-item-consumer sorted-item-consumer
                        :distinct-node distinct-node :sort-node node

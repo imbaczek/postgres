@@ -1172,40 +1172,50 @@ directly. The ordinary group iterator also needs padded rows for replay."
          (source (make-window-stage-source input stage nil index)))
     (make-window-buffered-frame-iterator source stage aggregates index terminal-project)))
 
-(defun terminal-window-input (input stage)
-  "Keep the original scan row when a terminal window only needs column keys.
-Window analysis can also reference key slots in arguments and FILTER.
-Undo that substitution on a private stage. Computed keys still need the
-ordinary projection for evaluation order and single evaluation.
-The ordinary sequential scan supplies owned rows, so :PRIVATE-INPUT-P
-remains valid. Terminal projection never writes into their missing slots."
-  (unless (and (eq (first input) :window-input)
-               (getf stage :private-input-p)
-               (eq (first (third input)) :seq-scan)
-               (every (lambda (key) (eq (first key) :col)) (second input)))
-    (return-from terminal-window-input (values input stage)))
-  (labels ((restore (expr)
+(defun terminal-window-input (input stage &optional final-order)
+  "Keep owned scan rows when a terminal window can discard its extra slots.
+For LEAD/LAG under a final sort the stage decorator may also compute keys,
+provided it evaluates each exactly once in analysis order. Arguments and
+the final sort may reuse plain columns but never recompute a key."
+  (labels ((fallback () (return-from terminal-window-input (values input stage final-order)))
+           (column-p (key) (eq (first key) :col))
+           (restore (expr)
              (cond ((atom expr) expr)
-                   ((eq (first expr) :col) (window-input-expression expr))
-                   ((member (first expr) '(:subplan :outer-ref)) expr)
+                   ((column-p expr)
+                    (let ((key (window-input-expression expr)))
+                      (unless (column-p key) (fallback))
+                      key))
+                   ((member (first expr) '(:subplan :outer-ref :sort-output)) expr)
                    (t (map-local-expression-operands #'restore expr))))
+           (restore-order (order function)
+             (mapcar (lambda (item) (cons (funcall function (car item)) (cdr item))) order))
            (restore-function (descriptor)
              (let ((copy (copy-list descriptor)))
-               (map-window-row-expressions #'restore copy)
+               (if final-order
+                   ;; Relative readers only evaluate the value, offset and default.
+                   (setf (getf copy :input) (mapcar #'restore (getf descriptor :input)))
+                   (map-window-row-expressions #'restore copy))
                copy)))
-    (let ((copy (copy-list stage)))
-      (setf (getf copy :partition) (mapcar #'restore (getf stage :partition))
-            (getf copy :order) (mapcar (lambda (item) (cons (restore (car item)) (cdr item)))
-                                       (getf stage :order))
+    (unless (and (eq (first input) :window-input)
+                 (getf stage :private-input-p)
+                 (eq (first (third input)) :seq-scan))
+      (fallback))
+    (let ((copy (copy-list stage))
+          (computed (remove-if #'column-p (second input))))
+      (when (and computed (null final-order)) (fallback))
+      (setf (getf copy :partition) (mapcar #'window-input-expression (getf stage :partition))
+            (getf copy :order) (restore-order (getf stage :order) #'window-input-expression)
             (getf copy :functions) (mapcar #'restore-function (getf stage :functions)))
-      (values (third input) copy))))
+      (unless (equal computed (remove-if #'column-p (mapcar #'car (window-stage-order copy))))
+        (fallback))
+      (values (third input) copy (restore-order final-order #'restore)))))
 
 (defun make-sorted-relative-window-input (node relations order)
   "Feed a projected-only sort from LEAD/LAG results and borrowed source columns.
 The ordinary projector copies the entire window row to fill its output slots.
 Here the sort keeps only a fresh target vector and extracts keys before
-the next pull. Retain the window key projection because ORDER BY may
-read its materialized columns. The first zero-based result slot bounds
+the next pull. Return the corresponding sort order as a second value
+when column positions change. The first zero-based result slot bounds
 the one-based input column numbers. Reject keys needing unwritten slots."
   (multiple-value-bind (indices mode) (terminal-window-result-indices node)
     (when (and indices (eq mode :relative))
@@ -1217,12 +1227,15 @@ the one-based input column numbers. Reject keys needing unwritten slots."
                     always (case (first key)
                              (:sort-output t)
                              (:col (<= 1 (second key) width))))
-          (make-buffered-window-stage
-           (make-physical-plan-iterator (third window) relations) stage nil
-           (lambda (results row)
-             (setf (car pair) (map 'vector (lambda (index) (svref results index)) indices)
-                   (cdr pair) row)
-             (values pair t))))))))
+          (multiple-value-bind (input stage keys) (terminal-window-input (third window) stage order)
+            (values
+             (make-buffered-window-stage
+              (make-physical-plan-iterator input relations) stage nil
+              (lambda (results row)
+                (setf (car pair) (map 'vector (lambda (index) (svref results index)) indices)
+                      (cdr pair) row)
+                (values pair t)))
+             keys)))))))
 
 (defun make-terminal-window-iterator (node relations values-only-p)
   "Project bare window results for the synchronous wire encoder.

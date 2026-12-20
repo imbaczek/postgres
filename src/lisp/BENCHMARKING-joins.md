@@ -2,6 +2,46 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Sorting relative windows on scan rows
+
+On `9a2fd32e957`, four of the [twelve LEAD/LAG cases](#terminal-lead-and-lag)
+copied the scan row into a padded vector before building the window sort
+keys. The [terminal reader](backend/executor/exec_cursor_window.lisp)
+now keeps the owned scan row and restores column references for both
+LEAD/LAG and the final sort. The window sort computes keys only if it can
+preserve their evaluation order and multiplicity. A computed key reused
+by an argument or the final sort still needs a materialized slot.
+
+Six alternating pairs per case, eight executions per arm, include GC.
+Changes are paired medians on the four affected cases. Pass counts cover
+all twelve cases.
+
+| work_mem | CPU change | Allocation change | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|
+| 4 MiB | −11.39% | −16.24% | 68 → 71/72 | 33 → 39/72 |
+| 64 KiB | −6.35% | −14.73% | 64 → 66/72 | 19 → 20/72 |
+
+At 64 KiB small partitions cost 15.75% more CPU in the short comparison.
+Repeating all four affected cases with 16 pairs of 20 executions each,
+small partitions won 13/16 and saved 7.89% CPU. Together they won 52/64,
+saved 7.21% CPU and 14.81% allocation, and went from 59 to 64/64 at 3×.
+All 15 moving RANGE control medians passed 3× at both settings, with
+178 → 179/180 passing observations.
+
+Three fresh starts per setting went from 65 to 72/72 at 3× CPU and
+27 to 34/72 at 2×. Small partitions at 4 MiB fell from 7.192× to
+1.978× and wide partitions at 64 KiB from 6.806× to 1.866×. Measured
+GC CPU fell from 14.27 ms to zero. All 72 RSS growth pairs passed 2×.
+Maxima in KiB were 1,664 growth and 161,904 absolute for Lisp, 5,924
+and 20,192 for C. A separate 4 MiB run overlapping formatting passed
+36/36 CPU and 24/36 RSS. Its second server had already peaked at
+351,636 KiB before sampling. The archive retains that run alongside
+the stable-cache measurements.
+
+Archive `pg-relative-cost.SBFuiD` includes the parent definitions, plans,
+profiles, raw results and 18 additional SQL comparisons against C.
+These are supplemental measurements. Suite v1 is unchanged.
+
 ## Reverse-ordered projections
 
 On `e084552b12a`, [ordered projection collection](backend/executor/exec_sort.lisp)
