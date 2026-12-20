@@ -13,6 +13,52 @@
          (= (estimate :right) (max right matches))
          (= (estimate :full) (max (estimate :left) (estimate :right))))))
 
+(cl-spec:defproperty ordered-left-join-replays-duplicates
+    ((n (range integer 2 9)) (m (range integer 2 6)))
+  (:about make-ordered-left-join-iterator)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*statement-resource-usage* (make-statement-resource-usage))
+         (*datum-origin-capture* nil)
+         (join '(:type :left :left-slot 0 :right-slot 0 :left-width 2 :right-width 2
+                 :qual (:binop "=" (:col 1 :type :int4) (:col 3 :type :int8) :type :bool)))
+         (left (append (list #(-1 0)) (loop for i below n collect (vector 2 i))
+                       (list #(3 9) (vector +null+ 10))))
+         (right (append (list (vector +null+ 0) #(1 0))
+                        (loop for i below m collect (vector 2 i)) (list #(5 0))))
+         (expected (append (list (vector -1 0 +null+ +null+))
+                           (loop for i below m append (loop for j below n collect (vector 2 j 2 i)))
+                           (list (vector 3 9 +null+ +null+) (vector +null+ 10 +null+ +null+)))))
+    (flet ((source (rows id)
+             (make-sql-iterator (lambda () (when rows (values (pop rows) t nil nil (vector id)))))))
+      (loop for budget in '(64 65536)
+            always (let ((*query-work-memory-bytes* budget))
+                     (with-query-temp-files ()
+                                            (let ((reader (make-ordered-left-join-iterator join (source left 1) (source right 2) nil)))
+                                              (unwind-protect
+                                                   (and (loop for row in expected
+                                                              always (multiple-value-bind (actual present origins toast presence)
+                                                                         (sql-iterator-next reader)
+                                                                       (declare (ignore origins toast))
+                                                                       (and present (equalp actual row)
+                                                                            (equalp presence (if (eq +null+ (aref row 2)) #(1) #(1 2))))))
+                                                        (not (nth-value 1 (sql-iterator-next reader))))
+                                                (close-sql-iterator reader)))))))))
+
+(rove:deftest ordered-left-join-boundaries
+    (unit-check-property 'ordered-left-join-replays-duplicates)
+  (let* ((outer (list :seq-scan 0 91010))
+         (inner (list :index-scan 1 91011 91013 nil nil nil :forward))
+         (tree (list :merge-join (list :type :left) (list :sort nil outer :merge-input) inner))
+         (plan (%make-query-plan :physical tree))
+         (relations (list (list :table (make-pg-class :oid 91010))
+                          (list :table (make-pg-class :oid 91011) :path (make-select-scan-path)))))
+    (reconcile-query-plan-access-paths plan relations)
+    (rove:ok (eq :nested-loop-join (first tree)))
+    (rove:ok (eq outer (third tree)))
+    (rove:ok (eq :seq-scan (first inner)))))
+
 (rove:deftest join-estimates-use-distinct-cross-input-keys
     (unit-check-property 'join-estimate-preserves-outer-sides)
   (let* ((a '(:binop "=" (:col 4 :type :int4) (:col 1 :type :int4) :type :bool))

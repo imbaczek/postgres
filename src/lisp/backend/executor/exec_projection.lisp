@@ -249,7 +249,7 @@ slots before reusing them."
     ((:sorted-aggregate :hash-aggregate)
      (simple-datum-origin-plan-p (fourth node) relations iterator-p worktable seen))
     (:subquery-scan (simple-datum-origin-plan-p (fourth node) relations iterator-p worktable seen))
-    ((:nested-loop-join :hash-join)
+    ((:nested-loop-join :hash-join :merge-join)
      (and (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen)
           (simple-datum-origin-plan-p (fourth node) relations iterator-p worktable seen)))
     (:with-ctes

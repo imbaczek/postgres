@@ -288,6 +288,11 @@ exact native binding because only that evaluator accepts their private value."
                      (dolist (child (physical-plan-node-children node))
                        (let ((result (visit child node)))
                          (when result (setf fallback result))))
+                     (when (and fallback (eq (first node) :merge-join))
+                       ;; An unordered replacement cannot feed the merge.
+                       ;; Restore the equality test and discard its input sort.
+                       (setf (first node) :nested-loop-join
+                             (third node) (third (third node))))
                      ;; Sort keys can reference projected slots. Restore the sort
                      ;; at this scan's projection, including in rebased subplans.
                      (when (and (consp fallback) (eq (first node) :project))

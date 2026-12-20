@@ -1438,12 +1438,14 @@ reproduce and compare results.
     C CPU and added 8,316 bytes/query. Keep the hot and late repeats.
     [Ordered merge inputs](BENCHMARKING-probes.md#indexed-loops-versus-ordered-merge-inputs)
     accounted for 19 of 36 missed medians in the 72-case refresh.
-    Compare an ordered index scan against sorted preserved rows with
-    the current parameterized loop. Cost the scanned fraction, duplicate
-    replay and spill. Keep varchar churn as a loop control. PostgreSQL's
-    loop used 1.90× the merge CPU across 126 paired batches on median,
-    but won all six churn batches. A private branch copy did not improve
-    the matrix and regressed wide text.
+    [Ordered index merge](BENCHMARKING-probes.md#ordered-index-merge-for-left-joins)
+    cut median paired CPU 17.4% on the 14 retained switches. The first
+    comparison moved from 36 to 47 of 72 passing medians. Charging
+    repeated row copies restored the loop on smallint cycles. Keep
+    stride and varchar churn as controls. Investigate scattered UUID
+    and wide text next. Require matching sort and B-tree semantics
+    before extending merge eligibility. Large duplicate groups may
+    also need explicit spill I/O costing.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

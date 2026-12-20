@@ -10,6 +10,7 @@ import shutil
 import socket
 import struct
 import time
+from collections import Counter
 from pathlib import Path
 
 
@@ -1265,6 +1266,48 @@ def verify_network_and_uuid_hash_equality(connection, reference):
             peer.query("RESET work_mem")
 
 
+def verify_ordered_left_join(server, connection, reference):
+    """Compare both sides of duplicate groups, NULL extension and sort overflow."""
+    for peer in (connection, reference):
+        peer.query("SET work_mem='64kB'")
+        peer.query("CREATE TABLE merge_keys (k bigint)")
+        peer.query("CREATE TABLE merge_payload (v int, k smallint)")
+        peer.query("INSERT INTO merge_keys SELECT 3000-i FROM generate_series(1,3000) g(i)")
+        peer.query("INSERT INTO merge_keys VALUES (NULL),(-5),(12),(12),(-5000000000)")
+        peer.query("INSERT INTO merge_payload SELECT i+90,i FROM generate_series(0,5999) g(i)")
+        peer.query("INSERT INTO merge_payload VALUES (101,12),(102,12),(103,NULL)")
+        peer.query("CREATE INDEX merge_payload_key ON merge_payload(k)")
+        peer.query("ANALYZE merge_keys")
+        peer.query("ANALYZE merge_payload")
+    query = "SELECT l.k,r.k,r.v FROM merge_keys l LEFT JOIN merge_payload r ON r.k=l.k"
+    expected = Counter(map(tuple, reference.query(query)))
+    assert Counter(map(tuple, connection.query(query))) == expected
+    nodes, temp = explain_plan_nodes(connection, query)
+    merge, = (n for n in nodes if n["Node Type"] == "Merge Join")
+    assert merge["Join Type"] == "Left" and merge["Actual Rows"] == sum(expected.values()), merge
+    sort, scan = merge["Plans"]
+    assert sort["Node Type"] == "Sort" and sort["Actual Rows"] == 3005 and temp > 0, sort
+    assert scan["Node Type"] == "Index Scan" and scan["Actual Loops"] == 1, scan
+    assert "Nested Loop" in explain_text(connection, "EXPLAIN " + query + " LIMIT 1")
+    portal = query.replace("l.k,r.k,r.v", "coalesce(l.k,-1)")
+    assert "Merge Left Join" in explain_text(connection, "EXPLAIN " + portal)
+    before = spill_files(server)
+    bind_join_portal(connection, portal.encode())
+    rows = []
+    for _ in range(25):
+        assert pull_join_portal(connection, rows) == b"s"
+    assert rows.count(12) == 9, rows
+    assert spill_files(server) - before
+    connection.send(b"C", b"Phash_portal\0")
+    connection.send(b"C", b"Shash_stmt\0")
+    connection.send(b"S", b"")
+    assert [connection.receive()[0] for _ in range(3)] == [b"3", b"3", b"Z"]
+    assert spill_files(server) == before
+    for peer in (connection, reference):
+        peer.query("DROP TABLE merge_keys, merge_payload")
+        peer.query("RESET work_mem")
+
+
 def main(reference_bin=None):
     server = fixture["OwnedLisp"]()
     try:
@@ -1273,6 +1316,7 @@ def main(reference_bin=None):
             if reference_bin is not None:
                 reference_server = runpy.run_path(str(Path(__file__).with_name("btree-range.py")))["reference_server"]
                 with reference_server(reference_bin) as reference:
+                    verify_ordered_left_join(server, connection, reference)
                     verify_reference_keys(connection, reference)
                     verify_cross_type_keys(connection, reference)
                     verify_added_join_key(connection, reference)

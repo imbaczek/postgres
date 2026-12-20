@@ -54,6 +54,92 @@ charge sequential I/O for the payload on each estimated merge pass."
       (max 1 (min rows (+ (pg-column-statistics-distinct-count statistics)
                           (if (plusp (pg-column-statistics-null-fraction statistics)) 1 0)))))))
 
+(defun merge-index-scan-fraction (left column right attnum type)
+  "Estimate how much of the forward index reaches the largest preserved key.
+Like mergejoinscansel, include common values outside the histogram. Require
+numeric ordering and real endpoints before discounting the scan."
+  (let* ((stats (table-statistics-column left column))
+         (bounds (and stats (pg-column-statistics-histogram-bounds stats)))
+         (maximum (car (last bounds))))
+    (when maximum
+      (dolist (entry (pg-column-statistics-most-common-values stats))
+        (setf maximum (max maximum (car entry))))
+      (planner-scalar-range-selectivity right attnum "<=" maximum type))))
+
+(defun cost-index-merge-path (left right probe column attnum fraction)
+  "Compare sorted preserved rows and one forward scan with repeated descents.
+Charge sort spill and duplicate replay. Give the loop credit for repeated
+keys as though it could retain every completed result."
+  (let* ((index (select-scan-path-index probe))
+         (rows (table-row-estimate left))
+         (inner (table-row-estimate right))
+         (groups (explain-column-groups left column rows))
+         (distinct (explain-column-groups right attnum inner))
+         (pages (max 1 (planner-relation-pages (pg-index-relfilenode index))))
+         (selectivity (select-scan-path-selectivity probe))
+         (ordered (make-select-scan-path :kind :index-scan :index index :selectivity 1.0d0
+                                         :range (make-select-index-range :ordered-p t :equality-count 0
+                                                                         :lower (make-btree-scan-bound
+                                                                                 :prefix (encode-index-key (list +null+) (index-types index right))
+                                                                                 :inclusive-p nil)))))
+    (when (and groups distinct (plusp inner) (plusp rows))
+      (multiple-value-bind (cost ignored startup) (select-scan-path-cost right ordered)
+        (declare (ignore ignored))
+        (let* ((scan (+ startup (* fraction (+ (- cost startup) pages (* 0.005d0 inner)))))
+               (sort (nth-value 2 (explain-sort-cost 0.0d0 rows rows left)))
+               (matches (/ (* rows inner) (max groups distinct)))
+               (output (max rows matches))
+               (replay (* 0.01d0 (- rows groups)))
+               (merge (+ sort scan replay (* 0.0025d0 (+ rows (* fraction inner) (max 0 (- matches rows))))
+                         (* 0.01d0 output)))
+               (probes (repeated-index-scan-cost inner (table-page-estimate right) pages
+                                                 (max 1 (ceiling (log pages 100)))
+                                                 selectivity (* inner selectivity) groups))
+               (loop-cost (+ (* groups probes) (* 0.0125d0 output))))
+          ;; In cache, ordered scans still decode and check heap rows
+          ;; skipped between keys. Charge a tuple for each repeated
+          ;; preserved row copied to replay storage. Compare both
+          ;; with the binary searches saved per distinct probe.
+          (when (and (< merge loop-cost)
+                     (< (+ replay (* 0.0175d0 (max 0 (- (* fraction inner) (* groups inner selectivity)))))
+                        (* 0.0025d0 groups (ceiling (log (max 2 inner) 2d0)))))
+            (setf (select-scan-path-merge ordered)
+                  (list :left-slot (1- column) :right-slot (1- attnum)
+                        :preserved-rows (ceiling rows) :rows (round output) :run-cost (- merge sort startup)))
+            ordered))))))
+
+(defun choose-index-merge-path (prepared paths)
+  "Consider a simple LEFT equality with an existing parameterized B-tree.
+A partial result may prefer cheap startup. Keep that choice and any path
+whose physical order cannot be proved from the two base columns."
+  (let* ((relations (getf prepared :relations))
+         (joins (getf prepared :joins))
+         (join (first joins))
+         (probe (second paths))
+         (index (and probe (select-scan-path-index probe)))
+         (outer (and index (select-scan-path-parameter-expr probe))))
+    (when (and outer (= (length relations) 2) (= (length joins) 1)
+               (eq (getf join :type) :left) (not (getf join :lateral-dependent))
+               (eq (first (third (getf join :qual))) :col)
+               (eq (first (fourth (getf join :qual))) :col)
+               (not (pg-index-predicate index))
+               (eq (select-scan-path-kind (first paths)) :seq-scan)
+               (not (or (getf prepared :limit) (getf prepared :offset) (getf prepared :where)))
+               (every (lambda (r) (and (getf r :table) (not (getf r :virtual-p))
+                                       (not (getf r :row-source)))) relations))
+      (let* ((left (getf (first relations) :table))
+             (right (getf (second relations) :table))
+             (column (second outer))
+             (attnum (first (pg-index-columns index)))
+             (type (expr-type outer))
+             (right-type (first (index-types index right))))
+        (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz))
+                   (planner-scalar-range-types-compatible-p right-type type)
+                   (not (eq right-type :numeric)))
+          (let ((fraction (merge-index-scan-fraction left column right attnum type)))
+            (when fraction
+              (cost-index-merge-path left right probe column attnum fraction))))))))
+
 (defun explain-window-group-size (table keys rows)
   "Estimate rows per partition or peer group from the underlying columns.
 Collapse repeated keys and constants. In the absence of joint statistics,
@@ -745,6 +831,11 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                  (:hash-join
                   (explain-hash-join-estimates node input (second children)
                                                (getf (query-plan-prepared plan) :relations)))
+                 (:merge-join
+                  (let ((initial (plan-node-metadata-estimated-startup-cost (second children))))
+                    (values (getf (second node) :rows)
+                            (when (and startup initial) (+ startup initial))
+                            (when (and total initial) (+ total initial (getf (second node) :run-cost))))))
                  (:nested-loop-join
                   (explain-nested-loop-estimates node input (second children)
                                                  (getf (query-plan-prepared plan) :relations)))

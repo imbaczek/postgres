@@ -9,7 +9,7 @@
   key
   parameter-expr
   range
-  selectivity)
+  selectivity merge)
 
 (defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p (loop-count 1))
 

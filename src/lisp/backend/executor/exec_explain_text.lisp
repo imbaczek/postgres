@@ -45,6 +45,7 @@
     ((:sorted-distinct :distinct-on) "Unique")
     (:hash-distinct-on "HashAggregate")
     (:hash-join (format nil "Hash ~a Join" (string-capitalize (getf (second node) :type))))
+    (:merge-join "Merge Left Join")
     (:nested-loop-join
      (format nil "Nested Loop ~a Join"
              (case (getf (second node) :type)

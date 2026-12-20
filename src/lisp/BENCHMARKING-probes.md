@@ -1618,6 +1618,60 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Ordered index merge for left joins
+
+Compare against `5ead98d0371` on the same 72 cases and server orders
+[below](#indexed-loops-versus-ordered-merge-inputs). This supplemental
+comparison leaves the frozen Suite v1 score unchanged.
+
+For a direct LEFT equality on compatible integer or temporal columns,
+compare repeated probes with sorting the preserved input and walking
+the right B-tree once. As in C's `initial_cost_mergejoin`, charge for
+the portion of the index needed before the preserved input runs out.
+Include skipped heap rows, sort spill and repeated keys. Unlike the
+mark/restore strategy in `ExecMergeJoin`, spool repeated left rows
+for replay against each matching right row. The sorter can keep a
+single signed key per row and transfer its prefix to the spill sorter
+without rescanning. Duplicate spool I/O still lacks a separate cost.
+
+| Metric | Indexed loops baseline | First merge candidate |
+|---|---:|---:|
+| Cases at ≤3× CPU on median | 36/72 | 47/72 |
+| CPU pairs at ≤3× / ≤2× | 229 / 69 of 432 | 271 / 74 of 432 |
+| Median CPU ratio | 2.92× | 2.69× |
+| RSS growth pairs at ≤2× | 432/432 | 432/432 |
+| Max Lisp ready / peak / growth KiB | 159768 / 174556 / 15144 | 159892 / 174632 / 15232 |
+| Max C ready / peak / growth KiB | 14528 / 29648 / 15328 | 14528 / 29584 / 15136 |
+
+Fifteen plans switched. On the other 342 pairs, 3× CPU passes fell
+from 204 to 197 while 2× passes rose from 68 to 74. Median paired
+CPU rose 1.45% and allocation 0.03%. On the 14 retained switches,
+3× passes rose from 24 to 74 of 84, median paired CPU fell 17.4%,
+wall 15.4% and allocation 17.1%. Alternating two live servers for
+eight batches of 64 queries per case confirmed 112/112 CPU wins,
+including 52.6% lower shuffled int2 and 53.7% lower zigzag int4 CPU.
+
+The fifteenth switch, `smallint_cycles`, lost all eight batches
+(+19.1% CPU and +192% allocation). Charging a tuple copy for each
+repeated preserved row restored the loop (+1.4% CPU and +1.6%
+allocation versus baseline). Dense int4 still won 8/8 at −20.7%.
+Keep an eye on `int_stride`. Its unchanged loop cost 6.4% more CPU
+in the follow-up A/B and 0.25% more in the matrix. The table keeps
+the original observations, including the rejected switch.
+
+On the final planner the 15 frozen P05 join controls passed on median
+(44/45 CPU at 3×, 28/45 at 2×, all 45 growth at 2×). The lone miss
+was a hash full join at 3.29×, median 2.65×. Lateral and parameterized
+indexes kept nested loops. Maximum ready / peak / growth in KiB was
+159780 / 165780 / 6364 for Lisp and 14772 / 28064 / 13360 for C.
+The controls report no allocation counter. Allocation comparisons
+above use the separate supplemental measurements.
+
+See `../pg-ha-artifacts/pg-ordered.sFqxQl` for the matrix, alternating
+batches, plan checks, P05 subset and correctness logs. The C differential
+test covers duplicate replay, NULLs, a spilling sort and early portal
+close. A separate check used a second-column sort key with payloads.
+
 ### Indexed loops versus ordered merge inputs
 
 Replayed the [72 archived cases](#admitting-repeated-probes-and-replaying-uuids)

@@ -167,8 +167,12 @@ physical two-way nested loop can apply checked integer comparisons at the join."
                                     (max 1.0d-6
                                          (if (getf relation :virtual-p)
                                              (or (selected-function-source-rows relation) 100.0d0)
-                                             (select-scan-path-row-estimate table path))))))))))
-    (nreverse paths)))
+                                             (select-scan-path-row-estimate table path)))))))))
+      (setf paths (nreverse paths))
+      (when (second paths)
+        (let ((ordered (choose-index-merge-path prepared paths)))
+          (when ordered (setf (second paths) ordered))))
+      paths)))
 
 (defun select-plan-path-candidates (prepared &key outer-relations physical-only-p)
   "Cost scan paths and retain a sequential fallback for plan inspection."
@@ -426,6 +430,15 @@ statistics on every key so a default distinct count cannot drive the choice."
          (join-order (getf prepared :join-order))
          (hash-input (when physical-p (select-two-table-hash-input relations joins paths prepared))))
     (when hash-input (return-from select-plan-input-form hash-input))
+    (when (and physical-p (second paths) (select-scan-path-merge (second paths)))
+      (let* ((spec (select-scan-path-merge (second paths)))
+             (slot (1+ (getf spec :left-slot)))
+             (order (list (list (list :sort-output slot)))))
+        (return-from select-plan-input-form
+          (list :merge-join (append spec (first joins))
+                (list :sort order (select-scan-plan-form 0 (first relations) (first paths) t) :merge-input
+                      (getf spec :preserved-rows))
+                (select-scan-plan-form 1 (second relations) (second paths) t)))))
     (if (null relations)
         '(:result)
         (if join-order
@@ -717,7 +730,7 @@ sorting and adjacent equality. The remaining key order controls sort priority."
          :distinct :hash-distinct :sorted-distinct :distinct-on :hash-distinct-on :project-set :set-op)
        :third)
       ((:top-n :aggregate :hash-aggregate :sorted-aggregate) :fourth)
-      ((:join :nested-loop-join :hash-join :recursive-union) :pair)
+      ((:join :nested-loop-join :hash-join :merge-join :recursive-union) :pair)
       (:append :append))))
 
 (defun query-plan-relation-node-p (node)

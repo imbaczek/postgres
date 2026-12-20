@@ -2959,6 +2959,92 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                     (setf reopen restart finish end-probe)
                     (values iterator finish))))))))))
 
+(defun make-ordered-left-join-iterator (join left right reuse-row-p)
+  "Merge ascending inputs, retaining the current preserved key group.
+Like ExecMergeJoin, restore the group on repeated index keys. Keep the
+first row directly and spool only additional rows of a matching group.
+The ordered scan may stop as soon as the preserved input runs out."
+  (multiple-value-bind (qualify mode extend) (bind-select-join-pair join reuse-row-p)
+    (let ((left-slot (getf join :left-slot)) (right-slot (getf join :right-slot))
+                                             (nulls (make-array (getf join :right-width) :initial-element +null+))
+                                             (left-row nil) (left-origins nil) (left-presence nil) (right-row nil) (right-origins nil) (right-presence nil)
+                                             (started nil) (key nil) (group-first nil) (origins nil) (presence nil)
+                                             (store nil) (reader nil) (rewind nil))
+      (labels ((advance-left ()
+                 (multiple-value-bind (row found o context p) (sql-iterator-next left)
+                   (declare (ignore context))
+                   (setf left-row (and found row) left-origins o left-presence p)))
+               (advance-right ()
+                 (loop
+                   (multiple-value-bind (row found o context p) (sql-iterator-next right)
+                     (declare (ignore context))
+                     (setf right-row (and found row) right-origins o right-presence p)
+                     (unless (and found (eq (aref row right-slot) +null+)) (return)))))
+               (same-left ()
+                 (and left-row (eql (aref left-row left-slot) key)))
+               (group-next ()
+                 (when (same-left)
+                   (multiple-value-prog1 (values left-row t left-origins nil left-presence)
+                     (advance-left))))
+               (mark-group ()
+                 (setf key (aref left-row left-slot) group-first left-row origins left-origins presence left-presence)
+                 (advance-left)
+                 (when (same-left)
+                   (setf store (make-query-replay-store (make-sql-iterator #'group-next)
+                                                        (effective-query-work-memory-bytes) nil t))
+                   (multiple-value-setq (reader rewind) (make-query-replay-reader store :rewind-p t :row-mode mode))))
+               (clear-group ()
+                 (when store (close-query-replay-store store))
+                 (setf store nil reader nil rewind nil group-first nil origins nil presence nil))
+               (emit (row o p)
+                 (multiple-value-bind (joined combined sources) (funcall qualify row right-row o right-origins p right-presence t)
+                   (values joined t combined nil sources)))
+               (pull ()
+                 (unless started
+                   (advance-left)
+                   (when left-row (advance-right))
+                   (setf started t))
+                 (loop
+                   (cond
+                     (group-first
+                      (when reader
+                        (multiple-value-bind (row found o context p) (sql-iterator-next reader)
+                          (declare (ignore context))
+                          (when found (return (emit row o p)))))
+                      (advance-right)
+                      (if (and right-row (eql (aref right-row right-slot) key))
+                          (progn
+                            (when rewind (funcall rewind))
+                            (return (emit group-first origins presence)))
+                          (clear-group)))
+                     ((not left-row) (return))
+                     ((or (not right-row) (eq (aref left-row left-slot) +null+) (< (aref left-row left-slot) (aref right-row right-slot)))
+                      (return (multiple-value-prog1 (funcall extend left-row left-origins left-presence nulls nil)
+                                (advance-left))))
+                     ((> (aref left-row left-slot) (aref right-row right-slot)) (advance-right))
+                     (t (mark-group) (return (emit group-first origins presence)))))))
+        (make-sql-iterator
+         #'pull
+         (lambda ()
+           (unwind-protect (clear-group)
+             (unwind-protect (close-sql-iterator right) (close-sql-iterator left)))))))))
+
+(defun make-physical-merge-iterator (node relations &optional reuse-row-p)
+  (let ((left (make-physical-plan-iterator (third node) relations))
+        (right nil) (ready nil))
+    (unwind-protect
+         (progn
+           (let* ((scan (fourth node))
+                  (relation (physical-scan-relation scan relations)))
+             (setf right (if (or *query-plan-instrumentation-p* *datum-origin-capture*)
+                             (make-physical-plan-iterator scan relations)
+                             (make-physical-index-iterator scan relations relation
+                                                           :scratch (list (make-array (getf relation :width)))))))
+           (prog1 (make-ordered-left-join-iterator (second node) left right reuse-row-p)
+             (setf ready t)))
+      (unless ready
+        (unwind-protect (close-sql-iterator right) (close-sql-iterator left))))))
+
 (defun make-physical-join-iterator (node relations &optional count-only-p reuse-row-p borrow-text-p)
   ;; Capture fresh outer parameters on a miss (cf. ExecReScanIndexScan).
   (let* ((join (second node))
@@ -3331,9 +3417,9 @@ The aggregate copies these values into its own row before advancing the scan."
   "Borrow rows for immediate aggregation. Keep per-row instrumentation when
 only one input column is needed by a SUM or shared integer transitions."
   (when (and (null groups)
-             (or (member (first child) '(:nested-loop-join :hash-join))
+             (or (member (first child) '(:nested-loop-join :hash-join :merge-join))
                  (and (eq (first child) :filter)
-                      (member (first (third child)) '(:nested-loop-join :hash-join))
+                      (member (first (third child)) '(:nested-loop-join :hash-join :merge-join))
                       (simple-routine-expression-p (second child) t t)))
              (every (lambda (descriptor)
                       (let ((input (getf descriptor :input)))
@@ -3343,6 +3429,9 @@ only one input column is needed by a SUM or shared integer transitions."
                                       (eq (first (nth-value 1 (native-length-input input))) :col))))))
                     descriptors))
     (flet ((join-input (node relations)
+             (when (eq (first node) :merge-join)
+               (return-from join-input
+                 (instrument-physical-plan-iterator node (make-physical-merge-iterator node relations t))))
              (when (eq (first node) :hash-join)
                (return-from join-input
                  (instrument-physical-plan-iterator node (make-physical-hash-join-iterator node relations :reuse-row-p t))))
@@ -5079,11 +5168,72 @@ caller accepts a single COUNT(*) marker, including through identity views."
                    (values (reduce-scalar-heap table snapshot (shiftf reader nil)
                                                (shiftf fallback nil) descriptors) t)))))))))))
 
+(defun make-merge-key-sort (child relations relation order rows)
+  "Sort a one-column integer base scan as signed values and a NULL count.
+General sort items carry row metadata and an ordinal. Here presence is
+constant and all ties are interchangeable. Reserve most of work_mem for
+a normal sort if the scan outgrows this prefix, without rescanning input."
+  (let* ((input (make-sequential-select-scan-iterator child relations relation :reuse-row-p t))
+         (memory (effective-query-work-memory-bytes))
+         (capacity (min +radix-sort-chunk-positions+ (floor memory 32)
+                        (ash 1 (integer-length rows))))
+         (keys (make-array capacity :element-type '(signed-byte 64) :fill-pointer 0))
+         (nulls 0) (position 0) (presence nil) (started nil) (external nil))
+    (labels ((take-key ()
+               (cond ((< position (length keys))
+                      (values (vector (aref keys (prog1 position (incf position)))) t nil nil presence))
+                     ((plusp nulls)
+                      (decf nulls)
+                      (values (vector +null+) t nil nil presence))))
+             (overflow-input ()
+               (multiple-value-bind (row found) (take-key)
+                 (unless found
+                   (multiple-value-setq (row found) (sql-iterator-next input))
+                   (when found (setf row (copy-seq row))))
+                 (when found (values (cons row row) t nil nil presence))))
+             (prepare ()
+               (loop while (< (length keys) capacity)
+                     do (multiple-value-bind (row found origins toast sources) (sql-iterator-next input)
+                          (declare (ignore origins toast))
+                          (unless found
+                            (setf keys (sort keys #'<))
+                            (return-from prepare))
+                          (setf presence sources)
+                          (let ((key (svref row 0)))
+                            (if (eq key +null+) (incf nulls) (vector-push key keys)))))
+               (setf external (make-select-sort-iterator
+                               (make-sql-iterator #'overflow-input) order
+                               :memory-limit (- memory (* 8 capacity)) :window-p t))))
+      (make-sql-iterator
+       (lambda ()
+         (unless started (prepare) (setf started t))
+         (if external
+             (multiple-value-bind (pair found origins toast sources) (sql-iterator-next external)
+               (declare (ignore origins toast))
+               (when found (values (cdr pair) t nil nil sources)))
+             (take-key)))
+       (lambda ()
+         (unwind-protect (close-sql-iterator external) (close-sql-iterator input)))))))
+
 (defun make-physical-sort-iterator (node relations sorted-item-consumer distinct-node)
   "Select the input and projection strategy before building the blocking sort."
   (let ((child (physical-buffered-node-child node))
         (metadata (when (and *query-plan-instrumentation-p* *cte-active-plan*)
                     (gethash node (query-plan-metadata *cte-active-plan*)))))
+    (when (eq (fourth node) :merge-input)
+      (let ((relation (physical-scan-relation child relations)))
+        (when (and (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
+                   (>= (effective-query-work-memory-bytes) 32)
+                   (= (length (pg-class-columns (getf relation :table))) 1))
+          (return-from make-physical-sort-iterator
+            (make-merge-key-sort child relations relation (second node) (fifth node)))))
+      ;; Keep the original row, presence and origins through spill.
+      (let* ((input (make-physical-plan-iterator child relations))
+             (pairs (make-mapping-sql-iterator input (lambda (row)
+                                                       (values (cons row row) t *query-row-origins*))))
+             (sort (make-select-sort-iterator pairs (second node) :metadata metadata :window-p t :sort-node node)))
+        (return-from make-physical-sort-iterator
+          (make-mapping-sql-iterator sort (lambda (item) (values (cdr item) t *query-row-origins*))))))
     ;; If a key needs an SRF value, keep expansion below sort instead of
     ;; moving it above the sort and changing the key's evaluation point.
     (multiple-value-bind (set-node width calls)
@@ -5169,6 +5319,7 @@ caller accepts a single COUNT(*) marker, including through identity views."
          (make-limit-sql-iterator (second node)
                                   (make-physical-plan-iterator (third node) relations)
                                   :lazy t :offset (fifth node))))
+    (:merge-join (make-physical-merge-iterator node relations))
     (:nested-loop-join (make-physical-join-iterator node relations))
     (:hash-join (make-physical-hash-join-iterator node relations))
     (:sorted-distinct

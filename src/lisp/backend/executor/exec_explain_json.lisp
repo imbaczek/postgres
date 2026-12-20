@@ -36,6 +36,8 @@
       (:hash-join (format stream "~s:~s,~s:~s,~s:~s" "Node Type" "Hash Join" "Join Type"
                           (string-capitalize (getf (second node) :type))
                           "Build Side" (if (getf (second node) :build-left-p) "Left" "Right")))
+      (:merge-join
+       (format stream "~s:~s,~s:~s" "Node Type" "Merge Join" "Join Type" "Left"))
       (:nested-loop-join
        (let ((join-type (getf (second node) :type)))
          (format stream "~s:~s,~s:~s" "Node Type" "Nested Loop" "Join Type"
