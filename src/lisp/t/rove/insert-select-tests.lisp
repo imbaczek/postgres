@@ -1,5 +1,41 @@
 (in-package #:pg)
 
+(cl-spec:defproperty simple-query-syntax-matches-fresh-parse
+    ((key (range integer 0 9999999999)) (delta (range integer 0 999)))
+  (:about parse-simple-message parse-statements)
+  (:trials (:normal 100))
+  (let* ((*simple-query-parses* (make-array 1 :initial-element nil))
+         (pattern "BEGIN; SELECT k FROM t WHERE k=~10,'0d; UPDATE t SET v=v+~3,'0d WHERE k=~10,'0d; COMMIT")
+         (initial (parse-simple-message (format nil pattern 1 1 1)))
+         (template (svref *simple-query-parses* 0))
+         (sql (format nil pattern key delta (- 9999999999 key))))
+    ;; Mutating a returned tree must never poison the next execution.
+    (setf (getf (second initial) :where) nil)
+    (let ((next (parse-simple-message sql)))
+      (and template (eq template (svref *simple-query-parses* 0))
+           (equal next (parse-statements sql :collect-activity-text-p t))
+           (not (eq (getf (third initial) :sets) (getf (third next) :sets)))))))
+
+(rove:deftest simple-query-syntax-boundaries
+    (unit-check-property 'simple-query-syntax-matches-fresh-parse)
+  (let ((*simple-query-parses* (make-array 1 :initial-element nil)))
+    (flet ((parsed (parse)
+             (handler-case (funcall parse)
+               (pg-error (condition) (pg-error-sqlstate condition)))))
+      (dolist (sql '("SELECT 123" "SELECT 12x" "SELECT 1.2" "SELECT 1e2" "SELECT 0xA"
+                     "SELECT 1_2" "SELECT 9999" "SELECT 001" "SELECT 1;2" "SELECT 1+2"
+                     "SELECT -11, 12" "SELECT -22, 23" "SELECT -22, 24"
+                     "SELECT 1 /* 2 */; SELECT 3" "SELECT 9 /* 2 */; SELECT 4"
+                     "SELECT 1 ORDER BY 1" "SELECT 1 ORDER BY 2"))
+        (rove:ok (equal (parsed (lambda () (parse-simple-message sql)))
+                        (parsed (lambda () (parse-statements sql :collect-activity-text-p t))))
+                 sql))))
+  (dolist (sql '("SELECT '123'" "SELECT 1::integer" "SELECT $1 + 1" "SELECT abs(1)"
+                 "SELECT 0x1" "SELECT 1_2" "SELECT -1"))
+    (let ((*simple-query-parses* (make-array 1 :initial-element nil)))
+      (parse-simple-message sql)
+      (rove:ok (null (svref *simple-query-parses* 0)) sql))))
+
 (cl-spec:defproperty partial-index-batch-preserves-row-order
     ((size (range integer 1 64)) (mask (range integer 0 65535)))
   (:about compact-partial-index-batch)

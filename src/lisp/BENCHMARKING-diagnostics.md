@@ -299,6 +299,66 @@ concurrent VACUUM checks also passed.
 The local archive is `../pg-ha-artifacts/pg-mixed-stage.Wz2vRF`.
 These supplemental measurements leave Suite v1 unchanged.
 
+### P01 and P03 simple query syntax reuse
+
+Seven instrumented batches at `ee09be85d85` put WAL replacement map
+construction at just 0.19 ms in 55.27 ms of CPU per 192 transactions.
+A parser experiment reduced cursor lookups but saved less than 1% in
+the batch control and had no pipeline benefit. Neither change shipped.
+
+The [simple query parser](backend/parser/gram.lisp) can reuse raw syntax
+on one connection for messages up to 256 characters. Sixteen entries
+are indexed by length. The grammar records the source offsets of integer
+expressions. Only those that survive parsing can change. For example,
+[unary minus](../backend/parser/gram.y) folds before type selection,
+so changing the magnitude of a folded literal requires a fresh parse.
+Each hit requires identical text outside the recorded decimal spans and
+the same number of ASCII digits inside each span. The parser copies
+the cons tree, shares read-only identifier and operator strings and
+rebuilds activity text from the current source. Tracked statements
+and reload preparation still use the full parser. A separate differential
+check mutated single characters in ten messages. All 9,752 parses agreed
+with fresh parsing, including 536 template hits and 7,557 errors checked
+for matching SQLSTATE and position.
+
+On CPU 6 each case alternated normal parsing and template reuse on
+the same server with fresh tables. One warmup pair preceded eight
+measured pairs. Point reads used 768 changing keys per batch. The
+composite case repeated the ordered range 192 times. Mixed cases used
+the [message diagnostic](#p01-mixed-transaction-message-boundaries).
+Changes are median paired differences.
+
+| Case | CPU | Lower CPU | Allocation | Elapsed |
+|---|---:|---:|---:|---:|
+| Point reads | −15.55% | 8/8 | −20.50% | −6.65% |
+| Composite range | −15.56% | 8/8 | −16.70% | −7.61% |
+| Serial | −7.27% | 7/8 | −11.15% | −5.20% |
+| Pipeline | −6.60% | 8/8 | −4.31% | −4.89% |
+| Batch | −7.14% | 8/8 | −14.43% | −5.12% |
+
+Fresh C comparisons gave the following medians in ms for Lisp / C.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 69.38 / 26.84 | 175.65 / 138.70 | 2.528× / 2.903× | 3/3 | 4,602,144 | 0.082× | 160,632 / 19,532 |
+| Pipeline | 60.59 / 21.71 | 121.12 / 79.12 | 2.869× / 2.935× | 3/3 | 4,586,960 | 0.093× | 160,660 / 19,660 |
+| Batch | 53.25 / 18.51 | 90.66 / 56.16 | 3.576× / 5.182× | 1/3 | 4,478,496 | 0.084× | 161,176 / 19,664 |
+
+The 3× CPU count rose from 4/9 to 7/9. No CPU pair passed 2×.
+All nine RSS growth pairs passed 2× and GC CPU was zero, including
+the 95.91 ms Lisp sample in the second batch pair.
+
+Five uninstrumented workload controls on CPU 6 passed 15/15 CPU pairs
+at 3× and 11/15 at 2×. P01 point reads and serial mixed reached 1.684×
+and 2.500× median. P02 plain point reads reached 1.465×. P03 indexed
+and sequential composite ranges reached 1.755× and 1.655×. All 15
+RSS growth pairs passed 2× with absolute peaks of 166,084 KiB Lisp and
+30,064 KiB C. All five frozen P08 simple query jobs use quoted keys
+outside the syntax cache. All 30 pairs passed 2× CPU and RSS growth.
+Absolute peaks reached 197,320 KiB Lisp and 48,612 KiB C.
+The local archive is `../pg-ha-artifacts/pg-wal-retire.NuQcy7`.
+Suite v1 remains unchanged.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

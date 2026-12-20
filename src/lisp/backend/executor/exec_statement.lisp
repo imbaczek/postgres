@@ -390,9 +390,10 @@ Advance the command ID after each successful non-transaction statement."
                        (unless statements-p (publish-backend-activity-query *backend* query))
                        (arm-statement-timeout)
                        (let ((stmts (if statements-p statements
-                                        (parse-statements
-                                         query :collect-activity-text-p t
-                                               :collect-statement-text-p (when *statement-statistics-store* :defer)))))
+                                        (if (or *statement-statistics-store* prepare-only-p)
+                                            (parse-statements query :collect-activity-text-p t
+                                                                    :collect-statement-text-p (when *statement-statistics-store* :defer))
+                                            (parse-simple-message query)))))
                          (check-for-interrupts)
                          (prog1
                              (cond

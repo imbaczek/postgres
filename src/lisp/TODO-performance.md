@@ -348,6 +348,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation by 9.7–10.3% across the three modes and improved
   CPU in 22/24 paired trials. Fresh median CPU ratios were 2.610×
   serial, 3.052× pipelined and 3.773× batched. The latter two remain open.
+  [Simple query syntax reuse](BENCHMARKING-diagnostics.md#p01-and-p03-simple-query-syntax-reuse)
+  reduced CPU in 39/40 pairs covering mixed transactions, point reads
+  and composite ranges. Serial and pipeline passed all three fresh pairs
+  each at 2.528× and 2.869× median. Batch remains open at 3.576×.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

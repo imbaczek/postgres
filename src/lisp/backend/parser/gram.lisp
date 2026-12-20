@@ -11,7 +11,7 @@
 ;; the next unconsumed token; advancing beyond :EOF makes PCUR return NIL,
 ;; which PKIND, PVAL, and SYNTAX-ERROR do not accept.
 (defstruct (sql-parser (:constructor make-sql-parser
-                           (&key tokens source (pos 0)
+                           (&key tokens source source-fields (pos 0)
                             &aux (token-vector (coerce tokens 'simple-vector)))))
   ;; Statement text collection walks token spans through the list. Parser
   ;; lookahead and backtracking use indexed access without rescanning it.
@@ -19,6 +19,8 @@
   (token-vector #() :type simple-vector :read-only t)
   (pos 0)
   source
+  ;; Optional collector for literal nodes in short simple-query messages.
+  source-fields
   ;; OVERLAPS requires a raw row, so grouping must not erase its origin.
   last-row-start)
 
@@ -183,10 +185,19 @@
                        ((member kind '(:ident :op :punct)) (write-string value stream))
                        (t (return-from normalized-statement-text nil))))))))
 
-(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p tokens return-query-p)
+(defun decimal-source-span-p (sql start end)
+  "Recognize only plain decimal digits, without separators or radix prefixes."
+  (loop for i from start below end always (sql-number-digit-p (char sql i) 10)))
+
+(defvar *simple-query-parses* nil
+  "Connection-local, length-indexed raw syntax templates for simple queries.")
+
+(defstruct query-source-field start end activity-p)
+
+(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p tokens return-query-p source-fields)
   "Parse SQL from scratch. Optional TOKENS are read-only scanner output for SQL."
   (let* ((tokens (or tokens (tokenize sql)))
-         (p (make-sql-parser :tokens tokens :source sql))
+         (p (make-sql-parser :tokens tokens :source sql :source-fields source-fields))
          (stmts '()))
     (loop
       (loop while (match-punct p #\;))
@@ -221,9 +232,11 @@
                             finally (return (and token (not (eq (token-kind token) :eof))))))
               (let* ((from (token-pos (nth start tokens)))
                      (through (min (+ from 1024) (token-pos (first following)))))
-                (setf (getf statement :activity-statement-text)
-                      (string-right-trim '(#\Space #\Tab #\Newline #\Return)
-                                         (subseq sql from through)))))))
+                (let ((text (string-right-trim '(#\Space #\Tab #\Newline #\Return)
+                                               (subseq sql from through))))
+                  (setf (getf statement :activity-statement-text) text)
+                  (when source-fields
+                    (push (cons text from) (car source-fields))))))))
         (push statement stmts))
       (cond
         ((match-punct p #\;))
@@ -231,6 +244,80 @@
          (return (nreverse stmts)))
         (t
          (syntax-error p "expected \";\" or end of input"))))))
+
+(defun prepare-query-syntax (sql statements fields)
+  "Replace only surviving integer nodes from PARSE-PRIMARY. Integers
+consumed or rewritten by the grammar stay fixed. Use only ASCII decimal
+digits of the same width so token boundaries and source positions hold."
+  (when (and (<= (length fields) 16)
+             (every (lambda (stmt) (member (getf stmt :type) '(:select :update :delete :begin :commit :rollback)))
+                    statements))
+    (let ((digits nil))
+      (labels ((freeze (node)
+                 (let ((start (cdr (assoc node fields :test #'eq))))
+                   (cond ((and start (stringp node))
+                          (make-query-source-field :start start :end (+ start (length node)) :activity-p t))
+                         (start
+                          (let ((end (nth-value 2 (scan-sql-number sql start))))
+                            (unless (decimal-source-span-p sql start end)
+                              (return-from prepare-query-syntax nil))
+                            (let ((field (make-query-source-field :start start :end end)))
+                              (push field digits)
+                              field)))
+                         ((consp node) (cons (freeze (car node)) (freeze (cdr node))))
+                         (t node)))))
+        (let ((tree (freeze statements)))
+          (when digits
+            (list (copy-seq sql) tree (sort digits #'< :key #'query-source-field-start) #'parse-statements)))))))
+
+(defun match-query-syntax (sql template)
+  "Copy the parse tree for each execution. Rebuild activity text from
+this message and leave integer type selection to normal analysis."
+  (destructuring-bind (previous tree digits parser) template
+    (unless (and (eq parser #'parse-statements) (= (length sql) (length previous)))
+      (return-from match-query-syntax nil))
+    (let ((pos 0))
+      (dolist (field digits)
+        (let ((start (query-source-field-start field)) (end (query-source-field-end field)))
+          (unless (and (<= pos start)
+                       (string= sql previous :start1 pos :start2 pos :end1 start :end2 start)
+                       (decimal-source-span-p sql start end))
+            (return-from match-query-syntax nil))
+          (setf pos end)))
+      (when (string= sql previous :start1 pos :start2 pos)
+        (labels ((restore (node)
+                   (cond ((consp node) (cons (restore (car node)) (restore (cdr node))))
+                         ((query-source-field-p node)
+                          (let ((start (query-source-field-start node)) (end (query-source-field-end node)))
+                            (if (query-source-field-activity-p node)
+                                (subseq sql start end)
+                                (list :const (parse-integer sql :start start :end end)))))
+                         (t node))))
+          (restore tree))))))
+
+(defun parse-simple-message (sql)
+  "Use bounded syntax reuse only for ordinary, short, untracked SQL.
+Exclude strings, parameters, casts and nested syntax with their own
+source text or type resolution. A miss always uses the normal grammar."
+  (let* ((cache (and (<= (length sql) 256) *simple-query-parses*))
+         (slot (and cache (mod (length sql) (length cache))))
+         (old (and cache (svref cache slot))))
+    (or (and old (match-query-syntax sql old))
+        (let* ((tokens (tokenize sql))
+               (fields
+                 (when (and cache (find :integer tokens :key #'token-kind)
+                            (every (lambda (token)
+                                     (case (token-kind token)
+                                       ((:ident :integer :eof) t)
+                                       (:punct (member (token-value token) '(";" ",") :test #'equal))
+                                       (:op (member (token-value token) '("=" "+" "-" "*" "<" ">" "<=" ">=")
+                                                    :test #'equal))))
+                                   tokens))
+                   (list nil)))
+               (statements (parse-statements sql :tokens tokens :collect-activity-text-p t :source-fields fields)))
+          (when fields
+            (setf (svref cache slot) (prepare-query-syntax sql statements (car fields))))
+          statements))))
 
 (defun parse-do (p)
   "Collect DO options while leaving the inline source opaque until execution."
@@ -4177,7 +4264,11 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
      (list :numeric-literal (token-value (pnext p))))
     ((eq (pkind p) :bit-string) (list :bit-literal (token-value (pnext p))))
     ((eq (pkind p) :integer)
-     (list :const (token-value (pnext p))))
+     (let* ((token (pnext p))
+            (node (list :const (token-value token))))
+       (when (sql-parser-source-fields p)
+         (push (cons node (token-pos token)) (car (sql-parser-source-fields p))))
+       node))
     ((eq (pkind p) :string)
      (list :const (token-value (pnext p))))
     ((match-punct p #\()
