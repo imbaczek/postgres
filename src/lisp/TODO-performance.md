@@ -692,8 +692,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The P06 controls passed 24/24 at 3× CPU and 2× RSS growth.
 - [x] Maintain [moving integer MIN/MAX](BENCHMARKING-joins.md#moving-integer-minima-and-maxima)
   within the partition budget. All 15 fresh extrema pairs passed 2× CPU and RSS growth.
-- [ ] Investigate conditional SUM after moving extrema in the fresh window
-  sequence. GC affected all three batches at 3.485× median CPU versus C.
+- [x] Investigate conditional SUM after moving extrema in the fresh window
+  sequence. [Direct RANGE projection](BENCHMARKING-joins.md#direct-projection-of-range-aggregates)
+  reduced allocation in all 180 pairs. Conditional SUM fell from 3.980×
+  to 1.705× median CPU versus C in fresh comparisons.
+- [ ] Reduce overall GC cost in the 15-query sequence. All three bigint
+  SUM batches incurred GC at 3.212× median CPU despite a 10.57% paired
+  CPU improvement at default work memory.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need correlated offsets,

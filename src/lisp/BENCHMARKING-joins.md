@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Direct projection of RANGE aggregates
+
+The allocation profile attributed 22% of sampled allocation for
+conditional SUM and 33% for mixed bounds to copying writable window
+rows. Like [ExecWindowAgg](../backend/executor/nodeWindowAgg.c), the
+[buffered iterator](backend/executor/exec_cursor_window.lisp) computes
+aggregate results before projection. When all targets directly select
+aggregate results from one RANGE offset stage, the synchronous wire
+encoder can consume a reusable vector of those slots. The output reader
+only needs keys. Aggregate readers retain their usual input and presence
+handling. Resumable execution, origin capture, instrumentation and
+expressions over the results keep the ordinary projection.
+
+Use the same 15 queries as [moving extrema](#moving-integer-minima-and-maxima).
+Alternate five functions from `a1b4b1d0ae7` with the candidate using
+six triples per query and C between arms. All 180 pairs allocated less.
+Percentages below are medians of paired changes.
+
+| work_mem | CPU wins | CPU | Elapsed | Allocated | CPU ≤3× C before → after | CPU ≤2× C before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| Default, CPU 10 | 83/90 | −12.83% | −4.54% | −25.35% | 88 → 90 | 70 → 86 |
+| 64 KiB, CPU 14 | 69/90 | −6.83% | −2.21% | −28.56% | 87 → 87 | 36 → 44 |
+
+Across three fresh server pairs per version, CPU passes held at 42/45
+at 3× and rose from 35 to 41 at 2×. Conditional SUM went from 3.980× to
+1.705× C. The three misses moved to SUM(b * 2) with bigint input, from
+1.919× to 3.212× and 2.18–2.52 ms GC per batch. Total measured GC CPU
+was 6.73 ms before and 6.89 ms after. Bigint SUM improved in all six
+default-memory A/B pairs. The fixed sequence still incurs collection.
+
+All 45 fresh RSS growth comparisons met 2× in both versions. Maximum
+peak and growth in KiB were 161264 and 1012 for Lisp and 17656 and 3336
+for C before, 161200 and 784 for Lisp and 17796 and 3464 for C after.
+The 12 separate 64 KiB controls passed 32/36 CPU pairs at 3× and 36/36
+RSS growth pairs at 2×. Their maximum peaks and growth were 161728 and
+1396 for Lisp and 20376 and 5920 for C.
+
+The binary portal tests compare 4,096 rows against C in one Execute
+and across a partition boundary with suspension. Another 32 differential
+checks cover nullable inputs, text extrema, filtered sums and empty
+frames at both memory settings. The supplemental archive is
+`../pg-ha-artifacts/pg-window-rows.2LC3kI`. Suite v1 is unchanged.
+
 ## Moving integer minima and maxima
 
 PostgreSQL's [eval_windowaggregates](../backend/executor/nodeWindowAgg.c)

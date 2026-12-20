@@ -679,11 +679,15 @@ and its error timing."
   (or (not (query-replay-store-fetch-entry store))
       (some (lambda (function) (not (member (getf function :kind) '(:lead :lag)))) functions)))
 
-(defun make-window-frame-output (store advance functions offset-p moving-head-p)
+(defun make-window-frame-output (store advance functions offset-p moving-head-p terminal-project)
   "Reuse the output and lookup readers only for stateless relative calls.
 Every nonlocal lookup seeks explicitly. Rewind output when sliding the
 sealed view. IGNORE NULLS caches, frame seekers and aggregate transitions
 depend on the previous partition and require fresh readers."
+  (when terminal-project
+    ;; Only aggregate RANGE offset stages use this projection. No output
+    ;; slot is written. Both range seekers consume keys before the next pull.
+    (return-from make-window-frame-output (make-window-partition-reader store)))
   (if (and advance (not offset-p)
            (every (lambda (function)
                     (and (member (getf function :kind) '(:lead :lag))
@@ -698,7 +702,13 @@ depend on the previous partition and require fresh readers."
                                  t)))))
       (make-window-partition-reader store :mode :output :bookmark-p (and moving-head-p (not offset-p)))))
 
-(defun make-window-buffered-frame-iterator (source stage aggregates sorted-index)
+(defun make-window-range-seekers (store start end frame key-slot order moving-head-p)
+  "Use independent cursors for moving RANGE bounds within one partition."
+  (let ((direction (cdar order)))
+    (values (when moving-head-p (make-window-range-bound-seeker store start key-slot direction t))
+            (when (consp (second frame)) (make-window-range-bound-seeker store end key-slot direction nil)))))
+
+(defun make-window-buffered-frame-iterator (source stage aggregates sorted-index terminal-project)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
          (row-value-p (some #'window-row-value-function-p functions))
@@ -737,16 +747,14 @@ depend on the previous partition and require fresh readers."
                      (sb-sys:allow-with-interrupts (funcall next-partition))))
                  (when store
                    (multiple-value-setq (output output-bookmark advance)
-                     (make-window-frame-output store slide functions offset-p moving-head-p))
+                     (make-window-frame-output store slide functions offset-p moving-head-p terminal-project))
                    (setf position 0
                          peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order
                                              (window-needs-peer-reader-p store functions))
                                     (make-window-peer-end-seeker store)))
                    (when offset-p
-                     (setf head (when moving-head-p
-                                  (make-window-range-bound-seeker store start key-slot (cdar order) t))
-                           tail (when (consp (second frame))
-                                  (make-window-range-bound-seeker store end key-slot (cdar order) nil))))
+                     (multiple-value-setq (head tail)
+                       (make-window-range-seekers store start end frame key-slot order moving-head-p)))
                    (multiple-value-setq (projectors close-projectors)
                      (make-window-row-projectors store functions order peer-end #'frame-head #'frame-tail
                                                  (make-window-frame-tail-test rows-p whole-tail-p
@@ -797,9 +805,11 @@ depend on the previous partition and require fresh readers."
                      ;; Peer and prefix readers have consumed the current row.
                      (when lookback
                        (trim-indexed-replay-prefix store (- position lookback)))
-                     (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
-                             t (window-output-origins origins width frame-functions aggregate-origins)
-                             nil presence))))))
+                     (if terminal-project
+                         (funcall terminal-project results)
+                         (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
+                                 t (window-output-origins origins width frame-functions aggregate-origins)
+                                 nil presence)))))))
       (make-sql-iterator
        (lambda ()
          (unless initialized-p
@@ -1084,7 +1094,7 @@ belong to the stage input and must be detached for the consumer."
                resident nil pending nil))))))
 
 (defun terminal-window-result-indices (node)
-  "Map bare targets to results shared by every row of one frame.
+  "Map bare targets to results in an aggregate RANGE offset stage or a shared frame.
 Without ORDER BY all rows are peers in RANGE mode. ROWS prefixes still
 depend on the current position. Only a terminal receiver can discard
 the original rows and their presence metadata."
@@ -1094,10 +1104,12 @@ the original rows and their presence metadata."
     (let* ((stage (second (third node)))
            (functions (getf stage :functions))
            (frame (getf stage :frame)))
-      (when (and (null (getf stage :partition)) (null (getf stage :order))
-                 (null (third frame))
-                 (or (eq (second frame) :unbounded-following)
-                     (and (eq (first frame) :range) (eq (second frame) :current)))
+      (when (and (or (and (eq (first frame) :range-offset)
+                          (every #'window-aggregate-descriptor-p functions))
+                     (and (null (getf stage :partition)) (null (getf stage :order))
+                          (null (third frame))
+                          (or (eq (second frame) :unbounded-following)
+                              (and (eq (first frame) :range) (eq (second frame) :current)))))
                  (notany #'window-invalid-null-treatment-p functions))
         (loop for target in (second node)
               for expr = (getf target :expr)
@@ -1128,16 +1140,34 @@ directly. The ordinary group iterator also needs padded rows for replay."
                    count))
       (close-aggregate-transition-states (window-transition-states transition)))))
 
+(defun make-buffered-window-stage (input stage aggregates &optional terminal-project)
+  "Route resident sorts to partition readers unless datum origins need replay."
+  (let* ((index (unless *datum-origin-capture* (cons nil 0)))
+         (source (make-window-stage-source input stage nil index)))
+    (make-window-buffered-frame-iterator source stage aggregates index terminal-project)))
+
 (defun make-terminal-window-iterator (node relations values-only-p)
-  "Repeat a whole-frame projection for the synchronous wire encoder.
+  "Project bare window results for the synchronous wire encoder.
 The receiver borrows the result and never needs the source environment."
   (let* ((indices (terminal-window-result-indices node))
          (window (third node))
-         (functions (when indices (getf (second window) :functions)))
-         (reducer (when indices
+         (stage (when indices (second window)))
+         (functions (getf stage :functions))
+         (range-offset-p (eq (first (getf stage :frame)) :range-offset))
+         (reducer (when (and indices (not range-offset-p))
                     (if (every #'window-aggregate-descriptor-p functions)
                         (lambda (input) (reduce-terminal-window input functions indices))
                         (bind-terminal-window-values functions indices)))))
+    (when range-offset-p
+      (let* ((values (make-array (length indices)))
+             (output (if values-only-p values (cons values nil))))
+        (return-from make-terminal-window-iterator
+          (make-buffered-window-stage
+           (make-physical-plan-iterator (third window) relations) stage functions
+           (lambda (results)
+             (loop for index in indices for slot from 0
+                   do (setf (svref values slot) (aref results index)))
+             (values output t))))))
     (when reducer
       (let* ((input (make-physical-plan-iterator (third window) relations))
              (remaining nil)
@@ -1296,7 +1326,5 @@ error timing. Range offsets require separate frame validation."
                (some #'window-row-value-function-p functions)
                (and aggregates (eq (first (getf stage :frame)) :range-offset)))
            (or (and (not aggregates) (make-window-history-iterator input stage functions))
-               (let* ((index (unless *datum-origin-capture* (cons nil 0)))
-                      (source (make-window-stage-source input stage nil index)))
-                 (make-window-buffered-frame-iterator source stage aggregates index))))
+               (make-buffered-window-stage input stage aggregates)))
           (t (make-window-group-iterator input stage functions aggregates invalid)))))

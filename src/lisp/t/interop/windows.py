@@ -21,6 +21,10 @@ SETUP = (
 
 CASES = [
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
+    "SELECT sum(v) OVER w, min(v) OVER w, sum(v) OVER w FROM win_input "
+    "WINDOW w AS (PARTITION BY g ORDER BY id DESC RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING)",
+    "SELECT max(v) OVER w, avg(v) FILTER (WHERE id > 1) OVER w FROM win_input "
+    "WINDOW w AS (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING)",
     "SELECT id, min(v) OVER w, max(v) OVER w, sum(v) OVER w, count(*) OVER w "
     "FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
     "SELECT id, min(v*2) FILTER (WHERE g=1) OVER w, max(v::bigint) OVER w, avg(v) OVER w "
@@ -450,6 +454,22 @@ def check_resumed_relative_windows(peers, base, socket):
     expect_kinds(compare(peers, [execute(0, name)], "finish resident partitions"),
                  [b"D"] * 390 + [b"C", b"Z"])
     assert spill_counter(base, socket) == before
+    # Compare the synchronous wire projection with the resumable path.
+    # Suspend inside a peer group and resume across a partition.
+    sql = ("SELECT sum(id) OVER w, min(id) OVER w, sum(id) OVER w "
+           "FROM generate_series(1,4096) AS rows(id) "
+           "WINDOW w AS (PARTITION BY id % 2 ORDER BY id % 29 RANGE BETWEEN 3 PRECEDING AND CURRENT ROW)")
+    name = b"aggregate_range"
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(0, name)],
+                         "range aggregate unbounded"), [b"1", b"2"] + [b"D"] * 4096 + [b"C", b"Z"])
+    expect_kinds(compare(peers, [close_portal(name)], "close range aggregate"), [b"3", b"Z"])
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(2045, name)],
+                         "range aggregate start"), [b"1", b"2"] + [b"D"] * 2045 + [b"s", b"Z"])
+    expect_kinds(compare(peers, [execute(13, name)], "range aggregate boundary"),
+                 [b"D"] * 13 + [b"s", b"Z"])
+    expect_kinds(compare(peers, [execute(0, name)], "range aggregate finish"),
+                 [b"D"] * 2038 + [b"C", b"Z"])
+    assert spill_counter(base, socket) > before
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)

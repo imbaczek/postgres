@@ -1356,7 +1356,28 @@
                                         (car (last data)) tail))))))
       (close-sql-iterator input))))
 
-(rove:deftest terminal-window-admission-requires-a-shared-frame
+(rove:deftest terminal-range-offset-requires-only-aggregate-targets
+    (let* ((*datum-origin-capture* nil)
+           (*query-plan-instrumentation-p* nil)
+           (*query-sort-project* nil)
+           (stage (list :functions '((:kind :sum :slot 2) (:kind :min :slot 3))
+                        :partition '((:col 1 :type :int4))
+                        :order '(((:col 2 :type :int4) . :asc))
+                        :frame '(:range-offset :current (:preceding (:const 1 :type :int4)))))
+           (node (list :project '((:expr (:col 4)) (:expr (:col 3)) (:expr (:col 4)))
+                       (list :window stage))))
+      (rove:ok (equal '(1 0 1) (terminal-window-result-indices node)))
+      (let ((*query-plan-instrumentation-p* t))
+        (rove:ok (null (terminal-window-result-indices node))))
+      (let ((*datum-origin-capture* t))
+        (rove:ok (null (terminal-window-result-indices node))))
+      (setf (second node) '((:expr (:col 1))))
+      (rove:ok (null (terminal-window-result-indices node)))
+      (setf (second node) '((:expr (:col 3)))
+            (getf stage :functions) '((:kind :sum :slot 2) (:kind :rank :slot 3)))
+      (rove:ok (null (terminal-window-result-indices node)))))
+
+(rove:deftest terminal-whole-frame-window-admission
     (unit-check-property 'terminal-window-nullable-endpoints)
   (let ((head '(:kind :first-value :input ((:col 1 :type :int4)))))
     (rove:ok (null (bind-terminal-window-values (list head) '(0))))
