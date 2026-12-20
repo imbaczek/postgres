@@ -1,6 +1,6 @@
 (asdf:defsystem "pg-are"
   :description "Fast PostgreSQL advanced regular expressions for Common Lisp"
-  :version "1.1.3"
+  :version "1.1.4"
   :license "PostgreSQL License with Spencer and Tcl notices (see LICENSE and are.lisp)"
   :in-order-to ((asdf:test-op (asdf:test-op "pg-are/tests")))
   :serial t

@@ -175,8 +175,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (declaim (type (or null function) *are-vector-probe-literals*))
 
 (deftype span-word ()
-  #+sbcl '(unsigned-byte #.sb-vm:n-word-bits)
-  #-sbcl 'fixnum)
+  ;; Non-x86 SBCL only stack-allocates T and FIXNUM vectors (precise control stack).
+  #+(and sbcl (or x86 x86-64)) '(unsigned-byte #.sb-vm:n-word-bits)
+  #-(and sbcl (or x86 x86-64)) 'fixnum)
 
 (defmacro %string-layout-case (text base wide)
   ;; Some implementations have only one string representation.
