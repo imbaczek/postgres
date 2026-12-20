@@ -185,7 +185,7 @@ Text lost five pairs in one round. The cause remains open.
   [Grouping B-tree build batches](BENCHMARKING-diagnostics.md#p03-and-p04-grouped-index-builds)
   reduced composite build allocation 90% and CPU 37%. All 135 RSS
   growth pairs passed 2×. CPU passed 132/135 pairs and 45/45 medians
-  at 3×. Construction remains much slower than C.
+  at 3×. Construction was still much slower than C at this stage.
   [Direct composite key encoding](BENCHMARKING-diagnostics.md#p03-fixed-width-composite-builds)
   reduced build allocation another 23% and paired CPU 7.72%.
   [Refreshing scattered suffixes](BENCHMARKING-diagnostics.md#p03-refreshing-sorted-build-routes)
@@ -198,8 +198,11 @@ Text lost five pairs in one round. The cause remains open.
   reduced the composite build from 11.56× to 2.08× C CPU and dirty
   spill writes from 279,835 to 3,312. All 45 query medians and
   131/135 CPU pairs passed 3×. All 135 RSS growth pairs passed 2×.
-  Tenant construction still costs 3.31× C CPU. Investigate loading
-  sorted postings directly while preserving TID order across runs.
+  [Bottom-up postings](BENCHMARKING-diagnostics.md#p03-bottom-up-posting-lists)
+  brought tenant construction from 3.31× to 1.18× C CPU. Composite
+  construction measured 2.16×. All six builds passed 3× CPU and
+  2× RSS growth. Queries passed 44/45 CPU medians and 130/135 pairs
+  at 3×, 104/135 pairs at 2× and 135/135 RSS growth pairs at 2×.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

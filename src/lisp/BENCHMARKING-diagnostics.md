@@ -2989,6 +2989,71 @@ at LIMIT 100 and 13/15 at LIMIT 10,000. Median allocation changed
 +0.03%. This comparison leaves the single-query scores above intact.
 The local archive is `../pg-ha-artifacts/pg-build-merge.yfLL5u`.
 
+## P03 bottom-up posting lists
+
+Like [C's bulk deduplication](../backend/access/nbtree/nbtsort.c),
+the [private builder](backend/executor/exec_table_index.lisp) can
+now emit one key with many physical TIDs. The heap scan visits
+blocks and offsets in order. Both sorting paths preserve this order
+for equal keys. Each run covers a disjoint stretch of the heap, so
+the first TID orders a complete posting against postings from other
+runs. The spill checksum covers the count, key and all TIDs. Unique
+and replacement builds retain their distinct-key check.
+
+On the million-row tenant index the 16-run merge created 814 dirty
+references for 812 pages. Relative to `0312aca1984` dirty-page spill
+reads fell from 43,002 to 305 and writes from 14,439 to 305.
+The composite build retained 3,312 reads and writes. These counts
+exclude the temporary sort files.
+
+Three fresh parent/current pairs on CPU 11 checked 15 plans and
+results per index after each build. Tenant CPU fell in all three
+pairs (0.746 to 0.259 s per-arm medians, −63.29% paired median).
+Allocation fell 81.33% from 752 to 140 MB. GC CPU fell 44.71% to
+39.83 ms. Growth from ready fell from 107,340 to 102,148 KiB and
+absolute peaks from 267,648 to 262,388 KiB. Composite CPU measured
+−2.80% paired with +0.12% allocation.
+
+Three separate fresh pairs against single-worker C on CPU 12 used
+the same build order as above. All six CPU pairs passed 3×, the
+three tenant pairs passed 2×, and all six growth pairs passed 2×.
+The ratios below are paired medians. Absolute peaks and times are
+per-engine medians.
+
+| Index | CPU ms Lisp / C | CPU ratio | Growth ratio | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|
+| Tenant | 280 / 230 | 1.178× | 1.173× | 260,680 / 99,968 |
+| Tenant and ID | 693 / 312 | 2.163× | 1.008× | 273,296 / 126,528 |
+
+The nullable 16,000-row control improved in 8/8 pairs (−41.99% CPU,
+−61.75% allocation). The other five controls ranged from −4.70% to
++5.78% CPU. All 96 ordered lookups used the expected index and
+returned the expected rows. Among 13 independent 4,000-row controls,
+the ordinary four-key build saved 15.90% CPU and 29.37% allocation.
+Concurrent unique and wide-row builds measured +33.38% and +12.69%
+CPU. In separate reversed-order confirmations they measured −0.93%
+and −2.42%, each faster in 10/16 pairs.
+
+On the supplemental query matrix, CPU passes at 3× moved from
+131 to 130 of 135 and passes at 2× rose from 94 to 104. Of 45
+medians, 44 passed. Bounded `bp10_limit100` measured 3.089×.
+All 135 RSS growth pairs passed 2×. Absolute peaks were 274,820 /
+99,892 KiB for Lisp / C. Suite v1 is unchanged.
+
+Three fresh parent/current pairs repeated each of the 30 indexed
+probes 12 times after warmup. Paired median CPU changed −1.18%
+for tenant probes and +1.20% for composite probes. Summed CPU
+fell 1.02% and 1.96% respectively. The missed composite probe
+measured +2.84% paired with unchanged median allocation.
+
+An injected failure after the tenant leaves were written removed
+the runs and left the index unpublished. Retrying under the same
+name, stopping immediately and restarting preserved all 15 tenant
+plans and results. Insert, update, delete and vacuum then left
+500,002 expected matches for tenant zero. Physical replay and
+logical replication passed. The local archive is
+`../pg-ha-artifacts/pg-build-postings.bxsAhO`.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

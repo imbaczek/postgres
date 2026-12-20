@@ -399,19 +399,24 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 (defun btree-leaf-entry-key (entry)
   (if (btree-leaf-posting-p entry) (btree-leaf-posting-key entry) (first entry)))
 
-(defun encode-leaf-posting (posting &optional (count (btree-leaf-posting-count posting)))
-  "Encode one shared key followed by the first COUNT ordered six-byte TIDs."
-  (multiple-value-bind (payload field) (btree-pack-key (btree-leaf-posting-key posting))
+(defun btree-allocate-posting-item (key count)
+  "Prepare a posting header and shared key. Return the item and TID offset."
+  (multiple-value-bind (payload field) (btree-pack-key key)
     (let* ((key-end (+ 2 (length payload)))
-           (item (make-array (+ key-end (* 6 count))
-                             :element-type '(unsigned-byte 8))))
+           (item (make-array (+ key-end (* 6 count)) :element-type '(unsigned-byte 8))))
       (page-set-u16 item 0 (logior +btree-posting-flag+ field))
       (replace item payload :start1 2)
-      (loop repeat count for (nil block off) in (btree-leaf-posting-entries posting)
-            for position from key-end by 6
-            do (page-set-u32 item position block)
-               (page-set-u16 item (+ position 4) off))
-      item)))
+      (values item key-end))))
+
+(defun encode-leaf-posting (posting &optional (count (btree-leaf-posting-count posting)))
+  "Encode one shared key followed by the first COUNT ordered six-byte TIDs."
+  (multiple-value-bind (item key-end)
+      (btree-allocate-posting-item (btree-leaf-posting-key posting) count)
+    (loop repeat count for (nil block off) in (btree-leaf-posting-entries posting)
+          for position from key-end by 6
+          do (page-set-u32 item position block)
+             (page-set-u16 item (+ position 4) off))
+    item))
 
 (defun btree-posting-span-limit (key-length &optional (space (floor +blcksz+ 6)))
   "Bound a physical posting, including alignment and its line pointer."
@@ -472,10 +477,11 @@ deduplication. Return NIL without modifying ENTRIES if no group fits."
     page))
 
 (defun btree-append-entry (page entry internal-p &optional workspace)
-  "Append one entry. Bulk leaves carry packed TIDs and reuse the private
-encoding in WORKSPACE once PAGE-ADD-ITEM has copied it."
+  "Append one entry. Bulk leaves carry either an encoded posting or a
+packed TID. Reuse WORKSPACE only for singleton encodings after the copy."
   (page-add-item page
                  (cond (internal-p (encode-internal-entry (car entry) (cdr entry)))
+                       ((and workspace (vectorp (cdr entry))) (cdr entry))
                        (workspace
                         (let ((tid (cdr entry)))
                           (setf (car workspace)
@@ -2355,6 +2361,33 @@ can amortize later descents over longer runs of repeated keys."
 multiple downlinks on every full internal page."
   (and (not (btree-storage-key-p key))
        (<= (length key) (floor +blcksz+ 3))))
+
+(declaim (inline btree-write-packed-tid))
+
+(defun btree-write-packed-tid (buffer offset tid)
+  (page-set-u32 buffer offset (ash tid -16))
+  (page-set-u16 buffer (+ offset 4) (ldb (byte 16 0) tid)))
+
+(defun btree-pack-private-postings (entries)
+  "Coalesce plain (key . packed-TID) cells in stable heap order.
+Reuse the first cell for each group. Its cdr holds a complete leaf
+item instead of a packed TID. Ordinary posting lists use three-cell
+entries, which would require rebuilding every input TID here."
+  (loop for tail on entries
+        for key = (caar tail)
+        for index from 0
+        when (zerop (logand index 1023)) do (check-for-interrupts)
+          when (and (cdr tail) (key= key (caadr tail)))
+            do (let* ((limit (btree-posting-tid-limit key))
+                      (count (loop for (other) in tail repeat (max 0 limit)
+                                   while (key= key other) count t)))
+                 (when (> count 1)
+                   (multiple-value-bind (item start) (btree-allocate-posting-item key count)
+                     (loop for (nil . tid) in tail repeat count for pos from start by 6
+                           do (btree-write-packed-tid item pos tid))
+                     (setf (cdar tail) item
+                           (cdr tail) (nthcdr count tail))))))
+  entries)
 
 (defun btree-build-private-level (relfilenode entries level first-block &optional next-leaf)
   "Pack a sorted level into private pages and return its parent downlinks.

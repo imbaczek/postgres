@@ -371,7 +371,7 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
                         (when key (funcall function block offnum key tuple vals)))))))))))))
 
 (defun sort-private-index-entries (entries budget)
-  "Order a bounded list by the encoded key. Relink the existing conses for
+  "Preserve physical TID order within each key. Relink the existing conses for
 short equal-width keys. The executor's integer-pair radix sort requires two
 signed key vectors and a permutation workspace, which this spool lacks."
   (let* ((sample (caar entries))
@@ -379,10 +379,10 @@ signed key vectors and a permutation workspace, which this spool lacks."
          (prefix width)
          (comparisons 0))
     (flet ((general-sort ()
-             (sort entries (lambda (a b)
-                             (when (zerop (logand (incf comparisons) 4095))
-                               (check-for-interrupts))
-                             (key< (first a) (first b))))))
+             (stable-sort entries (lambda (a b)
+                                    (when (zerop (logand (incf comparisons) 4095))
+                                      (check-for-interrupts))
+                                    (key< (first a) (first b))))))
       (unless (and (<= width 24) (>= budget 4160))
         (return-from sort-private-index-entries (general-sort)))
       (loop for (key) in entries for index from 0
@@ -413,52 +413,76 @@ signed key vectors and a permutation workspace, which this spool lacks."
     entries))
 
 (defun write-index-build-run (entries width register-run)
-  "Spill sorted fixed-width keys followed by six-byte TIDs and CRC32C.
-The SQL sort codec would wrap already ordered bytes in SQL values
-and sort envelopes. Share its output buffer and quota accounting."
+  "Spill sorted fixed-width keys, ordered TIDs and CRC32C. Use the
+leaf item's two-byte key field for the count while on disk since
+the key width is constant. The SQL sort codec would wrap ordered
+bytes in SQL values and sort envelopes."
   (with-query-temp-output (path output t register-run)
     (let ((buffer (make-query-sort-spill-buffer))
-          (size (+ width 6 4))
           (used 0))
       (loop for (key . tid) in entries
-            do (when (> (+ used size) (length buffer))
+            for posting = (vectorp tid)
+            for size = (if posting (length tid) (+ width 8))
+            do (when (> (+ used size 4) (length buffer))
                  (check-for-interrupts)
                  (write-compact-sort-spill-frame output path buffer 0 used)
                  (setf used 0))
-               (replace buffer key :start1 used)
-               (page-set-u32 buffer (+ used width) (ash tid -16))
-               (page-set-u16 buffer (+ used width 4) (ldb (byte 16 0) tid))
-               (page-set-u32 buffer (+ used width 6) (wal-crc32 buffer used (+ used width 6)))
-               (incf used size))
+               (if posting
+                   (progn
+                     (replace buffer tid :start1 used)
+                     (page-set-u16 buffer used (truncate (- size width 2) 6)))
+                   (let ((offset (+ used width 2)))
+                     (page-set-u16 buffer used 1)
+                     (replace buffer key :start1 (+ used 2))
+                     (btree-write-packed-tid buffer offset tid)))
+               (page-set-u32 buffer (+ used size) (wal-crc32 buffer used (+ used size)))
+               (incf used (+ size 4)))
       (when (plusp used)
         (write-compact-sort-spill-frame output path buffer 0 used)))
     path))
 
 (defun load-index-build-runs (node runs width count)
   "Merge plain nonunique keys directly into unpublished B-tree leaves.
-The heap scan provided physical TIDs, so equal keys across distinct
-runs can be ordered without retaining a separate sequence number."
-  (let ((size (+ width 6 4)))
+Runs cover consecutive stretches of the heap, so the first physical
+TID orders a whole posting against the same key from another run."
+  (let* ((start (+ width 2))
+         (minimum (+ start 6 4))
+         (limit (btree-posting-span-limit width)))
     (labels ((read-entry (input buffer)
-               (let ((end (read-sequence buffer input :end size)))
-                 (cond ((zerop end) +query-spill-eof+)
-                       ((/= end size) (error "Truncated index build run"))
-                       ((/= (page-u32 buffer (+ width 6)) (wal-crc32 buffer 0 (+ width 6)))
-                        (error "Index build run checksum mismatch"))
-                       (t (account-compact-spill-read input end)
-                          (cons (subseq buffer 0 width)
-                                (btree-tid-key (page-u32 buffer width)
-                                               (page-u16 buffer (+ width 4))))))))
+               (let ((end (read-sequence buffer input :end minimum)))
+                 (when (zerop end) (return-from read-entry +query-spill-eof+))
+                 (unless (= end minimum) (error "Truncated index build run"))
+                 (let* ((n (page-u16 buffer 0))
+                        (size (+ start (* 6 n))))
+                   (unless (<= 1 n limit) (error "Invalid index build run count"))
+                   (when (and (> n 1)
+                              (/= (+ size 4) (read-sequence buffer input :start end :end (+ size 4))))
+                     (error "Truncated index build run"))
+                   (unless (= (page-u32 buffer size) (wal-crc32 buffer 0 size))
+                     (error "Index build run checksum mismatch"))
+                   (account-compact-spill-read input (+ size 4))
+                   (decf count n)
+                   (let ((key (subseq buffer 2 start)))
+                     (if (= n 1)
+                         (cons key (btree-tid-key (page-u32 buffer start)
+                                                  (page-u16 buffer (+ start 4))))
+                         (progn
+                           (page-set-u16 buffer 0 (logior width +btree-posting-flag+))
+                           (cons key (subseq buffer 0 size))))))))
+             (first-tid (entry)
+               (let ((tid (cdr entry)))
+                 (if (vectorp tid)
+                     (btree-tid-key (page-u32 tid start) (page-u16 tid (+ start 4)))
+                     tid)))
              (before-p (left right)
                (let ((order (key-compare (car left) (car right))))
-                 (if (zerop order) (< (cdr left) (cdr right)) (minusp order)))))
+                 (if (zerop order) (< (first-tid left) (first-tid right)) (minusp order)))))
       (let ((iterator (make-query-sort-merge-iterator runs nil :read-item #'read-entry
                                                                :item-less-p #'before-p)))
         (flet ((next ()
                  (let ((entry (sql-iterator-next iterator)))
-                   (when (if entry (zerop count) (plusp count))
+                   (when (or (minusp count) (and (null entry) (plusp count)))
                      (error "Unexpected index build run length"))
-                   (when entry (decf count))
                    entry)))
           (unwind-protect
                (btree-build-private node (list (next)) :detached-p t :next-leaf #'next)
@@ -466,17 +490,19 @@ runs can be ordered without retaining a separate sequence number."
 
 (defun try-private-index-build (idx table snapshot removal-horizon &optional detached-p)
   "Sort plain keys before writing the first index page. Never evaluate SQL
-expressions twice. Distinct keys prove uniqueness for a resident build.
+expressions twice. Restore heap order before stable sorting so each
+nonunique posting keeps TIDs in physical order. Unique and replacement
+builds retain the distinct-key check before loading resident entries.
 Only a detached nonunique index can merge spilled runs. All fallbacks
 precede the first page write so the ordinary scan starts on an empty tree."
   (let* ((node (pg-index-relfilenode idx))
          (memory (effective-query-work-memory-bytes))
+         (postings-p (and detached-p (not (pg-index-unique-p idx))))
          ;; Reserve 64 KiB for output, radix buckets and run metadata.
          ;; During merge, allow 128 KiB per input for buffering and
          ;; cap the run count so parent downlinks fit as leaves drain.
          ;; A finite temp quota must not displace WAL scratch space.
-         (fan-in (if (and detached-p (not (pg-index-unique-p idx))
-                          (not (effective-query-temp-file-limit *backend*)))
+         (fan-in (if (and postings-p (not (effective-query-temp-file-limit *backend*)))
                      (min 32 (floor memory 131072)) 0))
          (limit (if (>= fan-in 2) (- memory 65536) memory))
          (budget limit)
@@ -490,14 +516,17 @@ precede the first page write so the ordinary scan starts on an empty tree."
                  (every #'integerp (index-key-specifications idx)))
       (return-from try-private-index-build nil))
     (labels ((sorted ()
-               (if ordered
-                   (nreverse entries)
-                   (let ((result (sort-private-index-entries entries (+ budget (- memory limit)))))
-                     (loop for (left right) on result for position from 0 while right
-                           when (zerop (logand position 4095)) do (check-for-interrupts)
-                             when (key= (first left) (first right))
-                               do (return-from try-private-index-build nil))
-                     result)))
+               (let* ((input (nreverse entries))
+                      (result (if ordered input
+                                  (sort-private-index-entries input (+ budget (- memory limit))))))
+                 (cond (postings-p (btree-pack-private-postings result))
+                       (ordered result)
+                       (t
+                        (loop for (left right) on result for position from 0 while right
+                              when (zerop (logand position 4095)) do (check-for-interrupts)
+                                when (key= (first left) (first right))
+                                  do (return-from try-private-index-build nil))
+                        result))))
              (spill ()
                ;; Bound open inputs and parent downlinks during the merge.
                ;; Fixed widths keep the per-page minimum occupancy predictable.
@@ -519,11 +548,7 @@ precede the first page write so the ordinary scan starts on an empty tree."
                  (decf budget size))
                (when entries
                  (let ((order (key-compare (caar entries) key)))
-                   ;; A short sample catches interleaved duplicates before
-                   ;; sorting a full run only to restart with the posting writer.
-                   (when (or (zerop order)
-                             (and detached-p (< count 32)
-                                  (find key (cdr entries) :key #'car :test #'key=)))
+                   (when (and (zerop order) (not postings-p))
                      (return-from try-private-index-build nil))
                    (when (plusp order) (setf ordered nil))))
                (incf count)
