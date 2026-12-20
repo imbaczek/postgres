@@ -4156,6 +4156,49 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Estimating column offsets in LEAD and LAG
+
+[WindowAgg startup](backend/executor/exec_plan_cost.lisp) now uses
+ANALYZE statistics when the offset is a direct `int4` column.
+As in [cost_windowagg](../backend/optimizer/path/costsize.c), total
+cost includes the window function and input expressions. Native
+startup also accounts for the rows the executor reads to reach the
+first target. NULL, zero and backward offsets need only the current
+row. Forward demand includes the current row and uses the analyzed
+non-NULL density of the value column for IGNORE NULLS.
+
+Cap each distance at the partition size before averaging. Weight
+common values by frequency and use the mean demand at each pair of
+histogram endpoints for the remaining equal-depth buckets. This
+assumes a representative first offset. Ordering and correlations can
+violate that assumption. For multiple calls the planner uses the
+largest individual estimate. Computed offsets and residual samples
+without histogram bounds still leave the estimate unavailable.
+
+The [interop checks](t/interop/windows.py) compare total cost with C
+and check native startup separately from actual input under LIMIT 1.
+With equal frequencies of −20, 500, zero and NULL on 200 rows,
+LEAD estimates 51 rows and LAG estimates six. The first offset is
+500, so actual demand is 200 and one respectively. A column of
+40s against alternating NULLs consumes the predicted 81 rows.
+All 118 P06 reference records and nine execution node sequences
+matched the integrated qualification.
+
+This changes EXPLAIN only. In the separate 64 kB execution checks,
+the original six controls passed 12/18 CPU pairs at 3×. Nullable LEAD
+and varchar LAG each missed all three. Two additional queries on the
+same 1,000 rows ordered by v used offsets k from zero through nine.
+
+| Expression | CPU median vs C | Elapsed ms Lisp / C | Lisp bytes/query | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|
+| lead(v, k) | 4.84× | 5.51 / 3.67 | 1,025,200 | 0/3 |
+| lag(b, k) | 5.06× | 5.46 / 3.65 | 993,632 | 0/3 |
+
+Neither dynamic case recorded GC time. All 18 original and six
+additional RSS growth pairs passed 2×. Absolute peaks across both
+sets reached 161,572 KiB in Lisp and 20,028 KiB in C. The archive
+is `../pg-ha-artifacts/pg-window-offset.blrKih`.
+
 ## Estimating IGNORE NULLS startup
 
 The [WindowAgg estimator](backend/executor/exec_plan_cost.lisp)

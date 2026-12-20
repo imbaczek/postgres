@@ -72,31 +72,66 @@ assume independent columns and cap the product at the available rows."
           (otherwise (return-from explain-window-group-size nil)))))
     (/ rows groups)))
 
-(defun window-lookup-startup-rows (function table rows frame order)
+(defun window-column-statistics (table expression)
+  "Use the original input column behind a window replay slot."
+  (let ((input (window-input-expression expression)))
+    (when (and table (eq (first input) :col))
+      (table-statistics-column table (second input)))))
+
+(defun window-offset-mean-demand (stats demand)
+  "Estimate rows needed for a relative lookup with a column offset.
+Range selectivity alone loses the distance to each target. Weight
+common values directly and approximate each remaining equidepth bucket
+by its endpoints. A NULL offset needs only the current row."
+  (let* ((mass (pg-column-statistics-null-fraction stats))
+         (mean mass)
+         (bounds (pg-column-statistics-histogram-bounds stats)))
+    (dolist (entry (pg-column-statistics-most-common-values stats))
+      (incf mass (cdr entry))
+      (incf mean (* (cdr entry) (funcall demand (car entry)))))
+    ;; Allow for roundoff when the common values cover the entire sample.
+    (cond ((>= mass (- 1.0d0 1.0d-12)) mean)
+          ((rest bounds)
+           (let ((previous (funcall demand (first bounds)))
+                 (sum 0.0d0))
+             (dolist (bound (rest bounds))
+               (let ((next (funcall demand bound)))
+                 (incf sum (+ previous next))
+                 (setf previous next)))
+             (+ mean (* (- 1.0d0 mass) (/ sum (* 2 (1- (length bounds)))))))))))
+
+(defun window-lookup-startup-rows (function table rows frame order partition)
   "Estimate first-row demand before the partition and peer caps.
 Relative lookups start after the current row. Frame searches include it.
 For IGNORE NULLS assume independent draws at the analyzed density.
 An empty sample of non-NULLs predicts exhaustion, capped by the caller."
   (let* ((kind (getf function :kind))
          (args (getf function :input))
-         (skip (eq (getf function :null-treatment) :ignore)))
+         (skip (eq (getf function :null-treatment) :ignore))
+         (stats (when skip (window-column-statistics table (first args)))))
     (flet ((search-rows (n &optional current-row-end)
              (unless skip (return-from search-rows n))
              ;; Only the first row is eligible. A second probe tests
              ;; frame membership if the first row cannot satisfy N.
              (when (and current-row-end (> n 1)) (return-from search-rows 2))
-             (let* ((input (window-input-expression (first args)))
-                    (stats (and table (eq (first input) :col)
-                                (table-statistics-column table (second input)))))
-               (unless stats (return-from window-lookup-startup-rows nil))
-               (when current-row-end
-                 (return-from search-rows (1+ (pg-column-statistics-null-fraction stats))))
-               (let ((density (- 1.0d0 (pg-column-statistics-null-fraction stats))))
-                 (if (plusp density) (/ n density) rows)))))
+             (unless stats (return-from window-lookup-startup-rows nil))
+             (when current-row-end
+               (return-from search-rows (1+ (pg-column-statistics-null-fraction stats))))
+             (let ((density (- 1.0d0 (pg-column-statistics-null-fraction stats))))
+               (if (plusp density) (/ n density) rows))))
       (ecase kind
         ((:lead :lag)
          (let ((back (fixed-window-lookback function)))
-           (when back (if (minusp back) (1+ (search-rows (- back))) 1))))
+           (if back
+               (if (minusp back) (1+ (search-rows (- back))) 1)
+               (let ((offsets (window-column-statistics table (second args)))
+                     (size (explain-window-group-size table partition rows)))
+                 (when (and offsets size)
+                   (flet ((demand (offset)
+                            (let ((forward (if (eq kind :lead) offset (- offset))))
+                              (if (plusp forward) (min size (1+ (search-rows forward))) 1))))
+                     (declare (dynamic-extent #'demand))
+                     (window-offset-mean-demand offsets #'demand)))))))
         (:last-value 1)
         ((:first-value :nth-value)
          (let ((n (if (eq kind :first-value) 1
@@ -132,7 +167,7 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
       (return-from explain-window-startup-rows (explain-window-group-size table partition rows)))
     (dolist (function functions)
       (when (window-row-value-function-p function)
-        (let ((demand (window-lookup-startup-rows function table rows frame order)))
+        (let ((demand (window-lookup-startup-rows function table rows frame order partition)))
           (unless (and demand (not range-offset-p))
             (return-from explain-window-startup-rows nil))
           (setf lookup (max lookup demand)))))

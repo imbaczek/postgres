@@ -542,13 +542,16 @@ def check_window_costs(peers):
     assert reference[0] < native[0] < native[1] and abs(reference[1] - native[1]) <= 0.02, (reference, native)
     # Stay below the native 300-row reservoir so both halves are sampled exactly.
     for peer in peers:
-        peer.query("CREATE TABLE win_nulls(e integer, o integer, z integer, d integer)")
+        peer.query("CREATE TABLE win_nulls(e integer, o integer, z integer, d integer, "
+                   "step integer, skew integer, seq integer, mixed integer, rare integer)")
         peer.query("INSERT INTO win_nulls SELECT CASE WHEN i%2=0 THEN i END, "
-                   "CASE WHEN i%2=1 THEN i END, NULL, CASE WHEN i%5<3 THEN i END "
+                   "CASE WHEN i%2=1 THEN i END, NULL, CASE WHEN i%5<3 THEN i END, "
+                   "40, CASE i%4 WHEN 0 THEN -20 WHEN 1 THEN 500 WHEN 2 THEN 0 END, i, "
+                   "CASE WHEN i<=100 THEN -1 ELSE i-100 END, CASE WHEN i=1 THEN 1 ELSE 2 END "
                    "FROM generate_series(1,200) g(i)")
         peer.query("ANALYZE win_nulls")
 
-    def check_demand(expression, demand, table="win_cost", rows=1000):
+    def check_demand(expression, demand, table="win_cost", rows=1000, estimated=None):
         # Native lookup reads through the furthest requested row, capped at
         # partition cardinality. C estimates the whole unordered frame.
         reference, native = [costs(peer, expression, table, rows) for peer in peers]
@@ -558,7 +561,8 @@ def check_window_costs(peers):
         while scan.get("Plans"):
             scan = scan["Plans"][0]
         assert scan["Node Type"] == "Seq Scan" and scan["Actual Rows"] == demand, (expression, scan)
-        assert abs(native[0] - native[1] * (demand - 1) / rows) <= 0.006, (expression, native)
+        expected = demand if estimated is None else estimated
+        assert abs(native[0] - native[1] * (expected - 1) / rows) <= 0.006, (expression, native)
 
     for expression, demand in (
         ("first_value(v) OVER ()", 1),
@@ -572,6 +576,9 @@ def check_window_costs(peers):
         ("first_value(e) IGNORE NULLS OVER ()", 2),
         ("nth_value(e, 40) IGNORE NULLS OVER ()", 80),
         ("lead(o, 40) IGNORE NULLS OVER ()", 81),
+        ("lead(o, step) IGNORE NULLS OVER ()", 81),
+        ("lag(o, step) OVER ()", 1),
+        ("lead(o, z) OVER ()", 1),
         ("lag(o, -40) IGNORE NULLS OVER ()", 81),
         ("lead(z, 0) IGNORE NULLS OVER ()", 1),
         ("lead(z, 2) IGNORE NULLS OVER ()", 200),
@@ -579,6 +586,16 @@ def check_window_costs(peers):
         ("nth_value(e, 40) IGNORE NULLS OVER (ROWS UNBOUNDED PRECEDING)", 2),
     ):
         check_demand(expression, demand, "win_nulls", 200)
+    # Equal masses at -20, 500, zero and NULL. Cap the 500 offset
+    # before averaging. The first actual offset is always 500.
+    for expression, actual, estimated in (
+        ("lead(o, skew) OVER ()", 200, 51),
+        ("lag(o, skew) OVER ()", 1, 6),
+        ("lead(o, seq) OVER ()", 2, 101),
+        # Half of the sample is a backward lookup, the rest spans 1..100.
+        ("lead(o, mixed) OVER ()", 1, 26),
+    ):
+        check_demand(expression, actual, "win_nulls", 200, estimated)
     # C prices 101 rows through the first peer boundary. A 300-row
     # lookahead leaves 700 of those 900 remaining rows after startup.
     reference, native = [costs(peer, "lead(v, 300) OVER (ORDER BY k)") for peer in peers]
@@ -587,9 +604,12 @@ def check_window_costs(peers):
     moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
     reference, native = [costs(peer, moving) for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
-    for expression in ("lead(v, k) OVER ()", "first_value(v + k) IGNORE NULLS OVER ()"):
+    for expression in ("lead(v, k + 1) OVER ()", "first_value(v + k) IGNORE NULLS OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
+    # A single non-MCV observation cannot form a histogram bucket.
+    node = window_node(peers[1], "lead(o, rare) OVER ()", "win_nulls", 200)
+    assert "Startup Cost" not in node and "Total Cost" not in node, node
     print("windows: buffered startup and total costs PASS", flush=True)
 
 

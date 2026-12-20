@@ -564,9 +564,14 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [fixed IGNORE NULLS lookups](BENCHMARKING-joins.md#estimating-ignore-nulls-startup)
   from analyzed column density and frame boundaries. Check first-row
   demand under LIMIT against actual scan counts and total cost against C.
+- [x] Estimate [LEAD and LAG offsets from integer columns](BENCHMARKING-joins.md#estimating-column-offsets-in-lead-and-lag)
+  using analyzed frequencies and histogram bounds. Startup estimates
+  now include signed lookahead and cap each distance before averaging.
+  Execution remains expensive at 64 kB for dynamic LEAD and LAG
+  (4.84× and 5.06× C CPU with no recorded GC).
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need dynamic offsets,
+  the supported comparisons. Window costs still need computed offsets,
   computed NULL densities, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
