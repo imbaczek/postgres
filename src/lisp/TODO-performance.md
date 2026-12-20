@@ -178,6 +178,10 @@ Text lost five pairs in one round. The cause remains open.
   [Partial index fallback](t/portal-snapshot.py) restores the original
   WHERE when admission rejects an index that proved a routine predicate.
   Ordered literal reuse still excludes partial indexes.
+  The [full matrix with direct counters](BENCHMARKING-diagnostics.md#p03-range-matrix-with-direct-counters)
+  passed 45/45 CPU medians, 129/135 CPU pairs and 135/135 RSS growth
+  pairs at 3×. All bounded RSS ratios exceeded 2× before the timed
+  query. Separate build and warmup peaks when investigating memory.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

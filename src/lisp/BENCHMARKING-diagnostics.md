@@ -2620,6 +2620,41 @@ figures and frozen runner. The archive
 `../pg-ha-artifacts/pg-isolated.ZOYwQF` contains the three experiments,
 the initial bitmap plan rejection, raw records and summary scripts.
 
+## P03 range matrix with direct counters
+
+The [supplemental runner](t/range-reference.py) reads allocation and
+GC counters over the server's Unix socket. This avoids launching the
+SBCL client immediately before a timed probe, the source of interference
+in the [short-probe experiment](#p03-isolated-short-probes). Both
+counter requests remain outside the CPU snapshots. The report checks
+the transport in each record to prevent mixing measurement methods.
+Use the archived runner revision to report older unmarked JSONL files.
+Suite v1 and its runner are unchanged.
+
+At `b934b52a9bc`, three fresh pairs on CPU 6 alternated engine order.
+Each built the million-row table and ran the original three scan
+variants, five selectivities and three limits. Each phase checked the
+plan, warmed up once and verified every row in both executions.
+Indexed variants discourage sequential access. CPU and RSS growth
+counts below are individual pairs. Allocation is the median per Lisp
+query across the variant. Absolute peaks include setup.
+
+| Scan | CPU ≤3× | CPU ≤2× | Worst CPU | RSS ≤3× | RSS ≤2× | Worst RSS | Peak KiB Lisp / C | Allocated bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Sequential | 42/45 | 23/45 | 3.327× | 45/45 | 45/45 | 0.662× | 190,920 / 60,640 | 680,496 |
+| Equality | 45/45 | 35/45 | 2.997× | 45/45 | 45/45 | 1.936× | 291,576 / 82,444 | 8,187,088 |
+| Bounded | 42/45 | 35/45 | 3.169× | 45/45 | 0/45 | 2.657× | 382,876 / 99,664 | 131,152 |
+
+All 45 paired CPU medians met 3×. Individual CPU passed 129/135 at
+3× and 93/135 at 2×. The three sequential misses were in sample two.
+The three bounded misses were short probes at one or ten basis points.
+None of the six recorded GC CPU. Across all Lisp samples GC consumed
+33.41 ms. No timed bounded query raised the existing high-water mark.
+Measure setup, builds and warmups separately before attributing the
+bounded RSS gap to scan execution. These figures establish a baseline
+with direct counters. Earlier runs also used different engine revisions.
+The records and scripts are in `../pg-ha-artifacts/pg-range-isolated.RwGydJ`.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

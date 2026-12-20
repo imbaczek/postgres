@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from performance_report import read_batches, summarize, validate_diagnostic
 
@@ -98,6 +99,21 @@ class Qualification(unittest.TestCase):
                     report([dict(row, plan=json.dumps(plan)) if row["case"] + "." + row["phase"] == name
                             else row for row in rows])
 
+    def test_range_counters(self):
+        ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
+        sampler = ranges["reference"]["support"]["allocation_and_gc_cpu"]
+        with patch("socket.socket") as socket:
+            client = socket.return_value.__enter__.return_value
+            counters = ranges["RangeCounters"]("pg.sock")
+            client.recv.side_effect = [b"pg> \nALLOC-G", b"C=123:45\npg> \nb", b"ye\n", b""]
+            self.assertEqual(sampler(counters), (123, 45))
+            client.connect.assert_called_once_with("pg.sock")
+            self.assertTrue(client.sendall.call_args.args[0].endswith(b"\n(quit)\n"))
+            for tail in (b"", b"bye", b";; read error: bad form\nbye\n", b";; error: bad data\nbye\n"):
+                client.recv.side_effect = [b"ALLOC-GC=123:45\n", tail, b""]
+                with self.assertRaisesRegex(ValueError, "counter request"):
+                    sampler(counters)
+
     def test_range_diagnostics(self):
         ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
         plans = {"sequential": "Top-N Sort\n  Seq Scan on range_workload",
@@ -125,6 +141,12 @@ class Qualification(unittest.TestCase):
             result = report(rows)
             self.assertEqual(len(result), 45)
             self.assertEqual(result["P03.range.bounded.bp5000_limit10000"]["cpu"]["pairs3"], 3)
+            self.assertEqual(result["P03.range.bounded.bp5000_limit10000"]["lisp"]["counters"],
+                             "unix-socket")
+            # A subprocess before even one probe changes the timing population.
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report([*rows[:-1], dict(rows[-1], workload=dict(rows[-1]["workload"],
+                                                                lisp_counters="subprocess"))])
             with self.assertRaisesRegex(ValueError, "missing"):
                 report(rows[:-1])
             with self.assertRaisesRegex(ValueError, "configuration"):

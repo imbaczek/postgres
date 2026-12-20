@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 
 
 HERE = Path(__file__).resolve().parent
@@ -14,11 +15,29 @@ ROWS = 1_000_000
 RUNS = 3
 
 
+class RangeCounters:
+    """Use the shared allocation sampler without launching SBCL before each short probe."""
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def control(self, expression):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(15)
+            client.connect(self.path)
+            client.sendall((expression + "\n(quit)\n").encode())
+            reply = b"".join(iter(lambda: client.recv(4096), b"")).decode()
+        if ";; error:" in reply or ";; read error:" in reply or not reply.endswith("\nbye\n"):
+            raise ValueError(f"incomplete or failed counter request: {reply!r}")
+        return reply
+
+
 def cases(variant):
     for points in matrix["SELECTIVITIES"]:
         for limit in matrix["LIMITS"]:
             yield f"bp{points}_limit{limit}", dict(
-                rows=ROWS, variant=variant, selectivity_basis_points=points, limit=limit)
+                rows=ROWS, variant=variant, selectivity_basis_points=points, limit=limit,
+                lisp_counters="unix-socket")
 
 
 def check_plan(variant, plan, engine):
@@ -38,6 +57,7 @@ def check_plan(variant, plan, engine):
 
 
 def measure_matrix(conn, server, sample):
+    counters = RangeCounters(server.control_socket) if server else None
     pid = server.process.pid if server else int(conn.query("SELECT pg_backend_pid()")[0][0])
     ready = reference["support"]["rss_status"](pid)[1]
     if server:
@@ -63,7 +83,7 @@ def measure_matrix(conn, server, sample):
                     raise ValueError(f"wrong ordered rows for {variant} {phase}")
 
             execute(conn)
-            record = reference["measure_record"](conn, pid, server, sample, "P03.range." + variant,
+            record = reference["measure_record"](conn, pid, counters, sample, "P03.range." + variant,
                                                  phase, execute, ready, config)
             yield dict(record, plan=plan)
         if columns:
@@ -76,6 +96,7 @@ def report(path):
     phases = reference["diagnostic_report"](path, expected, RUNS,
                                             {name.rsplit(".", 1)[1] for name in expected})
     for name, result in phases.items():
+        result["lisp"]["counters"] = expected[name]["lisp_counters"]
         for engine in ("c", "lisp"):
             for plan in result[engine]["plans"].values():
                 check_plan(expected[name]["variant"], plan, engine)
