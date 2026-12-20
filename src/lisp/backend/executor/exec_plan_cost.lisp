@@ -226,11 +226,33 @@ assume independent columns and cap the product at the available rows."
           (otherwise (return-from explain-window-group-size nil)))))
     (/ rows groups)))
 
-(defun window-column-statistics (table expression)
-  "Use the original input column behind a window replay slot."
-  (let ((input (window-input-expression expression)))
-    (when (and table (eq (first input) :col))
-      (table-statistics-column table (second input)))))
+(defun window-integer-operator (input)
+  "Recognize strict integer arithmetic without running SQL at plan time."
+  (when (and (eq (first input) :binop)
+             (member (expr-type input) '(:int2 :int4 :int8))
+             (member (expr-type (third input)) '(:int2 :int4 :int8))
+             (member (expr-type (fourth input)) '(:int2 :int4 :int8)))
+    (sql-integer-arithmetic-operator (second input))))
+
+(defun window-input-null-fraction (table expression)
+  "Propagate NULLs through strict integer operations. Marginal statistics
+cannot tell how often two distinct nullable columns are NULL together."
+  (let ((nullable-column nil)
+        (fraction 0.0d0))
+    (labels ((visit (input)
+               (case (first input)
+                 (:const (when (eq (second input) +null+) (setf fraction 1.0d0)) t)
+                 (:col
+                  (let* ((column (second input))
+                         (stats (when table (table-statistics-column table column)))
+                         (rate (when stats (pg-column-statistics-null-fraction stats))))
+                    (and rate
+                         (or (zerop rate) (eql column nullable-column)
+                             (unless nullable-column
+                               (setf nullable-column column fraction (max fraction rate)))))))
+                 (:binop (and (window-integer-operator input)
+                              (visit (third input)) (visit (fourth input)))))))
+      (when (visit (window-input-expression expression)) fraction))))
 
 (defun window-offset-mean-demand (stats demand)
   "Estimate rows needed for a relative lookup with a column offset.
@@ -254,6 +276,37 @@ by its endpoints. A NULL offset needs only the current row."
                  (setf previous next)))
              (+ mean (* (- 1.0d0 mass) (/ sum (* 2 (1- (length bounds)))))))))))
 
+(defun window-relative-mean-demand (table expression demand)
+  "Apply one integer operator to measured offsets before bounding each lookup.
+Do not evaluate arbitrary expressions or signal an error for a sampled value.
+Remainders wrap, so histogram endpoints cannot represent their interior."
+  (unless table (return-from window-relative-mean-demand nil))
+  (let ((input (window-input-expression expression)))
+    (when (eq (first input) :col)
+      (let ((stats (table-statistics-column table (second input))))
+        (return-from window-relative-mean-demand
+          (when stats (window-offset-mean-demand stats demand)))))
+    (let ((operator (and (eq (expr-type input) :int4) (window-integer-operator input))))
+      (unless operator (return-from window-relative-mean-demand nil))
+      (let* ((reversed (eq (first (third input)) :const))
+             (column (if reversed (fourth input) (third input)))
+             (stats (when (eq (first column) :col) (table-statistics-column table (second column))))
+             (literal (if reversed (third input) (fourth input)))
+             (value (when (eq (first literal) :const) (second literal)))
+             (op (second input)))
+        (when (and stats (integerp value)
+                   (or (not (member op '("/" "%") :test #'string=))
+                       (and (not reversed) (not (zerop value))))
+                   (not (and (string= op "%") (pg-column-statistics-histogram-bounds stats))))
+          (flet ((transformed (sample)
+                   (let ((offset (if reversed (funcall operator value sample)
+                                     (funcall operator sample value))))
+                     (unless (<= +int4-min+ offset +int4-max+)
+                       (return-from window-relative-mean-demand nil))
+                     (funcall demand offset))))
+            (declare (dynamic-extent #'transformed))
+            (window-offset-mean-demand stats #'transformed)))))))
+
 (defun window-lookup-startup-rows (function table rows frame order partition)
   "Estimate first-row demand before the partition and peer caps.
 Relative lookups start after the current row. Frame searches include it.
@@ -262,30 +315,29 @@ An empty sample of non-NULLs predicts exhaustion, capped by the caller."
   (let* ((kind (getf function :kind))
          (args (getf function :input))
          (skip (eq (getf function :null-treatment) :ignore))
-         (stats (when skip (window-column-statistics table (first args)))))
+         (null-rate (when skip (window-input-null-fraction table (first args)))))
     (flet ((search-rows (n &optional current-row-end)
              (unless skip (return-from search-rows n))
              ;; Only the first row is eligible. A second probe tests
              ;; frame membership if the first row cannot satisfy N.
              (when (and current-row-end (> n 1)) (return-from search-rows 2))
-             (unless stats (return-from window-lookup-startup-rows nil))
+             (unless null-rate (return-from window-lookup-startup-rows nil))
              (when current-row-end
-               (return-from search-rows (1+ (pg-column-statistics-null-fraction stats))))
-             (let ((density (- 1.0d0 (pg-column-statistics-null-fraction stats))))
+               (return-from search-rows (1+ null-rate)))
+             (let ((density (- 1.0d0 null-rate)))
                (if (plusp density) (/ n density) rows))))
       (ecase kind
         ((:lead :lag)
          (let ((back (fixed-window-lookback function)))
            (if back
                (if (minusp back) (1+ (search-rows (- back))) 1)
-               (let ((offsets (window-column-statistics table (second args)))
-                     (size (explain-window-group-size table partition rows)))
-                 (when (and offsets size)
+               (let ((size (explain-window-group-size table partition rows)))
+                 (when size
                    (flet ((demand (offset)
                             (let ((forward (if (eq kind :lead) offset (- offset))))
                               (if (plusp forward) (min size (1+ (search-rows forward))) 1))))
                      (declare (dynamic-extent #'demand))
-                     (window-offset-mean-demand offsets #'demand)))))))
+                     (window-relative-mean-demand table (second args) #'demand)))))))
         (:last-value 1)
         ((:first-value :nth-value)
          (let ((n (if (eq kind :first-value) 1

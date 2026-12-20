@@ -585,7 +585,9 @@ def check_window_costs(peers):
             scan = scan["Plans"][0]
         assert scan["Node Type"] == "Seq Scan" and scan["Actual Rows"] == demand, (expression, scan)
         expected = demand if estimated is None else estimated
-        assert abs(native[0] - native[1] * (expected - 1) / rows) <= 0.006, (expression, native)
+        # A half-row mean may round either way with floating-point frequencies.
+        tolerance = 0.006 + abs(expected - round(expected)) * native[1] / rows
+        assert abs(native[0] - native[1] * (expected - 1) / rows) <= tolerance, (expression, native)
 
     for expression, demand in (
         ("first_value(v) OVER ()", 1),
@@ -593,13 +595,20 @@ def check_window_costs(peers):
         ("lead(v, 300) OVER (), nth_value(v, 501) OVER ()", 501),
         ("lead(v, 2000) OVER ()", 1000),
         ("first_value(v) IGNORE NULLS OVER ()", 1),
+        ("first_value(v + k) IGNORE NULLS OVER ()", 1),
     ):
         check_demand(expression, demand)
+    check_demand("lead(v, k * 2) OVER ()", 3, estimated=10)
+    check_demand("lead(v, k + 1) OVER ()", 3, estimated=6.5)
     for expression, demand in (
         ("first_value(e) IGNORE NULLS OVER ()", 2),
         ("nth_value(e, 40) IGNORE NULLS OVER ()", 80),
         ("lead(o, 40) IGNORE NULLS OVER ()", 81),
         ("lead(o, step) IGNORE NULLS OVER ()", 81),
+        ("lead(o + 1, step + 1) IGNORE NULLS OVER ()", 83),
+        ("lead(o + o, step / 2) IGNORE NULLS OVER ()", 41),
+        ("lead(o, step % 17) OVER ()", 7),
+        ("lag(o, 1 - step) IGNORE NULLS OVER ()", 79),
         ("lag(o, step) OVER ()", 1),
         ("lead(o, z) OVER ()", 1),
         ("lag(o, -40) IGNORE NULLS OVER ()", 81),
@@ -614,6 +623,8 @@ def check_window_costs(peers):
     for expression, actual, estimated in (
         ("lead(o, skew) OVER ()", 200, 51),
         ("lag(o, skew) OVER ()", 1, 6),
+        ("lead(o, 10 - skew) OVER ()", 1, 11),
+        ("lag(o, skew - 10) OVER ()", 1, 11),
         ("lead(o, seq) OVER ()", 2, 101),
         # Half of the sample is a backward lookup, the rest spans 1..100.
         ("lead(o, mixed) OVER ()", 1, 26),
@@ -627,9 +638,11 @@ def check_window_costs(peers):
     moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
     reference, native = [costs(peer, moving) for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
-    for expression in ("lead(v, k + 1) OVER ()", "first_value(v + k) IGNORE NULLS OVER ()"):
+    for expression in ("lead(v, k + v) OVER ()", "lead(v, v % 17) OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
+    node = window_node(peers[1], "first_value(e + o) IGNORE NULLS OVER ()", "win_nulls", 200)
+    assert "Startup Cost" not in node and "Total Cost" not in node, node
     # A single non-MCV observation cannot form a histogram bucket.
     node = window_node(peers[1], "lead(o, rare) OVER ()", "win_nulls", 200)
     assert "Startup Cost" not in node and "Total Cost" not in node, node

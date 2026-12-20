@@ -594,10 +594,15 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   CPU medians reached 2.47× for 334 partitions and 2.28× for 101.
   All 12 medians and 35/36 pairs met 3× CPU. All 36 RSS growth pairs
   passed 2×. Keep nullable LEAD and the two history LAG controls.
+- [x] [Estimate arithmetic window lookups](BENCHMARKING-joins.md#estimating-arithmetic-window-lookups)
+  for integer column offsets with one literal and strict expressions
+  with one nullable input column. All eight supplemental P06 CPU
+  medians passed 3×. The first narrow-range sample missed on both
+  revisions without measured GC CPU.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need computed offsets,
-  computed NULL densities, RANGE offset lookups, remaining casts, subplans,
+  the supported comparisons. Window costs still need multi-column offsets,
+  remainder histograms, joint NULL densities, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

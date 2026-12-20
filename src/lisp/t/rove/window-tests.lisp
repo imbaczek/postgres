@@ -224,6 +224,40 @@
            (= expected (cost :numeric source (sql-numeric-typmod new scale)))
            (= 1 (cost :numeric source (sql-numeric-typmod new (1+ scale))))))))
 
+(cl-spec:defproperty window-shifted-offset-demand
+    ((base (range integer -500 500)) (shift (range integer -500 500))
+                                     (rows (range integer 1 200)))
+  (:about window-relative-mean-demand window-lookup-startup-rows)
+  (:trials (:normal 128))
+  (let* ((column (make-pg-column-statistics
+                  :null-fraction 0.25d0
+                  :most-common-values (list (cons base 0.5d0) (cons (1+ base) 0.25d0))))
+         (table (make-pg-class :statistics (make-pg-table-statistics :columns (vector column))))
+         (expr (list :binop "-" (list :const shift :type :int4) '(:col 1 :type :int4) :type :int4))
+         (offset (list :col 3 :type :int4 :window-input-expression expr)))
+    (loop for kind in '(:lead :lag)
+          for sign in '(1 -1)
+          for function = (list :kind kind :input (list '(:col 1 :type :int4) offset))
+          for actual = (window-lookup-startup-rows function table rows '(:range :current) nil nil)
+          always (= actual
+                    (/ (loop for sample in (list base base (1+ base) nil)
+                             sum (if sample (min rows (max 1 (1+ (* sign (- shift sample))))) 1))
+                       4)))))
+
+(rove:deftest window-computed-offset-statistics
+    (unit-check-property 'window-shifted-offset-demand)
+  (let* ((column (make-pg-column-statistics :null-fraction 0.0d0 :histogram-bounds '(1 5 9)))
+         (table (make-pg-class :statistics (make-pg-table-statistics :columns (vector column))))
+         (key '(:col 1 :type :int4)))
+    (flet ((estimate (op value)
+             (window-relative-mean-demand
+              table (list :binop op key (list :const value :type :int4) :type :int4) #'identity)))
+      (rove:ok (= 8 (estimate "+" 3)))
+      (rove:ng (estimate "+" +int4-max+))
+      (rove:ng (estimate "/" 0))
+      (rove:ng (estimate "%" 0))
+      (rove:ng (estimate "%" 4)))))
+
 (rove:deftest window-operator-cost-coverage
     (unit-check-property 'window-operator-cost-scales-with-input)
   (unit-check-property 'window-typmod-cost-follows-relabel)

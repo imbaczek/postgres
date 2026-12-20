@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Estimating arithmetic window lookups
+
+The [column offset estimator](#estimating-column-offsets-in-lead-and-lag)
+now applies a single built-in integer operation with a literal before
+pricing each LEAD or LAG distance. This preserves the direction, NULL
+mass and per-lookup partition cap. Division and remainder need a nonzero
+literal divisor. Remainder needs full common-value coverage because
+histogram endpoints can conceal wraps. Unknown joint distributions,
+sampled int4 overflow and unsupported expressions leave costs unavailable.
+For IGNORE NULLS, strict integer arithmetic propagates the NULL rate of
+one nullable column, even if the expression mentions it twice.
+
+As in PostgreSQL's `cost_windowagg` in `optimizer/path/costsize.c`,
+charge for arguments and prorate run cost by first-row input demand.
+Native startup uses the lazy reader's demand. C prices the entire
+unordered frame. The [window checks](t/interop/windows.py) compare
+total costs against C and check actual input under LIMIT 1 separately.
+On 200 rows with alternating NULLs, LEAD with `step + 1` predicted and
+read 83 rows. LAG with `1 - step` predicted and read 79. Both returned
+the same values as C. For `10 - skew`, LEAD predicted 11 on average
+and read one for the actual first row. No SQL evaluation is needed to
+transform the sample.
+
+Against `ca7589cc540`, two servers alternated first position on CPU 10
+for eight blocks of 64 statements per case. The four cases were fixed,
+column and shifted LEAD offsets and FIRST_VALUE over an integer sum
+with IGNORE NULLS. Percentages are median paired changes.
+Execution CPU fell in 21/32 blocks (−6.00%)
+and allocation changed by −0.10%. JSON EXPLAIN CPU fell in 23/32
+(median −4.44%). EXPLAIN allocation rose 26.60% and 18.38% for the
+two newly costed expressions and stayed within 0.02% for the controls.
+Execution skips this estimator, so the timing differences do not
+establish a faster executor.
+
+The supplemental [P06 comparison](t/planner-reference.py) on CPU 6
+passed all eight CPU medians and 23/24 pairs at 3× on both revisions.
+CPU pairs at 2× went from 18 to 19. All 24 ready-relative RSS pairs
+passed 2× on both. Absolute peak / maximum growth in KiB was
+28,520 / 13,932 for C and 166,168 / 6,368 for Lisp before, then
+28,352 / 13,896 and 165,860 / 6,480. The first narrow range missed
+twice (4.63× then 3.67×) with the same Index Scan plan and zero
+measured Lisp GC CPU. The other four narrow range pairs passed.
+Suite v1 is unchanged. See `../pg-ha-artifacts/pg-window-demand.TyIGTy`
+for paired samples, plan evidence, scripts and tests.
+
 ## Sharing scan identity across nested-loop replays
 
 The [unkeyed OR case](#disjunctions-in-join-filters) below spilled
