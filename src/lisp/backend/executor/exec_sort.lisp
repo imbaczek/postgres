@@ -134,8 +134,9 @@ across runs, while preserving the order of equal keys."
                   always (or (null next) (funcall less-p (third run) (second next))))
         ordered))))
 
-(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item reuse-mode resident)
+(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item reuse-mode resident item-less-p)
   "Pull stable sort items from runs, keeping one decoded item per input.
+ITEM-LESS-P compares custom READ-ITEM results without SQL sort envelopes.
 RESIDENT supplies one sorted list, represented by a heap entry with no input stream.
 Ordinary items own their payloads and share one decode buffer.
 READ-ITEM supplies a custom decoder for intermediate merges; it takes precedence over reuse.
@@ -154,7 +155,9 @@ runs at teardown, including after an early stop."
                    (funcall read-item input buffer)
                    (read-query-sort-spill-item input buffer nil nil consumed-item reuse-mode)))
              (less-p (left right)
-               (select-sort-item-less-p (car left) (car right) order))
+               (if item-less-p
+                   (funcall item-less-p (car left) (car right))
+                   (select-sort-item-less-p (car left) (car right) order)))
              (sift-down (position)
                (let ((entry (aref heap position)))
                  (loop for left = (1+ (* 2 position))

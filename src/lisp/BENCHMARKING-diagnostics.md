@@ -2914,6 +2914,81 @@ passed after immediate stop and restart. Concurrent build contention,
 physical replay and logical replication passed. The archive is
 `../pg-ha-artifacts/pg-build-traffic.r32EAK`.
 
+## P03 bottom-up CREATE INDEX
+
+The [C loader](../backend/access/nbtree/nbtsort.c) streams sorted
+tuples to a bottom-up writer. A trace at `040548c755f` showed that
+ordinary Lisp CREATE INDEX used a new unpublished file, so it
+missed the existing bulk writer for replacement forks. Ordinary DDL
+now identifies that detached target explicitly. The writer still
+checks the empty root under the relation lock, builds pages through
+WAL and installs the root before catalog publication.
+
+Plain distinct keys can use the resident writer. Larger nonunique
+builds with fixed encoded width up to 24 bytes can use a single
+merge pass. The [builder](backend/executor/exec_table_index.lisp)
+sorts bounded runs, writes checksummed keys and TIDs through the
+query temp owner and uses the [merge iterator](backend/executor/exec_sort.lisp)
+to feed leaves in key and physical TID order. A finite temp quota
+disables the external path. A repeated key within a run or excess
+fan-in returns to ordinary insertion before loading any leaves.
+Concurrent index builds retain their original publication protocol.
+
+At 4 MiB work memory the million-row composite index merged 16 runs.
+Dirty references fell from 303,362 to 3,821 for 3,819 distinct pages.
+Dirty-page spill writes fell from 279,835 to 3,312 and reads from
+476,981 to 3,312. These counters exclude the separate sort files.
+An injected error after writing the leaves left the index unpublished
+and removed all runs. Retrying under the same name, stopping immediately
+and restarting preserved all 15 bounded plans and results.
+
+The first implementation slowed the nullable control 59% by sorting
+the entire input before discovering duplicates. Sampling the first
+32 keys lets interleaved repetitions reach the posting writer early.
+On the six 16,000-row controls all 96 ordered lookups used the index
+and matched the expected rows. Changes are medians of eight paired
+percentages per layout after one warmup pair.
+
+| Layout | CPU change | Allocation change | Lower CPU |
+|---|---:|---:|---:|
+| Integer and timestamp | −55.27% | −65.10% | 8/8 |
+| Smallint and bigint | −58.61% | −64.80% | 8/8 |
+| Every seventh bigint NULL | +1.72% | +0.10% | 4/8 |
+| Partial | −2.10% | +0.16% | 5/8 |
+| Single bigint | −42.43% | −57.86% | 8/8 |
+| Additional varchar(127) column | −21.55% | −31.20% | 7/8 |
+
+Three fresh pairs on CPU 11 compared the parent and current writer.
+The composite build saved 82.32% CPU (3.554 to 0.670 s per-arm
+medians), 84.01% allocation (1,033 to 165 MB) and 79.06% GC CPU.
+Growth from ready rose 4.68% (119,272 to 124,240 KiB). Absolute
+peaks rose from 279,436 to 284,456 KiB. Tenant CPU changed −0.99%
+with flat allocation.
+
+Three fresh pairs on CPU 12 compared construction with C under the
+same protocol as the preceding section. All composite CPU pairs
+passed 3× (2.026×, 2.080×, 2.381×). All tenant CPU pairs missed.
+All six RSS growth pairs passed 2×.
+
+| Index | CPU ms Lisp / C | CPU ratio | Growth ratio | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|
+| Tenant | 761 / 217 | 3.305× | 1.313× | 272,372 / 99,944 |
+| Tenant and ID | 659 / 295 | 2.080× | 1.109× | 284,192 / 126,340 |
+
+The supplemental query matrix passed all 45 CPU medians. CPU pairs
+at 3× fell from 135 to 131 of 135, while 2× passes rose from 89 to
+94. The four misses were bounded probes with medians of 1.35–1.98×
+and worst observations of 3.23–3.97×. No GC CPU was recorded in
+those probes. All 135 RSS growth pairs passed 2×. Absolute peaks
+were 284,460 / 111,420 KiB for Lisp / C. Suite v1 is unchanged.
+
+To check the four misses, three fresh parent/current pairs ran all
+15 bounded probes 12 times each after warmup. CPU fell in 33/45
+paired groups (−4.01% median), including 10/15 at LIMIT 10, 10/15
+at LIMIT 100 and 13/15 at LIMIT 10,000. Median allocation changed
++0.03%. This comparison leaves the single-query scores above intact.
+The local archive is `../pg-ha-artifacts/pg-build-merge.yfLL5u`.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

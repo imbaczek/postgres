@@ -2356,11 +2356,12 @@ multiple downlinks on every full internal page."
   (and (not (btree-storage-key-p key))
        (<= (length key) (floor +blcksz+ 3))))
 
-(defun btree-build-private-level (relfilenode entries level first-block)
+(defun btree-build-private-level (relfilenode entries level first-block &optional next-leaf)
   "Pack a sorted level into private pages and return its parent downlinks.
 Leaves start at block one, replacing the empty root. Internal pages keep
 their first child's low key, as in BTREE-STAGE-SPLIT. A parent needs at
-least two children per full page so that successive levels converge."
+least two children per full page so that successive levels converge.
+For a merged leaf stream, reuse the single list cell in ENTRIES."
   (let* ((internal-p (plusp level))
          (capacity (- +blcksz+ +size-of-page-header+))
          (reserve (floor (* capacity (if internal-p 3 1)) 10))
@@ -2373,7 +2374,9 @@ least two children per full page so that successive levels converge."
           do (check-for-interrupts)
              (loop while entries
                    while (btree-append-entry page (car entries) internal-p workspace)
-                   do (pop entries)
+                   do (if next-leaf
+                          (unless (setf (car entries) (funcall next-leaf)) (setf entries nil))
+                          (pop entries))
                    until (< (page-free-space page) reserve))
              (when (or (zerop (page-lp-count page))
                        (and internal-p entries (< (page-lp-count page) 2)))
@@ -2384,12 +2387,14 @@ least two children per full page so that successive levels converge."
              (incf block))
     (values (nreverse parents) block)))
 
-(defun btree-build-private (relfilenode entries)
-  "Load distinct, ordered leaf entries into a newly initialized private fork.
+(defun btree-build-private (relfilenode entries &key detached-p next-leaf)
+  "Load ordered leaf entries into an empty replacement or detached index.
+DETACHED-P requires the unpublished relfile owned by CREATE INDEX.
+NEXT-LEAF supplies remaining entries in key and physical TID order.
 Only the owning transaction can see the pages before the root is installed.
-The caller discards the replacement on error."
+The caller discards the fork on error."
   (with-btree-relation-lock (relfilenode)
-    (unless (and entries (current-relation-replacement relfilenode :main)
+    (unless (and entries (or detached-p (current-relation-replacement relfilenode :main))
                  (= (buf-nblocks relfilenode) 2)
                  (multiple-value-bind (level root) (btree-read-meta relfilenode)
                    (and (zerop level) (= root 1)))
@@ -2398,7 +2403,7 @@ The caller discards the replacement on error."
     (loop with block = 1
           for level from 0
           do (multiple-value-setq (entries block)
-               (btree-build-private-level relfilenode entries level block))
+               (btree-build-private-level relfilenode entries level block (and (zerop level) next-leaf)))
              (unless (cdr entries)
                (with-wal-page-batch
                  (btree-write-meta relfilenode level (cdar entries))

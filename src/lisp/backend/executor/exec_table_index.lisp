@@ -412,47 +412,134 @@ signed key vectors and a permutation workspace, which this spool lacks."
                                 entries (aref heads digit)))))
     entries))
 
-(defun try-private-index-build (idx table snapshot removal-horizon)
-  "Sort a bounded run of plain keys before writing the first index page.
-Distinct physical keys prove uniqueness even with retained dead versions.
-On duplicates or a budget overflow the ordinary scan handles visibility,
-postings and conflict reporting. Never evaluate SQL expressions twice."
-  (let ((node (pg-index-relfilenode idx))
-        (budget (effective-query-work-memory-bytes))
-        (ordered t)
-        (entries nil))
-    (unless (and (current-relation-replacement node :main)
+(defun write-index-build-run (entries width register-run)
+  "Spill sorted fixed-width keys followed by six-byte TIDs and CRC32C.
+The SQL sort codec would wrap already ordered bytes in SQL values
+and sort envelopes. Share its output buffer and quota accounting."
+  (with-query-temp-output (path output t register-run)
+    (let ((buffer (make-query-sort-spill-buffer))
+          (size (+ width 6 4))
+          (used 0))
+      (loop for (key . tid) in entries
+            do (when (> (+ used size) (length buffer))
+                 (check-for-interrupts)
+                 (write-compact-sort-spill-frame output path buffer 0 used)
+                 (setf used 0))
+               (replace buffer key :start1 used)
+               (page-set-u32 buffer (+ used width) (ash tid -16))
+               (page-set-u16 buffer (+ used width 4) (ldb (byte 16 0) tid))
+               (page-set-u32 buffer (+ used width 6) (wal-crc32 buffer used (+ used width 6)))
+               (incf used size))
+      (when (plusp used)
+        (write-compact-sort-spill-frame output path buffer 0 used)))
+    path))
+
+(defun load-index-build-runs (node runs width count)
+  "Merge plain nonunique keys directly into unpublished B-tree leaves.
+The heap scan provided physical TIDs, so equal keys across distinct
+runs can be ordered without retaining a separate sequence number."
+  (let ((size (+ width 6 4)))
+    (labels ((read-entry (input buffer)
+               (let ((end (read-sequence buffer input :end size)))
+                 (cond ((zerop end) +query-spill-eof+)
+                       ((/= end size) (error "Truncated index build run"))
+                       ((/= (page-u32 buffer (+ width 6)) (wal-crc32 buffer 0 (+ width 6)))
+                        (error "Index build run checksum mismatch"))
+                       (t (account-compact-spill-read input end)
+                          (cons (subseq buffer 0 width)
+                                (btree-tid-key (page-u32 buffer width)
+                                               (page-u16 buffer (+ width 4))))))))
+             (before-p (left right)
+               (let ((order (key-compare (car left) (car right))))
+                 (if (zerop order) (< (cdr left) (cdr right)) (minusp order)))))
+      (let ((iterator (make-query-sort-merge-iterator runs nil :read-item #'read-entry
+                                                               :item-less-p #'before-p)))
+        (flet ((next ()
+                 (let ((entry (sql-iterator-next iterator)))
+                   (when (if entry (zerop count) (plusp count))
+                     (error "Unexpected index build run length"))
+                   (when entry (decf count))
+                   entry)))
+          (unwind-protect
+               (btree-build-private node (list (next)) :detached-p t :next-leaf #'next)
+            (close-sql-iterator iterator)))))))
+
+(defun try-private-index-build (idx table snapshot removal-horizon &optional detached-p)
+  "Sort plain keys before writing the first index page. Never evaluate SQL
+expressions twice. Distinct keys prove uniqueness for a resident build.
+Only a detached nonunique index can merge spilled runs. All fallbacks
+precede the first page write so the ordinary scan starts on an empty tree."
+  (let* ((node (pg-index-relfilenode idx))
+         (memory (effective-query-work-memory-bytes))
+         ;; Reserve 64 KiB for output, radix buckets and run metadata.
+         ;; During merge, allow 128 KiB per input for buffering and
+         ;; cap the run count so parent downlinks fit as leaves drain.
+         ;; A finite temp quota must not displace WAL scratch space.
+         (fan-in (if (and detached-p (not (pg-index-unique-p idx))
+                          (not (effective-query-temp-file-limit *backend*)))
+                     (min 32 (floor memory 131072)) 0))
+         (limit (if (>= fan-in 2) (- memory 65536) memory))
+         (budget limit)
+         (ordered t)
+         (entries nil)
+         (runs nil)
+         (count 0)
+         (width nil))
+    (unless (and (or detached-p (current-relation-replacement node :main))
                  (null (pg-index-predicate idx))
                  (every #'integerp (index-key-specifications idx)))
       (return-from try-private-index-build nil))
-    (map-index-build-entries
-     idx table snapshot removal-horizon
-     (lambda (block offnum key tuple values)
-       (declare (ignore tuple values))
-       ;; Two conses plus the key vector header and aligned data.
-       (when (or (not (btree-private-build-key-p key))
-                 (minusp (decf budget (+ 48 (align-up (length key) 16)))))
-         (return-from try-private-index-build nil))
-       (when entries
-         (let ((order (key-compare (caar entries) key)))
-           (when (zerop order) (return-from try-private-index-build nil))
-           (when (plusp order) (setf ordered nil))))
-       (push (cons key (btree-tid-key block offnum)) entries))
-     :keys-only t)
-    (when entries
-      (if ordered
-          (setf entries (nreverse entries))
-          (progn
-            (setf entries (sort-private-index-entries entries budget))
-            (loop for (left right) on entries for position from 0 while right
-                  when (zerop (logand position 4095)) do (check-for-interrupts)
-                    when (key= (first left) (first right))
-                      do (return-from try-private-index-build nil))))
-      (btree-build-private node entries))
-    t))
+    (labels ((sorted ()
+               (if ordered
+                   (nreverse entries)
+                   (let ((result (sort-private-index-entries entries (+ budget (- memory limit)))))
+                     (loop for (left right) on result for position from 0 while right
+                           when (zerop (logand position 4095)) do (check-for-interrupts)
+                             when (key= (first left) (first right))
+                               do (return-from try-private-index-build nil))
+                     result)))
+             (spill ()
+               ;; Bound open inputs and parent downlinks during the merge.
+               ;; Fixed widths keep the per-page minimum occupancy predictable.
+               (unless width (setf width (length (caar entries))))
+               (unless (and (<= width 24)
+                            (every (lambda (entry) (= (length (car entry)) width)) entries))
+                 (return-from try-private-index-build nil))
+               (write-index-build-run (sorted) width (lambda (path) (push path runs)))
+               (setf budget limit entries nil ordered t))
+             (collect-key (block offnum key tuple values)
+               (declare (ignore tuple values))
+               (unless (btree-private-build-key-p key)
+                 (return-from try-private-index-build nil))
+               (let ((size (+ 48 (align-up (length key) 16))))
+                 (when (> size budget)
+                   (unless (and entries (< (1+ (length runs)) fan-in))
+                     (return-from try-private-index-build nil))
+                   (spill))
+                 (decf budget size))
+               (when entries
+                 (let ((order (key-compare (caar entries) key)))
+                   ;; A short sample catches interleaved duplicates before
+                   ;; sorting a full run only to restart with the posting writer.
+                   (when (or (zerop order)
+                             (and detached-p (< count 32)
+                                  (find key (cdr entries) :key #'car :test #'key=)))
+                     (return-from try-private-index-build nil))
+                   (when (plusp order) (setf ordered nil))))
+               (incf count)
+               (push (cons key (btree-tid-key block offnum)) entries)))
+      (with-query-temp-files
+        (unwind-protect
+             (progn
+               (map-index-build-entries idx table snapshot removal-horizon #'collect-key :keys-only t)
+               (cond (runs (spill) (load-index-build-runs node runs width count))
+                     (entries (btree-build-private node (sorted) :detached-p detached-p)))
+               t)
+          (dolist (path runs) (delete-query-temp-file path)))))))
 
-(defun build-index-entries (idx table &key unique name (removal-horizon (vacuum-data-oldest-xmin)))
+(defun build-index-entries (idx table &key unique name detached-p (removal-horizon (vacuum-data-oldest-xmin)))
   "Populate IDX with heap versions retained by REMOVAL-HORIZON.
+DETACHED-P identifies the unpublished, freshly allocated CREATE INDEX target.
 The default horizon includes local activity and physical slots.
 
 UNIQUE checks only tuples visible to the fresh statement snapshot. The caller
@@ -460,7 +547,7 @@ holds the table DDL gate, which has drained other writers and maintenance
 before this removal horizon is captured."
   (with-wal-write-scratch
     (let ((snapshot *current-snapshot*))
-      (unless (try-private-index-build idx table snapshot removal-horizon)
+      (unless (try-private-index-build idx table snapshot removal-horizon detached-p)
         (call-with-index-build-inserter
          idx table snapshot unique name
          (lambda (insert)
@@ -767,7 +854,7 @@ Release these locks before waiting for commit or sending replies."
           (handler-case
               (progn
                 (btree-init (pg-index-relfilenode idx))
-                (build-index-entries idx table :unique (pg-index-unique-p idx) :name name)
+                (build-index-entries idx table :detached-p t :unique (pg-index-unique-p idx) :name name)
                 (fsync-index idx)
                 (wal-test-pause :after-ordinary-index-build)
                 (with-logical-ddl-publication (ast)

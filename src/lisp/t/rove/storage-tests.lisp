@@ -606,6 +606,67 @@
            (smgr-close-all)
            (btree-forget node))))))
 
+(rove:deftest detached-index-merge-keeps-ties-and-cleans-up-runs
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (*query-temp-directory* (uiop:temporary-directory))
+              (node 8822)
+              (index (make-pg-index :relfilenode node :columns '(1)))
+              (scan (symbol-function 'map-index-build-entries))
+              (tail :duplicate)
+              (spilled nil))
+         ;; At 256 KiB a run holds 3072 short keys. Put the same keys
+         ;; in reverse order in both runs to force TID tie breaking.
+         (setf (gethash "work_mem" (backend-settings *backend*)) 256)
+         (unwind-protect
+              (with-query-temp-files
+                (btree-init node)
+                (setf (symbol-function 'map-index-build-entries)
+                      (lambda (idx table snapshot horizon emit &key keys-only)
+                        (declare (ignore idx table snapshot horizon keys-only))
+                        (dotimes (i 6144)
+                          (when (= i 3073)
+                            (setf spilled (first *query-temp-files*))
+                            (case tail
+                              (:cancel (error "cancel test build"))
+                              (:corrupt
+                               (with-open-file (file spilled :direction :io :if-exists :overwrite
+                                                             :element-type '(unsigned-byte 8))
+                                 (let ((byte (read-byte file)))
+                                   (file-position file 0)
+                                   (write-byte (logxor 1 byte) file))))))
+                          (let ((k (if (and (eq tail :duplicate) (= i 3073))
+                                       3071 (- 3071 (mod i 3072)))))
+                            (funcall emit i 1 (encode-index-key (list k) '(:int4)) nil nil)))))
+                (flet ((build () (try-private-index-build index nil nil nil t)))
+                  (rove:ok (null (build)))
+                  (rove:ok (and spilled (not (probe-file spilled)) (null *query-temp-files*)))
+                  (setf tail :cancel spilled nil)
+                  (rove:ok (handler-case (progn (build) nil)
+                             (simple-error (e) (string= "cancel test build" (princ-to-string e)))))
+                  (rove:ok (and spilled (not (probe-file spilled)) (null *query-temp-files*)))
+                  (setf tail :corrupt spilled nil)
+                  (rove:ok (handler-case (progn (build) nil)
+                             (simple-error (e) (string= "Index build run checksum mismatch" (princ-to-string e)))))
+                  (rove:ok (and spilled (not (probe-file spilled)) (null *query-temp-files*)))
+                  (rove:ok (= (buf-nblocks node) 2))
+                  (setf tail :merge spilled nil)
+                  (rove:ok (build))
+                  (rove:ok (and spilled (not (probe-file spilled)) (null *query-temp-files*))))
+                (with-btree-relation-lock (node)
+                  (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                    (rove:ok (loop for i downfrom 3071 to 0
+                                   always (and (equal (cons i 1) (btree-scan-next-tid cursor))
+                                               (equal (cons (+ i 3072) 1) (btree-scan-next-tid cursor)))))
+                    (rove:ok (null (btree-scan-next-tid cursor))))))
+           (setf (symbol-function 'map-index-build-entries) scan)
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest posting-build-adapts-to-budget-and-key-distribution
     (call-with-wal-scan-test-files
      nil 0
