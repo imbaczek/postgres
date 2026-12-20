@@ -1156,7 +1156,9 @@ On fallback, transfer the prefix in arrival order without reevaluating it."
         (values (nreverse entries) t)))))
 
 (defun collect-ordered-projections (input order memory-limit buffer)
-  "Keep only the evaluated key and projection while the input stays ordered.
+  "Keep only the evaluated key and projection while the input stays monotone.
+The first unequal pair determines the direction. On a reverse run the
+stack already has the desired key order, but each tie group is backwards.
 As for ordered windows, reserve seven eighths of work_mem for fallback.
 Replay the prefix into BUFFER on rejection and return its row count so
 subsequent ties retain their original positions. Only a single forward
@@ -1165,11 +1167,21 @@ reader may borrow the reusable sort item."
          (keys (unless (projected-sort-keys-p order) (vector nil)))
          (item (make-query-sort-item 0 keys nil))
          (budget (floor memory-limit 8))
+         (direction nil)
          (entries nil)
          (sequence 0))
     (labels ((fill-item (key projection)
                (when keys (setf (aref keys 0) key))
                (setf (query-sort-item-row item) projection))
+             (changes-direction-p (key previous)
+               (let ((comparison (order-key-compare key previous (cdar order) expression)))
+                 (case direction
+                   (:forward (minusp comparison))
+                   (:backward (plusp comparison))
+                   (otherwise
+                    (unless (zerop comparison)
+                      (setf direction (if (minusp comparison) :backward :forward)))
+                    nil))))
              (offer (row)
                (let ((key (select-order-value expression row))
                      (projection (if (consp row) (car row) row)))
@@ -1178,8 +1190,7 @@ reader may borrow the reusable sort item."
                    (push (cons key projection) entries)
                    (when (or (minusp (decf budget (projected-sort-item-charge item)))
                              (not (or (integerp key) (eq key +null+)))
-                             (and (cdr entries)
-                                  (minusp (order-key-compare key previous (cdar order) expression))))
+                             (and (cdr entries) (changes-direction-p key previous)))
                      (loop for (saved . projected) in (nreverse entries)
                            do (check-for-interrupts)
                               (let ((record (make-query-sort-item sequence (when keys (vector saved)) projected)))
@@ -1194,11 +1205,26 @@ reader may borrow the reusable sort item."
                  (setf (query-sort-item-sequence item) sequence)
                  (incf sequence)
                  (values item t))))
-      (if (eq :stop (map-sql-iterator input #'offer))
-          (values nil sequence)
-          (progn
-            (setf entries (nreverse entries))
-            (make-sql-iterator #'pull))))))
+      (cond ((eq :stop (map-sql-iterator input #'offer)) (values nil sequence))
+            ((eq direction :backward)
+             (let ((pending entries)
+                   (remaining (length entries)))
+               (setf entries nil)
+               (make-sql-iterator
+                (lambda ()
+                  (when (and (null entries) pending)
+                    ;; Relink equal keys into arrival order. The number of
+                    ;; rows left below this group is its first input ordinal.
+                    (loop with key = (caar pending)
+                          while (and pending (eql key (caar pending)))
+                          do (check-for-interrupts)
+                             (let ((cell pending))
+                               (setf pending (cdr cell) (cdr cell) entries entries cell))
+                             (decf remaining))
+                    (setf sequence remaining))
+                  (pull)))))
+            (t (setf entries (nreverse entries))
+               (make-sql-iterator #'pull))))))
 
 (defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p source indexed-window-p)
   "Consume INPUT and return an iterator over sorted items.

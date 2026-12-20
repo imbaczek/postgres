@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reverse-ordered projections
+
+On `e084552b12a`, [ordered projection collection](backend/executor/exec_sort.lisp)
+abandoned a run on the first inversion. The first unequal pair now
+establishes direction. For reverse input, the stack already has the
+requested key order. The reader relinks each equal-key group in arrival
+order. A turn or budget rejection still replays the original prefix
+before sorting. Only the reverse reader counts the retained rows.
+
+Use the [same six cases in both directions](#fixed-point-float-coefficients)
+and four decimal controls with ten alternating pairs each. CPU includes
+GC. Changes are medians of paired differences.
+
+| Group | CPU wins | CPU change | Allocation change | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|---:|
+| DESC | 50/60 | −6.71% | −22.98% | 56 → 58 | 2 → 8 |
+| ASC | 27/60 | +1.43% | −0.04% | 53 → 51 | 4 → 0 |
+| Decimal ASC | 21/40 | −0.32% | +0.01% | 40 → 40 | 12 → 6 |
+
+The initial version counted rows on every input. It gained 16 DESC
+passes at 3× and lost five forward passes. In the final comparison
+the total held at 149/160 with all 16 medians passing, while 2× fell
+from 18 to 14. Forward controls cost 0.55% more CPU overall. The
+largest ASC slowdowns were decimal multiplication and reverse division
+at 8.59% and 6.52%. Keep both as controls. DESC allocation fell in
+60/60 pairs and GC CPU fell from 27.11 to 7.01 ms. Excluding GC as a
+diagnostic, DESC still won 51/60 pairs with a 4.77% median reduction.
+
+Fresh processes ran each direction separately three times. ASC used
+CPU 12 and DESC used CPU 8. All RSS growth pairs met 2×. Maximum peak
+and growth above ready are in KiB.
+
+| Run | Float4 CPU | Float8 CPU | CPU ≤3× / ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| ASC parent | 3.054× | 2.818× | 16 / 0 of 18 | 161,344 / 1,060 | 17,568 / 3,108 |
+| ASC final | 2.180× | 2.466× | 18 / 1 of 18 | 161,356 / 1,044 | 17,564 / 3,172 |
+| DESC parent | 2.558× | 2.917× | 15 / 0 of 18 | 161,332 / 1,028 | 17,536 / 3,204 |
+| DESC final | 2.671× | 2.876× | 17 / 0 of 18 | 161,300 / 1,000 | 17,564 / 3,236 |
+
+C timing varied. For example, fresh ASC float4 took 3.88 then 5.87 ms
+on C and 11.74 then 12.75 ms on Lisp. Use the paired results to judge
+the change. The remaining fresh miss was DESC reverse division at
+3.471×. All 96 integer width, NULL placement, inversion and memory
+checks matched C. See supplemental archive `pg-sort-direction.ZCK5ic`.
+Suite v1 is unchanged.
+
 ## Fixed-point float coefficients
 
 On `80e9304eb12`, [float encoding](backend/executor/exec_result.lisp)

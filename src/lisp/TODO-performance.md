@@ -732,7 +732,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   comparison. [Typed arithmetic](BENCHMARKING-joins.md#typed-arithmetic-in-ordered-projections)
   reduced median paired CPU by 16.92%. All four CPU medians met 3×,
   with 31/40 paired and 11/12 fresh observations passing.
-- [ ] Reduce floating-point conversion and output costs for both widths.
+- [x] Reduce floating-point conversion and output costs for both widths.
   The ordered float4 and float8 controls started at 5.123× and 5.625×
   C CPU. Preserve overflow, underflow, special values and text precision.
   [Exact integer casts](BENCHMARKING-joins.md#exact-integer-casts-in-ordered-arithmetic)
@@ -752,8 +752,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   brought both paired ASC medians below 3×. DESC and fresh ASC medians
   still exceeded 3×. Float text encoding accounted for 48/229 CPU samples.
   [Fixed-point coefficients](BENCHMARKING-joins.md#fixed-point-float-coefficients)
-  brought fresh ASC medians to 2.544× and 2.737×. Float8 DESC remains
-  at 3.034×. Keep it as a control for general sort improvements.
+  brought fresh ASC medians to 2.544× and 2.737×. Float8 DESC remained
+  at 3.034×. [Reverse-ordered projections](BENCHMARKING-joins.md#reverse-ordered-projections)
+  brought the paired float4/float8 DESC medians to 2.430×/2.404× and
+  fresh DESC medians to 2.671×/2.876×. Keep both directions as controls.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

@@ -11,16 +11,19 @@
     (flet ((check-mode (descending mode)
              (with-query-temp-files ()
                                     (let* ((*statement-resource-usage* (make-statement-resource-usage))
+                                           (size (if (eq mode :reverse-spill) (+ 48 size) size))
                                            (position 0)
                                            (stop (1+ (mod pivot (1- size))))
                                            (source (vector nil))
                                            (order (list (cons '(:col 1 :type :int4) descending)))
                                            (keys (loop for i below size
-                                                       for value = (cond ((and (eq mode :inversion) (= i stop)) -1)
+                                                       for value = (cond ((and (member mode '(:inversion :reverse-inversion)) (= i stop)) -1)
                                                                          ((= i (1- size)) +null+)
                                                                          (t (floor i 2)))
                                                        collect value))
+                                           (backward (member mode '(:reverse :reverse-inversion :reverse-spill)))
                                            (keys (if descending (reverse keys) keys))
+                                           (keys (if backward (reverse keys) keys))
                                            (input (make-sql-iterator
                                                    (lambda ()
                                                      (when (< position size)
@@ -29,21 +32,39 @@
                                                          (incf position)
                                                          (values (cons projection source) t))))))
                                            (reader (make-select-sort-iterator input order :projected-only-p t
-                                                                                          :memory-limit (if (eq mode :budget) 512 65536)))
+                                                                                          :memory-limit (case mode (:budget 512) (:reverse-spill 4096) (t 65536))))
                                            (rows (unwind-protect
                                                       (loop for row = (sql-iterator-next reader) while row collect (car row))
                                                    (close-sql-iterator reader))))
-                                      (and (eq (eq mode :budget) (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
+                                      (and (eq (not (null (member mode '(:budget :reverse-spill)))) (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
                                            (equal (mapcar (lambda (row) (svref row 0)) rows)
                                                   (stable-sort (loop for i below size collect i)
                                                                (lambda (a b) (minusp (order-key-compare a b descending)))
                                                                :key (lambda (i) (nth i keys)))))))))
       (loop for descending in '(nil t)
-            always (loop for mode in '(:ordered :inversion :budget)
+            always (loop for mode in '(:ordered :inversion :budget :reverse :reverse-inversion :reverse-spill)
                          always (check-mode descending mode))))))
 
 (rove:deftest ordered-projection-handles-reused-source
     (unit-check-property 'ordered-projection-stable-prefix))
+
+(rove:deftest reverse-projection-restores-tie-ordinals
+    (let* ((*datum-origin-capture* nil)
+           (rows (list (vector +null+ 0) (vector +null+ 1) #(9 2) #(4 3) #(4 4) #(4 5) #(1 6)))
+           (input (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+           (order '(((:sort-output 1 :type :int8))))
+           (reader (prepare-select-sort input order nil nil t nil 65536 nil :projection))
+           (borrowed nil))
+      (unwind-protect
+           (progn
+             (dolist (ordinal '(6 3 4 5 2 0 1))
+               (let ((item (sql-iterator-next reader)))
+                 (if borrowed (rove:ok (eq item borrowed)) (setf borrowed item))
+                 (rove:ok (= ordinal (query-sort-item-sequence item)
+                             (svref (query-sort-item-row item) 1)))))
+             (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+        (close-sql-iterator reader)
+        (close-sql-iterator input))))
 
 (rove:deftest metadata-sort-reuses-projected-keys-across-runs
     (let ((*backend* nil)
