@@ -204,6 +204,11 @@ paired checks for workloads outside the scored groups.
   pairs met 3× and 17 met 2×. The full comparison passed 112/114 CPU
   pairs and all RSS growth pairs. Only unindexed insertion at 90%
   missed, at 3.154× median.
+  [Scanning integer lists](BENCHMARKING-diagnostics.md#p04-scanning-integer-lists)
+  brought this median to 2.237×. All 38 CPU medians passed, with
+  110/114 CPU and 111/114 RSS growth pairs at 3×. Three builds and
+  one sparse insert missed once each on CPU. The three RSS misses
+  shared a pre-build peak on one server.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.

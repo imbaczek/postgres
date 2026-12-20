@@ -760,6 +760,55 @@ separate caches and CPUs. Measurements precede the defensive rejection
 of shared literal nodes. Scripts and results are in
 `../pg-ha-artifacts/pg-expr-analyze.bQmETu`.
 
+## P04 scanning integer lists
+
+On `a5bf23fe20e`, scanning 16,000 plain rows took 12.98 ms of
+40.09 ms server CPU. Parsing INSERT took another 6.20 ms. Accumulating
+digits inside the general numeric scanner and reducing operator copies
+saved just 0.11–0.80% CPU on sparse writes. That experiment was dropped.
+
+The [lexer](backend/parser/scan-core.lisp) now consumes runs of simple
+integers and punctuation together. It emits individual tokens with
+source offsets and separate signs, as in [scan.l](../backend/parser/scan.l).
+The general scanner resumes at the original sign or digit for unknown
+boundaries, nondecimal forms and overflow. A generated test compares
+the entire token stream with the general path on adjustable strings.
+
+`../pg-ha-artifacts/pg-values.PQkw3q/runab.log` repeats the ten
+[literal batch cases](#p04-literal-heap-batches) on CPU 9 with the
+parent and candidate scanners alternating in four ABBA blocks. Each
+sample appends two 500-row statements. Server CPU fell in 74/80 pairs.
+The table gives median paired changes.
+
+| Middle column or index | CPU | Allocation | Wall |
+|---|---:|---:|---:|
+| Plain int4 | −19.79% | −3.01% | −15.21% |
+| Partial ABS 1% | −20.86% | −2.59% | −17.08% |
+| Partial ABS 10% | −22.77% | −1.93% | −18.50% |
+| Full ABS | −21.26% | −2.24% | −18.21% |
+| Int2 | −18.81% | −2.82% | −13.26% |
+| Int8 | −24.18% | −3.39% | −18.58% |
+| Numeric | −14.77% | +0.89% | −11.03% |
+| Boolean with NULLs | −13.09% | +0.42% | −8.67% |
+| ASCII varchar(127) | −12.62% | −0.20% | −8.96% |
+| Multibyte varchar with NULLs | −8.32% | +0.28% | −6.35% |
+
+On CPU 11 all 38 P04 CPU medians met 3×, up from 37 in the
+[previous comparison](#p04-expression-lookup-analysis). The unindexed
+90% case fell from 3.154× to 2.237×. INSERT passed 35/36 pairs at 3×
+and 19/36 at 2×, previously 34 and 4. No timed INSERT recorded GC.
+All 72 lookup plans checked out. Overall CPU passes fell from 112/114
+to 110/114 at 3× and rose from 34 to 49 at 2×. One sparse INSERT and
+three builds missed once each. The builds contain no integer lists.
+
+RSS growth passed 111/114 at 2× and 3×. Absolute peaks reached
+331,748 KiB Lisp and 31,476 KiB C. All three misses came from the
+second partial 90% server, which had already reached that Lisp peak
+before the timed build. The compiler cache was rebuilt during the run.
+A separate warm check of this case passed 9/9 at 3× CPU and 2× RSS,
+with peaks of 161,828 and 20,980 KiB. It leaves the original counts
+intact. These diagnostics are outside Suite v1.
+
 ## P04 literal heap batches
 
 Literal VALUES and INSERT SELECT now share the heap batch writer.

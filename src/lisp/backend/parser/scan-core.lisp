@@ -216,6 +216,43 @@ A dollar after the digits begins the next token."
                             :value (concatenate 'string (string prefix) value) :pos start)
                 next))))
 
+(defun scan-integer-list-tail (sql i out)
+  "Continue a delimited run without dispatching each character through
+the general scanner. Preserve separate signs, source offsets and token
+identity for normalization. Leave any unproven number at its first
+character for SCAN-SQL-NUMBER, which handles radix, separators, numeric
+spelling and trailing junk."
+  (declare (type simple-string sql) (type fixnum i))
+  (let ((n (length sql)))
+    (loop while (< i n)
+          for c = (char sql i)
+          for punctuation = (case c (#\( "(") (#\) ")") (#\, ","))
+          do (cond
+               (punctuation
+                (push (make-token :kind :punct :value punctuation :pos i) out)
+                (incf i))
+               ((member c '(#\Space #\Tab #\Newline #\Return #\Page)) (incf i))
+               (t
+                (let* ((sign (case c (#\- "-") (#\+ "+")))
+                       (start (if sign (1+ i) i))
+                       (end start)
+                       (value 0))
+                  (declare (type fixnum start end value))
+                  (loop while (< end n)
+                        for digit = (- (char-code (char sql end)) (char-code #\0))
+                        while (<= 0 digit 9)
+                        do (when (> value (floor (- most-positive-fixnum 9) 10))
+                             (return-from scan-integer-list-tail (values i out)))
+                           (setf value (+ (* 10 value) digit))
+                           (incf end))
+                  (unless (and (> end start)
+                               (or (= end n) (member (char sql end) '(#\, #\) #\Space #\;))))
+                    (return))
+                  (when sign (push (make-token :kind :op :value sign :pos i) out))
+                  (push (make-token :kind :integer :value value :pos start) out)
+                  (setf i end)))))
+    (values i out)))
+
 (defun tokenize (sql)
   (let ((i 0)
         (n (length sql))
@@ -300,7 +337,9 @@ A dollar after the digits begins the next token."
              (incf i 2))
             (punctuation
              (push (make-token :kind :punct :value punctuation :pos i) out)
-             (incf i))
+             (incf i)
+             (when (and (or (char= c #\() (char= c #\,)) (simple-string-p sql))
+               (multiple-value-setq (i out) (scan-integer-list-tail sql i out))))
             ((member c '(#\= #\< #\> #\! #\+ #\- #\* #\/ #\% #\: #\| #\^ #\& #\# #\@ #\~ #\? #\`))
              (let ((start i))
                (incf i)

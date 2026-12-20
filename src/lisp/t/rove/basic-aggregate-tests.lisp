@@ -3282,6 +3282,30 @@
                     ("SELECT 1e-2::text" "0.01")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case))))
 
+(cl-spec:defproperty integer-list-tokens-match-general-scanning
+    ((a (range integer -1000000000 1000000000)) (b (range integer 0 1000000000)))
+  (:about scan-integer-list-tail)
+  (:trials (:normal 64))
+  (let* ((sql (format nil "VALUES (~d,+~d, -0),~%(~d,~d,~d), (1e-2,0xF_F,2::int), (~d -- c~%,.5,3/*x*/+4)"
+                      a b most-positive-fixnum (1+ most-positive-fixnum) (- b) a))
+         (general (make-array (length sql) :element-type 'character :adjustable t :initial-contents sql)))
+    (flet ((scan (source)
+             (loop for token in (tokenize source)
+                   collect (list (token-kind token) (token-value token) (token-pos token)
+                                 (token-quoted-p token)))))
+      (and (simple-string-p sql) (not (simple-string-p general))
+           (equal (scan sql) (scan general))))))
+
+(rove:deftest integer-list-scanning-preserves-token-and-error-positions
+    (unit-check-property 'integer-list-tokens-match-general-scanning)
+  (dolist (suffix '("12__3" "0x__1" "99_" "123suffix" "12$3" "12é"))
+    (let ((sql (concatenate 'string "(1,-2),(+" suffix ")")))
+      (rove:ok (handler-case (progn (tokenize sql) nil)
+                 (pg-error (condition)
+                   (and (string= "42601" (pg-error-sqlstate condition))
+                        (= 10 (pg-error-position condition)))))
+               sql))))
+
 (rove:deftest scanned-integers-respect-token-boundaries-and-radix
     (dolist (case '(("123" :integer 123) ("1_234" :integer 1234)
                     ("0xFF" :integer 255) ("0x_F_F" :integer 255)
