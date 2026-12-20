@@ -2,11 +2,55 @@
 
 (in-package #:pg)
 
-(defstruct token
-  quoted-p
-  kind     ; :ident | :string | :integer | :op | :punct | :eof
-  value
-  pos)
+(defstruct full-token quoted-p kind value pos)
+
+(declaim (inline make-token token-pos token-kind token-value token-quoted-p))
+
+(defconstant +token-position-bits+ 30)
+
+(declaim (inline sql-punctuation))
+
+(defun sql-punctuation (character)
+  (case character
+    (#\( "(") (#\) ")") (#\[ "[") (#\] "]")
+    (#\, ",") (#\; ";") (#\. ".")))
+
+(defun make-token (&key kind value pos quoted-p)
+  "Keep common SQL tokens in a fixnum instead of allocating one object
+per delimiter and small integer in VALUES lists. Low bits retain the
+character offset, which also distinguishes repeated tokens during
+statement normalization. Negative payloads encode punctuation. Fall
+back to full tokens for larger inputs and platforms with short fixnums."
+  (when (and (>= most-positive-fixnum (1- (ash 1 61)))
+             (<= 0 pos (1- (ash 1 +token-position-bits+))) (not quoted-p))
+    (case kind
+      (:integer
+       (when (typep value '(unsigned-byte 31))
+         (return-from make-token (logior pos (ash value +token-position-bits+)))))
+      (:punct
+       (when (and (= (length value) 1) (sql-punctuation (char value 0)))
+         (let ((payload (lognot (char-code (char value 0)))))
+           (return-from make-token (logior pos (ash payload +token-position-bits+))))))))
+  (make-full-token :kind kind :value value :pos pos :quoted-p quoted-p))
+
+(defun token-pos (token)
+  (if (typep token 'fixnum) (ldb (byte +token-position-bits+ 0) token) (full-token-pos token)))
+
+(defun token-kind (token)
+  (if (typep token 'fixnum)
+      (if (minusp token) :punct :integer)
+      (full-token-kind token)))
+
+(defun token-value (token)
+  (if (typep token 'fixnum)
+      (let ((payload (ash token (- +token-position-bits+))))
+        (if (minusp payload)
+            (sql-punctuation (code-char (lognot payload)))
+            payload))
+      (full-token-value token)))
+
+(defun token-quoted-p (token)
+  (and (not (typep token 'fixnum)) (full-token-quoted-p token)))
 
 (defun scan-error (message pos)
   (ereport "42601" message :position (1+ pos)))
@@ -287,9 +331,7 @@ spelling and trailing junk."
         (skip-space)
         (when (>= i n) (return))
         (let* ((c (char sql i))
-               (punctuation (case c
-                              (#\( "(") (#\) ")") (#\[ "[") (#\] "]")
-                              (#\, ",") (#\; ";") (#\. "."))))
+               (punctuation (sql-punctuation c)))
           (cond
             ((and (find c "eEbBxX") (eql (peek 1) #\'))
              (multiple-value-bind (token next) (scan-prefixed-quoted-token sql i c)

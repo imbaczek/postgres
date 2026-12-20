@@ -585,6 +585,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed 198/198 CPU medians and 66/66 growth comparisons. Float4
   and nullable composite plain insert medians peaked at 2.277× and
   1.667× respectively.
+- [x] Reduce [P10 scanner allocation](BENCHMARKING-writes.md#compact-sql-tokens-for-multi-row-inserts).
+  All 132 supplemental INSERT pairs allocated less, median −10.6%.
+  The shared-server comparison passed 193/198 CPU pairs and all RSS pairs.
 - [ ] Monitor individual P10 CPU spikes in longer connection sweeps.
   Suite v1 passed 198/198 CPU pairs at 3×. Across three earlier sweeps
   81/1,782 samples exceeded 3×. All eight misses in a separate

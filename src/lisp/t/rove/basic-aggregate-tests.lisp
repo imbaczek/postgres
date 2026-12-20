@@ -3373,6 +3373,20 @@
                       (= 3 (pg-error-position condition)))))
              token)))
 
+(rove:deftest token-payload-and-offset-boundaries
+    (dolist (pos '(0 1073741823 1073741824))
+      (dolist (value '(0 2147483647 2147483648 9223372036854775808 "," "." ";"))
+        (let* ((kind (if (integerp value) :integer :punct))
+               (token (make-token :kind kind :value value :pos pos)))
+          (rove:ok (and (eq kind (token-kind token))
+                        (equal value (token-value token))
+                        (= pos (token-pos token))
+                        (not (token-quoted-p token)))))))
+  ;; Only the type modifier is structural, even with identical literals.
+  (let ((tokens (butlast (tokenize "select 7::numeric(7), 7"))))
+    (rove:ok (string= "select $1 :: numeric ( 7 ) , $2"
+                      (normalized-statement-text tokens (length tokens) (list (sixth tokens)))))))
+
 (rove:deftest punctuation-follows-leading-dot-number-detection
     (let ((tokens (butlast (tokenize "(.5,[.]) ;"))))
       (rove:ok (equal '(:punct :numeric :punct :punct :punct :punct :punct :punct)

@@ -2,6 +2,54 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Compact SQL tokens for multi-row inserts
+
+The allocation profile of the 1,000-row varchar setup attributed 28.7%
+of allocation samples to tokenization and 22.8% to token construction.
+Like C's `process_integer_literal` in `src/backend/parser/scan.l`, the
+scanner can represent nonnegative int4 literals directly. Here a fixnum
+also holds the source character position. Punctuation uses a negative
+payload. Larger positions and values keep their ordinary token objects.
+
+On the 22 P10 child INSERT statements, five batches of 40 parses per
+statement in each live SBCL server showed median CPU down 12.5% and
+allocation down 26.4% against `2621ed8df5a`. Both decreased for all 22
+cases. Integer parse allocation fell about 40%. Point, grouped expression
+and join parse controls changed +2.6%, −3.4% and −0.6% in CPU, with
+allocation down 2.5%, 5.5% and 8.2%.
+
+The separate end-to-end comparison used foreign-key-performance.py
+on core 9, three samples in each of primary, width, work and holdout.
+Each group shared a server across cases. These are supplemental numbers.
+Frozen Suite v1 still uses its own process isolation and scoreboard.
+
+| Phase | CPU pairs within 3× C, parent → new | Median paired Lisp CPU change | Allocation change |
+|---|---:|---:|---:|
+| Plain INSERT | 63 → 65 of 66 | −4.6% | −12.2% |
+| FK INSERT | 63 → 65 of 66 | −1.0% | −7.6% |
+| Cascade | 63 → 63 of 66 | −3.3% | +0.6% |
+
+Allocation fell in 132/132 inserts, median −10.6%. CPU fell in 85/132,
+median −2.7%. Overall CPU pairs within 3× rose from 189 to 193 of 198,
+and within 2× from 122 to 130. Both passed 65/66 phase medians at 3×.
+The miss moved from interval_mixed_reverse insert (3.09×) to float8
+cascade (3.15×). The largest individual miss was oid cascade at 14.80×.
+All 198 RSS growth pairs passed 2× on both builds. Absolute Lisp/C peaks
+in KiB were 165,144/28,036 before and 165,012/27,964 after.
+
+The six 64 kB window checks that prompted profiling still passed 4/6
+CPU medians. Individual CPU passes moved from 12 to 11 of 18, with
+18/18 RSS growth pairs inside 2×. Absolute Lisp/C peaks in KiB moved
+from 161,380/20,220 to 161,288/20,380. Nullable LEAD and varchar LAG
+remained over budget. All three varchar samples on each build included
+GC. The isolated parent query averaged 1.54 ms across 450 executions.
+
+Archive `../pg-ha-artifacts/pg-text-path.fKXPB8` contains raw logs and
+scripts. Use `report.py clean-parent clean-new` and `parse-report.py`.
+The earlier `fixed-new` trial shared a compiler cache with a forced
+reload in statement-statistics.py and recompiled during server startup.
+The clean comparison ran both builds sequentially with warmed caches.
+
 ## P01 session DML scratch
 
 The mixed serial allocation profile at `bfdff102cf6` included
