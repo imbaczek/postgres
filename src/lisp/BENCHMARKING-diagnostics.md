@@ -853,6 +853,37 @@ A separate warm check of this case passed 9/9 at 3× CPU and 2× RSS,
 with peaks of 161,828 and 20,980 KiB. It leaves the original counts
 intact. These diagnostics are outside Suite v1.
 
+### Which P04 samples crossed 3×
+
+Matching case, phase and sample across the two 114-pair reports gives
+four losses and two gains. None of the six timed Lisp samples recorded
+GC in either run. The reports used different servers and revisions.
+The last column isolates the scanner on one server at `5d6af01192c`.
+
+| Phase | Sample | Earlier CPU / C | Later CPU / C | Paired scanner CPU change |
+|---|---:|---:|---:|---:|
+| Full ABS 1% build | 1 | 2.614× | 3.270× | +0.30% |
+| Partial ABS 1% insert | 2 | 2.956× | 3.156× | −21.53% |
+| Partial ABS 100% build | 3 | 2.609× | 3.443× | +0.08% |
+| Ordinary external build | 3 | 2.241× | 3.105× | +0.34% |
+| Unindexed 90% insert | 1, 2 | 3.154×, 3.565× | 2.017×, 2.237× | −24.65% |
+
+On CPU 9 eight adjacent pairs per case alternated the scanner from
+`a5bf23fe20e` and the current scanner in ABBA and BAAB blocks. Each
+arm prepared a fresh table. The new scanner used less CPU in 11/24
+pairs across the three builds. Keep watching the partial 100% and external
+builds, whose historical medians rose to 2.831× and 2.765×.
+The partial 1% build control stayed within 0.25% on median CPU but
+allocated 17.10% more with setup included in the scanner switch.
+
+The same comparison showed +7.87% allocated bytes on P01 serial mixed
+and +3.69% CPU on bulk UPDATE. With identical setup, a full GC before
+timing and only the timed scanner switched, serial allocation was flat
+and CPU changed −0.74%. Bulk UPDATE split 4/8 with +1.61% median CPU.
+Both checks compared the complete ordered tables after every arm.
+See `../pg-ha-artifacts/pg-scanner-controls.vTg5Br` for raw observations
+and scripts. No qualification counts changed.
+
 ## P04 literal heap batches
 
 Literal VALUES and INSERT SELECT now share the heap batch writer.
