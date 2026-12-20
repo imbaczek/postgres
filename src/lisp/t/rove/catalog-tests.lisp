@@ -2374,7 +2374,9 @@
                  (btree-predicted-leaf-tids
                   (make-btree-rescan :leaf image :block 1 :last-slot 1 :step (1- slot)) (key 2))))
           (rove:ok (eql (btree-tid-key 2 2) (probe (btree-page-build (list a b c) nil))))
-          (rove:ok (equal (list (btree-tid-key 2 2) (btree-tid-key 9 4)) (probe page)))
+          (let ((cursor (make-btree-equal-cursor :tids (probe page))))
+            (rove:ok (equal '((2 . 2) (9 . 4))
+                            (loop for tid = (btree-cursor-next-tid cursor) while tid collect tid))))
           (rove:ok (null (probe (btree-page-build (list posting c) nil) 1)))
           (rove:ok (null (probe (btree-page-build (list a posting) nil))))
           (rove:ok (null (probe (btree-page-build (list a b posting c) nil))))
@@ -2394,6 +2396,27 @@
 
 (rove:deftest btree-repeated-leaf-probes-check-predecessors
     (unit-check-property 'btree-leaf-hints-preserve-duplicates))
+
+(cl-spec:defproperty equality-cursor-refill-preserves-clones
+    ((size (range integer 2 120)) (skip (range integer 0 120)))
+  (:about btree-load-equal-leaf clone-btree-equal-cursor)
+  (:trials (:normal 64))
+  (let* ((key (encode-index-key '(42) '(:int4)))
+         (entries (loop for n from 1 to size collect (list key n n)))
+         (cursor (make-btree-equal-cursor :key key))
+         (consumed (min size skip)))
+    (flet ((drain (scan)
+             (loop for tid = (btree-cursor-next-tid scan) while tid collect tid)))
+      (btree-load-equal-leaf cursor (btree-page-build entries nil))
+      (dotimes (i consumed) (btree-cursor-next-tid cursor))
+      (let ((clone (clone-btree-equal-cursor cursor)))
+        (drain cursor)
+        (btree-load-equal-leaf cursor (btree-page-build (reverse entries) nil))
+        (and (equal (drain clone) (loop for n from (1+ consumed) to size collect (cons n n)))
+             (equal (drain cursor) (loop for n downfrom size to 1 collect (cons n n))))))))
+
+(rove:deftest equality-cursor-refill-keeps-unread-tail
+    (unit-check-property 'equality-cursor-refill-preserves-clones))
 
 (rove:deftest equality-cursor-clone-owns-first-hit-and-duplicates
     (let* ((key (encode-index-key '(9) '(:int4)))

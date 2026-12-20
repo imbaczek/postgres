@@ -304,9 +304,10 @@
            (setf (symbol-function 'open-btree-equal-cursor-unlocked)
                  (lambda (relfilenode key)
                    (incf scan-calls)
-                   (make-btree-equal-cursor
-                    :relfilenode relfilenode :key key
-                    :tids (loop for offset from 1 to 3 collect (btree-tid-key 0 offset))))
+                   (let ((cursor (make-btree-equal-cursor :relfilenode relfilenode :key key)))
+                     (btree-load-equal-leaf
+                      cursor (btree-page-build (loop for offset from 1 to 3 collect (list key 0 offset)) nil))
+                     cursor))
                  (symbol-function 'btree-cursor-next-tid)
                  (lambda (cursor &optional scratch)
                    (incf candidate-visits)

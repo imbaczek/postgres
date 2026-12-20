@@ -669,7 +669,7 @@ below the previous minimum, so examine every entry."
     (btree-bound-slice-order bytes 0 (length bytes) bound)))
 
 (defstruct btree-equal-cursor
-  "TIDS holds NIL, one packed TID or an immutable list of packed duplicates.
+  "TIDS holds NIL, one packed TID or a private buffer of matching leaf TIDs.
 After the leaf, visit the pending BLOCK at LEVEL before the children in STACK."
   relfilenode key block level stack tids lease)
 
@@ -1217,28 +1217,33 @@ the prediction hits, since duplicates can occupy several posting lists."
             (btree-rescan-last-slot cache) (if position first 0))
       (values first position previous n))))
 
-(defun btree-equal-page-some-tid (page logical predicate &optional cache)
+(defun btree-equal-page-some-span (page logical visit &optional cache)
+  "Visit the matching runs of six-byte TIDs in leaf order, stopping on success."
+  (let ((count (page-lp-count page)))
+    (multiple-value-bind (first offset previous tid-count)
+        (if cache
+            (btree-hinted-leaf-bound page count logical cache)
+            (btree-page-key-lower-bound page count logical 1 (1+ count) 6))
+      (declare (ignore previous))
+      (when first
+        (unless offset (return-from btree-equal-page-some-span nil))
+        (when (funcall visit offset tid-count) (return-from btree-equal-page-some-span t)))
+      ;; A hole during binary search requires a scan from the beginning.
+      (loop for slot from (if first (1+ first) 1) to count
+            do (multiple-value-bind (order position n)
+                   (btree-compare-page-key page slot logical 6 count)
+                 (when order
+                   (when (minusp order) (return nil))
+                   (when (and (zerop order) (funcall visit position n)) (return t))))))))
+
+(defun btree-equal-page-some-tid (page logical predicate)
   "Test matching leaf TIDs in order, stopping at the first successful call."
   (flet ((visit (offset tid-count)
            (loop repeat tid-count for position from offset by 6
                    thereis (funcall predicate (page-u32 page position)
                                     (page-u16 page (+ position 4))))))
-    (let ((count (page-lp-count page)))
-      (multiple-value-bind (first offset previous tid-count)
-          (if cache
-              (btree-hinted-leaf-bound page count logical cache)
-              (btree-page-key-lower-bound page count logical 1 (1+ count) 6))
-        (declare (ignore previous))
-        (when first
-          (unless offset (return-from btree-equal-page-some-tid nil))
-          (when (visit offset tid-count) (return-from btree-equal-page-some-tid t)))
-        ;; A hole during binary search requires a scan from the beginning.
-        (loop for slot from (if first (1+ first) 1) to count
-              do (multiple-value-bind (order position n)
-                     (btree-compare-page-key page slot logical 6 count)
-                   (when order
-                     (when (minusp order) (return nil))
-                     (when (and (zerop order) (visit position n)) (return t)))))))))
+    (declare (dynamic-extent #'visit))
+    (btree-equal-page-some-span page logical #'visit)))
 
 (declaim (inline btree-tid-key))
 
@@ -1248,16 +1253,51 @@ the prediction hits, since duplicates can occupy several posting lists."
            (type (unsigned-byte 16) offset))
   (logior (ash block 16) offset))
 
+(declaim (inline btree-write-packed-tid))
+
+(defun btree-write-packed-tid (buffer offset tid)
+  (page-set-u32 buffer offset (ash tid -16))
+  (page-set-u16 buffer (+ offset 4) (ldb (byte 16 0) tid)))
+
+(defstruct btree-equal-batch
+  "Private matching TID bytes for one leaf. No reference to a borrowed page survives."
+  (bytes #() :type vector)
+  (next 0 :type fixnum)
+  (end 0 :type fixnum))
+
+(defun btree-append-equal-span (tids page offset count)
+  "Keep a singleton in a register-sized integer. On a second match or
+posting, copy contiguous TID bytes without building a list per leaf.
+Valid spans occupy at most a page, even across several equal slots."
+  (when (and (null tids) (= count 1))
+    (return-from btree-append-equal-span
+      (btree-tid-key (page-u32 page offset) (page-u16 page (+ offset 4)))))
+  (let ((batch (if (btree-equal-batch-p tids) tids (make-btree-equal-batch))))
+    (with-slots (bytes end) batch
+      (let* ((start (if (integerp tids) 6 end))
+             (size (* 6 count))
+             (needed (+ start size)))
+        (when (> needed +blcksz+) (ereport "XX001" "invalid index leaf posting size"))
+        (when (> needed (length bytes))
+          (setf bytes (replace (make-array (min +blcksz+ (max needed (* 2 (length bytes))))
+                                           :element-type '(unsigned-byte 8))
+                               bytes :end2 end)))
+        (when (integerp tids) (btree-write-packed-tid bytes 0 tids))
+        (replace bytes page :start1 start :start2 offset :end2 (+ offset size))
+        (setf end needed)))
+    batch))
+
 (defun btree-load-equal-leaf (cursor page &optional cache)
-  "Keep a single packed TID or a list of packed TIDs in index order."
-  (let ((first nil) (tail nil))
-    (flet ((collect-tid (block offnum)
-             (let ((tid (btree-tid-key block offnum)))
-               (if first (push tid tail) (setf first tid)))
+  "Replace the consumed leaf's matches, reusing any private duplicate buffer."
+  (with-slots (tids key) cursor
+    (if (btree-equal-batch-p tids)
+        (setf (btree-equal-batch-next tids) 0 (btree-equal-batch-end tids) 0)
+        (setf tids nil))
+    (flet ((collect-span (offset count)
+             (setf tids (btree-append-equal-span tids page offset count))
              nil))
-      (declare (dynamic-extent #'collect-tid))
-      (btree-equal-page-some-tid page (btree-logical-key (btree-equal-cursor-key cursor)) #'collect-tid cache))
-    (setf (btree-equal-cursor-tids cursor) (if tail (cons first (nreverse tail)) first))))
+      (declare (dynamic-extent #'collect-span))
+      (btree-equal-page-some-span page (btree-logical-key key) #'collect-span cache))))
 
 (defun btree-equal-page-children-linear (page key)
   "Find the predecessor and equal separator run when a page contains unused slots."
@@ -1423,11 +1463,13 @@ Scattered probes can read shared buffers without copying every page."
     (when lease (check-btree-rescan-lease (btree-equal-cursor-relfilenode cursor) lease)))
   (loop
     (let ((tids (btree-equal-cursor-tids cursor)))
-      (when tids
-        (let ((tid (if (consp tids) (pop (btree-equal-cursor-tids cursor))
-                       (shiftf (btree-equal-cursor-tids cursor) nil))))
-          (declare (type (unsigned-byte 48) tid))
-          (return (btree-scan-tid-pair (ash tid -16) (ldb (byte 16 0) tid) tid-scratch)))))
+      (cond ((btree-equal-batch-p tids)
+             (with-slots (bytes next end) tids
+               (when (< next end)
+                 (return (btree-read-scan-tid bytes (prog1 next (incf next 6)) tid-scratch)))))
+            (tids
+             (setf (btree-equal-cursor-tids cursor) nil)
+             (return (btree-scan-tid-pair (ash tids -16) (ldb (byte 16 0) tids) tid-scratch)))))
     (let ((block (shiftf (btree-equal-cursor-block cursor) nil)))
       (cond (block
                 (btree-equal-cursor-load-node cursor (btree-equal-cursor-level cursor) block))
@@ -1474,17 +1516,14 @@ including its posting list. Leave uncertain entries to ordinary descent."
                    (multiple-value-bind (field n end) (btree-leaf-item-shape page start len t)
                      (when (and field (not (logbitp 15 field))
                                 (= expected (compare-octet-vector-to-span logical page (+ start 2) field)))
-                       (values end n)))))
-               (tid (offset)
-                 (btree-tid-key (page-u32 page offset) (page-u16 page (+ offset 4)))))
-          (declare (inline match tid))
+                       (values end n))))))
+          (declare (inline match))
           (when (and (< 1 slot count)
                      (<= (+ +size-of-page-header+ (* count +size-of-item-id+)) (page-upper page) (length page)))
             (multiple-value-bind (offset n) (match slot 0)
               (when (and offset (match (1- slot) 1) (match (1+ slot) -1))
                 (setf (btree-rescan-last-slot cache) slot)
-                (if (= n 1) (tid offset)
-                    (loop repeat n for pos from offset by 6 collect (tid pos)))))))))))
+                (btree-append-equal-span nil page offset n)))))))))
 
 (defun open-btree-equal-rescan (node key lease &optional spare)
   "Reuse the root starting with the second probe on a shared index lease.
@@ -1519,9 +1558,15 @@ protects ordinary cursors for their full traversal as for any unlocked scan."
       cursor)))
 
 (defun clone-btree-equal-cursor (cursor)
-  "Share immutable packed TIDs and child vectors. Each cursor advances its
-own list head and frame positions and produces independent result pairs."
-  (let ((copy (copy-btree-equal-cursor cursor)))
+  "Copy mutable frame positions and unread TID bytes for detachment.
+The original may advance to another leaf and overwrite its buffer."
+  (let ((copy (copy-btree-equal-cursor cursor))
+        (tids (btree-equal-cursor-tids cursor)))
+    (when (btree-equal-batch-p tids)
+      (with-slots (bytes next end) tids
+        (setf (btree-equal-cursor-tids copy)
+              (when (< next end)
+                (make-btree-equal-batch :bytes (subseq bytes next end) :end (- end next))))))
     (setf (btree-equal-cursor-stack copy)
           (mapcar #'copy-btree-equal-cursor-frame (btree-equal-cursor-stack cursor)))
     copy))
@@ -2361,12 +2406,6 @@ can amortize later descents over longer runs of repeated keys."
 multiple downlinks on every full internal page."
   (and (not (btree-storage-key-p key))
        (<= (length key) (floor +blcksz+ 3))))
-
-(declaim (inline btree-write-packed-tid))
-
-(defun btree-write-packed-tid (buffer offset tid)
-  (page-set-u32 buffer offset (ash tid -16))
-  (page-set-u16 buffer (+ offset 4) (ldb (byte 16 0) tid)))
 
 (defun btree-pack-private-postings (entries)
   "Coalesce plain (key . packed-TID) cells in stable heap order.

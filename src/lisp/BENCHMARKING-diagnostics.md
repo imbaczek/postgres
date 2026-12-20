@@ -3076,6 +3076,58 @@ plans and results. Insert, update, delete and vacuum then left
 logical replication passed. The local archive is
 `../pg-ha-artifacts/pg-build-postings.bxsAhO`.
 
+## P03 packed equality cursors
+
+The tenant equality scan over a million rows formerly allocated a
+list cell per matching heap TID. Half the table belongs to tenant
+zero. Like [PostgreSQL's page reader](../backend/access/nbtree/nbtreadpage.c),
+the [cursor](backend/access/btree/btree.lisp) saves matching positions
+before releasing the leaf. It keeps a single match as an integer and
+copies duplicate runs as six-byte TIDs into reusable storage bounded
+by one page. Detached scans copy only the unread suffix. A cold scan
+with just two duplicates can pay more for the buffer than for two cells.
+
+The supplemental P03 matrix used five selectivities, three limits
+and three measurements per plan. Results and plans were checked.
+RSS growth uses each server's own ready measurement. Absolute peaks
+are Lisp and C in KiB.
+
+| Revision | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | RSS growth ≤2× | Absolute peaks |
+|---|---:|---:|---:|---:|---:|
+| c7bf957352e | 45/45 | 132/135 | 94/135 | 135/135 | 264824 / 111612 |
+| Packed | 45/45 | 131/135 | 104/135 | 135/135 | 263184 / 99660 |
+
+Equality passed 45/45 in both runs. Its median allocation fell from
+8,187,792 to 196,352 bytes and total measured GC CPU from 32.963 ms
+to zero. Bounded scans passed 42/45 both times. One sequential
+sample exceeded 3× in the second run.
+
+Switching cursor implementations in one server over three ABBA
+blocks reduced allocation in all 90 equality pairs (median −97.6%)
+and CPU in 71 (median −3.8%). Bounded control CPU moved −0.35%.
+Independent smallint, bigint, nullable and wide-row controls used
+less memory allocation in 48/48 pairs (median −30.85%) and less
+CPU in 39/48 (median −2.66%).
+
+P05 lateral and parameterized index controls passed 6/6 at 3× CPU
+and 2× RSS growth (peaks 160644 / 19912 KiB). All 19 P08 point
+jobs together passed 108/114 at 3× CPU, 71/114 at 2× CPU and
+114/114 at 2× RSS growth (peaks 206708 / 50816 KiB). All six CPU
+misses were UUID pipeline depth 32, with hit and miss medians of
+4.26× and 3.60× C. Four same-server ABBA blocks showed no cursor
+regression (old to new median hit CPU 40.28 to 40.14 ms, miss
+34.15 to 33.19 ms). The cause remains unresolved. These diagnostics
+leave the frozen Suite v1 score unchanged.
+
+Strict compilation, 2,509 unit tests, 1,177 legacy checks and 32
+physical detachment tests passed after replacing three stale list
+fixtures with real leaves. Index scan regression, stress, concurrent
+uniqueness, portal snapshots and spilled cursor parking passed.
+Parking needed a canonical temporary path for its spill check.
+The local archive `../pg-ha-artifacts/pg-range-tids.Bj5cow` retains
+the initial failures and corrected logs under `validated/` for the
+unit and legacy runs.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

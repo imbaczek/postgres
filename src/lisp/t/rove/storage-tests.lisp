@@ -1664,10 +1664,12 @@
              (setf (symbol-function 'start-select-index-tids)
                    (lambda (state node table path environment)
                      (declare (ignore node table path))
-                     (let* ((cursor (make-btree-equal-cursor
-                                     :tids (list (btree-tid-key 0 (aref environment 0)) (btree-tid-key 0 1))))
+                     (let* ((key (encode-index-key '(1) '(:int4)))
+                            (cursor (make-btree-equal-cursor :key key))
                             (scan (make-select-index-scan :cursor cursor :lease lease
                                                           :borrowed-lease-p t)))
+                       (btree-load-equal-leaf
+                        cursor (btree-page-build (list (list key 0 (aref environment 0)) (list key 0 1)) nil))
                        (setf captured state
                              (select-index-tid-state-phase state) :started
                              (select-index-tid-state-scan state) scan)

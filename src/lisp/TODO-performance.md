@@ -210,6 +210,9 @@ including the P03 bounded probe that still missed on median.
   construction measured 2.16×. All six builds passed 3× CPU and
   2× RSS growth. Queries passed 44/45 CPU medians and 130/135 pairs
   at 3×, 104/135 pairs at 2× and 135/135 RSS growth pairs at 2×.
+  [Packed equality cursors](BENCHMARKING-diagnostics.md#p03-packed-equality-cursors)
+  cut duplicate probe allocation 97.6%. All 45 CPU medians passed
+  3×, with 131/135 CPU pairs at 3× and all RSS growth pairs at 2×.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

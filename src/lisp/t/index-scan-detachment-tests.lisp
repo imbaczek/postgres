@@ -1,9 +1,11 @@
 (in-package #:pg-physical-tests)
 
 (defun detachment-test-cursor (count &optional (node 901))
-  (pg::make-btree-equal-cursor
-   :relfilenode node :key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7)
-   :tids (loop for block from 1 to count collect (pg::btree-tid-key block 1))))
+  (let* ((key (pg::encode-index-key '(7) '(:int4)))
+         (cursor (pg::make-btree-equal-cursor :relfilenode node :key key))
+         (entries (loop for block from 1 to count collect (list key block 1))))
+    (pg::btree-load-equal-leaf cursor (pg::btree-page-build entries nil))
+    cursor))
 
 (defun detachment-test-tail (cursor)
   (loop for tid = (pg::btree-cursor-next-tid cursor) while tid collect tid))
