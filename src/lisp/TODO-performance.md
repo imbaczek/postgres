@@ -640,9 +640,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   above target at 3.21× median CPU.
   [Bounded extrema queues](BENCHMARKING-joins.md#bounded-queues-for-moving-extrema)
   brought the 5,000-row single partition from 7.06×/7.09× to
-  1.50×/1.67× at 64 KiB. Ten partitions still cost 3.60×/3.70×
-  despite using queues for all ten. Profile partition sorting and
-  replay with both directions and the 4 MiB controls.
+  1.50×/1.67× at 64 KiB. [Flat partition replay](BENCHMARKING-joins.md#flat-partition-replay)
+  brought ten partitions from 3.74×/3.89× to 2.77×/2.73× in a fresh
+  comparison. All eight medians met 3×. One descending sample
+  reached 3.07×. Both ten-partition directions remain above 2×.
 - [x] Estimate computed scalar inequalities in P02/P06 joins. The
   [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
   check row estimates and incremental costs against C. All 40 affected

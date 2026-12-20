@@ -409,7 +409,111 @@ The third value can slide the view if all readers will be repositioned."
                         (setf (query-row-spool-count (query-replay-store-spool store)) (bounds))
                         t)))))))))
 
-(defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p sorted-index)
+(defconstant +window-partition-block-rows+ 32)
+
+(defun fill-flat-window-partition (store moving-functions)
+  "Keep fixed-width keys, rows and source presence together in blocks.
+The general replay store retains several vectors and conses per row. Only
+immediate values fit this charge. Try packing after one full block, leaving
+small partitions alone. On a type change or overflow, restore the prefix
+to ordinary replay without re-evaluating the partition source."
+  (ensure-query-replay-row store (1- +window-partition-block-rows+))
+  (when (or (query-replay-store-eof-p store) (query-row-spool-pathname (query-replay-store-spool store)))
+    (return-from fill-flat-window-partition nil))
+  (let* ((spool (query-replay-store-spool store))
+         (sample (aref (query-replay-store-memory-rows store) 0))
+         (first (car sample))
+         (presence (not (null (cdr sample))))
+         (limit (query-row-spool-memory-limit spool))
+         (keys (length (car first)))
+         (width (length (cdr first)))
+         (extra (if (simple-vector-p (cdr sample)) (length (cdr sample)) 0))
+         (stride (+ keys width extra))
+         (block-size (* +window-partition-block-rows+ stride))
+         ;; Allow for the aligned vector header and growth of the block directory.
+         (block-bytes (+ 64 (* 8 block-size)))
+         (used 512)
+         (blocks (make-array 8 :adjustable t :fill-pointer 0))
+         (count 0))
+    (unless (and (plusp stride) (<= (+ used block-bytes (query-row-spool-memory-bytes spool)) limit))
+      (return-from fill-flat-window-partition nil))
+    (labels ((pack (item active)
+               (unless (and (= keys (length (car item))) (= width (length (cdr item)))
+                            (window-inline-integers-p (car item)) (window-inline-integers-p (cdr item))
+                            (if presence (and (window-inline-integers-p active) (= extra (length active))) (null active)))
+                 (return-from pack nil))
+               (multiple-value-bind (number slot) (floor count +window-partition-block-rows+)
+                 (let ((offset (* stride slot)))
+                   (when (zerop offset)
+                     (when (> (+ used block-bytes) limit) (return-from pack nil))
+                     (vector-push-extend (make-array block-size) blocks)
+                     (incf used block-bytes))
+                   (let ((block (aref blocks number)))
+                     (replace block (car item) :start1 offset)
+                     (replace block (cdr item) :start1 (+ offset keys))
+                     (when active (replace block active :start1 (+ offset keys width)))))
+                 (incf count)))
+             (fetch (index scratch)
+               (multiple-value-bind (number slot) (floor index +window-partition-block-rows+)
+                 (let* ((offset (* stride slot))
+                        (block (aref blocks number))
+                        (entry (or (car scratch)
+                                   (cons (cons (make-array keys) (make-array width))
+                                         (when presence (make-array extra))))))
+                   (replace (caar entry) block :start2 offset)
+                   (replace (cdar entry) block :start2 (+ offset keys))
+                   (when presence (replace (cdr entry) block :start2 (+ offset keys width)))
+                   (when scratch (setf (car scratch) entry))
+                   entry)))
+             (restore-prefix ()
+               (setf (query-row-spool-memory-limit spool) (max 1 (- limit used)))
+               (dotimes (number (length blocks))
+                 (check-for-interrupts)
+                 (loop for index from (* number +window-partition-block-rows+)
+                         below (min count (* (1+ number) +window-partition-block-rows+))
+                       for entry = (fetch index nil)
+                       do (append-query-replay-row store (car entry) nil (cdr entry) t))
+                 ;; The directory remains live until the last block is gone.
+                 (setf (aref blocks number) nil)
+                 (incf (query-row-spool-memory-limit spool) (* 8 block-size)))
+               (setf blocks nil (query-row-spool-memory-limit spool) limit)))
+      (loop for entry across (query-replay-store-memory-rows store)
+            unless (pack (car entry) (cdr entry)) do (return-from fill-flat-window-partition nil))
+      (setf (query-row-spool-rows spool) nil
+            (query-row-spool-count spool) 0
+            (query-row-spool-memory-bytes spool) 0
+            (query-replay-store-memory-rows store) (make-array 0 :adjustable t :fill-pointer 0))
+      (loop
+        (multiple-value-bind (item present origins toast active)
+            (sql-iterator-next (query-replay-store-producer store))
+          (declare (ignore toast))
+          (unless present
+            ;; Prefer ordinary replay when packing would take away a
+            ;; guaranteed partition-wide queue and risk quadratic replay.
+            (setf (query-row-spool-memory-bytes spool) used)
+            (when (and moving-functions
+                       (not (moving-window-extrema-fit-p moving-functions count spool))
+                       (moving-window-extrema-fit-p moving-functions count)
+                       (every #'bind-moving-aggregate-input moving-functions))
+              ;; Even ordinary rows might fit alone but crowd out the queues.
+              (spill-query-replay-rows spool (fetch 0 nil))
+              (restore-prefix))
+            (seal-query-replay-store store)
+            (when blocks
+              (setf (query-row-spool-count spool) count
+                    (query-replay-store-memory-rows store) nil
+                    (query-replay-store-fetch-entry store) #'fetch))
+            (return t))
+          (unless (pack item active)
+            (restore-prefix)
+            (append-query-replay-row store item origins active (window-item-transferable-p item))
+            (return nil)))))))
+
+(defun window-inline-integers-p (row)
+  (and (simple-vector-p row)
+       (loop for value across row always (or (typep value 'fixnum) (eq value +null+)))))
+
+(defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p sorted-index moving-functions)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
 Only the row crossing a partition boundary needs to retain its metadata
 outside the replay store. Decoration owns the row and its immutable key."
@@ -449,7 +553,10 @@ outside the replay store. Decoration owns the row and its immutable key."
                       (progn
                         (sb-sys:with-local-interrupts
                           (append-query-replay-row store first origins presence (window-item-transferable-p first))
-                          (unless lazy-p (ensure-query-replay-row store nil)))
+                          (unless (or lazy-p
+                                      (and (plusp key-count) (not indexed-p) (replay-presence-pair-p store)
+                                           (fill-flat-window-partition store moving-functions)))
+                            (ensure-query-replay-row store nil)))
                         (setf complete t)
                         (values store key))
                    (unless complete (close-query-replay-store store))))))))))))
@@ -725,7 +832,9 @@ Only move the read ahead of lookups that cannot fail or have effects."
                    (not (window-can-seal-before-lookup-p
                          (getf stage :functions) (getf stage :frame) (getf stage :order))))))
     (make-window-partition-store-reader source (length (getf stage :partition))
-                                        :indexed-p row-value-p :lazy-p lazy :sorted-index sorted-index)))
+                                        :indexed-p row-value-p :lazy-p lazy :sorted-index sorted-index
+                                        :moving-functions (when (window-frame-head-moves-p (getf stage :frame))
+                                                            (remove-if-not #'window-aggregate-descriptor-p (getf stage :functions))))))
 
 (defun window-needs-peer-reader-p (store functions)
   "Relative lookups ignore the frame. Skip the peer scan when the sort

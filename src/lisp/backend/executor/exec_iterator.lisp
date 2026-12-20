@@ -359,6 +359,11 @@ file opens its offsets stay fixed for the rest of the partition."
               (query-replay-store-memory-rows store) index
               (query-replay-store-first-index store) before)))))
 
+(defun seal-query-replay-store (store)
+  (setf (query-replay-store-eof-p store) t)
+  (close-sql-iterator (query-replay-store-producer store))
+  (query-row-spool-seal (query-replay-store-spool store)))
+
 (defun ensure-query-replay-row (store index)
   "Pull through spool-local INDEX, or drain this partition when INDEX is NIL.
 A private replay producer may return :OWNED-REPLAY-ROW as a sixth
@@ -371,10 +376,7 @@ value to transfer the complete payload. Metadata remains borrowed."
                (declare (ignore toast-context))
                (if present
                    (append-query-replay-row store row origins presence (eq ownership :owned-replay-row))
-                   (progn
-                     (setf (query-replay-store-eof-p store) t)
-                     (close-sql-iterator (query-replay-store-producer store))
-                     (query-row-spool-seal spool)))))))
+                   (seal-query-replay-store store))))))
 
 (defun scalar-replay-row-p (row)
   "Can the slot values be shared without exposing mutable spool data?"

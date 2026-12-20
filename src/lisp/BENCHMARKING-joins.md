@@ -820,6 +820,49 @@ checks cover nullable inputs, text extrema, filtered sums and empty
 frames at both memory settings. The supplemental archive is
 `../pg-ha-artifacts/pg-window-rows.2LC3kI`. Suite v1 is unchanged.
 
+## Flat partition replay
+
+The [bounded queue workload](#bounded-queues-for-moving-extrema) spilled
+each 500-row partition at 64 KiB. A diagnostic that relaxed only the
+partition budget saved 33% CPU. Two spill codec experiments saved about
+4% each. The [window executor](backend/executor/exec_cursor_window.lisp)
+now packs immediate integers and NULLs into 32-row blocks, including
+keys and source presence. Each partition used 42,496 charged bytes
+and retained both queues. The sort can still spill. At 4 MiB both
+versions reused the sorted rows.
+
+As in [tuplestore_puttuple_common](../backend/utils/sort/tuplestore.c),
+crossing the memory limit transfers buffered rows to ordinary spill
+handling. An incompatible value also restores the prefix. Each block
+is released after copying and the directory stays charged until the
+end. When inverse transitions are available and partition-wide queues
+fit alone but cannot coexist with the blocks, spill the partition.
+This can spill even for a narrow frame. A 90-row test exercises the
+case where ordinary rows also fit alone but crowd out 74 queues.
+
+On CPU 10, alternate six triples per shape against `16c343c4db9` and C
+with the same eight queries and three executions per sample as below.
+All 12 affected pairs improved CPU, elapsed time and allocation. Paired
+medians fell 26.72%, 15.87% and 42.22%. GC CPU fell from 25.07 to
+12.72 ms. CPU passes at 3× rose from 36 to 47 of 48. All 36 controls
+met 2×. The 4 MiB ten-partition ASC control cost 6.85% more CPU in
+the short run. With 16 triples per direction and eight executions
+on CPU 6, ASC changed −2.96% and DESC +0.39%. All 32 met 2×.
+
+Three fresh server pairs per version on CPU 6 gave these ten-partition
+CPU medians at 64 KiB. ASC fell from 3.735× to 2.771× and DESC from
+3.893× to 2.729×. Allocation fell from 1,728 to 999 bytes per output
+row. Across all eight shapes, 3× CPU passes rose from 18 to 23 of 24
+with one DESC at 3.07×. Both versions passed 18/24 at 2× CPU and
+24/24 at 2× RSS growth. Median ready, maximum peak and maximum growth
+in MiB were 156.54 / 162.40 / 5.79 for Lisp and 13.97 / 18.36 / 4.42
+for C after the change.
+
+The 15-query sequence passed 45/45 at 3× CPU. Low-memory controls
+passed 35/36 with one mixed sample at 3.73× and a 2.00× median.
+All 81 met 2× RSS growth. Local archive `pg-window-sort.3twfxe`
+contains the drivers, storage traces and raw results. Suite v1 is unchanged.
+
 ## Bounded queues for moving extrema
 
 The [executor](backend/executor/exec_cursor_window.lisp) divides spare

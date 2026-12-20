@@ -1222,6 +1222,53 @@
         (close-query-replay-store store)
         (close-sql-iterator source))))
 
+(rove:deftest flat-window-partition-replays-private-rows-and-falls-back
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (*query-work-memory-bytes* 65536)
+          (*datum-origin-capture* nil))
+      (dolist (mode '(:small :exact :packed :prefix :late :overflow :queues :many-queues :unsupported))
+        (let ((size (case mode (:small 31) (:exact 32) (:packed 33) (:overflow 2400) ((:queues :unsupported) 1250) (t 90)))
+              (index 0))
+          (labels ((value (i)
+                     (cond ((and (eq mode :prefix) (= i 4)) "early")
+                           ((and (eq mode :late) (= i 66)) "late")
+                           ((zerop (mod i 3)) +null+)
+                           (t (- i))))
+                   (source ()
+                     (when (< index size)
+                       (let ((i index))
+                         (incf index)
+                         (values (cons (vector 1 i) (vector (value i) +null+))
+                                 t nil nil (vector i))))))
+            (with-query-temp-files ()
+                                   (let* ((input (make-sql-iterator #'source))
+                                          (store (funcall (make-window-partition-store-reader
+                                                           input 1 :moving-functions (case mode
+                                                                                       (:many-queues (make-list 74 :initial-element '(:kind :min :input (:col 1 :type :int4))))
+                                                                                       (:queues '((:kind :min :input (:col 1 :type :int4)) (:kind :max :input (:col 1 :type :int4))))
+                                                                                       (:unsupported '((:kind :min :input (:col 1 :type :text)) (:kind :max :input (:col 1 :type :text))))))))
+                                          (spool (query-replay-store-spool store)))
+                                     (unwind-protect
+                                          (progn
+                                            (rove:ok (= index size (query-row-spool-count spool)))
+                                            (rove:ok (eq (not (null (member mode '(:exact :packed :unsupported)))) (not (null (query-replay-store-fetch-entry store)))))
+                                            (rove:ok (eq (not (null (member mode '(:overflow :queues :many-queues)))) (not (null (query-row-spool-pathname spool)))))
+                                            (rove:ok (<= (query-row-spool-memory-bytes spool) 65536))
+                                            (dotimes (pass 2)
+                                              (let ((reader (make-window-partition-reader store :mode :output)))
+                                                (rove:ok
+                                                 (loop for i below size
+                                                       always (multiple-value-bind (row present origins toast presence)
+                                                                  (sql-iterator-next reader)
+                                                                (declare (ignore toast origins))
+                                                                (and present (equalp (car row) (vector 1 i))
+                                                                     (equalp (cdr row) (vector (value i) +null+))
+                                                                     (equalp presence (vector i))
+                                                                     (setf (svref (cdr row) 0) :changed (svref presence 0) :changed)))))
+                                                (rove:ng (nth-value 1 (sql-iterator-next reader))))))
+                                       (close-query-replay-store store)
+                                       (close-sql-iterator input)))))))))
+
 (rove:deftest lazy-window-readers-survive-partition-spill
     (let* ((*backend* nil)
            (*query-temp-directory* (uiop:temporary-directory))
