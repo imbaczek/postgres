@@ -2,6 +2,57 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Counting integer matches across nested-loop replays
+
+Using the original P05.loops inputs, swapping the two sequential scans
+cut the 64kB spill from 190,000 bytes to 4,864 bytes. Both orientations
+still read 48,640,000 bytes and allocated over 205 MB. Keep the planner
+choice. As in [ExecReScanMaterial](../backend/executor/nodeMaterial.c),
+the inner producer executes once and subsequent passes rewind the
+materialized rows.
+
+For a plain inner COUNT(*) with only integer column equality, the first
+pass records the non-NULL inner key bounds. The second ordinary pass can
+fill a vector of frequencies relative to the minimum key. A complete
+pass publishes it for subsequent probes. The vector needs at most one
+counter per input row and must fit alongside the replay storage or spill
+reader. Sparse keys and insufficient budgets keep ordinary replay.
+The existing tiny resident lookup still works after one pass.
+EXPLAIN ANALYZE deliberately counts pairs individually for instrumentation.
+Its spill bytes describe that execution, not the timed COUNT(*) shortcut.
+
+The [paired diagnostic](#p05-paired-hash-and-loop-diagnostics) on CPU 6
+passed 33/39 CPU pairs at 3× and 29/39 at 2×, up from 31 and 28.
+All 39 RSS growth pairs passed 2× with a worst ratio of 0.468×.
+Absolute peaks were 189,776 KiB for Lisp and 101,332 KiB for C.
+
+| Plain loop | Median CPU × before → after | Worst × after | Lisp CPU / wall ms | C CPU ms | Lisp bytes before → after |
+|---|---:|---:|---:|---:|---:|
+| 4MB | 1.757 → 0.072 | 0.074 | 3.165 / 3.459 | 43.311 | 1,752,448 → 1,770,224 |
+| 64kB | 4.713 → 0.298 | 0.312 | 12.974 / 13.330 | 43.489 | 205,523,776 → 2,360,016 |
+
+Neither plain loop collected during timing. All six parameterized
+controls missed 3× CPU, including one previously passing pair. Their
+medians were 3.619× and 4.248×. Parameterized scans use a separate
+iterator and cannot reuse a fixed inner replay.
+
+The local archive `../pg-ha-artifacts/pg-loop-order.ASepw7` contains
+`try.sh` (join order), `run.sh` (paired diagnostics), `ab.sh` (six
+alternating pairs per budget with the iterator functions from
+`52369624781`), and `control.sh` (the 15 frozen P05.join jobs).
+The A/B median CPU reductions were 96% and 93% at 4MB and 64kB.
+Allocation rose 0.8% at 4MB and fell 98.9% at 64kB. The controls
+passed 45/45 CPU and RSS growth pairs at 3× and 28/45 CPU and
+45/45 RSS pairs at 2×. These checks do not change Suite v1 scores.
+
+The preliminary loops-only run in `loops.jsonl` included compilation
+on the first Lisp startup. That server was ready at 281,332 KiB with
+a 314,480 KiB high-water mark already recorded before timing. Its six
+RSS pairs exceeded 3×. The complete comparison used a warm build cache
+after the differential tests. The generated Rove checks cover resident
+and spilled replays, NULLs, duplicates, sparse keys, signed offsets,
+memory limits and counter widths.
+
 ## Resident fixed-width hash counts
 
 A scalar COUNT(*) over an inner equality join can add the build key's

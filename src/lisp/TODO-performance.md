@@ -432,10 +432,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Resident fixed-width counts](BENCHMARKING-joins.md#resident-fixed-width-hash-counts)
   brought million-row probe CPU to 1.673× and 1.760×. All 27 hash
   pairs passed 3× CPU, including the small builds at both budgets.
-- [ ] Close the remaining P05 loop gaps. The five supplemental jobs
-  passed 31/39 CPU and 39/39 RSS pairs. The forced 64kB plain loop
-  took 4.713× median CPU and allocated 206 MB. Parameterized controls
-  took 3.434× and 3.975× for 256 indexed probes.
+- [x] [Count repeated integer matches in plain loops](BENCHMARKING-joins.md#counting-integer-matches-across-nested-loop-replays).
+  At 64kB CPU fell from 4.713× to 0.298× and allocation from 205.5 MB
+  to 2.36 MB. All 45 frozen P05.join control pairs passed 3× CPU and RSS.
+- [ ] Close the P05 parameterized loop gap. The five supplemental jobs
+  passed 33/39 CPU and 39/39 RSS pairs. The 256-probe controls took
+  3.619× and 4.248× C CPU. The frozen parameterized_index control
+  passed all three pairs at 1.855× median.
 - [x] Reduce P06 ANALYZE CPU for a 300-row sample target. The
   [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
   met 3× on all eight default CPU medians and 24/24 RSS pairs.

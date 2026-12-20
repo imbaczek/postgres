@@ -1217,9 +1217,10 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
     layout))
 
 (defstruct count-join-probe
-  "Share the integer probe slot with an outer scan. COUNTS becomes
-available only after the join seals its small inner replay."
-  slot counts)
+  "Publish COUNTS to the outer scan only after a complete inner pass.
+COLLECT is :BOUNDS on the first pass, a frequency vector on the second
+when affordable, and NIL once lookup or ordinary replay is selected."
+  slot counts minimum maximum (collect :bounds))
 
 (defun select-scan-row-scratch (columns mode scratch ephemeral-slot reuse-row-p)
   "A borrowing consumer needs only a fresh vector, with no mutable keys.
@@ -2075,13 +2076,31 @@ replay spool we need keyed lookups and never spill speculative results."
            (close-sql-iterator left)
            (setf current-left nil left-origins nil)))))))
 
-(defun integer-join-candidate-p (left right offsets)
+(defun collect-integer-join-key (probe key)
+  "Observe keys before rejecting pairs, including when the outer key is NULL."
+  (let ((collect (count-join-probe-collect probe)))
+    (cond ((eq key +null+))
+          ((not (integerp key)) (setf (count-join-probe-collect probe) nil))
+          ((eq collect :bounds)
+           (setf (count-join-probe-minimum probe) (min key (or (count-join-probe-minimum probe) key))
+                 (count-join-probe-maximum probe) (max key (or (count-join-probe-maximum probe) key))))
+          (t (incf (aref collect (- key (count-join-probe-minimum probe))))))))
+
+(defun integer-join-candidate-p (left right offsets probe)
   "Reject nonmatches without copying a replayed row or combining environments."
   (let ((a (aref left (car offsets)))
         (b (aref right (cdr offsets))))
+    (when (and probe (count-join-probe-collect probe))
+      (collect-integer-join-key probe b))
     (cond ((or (eq a +null+) (eq b +null+)) nil)
           ((and (integerp a) (integerp b)) (values (= a b) t))
           (t t))))
+
+(defun integer-join-frequency (probe counts key)
+  (cond ((hash-table-p counts) (gethash key counts 0))
+        ((or (eq key +null+) (< key (count-join-probe-minimum probe))
+             (> key (count-join-probe-maximum probe))) 0)
+        (t (aref counts (- key (count-join-probe-minimum probe))))))
 
 (defun count-join-probe-matches (probe row)
   "Use a whole-page count or look up a single ordinary left row."
@@ -2090,7 +2109,7 @@ replay spool we need keyed lookups and never spill speculative results."
       (if (integerp row) row
           (let ((key (aref row (count-join-probe-slot probe))))
             (when (or (integerp key) (eq key +null+))
-              (gethash key counts 0)))))))
+              (integer-join-frequency probe counts key)))))))
 
 (defun bind-range-join-operand (expression start end width)
   "Bind one checked integer expression to a single input. Reordered outer
@@ -2179,6 +2198,31 @@ Keep empty, spilled and correlated inputs on the ordinary path."
                         (return-from cached-integer-join-counts nil))))
         counts))))
 
+(defun make-integer-join-frequencies (probe spool)
+  "Use the observed key span, independent of signed key width or offset.
+Budget the counters alongside retained rows or the sealed spill reader.
+Limit the vector to at most one counter per inner row."
+  (when (count-join-probe-minimum probe)
+    (let* ((span (1+ (- (count-join-probe-maximum probe) (count-join-probe-minimum probe))))
+           (rows (query-row-spool-count spool))
+           (bits (cond ((< rows (ash 1 16)) 16) ((< rows (ash 1 32)) 32) (t 64)))
+           (buffer (if (query-row-spool-pathname spool) (query-row-spool-compact-buffer-size spool) 0)))
+      (when (and (<= span rows) (< span array-dimension-limit)
+                 (<= (+ (query-row-spool-memory-bytes spool) buffer 128 (* span (/ bits 8)))
+                     (query-row-spool-memory-limit spool)))
+        (make-array span :element-type (list 'unsigned-byte bits) :initial-element 0)))))
+
+(defun finish-integer-join-pass (probe store right-offset)
+  "Keep the immediate lookup for tiny resident inputs. Larger inputs
+can fill bounded counters during the next ordinary rewind, avoiding
+a second reader and doing no extra work on the inner producer."
+  (let ((collect (shiftf (count-join-probe-collect probe) nil)))
+    (cond ((eq collect :bounds)
+           (unless (setf (count-join-probe-counts probe) (cached-integer-join-counts store right-offset))
+             (setf (count-join-probe-collect probe)
+                   (make-integer-join-frequencies probe (query-replay-store-spool store)))))
+          (collect (setf (count-join-probe-counts probe) collect)))))
+
 ;; The join owns LEFT and a replay store owning RIGHT.  A fresh reader scans
 ;; RIGHT for each left row; right/full joins make one final pass for unmatched
 ;; rows.  Closing the join closes the active reader, both inputs and match map.
@@ -2199,14 +2243,13 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (key-offsets (integer-join-key-offsets join qual))
          (probe (when (and count-only-p key-offsets (eq (getf join :type) :inner))
                   (or probe (make-count-join-probe :slot (car key-offsets)))))
-         (build-counts-p probe)
          (range-count (and count-only-p (not (or probe metadata *datum-origin-capture*))
                            (eq (getf join :type) :inner) :pending))
          (candidate-proven-p nil)
          (candidate-p (when key-offsets
                         (lambda (row)
                           (multiple-value-bind (candidate proven)
-                              (integer-join-candidate-p current-left row key-offsets)
+                              (integer-join-candidate-p current-left row key-offsets probe)
                             (setf candidate-proven-p proven)
                             (if (and candidate proven count-only-p) :count-match candidate)))))
          (left-done nil) (left-seen nil) (matched nil) (right-phase nil)
@@ -2283,9 +2326,8 @@ retain a replayed datum since refilling the row overwrites only its slots."
                          (incf (plan-node-metadata-filtered-row-count metadata)))))))
              (t
               (if (and rewind-reader (funcall rewind-reader))
-                  (when build-counts-p
-                    (setf build-counts-p nil
-                          (count-join-probe-counts probe) (cached-integer-join-counts store (cdr key-offsets))))
+                  (when (and probe (count-join-probe-collect probe))
+                    (finish-integer-join-pass probe store (cdr key-offsets)))
                   (progn
                     (close-sql-iterator reader)
                     (setf reader nil rewind-reader nil)))
@@ -2295,7 +2337,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
      (lambda ()
        (close-sql-iterator reader)
        (close-sql-iterator left)
-       (when probe (setf (count-join-probe-counts probe) nil))
+       (when probe (setf (count-join-probe-counts probe) nil (count-join-probe-collect probe) nil))
        (close-query-replay-store store)
        (when matches
          (close-query-match-map matches)
@@ -4915,7 +4957,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                   (matches 0))
               (when counts
                 (do-visible-scalar-values (key page snapshot my-xid cache reader fallback)
-                  (incf matches (gethash key counts 0)))
+                  (incf matches (integer-join-frequency probe counts key)))
                 matches))))))))
 
 (defun reduce-scalar-heap (table snapshot read-value fallback descriptors)

@@ -1041,6 +1041,53 @@
 (defun make-rove-row-iterator (rows)
   (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
 
+(cl-spec:defproperty integer-loop-counts-match-replay
+    ((offset (range integer -5000 5000)) (width (range integer 1 50))
+                                         (shape (range integer 0 3)))
+  (:about make-nested-loop-iterator)
+  (:trials (:normal 24))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* (case shape (0 1048576) (1 1) (t 8192)))
+         (base (+ offset (if (oddp shape) (ash 1 62) 0)))
+         (stride (if (= shape 2) 100000 1))
+         (inner (loop for i below 400
+                      collect (vector (if (zerop (mod i 11)) +null+ (+ base (* stride (mod i width)))))))
+         (outer (mapcar #'vector (list +null+ base (1- base) base (+ base (* stride (1- width))) +null+)))
+         (expected (loop for row in outer for key = (svref row 0)
+                         when (integerp key) sum (count key inner :key (lambda (item) (svref item 0)))))
+         (probe (make-count-join-probe :slot 0))
+         (join '(:type :inner :left-width 1 :right-width 1
+                 :qual (:binop "=" (:col 1 :type :int8) (:col 2 :type :int8) :type :bool))))
+    (with-query-temp-files ()
+                           (let ((iterator (make-nested-loop-iterator join (make-rove-row-iterator outer)
+                                                                      (make-rove-row-iterator inner) nil t nil probe)))
+                             (unwind-protect
+                                  (let ((actual (loop sum (multiple-value-bind (row present) (sql-iterator-next iterator)
+                                                            (unless present (loop-finish))
+                                                            (if (integerp row) row 1)))))
+                                    (and (= expected actual)
+                                         (eq (vectorp (count-join-probe-counts probe))
+                                             (and (/= shape 1) (or (/= shape 2) (= width 1))))))
+                               (close-sql-iterator iterator))))))
+
+(rove:deftest bounded-integer-loop-frequencies
+    (unit-check-property 'integer-loop-counts-match-replay)
+  (let* ((probe (make-count-join-probe :minimum -1 :maximum 1))
+         (spool (make-compact-query-row-spool 8192)))
+    (dolist (rows '(65535 65536))
+      (setf (query-row-spool-count spool) rows)
+      (let ((counts (make-integer-join-frequencies probe spool)))
+        (setf (aref counts 1) rows)
+        (rove:ok (= (aref counts 1) rows))))
+    (setf (query-row-spool-memory-bytes spool) 8188)
+    (rove:ok (null (make-integer-join-frequencies probe spool)))
+    (setf (query-row-spool-memory-bytes spool) 0
+          (count-join-probe-minimum probe) (- (ash 1 63))
+          (count-join-probe-maximum probe) (1- (ash 1 63)))
+    (rove:ok (null (make-integer-join-frequencies probe spool)))))
+
 (defun map-rove-sorted-aggregate (rows keys descriptors function)
   (with-query-temp-files ()
                          (let ((iterator (make-sorted-aggregate-iterator (make-rove-row-iterator rows) keys descriptors)))
