@@ -109,6 +109,57 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 recycling superseded pages
+
+At `420cdd1c7ce`, a queued transaction could transfer a page to the
+clean cache just before its successor overwrote it. After writing the
+home page, check the immediate successor's map for the same relation,
+fork and block. A match leaves the page eligible for borrow-checked
+recycling at retirement. This costs one lookup per resident candidate with
+a successor. Disjoint pages remain cacheable. Owned reads of shared
+pages use local scratch first and may draw from the primary retired
+pool under the WAL lock when publications are pending. The initial
+primary-first prototype failed the maintenance scratch identity test.
+
+On CPU 14 four sessions began Repeatable Read transactions, each
+selecting its own key before any session updated and committed. Repeat
+for 48 groups using the existing P01 keys. Commands were interleaved,
+with normal snapshots and an active writer. Alternate parent and revised
+functions on one server and check all 2,048 final rows. Timings include
+a final drain. Twelve of 16 arms still had four queued owners there.
+
+All eight pairs allocated less, from 8.68 to 5.22 MB per 192 transactions
+(−39.62% paired median). CPU fell in five pairs (−5.57% paired median)
+and GC CPU totaled 2.23 versus 1.67 ms. Treat this as an allocation
+improvement. Other jobs overlapped on separate CPUs.
+
+On CPU 9 with the disposable eight-owner snapshot experiment installed
+on both arms, allocation fell in all 24 serial, pipeline and batch pairs
+(−42.17%). CPU fell in 16 pairs (−1.02%). With normal single-session
+snapshots allocation changed +0.07% synchronous and −0.21% asynchronous.
+CPU fell in 7/12 pairs each. Synchronous serial and asynchronous pipeline
+showed +8.60% and +10.68% CPU in four pairs each. In longer controls
+with 768 transactions per arm, these changed to −0.16% and +1.07%
+over eight pairs each. Across all three modes CPU changed +0.11% in 24
+synchronous pairs and +1.01% in 24 asynchronous pairs. Elapsed time rose
+1.35% and 0.79%, allocation rose 0.52% and 0.02%. These runs show no
+single-session speedup. Production snapshot settlement is unchanged.
+
+On fresh servers with default durability, 14/18 mixed pairs and 12/12
+bulk UPDATE and serial controls met 3× CPU. Four controls met 2×.
+CPU 6 passed all nine mixed pairs. CPU 11 pipeline and batch took
+3.171× and 3.074× median C CPU. With synchronous_commit off on CPU 8,
+serial, pipeline and batch measured 2.730×, 3.053× and 3.253×, passing
+3/3, 1/3 and 0/3 at 3× and none at 2×. All 39 RSS growth pairs passed
+2×. Maximum absolute peak / growth in KiB was 160,912 / 468 Lisp and
+19,700 / 5,180 C. All 30 recovery probes and the three crashes between
+WAL sync and control replacement passed.
+
+Two preliminary portal startups timed out compiling before measurement.
+The qualifying jobs used private copies of the warmed cache with stable
+FASL timestamps. Local archive `pg-superseded.71CKDE/final` preserves
+the results. Suite v1 is unchanged.
+
 ## P01 bounded asynchronous snapshot experiment
 
 At `58c221ec557`, a disposable server deferred snapshot-triggered

@@ -247,6 +247,7 @@ fail-stop handling."
              (source (wal-page-publication-receipt-source owner))
              (pages (wal-page-publication-pages owner))
              (transaction-p (eq :transaction (wal-page-publication-kind owner)))
+             (next (wal-page-publication-next owner))
              (cache-pages (when (and transaction-p
                                      (null source)
                                      (null (wal-page-publication-resets owner))
@@ -256,6 +257,7 @@ fail-stop handling."
         (wal-primary-apply-page-spool spool :split-p split-p
                                             :fault-on-first-write fault-on-first-write
                                             :receipt-source source :cache-pages cache-pages
+                                            :successor-pages (when next (wal-page-publication-pages next))
                                             :transaction-p transaction-p))
       (setf (wal-page-publication-state owner) :applied))
     (let ((buffers (when (eq :transaction (wal-page-publication-kind owner))

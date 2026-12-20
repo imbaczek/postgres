@@ -846,9 +846,10 @@ contributor tables after the corresponding transaction has retired."
     (prog1 (vector-pop pool)
       (setf (aref pool (fill-pointer pool)) nil))))
 
-(defun wal-copy-reusable-dirty-page (page)
+(defun wal-copy-reusable-dirty-page (page &optional fallback-pool)
   "Copy a caller workspace, reusing a retired staging buffer when available."
-  (let ((buffer (wal-take-recycled-dirty-page)))
+  (let ((buffer (or (wal-take-recycled-dirty-page)
+                    (wal-take-recycled-dirty-page fallback-pool))))
     (if buffer (replace buffer page) (copy-seq page))))
 
 (defun wal-recycle-retired-dirty-page (page &optional exclusive-p)
@@ -1122,15 +1123,17 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
          (wal-dirty-store-error (condition) (wal-fail-stop condition)))))
 
 (defun wal-buffer-read (relfilenode block &optional (fork :main))
+  (declare (special *wal-pending-page-publication*))
   (if (not *wal-ready*)
       (smgr-read relfilenode block fork)
       (with-wal-page-state-lock
         (multiple-value-bind (page shared-p)
             (wal-visible-page-under-lock relfilenode block fork t)
           (if shared-p
-              (if *wal-dirty-page-recycle-pool*
-                  (wal-copy-reusable-dirty-page page)
-                  (copy-seq page))
+              (let ((buffers (and *wal-pending-page-publication* (wal-transaction-buffers-under-lock))))
+                ;; Preserve maintenance scratch priority. Queued versions
+                ;; can exhaust local pages before their predecessors retire.
+                (wal-copy-reusable-dirty-page page (when buffers (wal-transaction-buffers-pages buffers))))
               page)))))
 
 (defun wal-insert-leaf-base-lsn-under-lock (key page)
@@ -2393,9 +2396,11 @@ Zero means unknown. Other entries pack the lower and upper byte offsets."
               (begin-publication)
               (smgr-finish-deferred-pages *wal-deferred-heap-owner*))))))))
 
-(defun wal-admit-persisted-page-span (pages event span)
+(defun wal-admit-persisted-page-span (pages event span successor-pages)
   "Transfer an unborrowed resident WAL vector after its complete home write.
-The WAL lock excludes new borrows of the dirty reference during transfer."
+The WAL lock excludes new borrows of the dirty reference during transfer.
+SUCCESSOR-PAGES is the next queued map, used only to avoid caching a page
+already superseded by the next publication."
   (destructuring-bind (node block fork offset &optional lower gap compressed-end) span
     (declare (ignore lower))
     (when (and (eq fork :main) (not (or gap compressed-end))
@@ -2407,7 +2412,10 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
         (let* ((reference (gethash key pages))
                (page (when (wal-dirty-reference-p reference)
                        (wal-dirty-reference-page reference))))
+          ;; Keep a superseded page eligible for recycling after retirement.
+          ;; Check only the immediate successor to bound work per page.
           (when (and page
+                     (not (and successor-pages (gethash key successor-pages)))
                      (wal-dirty-reference-recyclable-p reference)
                      (not (buf-page-borrowed-p page))
                      (smgr-admit-written-clean-page (wal-dirty-reference-key reference) page
@@ -2434,7 +2442,7 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
                          (and (null (seventh span))
                               (not (smgr-deferred-prefix-header-p event (fourth span)))))))))
 
-(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages transaction-p)
+(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages transaction-p successor-pages)
   "Apply validated page spans, preserving the batch's split fault point.
 Transaction runs write full images directly from the validated record.
 Single pages retain the caller's choice of buffered or positional writes.
@@ -2508,7 +2516,7 @@ The explicit batching flag retains its existing short-run and deferral policy."
                                   (wal-test-pause :after-btree-split-page-write))))
                           (when cache-pages
                             (loop for span in pending repeat count
-                                  do (wal-admit-persisted-page-span cache-pages event span)))
+                                  do (wal-admit-persisted-page-span cache-pages event span successor-pages)))
                           (setf pending (nthcdr count pending))))))
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)

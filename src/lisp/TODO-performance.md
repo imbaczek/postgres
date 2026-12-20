@@ -506,9 +506,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Deferring snapshot settlement raised allocation 169%. With
   [bounded queues](BENCHMARKING-diagnostics.md#p01-bounded-asynchronous-snapshot-experiment)
   the warmed event pool had no misses in the second untimed batch at
-  the eight-owner threshold. Investigate recycling superseded
-  page versions for owned reads and reusing small retired map pairs before
-  revisiting settlement. Preserve contributor identity and borrowed pages.
+  the eight-owner threshold. [Recycling superseded pages](BENCHMARKING-diagnostics.md#p01-recycling-superseded-pages)
+  reduced four-session allocation by 39.62% with normal snapshots.
+  Single-session asynchronous batch CPU remains at 3.25× C. Investigate
+  repeated queue checks and small retired map pairs before revisiting
+  settlement. Preserve contributor identity and borrowed pages.
   The [wire-mode recovery run](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery)
   passed 30/30 crash checks and 12/12 control CPU pairs. Batch passed
   3/6 at 3× CPU, pipeline 5/6 and serial 6/6. Preserve both the
