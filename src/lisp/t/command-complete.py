@@ -129,6 +129,36 @@ def check_literal_batch_counts(connection):
             [str(i), v] for i, v in values]
 
 
+def check_batch_flush(server, connection, marker, resume):
+    # COPY must ask for input even when earlier results are still buffered.
+    connection.send(b"Q", b"BEGIN; COPY completion_rows FROM STDIN; ROLLBACK\0")
+    assert connection.receive() == (b"C", b"BEGIN\0")
+    assert connection.receive() == (b"G", b"\0\0\1\0\0")
+    connection.send(b"d", b"5\n")
+    connection.send(b"c", b"")
+    assert connection.receive() == (b"C", b"COPY 1\0")
+    assert connection.receive() == (b"C", b"ROLLBACK\0")
+    assert connection.receive() == (b"Z", b"I")
+    assert connection.query("SELECT id FROM completion_rows") == [["1"]]
+
+    # A small ordinary batch fits in the socket buffer through commit.
+    assert not marker.exists() and not resume.exists()
+    server.control('(setf pg::*wal-test-pause-at* "after-page-images")')
+    connection.send(b"Q", b"BEGIN; SELECT id FROM completion_rows; "
+                    b"INSERT INTO completion_rows VALUES(6); COMMIT\0")
+    wait_for_file(marker, server.process)
+    assert not select.select([connection.socket], [], [], 0.5)[0], "early batch flush"
+    resume.touch()
+    assert connection.receive() == (b"C", b"BEGIN\0")
+    assert connection.receive()[0] == b"T"
+    assert connection.receive() == (b"D", struct.pack("!HI", 1, 1) + b"1")
+    for tag in (b"SELECT 1", b"INSERT 0 1", b"COMMIT"):
+        assert connection.receive() == (b"C", tag + b"\0")
+    assert connection.receive() == (b"Z", b"I")
+    server.control('(setf pg::*wal-test-pause-at* nil)')
+    assert connection.query("SELECT id FROM completion_rows ORDER BY id") == [["1"], ["6"]]
+
+
 def run():
     server = OwnedLisp()
     connection = None
@@ -206,7 +236,8 @@ def run():
         finally:
             server.control("(setf (symbol-function 'pg::commit-transaction) pg::*completion-test-commit*)")
         assert connection.query("SELECT id FROM completion_rows") == [["1"]]
-        print("command-complete: passed (WAL barrier, recovery, commit error, explicit and extended boundaries)")
+        check_batch_flush(server, connection, marker, resume)
+        print("command-complete: passed (WAL barrier, recovery, commit error, explicit, batch and extended boundaries)")
     finally:
         if resume.parent.exists():
             resume.touch()

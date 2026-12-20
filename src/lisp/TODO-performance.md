@@ -340,6 +340,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed all three serial pairs at 2.801× median. The same transactions
   reached 3.054× pipelined and 3.983× batched with zero measured GC CPU.
   Keep both as supplemental controls for changes to shared transaction costs.
+  [Buffering small batch replies](BENCHMARKING-diagnostics.md#p01-buffering-batched-replies)
+  reduced socket writes from seven to one per transaction and saved
+  4.43% CPU in paired batches. Serial passed 3/3 at 2.786× median.
+  Pipeline and batch remain above target at 3.135× and 3.463×.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

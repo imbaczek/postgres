@@ -170,8 +170,10 @@ The [normal query handler](backend/tcop/postgres.lisp) can now leave
 RowDescription, small SELECT rows and CommandComplete in the socket
 buffer until that boundary. A blocking SELECT can therefore delay the
 first visible frame. Errors, notices and COPY handshakes still flush.
-Multi-statement queries and reload drain prefixes keep their earlier
-delivery behavior. A trace of ten serial transactions showed 100 → 40
+This first change retained earlier delivery for multi-statement queries.
+[Batched replies](BENCHMARKING-diagnostics.md#p01-buffering-batched-replies)
+later extended buffering to those queries. Reload drain prefixes still
+flush separately. A trace of ten serial transactions showed 100 → 40
 socket writes, one per command after the change.
 
 On CPU 9 each pair switched between the parent (`8738517e106`) and new

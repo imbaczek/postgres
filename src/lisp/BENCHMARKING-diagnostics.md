@@ -179,13 +179,58 @@ Batch needs about 14 ms less CPU per sample to meet 3×
 at the median C time.
 In a separate trace of the batch workload, Lisp issued 1,344 TCP writes,
 960 pg_xact reads, 192 WAL fsyncs and 192 control-file renames.
-[C flushes at ReadyForQuery](../backend/tcop/dest.c). Lisp preserves
+[C flushes at ReadyForQuery](../backend/tcop/dest.c). Lisp preserved
 [earlier command delivery](BENCHMARKING-writes.md#p01-simple-query-response-buffering)
 for multi-statement messages. Syscall counts alone do not establish how
 much CPU batching could save. The [commit stage profile](#p01-commit-stages-and-p01p03-verification)
 also puts the whole control-file update below the required saving.
 Local raw measurements and trace are in
 `../pg-ha-artifacts/pg-transaction-frames.4NpOHP`.
+
+### P01 buffering batched replies
+
+The [simple query handler](backend/tcop/postgres.lisp) now uses its
+existing socket buffer for small multi-statement results through
+ReadyForQuery. A later blocking statement can delay earlier replies.
+COPY input requests, notices and errors still flush. Reload drain
+prefixes still deliver their results before waiting for readmission.
+The [wire regression](t/command-complete.py) pauses a batch during
+commit, checks the complete reply sequence after release and exercises
+a COPY handshake after BEGIN.
+
+On CPU 6, eight pairs per case alternated the original executor at
+`bc35da8e84e` with a control REPL variant retaining the handler's buffer
+binding. Each arm ran on a fresh table on the same server after one
+warmup pair. The read control used 192 messages of four indexed reads.
+Values are median paired changes.
+
+| Case | CPU | Lower CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Serial | −0.38% | 4/8 | −1.09% | −0.18% |
+| Pipeline | −0.42% | 4/8 | +0.40% | +0.14% |
+| Batch | −4.43% | 8/8 | −6.97% | +0.99% |
+| Reads | −6.36% | 7/8 | −6.92% | +0.28% |
+
+The compiled change removes the redundant binding. In a separate trace
+the session thread made 192 TCP writes, down from 1,344. Its 192 WAL
+fsyncs, 192 control-file replacements and 960 pg_xact reads were unchanged.
+Another thread performed four WAL fsyncs and control-file replacements.
+The [WAL scanner](backend/storage/wal-scan.lisp) uses the persisted
+durable boundary to reject damage before it can truncate a tail.
+
+Fresh C comparisons used the same command above. Times are medians
+in ms for Lisp / C. The paired experiment above better isolates the
+effect of buffering than comparing separate C runs.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 77.61 / 27.50 | 187.09 / 137.60 | 2.786× / 2.877× | 3/3 | 5,737,344 | 0.085× | 160,956 / 19,536 |
+| Pipeline | 66.64 / 21.82 | 126.72 / 80.16 | 3.135× / 3.150× | 1/3 | 5,737,312 | 0.083× | 160,384 / 19,344 |
+| Batch | 56.14 / 15.93 | 94.20 / 49.12 | 3.463× / 3.570× | 0/3 | 5,690,784 | 0.095× | 160,788 / 19,344 |
+
+Again, 9/9 passed 2× RSS growth, 0/9 passed 2× CPU and GC CPU was zero.
+See `../pg-ha-artifacts/pg-mixed-ab.bEh5QD` for the raw measurements,
+trace and test logs. Suite v1 remains unchanged.
 
 ## P01 serial transaction breakdown
 

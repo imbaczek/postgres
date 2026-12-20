@@ -434,8 +434,9 @@ The admitted decoder repeats these checks authoritatively."
                                   :finish-execution-p nil)
                                  (send-ready-for-query
                                   stream (transaction-status-char))))))))
-                    ;; Only this lane guarantees an immediate ReadyForQuery.
-                    ;; Drain prefixes can wait for readmission before the suffix.
+                    ;; Like dest.c, flush small results at ReadyForQuery, even
+                    ;; for batches. Drain prefixes can wait for readmission
+                    ;; before the suffix and must deliver their own replies.
                     (let ((*buffered-select-stream* stream))
                       (exec-simple-query
                        stream query
