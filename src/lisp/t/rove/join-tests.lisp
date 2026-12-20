@@ -92,6 +92,38 @@
 (rove:deftest hash-join-rechecks-bound-keys
     (unit-check-property 'bound-hash-keys-recheck-every-component))
 
+(cl-spec:defproperty borrowed-column-equality-matches-on
+    ((n (range integer 0 255)) (m (range integer 0 255))
+                               (code (member 65 937 20013 129417)))
+  (:about bind-joined-column-equality)
+  (:trials (:normal 64))
+  (flet ((uuid (x)
+           (sql-uuid-from-octets (make-array 16 :element-type '(unsigned-byte 8) :initial-element x)))
+         (check (a b x y)
+           (let* ((qual (list :binop "=" (list :col 3 :type b) (list :col 1 :type a) :type :bool))
+                  (test (bind-joined-column-equality qual)))
+             (and test
+                  (loop for row in (list (vector x 0 y) (vector x 0 x) (vector +null+ 0 y)
+                                         (vector x 0 +null+) (vector +null+ 0 +null+))
+                        always (eq (true-p (eval-expr qual row)) (funcall test row)))))))
+    (and (check :text :varchar (make-string n :initial-element (code-char code))
+                (make-string m :initial-element (code-char code)))
+         (check :uuid :uuid (uuid n) (uuid m))
+         (check :numeric :numeric n (make-sql-decimal (* n 100) 2)))))
+
+(rove:deftest join-row-borrowing-requires-a-direct-comparison
+    (unit-check-property 'borrowed-column-equality-matches-on)
+  (let* ((a '(:col 1 :type :text)) (b '(:col 2 :type :varchar))
+                                   (qual (list :binop "=" a b :type :bool))
+                                   (identity (list :func "identity" (list a) :type :text :portal-inline-identity-p t)))
+    (flet ((mode (test reuse &optional prefix)
+             (nth-value 1 (bind-select-join-pair (list :qual test :qual-prefix-width prefix) reuse))))
+      (rove:ok (eq :read-only (mode qual t)))
+      (rove:ok (eq :copy-slots (mode qual nil)))
+      (rove:ok (eq :copy-slots (mode qual t 1)))
+      (rove:ok (eq :copy-slots (mode (list :binop "=" identity b :type :bool) t)))
+      (rove:ok (eq :copy-slots (mode (list :indeterminate-comparison "=" a b :type :bool) t))))))
+
 (rove:deftest hash-join-uses-compatible-equality-families
     (flet ((keys (left right)
              (let ((on (list :binop "=" (list :col 2 :type right) (list :col 1 :type left) :type :bool)))
@@ -328,6 +360,39 @@
                                                 (setf (char (svref row 2) 0) #\X))))))
                                     (and (not (nth-value 1 (sql-iterator-next iterator))) (= opens closes 1)))
                                (close-sql-iterator iterator))))))
+
+(rove:deftest direct-equality-replay-borrows-only-for-scalar-consumers
+    (let ((*backend* nil) (*query-work-memory-bytes* 65536)
+                          (join '(:type :left :left-width 1 :right-width 1
+                                  :qual (:binop "=" (:col 1 :type :text) (:col 2 :type :varchar) :type :bool))))
+      (dolist (reuse '(nil t))
+        (let* ((remaining 4) (opens 0)
+                             (outer (make-sql-iterator
+                                     (lambda ()
+                                       (when (plusp remaining)
+                                         (decf remaining)
+                                         (values (vector (copy-seq "λA")) t nil nil #(1))))))
+                             (iterator
+                               (make-lateral-join-iterator
+                                join outer
+                                (lambda (row origins presence)
+                                  (declare (ignore row origins presence))
+                                  (incf opens)
+                                  (let ((keys (list "λa" "λA")))
+                                    (make-sql-iterator (lambda ()
+                                                         (when keys (values (vector (copy-seq (pop keys))) t nil nil #(2)))))))
+                                nil 0 :direct reuse)))
+          (unwind-protect
+               (progn
+                 (dotimes (i 4)
+                   (let ((row (sql-iterator-next iterator)))
+                     (rove:ok (string= "λA" (aref row 1)))
+                     (when (>= i 2)
+                       (rove:ok (eq reuse (eq (aref row 0) (aref row 1))))
+                       (unless reuse (fill (aref row 1) #\x)))))
+                 (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+                 (rove:ok (= opens 2)))
+            (close-sql-iterator iterator))))))
 
 (rove:deftest lateral-join-replays-complete-results
     (unit-check-property 'lateral-replay-preserves-owned-results))

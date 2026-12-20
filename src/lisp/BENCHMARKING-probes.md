@@ -1618,6 +1618,76 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Borrowing rows for column equality
+
+After [UTF-8 reuse](#reusing-utf-8-across-indexed-join-probes), a
+380-query allocation profile put 67% of repeated Greek allocation
+samples in `copy-join-memo-key`. The corresponding share was 40.5%
+with variable-length padding. The scalar aggregate could borrow the
+outer key, but the join only recognized integer comparisons and
+unconditional predicates as safe for read-only replay.
+
+Like [ExecNestLoop](../backend/executor/nodeNestloop.c), recheck ON
+for every pair, including memo hits. For equality between two bare
+columns, bind the same type and NULL rules used to recheck hash keys.
+This lets scalar consumers reuse the joined vector and borrow omitted
+keys from the current outer row. Writable consumers still get owned
+copies. Wrapped expressions and prefixed environments retain ordinary
+evaluation. Neither allocation profile now shows key reconstruction.
+
+Against `7c4e4d540f8`, alternate two live servers for eight batches of
+64 checked queries per case. The table shows medians across the case
+medians and total GC CPU per group.
+
+| Input | CPU wins | CPU | Elapsed | Allocation | GC CPU before / after |
+|---|---:|---:|---:|---:|---:|
+| Nine multibyte cases | 68/72 | −21.2% | −19.5% | −76.6% | 174 / 67 ms |
+| Twelve ASCII cases | 89/96 | −10.9% | −9.9% | −55.3% | 91 / 63 ms |
+| Four direct UUID loops | 31/32 | −14.1% | −10.8% | −28.8% | 39 / 30 ms |
+| Eight controls, including text and UUID LATERAL | 32/64 | 0.0% | +2.0% | <0.1% | 54 / 54 ms |
+
+Six-byte ASCII won 8/8 at 17.5% less CPU and 48.7% less allocation.
+Distinct varchar won 7/8 at 5.9% less CPU. The largest control loss
+was bigint stride at 3.45% more CPU in eight of eight comparisons.
+
+Against C in both engine orders, multibyte CPU medians at 3× rose
+from 1 to 8 of 9 and pairs from 7 to 43 of 54. Repeated Greek went
+from 3.35× to 2.50×, allocating 125,217 bytes/query instead of
+545,617. Variable-length text still cost 3.78×. It won all eight
+alternating pairs but used 1.84–2.96 ms in the forward run and
+1.21–1.39 ms in reverse. Allocation fell from 866,359 to 459,353
+bytes/query. Preparing the outer string and its UTF-8 image accounted
+for 70.6% of the remaining allocation samples.
+
+The full supplemental matrix used the same 72 cases, SQL and plans
+in both server orders. Against a fresh build of the preceding commit,
+3× CPU medians rose from 49 to 62 of 72 and 2× medians from 18 to 19.
+Of 432 pairs, 3× CPU passes rose from 302 to 364 and 2× passes from
+112 to 126. All 432 RSS growth pairs stayed under 2×. Candidate
+absolute peaks for C / Lisp were 28.89 / 170.66 MiB and maximum
+growth from ready was 14.91 / 15.05 MiB. Suite v1 remains unchanged.
+
+Varchar medians rose from 11 to 21 of 24. Churn (3.40×) and distinct
+keys (3.66×) still missed alongside variable-length text. Direct UUID
+cycles and shuffle fell to 2.73× and 2.68×. Four UUID hash builds
+remained above 3×. Bigint stride passed 6/6 at 2.80× on median.
+The parameterized integer control moved from 2.30× to 3.19×.
+Its candidate samples ranged from 0.80 to 2.50 ms. In alternating
+comparisons it used 1.5% less CPU.
+
+The archive `../pg-ha-artifacts/pg-join-equality.JN36ko` retains an
+incomplete forward run. A Lisp server exited on startup before the
+first wide query. Fixture cleanup removed its log, leaving the cause
+unknown. Restarting that arm on the same cores completed the shard.
+Verification covered all 40 runs, 2,304 samples, 288 plans and the
+264 separate alternating comparisons.
+
+The frozen P05 subset passed all 15 CPU medians and 44/45 CPU pairs
+at 3×. All 45 growth pairs passed 2×. One int8 residual sample cost 3.11× C.
+The strict build, portal lifecycle, C differential joins, 13 P05/P06
+diagnostics, 2,517 Rove groups including cl-spec and 1,177 legacy
+checks passed.
+
 ### Reusing UTF-8 across indexed join probes
 
 The server profile for repeated Greek keys showed both heap decoding

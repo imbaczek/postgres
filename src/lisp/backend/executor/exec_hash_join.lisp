@@ -52,6 +52,20 @@ use strings. Equal values within each family therefore share an SXHASH."
         for type across types
         always (hash-join-key-equal-p (aref left left-slot) (aref right right-slot) type)))
 
+(defun bind-joined-column-equality (qual)
+  "Bind an ON test over a single joined row using the same NULL and
+type rules as a hash collision recheck. The integer predicate binder
+cannot certify borrowed strings or UUIDs. Require bare columns because
+planner-visible identity calls still need ordinary expression evaluation."
+  (multiple-value-bind (left right equality-p) (equality-column-references qual)
+    (when (and equality-p (eq left (third qual)) (eq right (fourth qual))
+               (eq (expr-type qual) :bool))
+      (let ((type (common-hash-join-key-type (expr-type left) (expr-type right)))
+            (a (1- (second left))) (b (1- (second right))))
+        (when type
+          (lambda (row)
+            (hash-join-key-equal-p (aref row a) (aref row b) type)))))))
+
 (defun bind-hash-join-key-test (left-slots right-slots types)
   "Resolve a single key once instead of walking three vectors per candidate."
   (if (= (length types) 1)

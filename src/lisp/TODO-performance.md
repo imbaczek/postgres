@@ -1461,6 +1461,15 @@ reproduce and compare results.
     ASCII probes (3.75×) and churn (3.018×). Profile the remaining
     allocations across repeated keys and the cost of random page
     acquisition on distinct probes separately.
+    [Borrowing rows for column equality](BENCHMARKING-probes.md#borrowing-rows-for-column-equality)
+    moved 49 to 62 of 72 CPU medians under 3× in a fresh paired run.
+    Eight of nine multibyte cases and 21 of 24 varchar cases passed.
+    Ten misses remain. Profile the four resident UUID hash builds
+    (pairs, prefix, burst and churn) together. Keep the four UUID
+    indexed loops as controls. The other six misses were UUID late,
+    smallint cycles, parameterized index, and variable-length, distinct
+    and churn varchar. Check variable-width scratch allocation and
+    random page costs independently.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view
