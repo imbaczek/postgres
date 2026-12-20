@@ -4156,6 +4156,55 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Reusing readers across window partitions
+
+PostgreSQL resets window read positions in
+[begin_partition](../backend/executor/nodeWindowAgg.c). For LEAD and
+LAG with RESPECT NULLS over a resident integer sort, the
+[window executor](backend/executor/exec_cursor_window.lisp) can keep
+the bound arguments and readers across partitions. Shift the view to
+the next group, update its row count and rewind the output reader.
+Every nonlocal lookup already seeks to a partition-local ordinal.
+IGNORE NULLS, aggregates and RANGE offsets keep fresh partition state.
+
+On the existing 1,000-row fixture at 64 kB, the 334-partition LEAD
+query went from 334 replay views, 668 readers and 1,002 argument
+bindings to one view, two readers and three bindings. The 101-partition
+LAG query went from 202 readers to two. Mixed LAG, LEAD and SUM
+kept 40 readers. All 16 Lisp plans matched `bc9665bc8a4` and every
+result matched C.
+
+On CPU 9 alternate six paired blocks of ten executions, then reverse
+server startup and alternate eight blocks of 24. Between runs we
+localized the callback that shifts the view and expanded the Rove
+fixture to cross the packing threshold. The new fixture uses six
+argument bindings across all 334 partitions.
+
+| 64 kB case | CPU wins | CPU change, first / reversed | Allocation change, first / reversed | Fresh CPU median vs C, before → after |
+|---|---:|---:|---:|---:|
+| 334 partitions | 14/14 | −25.38% / −19.70% | −51.08% / −51.36% | 3.04× → 2.47× |
+| 101 partitions | 12/14 | −6.34% / −6.54% | −22.50% / −22.53% | 2.86× → 2.28× |
+
+Elapsed time fell 8.27% and 5.22% on the 334-partition case.
+The two smaller groups of two and ten partitions split 14/28 CPU
+pairs. The twelve controls outside the new path changed −0.78%
+and +2.36% CPU, with only 23/96 wins in reverse order. Allocation
+changed +0.01% in both. Bigint and varchar history LAG ran 4–6%
+slower in both orders despite using the separate history iterator.
+Keep those controls in future checks.
+
+Three fresh server pairs per build raised passing CPU medians from
+11 to 12 of 12 at 3× and from zero to two at 2×. Individual CPU
+pairs went from 33 to 35 of 36 at 3× and three to ten at 2×.
+Nullable LEAD missed once at 3.32× with a 2.53× median. Neither
+build recorded timed Lisp GC CPU in these fresh comparisons. All
+36 RSS growth pairs passed 2× on both. Absolute Lisp / C peak KiB
+went from 161,104 / 20,188 to 161,568 / 20,220. Maximum growth
+went from 2,232 / 5,924 to 1,396 / 5,828 KiB.
+
+The supplemental archive is `../pg-ha-artifacts/pg-window-partitions.lOwNPX`.
+All 11 P02/P06 diagnostic jobs passed. Suite v1 is unchanged.
+
 ## Partition slices over resident window sorts
 
 PostgreSQL's [spool_tuples](../backend/executor/nodeWindowAgg.c)

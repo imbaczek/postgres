@@ -262,24 +262,31 @@ are contiguous even when the remaining order key is descending."
 (defun adopt-window-sort-index (source cursor key-count)
   "Hand each partition a sealed slice with local, zero-based bookmarks.
 Closing the sequential iterator leaves the immutable run with CURSOR.
-The first row pulled during sort setup is included at ordinal zero."
+The third value can slide the view if all readers will be repositioned."
   (let ((index (car cursor))
         (start (cdr cursor))
         (envelope nil))
     (when (zerop start) (close-sql-iterator source))
-    (multiple-value-bind (end key) (window-sort-partition-bounds index start key-count)
-      (setf (cdr cursor) end)
-      (when (= end (length (compact-sort-index-indices index)))
-        (setf (car cursor) nil))
-      (values
-       (make-indexed-replay-view
-        (- end start)
-        (lambda (ordinal scratch)
-          (let ((item (compact-sort-index-item index (+ start ordinal)
-                                               (if scratch (car scratch) envelope) scratch)))
-            (if scratch (setf (car scratch) item) (setf envelope item))
-            (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
-       key))))
+    (labels ((bounds ()
+               (setf start (cdr cursor))
+               (multiple-value-bind (end key) (window-sort-partition-bounds index start key-count)
+                 (setf (cdr cursor) end)
+                 (when (= end (length (compact-sort-index-indices index)))
+                   (setf (car cursor) nil))
+                 (values (- end start) key)))
+             (fetch (ordinal scratch)
+               (let ((item (compact-sort-index-item index (+ start ordinal)
+                                                    (if scratch (car scratch) envelope) scratch)))
+                 (if scratch (setf (car scratch) item) (setf envelope item))
+                 (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
+      (multiple-value-bind (count key) (bounds)
+        (let ((store (make-indexed-replay-view count #'fetch)))
+          (values store key
+                  (when (car cursor)
+                    (lambda ()
+                      (when (car cursor)
+                        (setf (query-row-spool-count (query-replay-store-spool store)) (bounds))
+                        t)))))))))
 
 (defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p sorted-index)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
@@ -601,6 +608,25 @@ and its error timing."
   (or (not (query-replay-store-fetch-entry store))
       (some (lambda (function) (not (member (getf function :kind) '(:lead :lag)))) functions)))
 
+(defun make-window-frame-output (store advance functions offset-p moving-head-p)
+  "Reuse the output and lookup readers only for stateless relative calls.
+Every nonlocal lookup seeks explicitly. Rewind output when sliding the
+sealed view. IGNORE NULLS caches, frame seekers and aggregate transitions
+depend on the previous partition and require fresh readers."
+  (if (and advance (not offset-p)
+           (every (lambda (function)
+                    (and (member (getf function :kind) '(:lead :lag))
+                         (not (eq (getf function :null-treatment) :ignore))))
+                  functions))
+      (multiple-value-bind (reader seek)
+          (make-window-partition-reader store :mode :output :bookmark-p t)
+        (let ((start (funcall seek)))
+          (values reader nil (lambda ()
+                               (when (funcall advance)
+                                 (funcall seek start)
+                                 t)))))
+      (make-window-partition-reader store :mode :output :bookmark-p (and moving-head-p (not offset-p)))))
+
 (defun make-window-buffered-frame-iterator (source stage aggregates sorted-index)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
@@ -621,7 +647,7 @@ and its error timing."
                         (window-relative-lookback (remove-if #'window-frame-function-p functions))))
          (next-partition (make-window-frame-partition-reader source stage row-value-p sorted-index))
          (first-position (cons 0 nil))
-         (initialized-p nil) (start nil) (end nil)
+         (advance nil) (initialized-p nil) (start nil) (end nil)
          (store nil) (output nil) (output-bookmark nil) (partition-key nil)
          (position 0) (peer-key nil) (peer-head nil)
          (head nil) (tail nil) (peer-end nil) (projectors nil) (close-projectors nil)
@@ -629,35 +655,36 @@ and its error timing."
          (prior-head nil) (prior-tail nil) (cached-results nil) (cached-origins nil))
     (labels ((close-partition ()
                (let ((old-store store) (close-frame close-aggregate) (close-values close-projectors))
-                 (setf store nil output nil output-bookmark nil head nil tail nil peer-end nil
+                 (setf advance nil store nil output nil output-bookmark nil head nil tail nil peer-end nil
                        projectors nil close-projectors nil aggregate nil close-aggregate nil
                        peer-key nil peer-head nil prior-head nil prior-tail nil
                        cached-results nil cached-origins nil)
                  (close-window-partition-resources old-store close-frame close-values)))
              (open-partition ()
-               (sb-sys:without-interrupts
-                 (multiple-value-setq (store partition-key)
-                   (sb-sys:allow-with-interrupts (funcall next-partition))))
-               (when store
-                 (multiple-value-setq (output output-bookmark)
-                   (make-window-partition-reader store :mode :output :bookmark-p (and moving-head-p (not offset-p))))
-                 (setf position 0
-                       peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order
-                                           (window-needs-peer-reader-p store functions))
-                                  (make-window-peer-end-seeker store)))
-                 (when offset-p
-                   (setf head (when moving-head-p
-                                (make-window-range-bound-seeker store start key-slot (cdar order) t))
-                         tail (when (consp (second frame))
-                                (make-window-range-bound-seeker store end key-slot (cdar order) nil))))
-                 (multiple-value-setq (projectors close-projectors)
-                   (make-window-row-projectors store functions order peer-end #'frame-head #'frame-tail
-                                               (make-window-frame-tail-test rows-p whole-tail-p
-                                                                            (when tail #'frame-tail))))
-                 (when aggregates
-                   (multiple-value-setq (aggregate close-aggregate)
-                     (make-window-frame-aggregator store aggregates moving-head-p)))
-                 t))
+               (let (slide)
+                 (sb-sys:without-interrupts
+                   (multiple-value-setq (store partition-key slide)
+                     (sb-sys:allow-with-interrupts (funcall next-partition))))
+                 (when store
+                   (multiple-value-setq (output output-bookmark advance)
+                     (make-window-frame-output store slide functions offset-p moving-head-p))
+                   (setf position 0
+                         peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order
+                                             (window-needs-peer-reader-p store functions))
+                                    (make-window-peer-end-seeker store)))
+                   (when offset-p
+                     (setf head (when moving-head-p
+                                  (make-window-range-bound-seeker store start key-slot (cdar order) t))
+                           tail (when (consp (second frame))
+                                  (make-window-range-bound-seeker store end key-slot (cdar order) nil))))
+                   (multiple-value-setq (projectors close-projectors)
+                     (make-window-row-projectors store functions order peer-end #'frame-head #'frame-tail
+                                                 (make-window-frame-tail-test rows-p whole-tail-p
+                                                                              (when tail #'frame-tail))))
+                   (when aggregates
+                     (multiple-value-setq (aggregate close-aggregate)
+                       (make-window-frame-aggregator store aggregates moving-head-p)))
+                   t)))
              (frame-head (key bookmark)
                (cond (head (funcall head (aref key key-slot)))
                      ((not moving-head-p) first-position)
@@ -717,7 +744,7 @@ and its error timing."
              (multiple-value-bind (item present origins toast presence) (sql-iterator-next output)
                (declare (ignore toast))
                (when present (return (project item origins presence bookmark)))))
-           (close-partition)))
+           (if (and advance (funcall advance)) (setf position 0) (close-partition))))
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 

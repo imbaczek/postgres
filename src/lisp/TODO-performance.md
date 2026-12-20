@@ -577,8 +577,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The original controls passed 18/18 CPU pairs and dynamic offsets
   passed 6/6 in the follow-up. Separate partition checks improved from
   3/12 to 10/12. All 36 RSS growth pairs passed 2×.
-- [ ] Investigate per-partition setup costs if profiles show a shared
-  bottleneck. The 334-partition check still measured 3.29× C CPU.
+- [x] [Reuse readers across window partitions](BENCHMARKING-joins.md#reusing-readers-across-window-partitions).
+  The 334-partition check now constructs two readers instead of 668.
+  CPU medians reached 2.47× for 334 partitions and 2.28× for 101.
+  All 12 medians and 35/36 pairs met 3× CPU. All 36 RSS growth pairs
+  passed 2×. Keep nullable LEAD and the two history LAG controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need computed offsets,

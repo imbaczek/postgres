@@ -305,6 +305,21 @@
                   ("SELECT count(*) OVER (),row_number() OVER () FROM (SELECT count(*) FROM (SELECT 1 WHERE false) q) d" ((1 1)))))
       (rove:ok (equal (second case) (subquery-test-rows (first case))) (first case))))
 
+(rove:deftest relative-window-readers-stay-within-each-partition
+    ;; Cross the packing threshold but keep the integer run resident.
+    (let ((*query-work-memory-bytes* 65536))
+      (rove:ok
+       (equal (loop for x from 1 to 1000
+                    for target = (+ x (mod x 3))
+                    collect (list x
+                                  (if (and (<= target 1000) (= (floor x 3) (floor target 3))) target (- x))
+                                  (if (or (= x 1) (zerop (mod x 3))) (- x) (1- x))))
+              (subquery-test-rows
+               "SELECT x,lead(x,x%3,-x) OVER w,lag(x,1,-x) OVER w
+                FROM generate_series(1,1000) AS g(x)
+                WINDOW w AS (PARTITION BY x/3 ORDER BY x)
+                ORDER BY x")))))
+
 (rove:deftest window-invalid-contexts
     (dolist (sql '("SELECT 1 WHERE row_number() OVER ()=1"
                    "SELECT sum(row_number() OVER ())"
