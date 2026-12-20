@@ -1,6 +1,50 @@
 ;;;; spill-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(cl-spec:defproperty ordered-projection-stable-prefix
+    ((size (range integer 16 41)) (pivot (range integer 1 40)))
+  (:about collect-ordered-projections)
+  (:trials (:normal 16))
+  (let ((*backend* nil)
+        (*datum-origin-capture* nil)
+        (*query-temp-directory* (uiop:temporary-directory)))
+    (flet ((check-mode (descending mode)
+             (with-query-temp-files ()
+                                    (let* ((*statement-resource-usage* (make-statement-resource-usage))
+                                           (position 0)
+                                           (stop (1+ (mod pivot (1- size))))
+                                           (source (vector nil))
+                                           (order (list (cons '(:col 1 :type :int4) descending)))
+                                           (keys (loop for i below size
+                                                       for value = (cond ((and (eq mode :inversion) (= i stop)) -1)
+                                                                         ((= i (1- size)) +null+)
+                                                                         (t (floor i 2)))
+                                                       collect value))
+                                           (keys (if descending (reverse keys) keys))
+                                           (input (make-sql-iterator
+                                                   (lambda ()
+                                                     (when (< position size)
+                                                       (setf (svref source 0) (nth position keys))
+                                                       (let ((projection (vector position)))
+                                                         (incf position)
+                                                         (values (cons projection source) t))))))
+                                           (reader (make-select-sort-iterator input order :projected-only-p t
+                                                                                          :memory-limit (if (eq mode :budget) 512 65536)))
+                                           (rows (unwind-protect
+                                                      (loop for row = (sql-iterator-next reader) while row collect (car row))
+                                                   (close-sql-iterator reader))))
+                                      (and (eq (eq mode :budget) (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
+                                           (equal (mapcar (lambda (row) (svref row 0)) rows)
+                                                  (stable-sort (loop for i below size collect i)
+                                                               (lambda (a b) (minusp (order-key-compare a b descending)))
+                                                               :key (lambda (i) (nth i keys)))))))))
+      (loop for descending in '(nil t)
+            always (loop for mode in '(:ordered :inversion :budget)
+                         always (check-mode descending mode))))))
+
+(rove:deftest ordered-projection-handles-reused-source
+    (unit-check-property 'ordered-projection-stable-prefix))
+
 (rove:deftest metadata-sort-reuses-projected-keys-across-runs
     (let ((*backend* nil)
           (*query-temp-directory* (uiop:temporary-directory))

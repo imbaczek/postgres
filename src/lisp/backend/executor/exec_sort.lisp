@@ -1155,6 +1155,51 @@ On fallback, transfer the prefix in arrival order without reevaluating it."
       (unless (eq :stop (map-sql-iterator input #'offer))
         (values (nreverse entries) t)))))
 
+(defun collect-ordered-projections (input order memory-limit buffer)
+  "Keep only the evaluated key and projection while the input stays ordered.
+As for ordered windows, reserve seven eighths of work_mem for fallback.
+Replay the prefix into BUFFER on rejection and return its row count so
+subsequent ties retain their original positions. Only a single forward
+reader may borrow the reusable sort item."
+  (let* ((expression (caar order))
+         (keys (unless (projected-sort-keys-p order) (vector nil)))
+         (item (make-query-sort-item 0 keys nil))
+         (budget (floor memory-limit 8))
+         (entries nil)
+         (sequence 0))
+    (labels ((fill-item (key projection)
+               (when keys (setf (aref keys 0) key))
+               (setf (query-sort-item-row item) projection))
+             (offer (row)
+               (let ((key (select-order-value expression row))
+                     (projection (if (consp row) (car row) row)))
+                 (fill-item key projection)
+                 (let ((previous (caar entries)))
+                   (push (cons key projection) entries)
+                   (when (or (minusp (decf budget (projected-sort-item-charge item)))
+                             (not (or (integerp key) (eq key +null+)))
+                             (and (cdr entries)
+                                  (minusp (order-key-compare key previous (cdar order) expression))))
+                     (loop for (saved . projected) in (nreverse entries)
+                           do (check-for-interrupts)
+                              (let ((record (make-query-sort-item sequence (when keys (vector saved)) projected)))
+                                (offer-query-sort-run-item buffer record (projected-sort-item-charge record))
+                                (incf sequence)))
+                     (return-from offer :stop))))
+               nil)
+             (pull ()
+               (when entries
+                 (let ((entry (pop entries)))
+                   (fill-item (car entry) (cdr entry)))
+                 (setf (query-sort-item-sequence item) sequence)
+                 (incf sequence)
+                 (values item t))))
+      (if (eq :stop (map-sql-iterator input #'offer))
+          (values nil sequence)
+          (progn
+            (setf entries (nreverse entries))
+            (make-sql-iterator #'pull))))))
+
 (defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p source indexed-window-p)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
@@ -1239,6 +1284,14 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                nil))
       (unwind-protect
            (progn
+             (when (and (eq reuse-envelope-p :projection) projected-only-p
+                        (not (or limit source scratch arena *datum-origin-capture*))
+                        single-order-key (member (first single-order-key) '(:col :sort-output))
+                        (member (expr-type single-order-key) '(:int2 :int4 :int8)))
+               (multiple-value-bind (reader count)
+                   (collect-ordered-projections input order memory-limit buffer)
+                 (when reader (return-from prepare-select-sort (values reader :in-memory)))
+                 (setf sequence count)))
              (when (and indexed-window-p (eq reuse-envelope-p :window) projected-keys-p
                         (not (or limit source arena projected-only-p *datum-origin-capture*)))
                (multiple-value-bind (entries complete-p)

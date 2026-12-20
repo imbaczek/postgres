@@ -741,6 +741,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation about 30% for both widths and CPU by 13.91%
   and 12.57%. Fresh medians remain at 3.905× and 4.182×. Keep the
   full sequence as a control since GC moved to decimal multiplication.
+  [Already ordered projections](BENCHMARKING-joins.md#already-ordered-projections)
+  reduced allocation in all 100 ordered pairs. Fresh float4 and float8
+  medians remain above target at 3.657× and 3.246×. Keep DESC as a
+  fallback control since it lost five observations at 3×.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

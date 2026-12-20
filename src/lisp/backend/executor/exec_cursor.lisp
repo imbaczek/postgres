@@ -3311,6 +3311,18 @@ The ordered scan may stop as soon as the preserved input runs out."
                        (expr-collation expression) nil)
                       options)))
 
+(defun make-unordered-distinct-on-reader (hash-input)
+  "Wrap hash winners as sort items when DISTINCT ON needs no further ordering."
+  (make-sql-iterator
+   (lambda ()
+     (multiple-value-bind (row present origins context presence)
+         (sql-iterator-next hash-input)
+       (declare (ignore context))
+       (when present
+         (values (make-query-sort-item-with-metadata
+                  0 #() row (datum-origins-for-spill origins) presence)
+                 t))))))
+
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch source raw-projection-p
                                                 memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node window-p resident-index-consumer)
   "Prepare the sort on the first pull and return one sorted row per call.
@@ -3346,23 +3358,19 @@ owner, the iterator creates one and closes it after the reader and input."
              (when hash-p
                (setf hash-input (make-distinct-on-hash-input input input-order distinct-node)))
              (if (and hash-p (null order))
-                 (setf reader
-                       (make-sql-iterator
-                        (lambda ()
-                          (multiple-value-bind (row present origins context presence)
-                              (sql-iterator-next hash-input)
-                            (declare (ignore context))
-                            (when present
-                              (values (make-query-sort-item-with-metadata
-                                       0 #() row (datum-origins-for-spill origins) presence)
-                                      t))))))
+                 (setf reader (make-unordered-distinct-on-reader hash-input))
                  (multiple-value-bind (sorted method items index)
                      (call-with-query-sort-arena
                       (lambda (arena)
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator))
-                                             (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source resident-index-consumer)))
+                                             (unless (or distinct-node sorted-item-consumer)
+                                               (cond (window-p :window)
+                                                     ((and projected-only-p (not (or resident-items-consumer resident-index-consumer)))
+                                                      :projection)
+                                                     (t t)))
+                                             source resident-index-consumer)))
                    (setf reader sorted)
                    (when (and index resident-index-consumer)
                      (funcall resident-index-consumer index))

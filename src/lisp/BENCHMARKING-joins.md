@@ -2,6 +2,44 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Already ordered projections
+
+On `cf6bc05ecc2` the [six ordered expressions and four decimal controls](#exact-integer-casts-in-ordered-arithmetic)
+all sort on a single integer column. Following the adjacent comparisons in
+[tuplesort.c](../backend/utils/sort/tuplesort.c), the [executor](backend/executor/exec_sort.lisp)
+checks order while collecting projections. A single forward reader can
+reuse one sort record. An inversion or a charge above one eighth of
+work_mem sends the saved keys and projections to the ordinary sorter.
+
+Each alternating pair compares 18 executions per arm against the same
+C server. CPU includes GC. Changes are medians of paired differences.
+
+| Cases | CPU wins | CPU change | Allocation change | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|
+| Six ordered expressions | 51/60 | −6.34% | −22.62% | 22 → 30 | 1 → 1 |
+| Four decimal controls | 30/40 | −5.51% | −19.01% | 24 → 31 | 0 → 0 |
+| Six expressions with DESC fallback | 31/60 | −0.56% | +0.05% | 36 → 31 | 1 → 0 |
+
+Allocation fell in all 100 ordered pairs. DESC retained the same four
+passing medians. Its five lost observations were in reverse, integer
+and nullable division. The largest paired median slowdown was 3.91%
+on integer division. The ordered large decimal control still took 3.071×.
+
+Fresh processes on CPU 12 ran the same six expressions three times.
+Peak RSS and maximum growth above ready are in KiB.
+
+| Build | Float4 CPU | Float8 CPU | CPU ≤3× / ≤2× | RSS ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|---:|
+| Parent | 4.238× | 3.995× | 6 / 0 of 18 | 18/18 | 161,180 / 1,044 | 17,568 / 3,176 |
+| Candidate during rebuild | 3.434× | 3.846× | 11 / 0 of 18 | 12/18 | 341,568 / 87,744 | 17,720 / 3,300 |
+| Final with warm build cache | 3.657× | 3.246× | 11 / 2 of 18 | 18/18 | 161,316 / 948 | 17,812 / 3,364 |
+
+The first candidate process overlapped formatting and recompilation.
+Its peak was already 341,568 KiB before the first measurement and stayed
+there for all six queries. The final run used the same warm cache
+protocol as the parent. See supplemental archive `pg-sort-ordered.62kXVj`.
+Suite v1 is unchanged.
+
 ## Floating-point text in DataRow buffers
 
 On `063b26b8437`, [float output](backend/utils/adt/float.lisp) built
