@@ -2,6 +2,46 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 counting scan rows during scalar reduction
+
+The [scalar reducer](backend/executor/exec_cursor.lisp) can now account
+for an unfiltered sequential scan in EXPLAIN ANALYZE with TIMING OFF.
+Like [nodeAgg.c](../backend/executor/nodeAgg.c), it applies transitions
+to visible inputs in order. It counts the scan loop on the first pull,
+charges buffer events to both scan and ancestors during the page walk,
+then adds the visible count to Actual Rows, including SQL NULLs.
+Timed scans retain per-pull clocks. A separate filter needs the count
+before rejection and keeps the ordinary iterator.
+
+On CPU 6 alternate the parent functions from `0a608d33617` and the
+candidate in one server. Warm each arm and measure 12 queries over
+2,048 rows per batch. The query counts all rows and sums the ID.
+Percentages are medians of 12 paired changes per mode.
+
+| Mode | CPU wins | CPU | Elapsed | Allocation | Fresh CPU median / worst vs C |
+|---|---:|---:|---:|---:|---:|
+| Rows | 12/12 | −25.40% | −16.54% | −12.51% | 1.937× / 2.136× |
+| Counters | 12/12 | −21.76% | −11.66% | −6.86% | 1.694× / 2.073× |
+| Timing | 5/12 | +0.58% | −3.13% | +0.06% | 2.825× / 2.998× |
+| Plain | 7/12 | −5.93% | +1.85% | +0.03% | 2.146× / 2.395× |
+
+Only the plain control recorded GC CPU. Changes on both controls
+varied in sign across pairs. On CPU 8, repeat the two affected modes
+with nullable int2, int4 and int8 behind an integer prefix, varchar(127)
+payloads, and COUNT(*), SUM, COUNT(column), MAX and MIN. CPU fell in
+71/72 pairs (14.34–18.47% per case) and allocation in 72/72.
+
+On CPU 11 all 18 fresh CPU pairs across these four original P02 modes
+and the two P01 scan and aggregate controls met 3×. Six met 2×. All
+18 RSS growth pairs met 2×. Maximum absolute peak and growth above
+ready were 160,812 and 400 KiB for Lisp and 18,404 and 3,892 KiB for C.
+
+Thirty-six paired plans checked empty tables, nullable rows, deletes
+and rollback. After checkpoint, the scan and root reported the same
+44 or 45 clean hits or relation reads. Strict compilation, 2,538 Rove
+groups and 1,178 legacy checks passed. Scripts and raw evidence are in
+`../pg-ha-artifacts/pg-bind-profile.2rtSR1`. Suite v1 is unchanged.
+
 ## P01 reusing UPDATE successor storage
 
 Like [heap_modify_tuple](../backend/access/common/heaptuple.c),

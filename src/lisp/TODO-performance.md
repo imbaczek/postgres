@@ -76,6 +76,12 @@ fresh pairs at 2.12× median CPU. The supplemental single-session run
 passed 30/30 CPU medians and 89/90 pairs at 3×. Only the P02 rows-only
 scan missed once at 3.04×. All 90 RSS growth pairs met 2×.
 
+[Counting rows during scalar reduction](BENCHMARKING-diagnostics.md#p02-counting-scan-rows-during-scalar-reduction)
+reduced P02 rows-only and counters CPU by 25% and 22% in paired runs.
+Fresh medians reached 1.94× and 1.69× C. The four P02 scan modes and
+two P01 controls passed 18/18 CPU pairs at 3× and RSS growth at 2×.
+The timed scan still came close to the limit at 2.998× worst.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.

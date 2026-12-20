@@ -5278,7 +5278,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                   (incf matches (integer-join-frequency probe counts key)))
                 matches))))))))
 
-(defun reduce-scalar-heap (table snapshot read-value fallback descriptors)
+(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata)
   "Accumulate a count marker or apply ordered transitions in physical tuple order."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
         (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors)))
@@ -5292,17 +5292,27 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                accepted)))
       (declare (dynamic-extent #'reduce-page))
       (unwind-protect
-           (let ((count (map-heap-scan-pages table #'reduce-page)))
-             (if descriptors (aggregate-transition-results states descriptors) count))
+           (let ((usage (and metadata *statement-resource-usage*)))
+             (when metadata (incf (plan-node-metadata-actual-loops metadata)))
+             (let ((count (if usage
+                              (with-plan-resource-target (metadata usage)
+                                (map-heap-scan-pages table #'reduce-page))
+                              (map-heap-scan-pages table #'reduce-page))))
+               (when metadata (incf (plan-node-metadata-actual-row-count metadata) count))
+               (if descriptors (aggregate-transition-results states descriptors) count)))
         (close-aggregate-transition-states states)))))
 
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
   "Consume an admitted sequential scan directly. With no descriptors the
 caller accepts a single COUNT(*) marker, including through identity views."
   (let* ((filtered (eq (first child) :filter))
-         (scan (if filtered (third child) child)))
+         (scan (if filtered (third child) child))
+         ;; Timed scans need per-pull clocks. A filter also needs the number
+         ;; of rows before rejection, which the page reducer does not return.
+         (metadata (and (eq *query-plan-instrumentation-p* :rows) (not filtered)
+                        *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
     (when (and (or filtered descriptors) (eq (first scan) :seq-scan)
-               (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
+               (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))
       (let* ((column (integer-aggregate-column descriptors))
              (slot (and column (1- (second column))))
@@ -5323,7 +5333,7 @@ caller accepts a single COUNT(*) marker, including through identity views."
                  (when reader
                    ;; A suspended portal need not retain the last deformed row.
                    (values (reduce-scalar-heap table snapshot (shiftf reader nil)
-                                               (shiftf fallback nil) descriptors) t)))))))))))
+                                               (shiftf fallback nil) descriptors metadata) t)))))))))))
 
 (defun sort-merge-keys (keys uuid-p)
   "Verify monotonicity on the full input before skipping the general sort.
