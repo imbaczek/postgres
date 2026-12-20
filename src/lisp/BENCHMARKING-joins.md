@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Decimal division in moving averages
+
+On `6b492b3e94d` an allocation profile of the same 15 RANGE queries
+recorded 275 of 4,449 samples in single-digit bignum division and 274
+in generic multiplication. [Numeric division](backend/utils/adt/numeric.lisp)
+now carries the exact remainder through two decimal chunks for signed
+32-bit coefficients at shifts 10–18. This keeps both scaled dividends
+within 64-bit SBCL fixnums. The final coefficient can still be large.
+As in [div_var_int64](../backend/utils/adt/numeric.c), round once after
+the last digit. Weight selection and division share powers of ten through
+exponent 38. SQL scale selection is unchanged.
+
+On CPU 10 run three fresh server pairs at default work memory, three
+executions per query. All 45 results matched C. The int2 AVG CPU median
+went from 3.180× to 1.392×. Its three original samples incurred GC.
+All 45 RSS growth pairs met 2× in both runs. Memory below is in KiB.
+
+| Build | CPU ≤2× / ≤3× | Allocated MB per sequence | GC CPU total | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| Parent | 42 / 42 | 12.69 | 6.52 ms | 161,028 / 824 | 17,808 / 3,468 |
+| Candidate | 45 / 45 | 11.70 | 0 ms | 160,996 / 940 | 17,716 / 3,272 |
+
+Alternate six paired batches per query on the same Lisp server with C
+between arms. All 84 AVG batches allocated less, by a median 11.41%
+at 4 MiB and 9.39% at 64 KiB. All 30 CPU medians met 3× in both arms.
+Across the 15 queries, 4 MiB CPU pairs held at 89/90 within 3× and
+fell from 87 to 85 within 2×. At 64 KiB they fell from 88 to 87
+within 3× and rose from 49 to 50 within 2×. The candidate missed on
+int8 AVG and conditional SUM with GC, and COUNT at 3.017× without GC.
+
+The sustained test alternated 12 pairs of ten complete sequences at
+4 MiB on CPU 8. Allocation fell in every pair, by 7.91% at the median.
+Total GC CPU fell from 27.96 to 23.12 ms. CPU and elapsed time were
+flat (−0.38% and −0.23%). Both arms passed 12/12 at 2×. Treat the
+fresh result as evidence of lower allocation with variable GC timing.
+
+Independent ordered numeric divisions on CPU 12 used ten pairs of 18
+executions each for signed, fractional, large and scaled inputs.
+Splitting alone cost 1.99% CPU and reduced 3× passes from 18 to 12
+of 40. With shared powers the paired median change was −0.73% and
+passes went from 13 to 14 of 40. In this second comparison only the
+scaled case met 3× at the median in either arm. Large inputs reached
+3.392× and 3.494×. The holdouts remain open. See supplemental archive
+`pg-window-entries.iGnKgV`. Suite v1 is unchanged.
+
 ## Already ordered window inputs
 
 On `4ca4466dbf4`, sort records accounted for 1,087 of 5,631 allocation

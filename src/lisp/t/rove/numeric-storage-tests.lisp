@@ -14,6 +14,16 @@
 
 (rove:deftest numeric-quotient-rounding-and-weight-limits
     (unit-check-property 'numeric-scaled-quotient-matches-rational)
+  ;; Division at each chunk boundary, including exact halves, either
+  ;; sign of the divisor, and coefficients just outside the fast path.
+  (loop for shift from 9 to 19
+        for half-divisor = (ash 1 (1+ shift))
+        do (dolist (a '(-2147483649 -2147483648 -1 0 1 2147483647 2147483648))
+             (dolist (b (list -77 77 half-divisor (- half-divisor) -2147483648 2147483647 2147483648))
+               (let ((scaled (/ (* a (expt 10 shift)) b)))
+                 (rove:ok (= (truncate scaled) (sql-numeric-scaled-quotient a b shift nil)))
+                 (rove:ok (= (* (signum scaled) (floor (+ (abs scaled) 1/2)))
+                             (sql-numeric-scaled-quotient a b shift t)))))))
   (dolist (a '(-1 1 -5 5))
     (dolist (b '(-2 2))
       (rove:ok (= (sql-numeric-scaled-quotient a b 0 t)

@@ -97,6 +97,14 @@ Finite values become SQL decimals; NaN and infinities pass through unchanged."
 
 (defparameter +sql-numeric-whitespace+ (mapcar #'code-char '(9 10 11 12 13 32)))
 
+(defun sql-numeric-power-of-ten (scale)
+  "Reuse the common decimal factors in weight selection and division.
+EXPT recomputes them per operand and allocates for wide coefficients.
+Cache through 38 digits, enough to scale a pair of 64-bit magnitudes."
+  (let ((powers (load-time-value
+                 (coerce (loop for i from 0 to 38 collect (expt 10 i)) 'simple-vector) t)))
+    (if (typep scale '(integer 0 38)) (svref powers scale) (expt 10 scale))))
+
 (defun sql-numeric-digit-count (coefficient)
   "Count decimal digits without rendering the coefficient.
 Use a lower bound for log10(2) and correct at exact powers of ten.
@@ -104,7 +112,7 @@ The comparison avoids floating-point rounding near a decimal boundary."
   (let ((magnitude (abs coefficient)))
     (if (< magnitude 10) 1
         (loop for digits from (1+ (floor (* (1- (integer-length magnitude)) 301029995) 1000000000))
-              for limit = (expt 10 digits) then (* limit 10)
+              for limit = (sql-numeric-power-of-ten digits) then (* limit 10)
               when (< magnitude limit) return digits))))
 
 (defun check-sql-numeric-weight (coefficient scale)
@@ -201,14 +209,24 @@ A coefficient with at most three bits per available digit always fits."
 
 (defun sql-numeric-scaled-quotient (dividend divisor shift round-p)
   "Divide integer coefficients after shifting the decimal point by SHIFT.
-TRUNCATE gives the remainder for exact tie handling without constructing
-and reducing an intermediate rational. DIV drops the remainder."
-  (cond ((plusp shift) (setf dividend (* dividend (expt 10 shift))))
-        ((minusp shift) (setf divisor (* divisor (expt 10 (- shift))))))
-  (multiple-value-bind (quotient remainder) (truncate dividend divisor)
-    (if (and round-p (>= (* 2 (abs remainder)) (abs divisor)))
-        (if (eq (minusp dividend) (minusp divisor)) (1+ quotient) (1- quotient))
-        quotient)))
+For small coefficients and long fractional results, split the scale into
+two chunks of at most nine digits. Signed 32-bit operands keep both
+scaled dividends below 2^61 in magnitude. Scaling the whole dividend first can
+allocate a bignum even when the result fits in a fixnum. Carry the exact
+remainder between chunks and round only once, including ties away from zero."
+  (flet ((divide (n d)
+           (multiple-value-bind (q r) (truncate n d)
+             (if (and round-p (>= (* 2 (abs r)) (abs d)))
+                 (if (eq (minusp n) (minusp d)) (1+ q) (1- q))
+                 q))))
+    (cond ((and (<= 10 shift 18)
+                (typep dividend '(signed-byte 32)) (typep divisor '(signed-byte 32)))
+           (multiple-value-bind (high remainder) (truncate (* dividend 1000000000) divisor)
+             (let ((factor (sql-numeric-power-of-ten (- shift 9))))
+               (+ (* high factor) (divide (* remainder factor) divisor)))))
+          ((plusp shift) (divide (* dividend (sql-numeric-power-of-ten shift)) divisor))
+          ((minusp shift) (divide dividend (* divisor (sql-numeric-power-of-ten (- shift)))))
+          (t (divide dividend divisor)))))
 
 (defun sql-numeric-rounded-coefficient (value scale)
   "Round at the requested decimal scale, with ties away from zero."
@@ -237,8 +255,8 @@ and reducing an intermediate rational. DIV drops the remainder."
                (weight (floor (- digits scale 1) 4))
                (shift (+ scale (* 4 weight))))
           (values weight (if (minusp shift)
-                             (* coefficient (expt 10 (- shift)))
-                             (floor coefficient (expt 10 shift))))))))
+                             (* coefficient (sql-numeric-power-of-ten (- shift)))
+                             (floor coefficient (sql-numeric-power-of-ten shift))))))))
 
 (defun sql-numeric-special-arithmetic (operator left right)
   "Evaluate a binary numeric operation when at least one argument is special."
