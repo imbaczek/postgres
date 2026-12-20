@@ -103,6 +103,32 @@
           (let ((row (vector value)))
             (rove:ok (eq (funcall qualification row) (eval-in-expression expression row))))))))
 
+(rove:deftest update-batch-reuses-only-successor-storage
+    (with-joined-dml-test-catalog
+        (let* ((table (gethash "dst" (database-tables database)))
+               (columns (pg-class-columns table))
+               (prepared (prepare-dml-subqueries
+                          (first (parse-statements "UPDATE dst SET id=v+1, v=id"))))
+               (sets (getf prepared :sets))
+               (workspace (make-inline-update-workspace columns 3)))
+          (flet ((batch (a b)
+                   (prepare-inline-update-rows table (list (make-htup :values a) (make-htup :values b))
+                                               sets 3 workspace)))
+            (let* ((old (vector 1 4))
+                   (rows (batch old #(2 5)))
+                   (values (first (first rows)))
+                   (bytes (second (first rows))))
+              (rove:ok (equalp (mapcar #'first rows) '(#(5 1) #(6 2))))
+              (rove:ok (equalp bytes (form-heap-tuple #(5 1) columns 3 0 0 0 0)))
+              (rove:ok (null (batch old #(2 2147483647))))
+              (rove:ok (equalp old #(1 4)))
+              (let ((next (batch #(9 2) #(7 3))))
+                (rove:ok (eq (first rows) (first next)))
+                (rove:ok (eq values (first (first next))))
+                (rove:ok (eq bytes (second (first next))))
+                (rove:ok (equalp values #(3 9)))
+                (rove:ok (equalp bytes (form-heap-tuple #(3 9) columns 3 0 0 0 0)))))))))
+
 (rove:deftest delete-batches-with-nonthrowing-integer-qualifications
     (with-joined-dml-test-catalog
         (flet ((batchable-p (sql)

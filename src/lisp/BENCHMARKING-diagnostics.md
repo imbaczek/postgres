@@ -2,6 +2,59 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 reusing UPDATE successor storage
+
+Like [heap_modify_tuple](../backend/access/common/heaptuple.c),
+[UPDATE](backend/executor/exec_subplan_dml.lisp) evaluates assignments
+against the original row and forms a separate successor. For inline
+page batches, the INSERT heap writer now shares layout and text
+scratch across pages. Each of up to 64 slots owns its successor values
+and tuple bytes until index preparation and heap publication finish.
+This path needs no arrays for compressed or external origins. A rejected
+batch replays the original candidates. A single-key probe keeps its
+ordinary private row.
+
+Repeat the [key move comparison](#p01-filtering-update-before-decoding-payloads)
+on CPU 8 against `7b2774b2109`. Alternate the three affected functions
+in the same server with C between arms. Omit one warmup, retain GC,
+and verify all 2,048 rows. Changes are medians of paired percentages.
+
+| varchar(127) workload | CPU | Allocation | Median CPU vs C before → after | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|
+| Move int2 | −5.85% | −26.88% | 2.916× → 2.841× | 5 → 7 of 8 |
+| Move int4 | −1.05% | −26.72% | 2.821× → 2.767× | 5 → 6 of 8 |
+| Move int8 | −0.43% | −26.14% | 2.757× → 2.801× | 6 → 8 of 8 |
+| Retain int2 | +1.40% | −16.35% | 2.548× → 2.583× | 8 → 6 of 8 |
+| Retain int4 | −0.11% | −16.47% | 2.726× → 2.715× | 6 → 6 of 8 |
+| Retain int8 | −0.49% | −16.78% | 2.242× → 2.224× | 8 → 7 of 8 |
+
+Allocation fell in 46/48 pairs. CPU passed 40/48 at 3× against
+38/48 previously. Four retained-key candidate samples recorded GC
+CPU, including sample 2 for each width. None did on the parent.
+Updating all rows increased CPU 10.30% in eight pairs and 1.61%
+in 16 more with the starting order reversed on CPU 14. Across those
+24 dense pairs allocation fell 18.41%, CPU rose 1.75% and 3× passes
+fell from 18 to 17. The consistent benefit is lower allocation.
+
+Across CPUs 6, 8 and 12, the original bulk UPDATE allocated less in
+24/24 pairs with median changes of −12.80% allocation and −3.71% CPU.
+Four-client mixed CPU went up 6.63% on CPU 6 and down 1.96% and
+3.28% on the other two, for +0.35% across 24 pairs. Tracing found 192
+single-key calls and no workspace creation in that workload.
+
+Use fresh servers for RSS. Key moves reached 2.124×, 2.505× and
+2.249× C median CPU with one int4 miss at 3.890×. Bulk UPDATE and
+serial controls passed 12/12. Mixed serial, pipeline and batch passed
+8/9 with one pipeline miss at 3.038×. Overall 28/30 CPU pairs met 3×
+and 30/30 RSS growth pairs met 2×. Absolute peaks and maximum growth
+were 160,852 and 468 KiB on Lisp and 19,676 and 5,176 KiB on C.
+
+Strict compilation, 2,538 Rove groups, 1,178 legacy checks, portal
+snapshots, concurrent UPDATE, command completion and mixed recovery
+passed. The C differential also checked NULL and long text rows,
+rollback, duplicate rejection and a forced restart. Evidence is in
+`../pg-ha-artifacts/pg-update-encode.5Ym4sa`. Suite v1 is unchanged.
+
 ## P01 COPY frame batching and borrowed text
 
 The allocation profile on `6c25d745937` attributed 377 of 415 samples

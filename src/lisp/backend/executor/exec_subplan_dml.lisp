@@ -1121,14 +1121,15 @@ and run before the destination coercion."
                  (eval-subquery-assignment
                   (analyze-subquery-assignment (list :const value :type :int8 :typmod -1) column) #()))))))
 
-(defun subquery-update-values (table sets old &optional (environment old))
+(defun subquery-update-values (table sets old &optional (environment old) inline-destination)
   "Evaluate typed assignments against one old row, preserving compatible datum origins.
-Assignment evaluation already coerces to the destination typmod and checks origin bytes."
+Assignment evaluation already coerces to the destination typmod and checks origin bytes.
+INLINE-DESTINATION is a private row for origin-free integer batch assignments."
   (let* ((*multi-assignment-row-results* nil)
          (columns (pg-class-columns table))
-         (new (copy-seq old))
-         (compressed (make-array (length columns) :initial-element nil))
-         (descriptors (make-array (length columns) :initial-element nil)))
+         (new (if inline-destination (replace inline-destination old) (copy-seq old)))
+         (compressed (unless inline-destination (make-array (length columns) :initial-element nil)))
+         (descriptors (unless inline-destination (make-array (length columns) :initial-element nil))))
     ;; Correlated multi-output producers run in projection setup. Initplans
     ;; remain lazy so an uncorrelated source uses the statement cache.
     (dolist (subplan *correlated-set-subplans*)
@@ -1142,9 +1143,10 @@ Assignment evaluation already coerces to the destination typmod and checks origi
             (if (eq expression :default)
                 (values (coerce-dml-column-default column) nil nil)
                 (eval-dml-assignment-with-origin expression environment column))
-          (setf (aref new i) value
-                (aref compressed i) origin
-                (aref descriptors i) descriptor))))
+          (setf (aref new i) value)
+          (unless inline-destination
+            (setf (aref compressed i) origin
+                  (aref descriptors i) descriptor)))))
     (check-not-null new columns)
     (check-table-constraints table new)
     (values new compressed descriptors)))
@@ -1223,7 +1225,7 @@ Assignment evaluation already coerces to the destination typmod and checks origi
          values))
 
 (defun make-inline-insert-writer (columns xid cid layout)
-  "Share the heap batch writer between VALUES and INSERT SELECT.
+  "Share the heap batch writer across VALUES, INSERT SELECT and UPDATE.
 With no layout scratch, foreign key probes need private varlena payloads
 after publication. The batch writer only returns tuple bytes."
   (if layout
@@ -1772,6 +1774,7 @@ On success also return its last required zero-based column, or -1 for none."
                   (and (member (second form) '("=" "<>" "<" "<=" ">" ">=") :test #'equal)
                        (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
       (values (or (null where) (predicate-p where)) last-slot))))
+(defconstant +dml-page-batch-size+ 64)
 (defun map-dml-page-batches (prepared table scalar publish toast-demand &key decode-through inline-only-p)
   "Offer distinct TIDs from one target scan without a joined source.
 Replay a rejected group in its original expression environment. Return only
@@ -1807,7 +1810,7 @@ out of the pending group and preserves their origins through scalar execution."
                (flush)
                (funcall scalar candidate source environment modified-p))
              (let ((candidate-block (htup-block candidate)))
-               (when (or (= size 64) (not (eql block candidate-block)))
+               (when (or (= size +dml-page-batch-size+) (not (eql block candidate-block)))
                  (flush))
                (setf block candidate-block
                      presence *query-row-presence*)
@@ -2101,21 +2104,41 @@ Arithmetic and narrowing can still fail, requiring scalar replay in row order."
            (consp expression) (eq (first expression) :assignment)
            (safe-p (second expression))))))
 
-(defun prepare-inline-update-rows (table candidates sets xid)
+(defun make-inline-update-workspace (columns xid)
+  "Pair a statement's heap writer with its bounded successor slots."
+  (let* ((width (length columns))
+         (layout (cons (make-array width) (make-array width))))
+    (cons (make-inline-insert-writer columns xid (backend-command-id *backend*) layout)
+          (make-array +dml-page-batch-size+ :initial-element nil))))
+
+(defun prepare-inline-update-rows (table candidates sets xid &optional workspace)
   "Form inline successor rows before locking. External or compressed values
-require the scalar path to preserve their physical representation."
-  (let ((columns (pg-class-columns table))
+require the scalar path to preserve their physical representation.
+Each slot owns its values through index preparation and its tuple bytes
+until heap publication. Entries expire at the next use of WORKSPACE.
+Scalar replay always reads the original candidates."
+  (let ((write-row (car workspace))
+        (buffers (cdr workspace))
+        (columns (pg-class-columns table))
         (cid (backend-command-id *backend*))
         (*query-row-origins* nil))
     (handler-case
         (loop for tuple in candidates
-              collect
-              (let* ((values (subquery-update-values table sets (htup-values tuple)))
-                     (bytes (and (inline-insert-values-p values)
-                                 (form-heap-tuple values columns xid 0 cid 0 0 nil))))
-                (unless (and bytes (<= (length bytes) +toast-tuple-target+))
-                  (return-from prepare-inline-update-rows nil))
-                (list values bytes)))
+              for i from 0
+              for old = (htup-values tuple)
+              for row = (when buffers
+                          (or (svref buffers i)
+                              (setf (svref buffers i) (list (make-array (length columns)) nil))))
+              for values = (subquery-update-values table sets old old (first row))
+              for bytes = (when (inline-insert-values-p values)
+                            (if write-row
+                                (funcall write-row values (second row))
+                                (form-heap-tuple values columns xid 0 cid 0 0 nil)))
+              unless (and bytes (<= (length bytes) +toast-tuple-target+))
+                do (return nil)
+              collect (if row
+                          (progn (setf (second row) bytes) row)
+                          (list values bytes)))
       (pg-error (condition)
         (unless (batch-replayable-row-error-p condition) (error condition))
         nil))))
@@ -2199,13 +2222,14 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
         (let ((count (try-inline-unique-update table rel xid (first indexes) attnum value sets)))
           (when count (return-from stream-update-candidates count))))
       (if (and eligible (not attnum) (every #'literal-insert-batch-index-p indexes))
-          (let ((scratch (when indexes (make-buf-spill-read-cache :spill-only-p t))))
+          (let ((scratch (when indexes (make-buf-spill-read-cache :spill-only-p t)))
+                (workspace (make-inline-update-workspace (pg-class-columns table) xid)))
             (map-dml-page-batches
              prepared table scalar
              (lambda (block candidates)
                (declare (ignore block))
                (when (rest candidates)
-                 (let ((rows (prepare-inline-update-rows table candidates sets xid)))
+                 (let ((rows (prepare-inline-update-rows table candidates sets xid workspace)))
                    (when rows
                      (publish-indexed-insert-batch table rel xid indexes rows
                                                    :inline-toast-p t :branch-scratch scratch

@@ -488,6 +488,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation 18–23% on key moves and 12–13% on unchanged
   keys. Move medians reached 2.999×, 2.970× and 2.897× with 14/24
   pairs at 3×. Keep both paths as controls for shared write costs.
+  [Reusing successor storage](BENCHMARKING-diagnostics.md#p01-reusing-update-successor-storage)
+  reduced allocation 26–27% on moves and 16–17% on retained keys.
+  Move CPU passes rose from 16 to 21 of 24 while retained keys fell
+  from 22 to 19. Fresh moves passed 8/9 at 3× CPU and 9/9 at 2× RSS.
+  Keep the dense control, which allocated 18% less with 17/24 CPU
+  passes against 18/24 previously.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
