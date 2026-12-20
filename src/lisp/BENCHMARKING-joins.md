@@ -2,6 +2,59 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Floating-point arithmetic and exception modes
+
+On `30444364ff0`, reading and setting floating-point modes accounted
+for 60/349 CPU samples on the two [ordered float divisions](#already-ordered-projections).
+The [arithmetic evaluator](backend/utils/adt/float.lisp) can keep the
+current modes for bounded operands when the inexact flag is already
+set and its trap is disabled. Outside these bounds it retains the
+guarded operations and [PostgreSQL range checks](../include/utils/float.h).
+The mode functions accounted for 2/266 samples after the change.
+
+Use the same ten alternating pairs of 18 executions per arm and
+expression, with CPU including GC. Ratios are medians relative to C.
+Changes are medians of paired differences.
+
+| Division | Parent | Candidate | CPU wins | CPU change | Elapsed change |
+|---|---:|---:|---:|---:|---:|
+| Float4 ASC | 4.083× | 3.451× | 8/10 | −17.16% | −4.11% |
+| Float8 ASC | 4.188× | 3.541× | 10/10 | −14.29% | −2.45% |
+| Float4 DESC | 4.440× | 3.633× | 9/10 | −19.16% | −5.65% |
+| Float8 DESC | 4.373× | 3.805× | 10/10 | −14.84% | −1.28% |
+
+Across 40 affected pairs median CPU fell 15.35% with flat allocation.
+Each arm met 3× once, on different float4 pairs. The 120 integer and decimal controls
+do not call this evaluator. Their median CPU rose 0.75%, elapsed fell
+0.19% and allocation changed by less than 0.01%. Each group lost one
+3× observation, from 31 to 30 of 60 ASC, 32 to 31 of 60 DESC and 35 to
+34 of 40 decimal. The sole 2× observation on signed decimal was lost.
+
+Fresh processes ran all six ASC cases three times on CPU 12. Parent
+and initial candidate passed 8/18 CPU at 3×. Float4 gained one pass
+while decimal multiplication lost one. The final build passed 10/18
+with two more integer passes than the parent. Every build passed
+18/18 RSS growth at 2× and none met 2× CPU. Peak and maximum growth
+are in KiB.
+
+| Build | Float4 CPU | Float8 CPU | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|
+| Parent | 4.233× | 4.466× | 161,344 / 1,032 | 17,568 / 3,172 |
+| Candidate | 3.432× | 3.909× | 161,424 / 1,092 | 17,820 / 3,364 |
+| Final | 3.133× | 3.311× | 161,456 / 1,144 | 17,744 / 3,300 |
+
+C CPU medians rose from 3.82/3.76 ms to 4.78/4.86 ms for float4/float8
+between parent and final. Lisp went from 16.27/16.64 to 14.98/16.11 ms.
+Use the alternating pairs above to estimate the arithmetic speedup.
+
+After the paired runs, the mode property exposed a fallback issue on
+both builds. SBCL's generic zero comparison set inexact on fractions.
+The final build compares against floating-point zero and passed the
+server check with inexact traps and accrued flags independently toggled.
+All 1,568 arithmetic outcomes matched C, including 52 division errors
+and 48 range errors. All 864 text precision fields matched. See
+supplemental archive `pg-float-cpu.sCEO7C`. Suite v1 is unchanged.
+
 ## Already ordered projections
 
 On `cf6bc05ecc2` the [six ordered expressions and four decimal controls](#exact-integer-casts-in-ordered-arithmetic)

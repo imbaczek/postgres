@@ -480,24 +480,51 @@ float.c, sign returns zero for NaN; abs clears the sign bit even for NaN."
         (if (minusp value) -0d0 0d0)
         (coerce result 'double-float))))
 
+(defun sql-float-bounded-operand-p (value)
+  "Recognize magnitudes in [2^-60, 2^60) without touching subnormals.
+Products and quotients then lie between 2^-120 and 2^120. Sums and
+differences are multiples of at least 2^-83 for float4 or 2^-112 for
+float8, so cancellation can produce zero but never a subnormal."
+  (typecase value
+    (single-float (<= -60 (- (ldb (byte 8 23) (sb-kernel:single-float-bits value)) 127) 59))
+    (double-float (<= -60 (- (ldb (byte 11 20) (sb-kernel:double-float-high-bits value)) 1023) 59))))
+
+(defun sql-float-inexact-masked-and-set-p ()
+  "Can an inexact result leave SBCL's floating-point environment unchanged?
+GET-FLOATING-POINT-MODES conses lists per operation. Read the same fields
+directly, using SBCL's trap mask rather than hardcoding the register layout."
+  #+x86-64
+  (let ((modes (sb-vm:floating-point-modes))
+        (bit (load-time-value (sb-vm::float-trap-mask '(:inexact)) t)))
+    (and (not (logtest bit (ldb sb-vm:float-traps-byte modes)))
+         (logtest bit (ldb sb-vm:float-sticky-bits modes))))
+  #-x86-64 nil)
+
 (defun sql-float-arithmetic (operator left right)
   "Apply an IEEE operation and PostgreSQL's overflow and underflow checks."
-  (when (and (string= operator "/") (not (sb-ext:float-nan-p right))
-             (zerop right) (not (sb-ext:float-nan-p left)))
-    (ereport "22012" "division by zero"))
-  (let* ((left-special (or (sb-ext:float-nan-p left) (sb-ext:float-infinity-p left)))
-         (right-special (or (sb-ext:float-nan-p right) (sb-ext:float-infinity-p right)))
-         (result (sb-int:with-float-traps-masked (:overflow :underflow :invalid :divide-by-zero :inexact)
-                   (cond ((string= operator "+") (+ left right))
-                         ((string= operator "-") (- left right))
-                         ((string= operator "*") (* left right))
-                         ((string= operator "/") (/ left right))
-                         (t (ereport "42883" "unsupported float operator ~a" operator))))))
-    (when (and (sb-ext:float-infinity-p result) (not left-special) (not right-special))
-      (ereport "22003" "value out of range: overflow"))
-    (when (and (not (sb-ext:float-nan-p result)) (zerop result)
-               (not left-special) (not (zerop left))
-               (or (and (string= operator "*") (not right-special) (not (zerop right)))
-                   (and (string= operator "/") (not right-special))))
-      (ereport "22003" "value out of range: underflow"))
-    result))
+  (flet ((calculate () (cond ((string= operator "+") (+ left right))
+                             ((string= operator "-") (- left right))
+                             ((string= operator "*") (* left right))
+                             ((string= operator "/") (/ left right))
+                             (t (ereport "42883" "unsupported float operator ~a" operator)))))
+    ;; Only inexact is possible here. Avoid two mode changes per row.
+    (when (and (sql-float-bounded-operand-p left) (sql-float-bounded-operand-p right)
+               (sql-float-inexact-masked-and-set-p))
+      (return-from sql-float-arithmetic (calculate)))
+    ;; Generic ZEROP compares against integer zero. On SBCL this can set
+    ;; inexact for fractional operands even outside the masked operation.
+    (when (and (string= operator "/") (not (sb-ext:float-nan-p right))
+               (= right 0f0) (not (sb-ext:float-nan-p left)))
+      (ereport "22012" "division by zero"))
+    (let* ((left-special (or (sb-ext:float-nan-p left) (sb-ext:float-infinity-p left)))
+           (right-special (or (sb-ext:float-nan-p right) (sb-ext:float-infinity-p right)))
+           (result (sb-int:with-float-traps-masked (:overflow :underflow :invalid :divide-by-zero :inexact)
+                     (calculate))))
+      (when (and (sb-ext:float-infinity-p result) (not left-special) (not right-special))
+        (ereport "22003" "value out of range: overflow"))
+      (when (and (not (sb-ext:float-nan-p result)) (= result 0f0)
+                 (not left-special) (not (= left 0f0))
+                 (or (and (string= operator "*") (not right-special) (not (= right 0f0)))
+                     (and (string= operator "/") (not right-special))))
+        (ereport "22003" "value out of range: underflow"))
+      result)))

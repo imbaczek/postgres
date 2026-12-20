@@ -745,6 +745,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation in all 100 ordered pairs. Fresh float4 and float8
   medians remain above target at 3.657× and 3.246×. Keep DESC as a
   fallback control since it lost five observations at 3×.
+  [Bounded arithmetic](BENCHMARKING-joins.md#floating-point-arithmetic-and-exception-modes)
+  reduced CPU in 37/40 float pairs across both directions. Final fresh
+  float4 and float8 medians were 3.133× and 3.311×. Both still need work.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

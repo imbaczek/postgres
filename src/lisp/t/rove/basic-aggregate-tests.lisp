@@ -3027,6 +3027,44 @@
             do (rove:ok (key< (encode-index-key (list (first rest)) '(:numeric))
                               (encode-index-key (list (second rest)) '(:numeric)))))))
 
+(cl-spec:defproperty bounded-float-arithmetic-preserves-modes
+    ((a (range integer -60 59)) (b (range integer -60 59)))
+  (:about sql-float-arithmetic)
+  (:trials (:normal 64))
+  (flet ((check (prototype type)
+           (let ((left (scale-float prototype a))
+                 (right (scale-float (* prototype -1.5) b)))
+             (loop for op in '("+" "-" "*" "/")
+                   for function in (list #'+ #'- #'* #'/)
+                   for expected = (sb-int:with-float-traps-masked (:inexact)
+                                    (funcall function left right))
+                   always
+                   (loop for flags in '(nil (:inexact))
+                         always
+                         (sb-int:with-float-traps-masked (:inexact)
+                           (sb-int:set-floating-point-modes :accrued-exceptions flags :current-exceptions flags)
+                           (let* ((before (sb-vm:floating-point-modes))
+                                  (actual (sql-float-arithmetic op left right)))
+                             (and (= before (sb-vm:floating-point-modes))
+                                  #+x86-64 (eq (not (null flags)) (sql-float-inexact-masked-and-set-p))
+                                  (= (sql-float-bits expected type) (sql-float-bits actual type))))))))))
+    (and (check 1f0 :float4) (check 1d0 :float8))))
+
+(rove:deftest float-arithmetic-mode-and-range-boundaries
+    (unit-check-property 'bounded-float-arithmetic-preserves-modes)
+  (dolist (one '(1f0 1d0))
+    (dolist (exponent '(-61 -60 59 60))
+      (rove:ok (eq (<= -60 exponent 59)
+                   (sql-float-bounded-operand-p (scale-float one exponent)))))
+    (rove:ok (not (sql-float-bounded-operand-p (- one one)))))
+  (dolist (maximum (list most-positive-single-float most-positive-double-float))
+    (flet ((state (op x y)
+             (handler-case (sql-float-arithmetic op x y)
+               (pg-error (e) (pg-error-sqlstate e)))))
+      (rove:ok (equal "22003" (state "*" maximum maximum)))
+      (rove:ok (equal "22003" (state "/" (scale-float (float 1 maximum) -62) maximum)))
+      (rove:ok (equal "22012" (state "/" maximum (float 0 maximum)))))))
+
 (cl-spec:defproperty float4-text-roundtrip
     ((coefficient (range integer -1000000 1000000))
      (scale (range integer 0 5)))
