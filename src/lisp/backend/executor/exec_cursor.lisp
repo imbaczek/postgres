@@ -231,33 +231,33 @@ Inline this check in the page predicate to avoid a second scan callback."
                      (heap-fixed-prefix-end columns slot))))
     (when prefix (align-up prefix (column-align (aref columns slot))))))
 
-(defun make-inline-integer-reader (columns text-slot key-slot)
-  "Read an integer in a canonical fixed prefix or after one tested inline text field."
+(defun make-inline-integer-reader (columns varlena-slot key-slot)
+  "Read an integer in a canonical fixed prefix or after one tested inline varlena field."
   (when (scan-integer-column-p columns key-slot)
     (let* ((column (aref columns key-slot))
            (reader (fixed-heap-column-reader column))
            (width (column-fixed-size column))
-           (text-prefix (when text-slot (heap-fixed-prefix-end columns text-slot))))
-      (when (or (null text-slot) text-prefix)
+           (varlena-prefix (when varlena-slot (heap-fixed-prefix-end columns varlena-slot))))
+      (when (or (null varlena-slot) varlena-prefix)
         (cond
-          ((or (null text-slot) (< key-slot text-slot))
+          ((or (null varlena-slot) (< key-slot varlena-slot))
            (let ((offset (fixed-integer-column-offset columns key-slot)))
              (when offset
                (lambda (page start limit)
                  (read-inline-heap-integer page (+ start offset) limit reader width)))))
-          ((> key-slot text-slot)
-           (let* ((aligned (align-up text-prefix (column-align (aref columns text-slot))))
+          ((> key-slot varlena-slot)
+           (let* ((aligned (align-up varlena-prefix (column-align (aref columns varlena-slot))))
                   (max-alignment (maxalign 1))
                   (offsets
                     (coerce
                      (loop for remainder below max-alignment
-                           for prefix = (heap-fixed-prefix-end columns key-slot (1+ text-slot) remainder)
+                           for prefix = (heap-fixed-prefix-end columns key-slot (1+ varlena-slot) remainder)
                            unless prefix return nil
                              collect (- (align-up prefix (column-align column)) remainder))
                      'simple-vector)))
              (when (plusp (length offsets))
                (lambda (page start limit)
-                 (let* ((cursor (inline-varlena-field-cursor page start limit text-prefix aligned))
+                 (let* ((cursor (inline-varlena-field-cursor page start limit varlena-prefix aligned))
                         (end (nth-value 1 (heap-inline-varlena-range page cursor limit)))
                         (offset (+ end (svref offsets (mod (- end start) max-alignment)))))
                    (read-inline-heap-integer page offset limit reader width)))))))))))
@@ -4665,6 +4665,12 @@ whether those bindings cover the whole conjunction."
       (values (lambda (row) (loop for test in tests always (funcall test row)))
               (nreverse bindings) complete))))
 
+(defun bind-scan-column-filter (qual heap-p)
+  "Share the scalar and array operator dispatch for row scans and reductions."
+  (if (and (eq (first qual) :binop) (member (second qual) '("@>" "<@" "&&") :test #'equal))
+      (make-array-column-filter qual heap-p)
+      (make-scalar-column-comparison-filter qual heap-p)))
+
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot reuse-row-p)
   (let* ((qual (second node))
@@ -4689,8 +4695,7 @@ whether those bindings cover the whole conjunction."
                                                                    (member (first child) '(:seq-scan :index-scan))))
                    (values test nil nil nil checks)))
                 ((and operator (regex-operator-p operator)) (make-regex-column-filter qual heap-p))
-                ((member operator '("@>" "<@" "&&") :test #'equal) (make-array-column-filter qual heap-p))
-                (t (make-scalar-column-comparison-filter qual heap-p))))
+                (t (bind-scan-column-filter qual heap-p))))
       (or (and accept-value (not *query-plan-instrumentation-p*)
                (eq (first child) :seq-scan)
                (let ((relation (physical-scan-relation child relations)))
@@ -4845,14 +4850,14 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
 (defun make-column-page-predicate (columns slot accept span)
   "Return a page predicate with a handled flag for a canonical tuple."
   (when (and slot (< -1 slot (length columns)))
-    (case (pg-column-type (aref columns slot))
-      ((:text :varchar)
-       (when span (make-inline-varlena-page-predicate columns slot span)))
-      (:uuid
-       (let ((layout (and span (make-fixed-heap-row-layout columns))))
-         (when layout (make-fixed-uuid-page-predicate layout slot span))))
-      ((:int2 :int4 :int8)
-       (make-integer-column-page-predicate columns slot accept)))))
+    (let ((type (pg-column-type (aref columns slot))))
+      (cond ((inline-filter-type-p type)
+             (when span (make-inline-varlena-page-predicate columns slot span)))
+            ((eq type :uuid)
+             (let ((layout (and span (make-fixed-heap-row-layout columns))))
+               (when layout (make-fixed-uuid-page-predicate layout slot span))))
+            ((member type '(:int2 :int4 :int8))
+             (make-integer-column-page-predicate columns slot accept))))))
 
 (defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
   "Return a canonical reader and a fallback for rows requiring deformation.
@@ -4862,12 +4867,11 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
          (width (length columns))
          (scratch nil))
     (let* ((predicate (make-column-page-predicate columns filter-slot accept span))
-           (text-slot (when (and predicate (member (pg-column-type (aref columns filter-slot))
-                                                   '(:text :varchar)))
-                        filter-slot))
-           (read-key (when slot (make-inline-integer-reader columns text-slot slot)))
-           (materialize (when text-slot
-                          (make-select-filter-materializer table snapshot text-slot nil)))
+           (varlena-slot (when (and predicate (inline-filter-type-p (pg-column-type (aref columns filter-slot))))
+                           filter-slot))
+           (read-key (when slot (make-inline-integer-reader columns varlena-slot slot)))
+           (materialize (when varlena-slot
+                          (make-select-filter-materializer table snapshot varlena-slot nil)))
            (last (max (or filter-slot 0) (or slot 0))))
       (when (and (or (not test) predicate) (or (not slot) read-key))
         (values
@@ -4883,14 +4887,14 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
            (let ((row (deform-heap-tuple page columns :start start :limit limit
                                                       :metadata :none :destination (or scratch (setf scratch (make-array width)))
                                                       :demand (or filter-slot slot) :decode-through last)))
-             (when (and materialize (heap-external-varlena-p (aref row text-slot)))
+             (when (and materialize (heap-external-varlena-p (aref row varlena-slot)))
                (funcall materialize row))
              (and (or (not test) (funcall test row)) (or (not slot) (aref row slot))))))))))
 
 (defun make-aggregate-value-reader (table slot qual snapshot)
   "Decline unsupported filters before opening the scalar scan."
   (if qual
-      (multiple-value-bind (test filter-slot accept span) (make-scalar-column-comparison-filter qual t)
+      (multiple-value-bind (test filter-slot accept span) (bind-scan-column-filter qual t)
         (when test (make-scalar-page-reader table slot snapshot test filter-slot accept span)))
       (make-scalar-page-reader table slot snapshot)))
 

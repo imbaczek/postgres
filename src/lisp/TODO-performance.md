@@ -578,6 +578,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
   met both limits after the iterator changes.
+- [x] [Reduce filtered arrays directly](BENCHMARKING-storage.md#scalar-reductions-over-array-predicates)
+  for P08 counts and shared integer aggregates. Counts passed 9/9 CPU
+  pairs at 3× and 8/9 at 2×. Overlap aggregates used 76–86% less CPU
+  in paired tests. All 18 RSS growth pairs passed 2×.
 - [x] [Append formed tuples in page batches](BENCHMARKING-storage.md#p09-heap-batch-append).
   P09 passed all nine fresh CPU and RSS comparisons at 3×, including
   eight CPU and all nine RSS pairs at 2×. The shared P10 control passed

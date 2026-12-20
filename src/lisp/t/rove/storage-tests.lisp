@@ -3637,6 +3637,29 @@
       (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
       (rove:ok (= 200 (getf data :trials)))))
 
+(cl-spec:defproperty array-filtered-integer-matches-deformation
+    ((size (range integer 1 128)) (key (range integer -50000 50000)))
+  (:about make-aggregate-value-reader)
+  (:trials (:normal 200))
+  (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                       '(:int2 :int2-array :int4 :int8)))
+         (array (make-sql-array :element-type-id :int2 :dimensions (list size)
+                                :lower-bounds '(1) :elements (make-array size :initial-element 7)))
+         (tuple (form-heap-tuple (vector 42 array -1 key) columns +frozen-xid+ 0 0 0 1))
+         (qual (list :binop "@>" '(:col 2 :type :int2-array)
+                     (list :const (sql-array-input "{7}" :int2) :type :int2-array))))
+    (multiple-value-bind (reader fallback)
+        (make-aggregate-value-reader (make-pg-class :columns columns) 3 qual nil)
+      (multiple-value-bind (value handled)
+          (funcall reader tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))
+        (and handled (= key value (funcall fallback tuple 0 (length tuple))))))))
+
+(rove:deftest test-array-filtered-integer
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'array-filtered-integer-matches-deformation :seed 77))))
+      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
+      (rove:ok (= 200 (getf data :trials)))))
+
 (rove:deftest test-stored-name-array-padding
     (let* ((array (sql-array-input "{é,NULL,\"\"}" :name))
            (payload (sql-varlena-array-encode array :name))

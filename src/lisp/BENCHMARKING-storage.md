@@ -983,6 +983,50 @@ pairs met both 3× limits. CPU pairs within 2× rose from 4 to 8. The
 zero GC CPU on both builds, with int4 allocation up 1.1%. These scans
 read packed heap values directly and require no spill.
 
+### Scalar reductions over array predicates
+
+The [executor](backend/executor/exec_cursor.lisp) can now use the same
+packed containment and overlap predicates for row scans, COUNT(*) and
+plain aggregates sharing one integer input. The scalar scan checks
+visibility, tests the array and reads the integer directly from the
+tuple. The existing variable-length field reader handles alignment
+when the integer follows the array. Noncanonical tuples still use
+deformation and external array values are fetched on demand. The
+supported orientations follow
+[array_contain_compare](../backend/utils/adt/arrayfuncs.c).
+
+Against `b6b5dbb75d1`, four ABBA blocks switched the aggregate reader
+in a live server on CPU 6. Each arm ran 101 queries over 2,048 rows.
+The count case used singleton containment. The separate overlap control
+tested two probes and NULL, computing SUM, MIN, MAX and COUNT(*) and
+checking the answers against C. Both used sequential plans.
+
+| Input | Count CPU change | Count allocation change | Overlap CPU change | Overlap allocation change |
+|---|---:|---:|---:|---:|
+| int4 | −4.98% | −4.37% | −83.48% | −92.98% |
+| int8 | −6.07% | −11.57% | −86.44% | −97.26% |
+| nullable int2 | −6.56% | −1.66% | −75.84% | −92.32% |
+
+These are median paired changes. Count CPU improved in 23/24 pairs.
+All 24 overlap pairs used less CPU and allocated less. Median int8
+overlap allocation fell from 139.76 to 3.83 MB per batch. Median GC
+CPU fell from 6.61 ms to zero. Neither shape needs spill.
+
+Three fresh server pairs per type used 400 measured scans per count
+case and 101 per overlap case. Absolute peaks are Lisp / C in KiB.
+
+| Comparison | Median CPU / C in int4, int8, nullable int2 order | CPU ≤3× | CPU ≤2× | Worst RSS growth / C | Absolute peaks |
+|---|---|---:|---:|---:|---:|
+| Parent counts | 1.760, 1.772, 2.037 | 9/9 | 7/9 | 0.162 | 161008 / 19464 |
+| Direct counts | 1.675, 1.633, 1.951 | 9/9 | 8/9 | 0.162 | 160932 / 19524 |
+| Direct overlap aggregates | 1.773, 1.709, 1.969 | 9/9 | 9/9 | 0.147 | 160840 / 19116 |
+
+One int8 count sample measured 2.684×. The fresh runs overlapped
+compilation on separate cores. Use the same-server comparisons for
+attribution. These supplemental results leave frozen Suite v1 unchanged.
+Scripts, wall times, ready RSS and raw measurements are in
+`../pg-ha-artifacts/pg-packed-layout.oBGTF5`.
+
 ## Column schema evolution
 
 In three 36,000-row runs, reusing the current heap page during index builds
