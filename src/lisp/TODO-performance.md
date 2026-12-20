@@ -373,7 +373,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   WAL commit took 22.5% of CPU samples, visibility fork absence checks
   under 1%. [Control field reuse](BENCHMARKING-writes.md#reusing-control-fields-between-flushes)
   saved 3–5% CPU and 6% allocation on mixed writes.
-- [ ] Close the remaining serial mixed gap. [Statement cleanup](BENCHMARKING-writes.md#p01-statement-analysis-cleanup)
+- [x] Close the remaining serial mixed gap. [Statement cleanup](BENCHMARKING-writes.md#p01-statement-analysis-cleanup)
   reduced allocation on repeated reads and mixed transactions. Serial
   mixed CPU reached 2.76× median and 3.44× worst after a previous 3.33×
   median. The [command breakdown](BENCHMARKING-diagnostics.md#p01-serial-transaction-breakdown)
@@ -437,6 +437,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
     passed all nine CPU and recovery checks on CPU 11. Batch reached
     2.832× median and 2.888× worst. Keep the CPU 6 misses visible
     when assessing consistency across runs.
+  The [two-core check](BENCHMARKING-diagnostics.md#p01-mixed-transactions-on-cpus-6-and-11)
+  passed all six manifest serial pairs, six bulk UPDATE pairs and
+  six serial message pairs at 3× CPU and 2× RSS growth.
+- [ ] Improve P01 batch headroom while retaining the serial, pipeline
+  and bulk controls. Five of six single-message pairs passed 3× CPU.
+  CPU 11 peaked at 3.054×. All 18 recovery checks passed.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

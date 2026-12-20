@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 mixed transactions on CPUs 6 and 11
+
+At `a50ff0abd94`, run the [mixed diagnostic](t/mixed-reference.py) once
+per placement, then the original `mixed_serial` and bulk `update`
+entries through [workload-reference.py](t/workload-reference.py).
+Each cell gives the median / worst server CPU ratio against C over
+three fresh pairs. Each placement pins both engines and the client
+to one core. Suite v1 is unchanged.
+
+| Workload | CPU 6 | CPU 11 | Median Lisp allocation per batch on CPU 11 |
+|---|---:|---:|---:|
+| Manifest serial | 2.413 / 2.722 | 2.104 / 2.655 | 3,734,016 B |
+| Bulk UPDATE | 2.882 / 2.893 | 2.785 / 2.799 | 2,658,800 B |
+| Serial messages | 2.325 / 2.763 | 2.533 / 2.570 | 3,737,968 B |
+| Pipeline | 2.692 / 2.872 | 2.727 / 2.925 | 3,737,888 B |
+| Single message | 2.851 / 2.979 | 2.881 / 3.054 | 3,604,560 B |
+
+Together, the two manifest controls passed 6/6 at 3× CPU on each core. The message
+diagnostic passed 9/9 on CPU 6 and 8/9 on CPU 11. No CPU pair met 2×.
+All RSS growth pairs met 2×. Maximum peak / growth in KiB was
+161080 / 672 for Lisp and 19688 / 5176 for C. No Lisp GC CPU was
+recorded. All 18 [recovery checks](#p01-mixed-transaction-recovery)
+passed, including post-restart index lookup and clean shutdown.
+
+In separate traces for all three message modes, SELECT used
+`items_id` on both engines. C showed an index scan under UPDATE.
+Lisp EXPLAIN supports SELECT only, so the trace checked that
+[try-inline-unique-update](backend/executor/exec_subplan_dml.lisp)
+returned one row on all 576 calls. Each 192-transaction batch logged
+4,739,328 bytes of page records, 12,288 of batch markers, 12,288 of
+running transaction snapshots and 7,680 of commits. This accounts for
+the entire 4,771,584-byte insertion delta. C advanced 44,704 bytes.
+
+Seven instrumented single-message batches on CPU 6 put COMMIT at
+20.52 ms of 49.58 ms median CPU. Admission took 8.76 ms, including
+1.98 ms appending pages and 1.61 ms appending running transactions.
+Flush took 5.03 ms including 4.47 ms publishing control state.
+Applying pages took 2.83 ms. These inclusive timers overlap.
+Page images dominate WAL volume, but [compression alone](#wal-volume-and-transaction-compression)
+has already cost CPU. Keep the durable position and recovery checks
+when evaluating changes to publication. Raw samples, elapsed times,
+plans and scripts are in `../pg-ha-artifacts/pg-wal-pages.8gsxja`.
+
 ## Four-session workloads across cores
 
 On `d31c2ee14d7`, the [four-session diagnostic](#p01-four-session-diagnostics)
