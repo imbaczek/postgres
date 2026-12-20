@@ -4156,6 +4156,35 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Estimating IGNORE NULLS startup
+
+The [WindowAgg estimator](backend/executor/exec_plan_cost.lisp)
+now uses analyzed non-NULL density for fixed lookups on base columns,
+including windows without a sort. As in
+[WinGetFuncArgInPartition](../backend/executor/nodeWindowAgg.c),
+an offset of zero selects the current row. A forward offset of N
+starts after that row. Its estimated demand is one plus N divided by
+the density. Frame searches start at the first eligible row. The
+estimate accounts for stopping at a peer boundary or probing once
+beyond a ROWS frame, and caps demand at the estimated partition size.
+Clustered NULLs can violate the independent draw assumption.
+
+[Window interop](t/interop/windows.py) checks C total costs and native
+first-row demand under LIMIT 1. The 200-row fixture fits in the ANALYZE
+reservoir. Alternating NULLs gave 80 scan rows for the 40th non-NULL
+frame value and 81 for LEAD or negative LAG by 40. An all-NULL forward
+search reached 200 rows. With ROWS ending at the current row, the
+40th-value search stopped at row two. Dynamic offsets and expressions
+of unknown density can still leave costs unavailable.
+
+This affects EXPLAIN estimates only. The six supplemental 64 kB
+controls passed 13/18 CPU pairs at 3× and 18/18 RSS growth pairs at
+2×, with absolute peaks of 161256 / 20008 KiB for Lisp / C. Nullable
+LEAD and the frame case each missed once. Varchar LAG missed three
+times with GC taking 2.17–2.52 ms per query and median allocation
+of 982944 bytes. The local archive is
+`../pg-ha-artifacts/pg-window-demand.ratfZP`.
+
 ## Forward IGNORE NULLS searches
 
 The fixed forward LEAD and negative LAG paths used to restart at each

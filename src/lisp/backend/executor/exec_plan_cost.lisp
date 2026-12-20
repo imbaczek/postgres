@@ -72,20 +72,42 @@ assume independent columns and cap the product at the available rows."
           (otherwise (return-from explain-window-group-size nil)))))
     (/ rows groups)))
 
-(defun window-lookup-startup-rows (function)
-  "Count the rows pulled by the first ordinal lookup before testing frame membership.
-LAST_VALUE uses the frame tail, accounted for separately. Dynamic offsets
-and IGNORE NULLS need data-dependent searches and remain unpriced."
-  (unless (eq (getf function :null-treatment) :ignore)
-    (let* ((offset (second (getf function :input)))
-           (n (cond ((null offset) 1)
-                    ((eq (first offset) :const) (second offset)))))
-      (when (integerp n)
-        (ecase (getf function :kind)
-          (:lead (max 1 (1+ n)))
-          (:lag (max 1 (- 1 n)))
-          (:nth-value (when (plusp n) n))
-          ((:first-value :last-value) 1))))))
+(defun window-lookup-startup-rows (function table rows frame order)
+  "Estimate first-row demand before the partition and peer caps.
+Relative lookups start after the current row. Frame searches include it.
+For IGNORE NULLS assume independent draws at the analyzed density.
+An empty sample of non-NULLs predicts exhaustion, capped by the caller."
+  (let* ((kind (getf function :kind))
+         (args (getf function :input))
+         (skip (eq (getf function :null-treatment) :ignore)))
+    (flet ((search-rows (n &optional current-row-end)
+             (unless skip (return-from search-rows n))
+             ;; Only the first row is eligible. A second probe tests
+             ;; frame membership if the first row cannot satisfy N.
+             (when (and current-row-end (> n 1)) (return-from search-rows 2))
+             (let* ((input (window-input-expression (first args)))
+                    (stats (and table (eq (first input) :col)
+                                (table-statistics-column table (second input)))))
+               (unless stats (return-from window-lookup-startup-rows nil))
+               (when current-row-end
+                 (return-from search-rows (1+ (pg-column-statistics-null-fraction stats))))
+               (let ((density (- 1.0d0 (pg-column-statistics-null-fraction stats))))
+                 (if (plusp density) (/ n density) rows)))))
+      (ecase kind
+        ((:lead :lag)
+         (let ((back (fixed-window-lookback function)))
+           (when back (if (minusp back) (1+ (search-rows (- back))) 1))))
+        (:last-value 1)
+        ((:first-value :nth-value)
+         (let ((n (if (eq kind :first-value) 1
+                      (when (eq (first (second args)) :const) (second (second args))))))
+           (when (and (integerp n) (plusp n))
+             ;; IGNORE NULLS tests membership at every step. The peer
+             ;; reader already fetches the first row outside the group.
+             (cond ((and skip (eq (second frame) :current) (eq (first frame) :rows))
+                    (search-rows n t))
+                   ((and skip (eq (second frame) :current) order) 1)
+                   (t (search-rows n))))))))))
 
 (defun explain-window-startup-rows (stage rows table)
   "Combine the furthest lazy lookup with frame demand on the first pull.
@@ -110,7 +132,7 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
       (return-from explain-window-startup-rows (explain-window-group-size table partition rows)))
     (dolist (function functions)
       (when (window-row-value-function-p function)
-        (let ((demand (window-lookup-startup-rows function)))
+        (let ((demand (window-lookup-startup-rows function table rows frame order)))
           (unless (and demand (not range-offset-p))
             (return-from explain-window-startup-rows nil))
           (setf lookup (max lookup demand)))))
@@ -697,7 +719,7 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                       rows))
                  (:window
                   (let* ((stage (second node))
-                         (table (when (and total (getf stage :sort-required))
+                         (table (when total
                                   (explain-sort-input-table
                                    (third node) (getf (query-plan-prepared plan) :relations)))))
                     (explain-window-cost stage rows startup total table)))

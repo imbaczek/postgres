@@ -561,10 +561,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Sparse values, large offsets and long NULL tails used 66–70% less CPU.
   The six existing 64 kB cases still miss on short nullable LEAD and
   varchar LAG. Keep those separate from the four scale checks.
+- [x] Estimate [fixed IGNORE NULLS lookups](BENCHMARKING-joins.md#estimating-ignore-nulls-startup)
+  from analyzed column density and frame boundaries. Check first-row
+  demand under LIMIT against actual scan counts and total cost against C.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need standalone
-  data-dependent lookups, RANGE offset lookups, remaining casts, subplans,
+  the supported comparisons. Window costs still need dynamic offsets,
+  computed NULL densities, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
