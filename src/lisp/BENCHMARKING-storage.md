@@ -2,6 +2,65 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 fixed columns after inline text
+
+On `12cdc726cfc` the ordered varchar(127) bounded sort spent 42.7% of
+CPU samples inside DEFORM-HEAP-TUPLE. The trailing integer bucket
+prevented the scan from using its existing inline text reader. The nested
+count and ordered join spent 37.7% and 25.4% respectively inside the
+octet comparison instead. In 60-query blocks these three workloads
+allocated about 186, 60 and 105 kB per query respectively.
+
+The sequential reader now accepts one plain text, varchar or bytea
+field followed by fixed-width fields. As in PostgreSQL's `nocachegetattr`
+in `access/common/heaptuple.c`, advance past the variable datum before
+aligning subsequent attributes relative to the tuple. Check the actual
+variable column against projection demand. Keep ordinary decoding for
+NULLs, old layouts, compressed or external values, and index probes
+that can borrow the matching outer text key.
+
+On CPU 6 two servers alternated first position for eight blocks of ten
+bounded queries per layout. Each table used 12,000 rows and LIMIT 128.
+Median paired CPU changes follow. Negative values mean lower CPU.
+
+| Payload | Ordered | Shuffled |
+|---|---:|---:|
+| 127 ASCII characters | −25.05% | −5.24% |
+| 32 ASCII characters | −27.96% | −5.67% |
+| 250 ASCII characters | −24.85% | −3.03% |
+| 127 characters with multibyte padding | −13.15% | −14.50% |
+| 8 ASCII characters | −17.33% | −6.46% |
+
+CPU improved in 38/40 ordered and 31/40 shuffled blocks. Across all
+80 blocks median CPU fell 13.75%, allocation changed by +0.01% and GC
+CPU totaled 9.85 vs 9.50 ms. In a separate interleaved comparison
+of all 12 P11 jobs, ordered and shuffled bounded varchar CPU fell
+27.61% and 7.08%. Total CPU across 868 pairs fell from 1,007 to
+950 ms. Individual controls moved both ways, including +8.06% for the
+varchar view count and +5.83% for the nested count. Both use the
+separate count path.
+
+Reversing startup order and alternating eight blocks of 32 queries
+per primary phase gave +1.06% for varchar view and −0.12% for nested.
+Across all 96 count blocks the median was +2.11%. The candidate was
+slower in all 24 int8 blocks (+5.35 to +7.46% by phase). Keep int8
+as a control. Call tracing on int8 and varchar showed all six primary
+counts using REDUCE-SCALAR-HEAP without entering the changed reader
+or demand checks. Only the varchar bounded sort built a suffix reader.
+The cause of the int8 difference remains unresolved.
+
+Separate supplemental C comparisons used fresh servers per job, 31
+samples and no probes. Ordered bounded varchar fell from 1.906× to
+1.354× and shuffled from 1.241× to 1.228× C CPU. Both revisions passed
+28/28 CPU medians and 868/868 ready-relative RSS pairs at 2×. Individual
+CPU passes declined from 862 to 859 at 3× and 827 to 795 at 2×.
+Absolute peak / maximum growth in KiB was 25,508 / 11,256 for C and
+164,332 / 4,700 for Lisp on the parent run, then 25,828 / 11,312 for C
+and 164,224 / 4,956 for Lisp. Suite v1 was unchanged.
+
+Profiles, comparison scripts, raw samples and test logs are in
+`../pg-ha-artifacts/pg-view-scan.abq0LH`.
+
 ## P09 heap batch append
 
 On `d6533e6c5b1`, PAGE-ADD-ITEM accounted for 10–14% of inclusive

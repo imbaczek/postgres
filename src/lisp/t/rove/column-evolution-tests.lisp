@@ -176,6 +176,35 @@
       (rove:ok (null (make-canonical-heap-row-reader
                       (vector id (make-pg-column :type :bytea :dropped-p t)) nil)))))
 
+(rove:deftest canonical-varlena-suffix-aligns-from-the-tuple-start
+    (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                         '(:int2 :varchar :int2 :int4 :int8)))
+           (reader (make-canonical-heap-row-reader columns nil :varlena-only-p t))
+           (row (make-array 5))
+           (table (make-pg-class :oid 42 :columns columns)))
+      (rove:ok (scan-needs-varlena-attribute-p table (list table 2)))
+      (rove:ng (scan-needs-varlena-attribute-p table (list table 5)))
+      (rove:ng (make-canonical-heap-row-reader columns nil))
+      (dolist (size '(0 1 2 3 4 5 6 7 125 126 127 128))
+        (let* ((values (vector 42 (make-string size :initial-element #\x) -5 100000 9000000000))
+               (tuple (form-heap-tuple values columns 1 0 0 0 1))
+               (start 5)
+               (end (+ start (length tuple)))
+               (page (make-array end :element-type '(unsigned-byte 8)))
+               (mask (page-u16 tuple +heap-tuple-infomask-off+)))
+          (replace page tuple :start1 start)
+          (rove:ok (eq row (funcall reader page start end mask row)))
+          (rove:ok (equalp row (deform-heap-tuple page columns :start start :limit end :metadata :none)))
+          (rove:ok (handler-case (progn (funcall reader page start (1- end) mask row) nil)
+                     (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))
+          (fill page 0)
+          (rove:ok (equalp row values))))
+      (let ((tuple (form-heap-tuple (vector 42 "a" +null+ 5 6) columns 1 0 0 0 1)))
+        (rove:ok (null (funcall reader tuple 0 (length tuple)
+                                (page-u16 tuple +heap-tuple-infomask-off+) nil))))
+      (rove:ok (null (make-canonical-heap-row-reader
+                      (concatenate 'vector columns (vector (make-pg-column :type :text))) nil :varlena-only-p t)))))
+
 (rove:deftest canonical-varlena-rows-can-reuse-a-scan-destination
     (let ((fixed (map 'vector (lambda (type) (make-pg-column :type type)) '(:int4 :int8)))
           (destination (make-array 3)))

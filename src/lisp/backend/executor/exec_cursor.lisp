@@ -359,18 +359,46 @@ encoding and heap comparison. Copy before releasing the outer page."
         (setf (heap-text-sample-octets sample) octets
               (heap-text-sample-value sample) value)))))
 
+(defun make-fixed-heap-suffix-reader (columns first)
+  "Bind readers after a plain varlena. Fixed row layouts assume constant
+offsets, but these fields align relative to the actual inline datum end."
+  (let* ((count (length columns))
+         (readers (map 'vector #'fixed-heap-column-reader (subseq columns first))))
+    (when (every #'identity readers)
+      (lambda (page start end limit row)
+        (declare (type fixnum start end limit))
+        (loop with cursor = (- end start)
+              for slot from first below count
+              for column = (aref columns slot)
+              for reader across readers
+              for offset = (align-up cursor (column-align column))
+              do (setf cursor (+ offset (column-fixed-size column)))
+                 (when (> (+ start cursor) limit)
+                   (ereport "XX001" "truncated heap attribute"))
+                 (setf (aref row slot) (funcall reader page (+ start offset))))))))
+
+(defun canonical-varlena-slot (columns)
+  "Find the candidate inline field. Layout construction checks that every
+other field has a fixed reader."
+  (position-if (lambda (column)
+                 (member (pg-column-type column) '(:bytea :text :varchar)))
+               columns))
+
 (defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p reuse-key text-sample)
-  "Prepare a reader for canonical fixed rows or a final plain varlena.
+  "Prepare a reader for canonical fixed rows or one plain varlena among fixed fields.
 Return NIL on other layouts. The varlena path expects a simple octet vector.
 No payload references the source page. TEXT-SAMPLE permits overwriting
 plain text after its immediate consumer advances.
 The caller supplies the current destination on each read to allow row ownership
 to transfer to a consumer between reads. A NIL destination allocates the row."
   (let* ((count (length columns))
-         (slot (1- count))
-         (type (when (>= slot 0) (pg-column-type (aref columns slot))))
-         (varlena-type (and (member type '(:bytea :text :varchar)) type))
-         (layout (and (or varlena-type (not varlena-only-p))
+         (slot (canonical-varlena-slot columns))
+         (varlena-type (and slot (pg-column-type (aref columns slot))))
+         (suffix-p (and slot (< (1+ slot) count)))
+         ;; Index probes with a middle text field use the generic decoder's
+         ;; matching-heap-text to borrow an equal outer key.
+         (suffix (and suffix-p varlena-only-p (make-fixed-heap-suffix-reader columns (1+ slot))))
+         (layout (and (or (not suffix-p) suffix) (or varlena-type (not varlena-only-p))
                       (notany #'pg-column-dropped-p columns)
                       (make-fixed-heap-row-layout (if varlena-type (subseq columns 0 slot) columns)))))
     (when layout
@@ -399,6 +427,7 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                     (multiple-value-bind (begin end) (heap-inline-varlena-range page cursor limit)
                       (let ((row (or destination (make-array count))))
                         (fill-fixed-heap-row row page start (cdr layout) 0 slot)
+                        (when suffix (funcall suffix page start end limit row))
                         (setf (aref row slot)
                               (if (eq varlena-type :bytea)
                                   (subseq page begin end)
@@ -1294,15 +1323,13 @@ layout restrictions unless the consumer requested a single ephemeral slot."
               (eql (length (car scratch)) (length columns)))
          scratch)))
 
-(defun scan-needs-final-attribute-p (table demand)
-  "A canonical variable-width row has only one possible TOAST field.
-Its inline reader can decode it when the projection needs that field.
-External and compressed values still require ordinary materialization."
-  ;; NIL requests the full row. Leave hints for an outer table
-  ;; to ordinary materialization.
+(defun scan-needs-varlena-attribute-p (table demand)
+  "Decode a canonical inline value only when the scan needs its column.
+NIL requests the full row. Leave demands for other tables to materialization."
   (or (null demand)
       (and (eq (car demand) table)
-           (member (length (pg-class-columns table)) (cdr demand)))))
+           (let ((slot (canonical-varlena-slot (pg-class-columns table))))
+             (and slot (member (1+ slot) (cdr demand)))))))
 
 (defun make-scan-slot-reader (columns row slot octet-slots prefix-layout)
   "Fill a borrowed slot or fixed prefix. The ordinary fixed-row decoder
@@ -1368,7 +1395,7 @@ requires the physical column count to equal the number of decoded slots."
                         (make-scan-slot-reader columns (car scratch) ephemeral-slot octet-slots prefix-layout)))
          (canonical-reader
            (when (and (not count-only-p) (not accept-value)
-                      (not capture-p) (not source) (not slice-plan) (scan-needs-final-attribute-p table demand))
+                      (not capture-p) (not source) (not slice-plan) (scan-needs-varlena-attribute-p table demand))
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
                                                          :text-sample text-sample)))
          (page-predicate

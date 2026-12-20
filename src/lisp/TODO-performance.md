@@ -696,6 +696,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed 84/84 CPU medians and 36/36 growth comparisons. Individual
   samples still exceeded 3× in 101/2,604 pairs. Isolate varchar
   comparison costs and view join allocations from GC time.
+  [Reading fixed columns after inline text](BENCHMARKING-storage.md#p11-fixed-columns-after-inline-text)
+  brought ordered bounded varchar from 1.91× to 1.35× C. All 28
+  supplemental medians passed 2×, with 859/868 CPU pairs at 3×.
+  Track slower int8 counts separately. Tracing showed the primary
+  counts bypassing the changed decoder.
 
 ### Prioritized performance investigation
 
