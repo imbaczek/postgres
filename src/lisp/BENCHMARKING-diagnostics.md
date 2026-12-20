@@ -109,6 +109,55 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 serial CPU by statement
+
+At `77cb2f19402`, measure the existing 192-transaction serial workload
+on six fresh server pairs per core, alternating engine order. The client
+reads the C session backend or whole Lisp server CPU clock before each send
+and after ReadyForQuery. Each pair checks all responses and the final
+2,048 rows. Across 24 servers the largest absolute difference between
+the sum of 768 intervals and the harness CPU was 0.039 ms rounded up.
+This attribution includes protocol handling and concurrent server work.
+Pipeline and batch responses cannot isolate individual statements this way.
+
+| Statement | CPU 6 Lisp / C ms | CPU 11 Lisp / C ms | Median ratios on 6 / 11 | Pairs ≤3× |
+|---|---:|---:|---:|---:|
+| BEGIN | 6.38 / 2.82 | 6.16 / 2.72 | 2.16 / 2.31 | 12/12 |
+| SELECT | 12.23 / 10.17 | 12.20 / 10.02 | 1.19 / 1.23 | 12/12 |
+| UPDATE | 22.87 / 10.92 | 22.69 / 10.53 | 2.11 / 2.13 | 12/12 |
+| COMMIT | 26.61 / 4.66 | 26.65 / 4.43 | 5.75 / 5.93 | 0/12 |
+| Full workload | 67.93 / 28.57 | 68.14 / 27.70 | 2.38 / 2.43 | 12/12 |
+
+Each column uses independent medians. COMMIT accounted for 22.11 and
+22.10 ms of the paired CPU gaps of 39.67 and 39.37 ms. One full pair
+met 2× CPU. Median elapsed ratios were 1.37× and 1.34×. Both cores
+allocated a median 3,463,616 Lisp bytes per run without measured GC.
+All 12 RSS growth pairs met 2×. Maximum absolute peak / growth in KiB
+was 161,188 / 468 for Lisp and 19,672 / 5,152 for C.
+
+Separate CPU 6 timers covered seven runs per mode. Times below are
+inclusive medians in ms with instrumentation. Each run included 192
+WAL commits and admissions. Server-wide timers counted 192–196 flushes
+and 192–195 page publication drains, including any background calls.
+The timings overlap.
+
+| Mode | Total | COMMIT | WAL | Admission | Flush | Page publication |
+|---|---:|---:|---:|---:|---:|---:|
+| Serial | 69.28 | 20.65 | 17.96 | 7.45 | 5.59 | 3.46 |
+| Pipeline | 55.99 | 18.72 | 16.25 | 6.59 | 5.17 | 3.21 |
+| Batch | 46.06 | 17.87 | 15.40 | 6.41 | 4.73 | 3.06 |
+
+In another seven batches, preparing 192 visibility paths took 1.50 ms
+and checking for absent forks 384 times took 1.51 ms. Bulk UPDATE and
+DELETE each prepared one path, with 56 and 32 absence checks respectively.
+Keep the live checks. A path cache alone has little room to help bulk DML.
+Prioritize admission across all modes, retaining the WAL flush before
+commit status publication as in PostgreSQL's
+[RecordTransactionCommit](../backend/access/transam/xact.c) and the
+[control boundary probes](#p01-batch-cpu-and-the-durable-control-boundary).
+Local archive `pg-mixed-profile.ZuZbdt` contains the intervals, timers
+and drivers. These are supplemental measurements. Suite v1 is unchanged.
+
 ## P01 batch CPU and the durable control boundary
 
 At `18bce6844f7` repeat the [two-core recovery comparison](#p01-mixed-transaction-recovery-after-update-changes)
