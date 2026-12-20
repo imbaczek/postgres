@@ -521,6 +521,26 @@ snapshot sees more than one candidate."
                           (values tuple t)))
                       (values nil t)))))))))))
 
+(defun prepare-dml-prefix-filter (columns where accept)
+  "Evaluate a proven integer condition before decoding a variable-width tail.
+The single-column filter only handles equality. Here the private prefix row
+can serve several inputs, with ordinary deformation for NULLs and missing
+attributes. Only the complete matching tuple escapes the heap scan."
+  (multiple-value-bind (safe-p last-slot) (batch-integer-qualification-p where)
+    (when (and safe-p (<= 0 last-slot) (< (1+ last-slot) (length columns))
+               (loop for i from (1+ last-slot) below (length columns)
+                       thereis (heap-varlena-type-p (pg-column-type (aref columns i)))))
+      (let* ((end (1+ last-slot))
+             (layout (make-fixed-heap-row-layout (subseq columns 0 end))))
+        (when layout
+          (let* ((row (make-array (length columns)))
+                 (read-prefix (make-scan-slot-reader columns row nil nil layout)))
+            (lambda (page start limit infomask)
+              (funcall accept
+                       (or (funcall read-prefix page start limit infomask)
+                           (deform-heap-tuple page columns :start start :limit limit :metadata :none
+                                                           :destination row :decode-through last-slot))))))))))
+
 (defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
@@ -557,11 +577,14 @@ snapshot sees more than one candidate."
          (qualification (when (or integer-qualification-p
                                   (and (null plan) (null (pg-class-toast table))))
                           (prepared-row-qualification where integer-qualification-p)))
-         (raw-filter (when qualification (prepared-single-column-heap-filter table where)))
-         (values-filter (when qualification
-                          (lambda (values)
-                            (check-for-interrupts)
-                            (true-p (funcall qualification values)))))
+         (accept (when qualification
+                   (lambda (values)
+                     (check-for-interrupts)
+                     (true-p (funcall qualification values)))))
+         (prefix-filter (when (and accept integer-qualification-p (not decode-through) (not slot))
+                          (prepare-dml-prefix-filter columns where accept)))
+         (raw-filter (or prefix-filter (when qualification (prepared-single-column-heap-filter table where))))
+         (values-filter (unless prefix-filter accept))
          (prefilter (when (and slot (null qualification))
                       (let ((literal (second equality)))
                         (lambda (values)

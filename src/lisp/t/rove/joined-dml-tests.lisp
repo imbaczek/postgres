@@ -131,6 +131,37 @@
                          "DELETE FROM dst WHERE id::smallint = 1"))
             (rove:ok (not (batchable-p sql)))))))
 
+(cl-spec:defproperty dml-prefix-matches-deformed-qualification
+    ((x (range integer -32768 32767)) (y (range integer -32768 32767)))
+  (:about prepare-dml-prefix-filter)
+  (:trials (:normal 64))
+  (loop for type in '(:int2 :int4 :int8)
+        for columns = (vector (make-pg-column :attnum 1 :type type)
+                              (make-pg-column :attnum 2 :type type :missing-value 3)
+                              (make-pg-column :attnum 3 :type :text))
+        for where = (list :binop "<" (list :col 1 :type type)
+                          (list :col 2 :type type) :type :bool)
+        for evaluate = (prepared-row-qualification where t)
+        for filter = (prepare-dml-prefix-filter columns where
+                                                (lambda (row) (true-p (funcall evaluate row))))
+        always (and filter
+                    (loop for row in (list (vector x y "payload") (vector x +null+ "tail")
+                                           (vector x) (vector +null+ y "tail") (vector y x "é"))
+                          for tuple = (form-heap-tuple row (subseq columns 0 (length row)) 3 0 0 0 1)
+                          for page = (replace (make-page) tuple :start1 144)
+                          always (eq (funcall filter page 144 (+ 144 (length tuple))
+                                              (page-u16 page (+ 144 +heap-tuple-infomask-off+)))
+                                     (true-p (eval-expr where (deform-heap-tuple tuple columns))))))))
+
+(rove:deftest dml-prefix-qualification-reuses-only-fixed-inputs
+    (unit-check-property 'dml-prefix-matches-deformed-qualification)
+  (let ((columns (vector (make-pg-column :attnum 1 :type :text)
+                         (make-pg-column :attnum 2 :type :int4)
+                         (make-pg-column :attnum 3 :type :text))))
+    (rove:ng (prepare-dml-prefix-filter columns
+                                        '(:binop ">" (:col 2 :type :int4) (:const 0 :type :int4))
+                                        #'identity))))
+
 (rove:deftest raw-heap-equality-retains-signed-and-inline-text-matches
     (dolist (case (list (list :int2 -101 -100)
                         (list :int4 -101 -100)

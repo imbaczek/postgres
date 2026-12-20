@@ -2,6 +2,58 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 filtering UPDATE before decoding payloads
+
+On `8e4f76846ca`, moving 512 keys into an empty range took 2.91 ms
+median CPU across seven instrumented int4 runs. No postings were
+rebuilt. The candidate scan, including preparation of successor rows,
+took 2.16 ms, of which publication accounted for 1.07 ms.
+
+PostgreSQL's [slot_deform_heap_tuple](../backend/executor/execTuples.c)
+decodes through the requested attribute. [Batch UPDATE](backend/executor/exec_joined_dml.lisp)
+now evaluates proven integer conditions on a fixed prefix after the
+visibility check, before decoding a trailing variable-width field.
+The SELECT scan reader fills a private vector. For NULLs and missing
+columns, ordinary deformation fills the prefix. Matching rows still
+get independent, complete tuples. Full tuple decodes fell from 2,048
+to 512 in the instrumented key move.
+
+Repeat the [wide UPDATE comparison](#p01-wide-update-leaf-packing-and-unique-probes)
+with one warmup and eight alternating pairs per width, retaining GC.
+Check all rows. Changes are medians of paired ratios.
+
+| Key | CPU wins | CPU | Allocation | Median CPU vs C, before → after | 3× pairs |
+|---|---:|---:|---:|---:|---:|
+| Move int2 | 5/8 | −2.33% | −22.60% | 3.031× → 2.999× | 3 → 4 |
+| Move int4 | 4/8 | +0.73% | −21.22% | 2.848× → 2.970× | 6 → 4 |
+| Move int8 | 7/8 | −16.83% | −18.17% | 3.316× → 2.897× | 0 → 6 |
+| Retain int2 | 4/8 | −0.25% | −12.19% | 2.703× → 2.712× | 7 → 6 |
+| Retain int4 | 5/8 | −2.98% | −11.65% | 2.886× → 2.776× | 6 → 5 |
+| Retain int8 | 7/8 | −10.12% | −13.04% | 2.650× → 2.328× | 7 → 8 |
+
+Across widths, 3× CPU passes rose from 29 to 33 of 48. Key moves
+remain close to the limit. The earlier inline reader trial had
+16/24 key moves and 24/24 unchanged keys under 3×. The shared reader
+saves allocation on 47/48 pairs. With all rows qualifying on int4,
+CPU changed by −1.18% and allocation by +0.75%.
+
+The original bulk control saved 6.35% CPU and 11.88% allocation.
+Four-session mixed CPU varied from −1.88% in the initial comparison
+to +7.71% in the final one. A call trace showed all 192 mixed updates
+took the unique point path and none called the changed scan.
+
+The fresh serial and bulk controls on CPUs 6 and 11 passed 12/12.
+On CPU 6 the message modes passed 7/9, with batch at 3.18× median
+after 2.52× in the first trial. All nine recovery checks and all
+21 RSS growth pairs at 2× passed. Maximum peak / growth in KiB was
+160,948 / 672 for Lisp and 19,688 / 5,176 for C.
+
+Strict compilation, 2,535 Rove tests, 1,177 legacy checks, portal
+snapshots, concurrent updates and command completion passed. A separate
+C comparison checked NULLs and long text under compound predicates,
+rollback, duplicate rejection and a forced restart. Evidence is in
+`../pg-ha-artifacts/pg-update-move.U7QACl`. Suite v1 is unchanged.
+
 ## P01 wide UPDATE leaf packing and unique probes
 
 On `3288e99200b`, updating 512 of 2,048 rows with int4 keys and
