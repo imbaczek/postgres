@@ -73,7 +73,7 @@
   (bytes 0))
 
 (defstruct top-n-key-cutoff
-  slot descending-p value item-size-bound)
+  slot descending-p value item-size-bound rejected-p)
 
 (defstruct (select-top-n-collector (:constructor %make-select-top-n-collector))
   limit
@@ -283,7 +283,12 @@
                (svref (select-top-n-item-keys
                        (aref (select-top-n-collector-heap collector)
                              (or (select-top-n-collector-ring-head collector) 0))) 0))))
-      (t (fill keys nil) nil))))
+      (t
+       ;; Ordered inputs can replace the worst key on every row. Let
+       ;; scans delay early comparisons until the collector discards one.
+       (when (cdr scratch) (setf (top-n-key-cutoff-rejected-p (cdr scratch)) t))
+       (fill keys nil)
+       nil))))
 
 (defun select-top-n-collector-rows (collector &optional with-origins with-presence)
   (mapcar (cond

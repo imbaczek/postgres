@@ -1277,6 +1277,52 @@ for integers and 5.30 MB for varchar. The 500-row Boolean cascade allocated
 0.99 MB. The live fixture also verifies blocked parent changes, savepoint
 rollback, concurrent child updates, and crash recovery.
 
+## P11 integer keys in bounded sorts
+
+[PostgreSQL's bounded sorter](../backend/utils/sort/tuplesort.c)
+discards candidates that cannot beat the worst retained tuple. A
+[fixed-width scan](backend/executor/exec_cursor.lisp) can make that
+decision before decoding the rest of a canonical tuple. For a single
+signed integer key, later equal keys lose the stable arrival-order tie.
+NULLs and noncanonical layouts still reach the collector. Spill clears
+the live cutoff. The scan starts testing on the next page after the
+[collector](backend/executor/exec_order.lisp) first rejects a row.
+
+The P11 bounded view keeps 128 of 12,000 rows. Switching the reader
+on immediately cost 3.6–6.1% CPU on ordered inputs, where every row
+improves the result. The final same-server comparison switched the
+collector's rejection signal over four ABBA blocks on CPU 6, with 12
+queries per arm. All 24 shuffled pairs used less CPU. The first
+ordered int4 comparison still measured +4.74% during concurrent
+compilation. A separate ordered check used 48 queries per arm in
+four BAAB blocks with compilation finished and disabled construction
+of the rejector in the baseline. Each arm checked the 128 output
+rows against C before timing and checked every count. Smallint is a
+supplemental control.
+
+| Key | Shuffled CPU | Shuffled elapsed | Shuffled allocation | Ordered CPU, longer batches |
+|---|---:|---:|---:|---:|
+| int2 | −41.57% | −38.23% | −1.20% | −0.60% |
+| int4 | −45.59% | −41.65% | +1.08% | −0.84% |
+| int8 | −45.32% | −40.94% | +0.76% | −0.14% |
+
+These are median paired changes. The separate fresh P11 check used
+all 12 manifest commands. All 28 CPU medians met 2× C. Shuffled
+bounded int4 and int8 measured 1.189× and 1.291×, compared with
+2.010× and 2.253× in the prior qualification. Ordered bounded int4
+and int8 measured 1.312× and 1.441×. CPU passed 21/28 complete phases
+and 860/868 pairs at 3×, 11/28 and 796/868 at 2×. All RSS growth
+pairs met 2×, worst 0.308×. Absolute peaks were 164100 / 25704 KiB
+for Lisp / C.
+
+Five primary, two ordered and one shuffled CPU samples exceeded 3×.
+Both int4 bounded misses occurred at sample three. The largest ratio
+was 10.024× on a direct int4 count. These runs lack per-query GC
+measurements, so the cause remains open. The frozen score is unchanged.
+The local archive `../pg-ha-artifacts/pg-topn-fixed.in8O0X` includes
+156 additional comparisons with C covering signed widths, ties, NULL
+ordering, transaction-local edits, offsets and two memory settings.
+
 ## Views
 
 The first P11 performance pass used 12,000 rows per type, seven CPU samples,

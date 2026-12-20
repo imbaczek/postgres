@@ -641,6 +641,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   also passed in the [current](performance-v1-current.csv) run.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
+- [x] [Reject integer keys before full row decoding](BENCHMARKING-storage.md#p11-integer-keys-in-bounded-sorts)
+  in bounded P11 sorts. Shuffled int4 and int8 medians reached
+  1.189× and 1.291× C. All 28 CPU medians and 868 RSS growth pairs
+  met 2×. Eight CPU samples still exceeded 3×.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
   All 868 Suite v1 pairs passed at 3× on both December 19 and 20.
   Investigate repeatable regressions across matched runs. Across three

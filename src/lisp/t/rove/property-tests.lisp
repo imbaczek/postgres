@@ -325,7 +325,8 @@
              (offer-select-top-n-row collector (car scratch) scratch)
              (setf expected (merge 'list expected (list (cons value id)) #'< :key #'car))
              (when (> (length expected) limit) (setf expected (butlast expected)))
-          always (and (if (<= id start)
+          always (and (eq (top-n-key-cutoff-rejected-p cutoff) (>= id start))
+                      (if (<= id start)
                           (select-top-n-collector-ring-head collector)
                           (null (select-top-n-collector-ring-head collector)))
                       (or (< (length expected) limit)
@@ -333,6 +334,32 @@
           finally (return (equal (mapcar #'cdr expected)
                                  (mapcar (lambda (row) (aref row 1))
                                          (select-top-n-collector-rows collector)))))))
+
+(cl-spec:defproperty unit-top-n-signed-cutoff
+    ((key (range integer -32768 32767)) (other (range integer -32768 32767))
+                                        (descending (range integer 0 1)))
+  (:about make-top-n-integer-rejector)
+  (:trials (:normal 200))
+  (loop for type in '(:int2 :int4 :int8)
+        for shift in '(0 16 48)
+        for columns = (vector (make-pg-column :type :int2) (make-pg-column :type type))
+        for layout = (make-fixed-heap-row-layout columns)
+        for cutoff = (make-top-n-key-cutoff :slot 1 :descending-p (plusp descending))
+        for reject = (make-top-n-integer-rejector columns layout cutoff)
+        for bound = (ash key shift)
+        always
+        (flet ((rejected (value)
+                 (let ((tuple (form-heap-tuple (vector 42 value) columns +frozen-xid+ 0 0 0 1)))
+                   (funcall reject tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+)))))
+          (setf (top-n-key-cutoff-value cutoff) bound)
+          (and (not (rejected +null+))
+               (loop for value in (list bound (ash other shift) (- (ash 32768 shift))
+                                        (1- (ash 32768 shift)))
+                     always (eq (rejected value)
+                                (if (plusp descending) (<= value bound) (>= value bound))))
+               (loop for inactive in (list +null+ nil)
+                     do (setf (top-n-key-cutoff-value cutoff) inactive)
+                     never (rejected bound))))))
 
 (defun unit-check-property (name)
   "Run a registered property and retain its seed/counterexample in failure output."
@@ -439,7 +466,8 @@
 
 (rove:deftest generated-unit-top-n
     (unit-check-property 'unit-top-n-matches-stable-sort)
-  (unit-check-property 'unit-top-n-changing-order))
+  (unit-check-property 'unit-top-n-changing-order)
+  (unit-check-property 'unit-top-n-signed-cutoff))
 
 (rove:deftest top-n-single-key-order-matches-generic-order
     (loop for (type . keys) in

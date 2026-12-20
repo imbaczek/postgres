@@ -541,6 +541,21 @@ such as regex programs and Top-N cutoffs require ASCII."
         (let ((first (+ start offset)))
           (values (funcall span-compare page first (+ first +sql-uuid-size+)) t))))))
 
+(defun make-top-n-integer-rejector (columns layout cutoff)
+  "Compare just the signed key of a canonical fixed row against the full heap.
+Equal later keys lose the arrival-order tie. A missing or NULL cutoff leaves
+the decision to the collector, including after a switch to external sort."
+  (when (and layout cutoff (scan-integer-column-p columns (top-n-key-cutoff-slot cutoff)))
+    (let* ((attribute (aref (cdr layout) (top-n-key-cutoff-slot cutoff)))
+           (offset (car attribute))
+           (reader (cdr attribute))
+           (descending-p (top-n-key-cutoff-descending-p cutoff)))
+      (lambda (page start limit infomask)
+        (let ((key (top-n-key-cutoff-value cutoff)))
+          (when (and (integerp key) (canonical-fixed-heap-row-p page start limit infomask layout))
+            (let ((value (funcall reader page (+ start offset))))
+              (values (if descending-p (<= value key) (>= value key)) t))))))))
+
 (defun make-top-n-uuid-rejector (columns fixed-layout cutoff)
   "Reject canonical UUID rows whose key cannot enter the full heap.
 A later row with an equal key loses the arrival-order tie breaker."
@@ -1302,6 +1317,10 @@ requires the physical column count to equal the number of decoded slots."
          (page-predicate
            (or rejector (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                          pattern-slot span-compare (cdr scratch))))
+         (integer-rejector
+           (unless page-predicate
+             (let ((reject (make-top-n-integer-rejector columns fixed-layout (cdr scratch))))
+               (when reject (make-adaptive-page-rejector reject)))))
          (key-projection
            (or (when (and page-predicate (eq values-mode :inline))
                  (make-inline-text-key-reader columns filter-slot key-slot))
@@ -1366,7 +1385,11 @@ requires the physical column count to equal the number of decoded slots."
                    (return (values matches t)))))
              (setf page-reader (make-visible-heap-page-reader
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
-                                count-only-p page-predicate key-projection scratch
+                                count-only-p
+                                (or page-predicate
+                                    (and integer-rejector (top-n-key-cutoff-rejected-p (cdr scratch))
+                                         integer-rejector))
+                                key-projection scratch
                                 materialize-filter-row pattern-slot octet-slots (wire-text-slots-for-scan node)
                                 (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))
      nil
