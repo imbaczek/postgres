@@ -512,7 +512,8 @@
       (rove:ok (eq :text closed))))
 
 (rove:deftest query-owner-close-inside-callback-does-not-save-state
-    (let* ((owner (make-query-execution-owner))
+    (let* ((*session-query-owner-scratch* (list nil))
+           (owner (make-query-execution-owner))
            (bindings (query-execution-owner-bindings owner))
            (index (query-owner-binding-index bindings '*subquery-result-cache*))
            (original-cache (svref bindings index))
@@ -532,8 +533,37 @@
              (rove:ok (close-query-execution-owner owner)))
         (close-query-execution-owner owner))))
 
+(rove:deftest query-owner-reuses-only-retired-bindings
+    (let* ((*session-query-owner-scratch* (list (vector :old-layout)))
+           (*query-parameter-values* (vector 41))
+           (first (make-query-execution-owner :defer-temp-p t))
+           (bindings (query-owner-binding-vector first))
+           (second nil)
+           (third nil))
+      (unwind-protect
+           (progn
+             (rove:ok (eq *query-parameter-values*
+                          (query-execution-owner-binding first '*query-parameter-values*)))
+             (rove:ok (close-query-execution-owner first))
+             (rove:ok (eq bindings (car *session-query-owner-scratch*)))
+             (rove:ok (every #'null bindings))
+             (let ((*query-parameter-values* (vector 42)))
+               (setf second (make-query-execution-owner))
+               (rove:ok (eq bindings (query-owner-binding-vector second)))
+               (rove:ok (eq *query-parameter-values*
+                            (query-execution-owner-binding second '*query-parameter-values*))))
+             (setf third (make-query-execution-owner))
+             (rove:ng (eq bindings (query-owner-binding-vector third)))
+             (rove:ok (eq *query-parameter-values*
+                          (query-execution-owner-binding third '*query-parameter-values*)))
+             (close-query-execution-owner third)
+             (rove:ok (equalp #(42) (query-execution-owner-binding second '*query-parameter-values*))))
+        (dolist (owner (list first second third))
+          (when owner (close-query-execution-owner owner))))))
+
 (rove:deftest query-owner-failed-closer-retains-snapshot-and-census
-    (let ((*active-snapshot-set* (make-hash-table :test #'eq))
+    (let ((*session-query-owner-scratch* (list nil))
+          (*active-snapshot-set* (make-hash-table :test #'eq))
           (*active-snapshots* 0)
           (owner (make-query-execution-owner))
           (calls 0))
@@ -548,9 +578,11 @@
                 (query-execution-owner-reload-state)
                 (when (= (incf calls) 1) (error "retry this closer"))))
              (rove:ok (not (close-query-execution-owner owner)))
+             (rove:ok (null (car *session-query-owner-scratch*)))
              (rove:ok (= 1 *active-snapshots*))
              (rove:ok (member owner (query-execution-owner-reload-state)))
              (rove:ok (close-query-execution-owner owner))
+             (rove:ok (car *session-query-owner-scratch*))
              (rove:ok (zerop *active-snapshots*))
              (rove:ok (= 2 calls))
              (rove:ok (close-query-execution-owner owner))

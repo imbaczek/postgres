@@ -502,7 +502,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   repeat medians met 3× on CPU 8. Serial still missed 5/30 pairs.
   One-pass batch missed once per core. The 19 P08 control jobs had
   five missed pipeline medians including three absent-key cases.
-  Check pipeline CPU for present and absent keys together.
+  [Portal binding reuse](BENCHMARKING-diagnostics.md#p08-portal-binding-reuse)
+  saved 4.01% CPU on pipeline hits and 5.76% on misses, with 13.53%
+  less allocation overall. The standalone P08 rerun passed 37/38
+  CPU medians at 3×. UUID pipeline hits remained at 3.10×.
   The [durable control check](BENCHMARKING-diagnostics.md#p01-batch-cpu-and-the-durable-control-boundary)
   passed 5/6 batch pairs at 3× with higher absolute CPU on both engines.
   All three wire modes recovered a complete WAL tail after a crash

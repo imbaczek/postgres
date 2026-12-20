@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 portal binding reuse
+
+At `4889f555ac9`, allocation profiles of both int4 and varchar pipeline
+reads implicated query owner binding capture. Compare PostgreSQL's
+[exec_bind_message](../backend/tcop/postgres.c) and
+[PortalDrop](../backend/utils/mmgr/portalmem.c) for portal lifetime.
+Each frontend loop now keeps at most one cleared vector after successful
+retirement. Suspended owners and failed cleanup attempts keep their own
+bindings. A callback closing its own owner bypasses reuse.
+
+On CPU 8, alternate the old and revised capture and unregister functions
+around the same C sample. Each triple checks 3,000 prepared reads at
+depth 32 over 50,000 rows. Run six triples each for hits and misses on
+int4, int8, UUID, text and varchar(127). Shared backends preclude a
+per-version RSS comparison.
+
+| Paired median change | CPU | Elapsed | Allocation | CPU wins |
+|---|---:|---:|---:|---:|
+| Hits | −4.01% | −2.17% | −13.44% | 23/30 |
+| Misses | −5.76% | −2.87% | −13.75% | 26/30 |
+| All | −4.99% | −2.74% | −13.53% | 49/60 |
+
+Median allocation fell from 2,241 to 1,937 bytes/read and total GC CPU
+from 32.48 to 12.77 ms. CPU passed 58 → 60/60 at 3× and stayed 1/60 at
+2×. Text misses split 3/6 with +1.06% median CPU. A separate depth 1
+and 32 comparison saved allocation in 120/120 pairs. Serial CPU changed
+by −0.78%, too small to call.
+
+A live reload shared the compiler cache during that second comparison
+and interrupted the first standalone run. Exclude that entire standalone
+attempt. With an isolated cache and unchanged compiled files, all 19
+frozen P08 point jobs completed. CPU passed 111/114 pairs, 36/38 whole
+phases and 37/38 medians at 3× (87, 26 and 29 at 2×). Pipeline hits
+missed twice on UUID (3.10× median) and once on int4. All 114 RSS
+deltas met 2×. Median ready, maximum peak and maximum growth in KiB
+were 160,468 / 205,572 / 45,128 for Lisp and 14,644 / 50,464 / 35,952
+for C. This subset leaves the full Suite v1 score unchanged.
+On CPUs 6 and 11, P01 mixed transactions passed 17/18 CPU pairs
+at 3× (one pipeline sample at 3.03×). All three recovery boundaries
+passed in each mode on both cores. Serial and UPDATE controls passed
+12/12 CPU pairs. All 30 RSS deltas met 2×.
+
+Local archive `pg-bind-profile.kC44Fe` includes the excluded logs,
+scripts, raw observations and summary checks.
+
 ## P01 point reads after updates
 
 At `e774965fd4b`, a second physical index entry made an immediate

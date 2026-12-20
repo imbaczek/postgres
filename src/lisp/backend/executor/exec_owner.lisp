@@ -76,6 +76,16 @@ one extra broadcast.")
 
 (defvar *query-execution-owner-reload-wait-hook* nil)
 
+(defvar *session-query-owner-scratch* nil
+  "One cleared binding vector per frontend loop. A live or suspended
+owner has exclusive use until retirement, including cleanup retries.")
+
+(defun take-query-owner-bindings (size)
+  "Claim the spare before running any initializers. Reload can change the layout."
+  (let ((spare (when *session-query-owner-scratch*
+                 (shiftf (car *session-query-owner-scratch*) nil))))
+    (if (and spare (= (length spare) size)) spare (make-array size))))
+
 (defun query-owner-binding-vector (owner)
   (or (query-execution-owner-bindings owner) (error "query owner is closed")))
 
@@ -86,6 +96,7 @@ dynamic value. An explicit initializer gives each owner private state."
                          collect (if (consp spec) spec
                                      `(,spec (and (boundp ',spec) (symbol-value ',spec))))))
          (symbols (mapcar #'first bindings))
+         (context (gensym "CONTEXT-"))
          (scan-symbols '(*query-parameter-types* *query-parameter-values*
                          *subquery-registered-relations* *query-executor-tables*
                          *datum-origin-capture* *select-toast-demand* *select-toast-slice-plan*
@@ -104,7 +115,11 @@ dynamic value. An explicit initializer gives each owner private state."
                  (eq (query-execution-owner-state owner) :open)))))
       `(progn
          (defun capture-query-owner-bindings ()
-           (vector ',symbols ,@(mapcar #'second bindings)))
+           (let ((,context (take-query-owner-bindings ,(1+ (length symbols)))))
+             (setf (svref ,context 0) ',symbols
+                   ,@(loop for binding in bindings for i from 1
+                           append `((svref ,context ,i) ,(second binding))))
+             ,context))
          (defun query-owner-binding-index (bindings symbol)
            (or (if (equal (svref bindings 0) ',symbols)
                    (case symbol
@@ -349,13 +364,20 @@ The owner retains its own registration until its executable state is retired."
 
 (defun unregister-query-execution-owner (owner)
   "Retire a fully cleaned owner and its backend count in one registry update."
-  (with-query-execution-owner-registry-update
-    (let ((backend (query-execution-owner-backend owner)))
-      (when (and (remhash owner *query-execution-owners*) backend)
-        (decf (backend-query-owner-count backend)))
-      (setf (query-execution-owner-state owner) :closed
-            (query-execution-owner-bindings owner) nil
-            (query-execution-owner-backend owner) nil))))
+  (let ((bindings (query-execution-owner-bindings owner)))
+    (with-query-execution-owner-registry-update
+      (let ((backend (query-execution-owner-backend owner)))
+        (when (and (remhash owner *query-execution-owners*) backend)
+          (decf (backend-query-owner-count backend)))
+        (setf (query-execution-owner-state owner) :closed
+              (query-execution-owner-bindings owner) nil
+              (query-execution-owner-backend owner) nil)))
+    ;; A callback closing its own owner may still have the vector in scope.
+    (when (and bindings *session-query-owner-scratch*
+               (null (car *session-query-owner-scratch*))
+               (not (eq owner *query-execution-owner*)))
+      (setf (car *session-query-owner-scratch*) (fill bindings nil)))
+    nil))
 
 (defun close-query-execution-owner (owner)
   "Close owned state without a registry mutex. Return success and cleanup failures.
