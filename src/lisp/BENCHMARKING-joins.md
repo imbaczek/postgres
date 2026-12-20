@@ -2,6 +2,54 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Fixed-point float coefficients
+
+On `80e9304eb12`, [float encoding](backend/executor/exec_result.lisp)
+still allocated a string of decimal digits per nonzero value. The
+[converter](backend/utils/adt/float.lisp) now searches for the shortest
+decimal inside PostgreSQL's [open rounding interval](../common/ryu_common.h)
+and gives the wire integer writer the coefficient and scale. This covers
+default shortest output from 1/32 in magnitude up to the scientific
+notation cutoff. The general printer handles the remaining cases.
+
+Repeat the [same ten alternating pairs](#binding-arithmetic-projections)
+per case with 18 executions per arm. CPU includes GC. Ratios are
+medians relative to C and changes are medians of paired differences.
+
+| Division | Parent | Final | CPU wins | CPU change | Allocation change |
+|---|---:|---:|---:|---:|---:|
+| Float4 ASC | 3.113× | 2.594× | 10/10 | −14.62% | −21.17% |
+| Float8 ASC | 3.130× | 2.671× | 9/10 | −14.35% | −22.71% |
+| Float4 DESC | 3.127× | 2.934× | 9/10 | −7.12% | −16.62% |
+| Float8 DESC | 3.264× | 3.034× | 7/10 | −6.27% | −18.30% |
+
+Float CPU passes rose from 8 to 31 of 40 at 3×. Allocation fell in
+all 40 pairs. The 120 integer and decimal controls went from 113
+to 115 passes. Combined CPU passes rose from 121 to 146 of 160 and
+held at 11 within 2×. The initial version using fixnum declarations
+passed 148/160 against 125/160, with 6 against 7 at 2×.
+
+Fresh processes ran all six ASC cases three times on CPU 12. All 18
+RSS growth pairs passed 2× in each run. Peak and maximum growth
+above ready are in KiB.
+
+| Build | Float4 CPU | Float8 CPU | CPU ≤3× / ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| Parent | 3.336× | 3.311× | 12 / 0 of 18 | 161,268 / 1,056 | 17,500 / 3,172 |
+| Initial | 2.457× | 2.165× | 18 / 2 of 18 | 161,224 / 912 | 17,628 / 3,364 |
+| Final | 2.544× | 2.737× | 17 / 1 of 18 | 161,340 / 1,028 | 17,692 / 3,428 |
+
+Fresh float4/float8 CPU went from 12.44/12.38 to 10.93/11.09 ms
+on Lisp and 3.73/3.74 to 4.30/4.05 ms on C. One float8 sample took
+3.039×. GC moved from multiplication to reverse division. Float text
+encoding accounted for 21/264 CPU samples, down from 48/229.
+
+SQL and wire spelling matched the pinned C build's
+[float4](../common/f2s.c) and [float8](../common/d2s.c) converters on
+102,156 and 224,694 sampled values respectively. All 864 precision
+fields and 1,568 arithmetic outcomes matched C. See supplemental
+archive `pg-float-digits.EacPZz`. Suite v1 is unchanged.
+
 ## Binding arithmetic projections
 
 Starting from `80707c375cf`, use the same [ordered expressions](#already-ordered-projections)

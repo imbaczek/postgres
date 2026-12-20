@@ -867,6 +867,30 @@
          (= 255 (aref buffer 1))
          (string= expected (bytes->string buffer :start 2)))))
 
+(cl-spec:defproperty shortest-fixed-float-rounding
+    ((fraction (range integer 0 4503599627370495))
+     (exponent (range integer -5 48)) (single-p boolean) (negative-p boolean))
+  (:about shortest-fixed-coefficient)
+  (:trials (:normal 500))
+  (let* ((type (if single-p :float4 :float8))
+         (width (if single-p 23 52))
+         (bias (if single-p 127 1023))
+         (e (if single-p (- (mod (+ exponent 5) 24) 5) exponent))
+         (bits (+ (ash (+ e bias) width) (ldb (byte width 0) fraction)))
+         (magnitude (sql-float-from-bits bits type))
+         (value (if negative-p (- magnitude) magnitude))
+         (exact (rational value))
+         (half-unit (expt 2 (- e width 1))))
+    (multiple-value-bind (coefficient scale) (shortest-fixed-coefficient value type)
+      (and coefficient
+           (let ((power (expt 10 scale)))
+             (and (= coefficient (round (* exact power)))
+                  (< (abs (- exact (/ coefficient power))) half-unit)
+                  ;; Every coarser decimal grid is a subset of this one.
+                  (or (zerop scale)
+                      (let ((shorter (/ power 10)))
+                        (>= (abs (- exact (/ (round (* exact shorter)) shorter))) half-unit)))))))))
+
 (cl-spec:defproperty float-text-matches-sql-output
     ((bits (range integer 0 18446744073709551615))
      (precision (range integer -15 3)) (single-p boolean))
@@ -887,6 +911,18 @@
 
 (rove:deftest float-text-row-boundaries
     (unit-check-property 'float-text-matches-sql-output)
+  (unit-check-property 'shortest-fixed-float-rounding)
+  (dolist (type '(:float4 :float8))
+    (let* ((one (if (eq type :float4) 1f0 1d0))
+           (limit (if (eq type :float4) 1000000 1000000000000000)))
+      (rove:ok (null (shortest-fixed-coefficient (scale-float one -6) type)))
+      (rove:ok (equal '(3125 5) (multiple-value-list (shortest-fixed-coefficient (scale-float one -5) type))))
+      (rove:ok (= (1- limit) (shortest-fixed-coefficient (float (1- limit) one) type)))
+      (let* ((bits (sql-float-bits (float limit one) type))
+             (last-fixed (sql-float-from-bits (1- bits) type)))
+        (rove:ok (string= (if (eq type :float4) "999999.94" "999999999999999.9")
+                          (sql-float-output last-fixed type))))
+      (rove:ok (null (shortest-fixed-coefficient (float limit one) type)))))
   (let ((*backend* nil) (*select-result-formats* #(0)))
     (dolist (type '(:float4 :float8))
       (dolist (expected '("0" "-0" "0.0001" "-0.0125" "125.25" "-1000"

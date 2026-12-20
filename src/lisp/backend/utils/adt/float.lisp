@@ -205,10 +205,46 @@ behavior of the supported C peer's libc and is not portable across all hosts."
       (loop while (zerop (rem rounded 10)) do (setf rounded (truncate rounded 10)))
       (values (1+ exponent) (format nil "~d" rounded)))))
 
+(defun shortest-fixed-coefficient (value type)
+  "Return a signed decimal coefficient and scale, or NIL for the general printer.
+For magnitudes from 1/32 to the fixed notation cutoff, one binary unit
+is 1/D with D at most 2^57. At each scale the two neighboring decimals
+are REMAINDER and D-REMAINDER away in units of 1/(D*POWER).
+PostgreSQL excludes both half-unit endpoints (ryu_common.h). Unlike
+FLONUM-TO-DIGITS this also avoids allocating a digit string for the wire."
+  (declare (optimize (speed 3)))
+  (multiple-value-bind (mantissa exponent sign) (integer-decode-float value)
+    (let ((single (eq type :float4)))
+      (when (and (eq single (typep value 'single-float))
+                 (<= (if single -28 -57) exponent -1))
+        (let* ((d (ash 1 (- exponent)))
+               (mask (1- d))
+               (coefficient (ash mantissa exponent))
+               (remainder (logand mantissa mask))
+               (power 1))
+          ;; POWER stops as soon as it exceeds D at the latest, so it
+          ;; and 10*REMAINDER fit in 61 bits. COEFFICIENT stays below
+          ;; ten times the 53-bit mantissa.
+          (declare (type (unsigned-byte 61) d mask coefficient remainder power))
+          (when (< coefficient (if single 1000000 1000000000000000))
+            ;; Powers of two have unequal margins, but reach their exact
+            ;; decimal within five places, before either neighbor qualifies.
+            (loop for scale fixnum from 0
+                  for gap of-type (unsigned-byte 61) = (- d remainder)
+                  when (< (* 2 (min remainder gap)) power)
+                    return (values (* sign (if (or (> remainder gap)
+                                                   (and (= remainder gap) (oddp coefficient)))
+                                               (1+ coefficient) coefficient))
+                                   scale)
+                  do (let ((next (* 10 remainder)))
+                       (setf coefficient (+ (* 10 coefficient) (ash next exponent))
+                             remainder (logand next mask)
+                             power (* 10 power))))))))))
+
 (defun sql-float-output-parts (value type extra-digits)
   "Return complete text for zero, special values and scientific notation.
-For fixed notation return the digits, point position and negative flag so
-both the SQL text and wire encoders use the same rounding and thresholds."
+For fixed notation return a signed integer and scale when available,
+otherwise a digit string, point position and negative flag."
   (cond ((sb-ext:float-nan-p value) "NaN")
         ((sb-ext:float-infinity-p value) (if (minusp value) "-Infinity" "Infinity"))
         ((zerop value) (if (minusp (float-sign value)) "-0" "0"))
@@ -217,6 +253,9 @@ both the SQL text and wire encoders use the same rounding and thresholds."
                 (shortest-p (plusp extra-digits))
                 (base (if (eq type :float4) 6 15))
                 (precision (if shortest-p base (max 1 (+ extra-digits base)))))
+           (when shortest-p
+             (multiple-value-bind (coefficient scale) (shortest-fixed-coefficient value type)
+               (when coefficient (return-from sql-float-output-parts (values coefficient scale)))))
            (multiple-value-bind (position digits)
                (if shortest-p (sb-impl::flonum-to-digits (abs value))
                    (sql-float-significant-digits value precision))
@@ -230,6 +269,10 @@ both the SQL text and wire encoders use the same rounding and thresholds."
 (defun sql-float-output (value type &optional (extra-digits 1))
   "Format an IEEE value with PostgreSQL's default shortest output mode."
   (multiple-value-bind (digits position negative-p) (sql-float-output-parts value type extra-digits)
+    (when (integerp digits)
+      (setf negative-p (minusp digits)
+            digits (write-to-string (abs digits) :base 10 :radix nil)
+            position (- (length digits) position)))
     (if position
         (let ((length (length digits)))
           (concatenate 'string (if negative-p "-" "")

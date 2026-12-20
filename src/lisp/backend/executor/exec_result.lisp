@@ -262,6 +262,24 @@ FIRST excludes any sign. POINT has room for at least one integral digit."
       (fill buffer (char-code #\0) :start first :end (- end digits)))
   (setf (aref buffer point) (char-code #\.)))
 
+(defun try-store-fixed-decimal (coefficient scale buffer start)
+  "Write a signed coefficient with nonnegative SCALE fractional places.
+Return NIL without writing if the magnitude or the field exceeds capacity."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start))
+  (let ((magnitude (abs coefficient)))
+    (when (typep magnitude '(unsigned-byte 64))
+      (let* ((digits (wire-integer-size magnitude))
+             (first (+ start (if (minusp coefficient) 1 0)))
+             (point (+ first (max 1 (- digits scale))))
+             (end (if (zerop scale) point (+ point 1 scale))))
+        (when (<= end (length buffer))
+          (when (minusp coefficient) (setf (aref buffer start) (char-code #\-)))
+          (store-wire-integer magnitude buffer end)
+          (when (plusp scale)
+            (place-wire-decimal-point buffer first point end digits))
+          end)))))
+
 (defun try-store-numeric-text (value buffer start)
   "Use the wire integer writer for finite coefficients of up to 64 bits.
 Unlike SQL-NUMERIC-OUTPUT this writes directly into a bounded DataRow.
@@ -269,20 +287,7 @@ Return NIL without writing for special values, larger magnitudes or short buffer
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum start))
   (when (or (integerp value) (sql-decimal-p value))
-    (let* ((coefficient (sql-numeric-coefficient value))
-           (magnitude (abs coefficient))
-           (scale (sql-numeric-scale value)))
-      (when (typep magnitude '(unsigned-byte 64))
-        (let* ((digits (wire-integer-size magnitude))
-               (first (+ start (if (minusp coefficient) 1 0)))
-               (point (+ first (max 1 (- digits scale))))
-               (end (if (zerop scale) point (+ point 1 scale))))
-          (when (<= end (length buffer))
-            (when (minusp coefficient) (setf (aref buffer start) (char-code #\-)))
-            (store-wire-integer magnitude buffer end)
-            (when (plusp scale)
-              (place-wire-decimal-point buffer first point end digits))
-            end))))))
+    (try-store-fixed-decimal (sql-numeric-coefficient value) (sql-numeric-scale value) buffer start)))
 
 (defun try-store-float-text (value type buffer start)
   "Emit digits directly without constructing a complete fixed-point field string.
@@ -291,6 +296,8 @@ Use the complete ASCII spelling for other formats. Leave short buffers untouched
            (type fixnum start))
   (multiple-value-bind (text position negative-p)
       (sql-float-output-parts value type (session-extra-float-digits))
+    (when (integerp text)
+      (return-from try-store-float-text (try-store-fixed-decimal text position buffer start)))
     (unless position
       (return-from try-store-float-text (try-copy-ascii-string-to-octets text buffer start (length buffer))))
     (let* ((digits (length text))
