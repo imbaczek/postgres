@@ -2973,17 +2973,27 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                     (setf reopen restart finish end-probe)
                     (values iterator finish))))))))))
 
+(declaim (inline merge-key-compare))
+
+(defun merge-key-compare (a b)
+  "Compare non-NULL keys admitted by CHOOSE-INDEX-JOIN-ALTERNATIVE."
+  (cond ((eql a b) 0)
+        ((sql-uuid-p a) (sql-uuid-compare a b))
+        ((< a b) -1)
+        (t 1)))
+
 (defun make-ordered-left-join-iterator (join left right reuse-row-p)
   "Merge ascending inputs, retaining the current preserved key group.
 Like ExecMergeJoin, restore the group on repeated index keys. Keep the
 first row directly and spool only additional rows of a matching group.
 The ordered scan may stop as soon as the preserved input runs out."
   (multiple-value-bind (qualify mode extend) (bind-select-join-pair join reuse-row-p)
-    (let ((left-slot (getf join :left-slot)) (right-slot (getf join :right-slot))
-                                             (nulls (make-array (getf join :right-width) :initial-element +null+))
-                                             (left-row nil) (left-origins nil) (left-presence nil) (right-row nil) (right-origins nil) (right-presence nil)
-                                             (started nil) (key nil) (group-first nil) (origins nil) (presence nil)
-                                             (store nil) (reader nil) (rewind nil))
+    (let ((left-slot (getf join :left-slot))
+          (right-slot (getf join :right-slot))
+          (nulls (make-array (getf join :right-width) :initial-element +null+))
+          (left-row nil) (left-origins nil) (left-presence nil) (right-row nil) (right-origins nil) (right-presence nil)
+          (started nil) (key nil) (group-first nil) (origins nil) (presence nil)
+          (store nil) (reader nil) (rewind nil))
       (labels ((advance-left ()
                  (multiple-value-bind (row found o context p) (sql-iterator-next left)
                    (declare (ignore context))
@@ -2995,7 +3005,12 @@ The ordered scan may stop as soon as the preserved input runs out."
                      (setf right-row (and found row) right-origins o right-presence p)
                      (unless (and found (eq (aref row right-slot) +null+)) (return)))))
                (same-left ()
-                 (and left-row (eql (aref left-row left-slot) key)))
+                 (and left-row (not (eq (aref left-row left-slot) +null+))
+                      (zerop (merge-key-compare (aref left-row left-slot) key))))
+               (compare-inputs ()
+                 (let ((a (aref left-row left-slot))
+                       (b (and right-row (aref right-row right-slot))))
+                   (if (or (not right-row) (eq a +null+)) -1 (merge-key-compare a b))))
                (group-next ()
                  (when (same-left)
                    (multiple-value-prog1 (values left-row t left-origins nil left-presence)
@@ -3026,17 +3041,17 @@ The ordered scan may stop as soon as the preserved input runs out."
                           (declare (ignore context))
                           (when found (return (emit row o p)))))
                       (advance-right)
-                      (if (and right-row (eql (aref right-row right-slot) key))
+                      (if (and right-row (zerop (merge-key-compare (aref right-row right-slot) key)))
                           (progn
                             (when rewind (funcall rewind))
                             (return (emit group-first origins presence)))
                           (clear-group)))
                      ((not left-row) (return))
-                     ((or (not right-row) (eq (aref left-row left-slot) +null+) (< (aref left-row left-slot) (aref right-row right-slot)))
-                      (return (multiple-value-prog1 (funcall extend left-row left-origins left-presence nulls nil)
-                                (advance-left))))
-                     ((> (aref left-row left-slot) (aref right-row right-slot)) (advance-right))
-                     (t (mark-group) (return (emit group-first origins presence)))))))
+                     (t (ecase (compare-inputs)
+                          (-1 (return (multiple-value-prog1 (funcall extend left-row left-origins left-presence nulls nil)
+                                        (advance-left))))
+                          (1 (advance-right))
+                          (0 (mark-group) (return (emit group-first origins presence)))))))))
         (make-sql-iterator
          #'pull
          (lambda ()
@@ -5182,16 +5197,37 @@ caller accepts a single COUNT(*) marker, including through identity views."
                    (values (reduce-scalar-heap table snapshot (shiftf reader nil)
                                                (shiftf fallback nil) descriptors) t)))))))))))
 
+(defun sort-merge-keys (keys uuid-p)
+  "Verify monotonicity on the full input before skipping the general sort.
+Equal keys are interchangeable. Reverse a descending run in place and
+keep the specialized integer sort for inputs with mixed directions."
+  (let ((direction 0))
+    (loop for i from 1 below (length keys)
+          for order = (merge-key-compare (aref keys i) (aref keys (1- i)))
+          unless (zerop order)
+            do (cond ((zerop direction) (setf direction order))
+                     ((/= direction order)
+                      (return-from sort-merge-keys
+                        (if uuid-p
+                            (sort keys (lambda (a b) (minusp (sql-uuid-compare a b))))
+                            (sort keys #'<))))))
+    (if (minusp direction) (nreverse keys) keys)))
+
 (defun make-merge-key-sort (child relations relation order rows)
-  "Sort a one-column integer base scan as signed values and a NULL count.
+  "Sort one-column scans as signed values or owned UUIDs and a NULL count.
 General sort items carry row metadata and an ordinal. Here presence is
-constant and all ties are interchangeable. Reserve most of work_mem for
-a normal sort if the scan outgrows this prefix, without rescanning input."
+constant and all ties are interchangeable. Fall back to the general
+sort on overflow without rescanning. Check actual order before skipping
+the sort because sampled correlation cannot prove monotonicity."
   (let* ((input (make-sequential-select-scan-iterator child relations relation :reuse-row-p t))
          (memory (effective-query-work-memory-bytes))
-         (capacity (min +radix-sort-chunk-positions+ (floor memory 32)
+         (uuid-p (eq :uuid (pg-column-type (aref (pg-class-columns (getf relation :table)) 0))))
+         ;; A UUID retains a vector slot, its wrapper and sixteen octets.
+         (key-bytes (if uuid-p 56 8))
+         ;; Leave space for the external sorter even at full capacity.
+         (capacity (min +radix-sort-chunk-positions+ (floor memory (max 32 (+ key-bytes 8)))
                         (ash 1 (integer-length rows))))
-         (keys (make-array capacity :element-type '(signed-byte 64) :fill-pointer 0))
+         (keys (make-array capacity :element-type (if uuid-p t '(signed-byte 64)) :fill-pointer 0))
          (nulls 0) (position 0) (presence nil) (started nil) (external nil))
     (labels ((take-key ()
                (cond ((< position (length keys))
@@ -5210,14 +5246,14 @@ a normal sort if the scan outgrows this prefix, without rescanning input."
                      do (multiple-value-bind (row found origins toast sources) (sql-iterator-next input)
                           (declare (ignore origins toast))
                           (unless found
-                            (setf keys (sort keys #'<))
+                            (setf keys (sort-merge-keys keys uuid-p))
                             (return-from prepare))
                           (setf presence sources)
                           (let ((key (svref row 0)))
                             (if (eq key +null+) (incf nulls) (vector-push key keys)))))
                (setf external (make-select-sort-iterator
                                (make-sql-iterator #'overflow-input) order
-                               :memory-limit (- memory (* 8 capacity)) :window-p t))))
+                               :memory-limit (- memory (* key-bytes capacity)) :window-p t))))
       (make-sql-iterator
        (lambda ()
          (unless started (prepare) (setf started t))

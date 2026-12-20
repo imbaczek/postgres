@@ -54,16 +54,22 @@ charge sequential I/O for the payload on each estimated merge pass."
       (max 1 (min rows (+ (pg-column-statistics-distinct-count statistics)
                           (if (plusp (pg-column-statistics-null-fraction statistics)) 1 0)))))))
 
+(defun join-key-endpoints (table column)
+  "Include common values outside the sampled histogram, as in mergejoinscansel.
+The histogram stores scalar bounds but common values retain their SQL types."
+  (let* ((stats (table-statistics-column table column))
+         (bounds (and stats (pg-column-statistics-histogram-bounds stats))))
+    (when bounds
+      (let ((low (first bounds)) (high (car (last bounds))))
+        (dolist (entry (pg-column-statistics-most-common-values stats))
+          (let ((key (planner-range-scalar (car entry))))
+            (setf low (min low key) high (max high key))))
+        (values low high)))))
+
 (defun merge-index-scan-fraction (left column right attnum type)
-  "Estimate how much of the forward index reaches the largest preserved key.
-Like mergejoinscansel, include common values outside the histogram. Require
-numeric ordering and real endpoints before discounting the scan."
-  (let* ((stats (table-statistics-column left column))
-         (bounds (and stats (pg-column-statistics-histogram-bounds stats)))
-         (maximum (car (last bounds))))
+  "Estimate how much of the forward index reaches the largest preserved key."
+  (let ((maximum (nth-value 1 (join-key-endpoints left column))))
     (when maximum
-      (dolist (entry (pg-column-statistics-most-common-values stats))
-        (setf maximum (max maximum (car entry))))
       (planner-scalar-range-selectivity right attnum "<=" maximum type))))
 
 (defun cost-index-merge-path (left right probe column attnum fraction)
@@ -124,13 +130,9 @@ Reject estimates requiring another batch or more rows than array slots."
   "Discount probes beyond the sampled index endpoints. Such misses can
 reuse the boundary leaf and require no heap fetch. Without a scalar
 histogram use the full probe count."
-  (let* ((stats (table-statistics-column right attnum))
-         (bounds (and stats (pg-column-statistics-histogram-bounds stats))))
-    (if bounds
-        (let ((type (pg-column-type (aref (pg-class-columns right) (1- attnum))))
-              (low (first bounds)) (high (car (last bounds))))
-          (dolist (entry (pg-column-statistics-most-common-values stats))
-            (setf low (min low (car entry)) high (max high (car entry))))
+  (multiple-value-bind (low high) (join-key-endpoints right attnum)
+    (if low
+        (let ((type (pg-column-type (aref (pg-class-columns right) (1- attnum)))))
           (max 0d0 (- (planner-scalar-range-selectivity left 1 "<=" high type)
                       (planner-scalar-range-selectivity left 1 "<" low type))))
         1d0)))
@@ -180,16 +182,23 @@ A partial result may prefer cheap startup. Keep that choice for bounded queries.
              (attnum (first (pg-index-columns index)))
              (type (expr-type outer))
              (right-type (first (index-types index right))))
-        (or (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz))
-                       (planner-scalar-range-types-compatible-p right-type type)
-                       (not (eq right-type :numeric)))
-              (let ((fraction (merge-index-scan-fraction left column right attnum type)))
-                (when fraction
-                  (cost-index-merge-path left right probe column attnum fraction))))
-            (when (and (= 1 (length (pg-class-columns left)))
-                       (member type '(:int2 :int4 :int8 :uuid))
-                       (common-hash-join-key-type type right-type))
-              (scattered-key-hash-path left right type attnum)))))))
+        (flet ((hash-path ()
+                 (when (and (= 1 (length (pg-class-columns left)))
+                            (member type '(:int2 :int4 :int8 :uuid))
+                            (common-hash-join-key-type type right-type))
+                   (scattered-key-hash-path left right type attnum)))
+               (merge-path ()
+                 (when (and (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :uuid))
+                            (planner-scalar-range-types-compatible-p right-type type)
+                            (not (eq right-type :numeric)))
+                   (let ((fraction (merge-index-scan-fraction left column right attnum type)))
+                     (when fraction
+                       (cost-index-merge-path left right probe column attnum fraction))))))
+          ;; Sorting scattered UUIDs requires full-width comparisons. Give
+          ;; a resident build first refusal when correlation favors hashing.
+          (if (eq type :uuid)
+              (or (hash-path) (merge-path))
+              (or (merge-path) (hash-path))))))))
 
 (defun explain-window-group-size (table keys rows)
   "Estimate rows per partition or peer group from the underlying columns.

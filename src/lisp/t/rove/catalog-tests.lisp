@@ -3430,6 +3430,39 @@
         (let ((*query-parameter-values* #(1)))
           (rove:ok (null (resolve-select-index-range table path range #())))))))
 
+(cl-spec:defproperty uuid-scalar-preserves-index-order
+    ((position (range integer 0 15)) (fill (range integer 0 255))
+                                     (a (range integer 0 255)) (b (range integer 0 255)))
+  (:about planner-range-scalar sql-uuid-compare encode-index-key)
+  (:trials (:normal 96))
+  (flet ((key (byte)
+           (let ((bytes (make-array 16 :element-type '(unsigned-byte 8) :initial-element fill)))
+             (setf (aref bytes position) byte)
+             (sql-uuid-from-octets bytes))))
+    (let ((left (key a)) (right (key b)))
+      (= (signum (- a b))
+         (signum (- (planner-range-scalar left) (planner-range-scalar right)))
+         (signum (sql-uuid-compare left right))
+         (signum (key-compare (encode-index-key (list left) '(:uuid))
+                              (encode-index-key (list right) '(:uuid))))))))
+
+(rove:deftest uuid-histogram-retains-common-prefix-and-point-mass
+    (let ((result (cl-spec:result-data (cl-spec:run-property 'uuid-scalar-preserves-index-order :seed 317))))
+      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result)))
+  (let* ((key (sql-uuid-input "ffffffff-ffff-ffff-ffff-fffffffffffe"))
+         (n (- (ash 1 128) 2))
+         (stats (make-pg-column-statistics :null-fraction 0d0
+                                           :most-common-values (list (cons key 0.5d0))
+                                           :histogram-bounds (list (1- n) (1+ n))))
+         (table (make-pg-class :columns (vector (make-pg-column :type :uuid :attnum 1))
+                               :statistics (make-pg-table-statistics :columns (vector stats)))))
+    (rove:ok (= n (planner-range-scalar key)))
+    (let ((next (sql-uuid-input "ffffffff-ffff-ffff-ffff-ffffffffffff")))
+      (rove:ok (equalp (sort-merge-keys (vector next next key) t) (vector key next next)))
+      (rove:ok (equalp (sort-merge-keys (vector next key next) t) (vector key next next))))
+    (rove:ok (= 0.25d0 (planner-scalar-range-selectivity table 1 "<" key :uuid)))
+    (rove:ok (= 0.75d0 (planner-scalar-range-selectivity table 1 "<=" key :uuid)))))
+
 (rove:deftest float-range-histogram-interpolates-across-extreme-values
     (let* ((limit (rational most-positive-double-float))
            (stats (make-pg-column-statistics :null-fraction 0.0d0

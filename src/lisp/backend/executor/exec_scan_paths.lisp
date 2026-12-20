@@ -558,7 +558,7 @@ Only a single outer equality has an unambiguous source and probe count here."
        :equality-count (length prefix)))))
 
 (defun planner-scalar-range-type-p (type)
-  (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :float4 :float8 :numeric)))
+  (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :float4 :float8 :numeric :uuid)))
 
 (defun planner-scalar-range-types-compatible-p (column-type value-type)
   (and (planner-scalar-range-type-p column-type)
@@ -579,6 +579,19 @@ Only a single outer equality has an unambiguous source and probe count here."
 (defun planner-range-scalar (value)
   "Map finite sample values to an ordered, catalog-readable number."
   (cond ((integerp value) (when (<= (integer-length value) 1024) value))
+        ;; A UUID's B-tree and SQL order is unsigned memcmp over all
+        ;; sixteen octets. Preserve differing suffixes even for UUIDs
+        ;; with a long common prefix.
+        ((sql-uuid-p value)
+         (let ((bytes (sql-uuid-bytes value)))
+           ;; Accumulate unboxed words before combining them. A bytewise
+           ;; reduction allocates a bignum at every step past the fixnum limit.
+           (flet ((word (start)
+                    (loop with n of-type (unsigned-byte 64) = 0
+                          for i from start below (+ start 8)
+                          do (setf n (logior (ash n 8) (aref bytes i)))
+                          finally (return n))))
+             (logior (ash (word 0) 64) (word 8)))))
         ;; Very sparse numerics can encode a large power of ten cheaply.
         ;; Limit projection work even when the stored datum itself is small.
         ((and (sql-decimal-p value)
@@ -627,7 +640,7 @@ Flat buckets already carry point masses, so they use the unadjusted CDF."
         (declare (type fixnum full-buckets) (type double-float partial))
         (dolist (entry (pg-column-statistics-most-common-values statistics))
           (incf mcv-mass (cdr entry))
-          (let* ((key (car entry))
+          (let* ((key (if (eq column-type :uuid) (planner-range-scalar (car entry)) (car entry)))
                  (order (case column-type
                           (:numeric (sql-numeric-compare key value))
                           ((:float4 :float8) (sql-float-compare key value))

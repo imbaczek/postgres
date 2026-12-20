@@ -1618,6 +1618,77 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Ordered UUIDs and monotone merge inputs
+
+The [previous comparison](#scattered-probes-and-compact-hash-builds)
+left the ordered UUID walk at 4.10× C CPU. PostgreSQL chose a merge
+right join. The Lisp planner lacked UUID endpoints for estimating
+where to stop a forward index scan.
+
+ANALYZE now maps UUIDs to unsigned 128-bit histogram bounds. This
+preserves the byte order of PostgreSQL's `uuid_internal_cmp` and the
+Lisp B-tree, including differences confined to the last byte. Common
+values stay typed. Scattered UUIDs still get the resident hash option
+first. For a merge, check the actual preserved keys for ascending or
+descending order before sorting. Equal keys can trade places only
+because this shortcut requires a single-column input without origins.
+
+An initial version passed a runtime comparator to the general sort.
+Shuffled int2 and alternating int4 used 9.3% and 12.2% more CPU in
+eight alternating batches. The final version retains the specialized
+integer sort for mixed inputs and reverses descending runs in place.
+
+Against `5c6eafa383a`, alternate two live servers for eight batches
+of 64 checked queries per case. The seven monotone inputs won 56/56
+CPU comparisons. Across those case medians, CPU fell 24.0%, elapsed
+time fell 17.8% and allocation rose 0.02%. Total GC CPU on these
+batches went from 37.9 to 39.3 ms.
+
+| Input | CPU change | Allocation change |
+|---|---:|---:|
+| Ordered UUID | −51.3% | −6.4% |
+| Ascending int2 | −25.1% | +0.02% |
+| Descending int8 | −23.8% | +0.01% |
+| Dense int4 | −28.3% | +0.02% |
+| Duplicate int4 | −14.1% | +0.01% |
+| int2 / int8 payloads | −23.2% / −24.0% | +0.02% / +0.07% |
+
+Across all 22 A/B cases the candidate won 100/176 CPU comparisons.
+The other 15 controls used 1.86% more CPU and 0.28% more allocation
+on median. Shuffled int2 was −0.5%, alternating int4 +3.7%. The nine
+other UUID cases used 3.0% more CPU and 1.9% more allocation on median,
+including +9.8% CPU for shuffled repeats. Projecting typed common
+values during planning still allocates large integers.
+
+The supplemental matrix checks both server orders on all 72 archived
+cases. Only the ordered UUID walk switched plans. Its median moved from
+3.85× to 2.17× C, with all six CPU pairs now passing. Across the 15
+candidate merge joins, CPU passes at 3× rose from 77 to 90 of 90 and
+2× passes rose from zero to 44. Median paired Lisp CPU fell 22.4% on
+these joins and 0.18% overall.
+
+| Metric | Baseline | Candidate |
+|---|---:|---:|
+| Cases at ≤3× / ≤2× CPU on median | 51 / 10 of 72 | 53 / 24 of 72 |
+| CPU pairs at ≤3× / ≤2× | 296 / 73 of 432 | 307 / 123 of 432 |
+| Median CPU ratio | 2.67× | 2.43× |
+| RSS growth pairs at ≤2× | 432/432 | 432/432 |
+| Max Lisp ready / peak / growth KiB | 159884 / 175320 / 15720 | 159800 / 174684 / 15464 |
+| Max C ready / peak / growth KiB | 14516 / 29876 / 15360 | 14520 / 29768 / 15392 |
+
+Across all 12 UUID cases the 3× CPU count rose from 23 to 26 of
+72, but the median ratio increased from 3.19× to 3.26×. Shuffled
+repeats used 3.8% more CPU here. The eight wide text controls kept
+their plans and only 4/48 passed at 3× on either build.
+
+The frozen P05 join subset passed 45/45 at 3× CPU, 24/45 at 2× and
+45/45 at 2× RSS growth. Maximum ready / peak / growth in KiB was
+159436 / 165632 / 6196 for Lisp and 14776 / 27864 / 13288 for C.
+All 13 P05/P06 diagnostic jobs passed. The ordered UUID walk kept
+its result and merge plan after checkpoint, ANALYZE, immediate stop,
+replay and a second clean restart. See `restart.log`, `ab.txt`,
+`ab2.txt` and `report.txt` in `../pg-ha-artifacts/pg-uuid-order.D9ySAS`.
+
 ### Scattered probes and compact hash builds
 
 Compared with `49b83ed8668` on the same 72 cases at 64 kB. Original

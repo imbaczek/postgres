@@ -232,7 +232,7 @@ def verify_disconnect_cleanup(server):
         time.sleep(0.003)
 
 
-def verify_spill_quota_cleanup(server, connection, query):
+def verify_spill_quota_cleanup(server, connection, query, expected):
     before = spill_files(server)
     server.control("(setf pg::*query-temp-file-limit-bytes* 8192)")
     try:
@@ -241,11 +241,11 @@ def verify_spill_quota_cleanup(server, connection, query):
         except WireError as error:
             assert error.sqlstate == "53400", error
         else:
-            raise AssertionError("hash join exceeded the temporary-file quota")
+            raise AssertionError("join failed to enforce the temporary-file quota")
         assert spill_files(server) == before
     finally:
         server.control("(setf pg::*query-temp-file-limit-bytes* nil)")
-    assert connection.query(query) == [["3000"]]
+    assert Counter(map(tuple, connection.query(query))) == expected
 
 
 def cancel_request(connection):
@@ -1266,24 +1266,26 @@ def verify_network_and_uuid_hash_equality(connection, reference):
             peer.query("RESET work_mem")
 
 
+def uuid_key(i):
+    return f"'80000000-0000-0000-0000-{i:012x}'"
+
+
+def insert_join_keys(peer, table, values):
+    for offset in range(0, len(values), 200):
+        part = values[offset:offset + 200]
+        peer.query(f"INSERT INTO {table} VALUES " + ",".join(f"({k})" for k in part))
+
+
 def verify_scalar_hash_build(connection, reference):
     """Keep projected UUIDs stable across later probes and a compact build spill."""
-    def key(i):
-        return f"'80000000-0000-0000-0000-{i:012x}'"
-
-    def insert(peer, table, values):
-        for offset in range(0, len(values), 200):
-            part = values[offset:offset + 200]
-            peer.query(f"INSERT INTO {table} VALUES " + ",".join(f"({k})" for k in part))
-
     query = "SELECT l.k, r.k FROM key_build l LEFT JOIN key_probe r ON l.k = r.k"
     for peer in (connection, reference):
         peer.query("SET work_mem = '64kB'")
         peer.query("CREATE TABLE key_build (k uuid)")
         peer.query("CREATE TABLE key_probe (k uuid)")
-        insert(peer, "key_build", ["NULL", key(7), key(7), key(5000)] +
-               [key(i * 301 % 887) for i in range(887)])
-        insert(peer, "key_probe", [key(i) for i in range(2300)] + [key(7), "NULL"])
+        insert_join_keys(peer, "key_build", ["NULL", uuid_key(7), uuid_key(7), uuid_key(5000)] +
+                         [uuid_key(i * 301 % 887) for i in range(887)])
+        insert_join_keys(peer, "key_probe", [uuid_key(i) for i in range(2300)] + [uuid_key(7), "NULL"])
         peer.query("CREATE INDEX key_probe_idx ON key_probe (k)")
         peer.query("ANALYZE key_build")
         peer.query("ANALYZE key_probe")
@@ -1291,7 +1293,7 @@ def verify_scalar_hash_build(connection, reference):
         if spilling:
             for peer in (connection, reference):
                 peer.query("DROP INDEX key_probe_idx")
-                insert(peer, "key_build", [key(i) for i in range(900, 1400)])
+                insert_join_keys(peer, "key_build", [uuid_key(i) for i in range(900, 1400)])
                 peer.query("ANALYZE key_build")
         plan, temp = hash_join_metrics(connection, query)
         assert plan["Join Type"] == plan["Build Side"] == "Left", plan
@@ -1301,6 +1303,36 @@ def verify_scalar_hash_build(connection, reference):
         assert connection.query(ordered) == reference.query(ordered)
     for peer in (connection, reference):
         peer.query("DROP TABLE key_build, key_probe")
+        peer.query("RESET work_mem")
+
+
+def verify_uuid_merge(server, connection, reference):
+    """Exercise ordered input, a late inversion, duplicate replay and sort overflow."""
+    query = "SELECT l.k, r.k FROM ordered_keys l LEFT JOIN uuid_probe r ON l.k = r.k"
+    for peer in (connection, reference):
+        peer.query("SET work_mem = '64kB'")
+        peer.query("CREATE TABLE ordered_keys (k uuid)")
+        peer.query("CREATE TABLE uuid_probe (k uuid)")
+        insert_join_keys(peer, "ordered_keys", [uuid_key(i) for i in range(1, 801)])
+        insert_join_keys(peer, "uuid_probe", [uuid_key(i) for i in range(2400)] + [uuid_key(7), "NULL"])
+        peer.query("CREATE INDEX uuid_probe_key ON uuid_probe (k)")
+        peer.query("ANALYZE uuid_probe")
+    for phase in ("ordered", "inversion", "overflow"):
+        for peer in (connection, reference):
+            if phase == "inversion":
+                insert_join_keys(peer, "ordered_keys",
+                                 [uuid_key(7), "NULL", uuid_key(7), "'7fffffff-ffff-ffff-ffff-ffffffffffff'"])
+            elif phase == "overflow":
+                insert_join_keys(peer, "ordered_keys", [uuid_key(i) for i in range(1499, 800, -1)] + [uuid_key(7)])
+            peer.query("ANALYZE ordered_keys")
+        assert "Merge Left Join" in explain_text(connection, "EXPLAIN " + query)
+        expected = Counter(map(tuple, reference.query(query)))
+        if phase == "overflow":
+            verify_spill_quota_cleanup(server, connection, query, expected)
+        else:
+            assert Counter(map(tuple, connection.query(query))) == expected
+    for peer in (connection, reference):
+        peer.query("DROP TABLE ordered_keys, uuid_probe")
         peer.query("RESET work_mem")
 
 
@@ -1356,6 +1388,7 @@ def main(reference_bin=None):
                 with reference_server(reference_bin) as reference:
                     verify_ordered_left_join(server, connection, reference)
                     verify_scalar_hash_build(connection, reference)
+                    verify_uuid_merge(server, connection, reference)
                     verify_reference_keys(connection, reference)
                     verify_cross_type_keys(connection, reference)
                     verify_added_join_key(connection, reference)
@@ -1403,7 +1436,7 @@ def main(reference_bin=None):
             verify_suspended_join(server, connection)
             verify_early_close(server, connection)
             verify_disconnect_cleanup(server)
-            verify_spill_quota_cleanup(server, connection, query)
+            verify_spill_quota_cleanup(server, connection, query, Counter({("3000",): 1}))
             verify_spill_decode_failure(server, connection, query)
             verify_cancel_cleanup(server, query)
             verify_left_join(connection, "4MB", False)

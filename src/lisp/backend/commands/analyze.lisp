@@ -372,7 +372,7 @@ REMAINING limits decoded distribution values retained across all columns."
          (buckets (make-hash-table :test #'equal))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-p (planner-scalar-range-type-p type))
-         (key-sample (when (or scalar-p (eq type :uuid))
+         (key-sample (when scalar-p
                        (make-array (length sample)))))
     (flet ((value-at (row-index)
              (if key-sample (aref key-sample row-index)

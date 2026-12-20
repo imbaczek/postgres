@@ -1446,10 +1446,13 @@ reproduce and compare results.
     [Compact hash builds for scattered probes](BENCHMARKING-probes.md#scattered-probes-and-compact-hash-builds)
     moved 49 to 52 of 72 medians under 3×. Eight switches won 64/64
     alternating CPU comparisons. UUID pairs, prefix, burst and churn
-    still cost 3.22–3.63× C. Profile probe decoding and hashing
-    alongside wide text. Require matching sort and B-tree semantics
-    before extending merge eligibility. Large duplicate groups may
-    also need explicit spill I/O costing.
+    still cost 3.22–3.63× C in that comparison.
+    [Ordered UUIDs and monotone merge inputs](BENCHMARKING-probes.md#ordered-uuids-and-monotone-merge-inputs)
+    closed the ordered UUID walk (3.85× → 2.17×) and all 90 merge
+    CPU pairs passed. Of 19 remaining missed medians, 11 are varchar,
+    seven UUID and one smallint cycles. Prioritize wide text, keeping
+    churn and distinct probes separate. Check B-tree and sort semantics
+    before extending merge eligibility, and account for duplicate spill.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view
