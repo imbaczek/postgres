@@ -109,6 +109,55 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 queued commit validation
+
+At `f5e6e4facf6`, a disposable server deferred fresh snapshot settlement
+for accepted asynchronous transactions. Across 30 alternating pairs
+CPU fell 3.14%, but allocation rose 168.86% and total GC CPU went from
+11.4 to 31.5 ms. Synchronous controls measured +0.24% CPU in 12 pairs.
+Discarded the experiment. Snapshot and durability rules remain unchanged.
+
+Separate instrumented batch runs saw 53,898 queued owner visits versus
+956. Inherited page contributors produced 81 WAL page-record sizes
+instead of one. Requests missing the exact-size event pool totaled 3.28 and
+3.67 MB versus zero. Preserve contributor identity and bound retained
+memory when evaluating reuse across record sizes.
+
+The [CLOG validator](backend/access/transam/clog.lisp) used to search
+the FIFO for every pending map entry. Under WAL then CLOG locks, each
+installed completion already matches its XID slot and points back to
+its unique queued owner. Comparing the verified count to the map size
+detects orphans in linear time. Materialized owners contribute zero.
+
+Ten alternating pairs per depth, 50,000 validations per arm, measured
+zero allocation. CPU fell in 29/30 pairs at depths 4–16. CPU 10 shared
+a physical core with part of the CPU 11 job.
+
+| Queued owners | Parent ns/check | Revised ns/check | Paired median CPU change |
+|---:|---:|---:|---:|
+| 0 | 35.19 | 35.89 | +1.45% |
+| 1 | 64.98 | 61.58 | −3.76% |
+| 4 | 171.35 | 153.54 | −9.59% |
+| 8 | 339.67 | 287.78 | −15.27% |
+| 16 | 717.82 | 688.59 | −12.44% |
+
+Across 192-transaction serial, pipeline and batch runs, paired median
+CPU changed −1.02% asynchronous (30 pairs) and +3.58% synchronous
+(12 pairs). Serial alone measured +5.20% and +5.57%. The slowdown
+did not repeat over 768 serial transactions per arm on CPU 8. CPU
+changed −2.02% and −1.62% (8 and 7 wins in ten pairs each), allocation
++0.33% and −0.04%. No consistent end-to-end speedup established.
+
+Default durability on CPUs 6 and 11 passed 16/18 mixed CPU pairs
+and 11/12 controls at 3×, one control at 2×. CPU 11 pipeline median
+was 3.05× C. With synchronous_commit off, serial, pipeline and batch
+medians were 2.545×, 2.858× and 3.300× C, passing 2/3, 2/3 and 0/3
+pairs at 3× and none at 2×. All 39 RSS growth pairs passed 2×.
+Absolute peak / growth maxima in KiB were 160,928 / 468 Lisp and
+19,688 / 5,176 C. All 30 recovery checks and three crashes between
+WAL sync and control replacement passed. Local archive
+`pg-snapshot-prefix.59U5Iz` contains both experiments. Suite v1 is unchanged.
+
 ## P01 queued WAL admission
 
 At `e0d5a5be263`, admission built a resource list for every queued

@@ -338,6 +338,30 @@
            (setf (symbol-function 'wal-primary-apply-page-spool) apply-pages
                  (symbol-function 'clog-write-status-under-lock) write))))))
 
+(rove:deftest queued-clog-identity-and-materialized-prefix
+    (call-with-queued-clog-test
+     (lambda ()
+       (sb-thread:with-mutex (*wal-lock*)
+         (let* ((first (wal-admit-transaction-under-lock 44 nil))
+                (second (wal-admit-transaction-under-lock 45 nil)))
+           (clog-accept-publication-under-wal-lock first)
+           (clog-accept-publication-under-wal-lock second)
+           ;; A permutation has the correct count but the wrong owners.
+           (sb-thread:with-mutex (*clog-lock*)
+             (rotatef (gethash 44 *clog-pending-commits*) (gethash 45 *clog-pending-commits*)))
+           (unwind-protect
+                (rove:ok (handler-case (progn (clog-check-queued-commits-under-wal-lock) nil)
+                           (wal-input-validation-error () t)))
+             (sb-thread:with-mutex (*clog-lock*)
+               (rotatef (gethash 44 *clog-pending-commits*) (gethash 45 *clog-pending-commits*))))
+           (wal-flush-core)
+           (wal-complete-publication-status-under-lock first)
+           (rove:ok (= 1 (hash-table-count *clog-pending-commits*)))
+           (clog-check-queued-commits-under-wal-lock)
+           (wal-settle-page-publications-under-lock)
+           (rove:ok (and (eq :released (wal-page-publication-state second))
+                         (zerop (hash-table-count *clog-pending-commits*)))))))))
+
 (rove:deftest queued-transaction-rejects-orphan-clog-before-flush
     (call-with-queued-clog-test
      (lambda ()

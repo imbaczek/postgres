@@ -188,7 +188,8 @@ An already materialized completion may be checked again."
     (owner &key (terminal-end (wal-page-publication-terminal-end owner)) publishing-p)
   "Check the publication's CLOG obligation under WAL and CLOG locks.
 Transactions need a matching completion; maintenance has XID zero and none.
-A queued completion may already be materialized and absent from the map."
+Return true for an installed map entry. Maintenance and already materialized
+completions have no entry."
   (assert (sb-thread:holding-mutex-p *clog-lock*))
   (let ((completion (wal-page-publication-completion owner)))
     (unless (case (wal-page-publication-kind owner)
@@ -211,8 +212,8 @@ A queued completion may already be materialized and absent from the map."
                            (case (clog-commit-completion-state completion)
                              ((:published :accepted :committed) (eq installed completion))
                              (:materialized (not present-p)))))
-            (wal-invalid-input "queued CLOG completion differs from its publication"))))))
-  (values))
+            (wal-invalid-input "queued CLOG completion differs from its publication"))
+          present-p)))))
 
 (defun clog-check-publication-handoff-under-wal-lock (owner end)
   "Check a published completion against the actual end before queue handoff."
@@ -222,22 +223,15 @@ A queued completion may already be materialized and absent from the map."
 
 (defun clog-check-queued-commits-under-wal-lock ()
   "Check both the FIFO's obligations and the pending map under WAL then CLOG.
-Caller has already validated the FIFO links."
+Caller has already validated the FIFO links. Each installed completion matches
+its XID slot and points back to its unique owner, so equal counts rule out
+orphan entries without searching the FIFO again for each map entry."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (sb-thread:with-mutex (*clog-lock*)
-    (loop for owner = *wal-pending-page-publication* then (wal-page-publication-next owner)
-          while owner do (clog-check-publication-under-lock owner))
-    (maphash
-     (lambda (key completion)
-       (let ((owner (clog-commit-completion-owner completion)))
-         (unless (and (wal-page-publication-p owner)
-                      (eq completion (wal-page-publication-completion owner))
-                      (eql key (xid32-of (clog-commit-tag-xid (clog-commit-completion-tag completion))))
-                      (loop for queued = *wal-pending-page-publication*
-                              then (wal-page-publication-next queued)
-                            while queued thereis (eq owner queued)))
-           (wal-invalid-input "pending CLOG completion has no queued owner"))))
-     *clog-pending-commits*))
+    (let ((installed (loop for owner = *wal-pending-page-publication* then (wal-page-publication-next owner)
+                           while owner count (clog-check-publication-under-lock owner))))
+      (unless (= installed (hash-table-count *clog-pending-commits*))
+        (wal-invalid-input "pending CLOG completion has no queued owner"))))
   (values))
 
 (defun clog-accept-publication-under-wal-lock (owner)
