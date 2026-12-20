@@ -489,15 +489,25 @@ truncate and interpret the result at TYPE's signed width."
                         (if (string= op "IS DISTINCT FROM") (not same) same))))
                    (t (check-indeterminate-array-ordering l r op))))
             (t (report-indeterminate-comparison-collation op))))
-    ;; Use the ordinary arithmetic and width checks without dispatching
-    ;; through unrelated operators for a typed integer expression.
-    (when (and (= (length op) 1) (find (char op 0) "+-*/%")
-               (member (expr-type (third expr)) '(:int2 :int4 :int8))
-               (member (expr-type (fourth expr)) '(:int2 :int4 :int8)))
-      (let ((type (expr-type expr)))
-        (when (member type '(:int2 :int4 :int8))
-          (return-from eval-binop-expression
-            (sql-cast-value (sql-arith op l r) type type -1)))))
+    ;; The result type alone cannot distinguish subtraction of two
+    ;; pg_lsn values from decimal subtraction, or dates from integers.
+    (when (and (= (length op) 1) (find (char op 0) "+-*/%"))
+      (let ((type (expr-type expr))
+            (left (expr-type (third expr)))
+            (right (expr-type (fourth expr))))
+        (case type
+          ((:int2 :int4 :int8)
+           (when (and (member left '(:int2 :int4 :int8)) (member right '(:int2 :int4 :int8)))
+             (return-from eval-binop-expression
+               (sql-cast-value (sql-arith op l r) type type -1))))
+          (:numeric
+           (when (and (member left '(:int2 :int4 :int8 :numeric)) (member right '(:int2 :int4 :int8 :numeric)))
+             (return-from eval-binop-expression
+               (sql-strict-let ((a l) (b r)) (sql-numeric-arithmetic op a b)))))
+          ((:float4 :float8)
+           (when (and (eq left type) (eq right type))
+             (return-from eval-binop-expression
+               (sql-strict-let ((a l) (b r)) (sql-float-arithmetic op a b))))))))
     (when (distinctness-operator-p op)
       (let ((same (if (or (eq l +null+) (eq r +null+))
                       (eq l r)

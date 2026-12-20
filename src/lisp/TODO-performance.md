@@ -728,9 +728,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced sustained allocation by 7.91% and GC CPU from 27.96 to
   23.12 ms. All 45 fresh pairs met 2× CPU and RSS growth. Keep the
   low-memory cases in the checks as three paired samples still missed 3×.
-- [ ] Profile the independent ordered numeric divisions from the same
-  comparison. Signed, fractional and large inputs still exceed 3× at
-  the median. Separate sorting and wire output from decimal arithmetic.
+- [x] Profile the independent ordered numeric divisions from the same
+  comparison. [Typed arithmetic](BENCHMARKING-joins.md#typed-arithmetic-in-ordered-projections)
+  reduced median paired CPU by 16.92%. All four CPU medians met 3×,
+  with 31/40 paired and 11/12 fresh observations passing.
+- [ ] Reduce floating-point conversion and output costs for both widths.
+  The ordered float4 and float8 controls still take 5.123× and 5.625×
+  C CPU. Preserve overflow, underflow, special values and text precision.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

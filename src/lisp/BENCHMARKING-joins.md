@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Typed arithmetic in ordered projections
+
+On `84dbd4ce25b`, binary expression evaluation accounted for 207 of
+426 CPU samples on the four ordered numeric divisions below, including
+41 in decimal division. The sort comparator accounted for three and
+numeric text encoding for 19. [C expression setup](../backend/executor/execExpr.c)
+selects a strict two-argument step for eligible functions.
+The [Lisp evaluator](backend/parser/eval-expression.lisp) now uses the
+analyzed operand and result types to reach numeric and floating-point
+arithmetic before testing unrelated operators. Both arguments still run
+before the NULL check. Operand checks keep overloaded subtraction on
+its existing path, including dates and WAL positions.
+
+On CPU 12 alternate ten pairs per case with C between arms. Each
+batch executes the same ordered projection 18 times over 1,000 rows
+at 4 MiB, checking every result. Ratios are medians versus C. Changes
+are median paired percentages. CPU includes GC.
+
+| Division | Parent | Candidate | CPU | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|
+| Signed | 3.399× | 2.809× | −16.51% | 0 → 8 |
+| Fractional | 3.107× | 2.660× | −16.04% | 3 → 8 |
+| Large | 3.654× | 2.932× | −18.85% | 0 → 8 |
+| Scaled | 3.029× | 2.463× | −16.73% | 4 → 7 |
+
+CPU improved in 34/40 pairs with a median reduction of 16.92%.
+Elapsed time fell 3.88% and allocation changed by +0.02%. Neither
+arm reached 2× CPU. Three fresh pairs per case on CPU 12 went from
+1/12 to 11/12 within 3× CPU and 0/12 to 1/12 within 2×. Large inputs
+still missed once at 3.347×. C CPU varied between runs. Use the
+alternating pairs to estimate the gain. All fresh RSS growth pairs
+met 2×. Peak and maximum growth in KiB were 161,172 / 776 Lisp and
+17,344 / 3,076 C before, 161,160 / 1,004 Lisp and 17,664 / 3,204 C after.
+
+Six controls on CPU 14 went from 3/36 to 14/36 at 3×. The integer
+control slowed 29.94% while C CPU ranged from 1.9 to 3.9 ms. Repeat
+all six on CPU 8 with ten pairs of 18 executions. Integer CPU changed
+by −1.16% and both arms passed 8/10. Across all six, passes went
+from 12/60 to 36/60. Decimal multiplication and addition, reversed
+division and nullable division reached 2.543×, 2.572× and 2.814×.
+Float4 and float8 improved 14.75% and 10.82% but remained at 5.123×
+and 5.625×. A candidate profile attributed 81/483 samples to setting
+floating-point modes and 48/483 to float output. Runs overlapped
+other work on separate cores. See archive `pg-numeric-sort.myq2wM`.
+These diagnostics leave Suite v1 unchanged.
+
 ## Decimal division in moving averages
 
 On `6b492b3e94d` an allocation profile of the same 15 RANGE queries

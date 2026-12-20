@@ -39,6 +39,36 @@
     (rove:ok (equal "22003" (handler-case (sql-numeric-result (- limit) 0)
                               (pg-error (condition) (pg-error-sqlstate condition)))))))
 
+(cl-spec:defproperty mixed-numeric-remainder
+    ((magnitude (range integer 1 100000)) (negative boolean) (b (range integer 1 1000)) (reverse-p boolean))
+  (:about eval-binop-expression)
+  (:trials (:normal 100))
+  (let* ((a (if negative (- magnitude) magnitude))
+         (decimal (list :const (make-sql-decimal a 2) :type :numeric))
+         (integer (list :const b :type :int4))
+         (left (if reverse-p integer decimal))
+         (right (if reverse-p decimal integer))
+         (expr (list :binop "%" left right :type :numeric)))
+    (= (sql-numeric-rational (eval-expr expr nil))
+       (if reverse-p (rem b (/ a 100)) (rem (/ a 100) b)))))
+
+(rove:deftest typed-binary-arithmetic
+    (unit-check-property 'mixed-numeric-remainder)
+  (flet ((evaluate (sql)
+           (let* ((statement (first (parse-statements sql)))
+                  (target (first (getf statement :targets))))
+             (eval-expr (analyze-expr (getf target :expr) nil) nil))))
+    (rove:ok (eql 2.5f0 (evaluate "select 5::float4 / 2::float4")))
+    (rove:ok (eql 2.5d0 (evaluate "select 5::float8 / 2")))
+    (rove:ok (= -1 (evaluate "select '0/1'::pg_lsn - '0/2'::pg_lsn")))
+    (rove:ok (= 2 (evaluate "select '2001-02-03'::date - '2001-02-01'::date")))
+    (dolist (sql '("select null::numeric / 0" "select 1::float8 + null::float8"))
+      (rove:ok (eq +null+ (evaluate sql))))
+    ;; Both operands must run before strict NULL handling.
+    (dolist (sql '("select null::numeric + (1 / 0)" "select 1::numeric / 0" "select 1::float4 / 0::float4"))
+      (rove:ok (equal "22012" (handler-case (evaluate sql)
+                                (pg-error (condition) (pg-error-sqlstate condition))))))))
+
 (rove:deftest test-packed-numeric-known-values
     (dolist (case '(("0" (24 0 0 0 0 128))
                     ("1.23" (40 0 0 0 0 129 1 0 252 8))
