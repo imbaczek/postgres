@@ -105,6 +105,18 @@
                    "INSERT INTO dst DEFAULT VALUES RETURNING *"))
       (rove:ok (eq :insert (getf (first (parse-statements sql)) :type)) sql)))
 
+(rove:deftest values-integer-inputs-retain-literal-types
+    (let* ((scope (make-select-scope))
+           (columns (vector (make-pg-column :attnum 1 :type :numeric :typmod -1)))
+           (raw (loop for bound in (list +int4-min+ +int4-max+ +int8-min+ +int8-max+)
+                      append (loop for n from (1- bound) to (1+ bound)
+                                   collect (list (list :const n)))))
+           (rows (analyze-insert-values-rows raw '(1) columns scope)))
+      (loop for (input) in raw
+            for (assignment) in rows
+            do (rove:ok (equal (second assignment) (analyze-expr input scope)))
+               (rove:ok (eq :numeric (expr-type assignment))))))
+
 (rove:deftest values-analysis-preserves-column-and-parameter-order
     (let* ((columns (vector (make-pg-column :attnum 1 :type :int8 :typmod -1)
                             (make-pg-column :attnum 2 :type :varchar :typmod 9)))

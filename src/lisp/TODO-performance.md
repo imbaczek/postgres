@@ -279,7 +279,11 @@ three individual join pairs, including two on parameterized index.
   The [P04 comparison during UPDATE work](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds)
   reproduced five sustained lookup misses on both revisions. All 15
   samples with a full expression index or a 100% partial index incurred
-  GC. Investigate allocations across setup, build and lookup together.
+  GC. [Private expression builds and VALUES allocation](BENCHMARKING-diagnostics.md#p04-private-expression-builds-and-values-allocation)
+  brought dense CPU from 12.15 to 8.17 ms across build, lookup and
+  INSERT. All 38 CPU medians and 113/114 pairs passed 3×. All 114
+  RSS growth pairs passed 2×. One partial INSERT missed once at
+  3.20× with a 1.74× median.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.

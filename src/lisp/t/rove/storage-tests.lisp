@@ -428,6 +428,39 @@
       (fill page 0)
       (equalp key expected))))
 
+(cl-spec:defproperty partial-expression-build-key-matches-storage
+    ((n (range integer -32767 32767)) (bucket (range integer -4 5)))
+  (:about make-index-build-key-reader replayable-index-build-p)
+  (:trials (:normal 48))
+  (loop for type in '(:int2 :int4 :int8)
+        for columns = (vector (make-pg-column :name "k" :attnum 1 :type type)
+                              (make-pg-column :name "b" :attnum 2 :type :int4))
+        for table = (make-pg-class :oid 101 :name "events" :columns columns)
+        for index = (make-analyzed-index-object
+                     102 "idx" table (first (parse-statements
+                                             "CREATE INDEX idx ON events (abs(k)) WHERE 0 < b")))
+        for reader = (make-index-build-key-reader index columns 44)
+        for row = (vector n bucket)
+        for tuple = (form-heap-tuple row columns 44 0 0 0 1)
+        always (and (replayable-index-build-p index t)
+                    (not (replayable-index-build-p index nil))
+                    reader
+                    (equalp (funcall reader tuple 0 (length tuple))
+                            (or (index-build-key index table (make-htup :values row) nil) :excluded)))))
+
+(rove:deftest private-expression-build-eligibility
+    (unit-check-property 'partial-expression-build-key-matches-storage)
+  (let* ((column '(:col 1 :type :int4))
+         (call (list :func "abs" (list column) :type :int4 :builtin-argument-types '(:int4)))
+         (filter (list :binop "<" column '(:const 0 :type :int4) :type :bool)))
+    (flet ((eligible (key predicate)
+             (replayable-index-build-p (make-pg-index :expression-keys (list key) :predicate predicate) t)))
+      (rove:ok (eligible call nil))
+      (rove:ok (eligible 1 filter))
+      (rove:ng (eligible (append call '(:routine-signature ("abs" :int4))) nil))
+      (rove:ng (eligible call (list :and filter filter :type :bool)))
+      (rove:ng (eligible (list :binop "+" column column :type :int4) nil)))))
+
 (rove:deftest composite-build-reader-fallbacks
     (unit-check-property 'composite-build-key-matches-storage)
   (let* ((columns (vector (make-pg-column :type :int4) (make-pg-column :type :int8)))

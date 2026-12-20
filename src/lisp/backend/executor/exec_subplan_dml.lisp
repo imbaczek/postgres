@@ -24,14 +24,26 @@
                (sql-type-display-name target) (sql-type-display-name source)))
     (list* :assignment expression (or assignment-type (list :type target :typmod typmod)))))
 
+(defun analyze-insert-values-input (raw scope)
+  "Share immutable metadata for bare integer VALUES inputs. General expression
+analysis needs writable constant properties for casts and annotations, but
+these leaves go directly to assignment coercion with their original SQL type."
+  (cond ((eq (first raw) :default) :default)
+        ((and (eq (first raw) :const) (integerp (second raw)))
+         (list* :const (second raw)
+                (ecase (sql-integer-literal-type (second raw))
+                  (:int4 '(:type :int4 :typmod -1))
+                  (:int8 '(:type :int8 :typmod -1))
+                  (:numeric '(:type :numeric :typmod -1)))))
+        (t (analyze-common-type-input raw scope t))))
+
 (defun analyze-insert-values-row (row destinations scope)
   "Analyze every input before resolving bare parameters against the destination.
-Reuse only the private input list. Each assignment owns its expression and
-shares the read-only type and typmod of its column within this statement."
+Reuse only the private input list. Each assignment owns its expression
+node. Integer inputs and column destinations share read-only metadata
+with other inputs and destinations of the same kind, respectively."
   (let ((inputs (mapcar (lambda (raw)
-                          (if (eq (first raw) :default)
-                              :default
-                              (analyze-common-type-input raw scope t)))
+                          (analyze-insert-values-input raw scope))
                         row)))
     (loop for raw in row
           for cell on inputs

@@ -2,6 +2,57 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P04 private expression builds and VALUES allocation
+
+The five repeated lookup misses on `419d4034437` all charged GC to
+lookup after loading 10,000 rows and building a dense expression index.
+Following PostgreSQL's [_bt_leafbuild](../backend/access/nbtree/nbtsort.c),
+[private builds](backend/executor/exec_table_index.lisp) can now sort
+and pack detached nonunique indexes with native unary integer keys and
+exact integer filters. They can repeat these operations in heap order if
+the sort cannot fit or spill. SQL routines, residual predicates and
+unique expression builds retain the original evaluation and error order.
+
+On CPU 8, alternate the old and new builder on fresh tables in one server.
+After one warmup pair per indexed case, 43 of 48 builds used less CPU.
+Median paired savings were 37% CPU, 34% elapsed and 54% allocation.
+The 1% partial index was the exception at +1.6% CPU and +9.8% allocation.
+The first full comparison moved all 15 dense collections to INSERT.
+
+In a separate plain INSERT allocation profile, constant analysis accounted
+for 31% of samples. [VALUES analysis](backend/executor/exec_subplan_dml.lisp)
+now shares read-only type metadata across bare integer literals. Each
+occurrence keeps a private node and the source type inferred before
+assignment, as in [make_const](../backend/parser/parse_node.c).
+On CPU 9, four ABBA blocks per workload compared two 500-row statements
+per arm. All 80 pairs allocated less across plain, full and partial
+indexes, int2, int8, numeric, boolean, text and mixed inputs. Median
+savings ranged from 5% to 15%. CPU ranged from −7.3% to +3.0%.
+
+Run [index-reference.py](t/index-reference.py) on CPU 11 with fresh
+paired servers and three samples for each case. The dense columns total
+build, lookup and INSERT per sample before taking the median across the
+15 full or 100% partial observations. They exclude setup.
+
+| Revision | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Dense CPU | Dense allocation | Dense GC phase |
+|---|---:|---:|---:|---:|---:|---|
+| Parent | 33/38 | 99/114 | 47/114 | 12.15 ms | 5.21 MB | 15 lookups |
+| Builder alone | 32/38 | 97/114 | 53/114 | 11.05 ms | 3.56 MB | 15 inserts |
+| Both | 38/38 | 113/114 | 68/114 | 8.17 ms | 3.37 MB | None |
+
+All 36 lookups passed. One 90% partial INSERT took 3.20× with no
+measured GC and a 1.74× median. All three comparisons passed 114/114
+RSS growth pairs at 2×. Final peak RSS was 172,300 KiB for Lisp and
+31,536 KiB for C, with maximum growth of 11,984 and 17,148 KiB.
+
+Strict compilation, 2,533 Rove tests, 1,177 legacy checks, portal
+snapshots, index scans, unique concurrency and build contention passed.
+Compared with C across three integer widths, including overflow and
+duplicate errors. Resident, spilled and fallback builds returned the
+same ordered results after a forced restart and shut down cleanly.
+Evidence is in `../pg-ha-artifacts/pg-expr-build.tMXBNB`. These
+supplemental comparisons leave Suite v1 unchanged.
+
 ## P01 retaining leaf hints across posting rebuilds
 
 On `5a0fae9bc13` seven instrumented bulk UPDATE batches on CPU 6

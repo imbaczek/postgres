@@ -309,6 +309,14 @@ only one tag and the ordered bits per component."
           (encode-single-index-component
            (if evaluate (funcall evaluate value) value) type))))))
 
+(defun bind-index-build-predicate (predicate)
+  "Require an entire bare-column comparison. The leading-term binder alone
+can return a prefilter that still needs a residual expression."
+  (when (and (eq (first predicate) :binop)
+             (or (eq (first (third predicate)) :col)
+                 (eq (first (fourth predicate)) :col)))
+    (bind-leading-integer-comparison predicate)))
+
 (defun make-index-build-key-reader (idx columns my-xid)
   "Read plain columns or one native integer call on canonical fixed rows.
 A valid insert by this transaction or a committed transaction with no
@@ -322,13 +330,7 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
     (multiple-value-bind (evaluate slot)
         (if (integerp key) (values nil (1- key)) (native-unary-integer-column key))
       (unless slot (return-from make-index-build-key-reader nil))
-      ;; The leading-term binder is exact only for the entire comparison
-      ;; of a bare column with a constant on these non-NULL rows.
-      (multiple-value-bind (filter-slot accept)
-          (when (and (eq (first predicate) :binop)
-                     (or (eq (first (third predicate)) :col)
-                         (eq (first (fourth predicate)) :col)))
-            (bind-leading-integer-comparison predicate))
+      (multiple-value-bind (filter-slot accept) (bind-index-build-predicate predicate)
         (when (and predicate (not accept)) (return-from make-index-build-key-reader nil))
         (let ((layout (make-fixed-heap-row-layout columns)))
           (unless layout (return-from make-index-build-key-reader nil))
@@ -488,9 +490,19 @@ TID orders a whole posting against the same key from another run."
                (btree-build-private node (list (next)) :detached-p t :next-leaf #'next)
             (close-sql-iterator iterator)))))))
 
+(defun replayable-index-build-p (idx postings-p)
+  "A private build may exhaust its sort budget and restart in heap order.
+Only detached nonunique indexes may repeat native integer evaluations.
+Unique builds must keep duplicate checks ordered against expression errors."
+  (and (or (null (pg-index-predicate idx))
+           (and postings-p (nth-value 1 (bind-index-build-predicate (pg-index-predicate idx)))))
+       (every (lambda (key)
+                (or (integerp key) (and postings-p (native-unary-integer-column key))))
+              (index-key-specifications idx))))
+
 (defun try-private-index-build (idx table snapshot removal-horizon &optional detached-p)
-  "Sort plain keys before writing the first index page. Never evaluate SQL
-expressions twice. Restore heap order before stable sorting so each
+  "Sort replayable keys before writing the first index page.
+Restore heap order before stable sorting so each
 nonunique posting keeps TIDs in physical order. Unique and replacement
 builds retain the distinct-key check before loading resident entries.
 Only a detached nonunique index can merge spilled runs. All fallbacks
@@ -512,8 +524,7 @@ precede the first page write so the ordinary scan starts on an empty tree."
          (count 0)
          (width nil))
     (unless (and (or detached-p (current-relation-replacement node :main))
-                 (null (pg-index-predicate idx))
-                 (every #'integerp (index-key-specifications idx)))
+                 (replayable-index-build-p idx postings-p))
       (return-from try-private-index-build nil))
     (labels ((sorted ()
                (let* ((input (nreverse entries))

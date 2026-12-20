@@ -102,6 +102,26 @@ done
 rejected=$(run -c "$probe and tail = 'x'") || fail "residual predicate failed"
 [ -z "$rejected" ] || fail "terminal projection bypassed the residual predicate"
 
+# Build the same partial expression index in memory, by merging runs and
+# after exhausting the private build budget. The excluded minimum int would
+# overflow if the build evaluated its key before checking the predicate.
+run -c "create table index_expr (id int, k int, b int)" \
+    -c "insert into index_expr select i, i%1000-500, i%10 from generate_series(1,6000) g(i)" \
+    -c "insert into index_expr values (0,-2147483648,9),(6001,NULL,9),(6002,3,NULL)" \
+    -c "analyze index_expr"
+probe="select id from index_expr where b < 9 and abs(k) = 3 order by id"
+expected=$(run -c "$probe")
+[ -n "$expected" ] || fail "empty expression index fixture"
+for budget in 4MB 256kB 64kB; do
+    run -c "set work_mem = '$budget'" \
+        -c "create index index_expr_key on index_expr(abs(k)) where b < 9"
+    plan=$(run -c "explain $probe")
+    plan_contains_indented_node "$plan" "Index Scan using index_expr_key on index_expr" \
+        || fail "expression index unused at $budget: $plan"
+    [ "$(run -c "$probe")" = "$expected" ] || fail "expression index mismatch at $budget"
+    run -c "drop index index_expr_key"
+done
+
 # Build a non-unique index over an already populated table, then mutate and
 # vacuum it. The deterministic PRNG keeps the workload reproducible while
 # generating duplicates, NULLs, updates, and deletes.
