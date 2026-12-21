@@ -496,6 +496,9 @@ The timed scan still came close to the limit at 2.998× worst.
   [Variable-length buffer reuse](BENCHMARKING-diagnostics.md#varying-the-size-of-maintenance-records)
   cut varying-density cleanup allocation 23.70% but lost 24/36 CPU
   comparisons in the instrumented toggle. Skip further pool tuning.
+  Keep [first-pass heap compaction](BENCHMARKING-diagnostics.md#first-pass-compaction-during-indexed-cleanup).
+  Deferring it prevented storage from retaining pruned images and raised
+  indexed cleanup CPU 9.74% across varying deletion densities.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

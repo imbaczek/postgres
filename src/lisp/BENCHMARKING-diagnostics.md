@@ -1097,6 +1097,38 @@ at once contribute above. Archive `../pg-ha-artifacts/pg-cleanup-span.YdgRRS`
 holds all trials, including the incomplete launch in `partial/` and
 the last build in `resident/`. Suite v1 is unchanged.
 
+### First-pass compaction during indexed cleanup
+
+At `3036b670584`, test whether [lazy vacuum](backend/access/vacuum/vacuumlazy.lisp)
+can avoid moving survivors twice. Keep the durable LP_DEAD step and
+remove index entries before reusing slots, as in
+[PostgreSQL's second heap pass](../backend/access/heap/vacuumlazy.c).
+For indexed pruning, defer compaction and the associated opportunistic
+freeze to the reap pass. Leave unindexed cleanup unchanged.
+
+Load both scan functions into one server per group on CPUs 12 and 14.
+Alternate original, prototype, prototype, original three times per case.
+Switch only for the timed deletion cleanup. Match strides 10, 7, 13,
+9, 11 and 8 across each case's six pairs. Check count after every phase
+and frozen page coverage after the final FREEZE.
+
+Across five indexed cases the prototype won 6/30 CPU pairs. Median
+paired CPU rose 9.74%, allocation 2.85% and process write traffic
+26.88% (Linux `wchar`, including WAL and relation writes). The unchanged
+heap varchar control won 2/6 with CPU up 2.64% and unchanged write
+traffic. The shared servers peaked at 330,480 KiB for bulk and
+247,524 KiB for holdouts. Maximum growth was 163,444 and 80,480 KiB.
+
+A separate stride-10 probe counted heap images accepted by
+[smgr-defer-resident-record](backend/storage/smgr.lisp). The original
+deferred 443 pages per bulk integer case, 177 per shuffled integer
+case and 409 for indexed varchar. The prototype deferred zero in every
+case. The storage manager requires a recorded page gap to retain these
+images. Bulk int4 wrote 3,965,712 additional bytes, compared with
+3,629,056 bytes for 443 full heap pages. Keep first-pass compaction.
+The discarded patch, drivers and observations are in
+`../pg-ha-artifacts/pg-prune-compact.gibHs8`. Suite v1 is unchanged.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
