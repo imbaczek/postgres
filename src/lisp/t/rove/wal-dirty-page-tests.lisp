@@ -555,6 +555,44 @@
               (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease))
                               '(30 . 1))))))))))
 
+(rove:deftest toast-index-extent-requires-current-storage
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*backend* (make-backend :xid 44))
+              (*backend-mutex-spins* 1)
+              (*session-toast-index* :cold)
+              (*wal-ready* nil)
+              (*wal-poisoned* nil)
+              (*wal-control-metadata* nil)
+              (*wal-page-cache* (make-hash-table :test #'equal))
+              (*wal-page-cache-xids* (make-hash-table :test #'equal))
+              (*wal-clean-read-token* nil)
+              (*wal-pending-page-publication* nil)
+              (*wal-pending-page-publication-tail* nil)
+              (node 7317))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (setf *wal-ready* t
+                      *wal-clean-read-token* (list *wal-page-cache* t))
+                (check-plan-toast-index node)
+                (let ((first *session-toast-index*))
+                  (rove:ok (toast-index-extent-p first))
+                  (check-plan-toast-index node)
+                  (rove:ok (eq first *session-toast-index*))
+                  (setf *wal-clean-read-token* (list *wal-page-cache* t))
+                  (check-plan-toast-index node)
+                  (rove:ok (not (eq first *session-toast-index*))))
+                (let ((*wal-poisoned* t))
+                  (rove:ok (rove:signals (check-plan-toast-index node) 'error)))
+                (smgr-reset-fork node :main)
+                (rove:ok (handler-case (progn (check-plan-toast-index node) nil)
+                           (pg-error (c) (and (string= "XX001" (pg-error-sqlstate c))
+                                              (search "TOAST index is missing" (pg-error-message c)))))))
+           (smgr-close-all))))))
+
 (rove:deftest shared-clean-reads-survive-retirement
     (call-with-wal-scan-test-files
      nil 0

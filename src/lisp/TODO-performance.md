@@ -111,6 +111,11 @@ medians met 3×.
   in the follow-up). Monitor varchar and int4 across independent servers.
   Preserve one-core and mixed controls. Keep compiler caches separate
   from reload tests.
+  [Clean TOAST index extent checks](BENCHMARKING-probes.md#p08-toast-index-extent-checks)
+  brought text to 2.644×/2.432× with 19/20 CPU pairs within 3×.
+  All five types together passed 76/100 CPU pairs at 3× and 100/100
+  RSS growth pairs at 2×. UUID and int4 hits still exceeded 3×. Int4
+  lost nine passing pairs across builds and remains a priority.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

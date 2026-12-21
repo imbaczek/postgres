@@ -542,6 +542,49 @@ Treat the result as read-only. Matching expressions can share the registered pat
                               :selectivity
                               (select-scan-path-selectivity path))))))
 
+(defvar *session-toast-index* nil
+  "One verified TOAST index extent per frontend session, initially :COLD.")
+
+(defstruct toast-index-extent
+  node token generation incarnation streams pgdata)
+
+(defun toast-index-clean-token (node)
+  "A clean primary interval can certify a physical minimum across probes.
+No index lease is held at plan preflight, so this cannot depend on the
+B-tree branch cache or authorize reading any index contents."
+  (let ((token *wal-clean-read-token*))
+    (when (and *session-toast-index* *backend-mutex-spins* token
+               (eq (car token) *wal-page-cache*) *wal-ready* (not *wal-poisoned*)
+               (not *wal-page-batch*) (not *wal-pending-page-publication*)
+               (not *wal-pending-page-publication-tail*) (not (recovery-in-progress-p))
+               (not (current-relation-replacement node :main))
+               (not (smgr-deferred-relation-owner node :main)))
+      (cdr token))))
+
+(defun check-plan-toast-index (node)
+  "Require at least two visible blocks before taking the ordered index leases.
+Remember only successful checks across an unchanged clean interval.
+Storage writes, reset and forget advance the generation under SMGR exclusion."
+  (let ((token (toast-index-clean-token node))
+        (extent *session-toast-index*)
+        (generation *smgr-page-generation*))
+    (unless (and token (toast-index-extent-p extent)
+                 (eql node (toast-index-extent-node extent))
+                 (eq token (toast-index-extent-token extent))
+                 (eql generation (toast-index-extent-generation extent))
+                 (eq *wal-storage-incarnation* (toast-index-extent-incarnation extent))
+                 (eq *relation-streams* (toast-index-extent-streams extent))
+                 (equal *pgdata* (toast-index-extent-pgdata extent)))
+      (when (< (buf-nblocks node) 2)
+        (ereport "XX001" "TOAST index is missing"))
+      (when (and token (eq token (toast-index-clean-token node))
+                 (eql generation *smgr-page-generation*))
+        (setf *session-toast-index*
+              (make-toast-index-extent :node node :token token :generation generation
+                                       :incarnation *wal-storage-incarnation*
+                                       :streams *relation-streams* :pgdata *pgdata*)))))
+  (values))
+
 (defun query-plan-index-relfilenodes (plan registered-relations)
   "Validate scan handles and return sorted, unique index lease relfilenodes.
 Include selected scan indexes and registered TOAST indexes, signalling an error
@@ -556,8 +599,7 @@ if a registered TOAST index is missing."
       (let ((toast-nodes (getf relation :registered-toast-nodes))
             (path (getf relation :path)))
         (when toast-nodes
-          (when (< (buf-nblocks (second toast-nodes)) 2)
-            (ereport "XX001" "TOAST index is missing"))
+          (check-plan-toast-index (second toast-nodes))
           (pushnew (second toast-nodes) nodes))
         (when (and path (eq (select-scan-path-kind path) :index-scan))
           (pushnew (pg-index-relfilenode (select-scan-path-index path)) nodes))))

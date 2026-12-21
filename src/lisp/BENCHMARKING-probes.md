@@ -2,6 +2,72 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 TOAST index extent checks
+
+On `89f71fd9cc0`, four clients running 48,000 prepared reads recorded
+9,528 calls to the brief WAL mutex wait helper for text hits and 9,990
+for misses. Int8 and UUID recorded at most three each. This counts
+observed contention, not time blocked. The [width comparison](#p08-declared-width-and-toast)
+identified the TOAST index size check. A read-only experiment that
+kept the file size lookup but avoided nesting it under WAL exclusion
+saved just 2.23% CPU for text. Reusing the size in a clean interval
+saved 10.28% (11/12 wins).
+
+The [plan check](backend/executor/exec_plan_select.lisp) remembers
+only that one TOAST index had at least two blocks. Unlike a general
+size cache, this cannot supply a block count or page contents.
+[smgrnblocks_cached](../backend/storage/smgr/smgr.c) documents the need
+for shared invalidation. Here, staging WAL pages revokes the clean
+token and SMGR changes its generation before resetting or forgetting
+a fork. Recheck storage identity and exclude private batches,
+replacements, deferred storage and recovery. Keep reader registration,
+catalog validation, ordered leases and actual TOAST fetches unchanged.
+A 12,000-character payload test saw three file-size checks in 150
+initial probes, zero in the next 150 and 150 each after TRUNCATE and
+reinsertion. All rows and completions matched C. On the candidate
+the four-client text probe recorded three WAL waits on hits and two
+on misses over the same 48,000 reads per outcome.
+
+Use the [four-client reference](#p08-four-client-reference) with both
+startup orders and reverse the key order for the second run. Each
+sample checks 12,000 responses at depth 32. The two builds used
+independent compiler caches. CPU includes GC.
+
+| Key | CPU wins | Paired CPU | Median CPU / C before → after | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|
+| UUID | 8/20 | +1.88% | 2.768 → 2.908 | 12 → 13 |
+| int8 | 13/20 | −4.83% | 2.575 → 2.475 | 16 → 18 |
+| text | 19/20 | −16.63% | 3.212 → 2.557 | 7 → 19 |
+| int4 | 3/20 | +9.74% | 2.746 → 3.005 | 19 → 10 |
+| varchar(127) | 12/20 | −10.04% | 2.940 → 2.783 | 11 → 16 |
+| All | 55/100 | −3.21% | 2.770 → 2.740 | 65 → 76 |
+
+CPU medians within 3× rose from seven to eight of ten. Text hits
+and misses reached 2.644× and 2.432×. UUID and int4 hits still
+missed at 3.051× and 3.199×. CPU pairs at 2× rose from one to four.
+All 100 RSS growth pairs met 2× on both builds. Peak/growth in KiB
+was 197,128/36,908 → 197,340/37,088 for Lisp and 48,688/34,324 for C.
+
+Within one candidate server per type, alternate the original extent
+check and the cached one in ABBA order three times per outcome.
+Text won 11/12 pairs (−8.89% CPU, −1.55% allocation). The independent
+varchar(1024) control used the same varchar parameter type and key
+lengths as varchar(127), with TOAST storage. It won 9/12 (−6.11%
+CPU, −1.43% allocation). Int4 again won only 3/12 (+1.81% CPU).
+It never invokes the TOAST check. Keep its separate-build loss visible
+when comparing new revisions.
+
+With four clients on CPU 2 and both servers on CPU 0, all 50 CPU
+pairs met 3× and all 50 RSS growth pairs met 2× on both builds.
+Text used 6.86% less CPU. Int8 used 11.94% more. Overall CPU fell
+2.46% and 2× passes fell from 44 to 43. Peak/growth in KiB was
+197,152/36,644 → 196,832/36,704 for Lisp and 48,876/34,372 for C.
+On four cores, mixed transaction CPU rose 3.19% (2.064× → 2.172× C),
+with elapsed up 0.44% and allocation up 0.52%. Both builds passed
+12/12 at 3× CPU and 2× RSS growth. Peak/growth was 161,100/508 →
+161,032/440 KiB for Lisp and 19,684/5,160 KiB for C. See local
+archive `pg-reader-cost.Dz0bCh`. Suite v1 is unchanged.
+
 ## P08 declared width and TOAST
 
 At `4dc64a5c957`, identical 127-byte ASCII keys cost more to look up in
