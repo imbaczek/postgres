@@ -38,6 +38,11 @@ With [offset-only DELETE batches](BENCHMARKING-diagnostics.md#passing-qualified-
 CPU fell 12.57% and allocation fell 26.95%. All nine DELETE medians
 still exceeded 3×. Integer cases reached 3.681× and varchar 7.153× C.
 The combined DELETE and VACUUM cost fell 7.33% across 96 pairs.
+With [direct integer comparisons](BENCHMARKING-diagnostics.md#reading-integer-predicates-directly-from-heap-pages),
+DELETE CPU fell another 24.01% and 3× passes rose from 2 to 45 of 96
+in a fresh comparison. Bulk and shuffled integer medians met 3×.
+Separate inserts and varchar still missed, and post-delete VACUUM
+remained near 5× C. Combined CPU fell 10.99%.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

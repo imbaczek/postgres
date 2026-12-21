@@ -1242,6 +1242,72 @@ These diagnostics are separate from Suite v1. The local archive
 `../pg-ha-artifacts/pg-dml-qual.u8abGU` contains the patches, drivers,
 raw measurements, forced rejection check and test logs.
 
+### Reading integer predicates directly from heap pages
+
+After proving that casts preserve the value and divisors are positive,
+UPDATE and DELETE can compare a single integer or its signed remainder
+directly on canonical heap tuples. PostgreSQL's `int2mod`, `int4mod`
+and `int8mod` keep the dividend's sign, as does Lisp `rem`. NULLs,
+missing attributes and compound conditions still use row evaluation.
+The existing fixed-prefix layout check limits which tables qualify.
+
+The four `--deletion-cost` groups compared `603b717c245` and the
+new build against the same C server, reversing order after each sample.
+CPU changes are medians of paired changes. Ratios are medians of
+individual comparisons to C. Both integer and varchar tables filter
+on the integer key.
+
+| DELETE inputs | CPU wins | CPU change | Parent / C | New / C |
+|---|---:|---:|---:|---:|
+| Integer | 65/66 | −28.58% | 3.674 | 2.553 |
+| Varchar | 27/30 | −13.34% | 6.960 | 5.969 |
+| All | 92/96 | −24.01% | 3.948 | 3.129 |
+
+DELETE wall time fell 22.03% and median allocation was unchanged.
+CPU passes at 3× rose from 2 to 45 of 96. Bulk int4 and int8 reached
+2.511× and 2.528× C. Their shuffled holdouts reached 2.512× and
+2.318×. The other five medians still missed. Separate inserts in the
+`single` and `adjacent` groups won 23/24 pairs but reached only 3.560× C.
+
+Subsequent VACUUM won 48/96 pairs (−0.32% CPU, 5.023× C).
+Adding both statements within each pair gave 85/96 wins, 10.99%
+less CPU and 11.06% less wall time. Across the 54 pairs with no GC
+in either build the combined CPU saving was 13.02%. All 192 RSS
+growth pairs met 2×. Absolute peaks for parent / new / C were
+283,096 / 278,656 / 145,012 KiB and maximum growth was
+123,100 / 118,652 / 130,508 KiB.
+
+The original cleanup run with untimed DELETE held at 293/396 CPU
+pairs at 3× and 288/396 at 2×. Post-delete VACUUM gained one
+3× pass (1/96, median 4.874× C). The other 300 comparisons lost
+one on the shuffled int8 initial VACUUM. All 396 RSS growth pairs
+met 2×. Absolute peaks for parent / new / C were 284,980 / 284,504 /
+144,880 KiB and maximum growth was 125,304 / 124,892 / 130,432 KiB.
+
+The P01 UPDATE and DELETE controls and their dense variants each ran
+three times. All 12 comparisons met 3× CPU and 2× RSS growth, with
+identical final rows on all three engines. DELETE CPU fell 16.59%
+on P01 and 12.38% with 90% of rows matching. UPDATE rose 2.23%
+and 0.41% respectively. All 15 P01 read controls met 3× CPU, with
+2× passes down from 11 to 9. Aggregate and COPY OUT rose 8.23%
+and 12.30% in this small sample.
+
+Six further pairs per read in each server launch order put aggregate
+at −0.61% CPU and COPY OUT at +2.33% across both orders. COPY OUT
+lost 8/12 CPU comparisons, with flat median allocation and −0.33%
+wall time. Neither read executes the changed predicate. Keep the CPU
+difference visible as an unresolved control result. Both builds passed
+24/24 at 3× CPU, 3/24 at 2× CPU and 24/24 at 2× RSS growth.
+
+The signed comparison property checks all six operators in both
+orders against ordinary evaluation. Separate tests cover widening
+casts, integer extrema and SQL parity with C. Strict compilation,
+2,614 unit tests, 1,178 legacy checks, DML and concurrency tests,
+portal snapshots, VACUUM, physical replay, crash recovery and
+shutdown passed. These diagnostics are separate from Suite v1.
+Local archive `../pg-ha-artifacts/pg-int-qual.qXLo6r` includes the
+drivers, patches, observations and test logs.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing

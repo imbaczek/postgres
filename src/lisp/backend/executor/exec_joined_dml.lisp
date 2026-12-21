@@ -521,24 +521,54 @@ snapshot sees more than one candidate."
                           (values tuple t)))
                       (values nil t)))))))))))
 
+(defun bind-dml-integer-page-test (columns where)
+  "Bind one signed comparison after BATCH-INTEGER-QUALIFICATION-P has
+proved casts preserve the input and any remainder divisor is positive.
+The scalar column filter expects a bare column. Here the page reader can
+feed either the column or its signed remainder straight to the operator."
+  (when (eq (first where) :binop)
+    (flet ((uncast (form)
+             (loop while (eq (first form) :cast) do (setf form (second form)))
+             form))
+      (let* ((left (uncast (third where)))
+             (right (uncast (fourth where)))
+             (reverse-p (eq (first left) :const))
+             (term (if reverse-p right left))
+             (literal (if reverse-p left right))
+             (remainder-p (and (eq (first term) :binop) (equal (second term) "%")))
+             (column (if remainder-p (uncast (third term)) term))
+             (divisor (when remainder-p (second (uncast (fourth term))))))
+        (when (and (eq (first column) :col) (eq (first literal) :const))
+          (let ((test (signed-integer-filter-operator (second where) reverse-p))
+                (constant (second literal)))
+            (make-integer-column-page-predicate
+             columns (1- (second column))
+             (if divisor
+                 (lambda (value) (funcall test (rem value divisor) constant))
+                 (lambda (value) (funcall test value constant))))))))))
+
 (defun prepare-dml-prefix-filter (columns where accept)
   "Evaluate a proven integer condition before allocating candidate rows.
-The equality filter cannot evaluate arithmetic or several columns. Reuse
-one private row even when DELETE already limits decoding to a prefix.
-NULLs and missing attributes use ordinary deformation. Only matching
-rows need their own values for the batch and possible scalar recheck."
+A single comparison can read its operand directly from a canonical tuple.
+Compound expressions and unhandled layouts call ACCEPT on a private row,
+using ordinary deformation for NULLs and missing attributes."
   (multiple-value-bind (safe-p last-slot) (batch-integer-qualification-p where)
     (when (and safe-p (<= 0 last-slot) (< last-slot (length columns)))
       (let* ((end (1+ last-slot))
              (layout (make-fixed-heap-row-layout (subseq columns 0 end))))
         (when layout
           (let* ((row (make-array (length columns)))
-                 (read-prefix (make-scan-slot-reader columns row nil nil layout)))
+                 (direct (bind-dml-integer-page-test columns where))
+                 (read-prefix (unless direct (make-scan-slot-reader columns row nil nil layout))))
             (lambda (page start limit infomask)
-              (funcall accept
-                       (or (funcall read-prefix page start limit infomask)
-                           (deform-heap-tuple page columns :start start :limit limit :metadata :none
-                                                           :destination row :decode-through last-slot))))))))))
+              (multiple-value-bind (match handled)
+                  (when direct (funcall direct page start limit infomask))
+                (if handled
+                    (progn (check-for-interrupts) match)
+                    (funcall accept
+                             (or (and read-prefix (funcall read-prefix page start limit infomask))
+                                 (deform-heap-tuple page columns :start start :limit limit :metadata :none
+                                                                 :destination row :decode-through last-slot))))))))))))
 
 (defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p delete-tid-function)
   ;; Target tuples carry physical identity; replayed source values are independent

@@ -183,10 +183,37 @@
           always (and (matches columns where rows)
                       (matches (subseq columns 0 2) where
                                (mapcar (lambda (row) (subseq row 0 (min 2 (length row)))) rows))
-                      (matches (subseq columns 0 1)
-                               (list :binop "=" (list :binop "%" left (list :const 7 :type type) :type type)
-                                     (list :const 0 :type type) :type :bool)
-                               (list (vector x) (vector +null+) (vector y) #(0)))))))
+                      (loop with divisor = (list :const (1+ (mod y 32767)) :type type)
+                            with remainder = (list :binop "%" left divisor :type type)
+                            with literal = (list :const (rem x (second divisor)) :type type)
+                            with inputs = (list (vector x) (vector +null+) (vector y) #(0))
+                            for operator in '("=" "<>" "<" "<=" ">" ">=")
+                            always (and (matches (subseq columns 0 1)
+                                                 (list :binop operator remainder literal :type :bool) inputs)
+                                        (matches (subseq columns 0 1)
+                                                 (list :binop operator literal remainder :type :bool) inputs)
+                                        (matches columns
+                                                 (list :binop operator literal (list :col 2 :type type) :type :bool)
+                                                 rows)))))))
+
+(rove:deftest dml-page-remainder-handles-signed-extremes-and-widening
+    (loop for type in '(:int2 :int4 :int8)
+          for bits in '(16 32 64)
+          for minimum = (- (ash 1 (1- bits)))
+          for maximum = (lognot minimum)
+          for columns = (vector (make-pg-column :attnum 1 :type :int2)
+                                (make-pg-column :attnum 2 :type type))
+          for where = `(:binop ">" (:const 0 :type :int4)
+                               (:binop "%" (:cast (:col 2 :type ,type) :type :int8)
+                                       (:const ,maximum :type :int8) :type :int8) :type :bool)
+          for filter = (prepare-dml-prefix-filter
+                        columns where (lambda (row) (declare (ignore row))
+                                        (error "canonical input fell back to row evaluation")))
+          do (dolist (value (list minimum -1 0 1 maximum))
+               (let ((tuple (form-heap-tuple (vector 42 value) columns 3 0 0 0 1)))
+                 (rove:ok (eq (minusp value)
+                              (funcall filter tuple 0 (length tuple)
+                                       (page-u16 tuple +heap-tuple-infomask-off+))))))))
 
 (rove:deftest dml-prefix-qualification-reuses-only-fixed-inputs
     (unit-check-property 'dml-prefix-matches-deformed-qualification)

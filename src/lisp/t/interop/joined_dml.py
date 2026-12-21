@@ -92,6 +92,12 @@ CASES = (
     "ROLLBACK TO before_delete",
     "SELECT count(*),sum(v) FROM jd_batch",
     "COMMIT",
+    "CREATE TABLE jd_signed (id smallint, v bigint)",
+    "INSERT INTO jd_signed VALUES (-32768,-9223372036854775808),(-7,-8),(-1,NULL),(0,0),(7,8),(32767,9223372036854775807)",
+    "UPDATE jd_signed SET v=42 WHERE 0 > id::bigint % 7",
+    "SELECT * FROM jd_signed ORDER BY id",
+    "DELETE FROM jd_signed WHERE v % 9223372036854775807 <> 0",
+    "SELECT * FROM jd_signed ORDER BY id",
 )
 
 def check(reference, native):
