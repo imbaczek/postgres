@@ -1530,6 +1530,21 @@
 (rove:deftest slot-projection-respects-destination-lifetime
     (unit-check-property 'slot-projection-borrowed-and-owned-results))
 
+(cl-spec:defproperty projected-hash-capacity-and-key-words
+    ((blocks (range integer 0 32)) (key (range integer -9223372036854775808 9223372036854775807)))
+  (:about projected-hash-slot-count)
+  (:trials (:normal 256))
+  (let* ((slots (projected-hash-slot-count blocks))
+         (capacity (* blocks (floor (- +blcksz+ +size-of-page-header+)
+                                    (+ +size-of-item-id+ +size-of-heap-tuple-header+))))
+         (low (signed-hash-low-word key)))
+    (and (typep low '(signed-byte 32))
+         (= key (logior (ldb (byte 32 0) low) (ash (ash key -32) 32)))
+         (if slots
+             (and (= 1 (logcount slots)) (<= slots +int4-hash-slot-count+)
+                  (<= (* 3 capacity) (* 2 slots)))
+             (> capacity +int4-hash-load-limit+)))))
+
 (cl-spec:defproperty resident-hash-capacity-bounds-physical-keys
     ((blocks (range integer 0 32)) (power (range integer 2 4)))
   (:about fixed-hash-counter)
@@ -1574,6 +1589,7 @@
 
 (rove:deftest fixed-hash-count-admission
     (unit-check-property 'resident-hash-capacity-bounds-physical-keys)
+  (unit-check-property 'projected-hash-capacity-and-key-words)
   (dolist (width '(4 8 16))
     (rove:ok (fixed-hash-counter 1 width nil))
     (rove:ok (null (fixed-hash-counter 32 width nil)))))

@@ -5309,6 +5309,66 @@ Local archive `../pg-ha-artifacts/pg-sort.hsOkBu` contains the profile,
 experiments and final `hrfinal`, `hrfinalref` and `hrfinalwire` scripts
 and logs. These diagnostics leave Suite v1 unchanged.
 
+## P02 projected integer hash counts
+
+Archive `pg-projected-count.hDKehV` compares with `c5b559e13a4`.
+The [count-only reader](#p02-count-only-hash-joins) already skipped
+payload decoding. It still built row buckets and returned one marker per
+match when either input had other columns. For a single integer equality
+between sequential scans, the [executor](backend/executor/exec_cursor.lisp)
+can feed projected keys into the resident frequency table and add a
+bucket's multiplicity directly. NULLs count toward the scan cardinality
+and never enter a batch. Noncanonical tuples use the scalar scan's
+ordinary deformation path, including missing ADD COLUMN defaults.
+
+As in [ExecHashTableCreate](../backend/executor/nodeHash.c), size
+the table before building. Use a physical upper bound independent
+of ANALYZE. For a projected key, even a tuple with no stored datum
+could contribute. Require a power of two with at least one third of
+its slots free. Keep oversized builds and planned spills on the
+existing paths. INT2, INT4 and INT8 can join across widths. The
+wide batch stores both signed words, including the low sign bit.
+EXPLAIN observes whole scan operations and records their visible
+row counts, as for the existing single-column counter.
+
+Run `shipcampaign.sh` on CPU 9 with the 2,048-row P02 fixture. In each
+mode, alternate the old and new dispatchers in five ABBA blocks,
+48 queries per batch. The CPU and allocation changes below are medians
+of the ten paired changes. The last two columns compare fresh batches
+of 12 queries against C. The earlier qualification ran on CPU 11,
+so the paired changes give the better estimate of the effect.
+
+| Mode | CPU | Allocation | Prior median / C | New median / C |
+|---|---:|---:|---:|---:|
+| Plain | −57.00% | −28.87% | 2.996× | 1.373× |
+| Rows | −56.56% | −21.60% | 2.180× | 1.074× |
+| Counters | −55.45% | −18.14% | 2.148× | 1.018× |
+| Timing | −65.31% | −17.24% | 2.044× | 0.782× |
+
+CPU and allocation fell in 40/40 comparisons. Median elapsed time
+fell 41.92% and total GC CPU moved from 7.39 to 7.28 ms. All 12
+fresh pairs passed 2× CPU and 2× RSS growth. No measured fresh batch
+recorded GC CPU. Peak / growth reached 160,348 / 416 KiB for Lisp
+and 18,856 / 4,412 for C.
+
+Before the empty-build fix, the unchanged P05.join subset passed
+44/45 CPU pairs at 3× and 21/45 at 2×. All 15 medians met 3×.
+One int4 right join took 3.398× with a 2.203× median. Its grouped
+outer join uses the ordinary executor. Peak / growth reached
+166,320 / 6,864 KiB for Lisp and 28,256 / 13,488 for C.
+The P05 spill subset passed 27/27 CPU pairs at 2× with peak / growth
+of 256,500 / 94,412 and 111,876 / 97,092 KiB respectively. All 72
+growth pairs met 2×. These controls leave Suite v1 unchanged.
+
+Like [ExecHashJoinImpl](../backend/executor/nodeHashjoin.c), skip
+the probe scan if no build row supplies a non-NULL key. The first
+version scanned the full probe in that case. The differential tests
+now require zero probe loops after replacing all build keys with
+NULL without refreshing statistics. Other cases cover signed extremes,
+mixed widths, different column positions, duplicate keys, and both build
+orientations. Strict compilation, 2,580 unit tests, 1,178 legacy
+checks and the ten-type hash join comparison passed.
+
 ## P02 count-only hash joins
 
 The counters profile attributed 20% of CPU samples to the canonical

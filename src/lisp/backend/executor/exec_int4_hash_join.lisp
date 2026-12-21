@@ -137,7 +137,7 @@ The generic page store accepts vectors with arbitrary element types."
            (type (simple-array (signed-byte 32) (*)) keys)
            (type (simple-array (unsigned-byte 64) (*)) counts)
            (type (signed-byte 32) key))
-  (loop with mask fixnum = (1- +int4-hash-slot-count+)
+  (loop with mask fixnum = (1- (length counts))
         with hash = (int4-hash-word key)
         for slot fixnum = (logand (logxor hash (ash hash -12) (ash hash -24)) mask)
           then (logand (1+ slot) mask)
@@ -287,7 +287,7 @@ The generic page store accepts vectors with arbitrary element types."
            (type (simple-array (signed-byte 32) (*)) lows highs)
            (type (simple-array (unsigned-byte 16) (*)) counts)
            (type (signed-byte 32) low high))
-  (loop with mask fixnum = (1- +int4-hash-slot-count+)
+  (loop with mask fixnum = (1- (length counts))
         for slot fixnum = (logand (int8-hash-word low high) mask)
           then (logand (1+ slot) mask)
         when (or (zerop (aref counts slot))
@@ -504,26 +504,31 @@ bits of the canonical span, so a signed 16-bit array holds it exactly."
 
 (defmacro define-resident-hash-count (name heap-reader slot-function count-bits &rest key-bits)
   "Specialize one build/probe loop for each fixed heap representation.
-Use the spill leaf's slot function and unboxed arrays without writing partitions."
+Use the spill leaf's slot function and unboxed arrays without writing partitions.
+A bound projected reader supplies the same batch layout for wider rows."
   (let* ((words (length key-bits))
          (arrays (loop repeat words collect (gensym "KEYS")))
          (values (loop for i below words collect `(aref keys (+ index ,i))))
          (bytes (/ (+ count-bits (reduce #'+ key-bits)) 8)))
-    `(defun ,name (build probe snapshot &key stats observe-build observe-probe)
+    `(defun ,name (build probe snapshot &key stats observe-build observe-probe (slots +int4-hash-slot-count+))
        (let ((batch (make-array (* ,words +int4-hash-batch-size+) :element-type '(signed-byte 32)))
-             (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte ,count-bits)
-                                                        :initial-element 0))
+             (counts (make-array slots :element-type '(unsigned-byte ,count-bits)
+                                       :initial-element 0))
              ,@(loop for array in arrays for bits in key-bits
-                     collect `(,array (make-array +int4-hash-slot-count+ :element-type '(signed-byte ,bits))))
+                     collect `(,array (make-array slots :element-type '(signed-byte ,bits))))
+             (has-keys nil)
              (matches 0)
              (probes 0))
          (labels ((scan (table observer consume)
                     (flet ((run ()
-                             (values nil (,heap-reader table snapshot batch consume))))
+                             (values nil (if (functionp table)
+                                             (funcall table batch consume)
+                                             (,heap-reader table snapshot batch consume)))))
                       (declare (dynamic-extent #'run))
                       (if observer (funcall observer #'run) (run))))
                   (insert (keys size)
                     (declare (type (simple-array (signed-byte 32) (*)) keys) (type fixnum size))
+                    (setf has-keys t)
                     (loop for index fixnum from 0 below size by ,words
                           for slot = (,slot-function ,@arrays counts ,@values)
                           do (when (zerop (aref counts slot))
@@ -538,11 +543,11 @@ Use the spill leaf's slot function and unboxed arrays without writing partitions
                           do (incf matches (aref counts slot)))))
            (declare (dynamic-extent #'insert #'lookup))
            (scan build observe-build #'insert)
-           (scan probe observe-probe #'lookup)
+           (when has-keys (scan probe observe-probe #'lookup))
            (when stats
              (incf (hash-join-stats-build-blocks stats))
              (setf (hash-join-stats-key-probes stats) (+ probes (or (hash-join-stats-key-probes stats) 0))
-                   (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ ,bytes)))
+                   (hash-join-stats-peak-build-bytes stats) (* slots ,bytes)))
            matches)))))
 
 (define-resident-hash-count count-resident-int4-join map-visible-int4-heap-key-batches

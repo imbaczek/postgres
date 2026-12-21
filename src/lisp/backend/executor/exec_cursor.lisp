@@ -120,6 +120,12 @@ counts all visible rows, including NULLs excluded from the batches."
       (setf (aref keys index) low
             (aref keys (1+ index)) high))))
 
+(declaim (inline signed-hash-low-word))
+
+(defun signed-hash-low-word (value)
+  "Store the low 32 bits of an integer in the signed hash batch format."
+  (- (ldb (byte 31 0) value) (ash (ldb (byte 1 31) value) 31)))
+
 (defun read-interval-hash-key (page start)
   "Encode the PostgreSQL comparison span as whole days and subday microseconds.
 The 13-bit factor of a day lets us normalize the signed time using fixnums
@@ -134,10 +140,8 @@ even when its full 64-bit heap value exceeds the fixnum range."
       (let ((days (+ (* 30 (heap-read-int4 page (+ start 12)))
                      (heap-read-int4 page (+ start 8)) carry))
             (micros (logior (ash remainder 13) (logand low #x1fff))))
-        (values (dpb (ldb (byte 31 0) micros) (byte 31 0)
-                     (- (ash (ldb (byte 1 31) micros) 31)))
-                (dpb (ldb (byte 31 0) days) (byte 31 0)
-                     (- (ash (ldb (byte 1 31) days) 31)))
+        (values (signed-hash-low-word micros)
+                (signed-hash-low-word days)
                 (logior (ash (ash days -32) 5) (ash micros -32)))))))
 
 (defun map-visible-interval-page-key-batches (page snapshot my-xid committed-xid-cache keys consume &optional float-p)
@@ -4222,22 +4226,70 @@ also closes the active child and input, then removes its remaining files."
       (declare (dynamic-extent #'run))
       (if observer (funcall observer #'run) (run)))))
 
+(defun hash-build-row-capacity (blocks datum-bytes)
+  "Upper bound by physical tuple capacity, independent of statistics.
+A projected key supplied by ADD COLUMN need not occupy any tuple bytes."
+  (* blocks (floor (- +blcksz+ +size-of-page-header+)
+                   (+ +size-of-item-id+ +size-of-heap-tuple-header+ datum-bytes))))
+
+(defun projected-hash-slot-count (blocks)
+  "Keep at least one third of the power-of-two table empty for probing."
+  (let ((rows (hash-build-row-capacity blocks 0)))
+    (when (<= rows +int4-hash-load-limit+)
+      (ash 1 (integer-length (floor (* 3 rows) 2))))))
+
 (defun fixed-hash-counter (blocks width spill-p)
   "Bound visible build keys by physical capacity, even with stale statistics.
 Every non-NULL key needs at least a header, its datum and a line pointer.
 New rows appended by other transactions cannot enter this statement's snapshot."
-  (let ((per-page (floor (- +blcksz+ +size-of-page-header+)
-                         (+ +size-of-item-id+ +size-of-heap-tuple-header+ width))))
-    (cond ((<= (* blocks per-page) +int4-hash-load-limit+)
-           (ecase width
-             (4 #'count-resident-int4-join)
-             (8 #'count-resident-int8-join)
-             (16 #'count-resident-interval-join)))
-          (spill-p
-           (ecase width
-             (4 #'count-int4-heap-hash-join)
-             (8 #'count-int8-heap-hash-join)
-             (16 #'count-interval-heap-hash-join))))))
+  (cond ((<= (hash-build-row-capacity blocks width) +int4-hash-load-limit+)
+         (ecase width
+           (4 #'count-resident-int4-join)
+           (8 #'count-resident-int8-join)
+           (16 #'count-resident-interval-join)))
+        (spill-p
+         (ecase width
+           (4 #'count-int4-heap-hash-join)
+           (8 #'count-int8-heap-hash-join)
+           (16 #'count-interval-heap-hash-join)))))
+
+(defun make-counted-hash-result (node build-node probe-node build probe snapshot counter)
+  "Run one cardinality reduction on first pull, observing both input scans."
+  (let ((done nil))
+    (make-sql-iterator
+     (lambda ()
+       (unless done
+         (setf done t)
+         (let ((count (execute-fixed-hash-count node build-node probe-node build probe snapshot counter)))
+           (unless (typep count '(signed-byte 64))
+             (ereport "22003" "bigint out of range"))
+           (values (vector count) t)))))))
+
+(defun make-single-column-hash-count (node relations)
+  (let ((join (second node)))
+    (multiple-value-bind (left right equality-p) (equality-column-references (getf join :qual))
+      (when (and equality-p (eq (expr-type left) (expr-type right))
+                 (member (expr-type left) '(:int4 :oid :float4 :date :int8 :float8 :time :timestamp :timestamptz :interval))
+                 (or (and (= (second left) 1) (= (second right) 2))
+                     (and (= (second left) 2) (= (second right) 1))))
+        (let* ((type (expr-type left))
+               (width (case type
+                        ((:int4 :oid :float4 :date) 4)
+                        (:interval 16)
+                        (otherwise 8)))
+               (left-node (third node))
+               (right-node (fourth node))
+               (left-table (fixed-hash-count-scan-table left-node relations type width))
+               (right-table (fixed-hash-count-scan-table right-node relations type width)))
+          (when (and left-table right-table)
+            (when (getf join :build-left-p)
+              (rotatef left-table right-table)
+              (rotatef left-node right-node))
+            (let ((count-join (fixed-hash-counter (buf-nblocks (pg-class-relfilenode right-table))
+                                                  width (getf join :hash-spill-pages))))
+              (when count-join
+                (make-counted-hash-result node right-node left-node right-table left-table
+                                          *current-snapshot* count-join)))))))))
 
 (defun make-fixed-hash-count-iterator (aggregate relations)
   "Reduce a pure fixed-width scalar equality join directly to COUNT(*)."
@@ -4251,38 +4303,8 @@ New rows appended by other transactions cannot enter this statement's snapshot."
                (>= (effective-query-work-memory-bytes) (* 64 1024))
                (not *query-temp-file-limit-bytes*)
                (not (and *query-temp-quota* (query-temp-quota-limit *query-temp-quota*))))
-      (multiple-value-bind (left right equality-p) (equality-column-references (getf join :qual))
-        (when (and equality-p (eq (expr-type left) (expr-type right))
-                   (member (expr-type left) '(:int4 :oid :float4 :date :int8 :float8 :time :timestamp :timestamptz :interval))
-                   (or (and (= (second left) 1) (= (second right) 2))
-                       (and (= (second left) 2) (= (second right) 1))))
-          (let* ((type (expr-type left))
-                 (width (case type
-                          ((:int4 :oid :float4 :date) 4)
-                          (:interval 16)
-                          (otherwise 8)))
-                 (left-node (third node))
-                 (right-node (fourth node))
-                 (left-table (fixed-hash-count-scan-table left-node relations type width))
-                 (right-table (fixed-hash-count-scan-table right-node relations type width))
-                 (snapshot *current-snapshot*)
-                 (done nil))
-            (when (and left-table right-table)
-              (when (getf join :build-left-p)
-                (rotatef left-table right-table)
-                (rotatef left-node right-node))
-              (let ((count-join (fixed-hash-counter (buf-nblocks (pg-class-relfilenode right-table))
-                                                    width (getf join :hash-spill-pages))))
-                (when count-join
-                  (make-sql-iterator
-                   (lambda ()
-                     (unless done
-                       (setf done t)
-                       (let ((count (execute-fixed-hash-count
-                                     node right-node left-node right-table left-table snapshot count-join)))
-                         (unless (typep count '(signed-byte 64))
-                           (ereport "22003" "bigint out of range"))
-                         (values (vector count) t))))))))))))))
+      (or (make-single-column-hash-count node relations)
+          (make-projected-integer-hash-count node relations)))))
 
 (defun scalar-scan-comparator (type)
   "Select a comparator for values whose SQL type is established by the scan."
@@ -5284,6 +5306,74 @@ and fallback decoding without a per-row callback for the consumer."
              (let ((,value (read-visible-scalar-value ,read-value ,fallback ,page ,offset
                                                       (+ ,offset ,length) ,infomask)))
                (when ,value ,@body))))))))
+
+(defun projected-integer-hash-reader (node relations slot wide-p)
+  "Feed an integer column through the aggregate scan's visibility and fallback
+readers. Count NULL rows for EXPLAIN but omit them from equality batches."
+  (when (and (eq (first node) :seq-scan) (integerp slot))
+    (let* ((relation (physical-scan-relation node relations))
+           (table (getf relation :table))
+           (columns (pg-class-columns table))
+           (snapshot *current-snapshot*))
+      (when (and (not (getf relation :row-source)) (not (getf relation :virtual-p))
+                 (notany #'pg-column-dropped-p columns)
+                 (scan-integer-column-p columns slot)
+                 (or wide-p (not (eq (pg-column-type (aref columns slot)) :int8))))
+        (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot)
+          (when reader
+            (values
+             (lambda (batch consume)
+               (declare (type (simple-array (signed-byte 32) (*)) batch))
+               (let ((used 0))
+                 (declare (type fixnum used))
+                 (flet ((scan-page (page my-xid cache)
+                          (let ((rows 0))
+                            (declare (type fixnum rows))
+                            (do-visible-scalar-values (key page snapshot my-xid cache reader fallback)
+                              (incf rows)
+                              (unless (eq key +null+)
+                                (if wide-p
+                                    (setf (aref batch used) (signed-hash-low-word key)
+                                          (aref batch (1+ used)) (ash key -32))
+                                    (setf (aref batch used) key))
+                                (when (= (incf used (if wide-p 2 1)) (length batch))
+                                  (funcall consume batch used)
+                                  (setf used 0))))
+                            rows)))
+                   (declare (dynamic-extent #'scan-page))
+                   (prog1 (map-heap-scan-pages table #'scan-page)
+                     (when (plusp used) (funcall consume batch used))))))
+             table)))))))
+
+(defun make-projected-integer-hash-count (node relations)
+  "Use the resident frequency table for a single integer equality.
+Bound all physical build tuples, even when a missing column has a
+non-NULL default. Keep planned spills on the ordinary path."
+  (let* ((join (second node))
+         (keys (getf join :hash-keys))
+         (types (third keys)))
+    (when (and (= (length types) 1) (member (aref types 0) '(:int2 :int4 :int8))
+               (null (getf join :hash-residual t)) (not (getf join :hash-spill-pages))
+               (not *select-toast-slice-plan*))
+      (let ((build (fourth node)) (probe (third node))
+                                  (build-slot (aref (second keys) 0)) (probe-slot (aref (first keys) 0))
+                                  (wide-p (eq (aref types 0) :int8)))
+        (when (getf join :build-left-p)
+          (rotatef build probe)
+          (rotatef build-slot probe-slot))
+        (multiple-value-bind (build-reader table)
+            (projected-integer-hash-reader build relations build-slot wide-p)
+          (when build-reader
+            (let* ((blocks (buf-nblocks (pg-class-relfilenode table)))
+                   (slots (projected-hash-slot-count blocks))
+                   (probe-reader (when slots
+                                   (projected-integer-hash-reader probe relations probe-slot wide-p))))
+              (when probe-reader
+                (make-counted-hash-result
+                 node build probe build-reader probe-reader *current-snapshot*
+                 (lambda (build probe snapshot &rest options)
+                   (apply (if wide-p #'count-resident-int8-join #'count-resident-int4-join)
+                          build probe snapshot :slots slots options)))))))))))
 
 (defun bind-integer-scalar-page-reader (columns slot bindings)
   "Read the projected field once when all remaining tests use it.

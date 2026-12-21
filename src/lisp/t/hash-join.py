@@ -1092,12 +1092,45 @@ def verify_added_join_key(connection, reference):
             connection.query(f"SET work_mem = '{budget}'")
             assert connection.query(query) == reference.query(query) == [[str(512 * (256 + bool(default)))]]
             plan, _ = hash_join_metrics(connection, query)
-            assert ("Native Hash Key Probes" in plan) == (not default), plan
+            # The projected reader deforms old tuples to supply the missing default.
+            if default and budget == "64kB":
+                assert "Native Hash Key Probes" not in plan, plan
+            else:
+                assert plan["Native Hash Key Probes"] == 512, plan
+            assert plan["Actual Rows"] == 512 * (256 + bool(default)), plan
         for peer in (connection, reference):
             peer.query("DELETE FROM added_build WHERE k = 7")
             assert peer.query("SELECT k FROM added_build") == ([] if default else [[None]])
             peer.query("DROP TABLE added_probe, added_build")
     connection.query("RESET work_mem")
+
+
+def verify_projected_hash_counts(connection, reference):
+    """Count duplicate signed keys after a nullable, variable-width prefix."""
+    for left, right, key in (("int2", "int4", -32768), ("int4", "int8", -2147483648),
+                             ("int8", "int8", 6442450944), ("int8", "int8", -9223372036854775808)):
+        for peer in (connection, reference):
+            for name, kind, n in (("probe_keys", left, 128), ("build_keys", right, 64)):
+                peer.query(f"CREATE TABLE {name} (prefix text, k {kind}, suffix int)")
+                rows = ",".join([f"('abc',{key},0),(NULL,{key},1),('z',0,2),('q',NULL,3)"] * n)
+                peer.query(f"INSERT INTO {name} VALUES " + rows)
+                peer.query(f"ANALYZE {name}")
+        for tables in ("probe_keys p JOIN build_keys b", "build_keys b JOIN probe_keys p"):
+            query = f"SELECT count(*) FROM {tables} ON p.k = b.k"
+            assert connection.query(query) == reference.query(query) == [["40960"]]
+            plan, temp = hash_join_metrics(connection, query)
+            assert temp == 0 and plan["Native Hash Key Probes"] == 384, plan
+            assert sorted(scan["Actual Rows"] for scan in plan["Plans"]) == [256, 512]
+        # Leave the build's statistics stale. No hashable keys means no probe scan.
+        for peer in (connection, reference):
+            peer.query("UPDATE build_keys SET k = NULL")
+            assert peer.query(query) == [["0"]]
+        plan, _ = hash_join_metrics(connection, query)
+        scans = {scan["Relation Name"]: scan for scan in plan["Plans"]}
+        assert plan["Native Hash Key Probes"] == 0 and scans["build_keys"]["Actual Rows"] == 256, plan
+        assert scans["probe_keys"]["Actual Loops"] == scans["probe_keys"]["Actual Rows"] == 0, plan
+        for peer in (connection, reference):
+            peer.query("DROP TABLE probe_keys, build_keys")
 
 
 def verify_resident_hash_counts(connection, reference):
@@ -1483,6 +1516,7 @@ def main(reference_bin=None):
                     verify_reference_keys(connection, reference)
                     verify_cross_type_keys(connection, reference)
                     verify_added_join_key(connection, reference)
+                    verify_projected_hash_counts(connection, reference)
                     verify_resident_hash_counts(connection, reference)
                     verify_compact_hash_count(server, connection, reference)
                     verify_compact_hash_count(server, connection, reference, key_type="int8")

@@ -171,6 +171,11 @@ The timed scan still came close to the limit at 2.998× worst.
   reduced CPU by 12–14% with instrumented medians still at 3.01–3.15× C.
   [P02 count-only hash joins](BENCHMARKING-diagnostics.md#p02-count-only-hash-joins)
   passed all 12 CPU pairs at 2.30–2.68× C.
+  [Projected integer hash counts](BENCHMARKING-diagnostics.md#p02-projected-integer-hash-counts)
+  cut paired CPU by 55–65% across all four modes. Plain COUNT fell
+  from 2.996× to 1.373× C across fresh runs. All 12 pairs met 2× CPU
+  and RSS growth. Keep the empty-build and missing-default checks.
+  The P05 right join control missed once with a 2.203× median.
   [P01 grouped aggregation](BENCHMARKING-diagnostics.md#p01-grouped-aggregation)
   passed all three CPU pairs at 2.42–2.85× C.
   [P01 TOAST compression](BENCHMARKING-writes.md#p01-toast-compression)
