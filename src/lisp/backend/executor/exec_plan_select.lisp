@@ -319,6 +319,31 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          '(:ctes :set-operation :sublinks :set-functions :windows)))
         body))))
 
+(defun normalize-join-negations (qual)
+  "Expose catalogued comparisons to join path selection and costing.
+As in negate_clause, swap AND and OR under NOT without changing the order
+of evaluation. Preserve the original tree if a negator is unavailable."
+  (labels ((walk (term invert)
+             (case (first term)
+               (:not (walk (second term) (not invert)))
+               ((:and :or)
+                (let ((left (walk (second term) invert))
+                      (right (walk (third term) invert)))
+                  (if (and (not invert) (eq left (second term)) (eq right (third term)))
+                      term
+                      (list* (cond ((not invert) (first term))
+                                   ((eq (first term) :and) :or)
+                                   (t :and))
+                             left right (cdddr term)))))
+               (otherwise
+                (unless invert (return-from walk term))
+                (let ((negator (when (eq (first term) :binop)
+                                 (sql-catalog-binary-negator
+                                  (second term) (expr-type (third term)) (expr-type (fourth term))))))
+                  (unless negator (return-from normalize-join-negations qual))
+                  (list* :binop negator (cddr term)))))))
+    (walk qual nil)))
+
 (defun plan-prepared-select (prepared &key outer-relations physical-only-p
                              &aux (*planner-relation-sizes* nil))
   "Build child plans without the catalog lock, then flatten their registration.
@@ -377,6 +402,15 @@ build full child plans in their own relation domains."
                                                (null (getf prepared :where))
                                                (null (getf prepared :limit)))
                                       (getf prepared :relations)))))))
+  (when (getf prepared :joins)
+    (setf (getf prepared :joins)
+          (loop for join in (getf prepared :joins)
+                for qual = (getf join :qual)
+                for normalized = (normalize-join-negations qual)
+                collect (if (eq qual normalized) join
+                            (let ((copy (copy-list join)))
+                              (setf (getf copy :qual) normalized)
+                              copy)))))
   (multiple-value-bind (selected-paths alternatives)
       (select-plan-path-candidates prepared :outer-relations outer-relations :physical-only-p physical-only-p)
     (setf (getf prepared :relations)

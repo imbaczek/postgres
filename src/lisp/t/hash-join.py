@@ -806,6 +806,14 @@ def verify_composite_estimates(connection, reference):
     plan = json.loads(reference.query("EXPLAIN (FORMAT JSON) " + sql)[0][0])[0]["Plan"]
     assert plan["Plan Rows"] == 2400, plan
     verify_computed_comparisons(connection, reference, keyed)
+    # A negated inequality exposes the equality key even with NULLs on both sides.
+    for kind in ("INNER", "LEFT", "FULL"):
+        query = (f"SELECT count(*), count(l.k), count(r.k) FROM keys_left l {kind} JOIN keys_right r "
+                 "ON NOT (l.k <> r.k)")
+        node, _ = hash_join_metrics(connection, query)
+        expected = reference.query(query)
+        assert node["Actual Rows"] == int(expected[0][0]), node
+        assert connection.query(query) == expected, (query, expected)
     # Leave only the right-only key. The pure equality plan stays unchanged.
     for peer in (connection, reference):
         peer.query("DELETE FROM keys_right WHERE k IS NULL OR k <> 4")
@@ -855,7 +863,8 @@ def verify_computed_comparisons(connection, reference, keyed):
         assert connection.query(sql) == reference.query(sql), sql
 
     computed = ("l.id::bigint < r.id", "abs(l.id) < r.id", "l.id::bigint + 2 < abs(r.id)",
-                "gcd(l.id, 2) <= abs(r.id)")
+                "gcd(l.id, 2) <= abs(r.id)", "NOT (l.id < r.id)",
+                "NOT (l.id < r.id OR l.k > r.k)", "NOT (l.id < r.id AND r.id + 1 > l.id)")
     for kind, base, terms in (
         ("Hash Join", keyed, ("r.id <> l.id", "l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
                                "l.id + 1 < r.id AND r.id - 2 <= l.id",

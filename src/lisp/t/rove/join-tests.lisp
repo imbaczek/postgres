@@ -1220,6 +1220,39 @@
         (rove:ok (null (explain-boolean-qual-estimates (list :or comparison term) join)))
         (rove:ok (null (explain-boolean-qual-estimates (list :or term comparison) join))))))
 
+(cl-spec:defproperty negated-join-comparisons-preserve-three-values
+    ((a (range integer -32000 32000)) (b (range integer -32000 32000)))
+  (:about normalize-join-negations)
+  (:trials (:normal 24))
+  (loop for op in '("=" "<>" "<" "<=" ">" ">=")
+        for test = (list :binop op '(:col 1 :type :int2) '(:col 2 :type :int8) :type :bool)
+        always
+        (loop for connective in '(:and :or)
+              for other = '(:binop "<" (:col 3 :type :int4) (:col 2 :type :int8) :type :bool)
+              for original = (list :not (list connective test (list :not other :type :bool) :type :bool)
+                                   :type :bool)
+              for normalized = (normalize-join-negations original)
+              always (and (eq (first normalized) (if (eq connective :and) :or :and))
+                          (eq (normalize-join-negations normalized) normalized)
+                          (loop for row in (list (vector a b 0) (vector b a 0) (vector a a 0)
+                                                 (vector +null+ b 0) (vector a +null+ 0) (vector a b +null+))
+                                always (eq (eval-expr original row) (eval-expr normalized row)))))))
+
+(rove:deftest negated-join-comparisons
+    (unit-check-property 'negated-join-comparisons-preserve-three-values)
+  (let* ((qual '(:not (:or (:binop "<" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool)
+                       (:binop ">" (:binop "+" (:col 3 :type :int4) (:const 1 :type :int4) :type :int4)
+                        (:const 0 :type :int4) :type :bool) :type :bool) :type :bool))
+         (test (bind-integer-row-comparison (normalize-join-negations qual))))
+    (rove:ng (funcall test (vector 1 2 +int4-max+)))
+    (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
+               (pg-error (condition) (equal (pg-error-sqlstate condition) "22003")))))
+  ;; Failure on the second operand must discard the first rewrite.
+  (let ((qual '(:not (:or (:binop "=" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool)
+                      (:binop "@>" (:col 3 :type :aclitem-array) (:col 4 :type :aclitem) :type :bool)
+                      :type :bool) :type :bool)))
+    (rove:ok (eq qual (normalize-join-negations qual)))))
+
 (rove:deftest join-disjunction-keeps-unknown-and-skips-unreachable-errors
     (let ((test (bind-integer-row-comparison
                  '(:or (:binop "<" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool)

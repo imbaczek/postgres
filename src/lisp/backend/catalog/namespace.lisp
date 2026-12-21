@@ -2138,6 +2138,14 @@ handler result type, method description, and handler description.")
   "All supported operator families are in the implicitly visible pg_catalog."
   (if (find oid +sql-btree-operator-classes+ :key #'third) t +null+))
 
+(defun sql-catalog-binary-operator (operator left right)
+  "Find a built-in binary operator by its exact operand types."
+  (find-if (lambda (entry)
+             (and (eq (first entry) left)
+                  (eq (or (nth 14 entry) left) right)
+                  (string= (second entry) operator)))
+           +sql-catalog-binary-operators+))
+
 (defun sql-regoperator-input (text)
   "Resolve an exact catalogued operator signature or a numeric OID."
   (if (and (plusp (length text)) (every (lambda (char) (find char "0123456789")) text))
@@ -2146,15 +2154,17 @@ handler result type, method description, and handler description.")
         (or (and (or (null schema) (string= schema "pg_catalog"))
                  (if (null left)
                      (second (sql-catalog-prefix-operator operator right))
-                     (loop for (type name oid nil nil nil nil nil nil nil nil nil nil nil right-type)
-                             in +sql-catalog-binary-operators+
-                           when (and (eq type left) (eq (or right-type type) right)
-                                     (string= name operator))
-                             return oid)))
+                     (third (sql-catalog-binary-operator operator left right))))
             (ereport "42883" "operator does not exist: ~a" text)))))
 
 (defun sql-catalog-operator-by-oid (oid)
   (find oid +sql-catalog-binary-operators+ :key #'third))
+
+(defun sql-catalog-binary-negator (operator left right)
+  "Return the name of the exact signature's pg_operator.oprnegate, if any."
+  (let ((oid (fifth (sql-catalog-binary-operator operator left right))))
+    (when (and oid (plusp oid))
+      (second (sql-catalog-operator-by-oid oid)))))
 
 (defun sql-catalog-prefix-operator-by-oid (oid)
   (find oid +sql-catalog-prefix-operators+ :key #'second))

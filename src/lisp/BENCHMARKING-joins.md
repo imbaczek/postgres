@@ -1797,6 +1797,49 @@ met 3× CPU. One int4 full join measured 3.013×. At 2×, CPU passed
 23/45 and RSS growth passed 45/45. Absolute peaks reached 167,132 KiB
 for Lisp and 28,056 KiB for C. The full Suite v1 score is unchanged.
 
+## Negated join comparisons
+
+The planner now follows [negate_clause](../backend/optimizer/prep/prepqual.c)
+for join predicates. It looks up the negator by exact operand types,
+swaps AND and OR under NOT and keeps operand order. A missing negator
+leaves the whole qualification unchanged. The [join tests](t/hash-join.py)
+check that `NOT (l.k <> r.k)` exposes a hash key for inner, left and full
+joins with NULLs. A separate wire test rebound an integer parameter
+five times each for keyed and unkeyed inner joins, including NULL,
+and compared counts with C.
+
+Archive `pg-negjoin.HlaZS9` uses the [same two inputs and timing protocol](#integer-calls-in-join-comparisons)
+with baseline `dcdf02a832b`. The table shows medians of four paired
+changes or ratios. Each predicate applies NOT to the following expression.
+
+- A uses `l.id < r.id`.
+- B uses `l.id < r.id OR l.k > r.k`.
+- C uses `l.id < r.id AND r.id + 1 > l.id`.
+
+| Join | Predicate | CPU change | Allocation change | Before CPU/C | After CPU/C |
+|---|---|---:|---:|---:|---:|
+| Hash | A | −57.7% | −82.4% | 4.37 | 1.88 |
+| Hash | B | −65.8% | −82.6% | 5.43 | 1.85 |
+| Hash | C | −61.2% | −81.4% | 5.14 | 2.00 |
+| Nested loop | A | −96.8% | −97.0% | 6.99 | 0.22 |
+| Nested loop | B | −78.1% | −96.9% | 10.48 | 2.28 |
+| Nested loop | C | −74.1% | −96.7% | 8.55 | 2.23 |
+
+CPU improved in 24/24 pairs. Passes rose from zero to 24 at 3× and
+14 at 2×. All eight plain controls passed 3× in both builds. The
+plain nested loop lost all four pairs with a median 7.23% increase.
+An isolated check alternated 64-query batches on four pairs of warm
+servers, reversing startup order. The change won 10/24 with a median
+0.56% increase. Median CPU was 19.236 ms before and 19.235 ms after.
+All 32 original growth pairs met 2×. Maximum absolute peak / growth
+in KiB was 162,420 / 2,704 before, 160,408 / 544 after and 17,840 /
+3,392 for C.
+
+All six join nodes matched C's row estimates and actual row counts.
+The 15 frozen P05.join controls passed 45/45 at 3× CPU, 20/45 at 2×
+CPU and 45/45 at 2× RSS growth. Absolute peaks reached 167,304 KiB
+for Lisp and 27,868 KiB for C. This subset leaves Suite v1 unchanged.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident

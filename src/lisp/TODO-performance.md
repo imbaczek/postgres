@@ -892,8 +892,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Price P02/P06 cross-input inequalities with casts and resolved scalar
   calls. [Integer calls in join comparisons](BENCHMARKING-joins.md#integer-calls-in-join-comparisons)
   also reduced CPU in 24/24 comparisons. All six CPU medians met 3×.
+- [x] Normalize [negated join comparisons](BENCHMARKING-joins.md#negated-join-comparisons)
+  before choosing paths. Six estimated row counts matched C, all 24
+  supplemental CPU pairs passed 3× and all 45 P05.join controls passed.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Check negated comparisons and computed inequality via `<>`.
+  widths. Check computed inequality via `<>`.
   Window costs still need correlated offsets,
   joint NULL densities, computed ordering keys, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
