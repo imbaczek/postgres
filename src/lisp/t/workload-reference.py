@@ -75,18 +75,18 @@ def copy_rows(connection, rows):
     return result
 
 
-def measure(connections, server, sample, name, case, options):
-    # Keep the same pre-setup ready baseline as Suite v1. The raw before/after
-    # high-water marks also show whether this batch raised the setup peak.
-    connection = connections[0]
-    clients = connections if len(connections) > 1 else None
+def ready_processes(connections, server):
     pids = ([server.process.pid] if server else
             [int(conn.query("SELECT pg_backend_pid()")[0][0]) for conn in connections])
     if len(set(pids)) != len(pids):
         raise ValueError("duplicate backend PID")
     ready = [support["rss_status"](pid)[1] for pid in pids]
-    memory["prepare"](connection, case, options.rows, reference=server is None)
+    return pids, ready
 
+
+def measure_processes(connections, server, baseline, sample, name, case, operation, workload):
+    """Time one operation on all sessions, keeping each C backend's counters."""
+    pids, ready = baseline
     snapshots = []
 
     def sample_resources(pid):
@@ -99,21 +99,34 @@ def measure(connections, server, sample, name, case, options):
         snapshots.append((cpu, peaks))
         return {tid: value for group in cpu for tid, value in group.items()}, sum(peaks), sum(rss)
 
+    record = measure_record(connections[0], pids[0], server, sample, name, case, operation,
+                            sum(ready), workload, sample_resources=sample_resources)
+    if len(connections) > 1:
+        record["clients"] = len(connections)
+        if server is None:
+            (before, _), (after, peaks) = snapshots
+            record["backends"] = [dict(pid=pid, cpu_ns=support["server_cpu_delta_ns"](a, b),
+                                       ready_rss_kib=rss, peak_after_kib=peak)
+                                  for pid, a, b, rss, peak in zip(pids, before, after, ready, peaks, strict=True)]
+    return record
+
+
+def measure(connections, server, sample, name, case, options):
+    # Keep the same pre-setup ready baseline as Suite v1. The raw before/after
+    # high-water marks also show whether this batch raised the setup peak.
+    connection = connections[0]
+    clients = connections if len(connections) > 1 else None
+    baseline = ready_processes(connections, server)
+    memory["prepare"](connection, case, options.rows, reference=server is None)
+
     def exercise(conn, repeat=options.repeat):
         memory["exercise"](server, conn, case, options.rows, repeat, options.explain_mode,
                            reference=server is None, clients=clients)
 
     if options.warmup:
         exercise(connection, 1)
-    record = measure_record(connection, pids[0], server, sample, name, case, exercise,
-                            sum(ready), configuration(options), sample_resources=sample_resources)
-    if clients:
-        record["clients"] = len(clients)
-        if server is None:
-            (before, _), (after, peaks) = snapshots
-            record["backends"] = [dict(pid=pid, cpu_ns=support["server_cpu_delta_ns"](a, b),
-                                       ready_rss_kib=rss, peak_after_kib=peak)
-                                  for pid, a, b, rss, peak in zip(pids, before, after, ready, peaks, strict=True)]
+    record = measure_processes(connections, server, baseline, sample, name, case, exercise,
+                               configuration(options))
     if case in memory["BTREE_RANGE_WORKLOADS"]:
         query, _ = memory["composite_range_query"](options.rows)
         record["plan"] = memory["explain_text"](connection, "EXPLAIN " + query)

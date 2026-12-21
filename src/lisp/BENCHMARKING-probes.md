@@ -2,6 +2,43 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 four-client reference
+
+Run the [four-session comparison](t/point-concurrency-reference.py) from
+`src/lisp/t` inside the RAM test workspace. Set `PG_C_BINDIR` to the C
+installation's bin directory. The default server CPUs are 6, 8, 10 and
+12. Each client runs on its own CPU from 14, 16, 18 and 4. To change
+placement, supply the same `--server-cpus` and `--client-cpus` lists to
+both commands.
+
+```bash
+python3 -B point-concurrency-reference.py --postgres-bin "$PG_C_BINDIR" >point.jsonl
+python3 -B point-concurrency-reference.py --report point.jsonl
+```
+
+Each type gets a fresh server pair and 50,000 rows. Four independent
+clients each check 3,000 prepared reads at depth 32. After one warmup
+per outcome, alternate engine order over five rounds. Check the index
+plan on each connection. The report requires all 50 supplemental pairs.
+CPU includes GC and sums the four C session backends. For C, use
+the largest individual peak and the largest growth from each backend's
+own ready RSS. The raw C records retain all four readings.
+
+On `5bb4e9dd3a8`, all ten medians exceeded 3× CPU. UUID hits and
+misses reached 5.868× and 5.187×. The first run preceded recording
+CPU placement in JSON. Both runs used the same placement.
+
+| Run | Median CPU / C | CPU ≤3× | Growth ≤2× | Peak KiB Lisp / C | Max growth KiB Lisp / C | Median bytes per read | GC CPU ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Initial | 4.171 | 1/50 | 50/50 | 196,388 / 48,660 | 36,080 / 34,084 | 1,905 | 73.709 |
+| With placement recorded | 4.586 | 0/50 | 50/50 | 196,104 / 48,688 | 35,476 / 34,316 | 1,902 | 70.182 |
+
+An isolated probe skipped the transaction-start writer mutex when
+the backend had no relation names cached. It won 29/60 comparisons
+with median CPU up 0.51% and elapsed up 0.40%. Discarded. Archive
+`../pg-ha-artifacts/pg-name-cache.dvLnIs` contains both runs,
+the probe and the nine P01 concurrent controls.
+
 ## P08 prepared reader validation
 
 On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)
