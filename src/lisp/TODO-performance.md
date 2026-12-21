@@ -1069,7 +1069,10 @@ reproduce and compare results.
    read CPU 7.39% across 20 matched comparisons. Keep parent rebuilds.
    In the text profile, WAL append, seal and relation apply together
    consumed 582 of 1,324 ms. Relation apply alone took 250 ms.
-   Retain the ordered int4 and read controls.
+   [Sharing the lock across scattered runs](BENCHMARKING-writes.md#scattered-transaction-writes)
+   barely changed write traffic and lost all eight ordered int4 and
+   UUID comparisons. Keep the existing writer. Target image volume
+   and retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about

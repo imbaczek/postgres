@@ -516,6 +516,41 @@ The cause of the read difference remains open. Depth-32 int4 reads
 after ordered setup also slowed, so out-of-order separator placement
 alone cannot explain it.
 
+## Scattered transaction writes
+
+Archive `pg-runs.qVSOTI` starts at `3a3078995b2`. PostgreSQL's
+[mdwritev](../backend/storage/smgr/md.c) writes consecutive blocks.
+The Lisp writer already combines consecutive images. A live trial
+shared the storage manager lock and I/O accounting across disjoint
+runs of full images in one transaction record for one relation and
+fork. Each run still needed a separate positional write.
+
+On shuffled text, an instrumented pair counted 51,789 versus 5,967
+write wait calls during apply. Neither arm called relation-nblocks
+there. The workload had checksums off. The wrappers add overhead and
+the number of staged images can vary between servers. Use these
+counts only to explain the mechanism.
+
+The initial baseline-first screen won 4/5 shuffled and 1/4 ordered
+CPU comparisons. Separately, `check0.sh` through `check2.sh` ran all
+nine [setup cases](#p08-primary-key-setup) four times each, alternating
+build order on fresh Lisp servers. The trial loaded before timing.
+All plans matched and the driver's lookup and constraint checks passed.
+
+| Setup | CPU wins | Median paired CPU change | Summed CPU change | Summed allocation change | Max peak / growth KiB before | Max peak / growth KiB after |
+|---|---:|---:|---:|---:|---:|---:|
+| Shuffled | 14/20 | −1.44% | −5.71% | +0.33% | 230,868 / 71,260 | 226,104 / 65,456 |
+| Ordered | 6/16 | +1.79% | +3.74% | +0.01% | 188,672 / 28,992 | 189,164 / 28,572 |
+
+Three pairs with slow int4, int8 and text baselines saved 1.65
+seconds together, exceeding the net 1.64 seconds saved across all
+20 shuffled pairs. Median paired CPU rose 0.41% on shuffled int8
+and fell 2.70% on shuffled text.
+Shuffled process write calls totaled 590,450 versus 590,560 and
+process `wchar` totaled 22.32 GB in each arm. Ordered int4 and UUID lost all eight
+comparisons. Discard the prototype. These diagnostics have no C
+arm and leave Suite v1 unchanged.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
