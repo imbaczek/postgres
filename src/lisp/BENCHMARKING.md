@@ -69,9 +69,80 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
-## Suite v1 after join and VALUES changes
+## Suite v1 after scan reuse and vacuum changes
 
 The [current phase table](performance-v1-current.csv) covers
+`29dccbd250a` on CPU 6. All 161 jobs completed, including all 29
+diagnostics. Joint scores equal CPU scores because every growth pair
+met 2×.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 165/167 | 162/167 | 1,278/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 142/167 | 122/167 | 1,158/1,285 | 167/167 | 1,285/1,285 |
+
+Compared with the [join and VALUES run](performance-v1-join-values.csv),
+the 3× phase count held while two fewer medians met the target.
+Five pairs newly missed and three previous misses cleared.
+At 2×, P11 gained 19 pairs, P05 gained nine, P10 gained
+two and P08 lost two. Across three qualifications, 16 P08 point phases
+and the P05 parameterized index join consistently exceeded 2× median CPU.
+
+| Phase missing 3× CPU | Samples | Median | Worst |
+|---|---|---:|---:|
+| P08 UUID pipeline hit | 1, 2 | 3.094× | 3.236× |
+| P08 UUID pipeline miss | 0, 2 | 3.183× | 3.361× |
+| P11 primary varchar(127) nested | 13 | 1.862× | 3.176× |
+| P11 ordered UUID join | 22 | 1.592× | 6.223× |
+| P11 shuffled UUID bounded | 22 | 1.371× | 4.896× |
+
+Both P11 UUID samples also missed at sample 22 previously. The
+timed records cannot attribute these spikes to GC. P08 UUID
+pipeline hits rose from 38.63 to 48.67 ms of median Lisp CPU as
+C fell from 19.80 to 15.78 ms. Misses rose from 32.23 to 41.39 ms
+as C fell from 15.70 to 13.45 ms.
+
+A separate CPU 16 check alternated the two Lisp revisions around C
+for four fresh server sets per type, using the same 3,000 reads,
+depth 32, three samples and prepared index checks. UUID hits and
+misses each won 6/12 comparisons (+3.66% and −0.02% paired median
+CPU). UUID passes at 3× fell from 23/24 to 17/24, with current
+medians of 2.715× and 2.429×. Int8 won 18/24 comparisons and both
+builds passed all 24 at 3×. All growth pairs passed 2×. The UUID
+gap warrants investigation even though the slowdown varied by run.
+This comparison leaves the qualification above unchanged.
+
+P01 tracked point reads fell from 15,128 to 6,252 median allocated
+bytes per query and tracked concurrent reads from 18,020 to 9,344.
+Neither recorded GC. The maximum absolute Lisp RSS came from timestamp
+spill at 159,408 / 248,592 / 89,184 KiB ready / peak / growth.
+C peaked on interval spill at 14,788 / 111,904 / 97,116 KiB.
+The highest paired growth ratio was 1.320×.
+
+After all 132 scored jobs, the supplemental matrices passed 121/121
+CPU medians at 3× and 363/363 growth pairs at 2×. Bounded P03 LIMIT
+10 missed once each at one and 100 basis points, with zero measured GC.
+Peak and growth are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| P01–P02 workloads | 11 | 90/90 | 49/90 | 163,008 / 3,112 | 29,644 / 15,324 |
+| P03 ranges | 9 | 133/135 | 119/135 | 265,896 / 105,984 | 99,580 / 85,256 |
+| P04 indexes | 8 | 114/114 | 86/114 | 172,096 / 12,212 | 31,652 / 17,260 |
+| P06 planner | 14 | 24/24 | 24/24 | 165,388 / 5,864 | 28,352 / 13,900 |
+
+Archive `../pg-ha-artifacts/pg-scan-suite.MOw9ty` contains the logs
+and checks. All 232 frozen Python files and the manifest matched.
+The 13 report tests passed. Scored records retained their hashes
+through statistics reload, which changed 296 compiled files after
+scoring. Independent recalculation verified the scores and regenerated
+JSON and CSV matched byte for byte. P05 Lisp plans and P06 node
+sequences held. Physical replay, spill crash recovery, shutdown and
+streaming shutdown passed.
+
+## Suite v1 after join and VALUES changes
+
+The [join and VALUES phase table](performance-v1-join-values.csv) covers
 `d495a3a06fc` on CPU 6. All 161 jobs completed, including the 29
 diagnostics. Every median met 3× CPU, with a maximum of 2.576× on
 int4 pipeline misses. RSS growth met 2× throughout, so joint scores

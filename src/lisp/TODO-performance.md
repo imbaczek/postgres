@@ -11,6 +11,17 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [scan and vacuum qualification](BENCHMARKING.md#suite-v1-after-scan-reuse-and-vacuum-changes)
+at `29dccbd250a` passed 165/167 CPU medians, 162/167 complete phases,
+1,278/1,285 CPU pairs at 3× and 29/29 diagnostics. Every growth pair
+met 2×. At 2× CPU, 1,158 pairs passed. All 121 supplemental CPU
+medians met 3×.
+
+- [ ] Profile P08 UUID pipeline hits and misses (3.094× and 3.183×).
+  Check shared prepared read costs across int4, int8 and text too.
+  An alternating comparison on CPU 16 still missed 7/24 UUID pairs
+  at 3×, with both medians under 3×. Keep all samples in the score.
+
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
 1,280/1,285 pairs at 3× and 29/29 diagnostics. Every growth pair met
