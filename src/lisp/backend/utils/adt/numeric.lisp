@@ -10,16 +10,6 @@
 (defun sql-numeric-special-p (value)
   (member value '(:numeric-nan :numeric-positive-infinity :numeric-negative-infinity)))
 
-(defun sql-numeric-compare (left right)
-  "Compare finite and special numeric values in PostgreSQL's total order."
-  (labels ((rank (value)
-             (case value (:numeric-negative-infinity 0) (:numeric-positive-infinity 2)
-                   (:numeric-nan 3) (otherwise 1))))
-    (let ((a (rank left)) (b (rank right)))
-      (cond ((< a b) -1) ((> a b) 1) ((/= a 1) 0)
-            (t (let ((x (sql-numeric-rational left)) (y (sql-numeric-rational right)))
-                 (cond ((< x y) -1) ((> x y) 1) (t 0))))))))
-
 (defun sql-numeric-negate (value)
   (case value
     (:numeric-nan :numeric-nan)
@@ -104,6 +94,27 @@ Cache through 38 digits, enough to scale a pair of 64-bit magnitudes."
   (let ((powers (load-time-value
                  (coerce (loop for i from 0 to 38 collect (expt 10 i)) 'simple-vector) t)))
     (if (typep scale '(integer 0 38)) (svref powers scale) (expt 10 scale))))
+
+(declaim (inline sql-numeric-align))
+
+(defun sql-numeric-align (left right)
+  "Return both finite coefficients and their common display scale.
+Keep the larger scale so comparison and addition need no division or rounding."
+  (let ((x (sql-numeric-coefficient left)) (y (sql-numeric-coefficient right))
+                                           (sx (sql-numeric-scale left)) (sy (sql-numeric-scale right)))
+    (cond ((= sx sy) (values x y sx))
+          ((< sx sy) (values (* x (sql-numeric-power-of-ten (- sy sx))) y sy))
+          (t (values x (* y (sql-numeric-power-of-ten (- sx sy))) sx)))))
+
+(defun sql-numeric-compare (left right)
+  "Compare finite and special numeric values in PostgreSQL's total order."
+  (labels ((rank (value)
+             (case value (:numeric-negative-infinity 0) (:numeric-positive-infinity 2)
+                   (:numeric-nan 3) (otherwise 1))))
+    (let ((a (rank left)) (b (rank right)))
+      (cond ((< a b) -1) ((> a b) 1) ((/= a 1) 0)
+            (t (multiple-value-bind (x y) (sql-numeric-align left right)
+                 (cond ((< x y) -1) ((> x y) 1) (t 0))))))))
 
 (defun sql-numeric-digit-count (coefficient)
   "Count decimal digits without rendering the coefficient.
@@ -299,10 +310,8 @@ remainder between chunks and round only once, including ties away from zero."
   (when (or (sql-numeric-special-p left) (sql-numeric-special-p right))
     (return-from sql-numeric-accumulate (sql-numeric-special-arithmetic "+" left right)))
   (if (and (integerp left) (integerp right)) (+ left right)
-      (let ((scale (max (sql-numeric-scale left) (sql-numeric-scale right))))
-        (make-sql-decimal (+ (* (sql-numeric-coefficient left) (expt 10 (- scale (sql-numeric-scale left))))
-                             (* (sql-numeric-coefficient right) (expt 10 (- scale (sql-numeric-scale right)))))
-                          scale))))
+      (multiple-value-bind (a b scale) (sql-numeric-align left right)
+        (make-sql-decimal (+ a b) scale))))
 
 (defun sql-numeric-in-range (value base offset subtract-p less-p)
   "Compare against the exact RANGE bound before applying numeric result limits."
@@ -332,20 +341,18 @@ remainder between chunks and round only once, including ties away from zero."
   "Compute numeric GCD or LCM at the maximum input display scale."
   (when (or (sql-numeric-special-p left) (sql-numeric-special-p right))
     (return-from sql-numeric-gcd-lcm :numeric-nan))
-  (let* ((scale (max (sql-numeric-scale left) (sql-numeric-scale right)))
-         (a (* (sql-numeric-coefficient left) (expt 10 (- scale (sql-numeric-scale left)))))
-         (b (* (sql-numeric-coefficient right) (expt 10 (- scale (sql-numeric-scale right)))))
-         (divisor (let ((x (abs a)) (y (abs b)))
-                    (when (< x y) (rotatef x y))
-                    (unless (or (= x y) (zerop y))
-                      (loop while (not (zerop y))
-                            do (check-for-interrupts)
-                               (psetf x y y (rem x y))))
-                    x))
-         (coefficient (if lcm-p
-                          (if (zerop divisor) 0 (abs (* (truncate a divisor) b)))
-                          divisor)))
-    (sql-numeric-result coefficient scale)))
+  (multiple-value-bind (a b scale) (sql-numeric-align left right)
+    (let* ((divisor (let ((x (abs a)) (y (abs b)))
+                      (when (< x y) (rotatef x y))
+                      (unless (or (= x y) (zerop y))
+                        (loop while (not (zerop y))
+                              do (check-for-interrupts)
+                                 (psetf x y y (rem x y))))
+                      x))
+           (coefficient (if lcm-p
+                            (if (zerop divisor) 0 (abs (* (truncate a divisor) b)))
+                            divisor)))
+      (sql-numeric-result coefficient scale))))
 
 (defun sql-numeric-sqrt (value)
   "Return the square root using numeric.c's result scale and decimal rounding.

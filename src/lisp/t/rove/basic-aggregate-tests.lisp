@@ -1955,6 +1955,36 @@
       (rove:ok (= (compare-3way integer other) (sql-numeric-compare integer other)))
       (rove:ok (= (compare-3way other integer) (sql-numeric-compare other integer))))))
 
+(cl-spec:defproperty decimal-order-and-sum-match-rationals
+    ((a (range integer -9223372036854775808 9223372036854775807))
+     (b (range integer -9223372036854775808 9223372036854775807))
+     (sa (range integer 0 64))
+     (sb (range integer 0 64)))
+  (:about sql-numeric-compare)
+  (:trials (:normal 256))
+  (let* ((x (if (zerop sa) a (make-sql-decimal a sa)))
+         (y (make-sql-decimal b sb))
+         (rx (sql-numeric-rational x))
+         (ry (sql-numeric-rational y))
+         (sum (sql-numeric-accumulate x y)))
+    (and (= (signum (- rx ry)) (sql-numeric-compare x y))
+         (= (signum (- ry rx)) (sql-numeric-compare y x))
+         (= (+ rx ry) (sql-numeric-rational sum))
+         (= (max sa sb) (sql-numeric-scale sum)))))
+
+(rove:deftest decimal-alignment-preserves-display-scale
+    (unit-check-property 'decimal-order-and-sum-match-rationals)
+  (dolist (scale '(0 1 38 39 16383))
+    (let* ((unit (expt 10 scale))
+           (x (make-sql-decimal (- unit) scale)))
+      (rove:ok (zerop (sql-numeric-compare x -1)))
+      (rove:ok (= -1 (sql-numeric-compare (make-sql-decimal (1- (- unit)) scale) -1)))
+      (rove:ok (= 1 (sql-numeric-compare (make-sql-decimal (1+ (- unit)) scale) -1)))))
+  (let ((x (make-sql-decimal -12 1)) (y (make-sql-decimal 90 2)))
+    (rove:ok (string= "0.30" (sql-numeric-output (sql-numeric-gcd-lcm x y nil))))
+    (rove:ok (string= "3.60" (sql-numeric-output (sql-numeric-gcd-lcm y x t))))
+    (rove:ok (string= "0.00" (sql-numeric-output (sql-numeric-gcd-lcm y 0 t))))))
+
 (cl-spec:defproperty numeric-special-total-order
     ((left (range integer 0 3)) (right (range integer 0 3)))
   (:about sql-numeric-compare)

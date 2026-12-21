@@ -2,6 +2,60 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 decimal ordering
+
+As in PostgreSQL's `cmp_var_common`, compare finite values without
+division. pg-lisp keeps integer coefficients and decimal scales. Align
+only the operand with fewer fractional digits. SUM and GCD/LCM use
+the same alignment and preserve the larger display scale. The SQL
+differential matched C on 169 ordered pairs including infinities and
+NaN for comparison and GCD/LCM, plus 14 cases at scale 16,383.
+
+Local archive `pg-decimal-order.wAYZ7W` repeats the 8,192-row mixed
+experiment, alternating the three parent and revised functions together
+around C. Numeric MIN/MAX with COUNT(column) improved in seven of eight
+16-query batches. Median CPU/C moved from 3.56 to 3.01 and 3× passes
+from zero to four. Paired CPU fell 16.39%, elapsed 15.22% and allocation
+78.16% (median 20,755,552 → 4,537,280 bytes). Across all four types
+13 → 15/32 passed 3× and one passed 2× in both arms. Bigint and varchar
+each lost a pair and float8 still missed all eight. Timed integer controls
+moved 35 → 33/36 at 3× and 5 → 6 at 2× with −0.53% paired CPU.
+All six warm plans retained their counters.
+
+A separate nullable numeric column mixes signs and scales 0–9.
+Sharing a Lisp server gave 12/24 within 3× in both arms, zero → one
+at 2×. Revised AVG took 15.89% more CPU with GC in four of eight
+batches versus none for the parent. To separate GC schedules, we pinned two
+independent Lisp servers with the same C reference and alternated arms
+for 16 triples per query. AVG GC CPU was then 6.52/6.53 ms.
+
+| Separate servers | Median CPU/C before → after | Paired CPU | Allocation | Within 3× |
+|---|---|---|---|---|
+| MIN, MAX, COUNT(column) | 2.91 → 2.34 | −20.58% | −70.70% | 9 → 16 |
+| SUM, COUNT(*) | 2.97 → 2.93 | −1.65% | <0.01% | 9 → 13 |
+| AVG | 2.99 → 2.96 | −3.17% | <0.01% | 10 → 10 |
+
+Overall 28 → 39/48 passed 3× CPU, none passed 2× and all 48 passed
+2× RSS growth in both arms. Peak growth was 4,280/3,300/3,796 KiB
+(parent/revised/C) with absolute peaks of 164,568/163,600/18,200 KiB.
+
+The first fresh processes recompiled code after formatting. The mixed table's Lisp server reached 340,368 KiB before
+the first measured batch and held that peak throughout. All 32 RSS
+growth pairs missed (23,108/4,496 KiB Lisp/C). CPU passed 14/32 at
+3× and one at 2×. With the compilation cache populated, growth was
+4,064/4,888 KiB and absolute peaks 164,428/19,156 KiB. RSS passed
+32/32 at 2× but CPU passed only 7/32 at 3× and none at 2×. Numeric,
+varchar and float8 medians were still 3.43×, 3.68× and 4.33×.
+
+Independent P01–P05 controls passed 83/83 CPU medians and 244/249
+pairs at 3× (136 at 2×). RSS growth passed 243/249 at 2× and 3×.
+All six misses came from the first process in each of the three runs.
+Maximum growth was 161,080/17,216 KiB with absolute peaks of
+348,836/31,484 KiB (Lisp/C). With compiled files cached, all 12
+separate pairs for those first cases passed 3× CPU and 2× RSS.
+Growth peaked at 6,556/13,544 KiB and absolute RSS at 166,852/28,048
+KiB. These checks leave the original scores and Suite v1 unchanged.
+
 ## P02 projected aggregate columns
 
 For unfiltered MIN, MAX, COUNT and other plain transitions sharing a

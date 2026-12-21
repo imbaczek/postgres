@@ -112,7 +112,12 @@ The timed scan still came close to the limit at 2.998× worst.
   brought all 18 timed extrema pairs within 3×. [Projected aggregate columns](BENCHMARKING-diagnostics.md#p02-projected-aggregate-columns)
   saved 50–61% CPU in all three non-integer groups. Fresh numeric,
   varchar and float8 medians still reached 3.62×, 3.04× and 3.61×.
-  Address decimal comparison allocation and variable-width field traversal.
+  [Decimal alignment](BENCHMARKING-diagnostics.md#p02-decimal-ordering)
+  cut numeric extrema allocation 78% on mixed rows and 71% on varying
+  scales. All 16 isolated varying-scale extrema pairs passed 3×.
+  Mixed rows still exceed 3×. Investigate variable-width field traversal
+  and datum construction. Warm compiled files after formatting before
+  starting independent RSS measurements.
   Track missing UUID MIN/MAX support separately from UUID COUNT.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
