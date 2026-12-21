@@ -1634,6 +1634,26 @@
                                  (plan-node-metadata-actual-row-count (gethash part metadata)))))))))
         (setf (symbol-function 'make-sequential-select-scan-iterator) original))))
 
+(cl-spec:defproperty cross-sum-agrees-with-row-arithmetic
+    ((a (range integer -120 120)) (b (range integer -120 120))
+                                  (op (member "+" "-" "*")) (type (member :int2 :int4 :int8))
+                                  (reordered (member nil t)))
+  (:about bind-cross-sum)
+  (:trials (:normal 96))
+  (let* ((join (list :left-width 1 :right-width 1 :reordered reordered :right-offset 0))
+         (input (list :binop op (list :col 1 :type type) (list :col 2 :type type) :type type))
+         (reader (bind-cross-sum join input))
+         (state (make-sum-transition :type (if (eq type :int8) :numeric :int8)))
+         (rows (vector (vector a) (vector +null+) (vector 3)))
+         (fn (sql-integer-arithmetic-operator op)))
+    (flet ((expected (x y) (if reordered (funcall fn x y) (funcall fn y x))))
+      (and reader
+           (loop for y in (list b +null+ (- b))
+                 ;; Reordered base scans place values in the full query row.
+                 for row = (if reordered (vector +null+ y) (vector y))
+                 always (multiple-value-bind (sum safe) (funcall reader row rows state)
+                          (and safe (eql sum (if (eq y +null+) +null+ (+ (expected a y) (expected 3 y)))))))))))
+
 (cl-spec:defproperty hash-pair-consumer-preserves-logical-sides
     ((n (range integer 4 25)) (swap (member nil t)) (budget (member 512 65536)))
   (:about make-hash-join-iterator)
@@ -1781,6 +1801,20 @@
       (rove:ok (plusp (hash-join-stats-spill-batches stats)))
       (rove:ok (equalp (sort seen #'< :key (lambda (row) (aref row 0)))
                        (loop for i from 1 to 40 collect (vector i i))))))
+
+(rove:deftest cross-sum-requires-safe-intermediate-values
+    (unit-check-property 'cross-sum-agrees-with-row-arithmetic)
+  (let* ((join '(:left-width 1 :right-width 1))
+         (input '(:binop "+" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4))
+         (state (make-sum-transition :type :int8))
+         (rows #(#(1) #(-1))))
+    (flet ((safe (outer)
+             (nth-value 1 (funcall (bind-cross-sum join input) (vector outer) rows state))))
+      (rove:ok (safe 0))
+      (rove:ng (safe +int4-max+))
+      ;; The first transition overflows even though the second cancels it.
+      (setf (sum-transition-value state) +int8-max+)
+      (rove:ng (safe 0)))))
 
 (rove:deftest hash-pair-consumer-drains-full-join
     (unit-check-property 'hash-pair-consumer-preserves-logical-sides))

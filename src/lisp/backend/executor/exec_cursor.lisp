@@ -2377,6 +2377,15 @@ For varying presence or datum origins, retain the full per-row metadata."
          :spool (make-compact-query-row-spool (max 1 (- memory (query-spill-value-size fixed-presence))))))
       (make-query-replay-store right memory nil t)))
 
+(defun pull-nested-loop-outer (left resident reduce-inner)
+  "After the first pass, skip only inner scans reduced in their entirety.
+Each new outer row still polls and carries its own iterator context."
+  (if (and resident reduce-inner)
+      (loop (multiple-value-bind (row present origins toast presence) (sql-iterator-next left)
+              (unless (and present (funcall reduce-inner row resident))
+                (return (values row present origins toast presence)))))
+      (sql-iterator-next left)))
+
 (defun pull-nested-loop-inner (reader polled-p rows index)
   "Use the join's ordinal directly for sealed read-only rows without metadata.
 The first pass, spills and candidate filters require the replay reader."
@@ -2388,7 +2397,7 @@ The first pass, spills and candidate filters require the replay reader."
 ;; The join owns LEFT and a replay store owning RIGHT.  A fresh reader scans
 ;; RIGHT for each left row; right/full joins make one final pass for unmatched
 ;; rows.  Closing the join closes the active reader, both inputs and match map.
-(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p probe fixed-presence)
+(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p probe fixed-presence reduce-inner)
   "Join LEFT with RIGHT, retaining the inner rows for successive outer rows.
 The iterator owns both inputs and its replay store. A sealed replay reader can
 rewind for reuse, and closing the iterator releases the reader and store.
@@ -2425,7 +2434,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
        ;; Fetching a new left row or rejecting a pair requires another check.
        (loop for polled-p = left-present then nil do
          (unless (or left-present left-done)
-           (multiple-value-bind (row present origins toast presence) (sql-iterator-next left)
+           (multiple-value-bind (row present origins toast presence) (pull-nested-loop-outer left resident reduce-inner)
              (declare (ignore toast))
              (setf current-left row left-present present
                    left-origins origins left-presence presence))
@@ -3198,6 +3207,26 @@ The ordered scan may stop as soon as the preserved input runs out."
       (unless ready
         (unwind-protect (close-sql-iterator right) (close-sql-iterator left))))))
 
+(defun make-replayed-join-iterator (node relations metadata count-only-p reuse-row-p &optional reduce-inner)
+  "Use one inner replay store for pulls, count probes and whole-scan reductions."
+  (let* ((join (second node))
+         (left-node (third node))
+         (right-node (fourth node))
+         (offsets (when (and count-only-p (eq (getf join :type) :inner)
+                             (not *datum-origin-capture*))
+                    (integer-join-key-offsets join (getf join :qual))))
+         (probe (when offsets (make-count-join-probe :slot (car offsets)))))
+    (make-nested-loop-iterator
+     join (if probe
+              (make-count-join-probe-iterator left-node relations probe)
+              (make-physical-plan-iterator left-node relations))
+     (make-physical-plan-iterator right-node relations)
+     ;; COUNT consumes each match before the next pull.
+     metadata count-only-p (or count-only-p reuse-row-p) probe
+     (when (and (not *datum-origin-capture*) (member (first right-node) '(:seq-scan :index-scan)))
+       (vector (ensure-select-source-identity (physical-scan-relation right-node relations))))
+     reduce-inner)))
+
 (defun make-physical-join-iterator (node relations &optional count-only-p reuse-row-p borrow-text-p)
   ;; Capture fresh outer parameters on a miss (cf. ExecReScanIndexScan).
   (let* ((join (second node))
@@ -3239,22 +3268,7 @@ The ordered scan may stop as soon as the preserved input runs out."
                                                 (list environment origins presence))))
                      (values (make-physical-plan-iterator (fourth node) relations)))))
              metadata offset admission reuse-row-p)))
-        (let* ((join (second node))
-               (left-node (third node))
-               (right-node (fourth node))
-               (offsets (when (and count-only-p (eq (getf join :type) :inner)
-                                   (not *datum-origin-capture*))
-                          (integer-join-key-offsets join (getf join :qual))))
-               (probe (when offsets (make-count-join-probe :slot (car offsets)))))
-          (make-nested-loop-iterator
-           join (if probe
-                    (make-count-join-probe-iterator left-node relations probe)
-                    (make-physical-plan-iterator left-node relations))
-           (make-physical-plan-iterator right-node relations)
-           ;; COUNT consumes each match before the next pull.
-           metadata count-only-p (or count-only-p reuse-row-p) probe
-           (when (and (not *datum-origin-capture*) (member (first right-node) '(:seq-scan :index-scan)))
-             (vector (ensure-select-source-identity (physical-scan-relation right-node relations)))))))))
+        (make-replayed-join-iterator node relations metadata count-only-p reuse-row-p))))
 
 (defun make-distinct-on-sort-filter (order indices)
   "Keep the first sorted item for each DISTINCT ON key, detaching only its key values."
@@ -3821,12 +3835,13 @@ Keep the row-producing path for residuals, row context and EXPLAIN ANALYZE."
                                             (close-aggregate-transition-states states)))))
                (lambda () (close-sql-iterator input))))))))))
 
-(defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p)
+(defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p initial-states)
   "Consume the current row directly before pulling the next one.
 As in ExecBuildAggTrans, bind plain arguments and transitions together.
 A shared integer column needs no argument row. Other inputs are evaluated
 in descriptor order before stepping any state. After the first pull a
-polling heap scan can own the interrupt check."
+polling heap scan can own the interrupt check. INITIAL-STATES lets a
+resident inner scan step the same transitions as the ordinary row path."
   (let* ((scratch (make-array (length descriptors) :initial-element +null+))
          (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
          (tracks-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
@@ -3860,7 +3875,7 @@ polling heap scan can own the interrupt check."
          (lambda ()
            (unless done
              (with-query-temp-files ()
-                                    (let ((states (make-aggregate-transition-states descriptors))
+                                    (let ((states (or initial-states (make-aggregate-transition-states descriptors)))
                                           (retained (when *datum-origin-capture*
                                                       (make-array (length descriptors) :initial-element nil))))
                                       (unwind-protect
@@ -3870,6 +3885,76 @@ polling heap scan can own the interrupt check."
                                              (values (aggregate-transition-results states descriptors) t retained))
                                         (close-aggregate-transition-states states))))))
          (lambda () (close-sql-iterator input)))))))
+
+(defun bind-cross-sum (join input)
+  "Summarize one direct integer operand after the inner scan seals.
+Bound every product or sum and every intermediate bigint transition
+by absolute magnitude. Return NIL as a second value to replay normally
+when cancellation could hide overflow. No summary retains a row."
+  (when (and (strict-integer-operator input)
+             (member (second input) '("+" "-" "*") :test #'equal)
+             (eq (first (third input)) :col) (eq (first (fourth input)) :col))
+    (multiple-value-bind (slots reverse-p) (join-column-offsets join (third input) (fourth input))
+      (when slots
+        (let* ((outer (car slots)) (inner (cdr slots))
+                                   (op (char (second input) 0))
+                                   (limit (ecase (expr-type input) (:int2 32767) (:int4 +int4-max+) (:int8 +int8-max+)))
+                                   (ready nil) (n 0) (total 0) (largest 0))
+          (lambda (row rows state)
+            (unless ready
+              (loop for item across rows for x = (aref item inner)
+                    do (check-for-interrupts)
+                       (unless (eq x +null+)
+                         (incf n) (incf total x) (setf largest (max largest (abs x)))))
+              (setf ready t))
+            (let ((y (aref row outer)))
+              (if (or (zerop n) (eq y +null+))
+                  (values +null+ t)
+                  (let ((bound (if (char= op #\*) (* largest (abs y)) (+ largest (abs y))))
+                        (current (sum-transition-value state)))
+                    (when (and (<= bound limit)
+                               (or (not (eq (sum-transition-type state) :int8))
+                                   (<= (+ (if (eq current +null+) 0 (abs current)) (* n bound)) +int8-max+)))
+                      (values (ecase op
+                                (#\+ (+ total (* n y)))
+                                (#\- (if reverse-p (- total (* n y)) (- (* n y) total)))
+                                (#\* (* total y)))
+                              t)))))))))))
+
+(defun make-cross-aggregate (child relations descriptors)
+  "Replace resident Cartesian replays with one transition per outer row.
+As in ExecNestLoop, read the first outer tuple before starting the inner.
+The first pass, spills and uncertain arithmetic use ordinary row evaluation."
+  (when (and (eq (first child) :nested-loop-join) (eq (first (fourth child)) :seq-scan)
+             (not *query-plan-instrumentation-p*) (not *statement-statistics-store*)
+             (not *select-toast-slice-plan*) (not *datum-origin-capture*))
+    (let ((join (second child)))
+      (when (and (eq (getf join :type) :inner) (unconditional-join-qual-p (getf join :qual))
+                 (not (getf join :qual-prefix-width))
+                 (not (physical-join-rescans-inner-p join (fourth child)))
+                 (every #'plain-scalar-aggregate-p descriptors))
+        (let ((sums (make-array (length descriptors) :initial-element nil))
+              (partials (make-array (length descriptors))))
+          (loop for d in descriptors for i from 0
+                unless (eq (getf d :kind) :count)
+                  do (unless (and (eq (getf d :kind) :sum)
+                                  (setf (svref sums i) (bind-cross-sum join (getf d :input))))
+                       (return-from make-cross-aggregate nil)))
+          (let ((states (make-aggregate-transition-states descriptors)))
+            (flet ((reduce-inner (row rows)
+                     ;; Prove every transition safe before changing any of them.
+                     (dotimes (i (length sums))
+                       (when (svref sums i)
+                         (multiple-value-bind (value safe) (funcall (svref sums i) row rows (svref states i))
+                           (unless safe (return-from reduce-inner nil))
+                           (setf (svref partials i) value))))
+                     (dotimes (i (length sums) t)
+                       (if (svref sums i)
+                           (advance-scalar-aggregate states i (svref states i) (svref partials i) :sum)
+                           (incf (svref states i) (length rows))))))
+              (make-ungrouped-scalar-iterator
+               (make-replayed-join-iterator child relations nil nil t #'reduce-inner)
+               descriptors nil states))))))))
 
 (defun aggregate-group-prefix-equal-p (group row)
   "Compare already evaluated group slots in the order of ExecBuildGroupingEqual.
@@ -5953,7 +6038,8 @@ the sort because sampled correlation cannot prove monotonicity."
               (make-scalar-heap-reduction (fourth node) relations (third node)))
          (make-regex-substring-count-iterator node relations)
          (and (null (second node)) (third node)
-              (make-hash-pair-aggregate (fourth node) relations (third node)))
+              (or (make-hash-pair-aggregate (fourth node) relations (third node))
+                  (make-cross-aggregate (fourth node) relations (third node))))
          (let* ((groups (second node))
                 (child (fourth node))
                 (descriptors (aggregate-descriptors-for-admitted-input (third node) groups child relations)))

@@ -741,6 +741,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   over resident nested-loop inputs. Unkeyed CPU medians fell from
   3.10× and 3.09× to 0.23× and 0.85× C. All six comparison cases
   passed 18/18 CPU pairs and the fixed P05.join controls passed 45/45.
+- [x] [Summarize resident Cartesian inner rows](BENCHMARKING-joins.md#integer-sums-over-cartesian-products)
+  for checked integer sums. P05 nested_cross fell from 2.424× to
+  0.200× C CPU. All 45 P05.join CPU pairs passed 3× and 30 passed 2×.
 - [x] [Aggregate directly from hash join pairs](BENCHMARKING-joins.md#aggregating-hash-join-pairs-directly).
   Right, full and projected joins won 30/30 CPU comparisons. P05.join
   passed 45/45 at 3× CPU and 24/45 at 2×. Full join remains at 2.040×.

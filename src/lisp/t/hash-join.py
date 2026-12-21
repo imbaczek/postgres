@@ -1064,6 +1064,21 @@ def verify_reference_keys(connection, reference):
                 node, _ = hash_join_metrics(connection, query)
                 assert (node["Native Hash Spill Batches"] > 0) == padded, (key_type, node)
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
+            if key_type in ("smallint", "integer", "bigint"):
+                # Large equal keys subtract safely but fail the absolute bound.
+                # Replaying such a row must not double count earlier transitions.
+                cross = ("SELECT count(*), sum(l.id * r.id), sum(l.id + r.k), "
+                         "sum(l.k - r.k), sum(r.k - l.k) FROM diff_left l CROSS JOIN diff_right r")
+                assert "Nested Loop" in explain_text(connection, "EXPLAIN " + cross)
+                assert connection.query(cross) == reference.query(cross), (key_type, work_mem)
+                if key_type != "smallint":
+                    for peer in (connection, reference):
+                        try:
+                            peer.query("SELECT sum(l.k + r.k) FROM diff_left l CROSS JOIN diff_right r")
+                        except WireError as error:
+                            assert error.sqlstate == "22003", error
+                        else:
+                            raise AssertionError("Cartesian addition missed integer overflow")
         if key_type == "integer":
             verify_reference_lateral(connection, reference)
             verify_composite_estimates(connection, reference)

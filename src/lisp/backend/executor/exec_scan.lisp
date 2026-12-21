@@ -158,6 +158,9 @@ A missing evaluator on either side declines the entire optimization."
       (let ((evaluate (bind-term expression)))
         (when evaluate (lambda (row) (true-p (funcall evaluate row))))))))
 
+(defun unconditional-join-qual-p (qual)
+  (and (consp qual) (eq (first qual) :bool) (eq (second qual) t)))
+
 (defun bind-select-join-pair (join &optional reuse-row-p)
   "Bind the row layout and qualification once per nested or lateral join.
 REUSE-ROW-P permits a scalar consumer to borrow the current row until its next pull.
@@ -166,7 +169,7 @@ a null-extension function that shares the same output slot without testing ON."
   (let* ((qual (getf join :qual))
          (offset (and (getf join :reordered) (getf join :right-offset)))
          (prefix (getf join :qual-prefix-width))
-         (unconditional-p (and (consp qual) (eq (first qual) :bool) (eq (second qual) t)))
+         (unconditional-p (unconditional-join-qual-p qual))
          (test (and (not prefix)
                     (or (bind-integer-row-comparison qual)
                         (and reuse-row-p (bind-joined-column-equality qual)))))

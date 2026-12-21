@@ -700,20 +700,24 @@ sorting and adjacent equality. The remaining key order controls sort priority."
          (start (if (getf join :reordered) (getf join :right-offset) left)))
     (values start (+ start right) (+ left right))))
 
+(defun join-column-offsets (join a b)
+  "Return outer and inner slots and whether A is the inner column."
+  (multiple-value-bind (start end width) (join-input-slot-bounds join)
+    (let ((a (1- (second a))) (b (1- (second b))))
+      (when (and (<= 0 a) (< a width) (<= 0 b) (< b width))
+        (cond
+          ((and (not (<= start a (1- end))) (<= start b (1- end)))
+           (cons a (- b start)))
+          ((and (not (<= start b (1- end))) (<= start a (1- end)))
+           (values (cons b (- a start)) t)))))))
+
 (defun equality-join-key-offsets (join qual compatible-types-p)
   "Return the two input offsets for a bare column equality with compatible types."
   (declare (dynamic-extent compatible-types-p))
   (multiple-value-bind (a b equality-p) (equality-column-references qual)
     (when (and equality-p (not (getf join :qual-prefix-width))
                (funcall compatible-types-p (expr-type a) (expr-type b)))
-      (multiple-value-bind (start end width) (join-input-slot-bounds join)
-        (let ((a (1- (second a))) (b (1- (second b))))
-          (when (and (<= 0 a) (< a width) (<= 0 b) (< b width))
-            (cond
-              ((and (not (<= start a (1- end))) (<= start b (1- end)))
-               (cons a (- b start)))
-              ((and (not (<= start b (1- end))) (<= start a (1- end)))
-               (cons b (- a start))))))))))
+      (values (join-column-offsets join a b)))))
 
 (defun integer-join-key-offsets (join qual)
   "Recognize signed integer equality for executor paths that require integer keys."

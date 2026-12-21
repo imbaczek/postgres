@@ -226,7 +226,7 @@ assume independent columns and cap the product at the available rows."
           (otherwise (return-from explain-window-group-size nil)))))
     (/ rows groups)))
 
-(defun window-integer-operator (input)
+(defun strict-integer-operator (input)
   "Recognize strict integer arithmetic without running SQL at plan time."
   (when (and (eq (first input) :binop)
              (member (expr-type input) '(:int2 :int4 :int8))
@@ -250,7 +250,7 @@ cannot tell how often two distinct nullable columns are NULL together."
                          (or (zerop rate) (eql column nullable-column)
                              (unless nullable-column
                                (setf nullable-column column fraction (max fraction rate)))))))
-                 (:binop (and (window-integer-operator input)
+                 (:binop (and (strict-integer-operator input)
                               (visit (third input)) (visit (fourth input)))))))
       (when (visit (window-input-expression expression)) fraction))))
 
@@ -313,7 +313,7 @@ for distinct columns. Division needs a known nonzero denominator. For remainder
 histograms sum the wrapped forward distances inside each bucket."
   (unless table (return-from window-relative-mean-demand nil))
   (let* ((input (window-input-expression expression))
-         (operator (and (eq (expr-type input) :int4) (window-integer-operator input))))
+         (operator (and (eq (expr-type input) :int4) (strict-integer-operator input))))
     (flet ((statistics (arg)
              (when (eq (first arg) :col)
                (table-statistics-column table (second arg))))

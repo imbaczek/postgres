@@ -2,6 +2,50 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Integer sums over Cartesian products
+
+The P05 cross join sums two integer columns over 200 × 240 pairs.
+As in [ExecNestLoop](../backend/executor/nodeNestloop.c), the executor
+pulls the outer row first. The first inner pass still evaluates each
+pair. For a sealed resident replay, the non-NULL count, sum and largest
+absolute value of the inner operand suffice for subsequent addition,
+subtraction and multiplication. The outer loop still polls each time.
+An instrumented check observed one initial pass and 199 reductions.
+
+The bounds must prove that every term fits its SQL type and every
+intermediate bigint transition fits, even if later terms cancel it.
+All sums must pass before any state changes. Uncertain outer rows and
+spilled inputs replay normally. Tests compare mixed sums, reversed
+operands, NULLs and overflow with C for int2, int4 and int8. The
+instrumented differential run reduced 1,610 scans and declined 326.
+
+Two warmed servers on CPU 9 alternated in ABBA order against
+`d270f0a6117` at 64 kB. Plans and results matched. Across ten pairs
+of 12 executions, median CPU fell from 43.77 to 3.28 ms (10/10 wins)
+and wall time from 48.66 to 6.14 ms. Median allocation was nearly
+unchanged at 911,728 vs 911,752 bytes. Neither arm recorded GC.
+The six controls used 24 executions per arm. Median CPU changes ranged
+from −0.65% to +2.46%, including +2.46% and +2.20% for right and full.
+
+The separate frozen P05.join subset passed 45/45 at 3× CPU, 30/45
+at 2× CPU (previously 24) and 45/45 at 2× RSS growth. The cross median
+fell from 2.424× to 0.200× C, accounting for three new 2× passes.
+Lisp and C absolute peaks reached 166,384 and 27,980 KiB, respectively.
+Maximum growth above ready reached 6,980 and 13,420 KiB.
+
+The int4 residual lost two 2× passes. Additional ten-pair comparisons
+of 60 executions per arm measured +4.02% and +6.12% CPU for int4 and
+int8 residuals. Reversing launch and trial order gave −0.88% and
+−1.54%. With two candidate servers the second took 1.53% and 2.31%
+more CPU. These HashAggregate plans do not enter the Cartesian path.
+Keep watching both in future qualifications. Suite v1 is unchanged.
+
+Archive `../pg-ha-artifacts/pg-cross-reduction.W05hlj` contains raw
+traces, scripts and tests. Strict compilation, portal lifecycle,
+2,582 Rove tests, 1,178 legacy checks and the join differential passed.
+The first property fixture omitted the reordered outer row's padding.
+The corrected fixture passed all 96 trials.
+
 ## Aggregating hash join pairs directly
 
 For plain ungrouped counts and integer transitions over an equijoin,
