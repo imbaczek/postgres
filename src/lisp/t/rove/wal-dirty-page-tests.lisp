@@ -936,12 +936,28 @@
          (rove:ok (= 3 (visibilitymap-status 7310 block)))))
      :resident-limit 16))
 
+(rove:deftest transaction-page-pool-bounds-retired-and-spilled-pages
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((pool (wal-transaction-buffers-pages (make-wal-transaction-buffers)))
+              (*wal-dirty-page-recycle-pool* pool))
+         (dotimes (block 1020)
+           (wal-buffer-write 7310 block (page-init) :main :recycle))
+         ;; Fill the four reserved slots, then spill one private page.
+         (dotimes (block 5)
+           (wal-buffer-write 7310 block (page-init) :visibility :recycle))
+         (rove:ok (= 1024 (wal-dirty-store-resident *wal-dirty-store*)))
+         (rove:ok (= 1 (wal-dirty-store-disk-refs *wal-dirty-store*) (length pool)))
+         (sb-thread:with-mutex (*wal-lock*) (wal-clear-page-cache))
+         (rove:ok (= 1024 (length pool) (array-total-size pool)))))
+     :resident-limit *wal-dirty-resident-limit-pages*))
+
 (rove:deftest transaction-page-event-pool-respects-byte-and-entry-limits
     (dolist (size (list +blcksz+ (1+ (* 16 +blcksz+))))
       (let* ((pool (cons 0 nil))
-             (events (loop repeat 33 collect
+             (events (loop repeat 65 collect
                                      (make-array size :element-type '(unsigned-byte 8))))
-             (expected (if (= size +blcksz+) 32 31)))
+             (expected (if (= size +blcksz+) 64 63)))
         (wal-recycle-page-events pool events :transaction-p t)
         (rove:ok (= (car pool) (* expected size)))
         (rove:ok (equal (cdr pool) (subseq (reverse events) 0 expected)))

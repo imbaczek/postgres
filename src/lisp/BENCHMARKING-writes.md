@@ -337,6 +337,98 @@ Maximum absolute peak / growth rose from 228,752 / 68,868 KiB to
 Discard the trial. A smaller record needs a way to preserve reusable
 staging buffers and contiguous relation writes.
 
+## Transaction page spill thresholds
+
+Starting from `9567b235f24`, compare the nine existing
+[setup cases](#p08-primary-key-setup) in `pg-spoolbound.lBL2MH`.
+The original 512-page dirty limit and 4 MiB transaction spool can
+spill the same changes twice. A dirty page can go to scratch before
+encoding. Later its encoded record can go to the transaction spool
+file and be read back for both validation and apply.
+
+In a single exploratory pass, 12 MiB for transaction events and their
+recycled buffers saved 3.91% summed shuffled CPU. Including 1,536 dirty
+pages and matching recycling capacity saved 9.67% in a second pass in
+reverse build order. The latter saved 171 MB of writes and 270 MB of
+reads on int8. Text writes barely changed. These screens used disposable
+servers. In all 27 intermediate 8 MiB live-load trials, ready RSS was
+24 KiB above the reported pre-setup high-water mark. The report
+rejected that screen.
+
+Keep 1,024 dirty slots shared across the primary and up to 8 MiB of
+whole transaction records per owner. The two recycling pools can
+retain up to 8 MiB each after retirement. These are separate limits.
+The asynchronous queue still budgets 32 MiB for record bytes and 512
+records. The VACUUM watermark remains 384 pages. The 4 MiB logical,
+recovery and maintenance limits are independent. PostgreSQL's
+[XLogWrite](../backend/access/transam/xlog.c) batches contiguous pages
+up to a segment boundary. The record format, relation writes,
+validation passes and durability rules are unchanged.
+
+### Paired primary-key setup results
+
+Use `drive.py` via the archive's `iso0.sh`, `iso1.sh` and
+`iso2.sh` on separate physical cores (CPUs 6, 8 and 10). Alternate
+baseline/C/candidate and candidate/C/baseline over three fresh sets
+per case. Both Lisp arms use the same setup driver. Each set shares
+one C measurement. Validate plans, constraint failures, prepared hits
+and misses on each server. Both ASDF cache inventories were unchanged
+across the run. The table gives median paired changes and median
+server CPU ratios. Read and write savings are median differences in
+Linux process rchar and wchar, in decimal MB.
+
+| Shuffled key | CPU | Allocation | Read MB saved | Write MB saved | Before / C | After / C | Growth / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int4 | −9.14% | −8.37% | 284.65 | 180.75 | 3.215 | 2.904 | 1.458 |
+| int8 | −9.30% | −12.50% | 275.50 | 173.07 | 3.457 | 3.135 | 1.501 |
+| UUID | −4.64% | −8.71% | 117.25 | 75.24 | 3.136 | 2.996 | 1.278 |
+| varchar | −11.16% | −12.93% | 232.89 | 149.84 | 3.081 | 2.738 | 0.843 |
+| text | −2.67% | −1.76% | −0.40 | 0.00 | 3.136 | 3.052 | 1.263 |
+
+Shuffled CPU improved in 15/15 pairs. Summed CPU fell 7.88%,
+allocation fell 9.05% and growth fell 3.48%. At 3×, CPU pairs rose
+from 3 to 9 and medians from zero to three. None passed 2× CPU.
+Text barely spills and needs a different approach. Ordered CPU rose
+0.35% overall with 5/12 wins. All 12 ordered pairs passed 2× CPU
+in both builds. Ordered growth rose 8.46% overall and 28.12% on
+median for varchar (0.487× to 0.625× C). All 27 RSS growth pairs
+passed 2× in each build. Maximum absolute peak / growth in KiB was
+228,672 / 69,160 before, 231,404 / 71,372 after and 70,572 / 55,980
+for C.
+
+Keep the earlier screens separate. The first compiled prototype
+(`compiled/`) won 12/15 shuffled comparisons but summed CPU rose
+0.21%, including one 69.7% text loss. In `final/`, concurrent server
+starts recompiled shared files, and CPUs 6 and 7 shared a physical
+core. Summed shuffled CPU rose 2.38%. Two trial high-water marks
+already reached 347,140 and 342,908 KiB before the first timed query
+and did not increase during setup. These failed 3× growth. All
+observations are archived. The isolated comparison kept the same
+source, cases and pair counts.
+
+### Read and recovery controls
+
+All 19 frozen P08.point jobs ran once, yielding 37/38 CPU medians
+and 110/114 CPU pairs within 3×. At 2×, 77 CPU and 114 RSS pairs
+passed. Absolute peak / growth reached 204,808 / 45,280 KiB for
+Lisp and 50,664 / 36,152 for C. Depth-32 int4 misses and UUID hits
+and misses had individual overruns. Only UUID hits missed on median
+(3.053×). The full Suite v1 qualification remains unchanged.
+
+For that UUID job on CPU 10 alone, hit CPU in baseline, candidate,
+candidate, baseline order was 37.39, 38.47, 41.31 and 38.90 ms.
+Miss CPU was 31.12, 32.47, 35.05 and 33.33 ms. All eight isolated
+medians passed 3×. Candidate times skewed higher. Two server pairs
+cannot rule out a small slowdown. Keep monitoring the original control.
+
+The strict build, 2,577 unit tests and 1,178 legacy checks passed.
+Pending page and CLOG failures, asynchronous WAL writer pressure,
+logical spill, checkpoint crashes, retired-format rejection and
+restartpoint replay passed. The first logical spill startup missed
+its readiness deadline. The retired WAL test logged the expected
+rejection but hung past its timeout during concurrent compilation.
+Both scripts passed on a warm cache.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
@@ -2041,7 +2133,7 @@ because it can split a page. Measure the cost of spilling and writing
 distinct pages before extending the route lifetime.
 
 Increasing the resident dirty-page limit from 512 to 1,536 failed
-to reduce setup CPU consistently. Keep 512. Each pair below shows
+to reduce setup CPU consistently. That trial kept 512. Each pair below shows
 the default first. Fresh Lisp servers ran the same cases forward,
 then in reverse at the larger limit. Each run checked row counts,
 constraints, plans and one sample of 3,000 hits and misses each.

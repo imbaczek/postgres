@@ -98,11 +98,11 @@ Transaction page spools alone can retain a prefix before the first file frame."
                       (when stream (write-sequence part stream)))))))
      (lambda () (values size (logxor crc #xffffffff))))))
 
-(defun logical-spool-append (spool event &key retain-prefix-p)
+(defun logical-spool-append (spool event &key resident-prefix-bytes)
   "Take ownership of a fresh EVENT, spilling once the memory limit is reached.
 After a successful append, the caller may reuse EVENT if SPOOL has a disk stream.
-Previously resident events remain owned by SPOOL. RETAIN-PREFIX-P keeps them
-in memory on overflow for transaction page spools visited by LOGICAL-SPOOL-MAP-EVENTS.
+RESIDENT-PREFIX-BYTES gives transaction page spools their own memory limit.
+Keep that prefix on overflow for ordered visits by LOGICAL-SPOOL-MAP-EVENTS.
 Other readers and checkpoints require a wholly resident or wholly spilled spool."
   (enter-query-temp-owner (logical-spool-owner spool))
   (when (or (logical-spool-sealed-p spool) (logical-spool-closed-p spool)
@@ -118,8 +118,8 @@ Other readers and checkpoints require a wholly resident or wholly spilled spool.
             (lambda ()
               (when (and (null (logical-spool-stream spool))
                          (> (+ (logical-spool-bytes spool) (length event))
-                            *logical-capture-memory-bytes*))
-                (if retain-prefix-p
+                            (or resident-prefix-bytes *logical-capture-memory-bytes*)))
+                (if resident-prefix-bytes
                     (progn
                       ;; Snapshot the frame checksums at the same instant a
                       ;; full spill would have written them to the file.

@@ -40,6 +40,7 @@
          (*clog-stream* nil) (*clog-pending-commits* (make-hash-table :test #'eql))
          (*query-temp-directory* *pgdata*) (*query-temp-file-limit-bytes* 0)
          (*logical-capture-memory-bytes* 0)
+         (*wal-transaction-spool-memory-bytes* 0)
          (*relation-streams* (make-hash-table :test #'equal))
          (*wal-dirty-store* nil) (*wal-dirty-resident-limit-pages* resident-limit)
          (*wal-page-cache* (make-hash-table :test #'equal))

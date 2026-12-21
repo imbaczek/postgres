@@ -1058,6 +1058,12 @@ reproduce and compare results.
    50 ms and WAL publication at 462 ms. Keep full transaction images
    until a compact design can preserve buffer reuse and batched writes.
    Gap encoding raised shuffled CPU 5.6% and allocation 91%.
+   [Transaction page spill thresholds](BENCHMARKING-writes.md#transaction-page-spill-thresholds)
+   cut shuffled setup CPU 7.88% and allocation 9.05% in 15 fresh
+   comparisons. Int4, UUID and varchar medians reached 3×. Int8
+   still costs 3.135× and text 3.052×. Text barely spills. Profile
+   the common work left in those two loads before changing buffers
+   again. Watch ordered varchar growth, up 28.12% to 0.625× C.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
@@ -1358,8 +1364,9 @@ reproduce and compare results.
     1 and 32. Faster UUID decoding alone did not help SQL consistently.
     Within each index batch 87–94% of writes already targeted distinct
     blocks. Tripling the dirty-page budget raised allocation in all
-    five cases. Keep 512 pages and separate WAL, spill and home writes
-    by destination before changing how distinct pages are logged.
+    five cases. That trial retained 512 pages. The later
+    [paired buffer change](BENCHMARKING-writes.md#transaction-page-spill-thresholds)
+    also sized the recycling pools and transaction spool.
     [Grouped transaction writes](BENCHMARKING-writes.md#grouped-transaction-writes)
     cut shuffled write calls 31–62%. Setup still took 3.82–5.28× C CPU
     on average by key. Shuffled reads passed 48/60 CPU and 60/60 growth

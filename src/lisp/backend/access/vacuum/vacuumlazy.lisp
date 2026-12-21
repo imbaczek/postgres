@@ -629,7 +629,8 @@ Read ahead only within a consecutive run of affected heap blocks."
            (vacuum-make-redo-candidate-function relfilenode))
          (*vacuum-dirty-page-watermark*
            (when (plusp *wal-dirty-resident-limit-pages*)
-             (max 1 (floor (* 3 *wal-dirty-resident-limit-pages*) 4))))
+             ;; Reserve headroom for metadata and keep the target below one full maintenance record.
+             (max 1 (floor (* 3 (min +wal-max-page-images-per-record+ *wal-dirty-resident-limit-pages*)) 4))))
          (*vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
          (*wal-page-batch-scratch*
            (cons (make-wal-page-map 4) (make-wal-page-map 4)))

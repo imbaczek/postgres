@@ -278,7 +278,7 @@ def run_cross_thread_completion_case():
         actor = Connection(server.port)
         witness = Connection(server.port)
         actor.query('CREATE TABLE queued_clog_rows (id int PRIMARY KEY)')
-        server.control('(setf *wal-dirty-resident-limit-pages* 0 *logical-capture-memory-bytes* 0)')
+        server.control('(setf *wal-dirty-resident-limit-pages* 0 *wal-transaction-spool-memory-bytes* 0 *logical-capture-memory-bytes* 0)')
         actor.query('BEGIN')
         actor.query('INSERT INTO queued_clog_rows VALUES (1)')
         pid = int(actor.query('SELECT pg_backend_pid()')[0][0])

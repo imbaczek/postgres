@@ -19,7 +19,7 @@ def install_boundary(server, pid, phase, crash):
         '(defvar *page-test-write* (symbol-function \'smgr-write)) '
         '(defvar *page-test-stop* (symbol-function \'wal-fail-stop)) '
         '(defvar *page-test-owner* nil) (defvar *page-test-paused* nil) '
-        '(setf *wal-dirty-resident-limit-pages* 0 *logical-capture-memory-bytes* 0)')
+        '(setf *wal-dirty-resident-limit-pages* 0 *wal-transaction-spool-memory-bytes* 0 *logical-capture-memory-bytes* 0)')
     release = (
         '(let ((deadline (+ (get-internal-real-time) (* 20 internal-time-units-per-second)))) '
         f'(loop until (probe-file #p"{server.root / "continue"}") '

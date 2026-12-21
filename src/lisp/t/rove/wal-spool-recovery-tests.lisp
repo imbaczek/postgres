@@ -11,7 +11,7 @@
            (*clog-stream* nil) (*clog-pending-commits* (make-hash-table :test #'eql))
            (*wal-pending-page-publication-tail* nil)
            (*physical-recovery-failed-p* nil)
-           (*logical-capture-memory-bytes* 0)
+           (*wal-transaction-spool-memory-bytes* 0)
            (*wal-ready* t)
            (*wal-end-lsn* 100)
            (*wal-durable-lsn* 100)

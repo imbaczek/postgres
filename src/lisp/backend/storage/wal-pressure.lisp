@@ -127,7 +127,7 @@ Projection includes the expected owner and file resources for a new spool."
        cost (query-temp-cleanup-domain-resource-counts (wal-temp-cleanup-domain-under-lock))))
     (when (and incoming projected-p)
       (incf (getf cost :cleanup-owners))
-      (when (> (wal-pressure-ticket-spool-bytes incoming) *logical-capture-memory-bytes*)
+      (when (> (wal-pressure-ticket-spool-bytes incoming) *wal-transaction-spool-memory-bytes*)
         (incf (getf cost :cleanup-entries))
         (incf (getf cost :temporary-paths))
         (incf (getf cost :open-streams))

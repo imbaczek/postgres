@@ -20,7 +20,7 @@ def run_idle_drain_and_reload():
         server.start()
         actor = Connection(server.port)
         actor.query('CREATE TABLE writer_rows (id int PRIMARY KEY)')
-        server.control('(setf *wal-dirty-resident-limit-pages* 0 *logical-capture-memory-bytes* 0)')
+        server.control('(setf *wal-dirty-resident-limit-pages* 0 *wal-transaction-spool-memory-bytes* 0 *logical-capture-memory-bytes* 0)')
         paused = pause_writer(server, 'idle-drain')
         actor.query('BEGIN')
         actor.query('INSERT INTO writer_rows VALUES (1)')
@@ -173,7 +173,7 @@ def run_queued_wakeups(count=12, pressure=False):
             setup.query('CREATE TABLE writer_queue_rows (id int PRIMARY KEY)')
         finally:
             setup.close()
-        server.control('(setf *wal-dirty-resident-limit-pages* 0 *logical-capture-memory-bytes* 0)')
+        server.control('(setf *wal-dirty-resident-limit-pages* 0 *wal-transaction-spool-memory-bytes* 0 *logical-capture-memory-bytes* 0)')
         if pressure:
             server.control('(with-wal-critical '
                            '(let ((limits (copy-list *wal-publication-pressure-limits*))) '

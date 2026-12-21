@@ -442,7 +442,7 @@
   (:about logical-spool-append)
   (:trials (:normal 40))
   (let* ((*query-temp-directory* (uiop:temporary-directory))
-         (*logical-capture-memory-bytes* limit)
+         (*logical-capture-memory-bytes* 0)
          (spool (make-logical-spool))
          (lengths (list 3 size 5 1 4 size))
          (expected (loop for n in lengths for marker from 1
@@ -454,7 +454,7 @@
            (loop for n in lengths for marker from 1
                  for event = (make-array n :element-type '(unsigned-byte 8)
                                            :initial-element marker)
-                 do (logical-spool-append spool event :retain-prefix-p t)
+                 do (logical-spool-append spool event :resident-prefix-bytes limit)
                     (when (logical-spool-stream spool) (fill event 0)))
            (logical-spool-seal spool)
            (and (= kept (length (logical-spool-events spool)))
@@ -474,14 +474,14 @@
     (unit-check-property 'spool-prefix-preserves-order)
   (dolist (corrupt '(:prefix :suffix))
     (let* ((*query-temp-directory* (uiop:temporary-directory))
-           (*logical-capture-memory-bytes* 3)
+           (*logical-capture-memory-bytes* 0)
            (spool (make-logical-spool)))
       (unwind-protect
            (progn
              (dolist (byte '(7 9))
                (logical-spool-append
                 spool (make-array 3 :element-type '(unsigned-byte 8) :initial-element byte)
-                :retain-prefix-p t))
+                :resident-prefix-bytes 3))
              (logical-spool-seal spool)
              (let ((stream (logical-spool-stream spool)) (seen nil))
                (rove:ok (handler-case

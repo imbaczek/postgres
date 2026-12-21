@@ -242,11 +242,11 @@ ARM tests have run under QEMU; native Graviton and Mac performance and the
 Darwin runtime probe are not yet hardware-qualified. Existing development data
 with IEEE CRC-32 checksums is incompatible; there is no legacy checksum reader.
 
-Native WAL checkpoints (payload introduced in version 6) preserve source counters, checkpoint time
+Native WAL checkpoints preserve source counters, checkpoint time
 and explicit start/end/redo positions in the record and the CRC-checked WAL
-control copy. The copy advances only after data/CLOG sync. Older WAL and control
-layouts with current CRC32C checksums remain readable with unknown checkpoint
-facts until a new checkpoint.
+control copy. The copy advances only after data/CLOG sync. Startup requires
+WAL8 and PGWAL6 control data. A nonzero checkpoint end requires a matching
+PGCKPT02 copy.
 Native streaming uses the experimental `pg_lisp_wal_8` format. End-of-recovery
 syntax and read-only timeline checks use that same format; operational promotion
 remains unfinished.
@@ -261,8 +261,10 @@ in memory; standby replay preflight also retains metadata proportional to the
 number of pages.
 Primary WAL publication also stages copied page records in an internal spool,
 building bounded record-sized chunks in sorted page-key order and validating the
-spool before the terminal record. Its temporary file is independent of the SQL
-temporary-file quota. Transactions and maintenance hand sealed spools and dirty
+spool before the terminal record. Each transaction spool retains up to 8 MiB
+of complete records and spills the remaining records to a temporary file
+outside the SQL temporary-file quota. Maintenance keeps its 4 MiB threshold.
+Transactions and maintenance hand sealed spools and dirty
 maps to a WAL-locked FIFO at their terminal records. Each transaction owner also
 holds its CLOG completion, reserved before the terminal insertion attempt and
 published against the actual terminal end. Maintenance owners have no completion.
@@ -289,8 +291,8 @@ owners settled before private replacement pages are published. Storage installat
 adoption and identity replacement require no outstanding debt. These barriers do not make
 catalog operations or resets asynchronously owned.
 
-The primary retains at most 512 dirty page vectors across its shared cache,
-private batch and pending owners; further pages use process-owned scratch slots
+The primary retains at most 1,024 dirty page vectors across its shared cache,
+private batch and pending owners. Further pages use process-owned scratch slots
 with checksums bound to the page identity. Scratch is transient, exempt from
 the SQL temporary-file quota, and released when its
 last reference is gone. Page keys, contributor metadata and the sorted key list

@@ -285,8 +285,14 @@ logical catalog horizons covered by replay."
 (defvar *wal-page-cache* (make-hash-table :test #'equal))
 (defvar *wal-page-cache-xids* (make-hash-table :test #'equal))
 
-(defparameter *wal-dirty-resident-limit-pages* 512
+(defconstant +wal-transaction-buffer-pages+ 1024
+  "Bound reusable transaction pages and the corresponding record storage.")
+
+(defparameter *wal-dirty-resident-limit-pages* +wal-transaction-buffer-pages+
   "Maximum dirty page vectors across the shared cache, private batch and pending owner.")
+
+(defparameter *wal-transaction-spool-memory-bytes* (* +wal-transaction-buffer-pages+ +blcksz+)
+  "Resident transaction records per owner. Logical capture and maintenance have separate budgets.")
 
 (defstruct wal-dirty-store spool (next-slot 0) (free-slots nil) (resident 0) (disk-refs 0))
 
@@ -822,13 +828,13 @@ OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
 (declaim (ftype function buf-page-borrowed-p))
 
 (defstruct wal-transaction-buffers
-  "Scratch for the primary WAL lock. Retain at most 4 MiB each of retired
+  "Scratch for the primary WAL lock. Retain at most 8 MiB each of retired
 page vectors and record payloads. A page must be retired and unborrowed.
 Taking it transfers exclusive ownership. A record is eligible only after
 its transaction spool closes. MAPS holds one pair of small empty page and
 contributor tables after the corresponding transaction has retired."
   (lock *wal-lock*)
-  (pages (make-array 512 :fill-pointer 0 :initial-element nil))
+  (pages (make-array +wal-transaction-buffer-pages+ :fill-pointer 0 :initial-element nil))
   (events (cons 0 nil))
   (maps (cons nil nil))
   control-template)
@@ -2083,10 +2089,10 @@ A borrowed result shares the work buffer. The fifth value marks its payload end.
   start end crc locations validated-p retained-p)
 
 (defun wal-recycle-page-events (pool events &key preflights transaction-p)
-  "Retain up to 4 MiB of full-image vectors after publication closes.
+  "Retain up to 8 MiB of transaction records or 4 MiB of maintenance records.
 Smaller transaction records get more slots within the same byte budget.
 Exclude buffers still held by a maintenance preflight."
-  (let* ((budget (* 4 1024 1024))
+  (let* ((budget (if transaction-p (* +wal-transaction-buffer-pages+ +blcksz+) (* 4 1024 1024)))
          (limit (if transaction-p
                     (ceiling budget (* +blcksz+ +wal-transaction-images-per-record+))
                     8)))
@@ -2189,7 +2195,8 @@ Exclude buffers still held by a maintenance preflight."
                    (wal-set-u64 event 4 lsn)
                    ;; Retain the bounded prefix for both validation and apply.
                    ;; The caller recycles it only after the transaction spool closes.
-                   (logical-spool-append spool event :retain-prefix-p transaction-p)
+                   (logical-spool-append spool event
+                                         :resident-prefix-bytes (and transaction-p *wal-transaction-spool-memory-bytes*))
                    ;; Preflight records the validated spans for both full and
                    ;; gap images. Apply checks the appended record CRC first.
                    (unless compress-p
