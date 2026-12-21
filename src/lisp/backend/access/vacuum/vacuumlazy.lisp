@@ -319,6 +319,24 @@ All arguments are lexical variables; CHANGED-P is set on an update."
        (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
       (t +vm-all-visible-bit+))))
 
+(defun vacuum-freeze-compacted-page (page status)
+  "Freeze survivors when compaction already requires a full image.
+As in heap_page_prune_and_freeze, do this only if every survivor can
+be frozen. STATUS is the intersection of VACUUM-TUPLE-VISIBILITY-STATUS
+over this private proposal. Thus each normal inserter committed before
+OldestXmin and any remaining deleter aborted. No CLOG recheck is needed.
+Compact redo actions cannot describe these additional changes."
+  (declare (inline page-u32 page-set-u32) (optimize (speed 3)))
+  (when (and (= status +vm-all-visible-bit+) (null *vacuum-redo-actions*))
+    (do-page-items (page slot off flags len)
+      (declare (ignore len))
+      (when (= flags +lp-normal+)
+        (when (>= (page-u32 page (+ off +heap-tuple-xmin-off+)) +first-normal-xid+)
+          (page-set-u32 page (+ off +heap-tuple-xmin-off+) +frozen-xid+))
+        (page-set-u32 page (+ off +heap-tuple-xmax-off+) +invalid-xid+)))
+    (setf status (logior status +vm-all-frozen-bit+)))
+  status)
+
 (defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
                               old-status &optional count-live-p survey-range-function vm-known-clear-p)
   "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
@@ -387,31 +405,34 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                           (vacuum-normalize-tuple-xids
                            page off raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
                           (unless (= original xmin) (setf freezable-xmin original)))
-                        (when (and (null dead-offsets) (plusp status))
+                        (when (and (plusp status) (or (null dead-offsets) (null *vacuum-redo-actions*)))
                           (let ((bits (vacuum-tuple-visibility-status
                                        raw-xmin xmin raw-xmax xmax oldest-xmin)))
                             (when (and (zerop raw-xmax) (= bits +vm-all-visible-bit+))
                               (setf visible-xmin xmin))
                             (setf status (logand status bits))))))))))
-              (when dead-offsets (setf status 0))
-              ;; Reclaim tuple bytes now, keeping indexed LP_DEAD slots reserved.
-              ;; Compact redo uses the existing indexed prune layout.
+              ;; LP_DEAD slots do not prevent freezing the survivors, but
+              ;; prevent publishing either VM bit until index cleanup.
               (let* ((compacted-p (or (plusp reclaimed)
                                       (and indexed-pruned-p (null *vacuum-redo-actions*))))
                      (write-page-p (or changed compacted-p))
-                     (modified (or write-page-p (/= old-status status))))
-                (when compacted-p
-                  (page-compact page *vacuum-compaction-page*))
+                     (survivors (if compacted-p
+                                    (progn
+                                      (page-compact page *vacuum-compaction-page*)
+                                      (vacuum-freeze-compacted-page page status))
+                                    status))
+                     (vm-status (if dead-offsets 0 survivors))
+                     (modified (or write-page-p (/= old-status vm-status))))
                 (when (or (not modified)
                           (try-vacuum-page-publication
                            relfilenode block source-page :page page :write-page-p write-page-p
-                           :visibility-status status
+                           :visibility-status vm-status
                            :vm-known-clear-p vm-known-clear-p
                            :compacted-p compacted-p))
                   (when (plusp reclaimed)
                     (setf free-space (heap-page-insert-capacity page)))
                   (return-from scan
-                    (values dead-offsets modified retained-dead reclaimed status live
+                    (values dead-offsets modified retained-dead reclaimed vm-status live
                             (and count-live-p (zerop (page-upper source-page)))
                             dead-count)))))))
       ;; FSM updates are advisory and stay outside WAL/page locks.
@@ -515,7 +536,8 @@ OFFSETS is this block's entry, so the walk avoids a store lookup for each dead s
           (vacuum-source-has-reapable-tid-p source-page offsets))
      (multiple-value-bind (status normalized)
          (vacuum-build-reaped-page source-page page offsets oldest-xmin freeze-cutoff)
-       (values status normalized nil t)))
+       (let ((bits (vacuum-freeze-compacted-page page status)))
+         (values bits (or normalized (/= bits status)) nil t))))
     (t
      ;; Compact WAL actions and pages with no requested LP_DEAD slots
      ;; need the existing proposal path.

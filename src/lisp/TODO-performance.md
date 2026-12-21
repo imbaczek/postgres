@@ -385,8 +385,11 @@ The timed scan still came close to the limit at 2.998× worst.
   accounted for most CPU in a reproduced broad LIMIT spike. Reusing
   committed inserter checks saved 63.67% CPU on fresh loads.
   [Skipping visible pages](BENCHMARKING-diagnostics.md#p03-skipping-visible-pages)
-  brought repeat vacuum from 9.31× to 1.03× C. Investigate the 10%
-  deletion pass (5.37×) and subsequent forced freeze (3.97×).
+  brought repeat vacuum from 9.31× to 1.03× C.
+  [Freezing during compaction](BENCHMARKING-diagnostics.md#p03-freezing-during-compaction)
+  brought the following forced freeze from 3.989× to 0.145× C and
+  saved 32.28% CPU across cleanup and freeze. The 10% deletion pass
+  still missed 54/54 pairs (6.166× median). Prioritize cleanup itself.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

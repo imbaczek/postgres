@@ -1954,6 +1954,13 @@ def verify_unindexed_slot_reuse(fixture):
        (logtest pg::+vm-all-visible-bit+
                 (pg::visibilitymap-status (pg::pg-class-relfilenode {table}) 0))
       """
+    survivor_frozen = f"""
+      (let ((node (pg::pg-class-relfilenode {table})))
+        (pg::with-buf-read-page (page node 0)
+          (list (= (pg::page-u32 page (+ (pg::page-get-lp page 2) pg::+heap-tuple-xmin-off+))
+                   pg::+frozen-xid+)
+                (logtest pg::+vm-all-frozen-bit+ (pg::visibilitymap-status node 0)))))
+    """
     try:
         server.start()
         with (contextlib.closing(fixture["Connection"](server.port)) as writer,
@@ -1991,11 +1998,13 @@ def verify_unindexed_slot_reuse(fixture):
         crash_vacuum(fixture, server, "unindexed_reuse", "after-maintenance-page-images")
         assert "NIL" in server.control(slot_unused).splitlines()
         assert "NIL" in server.control(page_visible).splitlines()
+        assert "(NIL NIL)" in server.control(survivor_frozen).splitlines()
         with contextlib.closing(fixture["Connection"](server.port)) as reader:
             assert reader.query("SELECT id FROM unindexed_reuse") == [["2"]]
         crash_vacuum(fixture, server, "unindexed_reuse", "after-wal-flush")
         assert "T" in server.control(slot_unused).splitlines()
         assert "T" in server.control(page_visible).splitlines()
+        assert "(T T)" in server.control(survivor_frozen).splitlines()
         with contextlib.closing(fixture["Connection"](server.port)) as writer:
             writer.query("INSERT INTO unindexed_reuse VALUES (3)")
             assert "NIL" in server.control(slot_unused).splitlines()

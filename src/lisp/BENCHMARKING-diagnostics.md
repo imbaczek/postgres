@@ -855,6 +855,44 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 freezing during compaction
+
+Like [heap_page_prune_and_freeze](../../src/backend/access/heap/pruneheap.c),
+freeze the survivors on a page already being compacted when all are
+visible to every snapshot. The existing tuple checks prove that each
+normal inserter committed before OldestXmin and any remaining deleter
+aborted. Keep both visibility bits clear while indexed dead slots remain.
+Compact redo keeps its previous cutoff rules. The relation horizon
+still advances only to the requested cutoff.
+
+Against `20d0afcc03b`, the [main vacuum workloads](#p03-insert-triggered-vacuum)
+ran on CPU 9 in three fresh server sets with six alternating rounds per type.
+Forced freeze followed cleanup of a 10% deletion. These results measure
+the cost across those two commands, including GC. The main workload
+used indexed int4 and int8 and a varchar(127) heap. Holdouts ran six
+rounds each with shuffled int4 and int8 indexes and indexed varchar on
+CPU 16. Single-row inserts ran twelve rounds with indexed int4 on CPU 6.
+
+| Cleanup plus freeze | CPU wins | Paired CPU | Elapsed | Allocation | CPU pairs ≤3× across all four phases |
+|---|---:|---:|---:|---:|---:|
+| Main | 52/54 | −32.28% | −31.78% | −35.14% | 120 → 160 of 216 |
+| Holdouts | 15/18 | −25.13% | −22.57% | −35.30% | 43 → 55 of 72 |
+| Single-row inserts | 12/12 | −49.15% | −43.08% | −25.87% | 13 → 24 of 48 |
+
+Main forced freeze fell from 3.989× to 0.145× C and won 54/54 pairs.
+Cleanup alone changed −0.43% and still missed 54/54 at 3×. Its int8
+CPU rose 7.15% with GC CPU up from 7 to 41 ms. Six GC-free pairs fell
+12.22%. Holdout cleanup rose 1.87% and single-row cleanup fell 29.37%.
+Repeat vacuum lost two main pairs and one single-row pair at 3×.
+All observations count. All 336 RSS growth pairs met 2×. Absolute
+peaks were 313,612 / 313,672 / 144,584 KiB for baseline / candidate / C,
+with maximum growth of 153,744 / 154,300 / 130,120 KiB.
+
+Local archive `../pg-ha-artifacts/pg-prunefreeze.eOL94k` includes scripts,
+raw observations and checks. The first prototype waited for indexed
+slot removal and raised main cleanup CPU by 6.11%. Freezing during
+pruning lets the final heap pass recognize frozen rows immediately.
+
 ## P03 skipping visible pages
 
 PostgreSQL's `vacuumlazy.c` distinguishes normal scans from aggressive

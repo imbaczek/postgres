@@ -613,6 +613,81 @@
         (setf (symbol-function 'buf-acquire-read-page) read-page
               (symbol-function 'try-vacuum-page-publication) publish))))
 
+(cl-spec:defproperty vacuum-reap-freezes-only-complete-visible-images
+    ((width (range integer 1 128)) (recent (member nil t))
+                                   (compact-redo-enabled (member nil t)) (pending (member nil t)))
+  (:about vacuum-reap-page-proposal)
+  (:trials (:normal 64))
+  (let* ((*next-xid* 100)
+         (*vacuum-redo-actions* (and compact-redo-enabled (make-page)))
+         (*vacuum-compaction-page* (make-page))
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (columns (vector (make-pg-column :type :varchar)))
+         (row (vector (make-string width :initial-element #\x)))
+         (source (page-init (make-page)))
+         (proposal (make-page))
+         (offsets (btree-vacuum-add-block-offset nil 2)))
+    (setf (svref *clog-terminal-status-cache* 0) 10
+          (svref *clog-terminal-status-cache* 1) +clog-committed+)
+    (loop for xid in (list 10 10 (if recent 20 +bootstrap-xid+) 10)
+          for slot from 1
+          do (page-add-item source (form-heap-tuple row columns xid 0 0 1 slot)))
+    (page-mark-dead source 2)
+    (when pending (page-mark-dead source 4))
+    (let ((expected (copy-seq source))
+          (saved (copy-seq source))
+          (freeze (not (or recent pending compact-redo-enabled))))
+      (page-mark-unused expected 2)
+      (page-compact expected *vacuum-compaction-page*)
+      ;; Compare to an ordinary freeze at the visibility horizon only
+      ;; when no survivor or redo constraint prevents the optimization.
+      (let ((bits (vacuum-freeze-page-visibility expected 20 (if freeze 20 9))))
+        (multiple-value-bind (status normalized derived reaped)
+            (vacuum-reap-page-proposal source proposal 1 offsets 20 9)
+          (and reaped (null derived) (eq normalized freeze)
+               (= bits status (cond ((or recent pending) 0) (freeze 3) (t 1)))
+               (equalp saved source) (equalp expected proposal)))))))
+
+(rove:deftest vacuum-freezes-survivors-before-releasing-index-slots
+    (unit-check-property 'vacuum-reap-freezes-only-complete-visible-images)
+  (let* ((*next-xid* 100)
+         (*vacuum-redo-actions* nil)
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (columns (vector (make-pg-column :type :int4)))
+         (source (page-init (make-page)))
+         (read-page (symbol-function 'buf-acquire-read-page))
+         (publish (symbol-function 'try-vacuum-page-publication))
+         (observed nil))
+    (setf (svref *clog-terminal-status-cache* 0) 10
+          (svref *clog-terminal-status-cache* 1) +clog-committed+
+          (svref *clog-terminal-status-cache* 2) 20
+          (svref *clog-terminal-status-cache* 3) +clog-committed+)
+    (page-add-item source (form-heap-tuple #(1) columns 10 10 0 1 1))
+    (page-add-item source (form-heap-tuple #(2) columns 10 0 0 1 2))
+    (page-add-item source (form-heap-tuple #(3) columns 20 0 0 1 3))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'buf-acquire-read-page)
+                 (lambda (&rest ignored) (declare (ignore ignored)) source)
+                 (symbol-function 'try-vacuum-page-publication)
+                 (lambda (node block original &key page visibility-status &allow-other-keys)
+                   (declare (ignore node block original))
+                   (push (list visibility-status (nth-value 1 (page-get-lp page 1))
+                               (page-u32 page (+ (page-get-lp page 2) +heap-tuple-xmin-off+))
+                               (page-u32 page (+ (page-get-lp page 3) +heap-tuple-xmin-off+)))
+                         observed)
+                   t))
+           (dolist (horizon '(20 21))
+             (dolist (fsm (list nil (make-heap-fsm)))
+               (heap-vacuum-scan-page 19 5 horizon 9 nil fsm 0)))
+           (rove:ok (equal (nreverse observed)
+                           (list (list 0 +lp-dead+ 10 20)
+                                 (list 0 +lp-unused+ 10 20)
+                                 (list 0 +lp-dead+ +frozen-xid+ +frozen-xid+)
+                                 (list 3 +lp-unused+ +frozen-xid+ +frozen-xid+)))))
+      (setf (symbol-function 'buf-acquire-read-page) read-page
+            (symbol-function 'try-vacuum-page-publication) publish))))
+
 (rove:deftest indexed-reap-builds-exact-compacted-and-normalized-page
     (let ((*next-xid* 100)
           (*vacuum-redo-actions* nil)
