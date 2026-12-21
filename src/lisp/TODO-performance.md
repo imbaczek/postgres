@@ -28,8 +28,11 @@ medians met 3×.
   Adaptive waiting reduced four-core CPU in 50/50 pairs, from 7.491×
   to 4.822× C. [Branch reuse](BENCHMARKING-probes.md#p08-session-branch-reuse)
   then won 46/50 in a separate comparison (5.182 → 4.361× C).
-  All 50 still missed 3× CPU and met 2× RSS growth. Investigate the
-  shared lock costs. Shortening the XID wrap gate alone saved only
+  All 50 still missed 3× CPU and met 2× RSS growth. Target
+  [prepared reader validation](BENCHMARKING-probes.md#p08-prepared-reader-validation).
+  Isolating saved dependency checks saved 7.50% CPU in a read-only
+  probe. Preserve checks before and after registration, including
+  in-place DDL changes. Shortening the XID wrap gate alone saved only
   1.35% with settlement intact and was discarded.
   Monitor mixed transactions and single-session varchar separately.
 

@@ -2,6 +2,45 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 prepared reader validation
+
+On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)
+for 12 alternating hit and miss batches per type. Bind accounted for
+34.2% of 920 UUID CPU samples, 31.9% of 697 int8 samples and 27.7%
+of 798 text samples. Portal initialization accounted for 23.5%, 23.2%
+and 20.2% respectively, included in Bind. A separate wait sampler on
+the same backend code recorded 17,628 blocked-thread observations.
+One wait can appear in several samples. WAL and page cache
+accounted for 3,370, XID wraparound 3,363, writes 3,006 and live
+operations 2,888. Wait counts do not measure CPU time.
+
+Isolate the two catalog checks around [reader registration](backend/tcop/extended-query.lisp)
+in disposable servers with read-only clients. Alternate original,
+probe, probe, original three times per outcome for UUID, int8, text,
+int4 and varchar(127). Each row compares 60 pairs against its own
+original. Both modes retain reader registration, snapshots, row checks
+and completion tags. The driver restores the original mode before the
+index plan check. Each type uses one server per experiment. RSS columns
+show cumulative high-water marks sampled in each mode, so they cannot
+isolate memory effects. These experiments omit correctness checks
+and cannot qualify for production or Suite v1.
+
+| Probe | CPU wins | Median paired CPU | Elapsed | Allocation | Peak KiB original / probe | Growth KiB original / probe |
+|---|---:|---:|---:|---:|---:|---:|
+| Only check generation before registration | 60/60 | −13.71% | −9.89% | −0.15% | 197,204 / 197,008 | 37,020 / 36,824 |
+| Check generation under the write lock before and after registration | 57/60 | −11.66% | −9.30% | −0.13% | 197,328 / 197,168 | 37,544 / 37,384 |
+| Keep both checks except saved dependencies beyond search path | 57/60 | −7.50% | −5.16% | −0.17% | 197,688 / 197,504 | 37,316 / 37,132 |
+
+Target dependency validation inside the lock. The initial probe
+asserted a constant generation and stopped when it advanced from
+3 to 4. All measured probes rebuild on a generation mismatch.
+Like [CheckCachedPlan](../backend/utils/cache/plancache.c), retain
+checks around acquisition. A durable generation alone cannot rule
+out in-place descriptor changes. Local archives
+`../pg-ha-artifacts/pg-prune-into.lX8GU4` (waits) and
+`../pg-ha-artifacts/pg-lock-profile.Mx90pZ` (profiles and probes)
+include the drivers, initial failure and raw observations.
+
 ## P08 session branch reuse
 
 Follow-up on `7d1cf206c5e` with the same four-client CPU placement
