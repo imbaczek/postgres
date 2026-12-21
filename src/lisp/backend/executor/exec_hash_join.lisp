@@ -249,6 +249,10 @@ planner-visible identity calls still need ordinary expression evaluation."
       (rotatef left right)
       (rotatef left-origins right-origins)
       (rotatef left-presence right-presence))
+    (when (eq output-row :count-only)
+      ;; Null extension passes NIL for the residual, as in ExecHashJoinImpl.
+      (return-from emit-hash-join-row
+        (when (or (null residual) (funcall residual left right)) (values 1 t))))
     (when consume-pair
       (funcall consume-pair left right)
       (return-from emit-hash-join-row (values nil t)))
@@ -699,6 +703,8 @@ key evaluation unless unmatched probe rows are required."
                                 &key consume-pair probe-key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
                                   (memory-limit (effective-query-work-memory-bytes)))
   "Own both inputs and spill files. OUTPUT-ROW is borrowed until the next pull or close.
+With :COUNT-ONLY output, RESIDUAL takes logical left and right rows and
+the iterator returns a count marker for each match or null extension.
 CONSUME-PAIR drains a pure equijoin in one pull, including null-extended rows."
   (when (and consume-pair residual) (error "Cannot bypass a hash join residual"))
   (multiple-value-bind (filter-p match-map-limit replay-limit build-limit batch-count)

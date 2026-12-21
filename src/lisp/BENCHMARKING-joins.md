@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Counting hash pairs with integer comparisons
+
+For COUNT(*) over an equijoin with a residual integer comparison
+such as `l.id < r.id`, test the columns on the two input rows after
+the equality recheck. As in [ExecHashJoinImpl](../backend/executor/nodeHashjoin.c),
+only a passing pair marks either row matched. Null extension skips
+the comparison. The count consumer needs only a marker, so it avoids
+assembling the row and presence metadata. Instrumentation, origin
+tracking and general expressions retain the ordinary row path.
+
+On CPU 9 with 64 kB work memory, two warm servers alternated in
+ABBA order against `997f9962d92`. Each arm ran ten batches of 60
+checked queries per case. Plans matched. Times are medians in ms,
+including GC. The last column compares separate frozen P05.join
+subset runs against C, starting with the Cartesian sum milestone.
+
+| Key | CPU before → after | Elapsed before → after | Allocation change | CPU wins | Median × C |
+|---|---:|---:|---:|---:|---:|
+| int4 | 49.89 → 44.34 | 65.73 → 56.90 | −0.02% | 10/10 | 2.24 → 1.748 |
+| int8 | 55.10 → 47.12 | 72.04 → 60.59 | −0.21% | 10/10 | 2.07 → 1.903 |
+
+Across the ten batches, GC CPU changed from 3.77 to 4.04 ms for
+int4 and from 3.92 to 3.64 ms for int8. Five control CPU changes
+ranged from −3.79% for full joins to +1.30% for text joins.
+
+All 15 P05.join CPU medians met 3×. Full phases fell from 15 to 13,
+pairs from 45 to 43 at 3× and from 30 to 28 at 2×. The first
+int4 residual and parameterized index samples reached 3.094× and
+3.085×. The frozen samples lack GC counters. Follow-up ABBA controls
+with 12 executions per batch measured +0.84% CPU for parameterized,
++0.49% for lateral, +0.40% for int4 scan and +2.05% for mixed scan.
+Mixed scan median allocation rose from 290,360 to 344,848 bytes.
+All 45 RSS growth pairs met 2×. Maximum absolute peak and growth
+were 164,900 and 3,268 KiB on Lisp, 28,260 and 13,484 KiB on C.
+The subset leaves the full Suite v1 score unchanged.
+
+Archive `../pg-ha-artifacts/pg-pairqual.FF3Xn3` includes the scripts,
+plans, results and test logs. Strict compilation, portal lifecycle,
+2,584 Rove tests, 1,178 legacy checks and the join differential passed.
+Full joins exercise reversed inputs and spill at 64 kB. The property
+compares count markers with ordinary rows for nullable operands,
+both build sides and all six comparison operators.
+
 ## Integer sums over Cartesian products
 
 The P05 cross join sums two integer columns over 200 × 240 pairs.

@@ -1654,6 +1654,34 @@
                  always (multiple-value-bind (sum safe) (funcall reader row rows state)
                           (and safe (eql sum (if (eq y +null+) +null+ (+ (expected a y) (expected 3 y)))))))))))
 
+(cl-spec:defproperty hash-count-matches-full-join-rows
+    ((n (range integer 5 24)) (swap (member nil t)) (reverse-p (member nil t))
+                              (op (member "<" ">" "<=" ">=" "=" "<>")) (budget (member 512 65536)))
+  (:about bind-hash-count-comparison make-hash-join-iterator)
+  (:trials (:normal 64))
+  (let* ((*query-temp-directory* (uiop:temporary-directory))
+         (a '(:col 2 :type :int2)) (b '(:col 3 :type :int8))
+         (qual (list :binop op (if reverse-p b a) (if reverse-p a b) :type :bool))
+         (test (bind-hash-count-comparison qual 2 2))
+         (left (loop for i below n collect (vector (mod i 4) (if (oddp i) i +null+))))
+         (right (loop for i from 1 to n collect (vector (if (= i 4) +null+ (- n i)) (mod i 5)))))
+    (labels ((input (rows)
+               (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+             (count-rows (markers)
+               (let ((join (make-hash-join-iterator
+                            (input (if swap right left)) (input (if swap left right))
+                            (if swap #(1) #(0)) (if swap #(0) #(1)) #(:int4)
+                            :build-left-p swap :memory-limit budget
+                            :preserve-probe-width 2 :preserve-build-width 2
+                            :output-row (when markers :count-only)
+                            :residual (if markers test (bind-integer-row-comparison qual)))))
+                 (unwind-protect
+                      (loop for (row present) = (multiple-value-list (sql-iterator-next join))
+                            while present sum (if markers row 1))
+                   (close-sql-iterator join)))))
+      (with-query-temp-files ()
+                             (and test (= (count-rows t) (count-rows nil)))))))
+
 (cl-spec:defproperty hash-pair-consumer-preserves-logical-sides
     ((n (range integer 4 25)) (swap (member nil t)) (budget (member 512 65536)))
   (:about make-hash-join-iterator)
@@ -1817,7 +1845,8 @@
       (rove:ng (safe 0)))))
 
 (rove:deftest hash-pair-consumer-drains-full-join
-    (unit-check-property 'hash-pair-consumer-preserves-logical-sides))
+    (unit-check-property 'hash-pair-consumer-preserves-logical-sides)
+  (unit-check-property 'hash-count-matches-full-join-rows))
 
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)

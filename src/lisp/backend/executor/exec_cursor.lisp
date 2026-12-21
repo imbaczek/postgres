@@ -2910,11 +2910,32 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
       (map 'vector (lambda (key)
                      (if (integerp key) key (make-simple-routine-expression-evaluator key :row))) keys)))
 
+(defun bind-hash-count-comparison (qual width right-width)
+  "Read two integer columns directly from logical hash join inputs.
+BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads."
+  (when (and (consp qual) (eq (first qual) :binop)
+             (eq (first (third qual)) :col) (eq (first (fourth qual)) :col)
+             (integer-row-comparison-p qual))
+    (let ((a (second (third qual))) (b (second (fourth qual)))
+                                    (predicate (integer-routine-comparison-predicate (second qual))))
+      (when (and predicate (integerp a) (integerp b))
+        (let ((reverse-p (> a b)))
+          (when reverse-p (rotatef a b))
+          (when (and (<= 1 a width) (< width b (1+ (+ width right-width))))
+            (let ((i (1- a)) (j (- b width 1)))
+              (lambda (left right)
+                (let ((x (aref left i)) (y (aref right j)))
+                  (and (not (eq x +null+)) (not (eq y +null+))
+                       (if reverse-p (funcall predicate y x) (funcall predicate x y))))))))))))
+
 (defun make-physical-hash-join-iterator (node relations &key consume-pair reuse-row-p count-only-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
          (qual (getf join :hash-residual (getf join :qual)))
-         (test (bind-integer-row-comparison qual))
+         (pair-test (and count-only-p (not *query-plan-instrumentation-p*)
+                         (not *datum-origin-capture*) (not *select-toast-slice-plan*)
+                         (bind-hash-count-comparison qual (getf join :left-width) (getf join :right-width))))
+         (test (unless pair-test (bind-integer-row-comparison qual)))
          (build-left-p (getf join :build-left-p))
          (probe-width (when (member (getf join :type) '(:left :full)) (getf join :right-width)))
          (build-width (when (member (getf join :type) '(:right :full)) (getf join :left-width)))
@@ -2958,21 +2979,22 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
                     :consume-pair consume-pair :probe-key probe-key :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
-                    :output-row (when (and (or reuse-row-p count-only-p) (or (null qual) test)
-                                           (not *datum-origin-capture*))
-                                  (make-array (+ (getf join :left-width) (getf join :right-width))))
+                    :output-row (if pair-test :count-only
+                                    (when (and (or reuse-row-p count-only-p) (or (null qual) test)
+                                               (not *datum-origin-capture*))
+                                      (make-array (+ (getf join :left-width) (getf join :right-width)))))
                     :estimated-build-bytes (getf join :estimated-build-bytes)
                     :estimated-build-rows (getf join :estimated-build-rows)
                     :stats (when metadata
                              (or (plan-node-metadata-hash-join-stats metadata)
                                  (setf (plan-node-metadata-hash-join-stats metadata) (make-hash-join-stats))))
-                    :residual (when qual
-                                (lambda (row)
-                                  (let ((matched (if test (funcall test row)
-                                                     (true-p (eval-expr qual row)))))
-                                    (when (and metadata (not matched))
-                                      (incf (plan-node-metadata-filtered-row-count metadata)))
-                                    matched)))))))
+                    :residual (or pair-test (when qual
+                                              (lambda (row)
+                                                (let ((matched (if test (funcall test row)
+                                                                   (true-p (eval-expr qual row)))))
+                                                  (when (and metadata (not matched))
+                                                    (incf (plan-node-metadata-filtered-row-count metadata)))
+                                                  matched))))))))
       (unless iterator
         (unwind-protect (close-sql-iterator probe)
           (close-sql-iterator build))))))

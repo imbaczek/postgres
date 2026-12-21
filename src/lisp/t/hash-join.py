@@ -543,6 +543,10 @@ def verify_adaptive_full_join(server, connection):
         for work_mem in ("4MB", "64kB"):
             connection.query(f"SET work_mem = '{work_mem}'")
             assert connection.query(query) == [expected]
+            # COUNT(*) alone can skip row construction. Rejected candidates
+            # still leave unmatched rows on both sides, including after spill.
+            count_query = query.replace(projection, "SELECT count(*) FROM ")
+            assert connection.query(count_query) == [[expected[0]]]
             node, temp = hash_join_metrics(connection, query)
             assert node["Native Hash Candidates"] >= 2000, node
             if work_mem == "64kB":

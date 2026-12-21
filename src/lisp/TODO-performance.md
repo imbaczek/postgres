@@ -751,7 +751,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] [Aggregate directly from hash join pairs](BENCHMARKING-joins.md#aggregating-hash-join-pairs-directly).
   Right, full and projected joins won 30/30 CPU comparisons. P05.join
   passed 45/45 at 3× CPU and 24/45 at 2×. Full join remains at 2.040×.
-  Check residual CPU alongside these cases in the next qualification.
+- [x] [Count hash pairs with integer comparisons](BENCHMARKING-joins.md#counting-hash-pairs-with-integer-comparisons).
+  Residual int4 and int8 CPU fell 11.13% and 14.48% in 20/20 wins.
+  Median ratios reached 1.748× and 1.903×. The P05.join subset passed
+  43/45 CPU pairs at 3× and 45/45 RSS growth pairs at 2×. Watch the
+  first residual and parameterized samples in the next qualification.
 - [x] Close the hash gaps in the [P05 paired diagnostics](BENCHMARKING-joins.md#p05-paired-hash-and-loop-diagnostics).
   [Resident fixed-width counts](BENCHMARKING-joins.md#resident-fixed-width-hash-counts)
   brought million-row probe CPU to 1.673× and 1.760×. All 27 hash
