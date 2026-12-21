@@ -1840,6 +1840,41 @@ The 15 frozen P05.join controls passed 45/45 at 3× CPU, 20/45 at 2×
 CPU and 45/45 at 2× RSS growth. Absolute peaks reached 167,304 KiB
 for Lisp and 27,868 KiB for C. This subset leaves Suite v1 unchanged.
 
+## Computed join filters
+
+Against `1923718a582`, EXPLAIN prices computed `=` and `<>` filters on
+candidate pairs. Only actual hash keys reduce the candidates. Following
+[eqjoinsel_inner and neqjoinsel](../backend/utils/adt/selfuncs.c),
+a computed input without statistics uses up to 200 distinct values.
+A direct column from an unfiltered sequential scan on the other side
+keeps its statistics, including the NULL fraction. For these inner joins,
+`<>` complements equality.
+
+On two analyzed 240-row inputs, `l.id + 1 <> r.id * 2` estimated 7,164
+rows after the hash key and 57,312 on a nested loop. With a nullable
+column in `l.k <> abs(r.id)` these became 7,173 and 57,384. All 18
+computed `<>` estimates and incremental costs matched C, including casts,
+reversed operands, AND and OR. Base costs still differed by 16 for hash
+and 429 for nested loops. Three of four computed equality estimates
+matched. For `l.k = r.k AND l.k = abs(r.id)`, C inferred a right-scan
+filter and estimated 30 rows, Lisp estimated 27, and both returned
+2,400. Actual counts agreed for all 24 cases including two plain controls.
+
+The supplemental run in `pg-derivedqual.khoMlN` alternated build order
+over four fresh server sets, timing eight COUNT queries per batch.
+All 24 computed and eight plain CPU pairs passed 3× in both builds.
+Computed pairs had a median CPU change of +0.71% and allocation change
+of 0.00%. This is an estimate correction with no measured speedup.
+All 32 candidate RSS growth pairs met 2×. Maximum absolute peak / growth
+in KiB was 160,248 / 544 before, 160,412 / 548 after and 17,984 / 3,548
+for C. Neither Lisp build recorded GC CPU in the timed batches.
+
+The frozen P05.join subset passed 15/15 CPU medians and 44/45 CPU
+pairs at 3×. The one miss was int4_full at 3.022× with a 2.702×
+median. At 2×, 26/45 CPU and 45/45 RSS growth pairs passed. Maximum
+absolute peak / growth in KiB was 166,400 / 7,032 for Lisp and
+28,200 / 13,556 for C. The full Suite v1 score is unchanged.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident

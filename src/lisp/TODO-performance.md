@@ -895,8 +895,14 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Normalize [negated join comparisons](BENCHMARKING-joins.md#negated-join-comparisons)
   before choosing paths. Six estimated row counts matched C, all 24
   supplemental CPU pairs passed 3× and all 45 P05.join controls passed.
+- [x] Estimate [computed join filters](BENCHMARKING-joins.md#computed-join-filters)
+  in P02/P06. All 18 computed `<>` row estimates and incremental costs
+  matched C across keyed and unkeyed joins.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Check computed inequality via `<>`.
+  widths. Check equivalence-derived filters such as `l.k = r.k AND
+  l.k = abs(r.id)`. C applies `r.k = abs(r.id)` to the right scan and
+  estimates 30 joined rows. Lisp applies the residual at the join and
+  estimates 27.
   Window costs still need correlated offsets,
   joint NULL densities, computed ordering keys, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

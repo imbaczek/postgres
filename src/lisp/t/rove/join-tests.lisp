@@ -1207,6 +1207,36 @@
            (null (cost (1+ right) (+ left right)))
            (null (cost 1 (1+ (+ left right))))))))
 
+(cl-spec:defproperty computed-join-comparisons-keep-column-statistics
+    ((left (range integer 1 32)) (right (range integer 1 32)) (layout (range integer 0 1)))
+  (:about join-equality-filter-estimates)
+  (:trials (:normal 32))
+  (let* ((start (if (zerop layout) 0 left))
+         (join (list :left-width left :right-width right :reordered t :right-offset start))
+         (a (list :col (if (zerop start) (+ left right) left) :type :int4))
+         (b (list :col (+ start right) :type :int4)))
+    (flet ((check (bare input offsets)
+             (let ((computed (list :binop "+" input '(:const 1 :type :int4) :type :int4)))
+               (loop for op in '("=" "<>") for expected in '(0.25d0 0.75d0)
+                     always (loop for args in (list (list bare computed) (list computed bare))
+                                  always (multiple-value-bind (fraction cost)
+                                             (join-equality-filter-estimates
+                                              join (list* :binop op args)
+                                              (lambda (pairs) (when (equal pairs (list offsets)) 0.25d0)))
+                                           (and (eql fraction expected) (= cost 2))))))))
+      (and (check a b (cons (1- (second a)) nil))
+           (check b a (cons nil (1- right)))))))
+
+(rove:deftest computed-equality-requires-separate-inputs
+    (unit-check-property 'computed-join-comparisons-keep-column-statistics)
+  (let ((a '(:col 1 :type :int4)) (b '(:col 2 :type :int4)))
+    (dolist (right (list a '(:const 1 :type :int4)
+                         (list :binop "+" a b :type :int4)
+                         '(:col 3 :type :int4)))
+      (rove:ng (join-equality-filter-estimates
+                '(:left-width 1 :right-width 1) (list :binop "<>" a right)
+                (lambda (pairs) (error "unexpected statistics request for ~a" pairs)))))))
+
 (rove:deftest join-disjunction-needs-two-estimable-branches
     (let ((join '(:left-width 1 :right-width 1))
           (comparison '(:binop "<" (:col 1) (:col 2)))

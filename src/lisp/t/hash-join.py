@@ -864,7 +864,10 @@ def verify_computed_comparisons(connection, reference, keyed):
 
     computed = ("l.id::bigint < r.id", "abs(l.id) < r.id", "l.id::bigint + 2 < abs(r.id)",
                 "gcd(l.id, 2) <= abs(r.id)", "NOT (l.id < r.id)",
-                "NOT (l.id < r.id OR l.k > r.k)", "NOT (l.id < r.id AND r.id + 1 > l.id)")
+                "NOT (l.id < r.id OR l.k > r.k)", "NOT (l.id < r.id AND r.id + 1 > l.id)",
+                "l.id + 1 <> r.id * 2", "l.id::bigint <> r.id", "gcd(l.id, 2) <> abs(r.id)",
+                "l.id + 1 <> r.k", "r.k <> l.id + 1", "l.k <> abs(r.id)", "abs(r.id) <> l.k",
+                "l.id + 1 <> r.id * 2 AND l.k < r.k", "(l.id + 1 <> r.id * 2 OR l.k < r.k)")
     for kind, base, terms in (
         ("Hash Join", keyed, ("r.id <> l.id", "l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
                                "l.id + 1 < r.id AND r.id - 2 <= l.id",
@@ -894,6 +897,17 @@ def verify_computed_comparisons(connection, reference, keyed):
                 base_difference = difference
             else:
                 assert abs(difference - base_difference) <= 0.02, (sql, actual, expected)
+
+    # C can use an expression as a merge or hash key. Compare cardinality
+    # independently of the algorithm for the equivalent equality filter.
+    for sql in (keyed + " AND l.id + 1 = r.id * 2", keyed.replace("l.k = r.k", "l.id + 1 = r.id * 2"),
+                keyed.replace("l.k = r.k", "l.k = abs(r.id)")):
+        nodes, _ = explain_plan_nodes(connection, sql)
+        actual = next(n for n in nodes if n["Node Type"] in ("Hash Join", "Nested Loop"))
+        expected = json.loads(reference.query(
+            "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
+        for field in ("Plan Rows", "Actual Rows"):
+            assert actual[field] == expected[field], (sql, field, actual, expected)
 
 
 def verify_cross_type_keys(connection, reference):

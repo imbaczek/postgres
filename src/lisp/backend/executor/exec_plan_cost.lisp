@@ -535,7 +535,7 @@ The same relabel rules that preserve datum origins elide widening checks."
 
 (defun scalar-expression-cost-units (expression &optional join)
   "Count operators and resolved calls in a window argument or join comparison.
-With JOIN, require columns from both inputs. Stored routine costs in the
+With JOIN, also return which inputs supply columns. Stored routine costs in the
 whole join qualification are charged separately by EXPLAIN-STORED-SCALAR-COST.
 Return NIL for an unknown operand or cost."
   (multiple-value-bind (start end width) (when join (join-input-slot-bounds join))
@@ -563,7 +563,7 @@ Return NIL for an unknown operand or cost."
                    ((:and :or :not :is-null :is-bool :case :simple-case) nil)
                    (otherwise t))))
         (unless (some-local-plan-expression #'unpriced-p expression)
-          (when (or (null join) (and left right)) units))))))
+          (values units (cond ((and left right) :both) (left :left) (right :right))))))))
 
 (defun window-function-cost-units (function moving-offset-p)
   "Price the window call, retained arguments and filter as in cost_windowagg.
@@ -686,7 +686,9 @@ term to be an equality before estimating matches from the key distribution."
 (defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p
                                                                       (pairs (planner-equality-key-pairs join nil)))
   "Combine key selectivities as in clauselist_selectivity without joint statistics.
-Only unfiltered base scans can use full-table distributions."
+Only unfiltered base scans can use full-table distributions. A NIL offset
+denotes a computed operand without statistics. Use the default distinct
+count for that side while retaining statistics for a bare column opposite it."
   (let* ((left-scan (and pairs (base-scan-through-filters left)))
          (right-scan (and pairs (base-scan-through-filters right)))
          (left-relation (when left-scan (nth (second left-scan) relations)))
@@ -697,9 +699,9 @@ Only unfiltered base scans can use full-table distributions."
       (let ((base (if (getf join :reordered) (getf left-relation :offset 0) 0))
             (fraction 1.0d0))
         (loop for (a . b) in pairs
-              for left-stats = (when (eq (first left) :seq-scan)
+              for left-stats = (when (and a (eq (first left) :seq-scan))
                                  (table-statistics-column left-table (- (1+ a) base)))
-              for right-stats = (when (eq (first right) :seq-scan)
+              for right-stats = (when (and b (eq (first right) :seq-scan))
                                   (table-statistics-column right-table (1+ b)))
               do (when (and require-statistics-p (not (and left-stats right-stats)))
                    (return-from explain-equality-join-selectivity nil))
@@ -714,7 +716,8 @@ Reject unknown operands and outer references to avoid guessing their slots."
   (when (and (eq (first term) :binop)
              (member (second term) '("<" "<=" ">" ">=") :test #'equal)
              (not (getf join :qual-prefix-width)))
-    (scalar-expression-cost-units term join)))
+    (multiple-value-bind (units side) (scalar-expression-cost-units term join)
+      (when (eq side :both) units))))
 
 (defun explain-join-row-estimate (join left-rows right-rows matches)
   "Apply calc_joinrel_size_estimate's preserved-side floor after all ON terms."
@@ -724,6 +727,28 @@ Reject unknown operands and outer references to avoid guessing their slots."
          (:full (max left-rows right-rows))
          (otherwise 1))
        (round matches)))
+
+(defun join-equality-filter-estimates (join term match-fraction)
+  "Price equality or its negator as a filter on candidate pairs.
+Each operand must use just one input. Only direct columns or their
+planner-visible aliases can supply statistics. Do not invent a hash key."
+  (declare (dynamic-extent match-fraction))
+  (let ((a (third term)) (b (fourth term)))
+    (when (and (not (getf join :qual-prefix-width))
+               (common-hash-join-key-type (expr-type a) (expr-type b)))
+      (multiple-value-bind (a-cost a-side) (scalar-expression-cost-units a join)
+        (multiple-value-bind (b-cost b-side) (scalar-expression-cost-units b join)
+          (when (and (member a-side '(:left :right)) (member b-side '(:left :right))
+                     (not (eq a-side b-side)))
+            (when (eq a-side :right) (rotatef a b))
+            (let* ((left (planner-column-reference a))
+                   (right (planner-column-reference b))
+                   (pair (cons (when left (1- (second left)))
+                               (when right (- (1- (second right)) (join-input-slot-bounds join)))))
+                   (fraction (funcall match-fraction (list pair))))
+              (when fraction
+                (values (if (equal (second term) "<>") (- 1.0d0 fraction) fraction)
+                        (+ 1 a-cost b-cost))))))))))
 
 (defun explain-join-qual-estimates (node relations outer-rows inner-rows)
   "Return candidate selectivity, residual selectivity and cost per candidate.
@@ -740,22 +765,16 @@ term because no other predicate bounds its candidates."
                (explain-equality-join-selectivity
                 join (third node) (fourth node) relations outer-rows inner-rows nil offsets))))
       (dolist (term terms)
-        (multiple-value-bind (fraction cost) (explain-boolean-qual-estimates term join)
-          (cond (fraction (incf units cost) (setf factor (* factor fraction)))
+        ;; Combine distinct bare keys once. Computed comparisons and
+        ;; disjunctions restrict the output only after candidate selection.
+        (let ((pair (unless keys (equality-join-key-offsets join term #'common-hash-join-key-type))))
+          (cond (pair (pushnew pair pairs :test #'equal) (incf units))
                 ((and (eq (first term) :bool) (eq (second term) t)))
-                ;; Like neqjoinsel, complement the estimate for the negator.
-                ;; This term never restricts the hash candidate set.
-                ((and (eq (first term) :binop) (equal (second term) "<>"))
-                 (let* ((pair (equality-join-key-offsets join (list* :binop "=" (cddr term))
-                                                         #'common-hash-join-key-type))
-                        (match (and pair (match-fraction (list pair)))))
-                   (cond (match (incf units) (setf factor (* factor (- 1.0d0 match))))
-                         ((not keys) (return-from explain-join-qual-estimates nil)))))
-                ((not keys)
-                 (let ((pair (equality-join-key-offsets join term #'common-hash-join-key-type)))
-                   (unless pair (return-from explain-join-qual-estimates nil))
-                   (pushnew pair pairs :test #'equal)
-                   (incf units))))))
+                (t
+                 (multiple-value-bind (fraction cost)
+                     (explain-boolean-qual-estimates term join #'match-fraction)
+                   (cond (fraction (incf units cost) (setf factor (* factor fraction)))
+                         ((not keys) (return-from explain-join-qual-estimates nil))))))))
       (let* ((fraction (match-fraction pairs))
              (calls (explain-stored-scalar-cost (list qual)))
              (cost (when calls (+ (* units 0.0025d0) calls))))
@@ -841,24 +860,28 @@ term because no other predicate bounds its candidates."
         (if cost (values rows startup (+ total (* rows cost))) rows))
       (values rows startup total)))
 
-(defun explain-boolean-qual-estimates (qual &optional join)
+(defun explain-boolean-qual-estimates (qual &optional join match-fraction)
   "Return selectivity and operator count for a fully recognized Boolean tree.
 Without JOIN only stored routines qualify. Their calls are charged separately.
+JOIN enables inequalities. MATCH-FRACTION also enables = and <> filters and
+accepts a list of normalized (left . right) slot pairs, NIL for computed inputs.
 Combine OR branches as in clauselist_selectivity_or, charging both branches
 as cost_qual_eval does even when execution can short-circuit."
   (case (first qual)
     (:func (when (getf (cdddr qual) :routine-oid) (values (/ 1.0d0 3) 0)))
     (:binop
-     (let ((units (and join (join-inequality-cost-units join qual))))
-       (when units (values (/ 1.0d0 3) units))))
+     (if (and match-fraction (member (second qual) '("=" "<>") :test #'equal))
+         (join-equality-filter-estimates join qual match-fraction)
+         (let ((units (and join (join-inequality-cost-units join qual))))
+           (when units (values (/ 1.0d0 3) units)))))
     (:not
      ;; C can push NOT into a comparison and estimate its negator instead.
      (let ((child (explain-boolean-qual-estimates (second qual))))
        (when child (values (- 1.0d0 child) 0))))
     ((:and :or)
-     (multiple-value-bind (left left-units) (explain-boolean-qual-estimates (second qual) join)
+     (multiple-value-bind (left left-units) (explain-boolean-qual-estimates (second qual) join match-fraction)
        (when left
-         (multiple-value-bind (right right-units) (explain-boolean-qual-estimates (third qual) join)
+         (multiple-value-bind (right right-units) (explain-boolean-qual-estimates (third qual) join match-fraction)
            (when right
              (values (if (eq (first qual) :and)
                          (* left right)
