@@ -1756,6 +1756,47 @@ pairs at 3×, 23/45 at 2× and 45/45 RSS growth pairs at 2×. Absolute
 peaks were 165,284 KiB on Lisp and 28,060 KiB on C. This targeted
 control run leaves the full Suite v1 score unchanged.
 
+## Integer calls in join comparisons
+
+The [computed comparison fixture](t/hash-join.py) now checks casts
+and built-in calls against PostgreSQL. With `abs(l.id) < r.id` after
+the equality, the hash join estimate fell from 7,200 to 2,400 rows.
+For the inequality alone the nested loop previously returned all
+57,600 pairs to a filter. It now estimates and emits 19,200 rows.
+Window and join estimates share the scalar cost calculation. The
+comparison must reference both inputs to use the join default.
+
+Only exact, strict, immutable integer calls use the bound evaluator.
+This also lets eligible COUNT queries reuse the resident range counter
+after a full inner replay. Parameterized operands still require replay.
+
+Archive `pg-joinquals.6Xecz9` compares `267a11c4177` with the change
+on CPU 7. Each of four rounds used fresh servers, alternating build
+order around C. Each batch repeated one COUNT eight times at 64 KiB.
+Both inputs use the fixture's 240 rows and bucket frequencies with
+keys 1, 2, NULL and one unmatched value (3 or 4). Hash cases include
+`l.k = r.k`. The table shows median paired changes and CPU ratios.
+
+| Join | Comparison | CPU change | Allocation change | Before CPU/C | After CPU/C |
+|---|---|---:|---:|---:|---:|
+| Hash | `abs(l.id) < r.id` | −67.9% | −86.2% | 6.96 | 2.23 |
+| Hash | `gcd(l.id, 2) <= abs(r.id)` | −77.0% | −89.8% | 9.30 | 2.18 |
+| Hash | `l.id::bigint + 2 < abs(r.id)` | −73.6% | −87.0% | 9.87 | 2.51 |
+| Nested loop | `abs(l.id) < r.id` | −98.0% | −97.6% | 12.91 | 0.27 |
+| Nested loop | `gcd(l.id, 2) <= abs(r.id)` | −98.6% | −98.4% | 16.13 | 0.23 |
+| Nested loop | `l.id::bigint + 2 < abs(r.id)` | −98.3% | −97.7% | 16.40 | 0.29 |
+
+CPU improved in all 24 comparisons. Pairs within 3× rose from 0 to
+21. Plain `l.id < r.id` controls won 6/8 and moved from 8 to 7 passes.
+All four misses occurred on the third hash run without recorded GC.
+All 32 growth pairs passed 2×. Maximum absolute peak / growth in KiB
+was 162,544 / 2,648 before, 160,480 / 544 after and 18,156 / 3,652 for C.
+
+Separately, all 15 frozen P05.join control medians and 44/45 pairs
+met 3× CPU. One int4 full join measured 3.013×. At 2×, CPU passed
+23/45 and RSS growth passed 45/45. Absolute peaks reached 167,132 KiB
+for Lisp and 28,056 KiB for C. The full Suite v1 score is unchanged.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident

@@ -144,7 +144,7 @@ A missing evaluator on either side declines the entire optimization."
     ((:and :or) (and (integer-row-comparison-p (second expression))
                      (integer-row-comparison-p (third expression))))
     (:binop (and (eq (expr-type expression) :bool)
-                 (simple-routine-expression-p expression t t)))))
+                 (simple-routine-expression-p expression t :native-integer-calls)))))
 
 (defun bind-integer-row-comparison (expression)
   "Bind the checked comparisons once. Preserve SQL UNKNOWN until the final test."

@@ -854,15 +854,19 @@ def verify_computed_comparisons(connection, reference, keyed):
         sql = "SELECT count(*) FROM keys_left l JOIN keys_right r ON " + term
         assert connection.query(sql) == reference.query(sql), sql
 
+    computed = ("l.id::bigint < r.id", "abs(l.id) < r.id", "l.id::bigint + 2 < abs(r.id)",
+                "gcd(l.id, 2) <= abs(r.id)")
     for kind, base, terms in (
         ("Hash Join", keyed, ("r.id <> l.id", "l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
                                "l.id + 1 < r.id AND r.id - 2 <= l.id",
                                "(l.id < r.id OR l.id > r.id + 1)",
-                               "(l.id < r.id OR (l.id >= r.id AND r.id + 2 > l.id))")),
+                               "(l.id < r.id OR (l.id >= r.id AND r.id + 2 > l.id))",
+                               "coalesce(l.id, 0) < r.id", "greatest(l.id, l.k) < r.id",
+                               "l.id::numeric < r.id::numeric")),
         ("Nested Loop", keyed.replace("l.k = r.k", "l.id < r.id"),
          ("l.id <> r.id", "l.k <> r.k", "l.id * 2 < r.id + 1", "(l.id < r.id OR r.id + 1 < l.id)")),
     ):
-        for term in (None, *terms):
+        for term in (None, *terms, *computed):
             sql = base
             if term:
                 sql = base + " AND " + term if kind == "Hash Join" else base.replace("l.id < r.id", term)

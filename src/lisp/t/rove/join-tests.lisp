@@ -183,8 +183,36 @@
                                                        values))))))
       (close-query-replay-store store))))
 
+(cl-spec:defproperty integer-call-range-counts-match-replay
+    ((key (range integer -1000000 1000000)))
+  (:about bind-range-join-count)
+  (:trials (:normal 24))
+  (let* ((values (list key key (- key) +null+ 0 -7 13))
+         (input (copy-list values))
+         (store (make-query-replay-store
+                 (make-sql-iterator (lambda () (when input (values (vector (pop input)) t))))
+                 65536 nil t))
+         (qual '(:binop "<" (:func "abs" ((:col 1 :type :int8))
+                             :type :int8 :builtin-argument-types (:int8))
+                 (:func "gcd" ((:col 2 :type :int8) (:const 21 :type :int8))
+                  :type :int8 :builtin-argument-types (:int8 :int8)) :type :bool))
+         (join (list :left-width 1 :right-width 1 :qual qual)))
+    (unwind-protect
+         (progn
+           (ensure-query-replay-row store nil)
+           (let ((probe (bind-range-join-count join store)))
+             (and probe
+                  (loop for outer in values
+                        always (= (funcall probe (vector outer))
+                                  (count-if (lambda (inner)
+                                              (and (integerp inner) (integerp outer)
+                                                   (< (abs outer) (gcd inner 21))))
+                                            values))))))
+      (close-query-replay-store store))))
+
 (rove:deftest range-count-obeys-reordered-bounds
-    (unit-check-property 'reordered-range-counts-match-replay))
+    (unit-check-property 'reordered-range-counts-match-replay)
+  (unit-check-property 'integer-call-range-counts-match-replay))
 
 (rove:deftest range-count-requires-resident-keys-and-spare-memory
     (let ((*backend* nil)

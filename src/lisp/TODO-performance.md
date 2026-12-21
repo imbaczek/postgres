@@ -889,9 +889,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   for lazy window lookups with estimable peer sizes. All 12 previously
   missing total costs matched C. All 24 P06 pairs passed 3× CPU and
   2× RSS growth. Unknown distances use C's default selectivity.
+- [x] Price P02/P06 cross-input inequalities with casts and resolved scalar
+  calls. [Integer calls in join comparisons](BENCHMARKING-joins.md#integer-calls-in-join-comparisons)
+  also reduced CPU in 24/24 comparisons. All six CPU medians met 3×.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need correlated offsets,
+  widths. Check negated comparisons and computed inequality via `<>`.
+  Window costs still need correlated offsets,
   joint NULL densities, computed ordering keys, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and

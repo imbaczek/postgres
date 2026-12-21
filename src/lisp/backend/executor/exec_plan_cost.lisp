@@ -490,7 +490,7 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
                                 (sql-stored-routine-by-oid oid)))))
     (when routine (pg-routine-effective-cost routine))))
 
-(defun window-scalar-call-cost (node)
+(defun planner-scalar-call-cost (node)
   "Use the resolved overload. C charges one operator for a MinMaxExpr."
   (let ((options (cdddr node))
         (name (second node)))
@@ -499,13 +499,13 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
           ((or (getf options :builtin-argument-types) (null (third node)))
            (native-procedure-cost (native-procedure-entry name (getf options :builtin-argument-types)))))))
 
-(defun window-conversion-cost-units (source target)
+(defun scalar-conversion-cost-units (source target)
   "Price the conversion before any target typmod is enforced.
 Follow find_coercion_pathway, preferring pg_cast to the string fallback.
 The local pg_proc subset omits type I/O routines. For the built-in scalar
 types below C charges one operator each for output and input."
-  (unless (and source target) (return-from window-conversion-cost-units nil))
-  (when (eq source target) (return-from window-conversion-cost-units 0))
+  (unless (and source target) (return-from scalar-conversion-cost-units nil))
+  (when (eq source target) (return-from scalar-conversion-cost-units 0))
   (let ((oid (or (fourth (sql-scalar-cast-function source target))
                  (loop for (nil from to function nil method) in +sql-builtin-casts+
                        when (and (eq from source) (eq to target))
@@ -519,19 +519,51 @@ types below C charges one operator each for output and input."
                      :date :time :timetz :timestamp :timestamptz :interval :json :jsonb))
            2))))
 
-(defun window-cast-cost-units (node)
+(defun scalar-cast-cost-units (node)
   "Add one built-in call when varchar or numeric must enforce a typmod.
 The same relabel rules that preserve datum origins elide widening checks."
   (let* ((input (second node))
          (source (expr-type input))
          (target (expr-type node))
          (typmod (expr-typmod node))
-         (cost (window-conversion-cost-units source target)))
+         (cost (scalar-conversion-cost-units source target)))
     (when (and cost (integerp typmod))
       (cond ((or (= typmod -1)
                  (datum-origin-coercion-compatible-p source (or (expr-typmod input) -1) target typmod))
              cost)
             ((member target '(:varchar :numeric)) (1+ cost))))))
+
+(defun scalar-expression-cost-units (expression &optional join)
+  "Count operators and resolved calls in a window argument or join comparison.
+With JOIN, require columns from both inputs. Stored routine costs in the
+whole join qualification are charged separately by EXPLAIN-STORED-SCALAR-COST.
+Return NIL for an unknown operand or cost."
+  (multiple-value-bind (start end width) (when join (join-input-slot-bounds join))
+    (let ((left nil) (right nil) (units 0))
+      ;; Two finite pg_proc costs can exceed the single-float range.
+      (labels ((charge (cost)
+                 (cond ((or (null cost) (and (floatp cost) (sb-ext:float-infinity-p cost))) t)
+                       (t (incf units (if (floatp cost) (float cost 1.0d0) cost)) nil)))
+               (unpriced-p (node walk)
+                 (case (first node)
+                   (:col
+                    (when join
+                      (let ((slot (1- (second node))))
+                        (cond ((not (<= 0 slot (1- width))) t)
+                              ((<= start slot (1- end)) (setf right t) nil)
+                              (t (setf left t) nil)))))
+                   ((:binop :unary) (charge 1))
+                   (:cast (charge (scalar-cast-cost-units node)))
+                   (:func
+                    (values (or (unless (and join (getf (cdddr node) :routine-oid))
+                                  (charge (planner-scalar-call-cost node)))
+                                (some walk (third node))) t))
+                   (:coalesce (values (some walk (second node)) t))
+                   ((:const :bool :parameter :case-test) (values nil t))
+                   ((:and :or :not :is-null :is-bool :case :simple-case) nil)
+                   (otherwise t))))
+        (unless (some-local-plan-expression #'unpriced-p expression)
+          (when (or (null join) (and left right)) units))))))
 
 (defun window-function-cost-units (function moving-offset-p)
   "Price the window call, retained arguments and filter as in cost_windowagg.
@@ -542,25 +574,14 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
                   (bind-moving-aggregate-value function)
                   (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
     (return-from window-function-cost-units nil))
-  ;; Two finite pg_proc costs can exceed the single-float range.
   (let ((units 1.0d0))
-    (labels ((charge (cost)
-               (cond ((or (null cost) (and (floatp cost) (sb-ext:float-infinity-p cost))) t)
-                     (t (incf units cost) nil)))
-             (unpriced-p (node walk)
-               (case (first node)
-                 ((:binop :unary) (charge 1))
-                 (:cast (charge (window-cast-cost-units node)))
-                 (:func
-                  (values (or (charge (window-scalar-call-cost node)) (some walk (third node))) t))
-                 (:coalesce (values (some walk (second node)) t))
-                 ((:col :const :bool :parameter :case-test) (values nil t))
-                 ((:and :or :not :is-null :is-bool :case :simple-case) nil)
-                 (otherwise t))))
-      (unless (or (some (lambda (arg) (some-local-plan-expression #'unpriced-p arg))
-                        (aggregate-window-call-arguments (getf function :kind) (getf function :input)))
-                  (some-local-plan-expression #'unpriced-p (getf function :aggregate-filter)))
-        units))))
+    (flet ((charge (expr)
+             (let ((cost (scalar-expression-cost-units expr)))
+               (unless cost (return-from window-function-cost-units nil))
+               (incf units cost))))
+      (map nil #'charge (aggregate-window-call-arguments (getf function :kind) (getf function :input)))
+      (charge (getf function :aggregate-filter)))
+    units))
 
 (defun explain-window-cost (stage rows startup total table)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
@@ -693,21 +714,7 @@ Reject unknown operands and outer references to avoid guessing their slots."
   (when (and (eq (first term) :binop)
              (member (second term) '("<" "<=" ">" ">=") :test #'equal)
              (not (getf join :qual-prefix-width)))
-    (multiple-value-bind (start end width) (join-input-slot-bounds join)
-      (let ((left nil) (right nil) (units 0))
-        (flet ((unsupported-p (node walk)
-                 (declare (ignore walk))
-                 (case (first node)
-                   (:col
-                    (let ((slot (1- (second node))))
-                      (cond ((not (<= 0 slot (1- width))) t)
-                            ((<= start slot (1- end)) (setf right t) nil)
-                            (t (setf left t) nil))))
-                   ((:binop :unary) (incf units) nil)
-                   ((:const :parameter) (values nil t))
-                   (otherwise t))))
-          (unless (some-local-plan-expression #'unsupported-p term)
-            (when (and left right) units)))))))
+    (scalar-expression-cost-units term join)))
 
 (defun explain-join-row-estimate (join left-rows right-rows matches)
   "Apply calc_joinrel_size_estimate's preserved-side floor after all ON terms."

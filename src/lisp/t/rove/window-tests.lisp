@@ -306,10 +306,10 @@
 
 (cl-spec:defproperty window-typmod-cost-follows-relabel
     ((old (range integer 1 50)) (new (range integer 1 50)) (scale (range integer -8 8)))
-  (:about window-cast-cost-units)
+  (:about scalar-cast-cost-units)
   (:trials (:normal 64))
   (flet ((cost (type source target)
-           (window-cast-cost-units
+           (scalar-cast-cost-units
             (list :cast (list :col 1 :type type :typmod source) :type type :typmod target))))
     (let ((expected (if (<= old new) 0 1))
           (source (sql-numeric-typmod old scale)))
@@ -373,9 +373,9 @@
 (rove:deftest window-operator-cost-coverage
     (unit-check-property 'window-operator-cost-scales-with-input)
   (unit-check-property 'window-typmod-cost-follows-relabel)
-  (rove:ng (window-cast-cost-units '(:cast (:col 1) :typmod -1)))
-  (rove:ok (= 2 (window-cast-cost-units '(:cast (:col 1 :type :json) :type :jsonb :typmod -1))))
-  (rove:ok (= 3 (window-cast-cost-units '(:cast (:col 1 :type :int4) :type :varchar :typmod 8))))
+  (rove:ng (scalar-cast-cost-units '(:cast (:col 1) :typmod -1)))
+  (rove:ok (= 2 (scalar-cast-cost-units '(:cast (:col 1 :type :json) :type :jsonb :typmod -1))))
+  (rove:ok (= 3 (scalar-cast-cost-units '(:cast (:col 1 :type :int4) :type :varchar :typmod 8))))
   (let ((function '(:kind :sum
                     :input (:binop "+" (:col 1) (:parameter 1 :type :int4))
                     :aggregate-filter (:binop "<" (:parameter 2 :type :int4) (:col 2)))))
