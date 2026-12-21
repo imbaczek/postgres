@@ -1119,7 +1119,9 @@ depend on the previous partition and require fresh readers."
          :resident-items-consumer (or resident-items-consumer
                                       (when sorted-index
                                         (lambda (items) (setf (car sorted-index) items))))
-         :window-p (cond (borrow-p :borrow) ((null resident-items-consumer) t)))
+         ;; A list consumer only takes ordinary resident runs.
+         ;; Packed runs still return private rows unless borrowing is explicit.
+         :window-p (if borrow-p :borrow t))
         decorated)))
 
 (defun make-window-group-reader (store)

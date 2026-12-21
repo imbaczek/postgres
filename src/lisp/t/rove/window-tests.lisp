@@ -1531,6 +1531,37 @@
                   (not (nth-value 1 (sql-iterator-next iterator))))
           (close-sql-iterator iterator))))))
 
+(rove:deftest range-peers-use-packed-sort-and-preserve-late-wide-values
+    (dolist (wide-p '(nil t))
+      (let ((*backend* nil)
+            (*datum-origin-capture* nil)
+            (*query-temp-directory* (uiop:temporary-directory))
+            (*query-work-memory-bytes* 65536)
+            (left 512))
+        (with-query-temp-files
+          (flet ((payload (i) (if (and wide-p (zerop i)) (ash 1 40) i)))
+            (let* ((input (make-sql-iterator
+                           (lambda ()
+                             (when (plusp left)
+                               (let ((i (decf left)))
+                                 (values (vector (floor i 4) (payload i)) t nil nil #(77)))))))
+                   (stage '(:order (((:col 1 :type :int4))) :frame (:range :current)
+                            :width 3 :functions ((:kind :count :slot 2 :type :int8))))
+                   (iterator (make-window-plan-iterator input stage)))
+              (unwind-protect
+                   (progn
+                     (rove:ok
+                      (loop for i below 512
+                            for group = (floor i 4)
+                            always (multiple-value-bind (row present origins toast presence) (sql-iterator-next iterator)
+                                     (declare (ignore origins toast))
+                                     (when (and (zerop i) (not wide-p))
+                                       (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))))
+                                     (and present (equalp presence #(77))
+                                          (equalp row (vector group (payload (+ (* 4 group) (- 3 (mod i 4)))) (* 4 (1+ group))))))))
+                     (rove:ok (null (nth-value 1 (sql-iterator-next iterator)))))
+                (close-sql-iterator iterator))))))))
+
 (rove:deftest window-group-transfers-private-output-once
     (unit-check-property 'window-group-preserves-ranks-and-aggregates)
   (unit-check-property 'window-singleton-promotion)

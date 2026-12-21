@@ -1233,9 +1233,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   now reuse compatible input order. CPU fell 11.73% across 64 affected
   pairs. [Single-row groups](BENCHMARKING-joins.md#p02-and-p06-single-row-window-groups)
   now skip replay storage, cutting CPU 10.49% and allocation 31% across
-  32 affected pairs. Multirow replay remains expensive on the shorter
-  prefix at 4 MiB (3.296× C). Integer frames at 64 KiB still cost 4.344×
-  even after eliminating all 1,000 replay stores.
+  32 affected pairs. [Packed group sorts](BENCHMARKING-joins.md#p02-and-p06-packed-sorts-for-window-groups)
+  eliminated three spilled runs per affected query and raised CPU passes
+  from 26 to 40 of 48. Integer frames now cost 2.621× C. Reverse order
+  and NULLS FIRST still require two sorts at 64 KiB (3.051× and 3.263×).
+  The shorter prefix at 4 MiB remains at 3.344×.
   Window costs still need correlated offsets, joint NULL densities,
   incompatible stacked sorts, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

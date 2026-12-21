@@ -894,6 +894,60 @@ planning stayed at 17.50 MB. Candidate peak and maximum growth were
 Other jobs ran on separate cores. The supplemental archive is
 `../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
 
+## P02 and P06 packed sorts for window groups
+
+The [group reader](backend/executor/exec_cursor_window.lisp) can take
+two positions in an ordinary resident list. Asking for that list used
+to disable [integer packing](#packed-integer-window-runs) for the whole
+sort. Let the sorter choose. If it returns a packed index, read private
+rows and use the existing bounded group replay. Ordinary lists still
+transfer directly. Compare PostgreSQL's separate key and tuple storage
+in [tuplesort_puttupleslot](../backend/utils/sort/tuplesortvariants.c#L747).
+
+Repeat the [single-row group comparison](#p02-and-p06-single-row-window-groups)
+against `a53e57e2b8c`. Six 64 KiB queries each went from three spilled
+runs at sort completion to none. Reverse order and NULLS FIRST now pack
+both sorts where previously they packed one. Prefix and LAG already packed. All
+eight 4 MiB cases kept ordinary resident runs. Replay counts were unchanged.
+CPU 10 alternated the stage source on the same server for eight pairs
+of five requests per cell. CPU 8 used three fresh pairs per cell per
+revision against C. Check every result and retain GC.
+
+| 64 KiB query | Paired CPU | Parent vs C | Packed vs C |
+|---|---:|---:|---:|
+| Computed peers | −29.14% | 3.573× | 2.589× |
+| Integer frames | −22.77% | 5.011× | 2.621× |
+| Partitioned rank | −28.63% | 3.092× | 2.320× |
+| Reverse order | −18.34% | 3.698× | 3.051× |
+| NULLS FIRST | −18.44% | 3.882× | 3.263× |
+| Single window | −32.42% | 5.376× | 2.532× |
+
+Integer frames and the single window each recorded GC in all three
+fresh parent samples and none of the candidate samples. These six
+queries won 45/48 paired comparisons with median CPU down 24.63%, wall time down
+9.18% and allocation down 6.40%. The other 80 rose 0.91% in CPU with
+flat allocation. The largest slowdown was computed peers at 4 MiB,
+up 10.14% with GC in two candidate samples and zero parent samples.
+Fresh medians rose from 2.217× to 2.341× there. The shorter prefix at
+4 MiB remained high at 3.309× → 3.344×.
+
+Across all 16 cells, CPU medians within 3× rose from 9 to 13. Fresh
+CPU pairs within 3× rose from 26 to 40 of 48 and those within 2× fell
+from five to four. RSS growth met 2× in all 48 on both revisions.
+Peak / growth above ready in KiB was 162,920 / 3,136 → 163,204 / 3,044
+for Lisp and 17,740 / 3,272 → 17,804 / 3,348 for C.
+
+The independent [six window controls](#streaming-forward-window-targets)
+kept 18/18 CPU pairs within 3× and 18/18 RSS growth pairs within 2×.
+CPU pairs within 2× rose from 10 to 13. The varchar LAG median rose
+from 1.980× to 2.606× while Lisp CPU fell from 1.779 to 1.746 ms.
+Peak / growth in KiB was 160,516 / 696 → 160,760 / 696 for Lisp
+and 20,444 / 6,116 → 20,384 / 5,916 for C.
+
+Local archive `../pg-ha-artifacts/pg-window-packed.ZFqyk6` contains
+`stack.py`, `meter.py`, `holdout.py`, raw samples and the summaries
+`report.txt` and `six.txt`. Suite v1 is unchanged.
+
 ## P02 and P06 single-row window groups
 
 On the [stacked window fixture](#p02-and-p06-stacked-window-ordering)
