@@ -1030,6 +1030,62 @@ The trailing text column makes UPDATE a control for the existing
 prefix path. These small samples are outside Suite v1. Scripts, raw measurements
 and reports are in `../pg-ha-artifacts/pg-delete-prefix.3ESaJ4`.
 
+### CPU inside post-delete VACUUM
+
+At `ac884ac0877`, run the existing deletion diagnostic on one Lisp
+server per group, five repetitions per case. Inside
+[`heap-vacuum-relation-locked`](backend/access/vacuum/vacuumlazy.lisp),
+sample process CPU and WAL position on entry, before index cleanup,
+before heap slot reuse, after each batch and on exit. Charge each
+stage for its own publication. Scan includes remaining work outside
+the other two stages. The table gives independent medians, including
+GC. WAL positions include segment padding.
+
+| Group and key | Scan CPU % | Index CPU % | Reuse CPU % | Index WAL KiB | Reuse WAL KiB |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 40.7 | 23.7 | 34.6 | 1770 | 3238 |
+| Bulk int8 | 38.0 | 29.6 | 32.4 | 2477 | 3238 |
+| Bulk heap varchar | 100 | 0 | 0 | 0 | 0 |
+| Shuffled int4 | 40.8 | 30.0 | 29.6 | 709 | 1297 |
+| Shuffled int8 | 38.7 | 34.6 | 26.3 | 994 | 1297 |
+| Indexed varchar | 47.3 | 8.3 | 44.6 | 231 | 5463 |
+| Single int4 | 49.0 | 26.7 | 22.8 | 89 | 169 |
+| Adjacent shuffled int8 | 47.0 | 30.8 | 22.4 | 124 | 169 |
+| Adjacent heap varchar | 100 | 0 | 0 | 0 | 0 |
+
+Separate cycle counters subtracted nested calls. WAL and I/O took
+45.1–64.4% of elapsed ticks across cases. In a further bulk and
+holdout pass, WAL writes took 9.3–12.5%, sync 0.1–0.2%, relation
+writes 4.2–7.6% and reads 3.5–9.5%. These overlap the stage CPU
+breakdown above. Neither profile measures a performance change.
+
+PostgreSQL [logs unused offsets during the second pass](../backend/access/heap/vacuumlazy.c#L2868).
+Two repetitions per case compared each source page to the unstamped
+reuse proposal. Across 3,390 proposals only 124,000 bytes changed,
+all before the end of the line pointers. In a separate pass, applying
+the [existing unused-slot actions](backend/storage/wal-page-image.lisp#L624)
+without compaction reproduced all 3,390 proposals byte for byte.
+Sort offsets first. The initial probe failed on single int4 because
+inline offsets have unspecified order and replay requires increasing
+slots. The normal path already limits direct action generation to bitmaps.
+
+The probe compared proposal bytes only. It did not check visibility
+return values or publication. A shortcut would still need to verify the
+predecessor and visibility, preserve index durability before reuse,
+and fall back after concurrent changes. Compare with the
+[earlier compact replay losses](#compact-replay-during-indexed-cleanup)
+before investing in a new publication path.
+
+Local archive `../pg-ha-artifacts/pg-cleanup-profile.xf0STN` contains
+the drivers and raw results. Run `stages.py phase*.jsonl` for CPU,
+`report.py bulk.jsonl holdout.jsonl single.jsonl adjacent.jsonl` and
+`breakdown.py io*.jsonl` for elapsed ticks, and `verify.py` and
+`verifyproof.py` for page counts. Two incomplete bulk timing runs
+skipped records with negative allocation deltas during parsing. The
+final parser accepts signed deltas and verifies that exclusive ticks
+sum to the total. The first bulk CPU run retained zero-count index
+stages for the heap case. The corrected run excludes inactive stages.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing

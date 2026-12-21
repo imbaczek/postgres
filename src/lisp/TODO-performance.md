@@ -27,8 +27,10 @@ timings separate from the 396 cleanup pairs.
 With [integer DML filtering](BENCHMARKING-diagnostics.md#filtering-integer-dml-before-allocating-candidate-rows),
 paired DELETE CPU fell 17.27% to a median 4.776× C. Combined DELETE
 and VACUUM CPU fell 7.23%. Post-delete VACUUM still missed all 96
-CPU pairs in the unchanged cleanup run. Profile page processing and
-index cleanup separately before changing either.
+CPU pairs in the unchanged cleanup run. The [stage profile](BENCHMARKING-diagnostics.md#cpu-inside-post-delete-vacuum)
+puts 22–45% of indexed cleanup CPU in heap slot reuse. Test whether
+already compacted pages can avoid a second tuple walk while retaining
+full visibility and concurrency checks. Keep unindexed heaps as controls.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
