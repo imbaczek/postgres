@@ -516,6 +516,9 @@ The timed scan still came close to the limit at 2.998× worst.
   4.508×. The four groups passed 28/38 CPU medians and 296/396
   pairs at 3×, with all growth pairs within 2×. Deletion cleanup
   still missed 93/96 CPU pairs.
+  [Compact replay](BENCHMARKING-diagnostics.md#compact-replay-during-indexed-cleanup)
+  raised indexed cleanup CPU 20.50% with deferred compaction and
+  29.24% with first-pass compaction. Keep full images by default.
   The [reproducible cleanup comparison](BENCHMARKING-diagnostics.md#p03-vacuum-cleanup-reference)
   isolates 95/104 CPU misses to deletion cleanup. The forced checkpoint
   experiment shows substantial deferred C writes. Target foreground

@@ -1187,6 +1187,46 @@ images. Bulk int4 wrote 3,965,712 additional bytes, compared with
 The discarded patch, drivers and observations are in
 `../pg-ha-artifacts/pg-prune-compact.gibHs8`. Suite v1 is unchanged.
 
+### Compact replay during indexed cleanup
+
+At `f8c8955b4f9`, compare the default with two ways to publish the
+[second heap pass](backend/access/vacuum/vacuumlazy.lisp). Both preserve
+the [PostgreSQL ordering](../backend/access/heap/vacuumlazy.c) of dead
+slots, index deletion and slot reuse. The existing compact mode defers
+compaction. The second experiment keeps first-pass compaction and
+freezing by binding `*vacuum-redo-actions*` to NIL inside the workspace.
+The [generic encoder](backend/storage/wal-page-image.lisp) then derives
+and checks the edit from the two images.
+
+Run the [bulk and holdout groups](#p03-vacuum-cleanup-reference) on
+CPUs 6 and 10. For each experiment use one Lisp server per group,
+alternating default, experiment, experiment, default three times per
+case across the whole workload. Repopulate before every sample, delete
+every tenth row, check counts after each phase and verify final frozen
+coverage. Report paired medians for deletion cleanup only, including GC.
+Write traffic uses process `wchar`, which includes WAL and relation writes.
+
+| Indexed cases | CPU wins | CPU | Elapsed | Allocation | Write traffic | Shared server peak / growth KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Compact mode | 5/30 | +20.50% | +17.86% | −4.72% | +8.27% | 329,388 / 169,376 |
+| Keep first compaction | 3/30 | +29.24% | +28.48% | −3.26% | +8.29% | 331,040 / 170,724 |
+
+Separate instrumented runs counted two compact records per bulk integer
+cleanup, one per shuffled integer and two per indexed varchar in both
+experiments. For bulk integers, preparing the reap proposal rose from
+6% to 30–31% of elapsed ticks inside locked vacuum with compact mode.
+Keeping first compaction brought that share to about 5%. Both bulk
+integers still lost all six CPU comparisons each. The unindexed varchar control emitted zero compact records.
+It won 5/6 and 6/6 CPU pairs respectively with write traffic up 5.9%
+in both runs. Its gains cannot be credited to compact replay.
+
+Keep the default. These same-server comparisons leave the paired C
+reference and Suite v1 unchanged. Drivers, measurements and profiles
+are in `../pg-ha-artifacts/pg-vacuum-anchors.7kIYsc`. The first bulk
+profile failed its accounting check when the parser skipped negative
+allocation deltas. The repeat disabled wrapper allocation sampling. Allocation in
+the table comes from the separate uninstrumented comparisons.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
