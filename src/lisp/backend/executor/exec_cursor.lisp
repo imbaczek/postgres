@@ -2901,7 +2901,7 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
       (map 'vector (lambda (key)
                      (if (integerp key) key (make-simple-routine-expression-evaluator key :row))) keys)))
 
-(defun make-physical-hash-join-iterator (node relations &key reuse-row-p count-only-p)
+(defun make-physical-hash-join-iterator (node relations &key consume-pair reuse-row-p count-only-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
          (qual (getf join :hash-residual (getf join :qual)))
@@ -2948,7 +2948,7 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
              (setf iterator
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
-                    :probe-key probe-key :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
+                    :consume-pair consume-pair :probe-key probe-key :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
                     :output-row (when (and (or reuse-row-p count-only-p) (or (null qual) test)
                                            (not *datum-origin-capture*))
                                   (make-array (+ (getf join :left-width) (getf join :right-width))))
@@ -3778,6 +3778,48 @@ COUNT(*) ignores its argument, even when every projected value is NULL."
                      input)))
       (advance-scalar-aggregate states index (svref states index)
                                 value (svref kinds index)))))
+
+(defun make-hash-pair-aggregate (child relations descriptors)
+  "Like ExecBuildAggTrans, bind plain transition arguments to input slots.
+The hash join supplies borrowed rows in logical left-to-right order.
+Keep the row-producing path for residuals, row context and EXPLAIN ANALYZE."
+  (when (and (eq (first child) :hash-join)
+             (null (getf (second child) :hash-residual t))
+             (not *query-plan-instrumentation-p*) (not *statement-statistics-store*)
+             (not *select-toast-slice-plan*) (not *datum-origin-capture*)
+             (integerp (getf (second child) :left-width))
+             (integerp (getf (second child) :right-width))
+             (every (lambda (descriptor)
+                      (or (member (getf descriptor :kind) '(:count :count-expr))
+                          (and (member (getf descriptor :kind) '(:min :max :sum :avg))
+                               (eq (first (getf descriptor :input)) :col)
+                               (member (expr-type (getf descriptor :input)) '(:int2 :int4 :int8)))))
+                    descriptors))
+    (multiple-value-bind (slots required) (plain-aggregate-slots nil descriptors)
+      (when (and slots (<= required (+ (getf (second child) :left-width) (getf (second child) :right-width))))
+        (let* ((join (second child))
+               (width (getf join :left-width))
+               (kinds (map 'simple-vector (lambda (d) (getf d :kind)) descriptors))
+               (states nil) (done nil))
+          (flet ((consume (left right)
+                   (dotimes (i (length slots))
+                     (let* ((slot (svref slots i))
+                            (value (cond ((null slot) +null+)
+                                         ((< slot width) (aref left slot))
+                                         (t (aref right (- slot width))))))
+                       (advance-scalar-aggregate states i (svref states i) value (svref kinds i))))))
+            (let ((input (make-physical-hash-join-iterator child relations :consume-pair #'consume)))
+              (make-sql-iterator
+               (lambda ()
+                 (unless done
+                   (setf done t)
+                   (with-query-temp-files ()
+                                          (setf states (make-aggregate-transition-states descriptors))
+                                          (unwind-protect
+                                               (progn (sql-iterator-next input)
+                                                      (values (aggregate-transition-results states descriptors) t))
+                                            (close-aggregate-transition-states states)))))
+               (lambda () (close-sql-iterator input))))))))))
 
 (defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p)
   "Consume the current row directly before pulling the next one.
@@ -5910,6 +5952,8 @@ the sort because sampled correlation cannot prove monotonicity."
      (or (and (null (second node)) (third node)
               (make-scalar-heap-reduction (fourth node) relations (third node)))
          (make-regex-substring-count-iterator node relations)
+         (and (null (second node)) (third node)
+              (make-hash-pair-aggregate (fourth node) relations (third node)))
          (let* ((groups (second node))
                 (child (fourth node))
                 (descriptors (aggregate-descriptors-for-admitted-input (third node) groups child relations)))

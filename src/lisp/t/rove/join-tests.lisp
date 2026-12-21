@@ -1634,6 +1634,32 @@
                                  (plan-node-metadata-actual-row-count (gethash part metadata)))))))))
         (setf (symbol-function 'make-sequential-select-scan-iterator) original))))
 
+(cl-spec:defproperty hash-pair-consumer-preserves-logical-sides
+    ((n (range integer 4 25)) (swap (member nil t)) (budget (member 512 65536)))
+  (:about make-hash-join-iterator)
+  (:trials (:normal 24))
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (pairs nil) (expected nil))
+    (flet ((input (rows)
+             (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+           (consume (left right) (push (list (aref left 1) (aref right 1)) pairs)))
+      (let ((left (input (loop for i below n collect (vector i i))))
+            (right (input (loop for i from 1 to n append (list (vector i (- i)) (vector i (+ n i)))))))
+        (push (list 0 +null+) expected)
+        (loop for i from 1 to n for lhs = (if (= i n) +null+ i)
+              do (push (list lhs (- i)) expected)
+                 (push (list lhs (+ n i)) expected))
+        (with-query-temp-files ()
+                               (let ((join (make-hash-join-iterator
+                                            (if swap right left) (if swap left right) #(0) #(0) #(:int4)
+                                            :build-left-p swap :memory-limit budget :consume-pair #'consume
+                                            :preserve-probe-width 2 :preserve-build-width 2)))
+                                 (unwind-protect
+                                      (and (not (nth-value 1 (sql-iterator-next join)))
+                                           (= (length pairs) (length expected))
+                                           (null (set-exclusive-or pairs expected :test #'equal)))
+                                   (close-sql-iterator join))))))))
+
 (cl-spec:defproperty heap-hash-probe-agrees-with-row
     ((n (range integer -32768 32767)) (offset (range integer 0 15))
                                       (type (member :int2 :int4 :int8 :uuid)))
@@ -1755,6 +1781,9 @@
       (rove:ok (plusp (hash-join-stats-spill-batches stats)))
       (rove:ok (equalp (sort seen #'< :key (lambda (row) (aref row 0)))
                        (loop for i from 1 to 40 collect (vector i i))))))
+
+(rove:deftest hash-pair-consumer-drains-full-join
+    (unit-check-property 'hash-pair-consumer-preserves-logical-sides))
 
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)

@@ -267,7 +267,7 @@ def failed_query(connection):
     return failure
 
 
-def verify_cancel_cleanup(server, query):
+def verify_cancel_cleanup(server, query, expected):
     before = spill_files(server)
     with contextlib.closing(CancelConnection(server.port)) as connection:
         connection.query("SET work_mem = '64kB'")
@@ -284,7 +284,7 @@ def verify_cancel_cleanup(server, query):
         cancel_request(connection)
         assert spill_files(server) == before
         connection.query("ROLLBACK")
-        assert connection.query(query) == [["3000"]]
+        assert connection.query(query) == [expected]
 
 
 def peak_temp_bytes(connection, query):
@@ -1027,6 +1027,8 @@ def verify_reference_keys(connection, reference):
         f"SELECT l.id, r.id {source} WHERE r.id IS NULL ORDER BY l.id, r.id",
     )
     covered = (
+        "SELECT count(l.k), sum(r.id), min(l.id), max(r.id), count(*) "
+        "FROM diff_right r FULL JOIN diff_left l ON l.k = r.k",
         "SELECT count(*), count(l.id), count(r.id) FROM diff_left l "
         "FULL JOIN diff_right r ON l.k = r.k",
         "SELECT count(*), count(l.id), count(r.id) FROM diff_left l "
@@ -1563,7 +1565,11 @@ def main(reference_bin=None):
             verify_disconnect_cleanup(server)
             verify_spill_quota_cleanup(server, connection, query, Counter({("3000",): 1}))
             verify_spill_decode_failure(server, connection, query)
-            verify_cancel_cleanup(server, query)
+            verify_cancel_cleanup(server, query, ["3000"])
+            verify_cancel_cleanup(
+                server, "SELECT count(l.id), sum(r.id) FROM hash_left l JOIN hash_right r ON l.a = r.b",
+                ["7200", str(6 * sum(range(1200)))],
+            )
             verify_left_join(connection, "4MB", False)
             verify_left_join(connection, "64kB", True)
             verify_right_and_full_joins(connection)

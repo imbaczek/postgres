@@ -2,6 +2,48 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Aggregating hash join pairs directly
+
+For plain ungrouped counts and integer transitions over an equijoin,
+bind input slots once as in PostgreSQL's `ExecBuildAggTrans`. Consume
+each pair after the key recheck and logical side selection, before
+copying a joined row or assembling presence metadata. The same join
+loop owns null extension, match tracking, interrupts and spill replay.
+Residuals, instrumentation and expressions still use row delivery.
+
+Against `c3db7ce4900`, two fresh servers shared one CPU and alternated
+in ABBA order at 64 kB. Ten pairs per case each ran 60 checked queries
+per arm. Plans matched. Times are medians in ms including GC. The
+last two columns use independent three-pair P05.join control runs.
+
+| Case | CPU before → after | Wall before → after | CPU wins | Previous × C | New × C |
+|---|---:|---:|---:|---:|---:|
+| int4_right | 54.49 → 48.32 | 68.89 → 60.13 | 10/10 | 2.203 | 1.847 |
+| int4_full | 58.33 → 51.84 | 74.15 → 66.41 | 10/10 | 2.388 | 2.040 |
+| int4_projection | 49.11 → 41.53 | 63.41 → 53.78 | 10/10 | 2.417 | 1.819 |
+
+Median allocated bytes fell 0.24–0.66%. The four unchanged paths had
+mixed CPU results. Ratios of medians changed +1.38% for int4 residual,
++1.07% for int8 residual, +3.55% for text and −2.87% for wide left.
+CPU wins were 3, 4, 4 and 7 of ten respectively. Watch the residuals
+in the next qualification. All 45 P05.join pairs passed 3× CPU, up
+from 44. At 2×, CPU passed 24 vs 21 previously and RSS growth passed
+45. These controls preceded moving key validation into the key binder
+and guarding the right width. The final build passed all 27 fixed
+P05.spill pairs at 2× CPU and RSS growth.
+
+| Maximum KiB | Lisp peak | C peak | Lisp growth | C growth |
+|---|---:|---:|---:|---:|
+| P05.join | 166200 | 28036 | 6932 | 13488 |
+| P05.spill | 247668 | 111872 | 87936 | 97156 |
+
+This subset leaves Suite v1 qualification unchanged. See
+`../pg-ha-artifacts/pg-join-count.qTBG58` for paired inputs, traces,
+controls and test logs. Strict compilation, portal lifecycle, 2,581
+Rove tests, 1,178 legacy checks and C differential tests across ten
+key types passed. The property checks duplicate matches and both
+unmatched sides under build reversal and two memory budgets.
+
 ## Sorting relative windows on scan rows
 
 On `9a2fd32e957`, four of the [twelve LEAD/LAG cases](#terminal-lead-and-lag)
