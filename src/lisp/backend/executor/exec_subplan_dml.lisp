@@ -35,6 +35,11 @@ these leaves go directly to assignment coercion with their original SQL type."
                   (:int4 '(:type :int4 :typmod -1))
                   (:int8 '(:type :int8 :typmod -1))
                   (:numeric '(:type :numeric :typmod -1)))))
+        ;; Assignment immediately replaces an unknown literal with a typed
+        ;; constant. Only view analysis needs an intermediate source mapping.
+        ((and (in-unknown-constant-p raw) (null (cddr raw))
+              (null *view-constant-sources*))
+         raw)
         (t (analyze-common-type-input raw scope t))))
 
 (defun analyze-insert-values-row (row destinations scope)

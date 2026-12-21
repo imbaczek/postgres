@@ -66,11 +66,13 @@
     (rove:ok (null (compact-partial-index-batch route (vector nil nil nil) 0 1 tids)))
     (rove:ok (equal '((4 . 2)) (compact-partial-index-batch route (vector nil #(1) nil) 0 1 tids)))))
 
-(cl-spec:defproperty signed-values-match-expression-parser
+(cl-spec:defproperty values-literals-match-expression-parser
     ((magnitude (range integer 0 4294967296)) (scale (range integer 0 999)))
   (:about parse-values-item parse-unary)
   (:trials (:normal 100))
-  (loop for spelling in (list (format nil "-~d" magnitude)
+  (loop for spelling in (list (format nil "~d" magnitude)
+                              (format nil "'~d''s'" magnitude)
+                              (format nil "-~d" magnitude)
                               (format nil "+~d.~d" magnitude scale)
                               (format nil "-~d.~de-2" magnitude scale))
         always (loop for delimiter in '("," ")")
@@ -82,7 +84,13 @@
                                  (string= (pval item) delimiter)))))
 
 (rove:deftest values-item-keeps-unary-precedence
-    (unit-check-property 'signed-values-match-expression-parser)
+    (unit-check-property 'values-literals-match-expression-parser)
+  (let* ((fields (list nil))
+         (parser (make-sql-parser :tokens (tokenize "('λ', 42, 42)") :source-fields fields))
+         (row (parse-values-row parser)))
+    (rove:ok (equal (mapcar #'cdr (car fields)) '(10 6)))
+    (rove:ok (eq (caar (car fields)) (third row)))
+    (rove:ok (eq (caadr (car fields)) (second row))))
   (let ((sql "INSERT INTO t VALUES (-2147483648,-9223372036854775808,+42,-1::int,-1.23e4)"))
     (rove:ok (equal (getf (first (parse-statements sql)) :rows)
                     '(((:const -2147483648) (:const -9223372036854775808)
@@ -104,6 +112,17 @@
                    "INSERT INTO dst WITH q AS(SELECT 1) SELECT * FROM q"
                    "INSERT INTO dst DEFAULT VALUES RETURNING *"))
       (rove:ok (eq :insert (getf (first (parse-statements sql)) :type)) sql)))
+
+(rove:deftest values-unknown-inputs-use-destination-type
+    (let* ((scope (make-select-scope))
+           (column (make-pg-column :attnum 1 :type :int8 :typmod -1))
+           (raw (getf (first (parse-statements "INSERT INTO dst VALUES ('4294967296'), (NULL)")) :rows))
+           (rows (analyze-insert-values-rows raw '(1) (vector column) scope)))
+      (loop for (input) in raw
+            for (assignment) in rows
+            for value in (list 4294967296 +null+)
+            do (rove:ok (equal (second assignment) (list :const value :type :int8 :typmod -1)))
+               (rove:ok (equal assignment (analyze-subquery-assignment (analyze-expr input scope) column))))))
 
 (rove:deftest values-integer-inputs-retain-literal-types
     (let* ((scope (make-select-scope))

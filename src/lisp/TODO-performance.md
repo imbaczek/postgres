@@ -1115,6 +1115,11 @@ reproduce and compare results.
    cut shuffled WAL from 11.22 to 8.25 GB while preserving write
    batching. Restoring images consumed most of the append savings.
    Keep full images and investigate costs outside publication.
+   [VALUES allocation](BENCHMARKING-writes.md#p08-values-allocation)
+   fell in 27/27 setup pairs. All ordered pairs passed 2× CPU.
+   Shuffled int8, UUID and text remain above 3× on the same C
+   comparisons. Avoid further parser tuning for these loads given
+   the small shuffled CPU change.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about

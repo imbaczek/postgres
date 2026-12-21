@@ -65,15 +65,20 @@
                              (token-value tok))))
              :position (1+ (token-pos tok)))))
 
+(defun punctuation-string (ch)
+  "Reuse the scanner's punctuation strings for frequent delimiter tests."
+  (or (and (characterp ch) (sql-punctuation ch)) (string ch)))
+
 (defmacro define-token-matchers (kind predicate matcher expecter value
                                  &key normalize)
   "Define PREDICATE, MATCHER, and EXPECTER for one parser token kind."
   `(progn
      (defun ,predicate (p ,value)
-       (and (eq (pkind p) ,kind)
-            ,@(when (eq kind :ident) '((not (token-quoted-p (pcur p)))))
-            (string= (pval p)
-                     ,(if normalize `(,normalize ,value) value))))
+       (let ((token (pcur p)))
+         (and (eq (token-kind token) ,kind)
+              ,@(when (eq kind :ident) '((not (token-quoted-p token))))
+              (string= (token-value token)
+                       ,(if normalize `(,normalize ,value) value)))))
      (defun ,matcher (p ,value)
        (when (,predicate p ,value)
          (pnext p)
@@ -85,7 +90,7 @@
 
 (define-token-matchers :ident kw-p match-kw expect-kw keyword)
 (define-token-matchers :punct punct-p match-punct expect-punct ch
-  :normalize string)
+  :normalize punctuation-string)
 (define-token-matchers :op op-p match-op expect-op op)
 
 (declaim (ftype function parse-apply-logical-event))
@@ -1581,6 +1586,14 @@ Unary plus retains its expression node for type resolution."
                  (concatenate 'string "-" text)))))
     (t (list :unary "-" argument))))
 
+(defun parse-constant-token (p)
+  "Consume a string or integer and retain the integer node for source tracking."
+  (let* ((token (pnext p))
+         (node (list :const (token-value token))))
+    (when (and (sql-parser-source-fields p) (eq (token-kind token) :integer))
+      (push (cons node (token-pos token)) (car (sql-parser-source-fields p))))
+    node))
+
 (defun parse-values-item (p)
   "Bypass precedence parsing only when the delimiter proves the item complete.
 A cast or subscript can bind more tightly than a leading sign."
@@ -1589,7 +1602,9 @@ A cast or subscript can bind more tightly than a leading sign."
              (and next (eq (token-kind next) :punct)
                   (member (token-value next) '("," ")") :test #'string=)))))
     (cond
-      ((and (or (member (pkind p) '(:integer :numeric :string :bit-string :parameter))
+      ((and (member (pkind p) '(:integer :string)) (ends-item-p 1))
+       (parse-constant-token p))
+      ((and (or (member (pkind p) '(:numeric :bit-string :parameter))
                 (kw-p p "null") (kw-p p "true") (kw-p p "false") (kw-p p "default"))
             (ends-item-p 1))
        (parse-primary p))
@@ -4263,14 +4278,8 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
     ((eq (pkind p) :numeric)
      (list :numeric-literal (token-value (pnext p))))
     ((eq (pkind p) :bit-string) (list :bit-literal (token-value (pnext p))))
-    ((eq (pkind p) :integer)
-     (let* ((token (pnext p))
-            (node (list :const (token-value token))))
-       (when (sql-parser-source-fields p)
-         (push (cons node (token-pos token)) (car (sql-parser-source-fields p))))
-       node))
-    ((eq (pkind p) :string)
-     (list :const (token-value (pnext p))))
+    ((member (pkind p) '(:integer :string))
+     (parse-constant-token p))
     ((match-punct p #\()
      (let ((start (1- (sql-parser-pos p))))
        (with-parens (p :opening-consumed t)

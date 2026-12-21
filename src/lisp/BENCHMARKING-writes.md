@@ -2,6 +2,63 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 VALUES allocation
+
+The nine [primary-key setup cases](t/point-setup-reference.py) insert
+quoted keys and integer payloads. On shuffled int8, instrumented INSERT
+parsing and VALUES analysis used 57 and 60 ms of 1,325 ms CPU and
+allocated 60 and 81 MB of 427 MB. The parser now reuses punctuation
+strings and constructs complete integer and string items through the
+same helper as ordinary expressions. Assignment coerces bare unknown
+literals directly when no view needs a source mapping. Casts, operators and
+subscripts still go through expression parsing.
+
+Three fresh triplets per case on CPUs 6, 8 and 10 put C between
+`b1be5c8d5e9` and the candidate, alternating order. CPU columns
+show median ratios to C. Allocation is the median paired change.
+
+| Load | Key | Parent | Candidate | Allocation |
+|---|---|---:|---:|---:|
+| Shuffled | int4 | 2.847 | 2.810 | −15.27% |
+| Shuffled | int8 | 3.171 | 3.093 | −12.00% |
+| Shuffled | UUID | 3.090 | 3.208 | −11.08% |
+| Shuffled | varchar(127) | 2.608 | 2.629 | −6.41% |
+| Shuffled | text | 3.452 | 3.311 | −5.62% |
+| Ordered | int4 | 1.468 | 1.443 | −17.50% |
+| Ordered | int8 | 1.563 | 1.518 | −14.75% |
+| Ordered | UUID | 1.561 | 1.506 | −13.56% |
+| Ordered | varchar(127) | 1.215 | 1.157 | −6.53% |
+
+Allocation fell in 27/27 pairs from 10.50 to 9.33 GB total. GC CPU
+fell from 998 to 918 ms. Ordered CPU improved in 12/12 pairs, down
+3.03% in total with elapsed down 2.59%. Shuffled CPU improved in
+11/15, down 1.36% with elapsed down 1.23%. Treat shuffled CPU as
+largely unchanged. UUID and varchar ratios rose despite small median
+paired CPU reductions. The main gain is allocation.
+
+CPU passed 19/27 at 3× against 18/27 before. All 12 ordered pairs
+passed 2× on both builds. RSS growth passed 2× in 27/27 for both.
+Maximum absolute peak and growth in KiB were 231,960 and 71,912
+before, 220,916 and 60,788 after, 70,584 and 55,880 for C.
+
+The 19 frozen P08 point-read jobs passed 37/38 CPU medians,
+34/38 full phases and 109/114 pairs at 3×. At 2×, CPU passed
+76/114 pairs and RSS growth passed 114/114. The int8 depth-32 hit
+median was 3.023×. Separate parent/candidate/candidate/parent
+controls on all five pipeline types showed 37/60 paired CPU wins
+and a median change of −3.29%. Int8 split 6/12 at +0.70%.
+There is no clear pipeline regression. One unit process briefly
+shared CPU 4 during the subset run. Controls ran separately.
+
+Archive `pg-values.bJRFUG` retains the initial records. During
+concurrent compilation the candidate started at 188,996–297,508
+KiB in five setup observations, and one shard failed on its second
+triplet. We repeated that shard and the four affected int4 triplets
+on warm caches. Final Lisp ready RSS ranged from 159,500 to 160,184
+KiB. A separate DML run passed restart checks after the concurrent
+run timed out waiting for the server. These supplemental measurements
+and read controls leave the Suite v1 scoreboard unchanged.
+
 ## P05 heap projection setup
 
 The [fixed-width join](t/hash-join-fixed-width.py) loads one million
