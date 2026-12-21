@@ -125,7 +125,10 @@ The timed scan still came close to the limit at 2.998× worst.
   48/48 times with 25 pairs within 3×. [Typed floating sums](BENCHMARKING-diagnostics.md#p02-typed-floating-sums)
   then cut dual SUM CPU 52% and allocation 90%. All 64 paired CPU
   ratios passed 3×, including both separate widths and reordered counts.
-  The integer prefix holdout still missed 14/48 CPU pairs at 3×.
+  [Direct integer transitions](BENCHMARKING-diagnostics.md#p02-direct-integer-transitions)
+  brought the prefix holdout to 48/48 at 3× CPU. The wider holdout
+  passed 45/48, with two mixed SUM misses and one count miss.
+  All six medians passed 3×. All 96 RSS growth pairs passed 2×.
   Warm compiled files after formatting before starting independent
   RSS measurements.
   Track missing UUID MIN/MAX support separately from UUID COUNT.

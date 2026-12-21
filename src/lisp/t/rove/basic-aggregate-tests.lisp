@@ -1595,7 +1595,7 @@
          (width (if (logbitp 2 mask) 1 3))
          (tuple (form-heap-tuple (subseq row 0 width) (subseq columns 0 width) 1 0 0 0 1))
          (decoded (deform-heap-tuple tuple columns)))
-    (multiple-value-bind (reader fallback slots) (make-fixed-aggregate-reader columns inputs)
+    (multiple-value-bind (reader fallback slots) (multiple-value-call #'make-fixed-aggregate-reader columns (fixed-aggregate-layout columns inputs t))
       (multiple-value-bind (values handled)
           (funcall reader tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))
         (unless handled (setf values (funcall fallback tuple 0 (length tuple))))
@@ -1611,7 +1611,7 @@
                      (:kind :max :input (:col 3 :type :float8))
                      (:kind :max :input (:col 2 :type :float8) :aggregate-filter (:const t))
                      (:kind :max :input (:const 2 :type :int2))))
-      (rove:ng (make-fixed-aggregate-reader columns (list first other))))))
+      (rove:ng (fixed-aggregate-layout columns (list first other) t)))))
 
 (cl-spec:defproperty float-sum-retains-input-precision
     ((n (range integer -500 500)) (power (range integer -50 50)))
@@ -1628,6 +1628,56 @@
               (funcall step tuple (vector +null+))
               (setf expected (sum-aggregate-transition expected value type))))
           (= (sql-float-bits expected type) (sql-float-bits (funcall step nil nil) type)))))
+
+(cl-spec:defproperty bound-integers-match-scalar-transitions
+    ((n (range integer -32768 32767)) (mask (range integer 0 7)))
+  (:about bind-fixed-scan-step)
+  (:trials (:normal 64))
+  (let* ((columns (vector (make-pg-column :type :int2)
+                          (make-pg-column :type :int4)
+                          (make-pg-column :type :int8 :missing-value -17)))
+         (inputs '((:kind :max :type :int8 :input (:col 3 :type :int8))
+                   (:kind :sum :type :int8 :input (:col 1 :type :int2))
+                   (:kind :count-expr :type :int8 :input (:col 2 :type :int4))
+                   (:kind :min :type :int8 :input (:col 3 :type :int8))
+                   (:kind :sum :type :int8 :input (:col 2 :type :int4))
+                   (:kind :count :type :int8)))
+         (kinds (map 'simple-vector (lambda (d) (getf d :kind)) inputs))
+         (states (make-aggregate-transition-states inputs)))
+    (multiple-value-bind (layout slots) (fixed-aggregate-layout columns inputs t)
+      (let ((steps (map 'vector (lambda (d slot) (bind-fixed-scan-step d slot layout)) inputs slots))
+            (fallback (aggregate-prefix-fallback columns (make-array 3) layout)))
+        (unwind-protect
+             (flet ((matches ()
+                      (equalp (aggregate-transition-results states inputs nil)
+                              (map 'vector (lambda (step) (funcall step nil nil)) steps))))
+               (and (matches)
+                    (loop for row in (list (vector +null+ +null+ +null+)
+                                           (vector n (* n 65536) (ash n 48))
+                                           (vector 1 2)
+                                           (vector (if (logbitp 0 mask) +null+ -1)
+                                                   (if (logbitp 1 mask) +null+ -2)
+                                                   (if (logbitp 2 mask) +null+ 9223372036854775807)))
+                          for tuple = (form-heap-tuple row (subseq columns 0 (length row)) 1 0 0 0 1)
+                          for input = (if (and (= 3 (length row)) (not (find +null+ row))) 0
+                                          (funcall fallback tuple 0 (length tuple)))
+                          do (step-scan-aggregate-states states kinds (deform-heap-tuple tuple columns) slots)
+                             (loop for step across steps do (funcall step tuple input))
+                          always (matches))))
+          (close-aggregate-transition-states states))))))
+
+(rove:deftest bound-integer-scan-transitions
+    (unit-check-property 'bound-integers-match-scalar-transitions)
+  ;; bigint SUM must retain its numeric transition, even beside integer counts.
+  (let* ((columns (vector (make-pg-column :type :int8) (make-pg-column :type :int2)))
+         (inputs '((:kind :sum :type :numeric :input (:col 1 :type :int8))
+                   (:kind :count-expr :type :int8 :input (:col 2 :type :int2)))))
+    (multiple-value-bind (layout slots) (fixed-aggregate-layout columns inputs t)
+      (rove:ng (make-bound-aggregate-reduction nil nil columns inputs layout slots))))
+  (dolist (delta '(-1 1))
+    (let ((limit (if (plusp delta) 9223372036854775807 -9223372036854775808)))
+      (rove:ok (equal "22003" (handler-case (sum-small-integer-transition limit delta)
+                                (pg-error (e) (pg-error-sqlstate e))))))))
 
 (rove:deftest float-sums-preserve-order-and-modes
     (unit-check-property 'float-sum-retains-input-precision)
@@ -1646,7 +1696,8 @@
                   (page-add-item page (form-heap-tuple row (subseq columns 0 (length row)) +frozen-xid+ 0 0 0 0)))
                 (scan ()
                   (buf-write 7301 0 page)
-                  (let ((iterator (make-float-sum-reduction table snapshot columns descriptors))
+                  (let ((iterator (multiple-value-call #'make-bound-aggregate-reduction table snapshot columns descriptors
+                                    (fixed-aggregate-layout columns descriptors)))
                         (before (sb-vm:floating-point-modes)))
                     (unwind-protect
                          (prog1 (handler-case (sql-iterator-next iterator)

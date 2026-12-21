@@ -5444,14 +5444,50 @@ The page loop masks traps. A NIL page requests the result."
       (:float4 (bind single-float heap-read-float4 slot offset))
       (:float8 (bind double-float heap-read-float8 slot offset)))))
 
-(defun bind-float-scan-step (descriptor slot layout)
+(defun bind-integer-sum (slot field)
+  "Use the same checked int2_sum/int4_sum transition on both tuple layouts."
+  (let ((total +null+) (reader (cdr field)) (offset (car field)))
+    (lambda (page input)
+      (if page
+          (setf total (sum-small-integer-transition
+                       total (if (vectorp input) (svref input slot)
+                                 (funcall reader page (+ input offset)))))
+          total))))
+
+(defun bind-integer-extreme (kind type slot field)
+  "Keep extrema in a signed word. Calling the generic field reader for
+each MIN and MAX would box the same wide bigint twice per tuple."
+  (let ((best (make-array 1 :element-type '(signed-byte 64)))
+        (seen nil)
+        (offset (car field))
+        (reader (cdr field)))
+    (lambda (page input)
+      (cond ((null page) (if seen (aref best 0) +null+))
+            ((and (vectorp input) (eq (svref input slot) +null+)) nil)
+            (t
+             (let ((value (the (signed-byte 64)
+                               (cond ((vectorp input) (svref input slot))
+                                     ((eq type :int8) (heap-read-int8 page (+ input offset)))
+                                     (t (funcall reader page (+ input offset)))))))
+               (when (or (not seen)
+                         (if (eq kind :min) (< value (aref best 0)) (> value (aref best 0))))
+                 (setf (aref best 0) value seen t)))
+             nil)))))
+
+(defun bind-fixed-scan-step (descriptor slot layout)
   "Bind one transition to a canonical tuple offset or a borrowed fallback row."
   (case (getf descriptor :kind)
-    (:sum
-     (let ((type (getf descriptor :type)))
-       (when (and (member type '(:float4 :float8))
-                  (eq type (expr-type (getf descriptor :input))))
-         (bind-float-sum type slot (car (svref (cdr layout) slot))))))
+    ((:sum :min :max)
+     (let ((type (getf descriptor :type))
+           (kind (getf descriptor :kind))
+           (input (expr-type (getf descriptor :input)))
+           (field (svref (cdr layout) slot)))
+       (cond ((and (eq kind :sum) (member type '(:float4 :float8)) (eq type input))
+              (bind-float-sum type slot (car field)))
+             ((and (eq kind :sum) (eq type :int8) (member input '(:int2 :int4)))
+              (bind-integer-sum slot field))
+             ((and (member kind '(:min :max)) (eq type input) (member type '(:int2 :int4 :int8)))
+              (bind-integer-extreme kind type slot field)))))
     ((:count :count-expr)
      (let ((count 0))
        (lambda (page input)
@@ -5460,7 +5496,7 @@ The page loop masks traps. A NIL page requests the result."
                (incf count))
              count))))))
 
-(defun reduce-float-sums (table snapshot columns layout steps)
+(defun reduce-fixed-scan-steps (table snapshot columns layout steps)
   "Read canonical fields directly into typed totals. Mask traps once per
 page, restoring modes before unpinning the page even on SQL overflow."
   (let* ((natts (length columns))
@@ -5482,37 +5518,31 @@ page, restoring modes before unpinning the page even on SQL overflow."
       (map-heap-scan-pages table #'visit))
     (map 'vector (lambda (step) (funcall step nil nil)) steps)))
 
-(defun make-float-sum-reduction (table snapshot columns descriptors)
-  "Bind unfiltered floating sums and counts in descriptor order. Other
-transitions can observe floating point modes and use the ordinary reducer."
-  (when (some (lambda (d) (and (eq (getf d :kind) :sum)
-                               (member (getf d :type) '(:float4 :float8)))) descriptors)
-    (multiple-value-bind (layout slots) (fixed-aggregate-layout columns descriptors)
-      (when layout
-        (let ((steps (map 'simple-vector
-                          (lambda (descriptor slot)
-                            (bind-float-scan-step descriptor slot layout))
-                          descriptors slots)))
-          (when (every #'identity steps)
-            (make-sql-iterator
-             (lambda ()
-               (when steps
-                 (values (reduce-float-sums table snapshot columns layout (shiftf steps nil)) t))))))))))
+(defun make-bound-aggregate-reduction (table snapshot columns descriptors layout slots)
+  "Bind direct fixed-width transitions in descriptor order. Unless all
+can consume a field directly, use the shared prefix for the entire row."
+  (let ((steps (map 'simple-vector
+                    (lambda (descriptor slot)
+                      (bind-fixed-scan-step descriptor slot layout))
+                    descriptors slots)))
+    (when (every #'identity steps)
+      (make-sql-iterator
+       (lambda ()
+         (when steps
+           (values (reduce-fixed-scan-steps table snapshot columns layout (shiftf steps nil)) t)))))))
 
-(defun make-fixed-aggregate-reader (columns descriptors)
+(defun make-fixed-aggregate-reader (columns layout slots)
   "Bind arguments from multiple columns once, as in ExecBuildAggTrans.
 Borrow one fixed prefix until the transitions finish. NULL-bearing and older
 tuples use the ordinary decoder through the same last required column."
-  (multiple-value-bind (layout slots) (fixed-aggregate-layout columns descriptors t)
-    (when layout
-      (let* ((row (make-array (length columns)))
-             (read-prefix (make-scan-slot-reader columns row nil nil layout)))
-        (values
-         (lambda (page start limit infomask)
-           (when (funcall read-prefix page start limit infomask)
-             (values row t)))
-         (aggregate-prefix-fallback columns row layout)
-         slots)))))
+  (let* ((row (make-array (length columns)))
+         (read-prefix (make-scan-slot-reader columns row nil nil layout)))
+    (values
+     (lambda (page start limit infomask)
+       (when (funcall read-prefix page start limit infomask)
+         (values row t)))
+     (aggregate-prefix-fallback columns row layout)
+     slots)))
 
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
   "Consume an admitted sequential scan directly. With no descriptors the
@@ -5535,22 +5565,31 @@ caller accepts a single COUNT(*) marker, including through identity views."
         (when (and table
                    (not (getf relation :row-source)) (not (getf relation :virtual-p))
                    (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
-          (unless (or filtered metadata)
-            (let ((iterator (make-float-sum-reduction table snapshot columns descriptors)))
-              (when iterator (return-from make-scalar-heap-reduction iterator))))
-          (multiple-value-bind (reader fallback slots)
-              (cond ((or (null descriptors)
-                         (and slot (< -1 slot (length columns))
-                              (eq (expr-type column) (pg-column-type (aref columns slot)))))
-                     (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
-                    ((not filtered) (make-fixed-aggregate-reader columns descriptors)))
-            (when reader
-              (make-sql-iterator
-               (lambda ()
-                 (when reader
-                   ;; A suspended portal need not retain the last deformed row.
-                   (values (reduce-scalar-heap table snapshot (shiftf reader nil)
-                                               (shiftf fallback nil) descriptors metadata slots) t)))))))))))
+          ;; Shared integer columns already have a scalar reader. A shared
+          ;; floating SUM still benefits from an unboxed total.
+          (let ((floating (and (not metadata)
+                               (some (lambda (d) (and (eq (getf d :kind) :sum)
+                                                      (member (getf d :type) '(:float4 :float8))))
+                                     descriptors))))
+            (multiple-value-bind (layout arguments)
+                (when (and (not filtered) (or (not slot) floating))
+                  (fixed-aggregate-layout columns descriptors (not floating)))
+              (when (and layout (not metadata))
+                (let ((iterator (make-bound-aggregate-reduction table snapshot columns descriptors layout arguments)))
+                  (when iterator (return-from make-scalar-heap-reduction iterator))))
+              (multiple-value-bind (reader fallback slots)
+                  (cond ((or (null descriptors)
+                             (and slot (< -1 slot (length columns))
+                                  (eq (expr-type column) (pg-column-type (aref columns slot)))))
+                         (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
+                        (layout (make-fixed-aggregate-reader columns layout arguments)))
+                (when reader
+                  (make-sql-iterator
+                   (lambda ()
+                     (when reader
+                       ;; A suspended portal need not retain the last deformed row.
+                       (values (reduce-scalar-heap table snapshot (shiftf reader nil)
+                                                   (shiftf fallback nil) descriptors metadata slots) t)))))))))))))
 
 (defun sort-merge-keys (keys uuid-p)
   "Verify monotonicity on the full input before skipping the general sort.

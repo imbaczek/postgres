@@ -2,6 +2,55 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 direct integer transitions
+
+Bind integer SUM, MIN, MAX and counts to fixed field offsets. The
+executor checks the layout once and shares it with the generic reader
+if any transition declines. Canonical counts skip value loads. Short
+and NULL-bearing tuples use the existing prefix decoder. SUM follows
+PostgreSQL's `int2_sum` and `int4_sum` checked bigint transition.
+Bigint SUM retains the numeric accumulator.
+
+Archive `pg-int-reduce.OS7TBd` compares separate parent and revised
+servers against C. Each row has 16 matched batches of 16 queries over
+8,192 rows. The prefix queries have staggered NULLs and trailing text.
+The wide holdout uses bigint near both limits, int4, int2 and float8.
+CPU/C medians and paired deltas are independent.
+
+| Query | Median CPU/C before → after | Paired CPU | Allocation | Within 3× |
+|---|---|---|---|---|
+| Prefix sums and COUNT(*) | 2.49 → 2.20 | −11.00% | −0.05% | 11 → 16 |
+| Prefix extrema and counts | 2.30 → 1.84 | −17.54% | +0.01% | 13 → 16 |
+| Prefix column counts | 2.49 → 1.71 | −32.77% | 0.00% | 15 → 16 |
+| Wide mixed sums and count | 3.18 → 2.27 | −22.41% | −86.71% | 7 → 14 |
+| Wide extrema and count | 2.77 → 1.99 | −28.30% | −70.20% | 11 → 16 |
+| Wide counts | 2.62 → 1.93 | −22.15% | −81.15% | 13 → 15 |
+
+The intermediate build boxed the same bigint for both MIN and MAX,
+raising allocation 70.66%. Direct signed loads and a signed 64-bit
+accumulator reduced the final wide extrema batch from 2,620,608 to
+780,928 bytes. Across all six queries 87/96 CPU pairs improved, with
+median savings of 23.53% CPU and 17.41% elapsed. Passes rose from
+70 to 93 at 3× CPU and from 11 to 51 at 2×. Both builds passed 96/96
+at 2× RSS growth. Maximum growth was 2,480/3,088/4,160 KiB and
+absolute peaks were 163,276/163,488/18,564 KiB (parent/revised/C).
+
+The five existing control groups moved from 174 to 172/188 at 3×
+CPU and 29 to 35 at 2×. Both passed 188/188 at 2× RSS growth.
+The six timed integer plans matched. Timed integer CPU fell 2.48%
+in separate servers and rose 0.93% switching reducers in one server.
+The same in-process check measured −1.47% for floating queries and
+−2.46% for varying-scale numeric queries. The previous 64 floating
+SUM pairs moved from 63 to 62 at 3× and 35 to 40 at 2× CPU.
+
+Fresh P01–P05 controls passed 83/83 CPU medians and 242/249 pairs
+at 3×, with 132 pairs at 2×. P01 missed once each on aggregate and
+indexed insert. P04 missed once at each sequential expression lookup
+selectivity. P05 missed once each on text and parameterized index joins.
+All 249 RSS growth pairs passed 2×. Maximum growth was 11,872/17,088
+KiB and absolute peaks were 172,072/31,516 KiB (Lisp/C). These are
+supplemental diagnostics. The frozen Suite v1 scoreboard is unchanged.
+
 ## P02 typed floating sums
 
 PostgreSQL uses `float4pl` and `float8pl` for SUM. Read canonical
