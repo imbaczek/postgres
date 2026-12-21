@@ -28,6 +28,10 @@ pairs. P05 gained six. All 121 supplemental CPU medians met 3×.
 - [ ] Check pipeline misses on int4 and UUID with tracking enabled
   and watch untracked UUID CPU and peak growth at the next qualification.
   The untracked four-server comparison split 12/24 CPU wins.
+- [x] Drain [compact hash buckets in aggregates](BENCHMARKING-joins.md#consuming-compact-hash-buckets-in-aggregates).
+  Projection, right and full joins won 85/90 three-query CPU pairs
+  and 27/30 long pairs. All 15 P05.join medians passed 3×. Watch the
+  right join at qualification after a slower fresh median of 2.512×.
 
 The [indexed read, join and window qualification](BENCHMARKING.md#suite-v1-after-indexed-reads-joins-and-windows)
 at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases

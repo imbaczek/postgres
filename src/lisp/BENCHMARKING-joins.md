@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Consuming compact hash buckets in aggregates
+
+Plain equijoin aggregates can consume every match for a probe row
+before the next iterator pull. With a resident compact build, walk
+the bucket directly and skip reconstructing a resumable entry for
+each pair. As in [ExecScanHashBucket](../backend/executor/nodeHash.c),
+check key equality after comparing hashes. Poll for interrupts and
+mark preserved build rows only on matches. Spilled, instrumented and
+residual joins retain the single-entry path.
+
+Against `84665163240`, two warm servers alternated in ABBA order with
+64 kB work memory. Plans and results matched. CPU 9 ran ten pairs of
+60 queries each. CPU 8 separately ran 30 pairs of three queries, the
+batch size used by these [P05 cases](t/hash-join-holdout.py). Times
+are median server CPU in ms including GC.
+
+| Case | 60 queries | Wins | 3 queries | Wins | Fresh median × C |
+|---|---:|---:|---:|---:|---:|
+| Integer projection | 41.69 → 37.83 | 10/10 | 2.36 → 2.15 | 29/30 | 1.893 → 1.808 |
+| Right join | 47.99 → 45.26 | 9/10 | 2.71 → 2.47 | 27/30 | 1.750 → 2.512 |
+| Full join | 49.23 → 48.20 | 8/10 | 2.76 → 2.50 | 29/30 | 1.949 → 1.831 |
+
+Across the 30 long pairs, median CPU fell 7.47%, elapsed time fell
+4.14% and allocation rose 0.47%. GC CPU totaled about 9.4 ms per
+arm. Median CPU in the four controls (int4 and int8 residuals, text
+and wide left joins) fell 0.65–2.09%.
+
+Fresh P05.join subsets on CPUs 6, 8, 10 and 12 kept 15/15 CPU
+medians within 3× C. CPU pairs at 3× moved from 45 to 44 of 45 and
+at 2× from 32 to 31. The last projection pair took 3.626 / 1.066 ms
+(Lisp / C). The fresh right join slowed from 2.791 to 3.564 ms on
+Lisp despite the paired gains. All 45 growth pairs stayed within 2×.
+Maximum growth went from 3,136 / 13,300 to 3,676 / 13,404 KiB and
+absolute peaks from 164,336 / 27,824 to 166,524 / 28,196 KiB.
+These subset runs leave the Suite v1 qualification unchanged.
+
+The [collision test and full-join property](t/rove/join-tests.lisp)
+cover unequal keys with identical hashes, duplicate matches, both
+build orientations and spill. Strict compilation, 2,586 Rove tests,
+1,178 legacy checks, portal snapshots and the join differential
+against C passed. Archive `../pg-ha-artifacts/pg-bucket.aYWkrc`
+includes the initial prototype separately.
+
 ## Counting hash pairs with integer comparisons
 
 For COUNT(*) over an equijoin with a residual integer comparison

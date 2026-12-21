@@ -381,6 +381,25 @@ Reconstruct both at the boundary where normal join processing needs them."
           until (zerop index)
           when (= hash (aref hashes index)) return index)))
 
+(defun consume-compact-hash-chain (table first probe key-test build-left-p preserve-build-p consume)
+  "Drain one resident bucket for a pure equijoin aggregate. Unlike a
+row-producing join, this needs no resumable entry between matches.
+As in ExecScanHashBucket, equal hashes still require key comparison."
+  (let ((hash (aref (compact-hash-build-hashes table) first))
+        (matched nil))
+    (loop for index = first then (compact-hash-chain table hash index)
+          while index
+          do (check-for-interrupts)
+             (let ((build (compact-hash-values table index)))
+               (when (funcall key-test probe build)
+                 (if build-left-p
+                     (funcall consume build probe)
+                     (funcall consume probe build))
+                 (when preserve-build-p
+                   (setf (sbit (compact-hash-build-matched table) index) 1))
+                 (setf matched t))))
+    matched))
+
 (defun compact-hash-entry (table index)
   (let ((entry (compact-hash-build-entry table)))
     (setf (hash-join-row-values entry) (compact-hash-values table index)
@@ -667,6 +686,23 @@ Reconstruct both at the boundary where normal join processing needs them."
                     (compact-hash-chain table (aref (compact-hash-build-hashes table) cursor) cursor))))
       (values (car cursor) (cdr cursor))))
 
+(declaim (inline probe-hash-join-chain))
+
+(defun probe-hash-join-chain (table cursor row origins presence key-test residual
+                              build-left-p null-probe stats presence-cache output-row consume-pair)
+  "Return the next cursor and this step's output. A pure aggregate can
+consume a complete compact bucket without suspending between matches."
+  (when (and consume-pair (not stats) (compact-hash-build-p table))
+    (return-from probe-hash-join-chain
+      (values nil nil (consume-compact-hash-chain table cursor row key-test build-left-p null-probe consume-pair))))
+  (multiple-value-bind (entry rest) (next-hash-join-entry table cursor nil)
+    (multiple-value-bind (joined present joined-origins toast joined-presence)
+        (probe-hash-join-entry row origins presence entry key-test residual build-left-p
+                               null-probe stats presence-cache output-row consume-pair)
+      (when (and present null-probe (compact-hash-build-p table))
+        (setf (sbit (compact-hash-build-matched table) cursor) 1))
+      (values rest joined present joined-origins toast joined-presence))))
+
 (defstruct hash-probe-key
   "Shared by the probe scan and its parent. A resident build can reject
 misses before the scan decodes a row. A hit transfers its bucket cursor
@@ -706,7 +742,8 @@ key evaluation unless unmatched probe rows are required."
 With :COUNT-ONLY output, RESIDUAL takes logical left and right rows and
 the iterator returns a count marker for each match or null extension.
 CONSUME-PAIR drains a pure equijoin in one pull, including null-extended rows."
-  (when (and consume-pair residual) (error "Cannot bypass a hash join residual"))
+  (when (and consume-pair (or residual (eq output-row :count-only)))
+    (error "Hash pair consumption requires a pure equijoin without count markers"))
   (multiple-value-bind (filter-p match-map-limit replay-limit build-limit batch-count)
       (hash-join-build-limits memory-limit estimated-build-bytes preserve-probe-width)
     (let ((key-test (bind-hash-join-key-test probe-slots build-slots types))
@@ -793,18 +830,15 @@ CONSUME-PAIR drains a pure equijoin in one pull, including null-extended rows."
                                 (advance-hash-join-replay replay))))
                          (:probe
                           (cond (chain
-                                 (multiple-value-bind (entry rest) (next-hash-join-entry buckets chain nil)
-                                   (multiple-value-bind (row present origins toast presence)
-                                       (probe-hash-join-entry probe-row probe-origins probe-presence entry
-                                                              key-test residual build-left-p
-                                                              null-probe stats presence-cache output-row consume-pair)
-                                     (when (and present null-probe (compact-hash-build-p buckets))
-                                       (setf (sbit (compact-hash-build-matched buckets) chain) 1))
-                                     (setf chain rest)
-                                     (when present
-                                       (when (and match-map (not matched-p)) (query-match-map-mark match-map probe-index))
-                                       (setf matched-p t)
-                                       (unless consume-pair (return (values row t origins toast presence)))))))
+                                 (multiple-value-bind (rest row present origins toast presence)
+                                     (probe-hash-join-chain buckets chain probe-row probe-origins probe-presence
+                                                            key-test residual build-left-p null-probe stats
+                                                            presence-cache output-row consume-pair)
+                                   (setf chain rest)
+                                   (when present
+                                     (when (and match-map (not matched-p)) (query-match-map-mark match-map probe-index))
+                                     (setf matched-p t)
+                                     (unless consume-pair (return (values row t origins toast presence))))))
                                 ((and null-build (or (not replay) single-block-batch-p) probe-row (not matched-p))
                                  (setf matched-p t)
                                  (unmatched probe-row probe-origins probe-presence null-build))

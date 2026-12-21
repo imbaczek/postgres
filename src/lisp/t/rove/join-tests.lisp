@@ -1683,9 +1683,9 @@
                              (and test (= (count-rows t) (count-rows nil)))))))
 
 (cl-spec:defproperty hash-pair-consumer-preserves-logical-sides
-    ((n (range integer 4 25)) (swap (member nil t)) (budget (member 512 65536)))
+    ((n (range integer 4 25)) (swap (member nil t)) (budget (member 512 65536)) (estimate (member nil 2048)))
   (:about make-hash-join-iterator)
-  (:trials (:normal 24))
+  (:trials (:normal 48))
   (let ((*query-temp-directory* (uiop:temporary-directory))
         (pairs nil) (expected nil))
     (flet ((input (rows)
@@ -1700,7 +1700,7 @@
         (with-query-temp-files ()
                                (let ((join (make-hash-join-iterator
                                             (if swap right left) (if swap left right) #(0) #(0) #(:int4)
-                                            :build-left-p swap :memory-limit budget :consume-pair #'consume
+                                            :build-left-p swap :memory-limit budget :estimated-build-rows estimate :consume-pair #'consume
                                             :preserve-probe-width 2 :preserve-build-width 2)))
                                  (unwind-protect
                                       (and (not (nth-value 1 (sql-iterator-next join)))
@@ -1843,6 +1843,20 @@
       ;; The first transition overflows even though the second cancels it.
       (setf (sum-transition-value state) +int8-max+)
       (rove:ng (safe 0)))))
+
+(rove:deftest compact-hash-aggregate-rechecks-collisions
+    (let ((table (bounded-hash-build 65536 8))
+          (pairs nil))
+      ;; Put unequal keys under the same hash, including a bucket with no match.
+      (dolist (key '(4 7 4))
+        (rove:ok (compact-hash-insert table 10 (vector key) nil nil 65536)))
+      (flet ((consume (left right) (push (list (aref left 0) (aref right 0)) pairs)))
+        (dolist (key '(3 4))
+          (rove:ok (eq (= key 4)
+                       (consume-compact-hash-chain table (compact-hash-chain table 10)
+                                                   (vector key) #'equalp nil t #'consume)))))
+      (rove:ok (equal pairs '((4 4) (4 4))))
+      (rove:ok (equal (subseq (compact-hash-build-matched table) 1 4) #*101))))
 
 (rove:deftest hash-pair-consumer-drains-full-join
     (unit-check-property 'hash-pair-consumer-preserves-logical-sides)
