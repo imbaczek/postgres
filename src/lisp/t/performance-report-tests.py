@@ -1,4 +1,6 @@
 """Contract checks for fixed performance scoring."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -13,6 +15,29 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_paired_startup_failure_keeps_log_tail(self):
+        workload = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "fixture"
+            path.mkdir()
+            (path / "server.log").write_bytes(b"old" + b"x" * 8192 + b"\xffstartup failed")
+
+            def start():
+                raise RuntimeError("exited")
+
+            server = SimpleNamespace(root=path, start=start, stop=lambda: None)
+            with patch.dict(workload["memory"], OwnedLisp=lambda: server), \
+                    patch.dict(workload["view"], c_server=contextlib.nullcontext), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(RuntimeError, "exited"):
+                    with workload["paired_servers"](None, 1):
+                        self.fail("unexpected startup")
+            self.assertFalse(path.exists())
+            self.assertEqual(output.getvalue(), "")
+            self.assertNotIn("old", errors.getvalue())
+            self.assertIn("startup failed", errors.getvalue())
+
     def test_vacuum_deletion_cost(self):
         vacuum = runpy.run_path(str(Path(__file__).with_name("vacuum-reference.py")))
         config = vacuum["workload"]("single", 5000, True)

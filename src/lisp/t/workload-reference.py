@@ -10,6 +10,7 @@ import re
 import runpy
 import shutil
 from statistics import median
+import sys
 
 from performance_report import read_batches, summarize
 
@@ -147,7 +148,17 @@ def paired_servers(binaries, sample, count=1):
     with view["c_server"](binaries) as port:
         server = memory["OwnedLisp"]()
         try:
-            server.start()
+            try:
+                server.start()
+            except Exception:
+                # The fixture directory goes away even on startup failure.
+                # Keep diagnostics off the JSONL measurement stream.
+                with contextlib.suppress(OSError, ValueError):
+                    with (server.root / "server.log").open("rb") as log:
+                        size = log.seek(0, os.SEEK_END)
+                        log.seek(max(0, size - 8192))
+                        print(log.read(8192).decode(errors="replace"), file=sys.stderr)
+                raise
             with contextlib.ExitStack() as stack:
                 c = [stack.enter_context(contextlib.closing(memory["MeasuredConnection"](port, None)))
                      for _ in range(count)]
