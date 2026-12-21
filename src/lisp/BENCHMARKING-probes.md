@@ -3742,3 +3742,35 @@ Ready, peak and growth are serial MiB for C / Lisp. Depth 32 is diagnostic.
 | varchar(127) | 3.78 / 3.54 | 5.42 / 5.54 | 14.2 / 155.2 | 47.7 / 229.5 | 33.5 / 74.3 | 2.22 / 2.25 |
 | 127-byte text | 4.07 / 3.87 | 5.15 / 5.50 | 14.4 / 154.8 | 49.5 / 227.8 | 35.1 / 73.0 | 2.08 / 2.02 |
 | unprepared varchar(127) | 3.04 / 3.29 | 5.77 / 5.31 | 14.2 / 155.2 | 47.6 / 229.7 | 33.4 / 74.5 | 2.23 / 2.43 |
+
+## P08 tracking after local reader admission
+
+At `d24efec0a10`, repeat the ten prepared and pipeline jobs from
+[the earlier tracking probe](#p08-tracking-overhead-after-scan-reuse)
+as supplemental measurements. Each job ran tracked first and untracked
+second on the same core with fresh servers. Only Lisp changed settings.
+All 240 records passed the literal index plan and growth accounting checks.
+
+| Tracking | CPU medians ≤3× | CPU pairs ≤3× / ≤2× | RSS growth pairs ≤2× | Max growth KiB Lisp / C | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| On | 14/20 | 42/60 / 22/60 | 60/60 | 39,636 / 34,192 | 199,288 / 48,912 |
+| Off | 20/20 | 60/60 / 36/60 | 60/60 | 35,744 / 34,028 | 195,512 / 48,720 |
+
+All tracked median misses occurred at depth 32. The hit and miss ratios
+were 3.135× and 3.468× for int4, 3.225× and 3.308× for int8, and
+4.334× and 3.195× for text. UUID passed at 2.598× and 2.787×.
+
+C CPU also varied substantially between the fresh-server series.
+For text hits, C took a median 26.38 ms in the tracked series and
+36.79 ms in the untracked series. Lisp took 114.35 and 82.50 ms.
+To isolate tracking, alternate off/on/on/off three times per outcome
+at depth 32 on one Lisp server per type. Each tracked batch verified
+3,000 calls, zero plans, the expected row count and stable query identity.
+Tracking cost more CPU in 49/60 comparisons. Median paired increases
+were 9.43% CPU, 6.62% elapsed and 219 allocated bytes per lookup.
+For text alone the CPU increase was 10.77% across hits and misses.
+The fresh-server gap overstates the measured cost of tracking for text.
+Keep the shared pipeline path in scope for the integer and text gaps.
+
+Local archive `../pg-ha-artifacts/pg-stat-cost.8ijUOy` contains the
+drivers, samples, checks and summary in `report.txt`.
