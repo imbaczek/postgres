@@ -2,6 +2,36 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 pipeline costs after scan reuse
+
+On `e0e2c873c59`, UUID input appeared in 13 of 1,142 CPU samples across
+prepared hits and misses at depth 32. A prototype followed up to two
+unambiguous B-tree links under the WAL and storage locks. On 8,192 UUID
+misses, page pins fell from 24,576 to 8,192. Alternating descent on and off
+in one process per type saved median CPU of 2.65% for UUID, 0.23% for int8
+and 4.61% for text across ten hit and ten miss pairs each.
+
+Separate builds used 50,000 rows and 3,000 probes per observation for
+those keys plus int4 and varchar(127). At depth 32 the prototype won
+28/60 pairs with median CPU up 1.64%. Passes at 3× fell from 60 to 52,
+all eight losses on UUID. UUID CPU rose 23.74% in this comparison, which
+the same-process toggle did not reproduce. At depth one it won 15/20
+with median CPU down 4.43%. Both builds passed 80/80 at 2× RSS growth.
+Peak RSS reached 47.8 MiB for C, 190.6 for baseline and 190.4 for the
+prototype. Serial misses allocated more on every type. Discarded.
+
+At depth 32, UUID and int8 misses averaged one read syscall per 32 probes
+and one write per probe. Hits added one read each. In a separate hit-only
+diagnostic, reusing the terminal status cache across probes removed
+the steady 8,192 raw CLOG reads per batch after warming 100 XIDs.
+Instrumented hit CPU fell 3.06% for UUID, 3.58% for int8 and 3.88% for
+text. The raw read counter adds work on cache misses. We measured no
+miss workload in this cache experiment. Cache lifetime stays unchanged.
+
+Local archive `../pg-ha-artifacts/pg-pipeline.MRd9Dr` contains profiles,
+the discarded patch, scripts, counters and raw pairs. These diagnostics
+leave Suite v1 unchanged.
+
 ## Revalidating simple-query index readers
 
 Each simple query still parses, resolves names and coerces the new literal.

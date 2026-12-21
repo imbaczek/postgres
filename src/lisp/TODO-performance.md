@@ -17,8 +17,11 @@ at `29dccbd250a` passed 165/167 CPU medians, 162/167 complete phases,
 met 2×. At 2× CPU, 1,158 pairs passed. All 121 supplemental CPU
 medians met 3×.
 
-- [ ] Profile P08 UUID pipeline hits and misses (3.094× and 3.183×).
-  Check shared prepared read costs across int4, int8 and text too.
+- [x] Profile [P08 pipeline costs](BENCHMARKING-probes.md#p08-pipeline-costs-after-scan-reuse)
+  across UUID, int8 and text. Check int4 and varchar(127) controls.
+- [ ] Close UUID pipeline hits and misses (3.094× and 3.183×).
+  Focus on work shared by Bind and Execute. Fewer page pins gave
+  inconsistent results and the status cache experiment covered hits only.
   An alternating comparison on CPU 16 still missed 7/24 UUID pairs
   at 3×, with both medians under 3×. Keep all samples in the score.
 
