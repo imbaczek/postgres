@@ -258,6 +258,25 @@
                       (gethash (query-plan-physical reference) (query-plan-metadata reference)))))
       (rove:ok (search "per reference" (format-query-plan plan nil t)))))
 
+(rove:deftest query-root-closes-first-nested-cte-on-unwind
+    (let* ((plan (plan-select-query
+                  (first (parse-statements
+                          "WITH q AS MATERIALIZED (SELECT 7 AS x) SELECT x FROM q"))))
+           (definition (first (getf (query-plan-prepared plan) :ctes)))
+           (producer nil))
+      (catch 'stop
+        (call-with-query-cte-execution
+         t
+         (lambda ()
+           (rove:ok (eq :deferred *cte-open-states*))
+           (call-with-query-cte-execution
+            nil
+            (lambda ()
+              (setf producer (make-cte-producer-state definition nil nil nil))))
+           (rove:ok (equal (list producer) (open-cte-execution-states)))
+           (throw 'stop nil))))
+      (rove:ok (cte-execution-state-closed-p producer))))
+
 (rove:deftest query-owner-retains-shared-cte-until-close
     (let ((owner (make-query-execution-owner))
           (producer nil))

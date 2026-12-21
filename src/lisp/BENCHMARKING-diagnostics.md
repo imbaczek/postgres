@@ -2260,6 +2260,45 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 short transaction setup
+
+Archive `pg-mixed-settlement.mI4n6K` compares `e502ceceff4` with
+session reuse of a visibility map pathname on Linux and deferred CTE
+producer tracking. Each fork absence check still consults the filesystem.
+Each build had 48 separately instrumented runs of 192 transactions.
+The parent called `relation-file-path` 192 times in 35 runs and 196 times
+in 13. The candidate made zero calls in 35 runs and four in 13.
+
+On one candidate server, alternate the original and new constructor and
+CTE scope together in both orders. Run eight pairs per combination of
+serial, pipeline and batch with synchronous commit on and off. Check
+all 2,048 final rows. Include GC in the paired percentage changes.
+
+| Transactions | Core | CPU wins | Median CPU | Median wall | Median allocation |
+|---|---:|---:|---:|---:|---:|
+| 192 | 9 | 39/48 | −3.40% | −1.10% | −5.28% |
+| 768 (four repetitions) | 8 | 42/48 | −3.70% | −1.70% | −6.16% |
+
+All 12 combinations by length, mode and commit policy improved median
+CPU. Separate builds against C gave mixed results. Run three fresh
+`mixed-reference.py` pairs per mode and policy on each of cores 6 and
+11, reversing policy order. Measure the whole Lisp server and C session
+backend. The default runs include 18 recovery probes per revision.
+
+| Commit policy | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | RSS growth pairs ≤2× |
+|---|---:|---:|---:|---:|
+| Default | 6→6/6 | 16→17/18 | 3→5/18 | 18→18/18 |
+| Async | 4→4/6 | 12→12/18 | 0→1/18 | 18→18/18 |
+
+Fresh async Lisp CPU medians rose in all six cells. C timings also
+shifted and other cores ran tests during candidate measurements.
+The async median misses were batch on core 6 (3.268×) and pipeline on
+core 11 (3.085×). Batch on core 11 passed at 2.916× with one 3.782×
+pair. Default serial on core 11 reached 4.446× once, with a 2.151×
+median. No fresh run recorded GC. Maximum absolute peak and growth
+above ready in KiB were 160720/472 → 160708/472 for Lisp and
+19692/5180 → 19692/5176 for C. These diagnostics leave Suite v1 unchanged.
+
 ## P01 WAL publication costs by durability mode
 
 At `d020016cdd8` three separate timer sets each measured ten batches

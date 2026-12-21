@@ -356,7 +356,7 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
       ;; Only a new root gets a new binding for that cache.
       (let ((*subquery-result-cache* :deferred)
             (*cte-execution-context* nil)
-            (*cte-open-states* (make-hash-table :test #'eq))
+            (*cte-open-states* :deferred)
             (*sql-open-iterators* (make-sql-iterator-registry)))
         (with-query-temp-files ()
                                (unwind-protect (funcall function)

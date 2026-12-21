@@ -201,12 +201,26 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
 (defvar *smgr-visibility-probe* nil
   "Prepared native path for one relation's visibility fork during a bulk operation.")
 
+(defvar *session-visibility-probe* nil
+  "One native visibility pathname per frontend. :COLD starts empty and NIL disables reuse.")
+
+#+linux
+(defun smgr-visibility-probe-current-p (probe relfilenode)
+  (and (smgr-visibility-probe-p probe) (null *physical-image-context*)
+       (eql relfilenode (smgr-visibility-probe-relfilenode probe))
+       (eq *pgdata* (smgr-visibility-probe-pgdata probe))))
+
 (defun make-smgr-visibility-probe (relfilenode)
-  "Prepare a native path without memoizing whether the fork exists."
+  "Reuse the path across statements while checking fork existence on every miss.
+Descriptor-backed images always resolve paths within their live context."
   #+linux
   (when (and *pgdata* (not *physical-image-context*))
-    (%make-smgr-visibility-probe
-     relfilenode *pgdata* (sb-ext:native-namestring (relation-file-path relfilenode :visibility))))
+    (if (smgr-visibility-probe-current-p *session-visibility-probe* relfilenode)
+        *session-visibility-probe*
+        (let ((probe (%make-smgr-visibility-probe
+                      relfilenode *pgdata* (sb-ext:native-namestring (relation-file-path relfilenode :visibility)))))
+          (when *session-visibility-probe* (setf *session-visibility-probe* probe))
+          probe)))
   #-linux
   (declare (ignore relfilenode))
   #-linux
@@ -216,9 +230,7 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
   "Use the prepared native path for ENOENT only. Other results need PROBE-FILE."
   (or #+linux
       (let ((probe *smgr-visibility-probe*))
-        (when (and probe (null *physical-image-context*)
-                   (eql relfilenode (smgr-visibility-probe-relfilenode probe))
-                   (eq *pgdata* (smgr-visibility-probe-pgdata probe)))
+        (when (smgr-visibility-probe-current-p probe relfilenode)
           (multiple-value-bind (present errno)
               (sb-unix:unix-access (smgr-visibility-probe-path probe) sb-posix:f-ok)
             (and (not present) (eql errno sb-posix:enoent)))))

@@ -765,6 +765,7 @@ decoded strings. Bind decodes text and copies binary fields before publication."
         (*session-index-leaf-scratch* (list nil))
         (*session-index-branches* nil)
         (*session-toast-index* :cold)
+        (*session-visibility-probe* :cold)
         (*session-query-owner-scratch* (list nil))
         (*session-dml-scratch* (make-dml-scratch))
         (header (make-array 4 :element-type '(unsigned-byte 8)))

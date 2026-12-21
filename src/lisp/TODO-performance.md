@@ -882,6 +882,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   7.69% with flat CPU. Default mixed reached 18/18 at 3×. Async pipeline
   and batch each passed 1/3 at 3.010× and 3.277× median. Direct
   B-tree insertion accounted for only 1.65 ms per asynchronous batch.
+  [Short transaction setup](BENCHMARKING-diagnostics.md#p01-short-transaction-setup)
+  reduced CPU in 81/96 same-server pairs. Fresh default runs passed
+  17/18 at 3×. Async stayed at 12/18 with higher absolute Lisp CPU in
+  all six medians. Batch and pipeline still need work.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)
