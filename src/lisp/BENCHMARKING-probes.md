@@ -2,6 +2,84 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 terminal transaction status reuse
+
+On `89f71fd9cc0`, four clients doing 48,000 prepared hits per type
+entered the CLOG mutex wait helper 3,226 times for text, 3,780 for
+int8 and 3,656 for UUID. Misses recorded zero. After the TOAST
+change at `691724b84e6`, text hits still recorded 3,785 waits.
+These counts measure contention frequency.
+The [C lookup](../backend/access/transam/transam.c)
+remembers the last terminal transaction status across calls.
+
+[Prepared probes](backend/executor/exec_cursor.lisp) can reuse the
+[bounded visibility cache](backend/access/transam/clog.lisp) after
+finding a TID under a current shared B-tree lease. The branch token
+must still be valid and the CLOG stream must match. Only committed
+and aborted statuses persist, keyed by full XID. Each tuple still
+goes through the current snapshot's visibility checks. When replacing
+a pair, clear the key, store the status and publish the key last so
+cancellation cannot leave a mismatched pair for the next statement.
+The optimized x86-64 disassembly retained this order.
+
+With 5,000 rows, compare 128 prepared reads per step against C.
+The warmed batch used the cache 128 times with zero raw lookups.
+Results also matched during an uncommitted update, after rollback,
+across a concurrent commit under repeatable read, after snapshot
+release, after deletion and after reinsertion. A generated test
+checks in-progress status, snapshot exclusion, stream replacement,
+token revocation and lease release.
+
+Compare the final build with `691724b84e6` using the
+[four-client reference](#p08-four-client-reference), both startup
+orders and reversed type order. Each sample verifies 12,000 prepared
+responses at depth 32. Each outcome has ten comparisons per type.
+
+| Key | Hit CPU / C before → after | Miss CPU / C before → after | Paired CPU, both | Pairs ≤3× |
+|---|---:|---:|---:|---:|
+| UUID | 3.176 → 2.566 | 2.573 → 2.671 | −7.90% | 11 → 20 |
+| int8 | 2.805 → 2.334 | 2.508 → 2.555 | −5.53% | 19 → 20 |
+| text | 3.013 → 2.508 | 2.606 → 2.648 | −10.85% | 14 → 20 |
+| int4 | 3.201 → 2.369 | 2.912 → 2.651 | −16.71% | 9 → 20 |
+| varchar(127) | 2.993 → 2.511 | 2.426 → 2.645 | −3.97% | 15 → 19 |
+
+CPU medians within 3× rose from 7 to 10 of 10. Hits won 50/50
+comparisons (−18.89% CPU, −13.13% elapsed), misses 24/50 (+0.45%
+CPU, −0.54% elapsed). Overall CPU fell 9.32%, elapsed 7.54% and
+allocation 0.02%. CPU pairs within 3× rose from 68 to 99 of 100.
+The remaining varchar hit measured 3.030× versus 3.063× before.
+Pairs within 2× fell from one to zero. Both builds passed 100/100
+growth comparisons at 2×. Maximum absolute RSS in KiB was
+196,792 / 197,212 / 48,636 for parent / candidate / C. Maximum
+growth was 36,836 / 36,828 / 34,248 KiB in the same order.
+
+To isolate the effect of reuse, alternate the normal cache helper
+with a function returning NIL on the same server in ABBA order.
+Across six comparisons per type and outcome, hits won 30/30
+(−18.94% CPU, −13.34% elapsed) and misses won 15/30 (+0.26% CPU).
+Overall CPU fell 8.29%, elapsed 6.60% and allocation 0.09%.
+Maximum RSS was 198,440 / 198,204 KiB with reuse off / on and
+growth was 37,924 / 37,688 KiB. Repeating the mutex diagnostic
+recorded one CLOG wait on text hits, five on int8 and nine on UUID.
+All three miss batches still recorded zero.
+
+With four clients sharing one server core, CPU changed −0.56%,
+elapsed −0.19% and allocation −0.01%. Both passed 50/50 CPU
+comparisons at 3× and 50/50 growth comparisons at 2×. CPU pairs at
+2× fell from 46 to 45. Int4 slowed 7.40% while varchar saved 4.14%.
+Maximum RSS was 197,520 / 197,752 / 48,820 KiB and growth was
+37,084 / 37,376 / 34,368 KiB.
+
+For four-core P01 mixed transactions, CPU changed −4.36%, elapsed
+−4.64% and allocation −0.01%. Median CPU / C moved from 2.123 to
+2.019, with 12/12 pairs within 3× on both builds and two versus six
+within 2×. All growth pairs passed at 2×. Maximum RSS was
+161,016 / 161,012 / 19,516 KiB and growth was 504 / 500 / 5,032 KiB,
+using the largest C backend. Treat these controls as variable. Before
+the cancellation fix, mixed CPU rose 6.22% and one-core varchar rose
+16.96%, while one-core int4 fell 7.05%. That earlier build won 49/50
+four-core hits and passed 87/100 CPU pairs at 3× overall.
+
 ## P08 TOAST index extent checks
 
 On `89f71fd9cc0`, four clients running 48,000 prepared reads recorded

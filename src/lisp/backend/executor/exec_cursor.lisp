@@ -4902,6 +4902,20 @@ before the probe has sent any DataRow."
       (unless (btree-cursor-next-tid cursor tid)
         (return (values result t))))))
 
+(defun terminal-index-status-cache (node)
+  "Reuse terminal FullXID statuses only for a current session branch and
+the same CLOG stream. The ordinary page cache lasts one page visit and
+cannot cover repeated point probes. A fresh snapshot still checks XIP,
+command IDs and the visibility horizon before consulting these statuses."
+  (let ((cache *session-index-branches*)
+        (stream *clog-stream*))
+    (when (and stream (btree-branch-cache-current-p cache node))
+      (let ((entry (btree-branch-cache-terminal-status cache)))
+        (unless (eq stream (car entry))
+          (setf entry (cons stream (make-clog-terminal-status-cache))
+                (btree-branch-cache-terminal-status cache) entry))
+        (cdr entry)))))
+
 (defun probe-terminal-index-row (table index layout slot value)
   "Use the normal leased index cursor without building a portal iterator.
 Check multiple versions only after the second physical match."
@@ -4914,7 +4928,10 @@ Check multiple versions only after the second physical match."
         (declare (dynamic-extent tid))
         (unless (btree-cursor-next-tid cursor tid)
           (return-from probe-terminal-index-row (values nil t)))
-        (let ((block (car tid)) (offnum (cdr tid)))
+        (let ((block (car tid))
+              (offnum (cdr tid))
+              (*clog-terminal-status-cache*
+                (or *clog-terminal-status-cache* (terminal-index-status-cache node))))
           (if (btree-cursor-next-tid cursor tid)
               (read-terminal-index-versions table layout slot cursor tid block offnum)
               (values (read-terminal-index-tid table layout slot block offnum) t)))))))

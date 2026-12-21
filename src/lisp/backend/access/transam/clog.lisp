@@ -487,12 +487,15 @@ An accepted completion reads committed while its raw status remains IN_PROGRESS.
                                     (clog-prefetch-terminal-status cache xid)
                                     (clog-get xid)))))
                (when (or (eql status +clog-committed+) (eql status +clog-aborted+))
-                 (setf (svref cache slot) xid
-                       (svref cache (1+ slot)) status
-                       (svref cache 2) (svref cache 0)
-                       (svref cache 3) (svref cache 1)
-                       (svref cache 0) xid
-                       (svref cache 1) status))
+                 ;; Session probes can reuse this vector after cancellation.
+                 ;; Publish each key last so unwinding can only lose a hit.
+                 (flet ((publish (index key value)
+                          (setf (svref cache index) nil
+                                (svref cache (1+ index)) value
+                                (svref cache index) key)))
+                   (publish slot xid status)
+                   (publish 2 (svref cache 0) (svref cache 1))
+                   (publish 0 xid status)))
                status)))))
 
 (defun clog-set (xid status &key fsync)

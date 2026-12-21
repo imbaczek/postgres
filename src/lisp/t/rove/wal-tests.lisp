@@ -92,6 +92,48 @@ Each entry in SEGMENTS contains a segment number followed by its byte vectors."
 (rove:deftest positional-clog-preserves-offset-and-neighbor-status
     (unit-check-property 'positional-clog-roundtrip))
 
+(cl-spec:defproperty probe-status-rechecks-visibility
+    ((xid (range integer 12 1024)))
+  (:about terminal-index-status-cache heap-tuple-visible-p)
+  (:trials (:normal 12))
+  (call-with-pending-clog-test
+   (lambda ()
+     (let* ((*backend* (make-backend))
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-clean-read-token* nil)
+            (*wal-pending-page-publication* nil)
+            (*wal-pending-page-publication-tail* nil)
+            (*session-index-branches* :cold)
+            (node 7318)
+            (after (make-snapshot-struct :xmin (1+ xid) :xmax (+ xid 2) :curcid 1))
+            (during (make-snapshot-struct :xmin xid :xmax (+ xid 2) :xip (list xid) :curcid 1)))
+       (flet ((visible (snapshot)
+                (let ((*clog-terminal-status-cache* (terminal-index-status-cache node)))
+                  (heap-tuple-visible-p xid 0 0 snapshot nil))))
+         (and (call-with-btree-relation-read-lock
+               node
+               (lambda ()
+                 (setf *session-index-branches* (btree-new-branch-cache node))
+                 (let ((cache (terminal-index-status-cache node)))
+                   (and cache
+                        (not (visible after))
+                        (progn (clog-set xid +clog-committed+) (visible after))
+                        (eq cache (terminal-index-status-cache node))
+                        (not (visible during))
+                        (visible after)
+                        (progn
+                          (close *clog-stream*)
+                          (clog-init)
+                          (clog-set xid +clog-aborted+)
+                          (not (eq cache (terminal-index-status-cache node))))
+                        (not (visible after))
+                        (let ((*wal-clean-read-token* nil))
+                          (null (terminal-index-status-cache node)))))))
+              (null (terminal-index-status-cache node))))))))
+
+(rove:deftest terminal-index-status-follows-branch-and-stream
+    (unit-check-property 'probe-status-rechecks-visibility))
+
 (rove:deftest positional-clog-detects-truncation-after-a-hit
     (call-with-pending-clog-test
      (lambda ()

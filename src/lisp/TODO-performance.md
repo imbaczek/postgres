@@ -114,8 +114,13 @@ medians met 3×.
   [Clean TOAST index extent checks](BENCHMARKING-probes.md#p08-toast-index-extent-checks)
   brought text to 2.644×/2.432× with 19/20 CPU pairs within 3×.
   All five types together passed 76/100 CPU pairs at 3× and 100/100
-  RSS growth pairs at 2×. UUID and int4 hits still exceeded 3×. Int4
-  lost nine passing pairs across builds and remains a priority.
+  RSS growth pairs at 2×. UUID and int4 hits still exceeded 3×.
+  [Terminal transaction status reuse](BENCHMARKING-probes.md#p08-terminal-transaction-status-reuse)
+  then brought all ten four-core medians within 3×. Hits won 50/50
+  comparisons. All outcomes together passed 99/100 CPU pairs at 3×
+  and 100/100 RSS growth pairs at 2×. One varchar hit remained at
+  3.030×. Check consistency at the next broad qualification and track
+  one-core int4 (+7.40% CPU). Avoid tuning a single outlier.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

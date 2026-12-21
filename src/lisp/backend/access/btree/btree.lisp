@@ -1496,7 +1496,7 @@ The lease owns every handle before acquisition, including on cancellation."
 
 (defstruct btree-branch-cache
   state token generation incarnation streams pgdata checksum
-  level root count branches)
+  level root count branches terminal-status)
 
 (defun btree-branch-read-state (node)
   "Only a shared reader can reuse immutable routing pages between probes."
