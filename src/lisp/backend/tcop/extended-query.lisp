@@ -659,6 +659,13 @@ template validation. The caller retains the current message for reporting."
                (eq (first (third qual)) :column) (eq (first (fourth qual)) :const))
       (if (eq (first syntax) :normalized-statement-text) (cddr syntax) syntax))))
 
+(defun attach-select-observation (execution ast query-id store toplevel &optional ticks)
+  "Keep query identity with the plan and all timing, rows and resources with the portal."
+  (setf (extended-select-execution-queryid execution) query-id
+        (extended-select-execution-observation execution)
+        (begin-planned-statement-observation
+         store toplevel query-id ticks (getf ast :normalized-statement-text))))
+
 (defun prepare-observed-select-result (ast execution cache generation)
   "Fingerprint before parameterization. Like pgss_ExecutorStart, attach a
 fresh execution observation even when the validated plan carries the ID.
@@ -668,33 +675,28 @@ Keep actual planning and its timing when planning statistics are requested."
            (timing (and store (statement-track-planning-p)))
            (syntax (and (not timing) (simple-scan-eligible-p cache)
                         (if observe (tracked-point-syntax ast) (simple-statement-syntax ast)))))
-      (flet ((record (query-id ticks)
-               (setf (extended-select-execution-queryid execution) query-id
-                     (extended-select-execution-observation execution)
-                     (begin-planned-statement-observation
-                      store toplevel query-id ticks (getf ast :normalized-statement-text)))))
-        (when (and syntax (or (not observe) (and (car cache) (simple-scan-plan-queryid (car cache)))))
-          (multiple-value-bind (plan targets columns simple admitted)
-              (match-simple-scan-template syntax cache generation)
-            (when plan
-              (when observe (record (simple-scan-plan-queryid simple) nil))
-              (return-from prepare-observed-select-result
-                (values plan targets columns simple admitted)))))
-        (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines
-                                              (prepare-select (or syntax ast) t)))
-                                  (query-id (when observe (statement-select-fingerprint prepared)))
-                                  ((plan targets columns simple admitted)
-                                   (multiple-value-bind (index operand value parameter literal)
-                                       (and syntax (simple-scan-index syntax prepared))
-                                     (if index
-                                         (prepare-simple-scan-result syntax prepared cache generation index
-                                                                     operand value parameter literal query-id)
-                                         (prepare-select-result ast prepared))))
-                                  ticks timing)
-          (when observe (record query-id ticks))
-          (values plan targets columns simple admitted))))))
+      (when (and syntax (or (not observe) (and (car cache) (simple-scan-plan-queryid (car cache)))))
+        (multiple-value-bind (plan targets columns simple admitted)
+            (match-simple-scan-template syntax cache generation)
+          (when plan
+            (when observe (attach-select-observation execution ast (simple-scan-plan-queryid simple) store toplevel))
+            (return-from prepare-observed-select-result
+              (values plan targets columns simple admitted)))))
+      (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines
+                                            (prepare-select (or syntax ast) t)))
+                                (query-id (when observe (statement-select-fingerprint prepared)))
+                                ((plan targets columns simple admitted)
+                                 (multiple-value-bind (index operand value parameter literal)
+                                     (and syntax (simple-scan-index syntax prepared))
+                                   (if index
+                                       (prepare-simple-scan-result syntax prepared cache generation index
+                                                                   operand value parameter literal query-id)
+                                       (prepare-select-result ast prepared))))
+                                ticks timing)
+        (when observe (attach-select-observation execution ast query-id store toplevel ticks))
+        (values plan targets columns simple admitted)))))
 
-(defstruct extended-parameter-scan plan bindings generation columns formats relations nodes
+(defstruct extended-parameter-scan plan bindings generation columns formats relations nodes queryid
   terminal-rescan (builder #'bind-terminal-index-rescan))
 
 (defun reusable-scan-qualification-p (raw analyzed key)
@@ -801,10 +803,10 @@ description as read-only because another portal may still be executing it."
                          (extended-parameter-scan-columns cached) relations cached)
                 t)))))
 
-(defun capture-admitted-parameter-scan (plan relations generation columns formats)
+(defun capture-admitted-parameter-scan (plan relations generation columns formats &optional queryid)
   "Keep the validated access path and its storage identities for the next admission."
   (make-extended-parameter-scan
-   :plan plan :bindings *prepared-routine-bindings*
+   :plan plan :queryid queryid :bindings *prepared-routine-bindings*
    :relations relations :nodes (parameter-scan-reader-nodes (first relations))
    :generation generation :columns columns :formats formats
    :terminal-rescan (bind-terminal-index-rescan plan relations)))
@@ -815,17 +817,20 @@ On reuse the fifth argument is the validated scan. FUNCTION returns the
 portal columns and formats. Keep the first successful binding read-only."
   (declare (dynamic-extent function))
   (let* ((ast (extended-statement-ast statement))
-         (cacheable (and bind-p (not *statement-statistics-store*)
+         (cacheable (and bind-p (or (not *statement-statistics-store*) (not (statement-track-planning-p)))
                          (not *query-plan-instrumentation-p*)
                          (not (backend-catalog-transaction *backend*))))
          (cached (and cacheable (extended-statement-parameter-scan statement))))
-    (when cached
+    (when (and cached (or (not *statement-statistics-store*) (extended-parameter-scan-queryid cached)))
       ;; Failed registration or result setup must leave a cold retry.
       (setf (extended-statement-parameter-scan statement) nil)
       (multiple-value-bind (columns reused-p) (call-with-query-execution-owner-context
                                                (extended-select-execution-owner execution)
                                                (lambda () (call-with-current-parameter-scan cached function)) t)
         (when reused-p
+          (when *statement-statistics-store*
+            (multiple-value-bind (store toplevel) (statement-tracking-store)
+              (attach-select-observation execution ast (extended-parameter-scan-queryid cached) store toplevel)))
           (setf (extended-statement-parameter-scan statement) cached)
           (return-from call-with-extended-select-plan columns))))
     ;; ANALYZE can publish while readers run. Never label an old plan with
@@ -853,7 +858,8 @@ portal columns and formats. Keep the first successful binding read-only."
                             (car simple-cache) simple-plan))
                     (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
                       (setf (extended-statement-parameter-scan statement)
-                            (capture-admitted-parameter-scan plan relations generation bound-columns formats)))
+                            (capture-admitted-parameter-scan plan relations generation bound-columns formats
+                                                             (extended-select-execution-queryid execution))))
                     bound-columns))))))))
 
 (defun extended-bind-scan-columns (statement columns codes cached)

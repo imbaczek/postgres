@@ -2,6 +2,65 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 tracked prepared reads
+
+With statement statistics installed, Bind used to analyze, fingerprint
+and plan every lookup. Keep the analyzed query ID with the validated
+parameter scan and start an independent observation per portal. Like
+[CheckCachedPlan](../../src/backend/utils/cache/plancache.c), the lookup
+checks dependencies on both sides of reader registration. Planning
+timing still forces fresh planning. A warm Bind publishes its ID after
+successful installation, so activity can show a null ID during an
+admission wait. A cold Bind publishes it before admission.
+
+Against `5614ec7d6a3`, two warmed servers on CPU 5 alternated in ABBA
+order. Each batch did 768 hits or misses against 50,000 int4 or
+varchar(127) keys. Six pairs per case included GC. CPU times are
+medians in ms and percentages are medians of paired changes.
+
+| Tracking enabled | CPU before → after | CPU | Elapsed | Allocation | CPU wins |
+|---|---:|---:|---:|---:|---:|
+| Serial | 135.15 → 69.01 | −49.52% | −25.02% | −79.77% | 24/24 |
+| Pipeline 32 | 47.48 → 15.50 | −66.79% | −55.78% | −80.15% | 24/24 |
+
+Allocation fell from 11,109 to 2,238 bytes per read and total GC CPU
+from 33.61 to 10.63 ms. Query IDs, text, plan counts, calls and rows matched.
+Fresh comparisons ran the ten prepared and pipelined P08 jobs on CPUs
+6, 8, 10, 12 and 14. Only Lisp tracking varied. C used the standard
+fixture. Each key type, depth and hit/miss combination had three
+3,000-read samples. These supplemental results leave Suite v1 unchanged.
+
+| Tracking and build | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Growth pairs ≤2× | Max growth KiB Lisp / C | Absolute peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|
+| On before | 1/20 | 3/60 | 0/60 | 60/60 | 36,312 / 34,280 | 196,352 / 48,936 |
+| On after | 18/20 | 53/60 | 26/60 | 60/60 | 36,936 / 34,288 | 217,328 / 48,944 |
+| Off before | 19/20 | 56/60 | 27/60 | 60/60 | 35,384 / 34,164 | 195,416 / 48,740 |
+| Off after | 18/20 | 55/60 | 25/60 | 54/60 | 161,864 / 34,288 | 344,976 / 48,948 |
+
+Tracked CPU fell in 60/60 fresh pairs, median −54.58%. Pipeline misses
+on int4 and UUID remained at 3.41× and 3.23× C. Untracked CPU rose
+4.37% with 27/60 wins. All six growth misses came from a single UUID
+serial server. Separate ABBA checks of UUID serial, UUID pipeline and
+text pipeline passed 36/36 growth pairs at 2× on both builds. UUID
+serial growth peaked at 16,232 / 16,040 KiB before / after. CPU pairs
+at 3× moved from 32 to 31 of 36, with UUID pipeline down three and
+text pipeline up two. The initial growth spike remains unexplained.
+
+Untracked warm CPU rose 3.86% on CPU 3 and 13.86% with startup order
+reversed on CPU 10. Median paired allocation was flat. To separate
+process variation, CPU 10 ran two copies of each build in forward and
+reverse order within each round. The two baseline copies differed by
+4.00% and the candidate copies by 5.94%. Summing CPU by build within
+each round gave 12/24 wins and +0.24% median change, −1.93% serial
+and +3.18% pipelined. Keep untracked UUID and pipeline CPU under review.
+
+Strict compilation, 2,585 Rove heads, 1,178 legacy checks, portal
+snapshots, tracked invalidation and statement statistics passed.
+The [wire regression](t/statement-statistics.py) checks simultaneous
+portals, suspension, resource attribution, activity IDs, planning
+timing and tracking suppression. The archive is
+`../pg-ha-artifacts/pg-tracked-bind.zL0Sxo`.
+
 ## P01 tracked point reads
 
 Two qualifications measured 15,128 allocated bytes per simple point

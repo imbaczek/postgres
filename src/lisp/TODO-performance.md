@@ -22,6 +22,12 @@ pairs. P05 gained six. All 121 supplemental CPU medians met 3×.
   30/32 pairs and allocation in 32/32. All 12 tracked P01 pairs passed
   3× CPU and all 30 tracked P08 simple read pairs passed 2×. Monitor
   untracked four-client mixed CPU, up 4.02% in the warm comparison.
+- [x] Reuse validated [P08 tracked prepared scans](BENCHMARKING-diagnostics.md#p08-tracked-prepared-reads)
+  with independent portal statistics. CPU improved in 48/48 warm and
+  60/60 fresh comparisons. Tracked medians at 3× rose from 1 to 18 of 20.
+- [ ] Check pipeline misses on int4 and UUID with tracking enabled
+  and watch untracked UUID CPU and peak growth at the next qualification.
+  The untracked four-server comparison split 12/24 CPU wins.
 
 The [indexed read, join and window qualification](BENCHMARKING.md#suite-v1-after-indexed-reads-joins-and-windows)
 at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases

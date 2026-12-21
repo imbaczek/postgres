@@ -369,6 +369,54 @@ def verify_tracked_point_reads(connection):
         connection.query("DROP TABLE tracked_keys")
 
 
+def verify_tracked_bind(server, observer):
+    portals = runpy.run_path(str(Path(__file__).with_name("portal-snapshot.py")))
+    reader = portals["Connection"](server.port)
+    source = "SELECT y FROM observed_index WHERE x = $1"
+
+    def bind(name, value):
+        reader.socket.sendall(fixture["bind"]((str(value).encode(),), statement=b"tracked",
+                                              portal=name.encode()) + fixture["frame"](b"H", b""))
+        reader.through(b"2")
+        [[text, identity]] = report(observer, activity)
+        assert text == source and identity is not None, (text, identity)
+        return identity
+
+    try:
+        [[pid]] = reader.query("SELECT pg_backend_pid()")
+        activity = f"SELECT query, query_id FROM pg_stat_activity WHERE pid = {pid}"
+        reader.query("BEGIN")
+        report(observer, "SELECT pg_stat_statements_reset()")
+        reader.socket.sendall(fixture["parse"](source, (23,), b"tracked") + fixture["frame"](b"S", b""))
+        reader.through(b"1")
+        reader.through(b"Z")
+        identity = bind("cold", 12)
+        assert bind("hit", 13) == bind("miss", 5000) == identity
+        portals["assert_shared_plan"](server, "cold", "hit", same_description=True)
+        assert reader.execute("hit", limit=1) == ([["13"]], [], b"T", [])
+        assert counters(observer) == []
+        assert reader.execute("hit") == ([], ["SELECT 0"], b"T", [])
+        assert counters(observer) == [["0", "1", "1"]]
+        [[reads]] = report(observer, "SELECT relation_reads + clean_cache_hits "
+                           f"FROM pg_stat_statements_resources WHERE queryid = {identity}")
+        assert int(reads) > 0
+        assert reader.execute("miss") == ([], ["SELECT 0"], b"T", [])
+        assert reader.execute("cold") == ([["12"]], ["SELECT 1"], b"T", [])
+        assert counters(observer) == [["0", "3", "2"]]
+        reader.query("SET pg_stat_statements.track_planning = on")
+        assert bind("timed", 14) == identity
+        assert reader.execute("timed") == ([["14"]], ["SELECT 1"], b"T", [])
+        assert counters(observer) == [["1", "4", "3"]]
+        reader.query("RESET pg_stat_statements.track_planning")
+        reader.query("SET pg_stat_statements.track TO 'none'")
+        assert bind("silent", 15) == identity
+        assert reader.execute("silent") == ([["15"]], ["SELECT 1"], b"T", [])
+        assert counters(observer) == [["1", "4", "3"]]
+        reader.query("COMMIT")
+    finally:
+        reader.close()
+
+
 def verify_resource_totals(connection):
     for query in (
         "SELECT count(*) FROM observed_index",
@@ -1303,6 +1351,7 @@ def main():
             verify_statistics_role_visibility(server, connection)
             verify_index_recheck(connection)
             verify_tracked_point_reads(connection)
+            verify_tracked_bind(server, connection)
             verify_resource_totals(connection)
             verify_nested_loop_rescans(connection)
             verify_spill_resource_totals(server, connection)
