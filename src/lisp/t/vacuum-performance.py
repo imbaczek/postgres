@@ -104,7 +104,7 @@ def verify_index_leaf_entries(server, connection, index_name, rows, segments):
     assert f"ITEMS={rows} SEGMENTS={segments}" in output.splitlines(), (index_name, output)
 
 
-def populate(connection, case, rows):
+def populate(connection, case, rows, *, single_row=False):
     definitions = {
         "int4_index": "id integer PRIMARY KEY",
         "int8_index": "id bigint PRIMARY KEY",
@@ -141,7 +141,7 @@ def populate(connection, case, rows):
         connection.query("ALTER TABLE vacuum_probe ALTER COLUMN payload SET STORAGE EXTERNAL")
         if case in EXTERNAL_PAYLOADS:
             payload = ",'" + EXTERNAL_PAYLOADS[case] + "'"
-    batch_size = {"external_text": 32, "external_bytea": 8}.get(base_case, 500)
+    batch_size = 1 if single_row else {"external_text": 32, "external_bytea": 8}.get(base_case, 500)
     ids = range(1, rows + 1)
     if case in SHUFFLED_CASES:
         ids = list(ids)

@@ -4,6 +4,17 @@
 
 ## P08 session branch reuse
 
+Follow-up on `7d1cf206c5e` with the same four-client CPU placement
+and data below measured the cost of the outer XID wrap gate. A
+diagnostic in isolated servers checked the epoch and pending and
+failure flags under the XID mutex while keeping WAL settlement
+and snapshot registration. This does not establish safety during
+wraparound. Across six alternating pairs per hit/miss and type,
+it won 35/60, saved 1.35% CPU and 2.07% elapsed, and increased
+allocation 1.55%. The wrapper itself can contribute to allocation.
+Discarded. No change to snapshot synchronization. See `gate.py`
+and `gate.jsonl` in `../pg-ha-artifacts/pg-snapshot-gate.GQUWB8`.
+
 Repeat the [concurrent prepared reads](#p08-concurrent-prepared-reads)
 against `e38255571ed` with both server startup orders and reversed type
 order. Like PostgreSQL's [_bt_getroot](../backend/access/nbtree/nbtpage.c),

@@ -29,7 +29,8 @@ medians met 3×.
   to 4.822× C. [Branch reuse](BENCHMARKING-probes.md#p08-session-branch-reuse)
   then won 46/50 in a separate comparison (5.182 → 4.361× C).
   All 50 still missed 3× CPU and met 2× RSS growth. Investigate the
-  XID wrap gate and snapshot acquisition while preserving settlement.
+  shared lock costs. Shortening the XID wrap gate alone saved only
+  1.35% with settlement intact and was discarded.
   Monitor mixed transactions and single-session varchar separately.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
@@ -402,6 +403,11 @@ The timed scan still came close to the limit at 2.998× worst.
   indexed int4 initial vacuum from 4.811× to 1.514×. Bulk deletion
   cleanup still missed 54/54 at 5.811×. Maintenance commits took
   39–57% of cleanup CPU in the instrumented runs.
+  The [reproducible cleanup comparison](BENCHMARKING-diagnostics.md#p03-vacuum-cleanup-reference)
+  isolates 95/104 CPU misses to deletion cleanup. The forced checkpoint
+  experiment shows substantial deferred C writes. Target foreground
+  publication cost while preserving durable LP_DEAD, index removal
+  and slot reuse ordering. Keep checkpoint work separate in reports.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

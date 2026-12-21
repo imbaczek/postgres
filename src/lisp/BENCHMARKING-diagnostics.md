@@ -855,6 +855,93 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 vacuum cleanup reference
+
+The [paired runner](t/vacuum-reference.py) reproduces the four
+[read-ahead](#p03-transaction-status-read-ahead) workload groups
+without editing the loader. These 396 supplemental pairs are separate
+from Suite v1. Run from `src/lisp/t` in the RAM test workspace with
+`PG_C_BINDIR` pointing to the C build and `OUT` to an output directory.
+
+```bash
+set -e
+pids=()
+for spec in bulk:9 holdout:16 single:6 adjacent:8; do
+    group=${spec%:*}
+    taskset -c "${spec#*:}" python3 -B vacuum-reference.py --group "$group" \
+        --postgres-bin "$PG_C_BINDIR" >"$OUT/$group.jsonl" &
+    pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+for group in bulk holdout single adjacent; do
+    python3 -B vacuum-reference.py --group "$group" \
+        --report "$OUT/$group.jsonl" >"$OUT/$group.json"
+done
+```
+
+The bulk group uses three fresh server pairs. Other groups use one
+pair each. Both engines reuse sessions within a block and alternate
+measurement order. Keep the row count after every phase and the
+second aggregate before ANALYZE. Those reads warm the next phase.
+The runner checks the timed aggregate, row counts and final catalog
+counts of frozen pages. Peak growth includes setup from each server's own
+ready RSS. CPU includes GC. On `7d1cf206c5e`, all four groups ran
+concurrently on the CPUs above.
+
+| Group | CPU pairs ≤3× | CPU pairs ≤2× | RSS growth ≤2× | Cleanup CPU / C by case, median |
+|---|---:|---:|---:|---|
+| Bulk | 162/216 | 162/216 | 216/216 | int4 4.539, int8 5.293, heap varchar 7.908 |
+| Holdout | 54/72 | 54/72 | 72/72 | shuffled int4 3.834, shuffled int8 4.229, indexed varchar 9.086 |
+| Single-row int4 | 36/48 | 35/48 | 48/48 | 4.456 |
+| Single-row holdouts | 40/60 | 35/60 | 60/60 | shuffled int8 4.030, heap varchar 6.883 |
+| Total | 292/396 | 286/396 | 396/396 | |
+
+At 3× CPU, 28/38 medians and 26/38 complete phases passed.
+Deletion cleanup missed 95/96 pairs. The other nine misses were
+initial vacuum of heap varchar (six) and shuffled int8 (two) after
+single-row inserts, and one int4 repeat. Maximum absolute RSS was
+310,100 / 144,772 KiB for Lisp / C, growth 149,880 / 130,336 KiB.
+The earlier run before adding the final freeze check and validating
+the timed aggregate passed 294/396 at 3× CPU and 396/396 at 2× growth.
+
+On bulk cleanup, median process write counts were 73, 80 and 83
+for Lisp in table order, with 13.64, 15.19 and 15.13 MiB of
+`wchar`. All three C backend medians were zero. Linux process
+counters include all Lisp threads and exclude separate PostgreSQL
+background processes. They measure syscall traffic, not durable
+device writes.
+
+To separate checkpoint work, repeat the bulk cases six times each
+on CPU 9 with a CHECKPOINT after DELETE, then measure VACUUM and
+a second CHECKPOINT separately. This changes two things. The first
+checkpoint makes C log fresh full-page images, and the cluster
+counters now include the persistent background processes. Compare
+the two measured phases within this experiment. They cannot directly
+explain the original CPU ratios. The rows below give paired median
+cluster CPU ratios and median cluster write traffic in MiB (Lisp / C).
+
+| Case | Cleanup CPU / C | Cleanup + checkpoint CPU / C | Cleanup writes | Checkpoint writes |
+|---|---:|---:|---:|---:|
+| Indexed int4 | 2.698 | 2.017 | 13.644 / 3.062 | 0.001 / 7.493 |
+| Indexed int8 | 3.608 | 2.610 | 15.186 / 2.648 | 0.001 / 7.817 |
+| Heap varchar | 2.818 | 1.800 | 15.127 / 6.188 | 0.001 / 9.977 |
+
+Cluster CPU passed 8/18 for cleanup alone and 18/18 for both
+phases combined at 3×. Cluster sampling counts the leader, direct
+children and threads present at both boundaries. Comparing only the
+Lisp process with the C session backend gave 5/18 combined at 3×.
+Absolute RSS peaks reached 343,340 / 144,572 KiB and maximum
+growth 183,808 / 130,120 KiB for the Lisp process / C backend.
+The checkpoint results do not replace the foreground comparisons.
+
+A separate experiment copied packed frozen heap pages at once on the
+second pass, validating each survivor and clearing dead slots. It won
+22/32 indexed pairs with CPU down 3.18% and allocation flat. Shuffled
+int4 saved 14% including GC but just 0.28% excluding GC. The unindexed
+control rose 10.73%. Across all 40 pairs CPU fell 2.55%. Discarded.
+Local archive `../pg-ha-artifacts/pg-snapshot-gate.GQUWB8` holds
+both group runs, profiles, report checks and the discarded experiment.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
