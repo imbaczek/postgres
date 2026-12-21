@@ -122,9 +122,12 @@ The timed scan still came close to the limit at 2.998× worst.
   cut mixed float8 allocation 45% and reached 2.99× paired. [Multiple aggregate input columns](BENCHMARKING-diagnostics.md#p02-multiple-aggregate-input-columns)
   lowered float4/float8 SUM CPU by 25% and allocation by 49%. All
   16 pairs still missed at 4.20× median. The integer holdout improved
-  48/48 times with 25 pairs within 3×. Investigate boxed float input
-  and addition while preserving SQL overflow and row order. Warm compiled files after formatting before
-  starting independent RSS measurements.
+  48/48 times with 25 pairs within 3×. [Typed floating sums](BENCHMARKING-diagnostics.md#p02-typed-floating-sums)
+  then cut dual SUM CPU 52% and allocation 90%. All 64 paired CPU
+  ratios passed 3×, including both separate widths and reordered counts.
+  The integer prefix holdout still missed 14/48 CPU pairs at 3×.
+  Warm compiled files after formatting before starting independent
+  RSS measurements.
   Track missing UUID MIN/MAX support separately from UUID COUNT.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed

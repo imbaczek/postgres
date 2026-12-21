@@ -1613,6 +1613,62 @@
                      (:kind :max :input (:const 2 :type :int2))))
       (rove:ng (make-fixed-aggregate-reader columns (list first other))))))
 
+(cl-spec:defproperty float-sum-retains-input-precision
+    ((n (range integer -500 500)) (power (range integer -50 50)))
+  (:about bind-float-sum)
+  (:trials (:normal 64))
+  (loop for type in '(:float4 :float8) for one in '(1f0 1d0)
+        for columns = (vector (make-pg-column :type type))
+        for step = (bind-float-sum type 0 (car (svref (cdr (make-fixed-heap-row-layout columns)) 0)))
+        always
+        (let ((expected +null+) (large (scale-float one power)))
+          (dolist (value (list (- one) large (float n one) (- large)))
+            (let ((tuple (form-heap-tuple (vector value) columns 1 0 0 0 1)))
+              (sb-int:with-float-traps-masked (:inexact) (funcall step tuple 0))
+              (funcall step tuple (vector +null+))
+              (setf expected (sum-aggregate-transition expected value type))))
+          (= (sql-float-bits expected type) (sql-float-bits (funcall step nil nil) type)))))
+
+(rove:deftest float-sums-preserve-order-and-modes
+    (unit-check-property 'float-sum-retains-input-precision)
+  (call-with-page-publication-test
+   (lambda ()
+     (let* ((columns (vector (make-pg-column :attnum 1 :type :float4)
+                             (make-pg-column :attnum 2 :type :float8 :missing-value -0d0)))
+            (table (make-pg-class :oid 7301 :relfilenode 7301 :columns columns))
+            (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+            (descriptors '((:kind :sum :type :float8 :input (:col 2 :type :float8))
+                           (:kind :count-expr :type :int8 :input (:col 2 :type :float8))
+                           (:kind :sum :type :float4 :input (:col 1 :type :float4))
+                           (:kind :count :type :int8)))
+            (page (page-init)))
+       (labels ((append-row (row)
+                  (page-add-item page (form-heap-tuple row (subseq columns 0 (length row)) +frozen-xid+ 0 0 0 0)))
+                (scan ()
+                  (buf-write 7301 0 page)
+                  (let ((iterator (make-float-sum-reduction table snapshot columns descriptors))
+                        (before (sb-vm:floating-point-modes)))
+                    (unwind-protect
+                         (prog1 (handler-case (sql-iterator-next iterator)
+                                  (pg-error (e) (pg-error-sqlstate e)))
+                           (rove:ok (= before (sb-vm:floating-point-modes)))
+                           (rove:ng (nth-value 1 (sql-iterator-next iterator))))
+                      (close-sql-iterator iterator)))))
+         (unwind-protect
+              (progn
+                (transaction-replace-relation 7301)
+                (rove:ok (equalp (vector +null+ 0 +null+ 0) (scan)))
+                (append-row #(16777216f0 -0d0))
+                (append-row #(1f0))
+                (append-row (vector -16777216f0 +null+))
+                (let ((result (scan)))
+                  (rove:ok (equalp #(0d0 2 0f0 3) result))
+                  (rove:ok (minusp (float-sign (aref result 0)))))
+                (dotimes (i 2) (append-row (vector most-positive-single-float 1d0)))
+                (rove:ok (equal "22003" (scan))))
+           (discard-transaction-replacements *backend*)))))
+   :resident-limit 1))
+
 (rove:deftest instrumented-integer-aggregates-preserve-scan-pulls
     (call-with-page-publication-test
      (lambda ()

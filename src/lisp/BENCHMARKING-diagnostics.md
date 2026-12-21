@@ -2,6 +2,55 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 typed floating sums
+
+PostgreSQL uses `float4pl` and `float8pl` for SUM. Read canonical
+fixed-width fields into accumulators at the input precision and mask
+traps once per page. The first non-NULL input initializes each total,
+including negative zero. Later additions check overflow in physical
+row and descriptor order. NULL-bearing and short tuples share the
+prefix decoder. Filters, instrumentation and other transitions keep
+the general executor.
+
+Archive `pg-float-reduce.JblMtR` compares separate parent and revised
+servers against C. Each row has 16 matched batches of 16 queries on
+8,192 rows. The last three use staggered NULLs and trailing text.
+Paired changes and CPU/C medians are computed independently.
+
+| Query | Median CPU/C before → after | Paired CPU | Allocation | Within 3× |
+|---|---|---|---|---|
+| Float4 and float8 sums, COUNT(*) | 3.62 → 1.71 | −52.03% | −89.79% | 3 → 16 |
+| Float4 sum | 2.80 → 2.05 | −26.12% | −0.12% | 13 → 16 |
+| Float8 sum | 2.99 → 2.19 | −25.33% | −85.00% | 8 → 16 |
+| Reordered sums and two column counts | 3.59 → 2.11 | −39.80% | −81.22% | 0 → 16 |
+
+All 64 batches used less CPU and 63 took less elapsed time. CPU passes
+rose from 24 to 64 at 3× and from 3 to 24 at 2×. Both builds passed
+64/64 at 2× RSS growth. Maximum growth was 3,192/3,556/4,120 KiB
+(parent/revised/C), with absolute peaks of 164,392/163,928/18,648 KiB.
+The original dual SUM batch dropped from 4,454,056 to 454,576 bytes
+allocated. C comparisons covered NULLs, infinities, NaNs, three
+overflow cases and timed scan counters.
+
+The five existing groups, including the first SUM row, moved from
+150 to 169/188 at 3× CPU and 16 to 36 at 2×. Both passed 188/188
+at 2× RSS growth. Float8 extrema on mixed rows slowed 6.79% to
+2.74×, while the separate float8 extrema control improved 3.87%
+to 2.51×. Neither runs the new transitions. All six timed integer
+plans matched. The integer prefix holdout passed 34/48 CPU pairs
+at 3× and all 48 at 2× RSS growth.
+
+Fresh P01–P05 controls passed 80/83 CPU medians and 242/249 pairs
+at 3× (131 pairs at 2×). A startup failure after ten complete pairs
+left those observations intact. The remaining cases resumed with the
+first missing pair. P01–P04 passed 204/204 at 3×. P05 missed seven
+pairs and three medians. Projection, parameterized index and right
+join measured 3.30×, 4.33× and 3.59×. Separate paired checks passed
+35/36 for both builds, with revised medians of 2.15×, 2.18× and 2.12×.
+All 249 RSS growth pairs passed 2×. Maximum growth was 12,032/17,068
+KiB and absolute peaks were 172,112/31,588 KiB (Lisp/C). These
+diagnostics leave the frozen Suite v1 scoreboard unchanged.
+
 ## P02 multiple aggregate input columns
 
 Following PostgreSQL's `ExecBuildAggTrans`, bind direct arguments before
