@@ -1258,8 +1258,9 @@ belong to the stage input and must be detached for the consumer."
                (window-transition-read-inputs transition) nil
                resident nil pending nil))))))
 
-(defun terminal-window-result-indices (node)
-  "Map bare targets to results for the wire receiver and identify buffered stages.
+(defun terminal-window-result-indices (node &optional sorted-p)
+  "Map bare targets to results. Negative indices identify one-based scan
+columns copied into a final sort before the RANGE reader advances.
 Without ORDER BY all rows are peers in RANGE mode. ROWS prefixes still
 depend on the current position. Only a terminal receiver can discard
 the original rows and their presence metadata."
@@ -1268,6 +1269,8 @@ the original rows and their presence metadata."
              (not *query-plan-instrumentation-p*) (not *datum-origin-capture*))
     (let* ((stage (second (third node)))
            (functions (getf stage :functions))
+           (width (when (and sorted-p functions)
+                    (reduce #'min functions :key (lambda (fn) (getf fn :slot)))))
            (frame (getf stage :frame))
            (mode (cond ((eq (first frame) :range-offset)
                         (when (every #'window-aggregate-descriptor-p functions) :range))
@@ -1287,8 +1290,13 @@ the original rows and their presence metadata."
                       for index = (and (eq (first expr) :col)
                                        (position (1- (second expr)) functions
                                                  :key (lambda (descriptor) (getf descriptor :slot))))
-                      unless index return nil
-                        collect index) mode)))))
+                      for source = (and width (eq mode :range) (not index)
+                                        (eq (first expr) :col) (<= 1 (second expr) width)
+                                        (member (expr-type expr) '(:int2 :int4 :int8))
+                                        (window-input-expression expr))
+                      if index collect index
+                        else if (eq (first source) :col) collect (- (second source))
+                               else return nil) mode width)))))
 
 (defun reduce-terminal-window (input aggregates indices)
   "Return the common target values and the number of rows sharing them.
@@ -1319,7 +1327,7 @@ directly. The ordinary group iterator also needs padded rows for replay."
 
 (defun terminal-window-input (input stage &optional final-order)
   "Keep owned scan rows when a terminal window can discard its extra slots.
-For LEAD/LAG under a final sort the stage decorator may also compute keys,
+Under a final sort the stage decorator may also compute keys,
 provided it evaluates each exactly once in analysis order. Arguments and
 the final sort may reuse plain columns but never recompute a key."
   (labels ((fallback () (return-from terminal-window-input (values input stage final-order)))
@@ -1336,10 +1344,8 @@ the final sort may reuse plain columns but never recompute a key."
              (mapcar (lambda (item) (cons (funcall function (car item)) (cdr item))) order))
            (restore-function (descriptor)
              (let ((copy (copy-list descriptor)))
-               (if final-order
-                   ;; Relative readers only evaluate the value, offset and default.
-                   (setf (getf copy :input) (mapcar #'restore (getf descriptor :input)))
-                   (map-window-row-expressions #'restore copy))
+               ;; With a final sort the stage decorator owns key evaluation.
+               (map-window-row-expressions #'restore copy :keys-p (null final-order))
                copy)))
     (unless (and (eq (first input) :window-input)
                  (getf stage :private-input-p)
@@ -1355,32 +1361,40 @@ the final sort may reuse plain columns but never recompute a key."
         (fallback))
       (values (third input) copy (restore-order final-order #'restore)))))
 
-(defun make-sorted-relative-window-input (node relations order)
-  "Feed a projected-only sort from LEAD/LAG results and borrowed source columns.
+(defun make-sorted-window-input (node relations order)
+  "Feed a projected-only sort from buffered results and borrowed source columns.
 The ordinary projector copies the entire window row to fill its output slots.
 Here the sort keeps only a fresh target vector and extracts keys before
 the next pull. Return the corresponding sort order as a second value
 when column positions change. The first zero-based result slot bounds
 the one-based input column numbers. Reject keys needing unwritten slots."
-  (multiple-value-bind (indices mode) (terminal-window-result-indices node)
-    (when (and indices (eq mode :relative))
+  (multiple-value-bind (indices mode width) (terminal-window-result-indices node t)
+    (when (and indices (member mode '(:relative :range)))
       (let* ((window (third node))
              (stage (second window))
-             (width (reduce #'min (getf stage :functions) :key (lambda (fn) (getf fn :slot))))
              (pair (cons nil nil)))
         (when (loop for (key) in order
                     always (case (first key)
                              (:sort-output t)
-                             (:col (<= 1 (second key) width))))
+                             (:col (and (eq mode :relative) (<= 1 (second key) width)))))
           (multiple-value-bind (input stage keys) (terminal-window-input (third window) stage order)
-            (values
-             (make-buffered-window-stage
-              (make-physical-plan-iterator input relations) stage nil
-              (lambda (results row)
-                (setf (car pair) (map 'vector (lambda (index) (svref results index)) indices)
-                      (cdr pair) row)
-                (values pair t)))
-             keys)))))))
+            (when (or (eq mode :relative) (not (eq input (third window))))
+              (values
+               (make-buffered-window-stage
+                (make-physical-plan-iterator input relations) stage
+                (when (eq mode :range) (getf stage :functions))
+                (if (some #'minusp indices)
+                    (lambda (results row)
+                      (flet ((target (index)
+                               (if (minusp index) (aref row (1- (- index))) (svref results index))))
+                        (setf (car pair) (map 'vector #'target indices)
+                              (cdr pair) row)
+                        (values pair t)))
+                    (lambda (results row)
+                      (setf (car pair) (map 'vector (lambda (index) (svref results index)) indices)
+                            (cdr pair) row)
+                      (values pair t))))
+               keys))))))))
 
 (defun bind-forward-window-value (expression)
   "Repeated IGNORE NULLS targets must give the same result on each visit.

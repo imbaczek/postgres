@@ -899,6 +899,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   brought ten partitions from 3.74×/3.89× to 2.77×/2.73× in a fresh
   comparison. All eight medians met 3×. One descending sample
   reached 3.07×. Both ten-partition directions remain above 2×.
+  [Direct RANGE projection](BENCHMARKING-joins.md#projecting-sorted-range-results)
+  reduced ten-partition spill medians to 2.33× and 2.53×. The eight
+  shapes passed 24/24 CPU pairs at 3× and 24/24 RSS growth pairs at
+  2×. The two spill directions still exceed the CPU stretch goal.
 - [x] Estimate computed scalar inequalities in P02/P06 joins. The
   [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
   check row estimates and incremental costs against C. All 40 affected

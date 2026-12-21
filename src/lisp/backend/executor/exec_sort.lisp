@@ -695,7 +695,12 @@ and the 256-entry histogram in BUCKETS."
   (let ((start (aref (compact-sort-run-offsets run) index)))
     (values start (compact-sort-frame-end (compact-sort-run-frames run) start))))
 
-(defun make-integer-window-run (item order budget)
+(defun window-run-row-layout-p (data width fields)
+  "Only the common trailing NULLs can be omitted from a packed window run."
+  (and (simple-vector-p data) (= width (length data))
+       (loop for i from fields below width always (eq +null+ (aref data i)))))
+
+(defun make-integer-window-run (item order budget prefix)
   "Store decorated integer rows without a recursive frame per input.
 Window keys are already evaluated. Keep one or two radix columns and
 a flat array of row values, omitting only the shared trailing NULLs.
@@ -717,9 +722,17 @@ advancing the count so ordinary sorting can resume with the same item."
            (stride (* 4 (+ keys fields)))
            (capacity (floor (- budget +compact-sort-run-fixed-bytes+)
                             (+ stride +compact-sort-run-permutation-entry-bytes+))))
-      (unless (and (plusp capacity)
-                   (loop for i below fields always (typep (aref row i) '(signed-byte 32))))
-        (return-from make-integer-window-run nil))
+      ;; A nullable column can look like padding in a single row. Check
+      ;; the buffered rows before reserving arrays sized from work_mem.
+      (flet ((fits-p (data)
+               (and (window-run-row-layout-p data width fields)
+                    (loop for i below fields always (typep (aref data i) '(signed-byte 32))))))
+        (unless (and (plusp capacity) (fits-p row)
+                     (loop for old in prefix
+                           do (check-for-interrupts)
+                           always (let ((saved (query-sort-item-row old)))
+                                    (and (consp saved) (fits-p (cdr saved))))))
+          (return-from make-integer-window-run nil)))
       (let* ((values (make-array (* capacity fields) :element-type '(signed-byte 32)))
              (first-key (make-array capacity :element-type '(signed-byte 32)))
              (second-key (when (= keys 2) (make-array capacity :element-type '(signed-byte 32))))
@@ -733,13 +746,12 @@ advancing the count so ordinary sorting can resume with the same item."
                           (sequence (query-sort-item-sequence next))
                           (offset (* index fields)))
                      (unless (and (simple-vector-p key) (= keys (length key))
-                                  (simple-vector-p data) (= width (length data))
+                                  (window-run-row-layout-p data width fields)
                                   (null (query-sort-item-keys next))
                                   (null (query-sort-item-with-metadata-origins next))
                                   (equalp saved-presence (query-sort-item-with-metadata-presence next))
                                   (or (zerop index) (= sequence (+ base index)))
-                                  (every (lambda (k) (typep k '(signed-byte 32))) key)
-                                  (loop for i from fields below width always (eq +null+ (aref data i))))
+                                  (every (lambda (k) (typep k '(signed-byte 32))) key))
                        (return-from pack :unsupported))
                      (dotimes (i fields)
                        (let ((value (aref data i)))
@@ -944,9 +956,10 @@ for a full run and fall back without evaluating input expressions again."
                ;; REVERSE needs a temporary cons per item until the prefix is accepted.
                (budget (- (min limit #x100000000 array-total-size-limit) used bytes (* 16 (length prefix)))))
           (unless (and (plusp budget)
-                       (setf run (funcall (if (eq (query-sort-run-buffer-compact-key-slots buffer) :window)
-                                              #'make-integer-window-run #'make-integer-projection-run)
-                                          item (query-sort-run-buffer-order buffer) budget))
+                       (setf run (let ((order (query-sort-run-buffer-order buffer)))
+                                   (if (eq (query-sort-run-buffer-compact-key-slots buffer) :window)
+                                       (make-integer-window-run item order budget prefix)
+                                       (make-integer-projection-run item order budget))))
                        (loop for old in (reverse prefix)
                              do (check-for-interrupts)
                              always (eq :accepted (append-item old))))

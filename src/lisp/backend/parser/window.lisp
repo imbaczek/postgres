@@ -516,14 +516,15 @@
        (getf target :expr)))
     named-windows))
 
-(defun map-window-row-expressions (function descriptor)
+(defun map-window-row-expressions (function descriptor &key (keys-p t))
   "Rewrite expressions evaluated against partition rows. RANGE offsets are evaluated separately."
   (setf (getf descriptor :input) (if (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value))
                                      (mapcar function (getf descriptor :input))
-                                     (funcall function (getf descriptor :input)))
-        (getf descriptor :partition) (mapcar function (getf descriptor :partition))
-        (getf descriptor :order) (mapcar (lambda (item) (cons (funcall function (car item)) (cdr item)))
-                                         (getf descriptor :order)))
+                                     (funcall function (getf descriptor :input))))
+  (when keys-p
+    (setf (getf descriptor :partition) (mapcar function (getf descriptor :partition))
+          (getf descriptor :order) (mapcar (lambda (item) (cons (funcall function (car item)) (cdr item)))
+                                           (getf descriptor :order))))
   (when (getf descriptor :aggregate-filter)
     (setf (getf descriptor :aggregate-filter) (funcall function (getf descriptor :aggregate-filter)))))
 

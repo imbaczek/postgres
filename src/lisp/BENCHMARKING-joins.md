@@ -992,6 +992,84 @@ checks cover nullable inputs, text extrema, filtered sums and empty
 frames at both memory settings. The supplemental archive is
 `../pg-ha-artifacts/pg-window-rows.2LC3kI`. Suite v1 is unchanged.
 
+## Projecting sorted RANGE results
+
+The [bounded extrema workload](#bounded-queues-for-moving-extrema)
+selects a scan column alongside three aggregates. Six of eight shapes
+require a final sort. As in [ExecWindowAgg](../backend/executor/nodeWindowAgg.c),
+project output from the current input and the aggregate results. A private
+sequential scan can omit the padded key and result slots when the final
+sort uses projected keys. Copy integer targets before advancing the
+partition reader. Keep ordinary projection if the input or FILTER
+reuses a computed key. The stage must evaluate those keys exactly once.
+
+The first prototype allocated 43% more on the resident ten-partition
+cases. Depending on the row crossing the packing threshold, the sorter
+could reserve arrays from the remaining budget before discovering NULLs
+in the buffered rows. Check the prefix for integer fields and a common
+trailing NULL layout before reserving that space. The regular sorter
+retains all items on rejection.
+
+Against `318c4fb43eb`, alternate six triples per shape on CPU 10,
+three executions per measurement. Compare all 5,000 rows with C.
+With the prefix check, CPU improved in 35/36 final-sort pairs and
+allocation in 36/36. Median paired changes were −18.67% and −37.31%.
+Both versions passed 48/48 at 3× CPU, with 35 → 36 at 2×.
+The shared process accumulated a 28,480 KiB high-water increase
+(189,768 KiB peak), versus 4,028 KiB for C (18,412 KiB peak).
+Only 13/48 per arm met 2× RSS in that process. Both arms inherited
+the same peaks. Use separate builds to compare memory.
+
+On CPU 6, three fresh server pairs per build gave the following
+median CPU ratios to C for the [eight queries](#bounded-queues-for-moving-extrema).
+The ascending single partition bypasses the final sort.
+
+| work_mem | Partitions | ASC before | ASC after | DESC before | DESC after |
+|---|---:|---:|---:|---:|---:|
+| 64 KiB | 1 | 1.532 | 1.467 | 1.650 | 1.478 |
+| 64 KiB | 10 | 2.800 | 2.332 | 2.726 | 2.528 |
+| 4 MiB | 1 | 0.718 | 0.620 | 0.671 | 0.540 |
+| 4 MiB | 10 | 1.645 | 1.239 | 1.533 | 1.503 |
+
+Both builds passed 24/24 at 3× CPU and 2× RSS growth. CPU passes
+at 2× rose from 18 to 19. Final-sort CPU improved in 15/18 pairs
+(median −13.87%) and allocation in 18/18 (−37.40%). Plans matched.
+Maximum growth fell from 6,612 to 5,676 KiB and absolute peak from
+166,592 to 165,192 KiB. C grew by 4,340 and 4,412 KiB respectively
+and peaked at 18,796 and 18,840 KiB.
+
+The intermediate build tested the source column index on every
+LEAD/LAG target too. It had one 3.05× descending spill sample with
+1.53 ms GC and lost six 2× pairs on the 12 relative controls.
+Alternating eight pairs of 24 executions per control on CPU 9
+showed +7.95% CPU for fixed LAG and +9.17% for variable LAG.
+Select the original results-only projector once when no target
+needs a scan column. The same 96 comparisons then measured −0.23%
+overall with unchanged median allocation. The two LAG deltas
+were +3.07% and +1.78%. Skewed partitions still cost +4.68%.
+
+Fresh controls on CPU 6 gave a weaker result. All 45 aggregate pairs
+stayed within 2× CPU and RSS growth (+1.49% median paired CPU).
+The 12 relative controls kept 11/12 CPU medians within 3× but lost
+two 3× pairs (33 → 31 of 36) and five 2× pairs (23 → 18). Median
+paired CPU rose 5.90% for Lisp and 6.85% for C. Small partitions
+and nullable LEAD each missed
+once without GC. Skewed LAG missed all three times on both builds
+(7.02× → 6.45×), spending 2.42–2.67 ms per final observation in GC.
+All 36 RSS growth pairs remained within 2×. Across both control sets,
+maximum Lisp growth and peak were 2,268 and 161,912 KiB, versus
+5,648 and 20,032 KiB for C. The fresh control losses remain a risk
+despite the flat alternating comparison.
+
+The [window tests](t/interop/windows.py) compare repeated targets,
+nullable bigint values and FILTER across resident and spilled sorts.
+An admission trace showed that ordering by `i / 2` accepts
+`sum(i)` but declines `sum(i / 2)` and a FILTER on the same key.
+Local archive `pg-window-targets.fNVxZU` includes the drivers, query
+plans and raw measurements. Use `alt3` for the alternating RANGE
+prototype and `isolated` for the final build. These are supplemental
+measurements. Suite v1 is unchanged.
+
 ## Flat partition replay
 
 The [bounded queue workload](#bounded-queues-for-moving-extrema) spilled

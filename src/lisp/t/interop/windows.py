@@ -396,6 +396,20 @@ def check_moving_extrema_spill(peers, base, socket):
     expected, actual = [peer.query(sql) for peer in peers]
     assert len(expected) == 5000 and expected == actual
     assert spill_counter(base, socket) > before
+    # A private scan can pass the source slots and aggregate results
+    # straight to the final sort. Exercise both spill and resident replay.
+    for peer in peers:
+        peer.query("CREATE TABLE win_extrema(i integer, v bigint)")
+        peer.query("INSERT INTO win_extrema SELECT i, CASE WHEN i%4=0 THEN NULL ELSE i%19 END "
+                   "FROM generate_series(1,5000) g(i)")
+    sql = ("SELECT i, v, min(v) OVER w, max(v) FILTER (WHERE v>3) OVER w, i, count(v) OVER w "
+           "FROM win_extrema WINDOW w AS (PARTITION BY i%10 ORDER BY i DESC "
+           "RANGE BETWEEN 23 PRECEDING AND 2 FOLLOWING) ORDER BY i")
+    for memory in ("64kB", "4MB"):
+        for peer in peers:
+            peer.query(f"SET LOCAL work_mem = '{memory}'")
+        expected, actual = [peer.query(sql) for peer in peers]
+        assert len(expected) == 5000 and expected == actual
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)
