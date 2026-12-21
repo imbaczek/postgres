@@ -301,12 +301,16 @@ this message and leave integer type selection to normal analysis."
 
 (defun parse-uncached-simple-message (sql)
   "Borrow token storage only for untracked messages outside syntax reuse.
-Detach it before scanning so nested parses and errors cannot reuse live data."
+Detach it before scanning so nested parses and errors cannot reuse live data.
+A single INSERT also returns its private VALUES list for one-shot analysis."
   (multiple-value-bind (tokens used)
       (tokenize sql (shiftf *simple-query-token-buffer* nil))
-    (prog1 (parse-statements sql :tokens tokens :collect-activity-text-p t)
+    (let ((statements (parse-statements sql :tokens tokens :collect-activity-text-p t)))
       (when (<= 128 (length tokens) 8192)
-        (setf *simple-query-token-buffer* (fill tokens nil :end used))))))
+        (setf *simple-query-token-buffer* (fill tokens nil :end used)))
+      (values statements
+              (when (and (null (rest statements)) (eq (getf (first statements) :type) :insert))
+                (getf (first statements) :rows))))))
 
 (defun parse-simple-message (sql)
   "Use bounded syntax reuse only for ordinary, short, untracked SQL.

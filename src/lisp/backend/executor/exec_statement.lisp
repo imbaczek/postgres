@@ -389,11 +389,12 @@ Advance the command ID after each successful non-transaction statement."
                      (progn
                        (unless statements-p (publish-backend-activity-query *backend* query))
                        (arm-statement-timeout)
-                       (let ((stmts (if statements-p statements
-                                        (if (or *statement-statistics-store* prepare-only-p)
-                                            (parse-statements query :collect-activity-text-p t
-                                                                    :collect-statement-text-p (when *statement-statistics-store* :defer))
-                                            (parse-simple-message query)))))
+                       (multiple-value-bind (stmts *disposable-insert-rows*)
+                           (cond (statements-p statements)
+                                 ((or *statement-statistics-store* prepare-only-p)
+                                  (parse-statements query :collect-activity-text-p t
+                                                          :collect-statement-text-p (when *statement-statistics-store* :defer)))
+                                 (t (parse-simple-message query)))
                          (check-for-interrupts)
                          (prog1
                              (cond

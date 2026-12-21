@@ -24,6 +24,16 @@
                (sql-type-display-name target) (sql-type-display-name source)))
     (list* :assignment expression (or assignment-type (list :type target :typmod typmod)))))
 
+(defvar *disposable-insert-rows* nil
+  "Exact VALUES list returned by the uncached simple parser for immediate execution.
+Prepared, tracked, caller-supplied and nested statements do not own this list.")
+
+(defun integer-input-properties (value)
+  (ecase (sql-integer-literal-type value)
+    (:int4 '(:type :int4 :typmod -1))
+    (:int8 '(:type :int8 :typmod -1))
+    (:numeric '(:type :numeric :typmod -1))))
+
 (defun analyze-insert-values-input (raw scope)
   "Share immutable metadata for bare integer VALUES inputs. General expression
 analysis needs writable constant properties for casts and annotations, but
@@ -31,10 +41,7 @@ these leaves go directly to assignment coercion with their original SQL type."
   (cond ((eq (first raw) :default) :default)
         ((and (eq (first raw) :const) (integerp (second raw)))
          (list* :const (second raw)
-                (ecase (sql-integer-literal-type (second raw))
-                  (:int4 '(:type :int4 :typmod -1))
-                  (:int8 '(:type :int8 :typmod -1))
-                  (:numeric '(:type :numeric :typmod -1)))))
+                (integer-input-properties (second raw))))
         ;; Assignment immediately replaces an unknown literal with a typed
         ;; constant. Only view analysis needs an intermediate source mapping.
         ((and (in-unknown-constant-p raw) (null (cddr raw))
@@ -61,17 +68,61 @@ with other inputs and destinations of the same kind, respectively."
                       column :assignment-type assignment-type)))
     inputs))
 
+(defun analyze-owned-insert-literal (input column assignment-type)
+  "Reuse a private constant when assignment cannot change its value or fail.
+Quoted inputs still run through type input during analysis. Keep narrowing
+and possible truncation in the executor to preserve row error order."
+  (let* ((value (second input))
+         (target (pg-column-type column))
+         (direct
+           (if (integerp value)
+               (case target
+                 (:int2 (typep value '(signed-byte 16)))
+                 (:int4 (typep value '(signed-byte 32)))
+                 (:int8 (typep value '(signed-byte 64))))
+               (case target
+                 ((:int2 :int4 :int8 :bool :uuid :text) t)
+                 (:varchar (let ((limit (sql-varchar-typmod-length (pg-column-typmod column))))
+                             (or (eq value +null+) (not limit) (<= (length value) limit))))))))
+    (cond (direct
+           (unless (integerp value)
+             (setf (second input) (cast-sql-text-literal value target -1)))
+           (setf (cddr input) assignment-type)
+           input)
+          (t
+           (when (integerp value)
+             (setf (cddr input) (integer-input-properties value)))
+           (analyze-subquery-assignment input column :assignment-type assignment-type)))))
+
+(defun analyze-owned-insert-row (row destinations scope)
+  "Bare literals need no parameter resolution before assignment. Keep the
+two-pass analyzer for the entire row when any input needs that step."
+  (if (every (lambda (item)
+               (and (eq (first item) :const) (null (cddr item))
+                    (or (integerp (second item)) (in-unknown-constant-p item))))
+             row)
+      (loop for cell on row
+            for (column . assignment-type) in destinations
+            do (setf (car cell) (analyze-owned-insert-literal (car cell) column assignment-type))
+            finally (return row))
+      (analyze-insert-values-row row destinations scope)))
+
 (defun analyze-insert-values-rows (raw-rows attnums columns scope)
   "Keep assignments in row order for both execution and expression walks."
-  (let ((destinations (loop for attnum in attnums
-                            for column = (aref columns (1- attnum))
-                            collect (list column :type (pg-column-type column)
-                                                 :typmod (pg-column-typmod column))))
-        (width (length attnums)))
-    (loop for row in raw-rows
+  (let* ((destinations (loop for attnum in attnums
+                             for column = (aref columns (1- attnum))
+                             collect (list column :type (pg-column-type column)
+                                                  :typmod (pg-column-typmod column))))
+         (width (length attnums))
+         (owned (and (cdr raw-rows) (eq raw-rows *disposable-insert-rows*)
+                     (not *view-constant-sources*) (not *persistent-expression-context*))))
+    (loop for cell on raw-rows
+          for row = (car cell)
           do (unless (= (length row) width)
                (ereport "42601" "VALUES lists must all be the same length"))
-          collect (analyze-insert-values-row row destinations scope))))
+          if owned do (setf (car cell) (analyze-owned-insert-row row destinations scope))
+            else collect (analyze-insert-values-row row destinations scope) into analyzed
+          finally (return (if owned raw-rows analyzed)))))
 
 (defun analyze-dml-set-subquery (source width scope)
   "Analyze a SET subquery once and expose its typed fields in output order."
@@ -1204,11 +1255,14 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
         (width (length (pg-class-columns table))))
     (and (rest rows)
          (null (getf prepared :insert-source-plan))
+         (null (getf prepared :indirect-input-rows))
          (every (lambda (row)
                   (and (= (length row) width)
                        (every (lambda (expression)
-                                (and (consp expression) (eq (first expression) :assignment)
-                                     (immutable-literal-expression-p (second expression))))
+                                (and (consp expression)
+                                     (case (first expression)
+                                       (:const t)
+                                       (:assignment (immutable-literal-expression-p (second expression))))))
                               row)))
                 rows)
          (inline-heap-insert-target-p prepared table xid allow-indexes-p))))
@@ -1249,7 +1303,10 @@ With VALUES-BUFFER, return only the owned tuple octets and reuse the buffer
 on the next call. Otherwise return the values, tuple, and varlena as a list.
 Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
   (handler-case
-      (let* ((evaluate (lambda (expression) (eval-subquery-assignment expression nil)))
+      (let* ((evaluate (lambda (expression)
+                         (if (eq (first expression) :const)
+                             (second expression)
+                             (eval-subquery-assignment expression nil))))
              (values (if values-buffer
                          (map-into values-buffer evaluate expressions)
                          (map 'vector evaluate expressions))))

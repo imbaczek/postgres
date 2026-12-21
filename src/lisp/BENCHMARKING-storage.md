@@ -2,6 +2,68 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 private VALUES rows
+
+For a single uncached simple INSERT, the parser can give the analyzer
+exclusive use of its VALUES list. Reuse bare literals and attach the
+destination type once per column. As in PostgreSQL's
+[transformInsertRow](../backend/parser/analyze.c), process assignments in
+column order. Quoted values still go through type input. Keep execution
+checks for narrowing and overlength varchar, including trailing spaces.
+Rows containing DEFAULT or expressions keep two-pass analysis. Cached,
+prepared, tracked and multi-statement input retains reusable syntax.
+
+Against `7280382a01e`, repeat the [scanner comparison](#p11-scanner-storage)
+in both startup orders. Setup CPU fell in 22/24 pairs, total CPU in 15/24
+and allocation in 24/24. Both builds met 2× C for total CPU and RSS growth
+in all 24. These are diagnostics outside the frozen Suite v1 score.
+
+| Input | Setup CPU | Total CPU | Allocation | Total GC ms before / after |
+|---|---:|---:|---:|---:|
+| UUID | −17.96% | −7.57% | −23.61% | 0 / 0 |
+| int8 | −14.84% | −8.77% | −27.05% | 0 / 0 |
+| int4 | −12.49% | −7.98% | −25.15% | 0 / 0 |
+| varchar(127) | −12.25% | +4.22% | −18.25% | 27.03 / 18.95 |
+| All | −14.76% | −6.13% | −25.14% | 27.03 / 18.95 |
+
+P08 indexed setup provides an independent check across nine workloads
+and three trials. CPU fell in 19/27 pairs (median −6.03%) and allocation
+in 27/27 (−13.70%). Ordered CPU fell 11.55%, shuffled 2.77%. CPU pairs
+within 3× rose from 23 to 24 as shuffled int8 moved from 3.066× to
+2.896× at the median. Shuffled text remained over target at 3.047×.
+Both builds passed 12/27 CPU and 27/27 growth pairs at 2×. Total GC CPU
+fell from 1,219 to 1,066 ms.
+
+For P10, six alternating trials per case on CPU 10 gave 227/396 CPU
+wins (median −2.94%) and 309/396 allocation wins (−4.57%). Plain INSERT
+saved 3.91% CPU and FK INSERT 2.96%. GC CPU rose from 17.96 to 39.25 ms.
+Grouped runs in opposite orders against C gave a much larger 14.58%
+CPU reduction, including 13.35% for cascade alone. Use the alternating
+estimate given this movement in the control. In the grouped comparisons
+against C, both builds met 3× on 66/66 medians and 2× on 63/66.
+CPU pairs rose from 383 to 390 at 3×
+and 325 to 354 at 2×. All 396 growth pairs met 2×.
+
+Run the 12 uninstrumented P11 jobs separately on CPU 6, parent first.
+All 28 read medians met 3×, with 27 → 28 at 2×. CPU pairs at 3× rose
+from 844 to 854 (14 → 19 complete phases), and at 2× from 691 to 754
+(one → zero complete phases). All 868 growth pairs met 2×. Median
+paired read CPU moved −1.48% for Lisp and −1.81% for C. Varchar reads
+alone moved −0.02% for Lisp and −2.22% for C. A separate candidate trace
+found no collections in 868 measured windows, including 28 CPU misses
+at 3×. Collections remain possible given the combined results above.
+
+| Diagnostic | Peak RSS KiB, parent / new / C | Maximum growth KiB, parent / new / C |
+|---|---:|---:|
+| P11 combined | 165540 / 165528 / 25840 | 5088 / 5224 / 11452 |
+| P08 setup | 226008 / 231120 / 70584 | 65744 / 71572 / 55892 |
+| P10 grouped | 165264 / 166072 / 28176 | 5180 / 6056 / 15192 |
+| P11 reads | 165192 / 161164 / 25868 | 5140 / 1608 / 11472 |
+
+Archive `pg-input.z39Lmz` contains the drivers and raw measurements.
+After timing, the reusable syntax branch returned to collecting its
+output in one pass. The private branch still updates the same lists.
+
 ## P11 scanner storage
 
 The scanner used to allocate a list cell per token. The recursive descent

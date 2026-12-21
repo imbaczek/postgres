@@ -113,6 +113,63 @@
                    "INSERT INTO dst DEFAULT VALUES RETURNING *"))
       (rove:ok (eq :insert (getf (first (parse-statements sql)) :type)) sql)))
 
+(cl-spec:defproperty disposable-values-match-reusable-analysis
+    ((magnitude (range integer 0 10000000000)) (width (range integer 1 32)))
+  (:about analyze-insert-values-rows)
+  (:trials (:normal 64))
+  (let* ((raw (list (list (list :const magnitude) (list :const "λ") (list :const "123"))
+                    (list (list :const (- magnitude)) (list :const +null+) (list :const "456"))))
+         (columns (vector (make-pg-column :attnum 1 :type :int8 :typmod -1)
+                          (make-pg-column :attnum 2 :type :varchar :typmod (+ 4 width))
+                          (make-pg-column :attnum 3 :type :int4 :typmod -1)))
+         (scope (make-select-scope))
+         (expected (analyze-insert-values-rows raw '(1 2 3) columns scope))
+         (first-input (caar raw))
+         (*disposable-insert-rows* raw)
+         (actual (analyze-insert-values-rows raw '(1 2 3) columns scope)))
+    (and (eq actual raw)
+         (eq (caar actual) first-input)
+         (loop for a in actual for b in expected
+               always (loop for constant in a for assignment in b
+                            always (and (eq (first constant) :const)
+                                        (equal (cddr constant) (cddr assignment))
+                                        (equal (eval-expr constant nil)
+                                               (eval-subquery-assignment assignment nil))))))))
+
+(rove:deftest disposable-insert-rows-require-a-private-parse
+    (unit-check-property 'disposable-values-match-reusable-analysis)
+  (let* ((*simple-query-parses* (make-array 16 :initial-element nil))
+         (*simple-query-token-buffer* nil)
+         (short "INSERT INTO dst VALUES (1,'a'),(DEFAULT,'b'),(3,'c'::text)")
+         (sql (concatenate 'string short (make-string 300 :initial-element #\Space)))
+         (columns (vector (make-pg-column :attnum 1 :type :int8 :typmod -1)
+                          (make-pg-column :attnum 2 :type :varchar :typmod 9)))
+         (scope (make-select-scope)))
+    (rove:ok (null (nth-value 1 (parse-simple-message short))))
+    (rove:ok (null (nth-value 1 (parse-simple-message (concatenate 'string sql "; SELECT 1")))))
+    (multiple-value-bind (statements *disposable-insert-rows*) (parse-simple-message sql)
+      (let* ((raw (getf (first statements) :rows))
+             (other (copy-tree raw))
+             (expected (analyze-insert-values-rows other '(1 2) columns scope)))
+        (rove:ok (and (eq raw *disposable-insert-rows*) (equal other raw)))
+        (let ((rows (analyze-insert-values-rows raw '(1 2) columns scope)))
+          (rove:ok (equal (mapcar #'second (first rows)) '(1 "a")))
+          (rove:ok (equal (rest rows) (rest expected))))
+        (rove:ok (equal (analyze-insert-values-rows other '(1 2) columns scope) expected))))))
+
+(rove:deftest disposable-insert-keeps-execution-errors
+    (let* ((columns (vector (make-pg-column :attnum 1 :type :int2 :typmod -1)
+                            (make-pg-column :attnum 2 :type :varchar :typmod 6)))
+           (*disposable-insert-rows*
+             (getf (first (parse-statements "INSERT INTO dst VALUES (32767,'ab'),(32768,'abc'),(-32769,'ab ')")) :rows))
+           (rows (analyze-insert-values-rows *disposable-insert-rows* '(1 2) columns (make-select-scope))))
+      (rove:ok (equal (mapcar #'first (first rows)) '(:const :const)))
+      (flet ((state (assignment)
+               (handler-case (eval-subquery-assignment assignment nil)
+                 (pg-error (e) (pg-error-sqlstate e)))))
+        (rove:ok (equal (mapcar #'state (second rows)) '("22003" "22001")))
+        (rove:ok (equal (mapcar #'state (third rows)) '("22003" "ab"))))))
+
 (rove:deftest values-unknown-inputs-use-destination-type
     (let* ((scope (make-select-scope))
            (column (make-pg-column :attnum 1 :type :int8 :typmod -1))

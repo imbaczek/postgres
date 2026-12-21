@@ -1148,6 +1148,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   in the median, with savings in all 24 pairs. Total GC CPU fell from
   40.56 to 23.26 ms. The [UUID collections](BENCHMARKING-storage.md#p11-uuid-collections)
   disappeared in the new trace, while varchar collected during reads.
+- [x] [Reuse private VALUES rows](BENCHMARKING-storage.md#p11-private-values-rows)
+  for uncached simple INSERT batches. P11 setup CPU fell 14.76% and
+  setup plus reads allocated 25.14% less. P08 indexed setups saved
+  6.03% CPU and 13.70% allocation. Monitor varchar total CPU separately.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
   [Direct INSERT walks](BENCHMARKING-writes.md#walking-insert-assignments-directly)
   saved about 1.7 MB per setup. GC traces showed collections moving
