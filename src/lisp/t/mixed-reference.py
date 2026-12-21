@@ -20,9 +20,12 @@ if len(RECOVERY_POINTS) != OPTIONS.runs:
     raise ValueError("P01 mixed requires one recovery point per sample")
 
 
-def configuration(mode):
+def configuration(mode, *, async_commit=False):
     """Workers are logical key partitions visited serially by one connection."""
-    return dict(rows=OPTIONS.rows, repeat=OPTIONS.repeat, workers=memory["CLIENT_COUNT"], mode=mode)
+    workload = dict(rows=OPTIONS.rows, repeat=OPTIONS.repeat, workers=memory["CLIENT_COUNT"], mode=mode)
+    if async_commit:
+        workload.update(synchronous_commit="off", setup_synchronous_commit="on")
+    return workload
 
 
 def transaction(conn, key, mode, *, await_commit=True):
@@ -59,10 +62,17 @@ def transaction(conn, key, mode, *, await_commit=True):
             receive(group)
 
 
-def measure(conn, server, sample, mode):
+def measure(conn, server, sample, mode, *, async_commit=False):
     pid = server.process.pid if server else int(conn.query("SELECT pg_backend_pid()")[0][0])
     ready = reference["support"]["rss_status"](pid)[1]
+    if conn.query("SHOW synchronous_commit") != [["on"]]:
+        raise ValueError("mixed fixture requires synchronous commit")
     memory["prepare"](conn, "mixed_serial", OPTIONS.rows, reference=server is None)
+    if async_commit:
+        # Keep deferred fixture writes out of the first measured snapshot.
+        conn.query("SET synchronous_commit=off")
+        if conn.query("SHOW synchronous_commit") != [["off"]]:
+            raise ValueError("asynchronous commit was not enabled")
 
     def exercise(connection):
         for worker in range(memory["CLIENT_COUNT"]):
@@ -70,7 +80,7 @@ def measure(conn, server, sample, mode):
                 transaction(connection, i * 16 + worker, mode)
 
     record = reference["measure_record"](conn, pid, server, sample, NAME, mode, exercise,
-                                         ready, configuration(mode), capture_wal=True)
+                                         ready, configuration(mode, async_commit=async_commit), capture_wal=True)
     check_table(conn, mode)
     return record
 
@@ -161,14 +171,17 @@ def verify_recovery(server, conn, mode, point):
     return events
 
 
-def report(path):
-    expected = {NAME + "." + mode: configuration(mode) for mode in MODES}
+def report(path, *, async_commit=False):
+    expected = {NAME + "." + mode: configuration(mode, async_commit=async_commit) for mode in MODES}
     results = reference["diagnostic_report"](path, expected, OPTIONS.runs, set(), wal=True)
     for line in path.read_text().splitlines():
         record = json.loads(line)
         if type(record["sample"]) is not int:
             raise ValueError("mixed sample must be an integer")
-        if record["engine"] == "lisp":
+        if async_commit:
+            if "recovery" in record or "recovery_io" in record:
+                raise ValueError("asynchronous sample cannot claim crash recovery")
+        elif record["engine"] == "lisp":
             point = RECOVERY_POINTS[record["sample"] - 1]
             if record.get("recovery") != point:
                 raise ValueError(f"{record['phase']} missing recovery check for {point}")
@@ -178,7 +191,10 @@ def report(path):
                 raise ValueError(f"{record['phase']} wrong recovery message boundaries for {point}")
     for result in results.values():
         result["cpu"]["scope"] = "One C session backend versus all Lisp server threads"
-        result["lisp"]["recovery"] = list(RECOVERY_POINTS)
+        if async_commit:
+            result["synchronous_commit"] = "off"
+        else:
+            result["lisp"]["recovery"] = list(RECOVERY_POINTS)
     return results
 
 
@@ -187,20 +203,24 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--postgres-bin", type=Path)
     action.add_argument("--report", type=Path, metavar="JSONL")
+    parser.add_argument("--async-commit", action="store_true",
+                        help="measure or report synchronous_commit=off with final row checks only")
     args = parser.parse_args()
     if args.report:
-        print(json.dumps(report(args.report), indent=2))
+        print(json.dumps(report(args.report, async_commit=args.async_commit), indent=2))
         return
     if len(os.sched_getaffinity(0)) != 1 or not __debug__:
         parser.error("pin to one CPU and enable Python assertions")
     for sample, point in enumerate(RECOVERY_POINTS, 1):
         for mode in MODES:
             with reference["paired_servers"](args.postgres_bin, sample) as engines:
-                records = [measure(conns[0], server, sample, mode) for conns, server in engines]
-                for (conns, server), record in zip(engines, records, strict=True):
-                    if server:
-                        record["recovery_io"] = verify_recovery(server, conns[0], mode, point)
-                        record["recovery"] = point
+                records = [measure(conns[0], server, sample, mode, async_commit=args.async_commit)
+                           for conns, server in engines]
+                if not args.async_commit:
+                    for (conns, server), record in zip(engines, records, strict=True):
+                        if server:
+                            record["recovery_io"] = verify_recovery(server, conns[0], mode, point)
+                            record["recovery"] = point
             for record in records:
                 print(json.dumps(record), flush=True)
 

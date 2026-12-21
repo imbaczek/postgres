@@ -268,9 +268,9 @@ class Qualification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "samples.jsonl"
 
-            def report():
+            def report(*, async_commit=False):
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                return mixed["report"](path)
+                return mixed["report"](path, async_commit=async_commit)
 
             phases = report()
             self.assertEqual(phases["P01.mixed.serial"]["c"]["wal_insert_bytes"], 30)
@@ -306,6 +306,24 @@ class Qualification(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "wal_insert_bytes"):
                         report()
                 row["wal_insert_bytes"] = size
+
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report(async_commit=True)
+            for row in rows:
+                row["workload"].update(synchronous_commit="off", setup_synchronous_commit="on")
+            with self.assertRaisesRegex(ValueError, "cannot claim crash recovery"):
+                report(async_commit=True)
+            for row in rows:
+                row.pop("recovery", None)
+                row.pop("recovery_io", None)
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report()
+            for phase in report(async_commit=True).values():
+                self.assertEqual(phase["synchronous_commit"], "off")
+                self.assertNotIn("recovery", phase["lisp"])
+            del rows[-1]["workload"]["synchronous_commit"]
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report(async_commit=True)
 
     def test_concurrent_diagnostics(self):
         reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))

@@ -818,6 +818,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   pipeline and batch still missed at 3.107× and 3.042×. Settlement took
   13.08 ms per asynchronous batch against 0.61 ms by default. Keep the
   pending publication and recovery checks in any scheduling changes.
+  The [mixed commit comparison](BENCHMARKING-diagnostics.md#p01-mixed-commit-policies)
+  passed 17/18 default pairs and all 30 recovery probes. With synchronous
+  setup and asynchronous transactions, batch missed all three pairs
+  at 3.280× median. Serial and pipeline passed 6/6. Use
+  `mixed-reference.py --async-commit` for both capture and reporting.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)

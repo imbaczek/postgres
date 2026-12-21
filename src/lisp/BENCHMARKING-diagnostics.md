@@ -1888,6 +1888,58 @@ commit status publication as in PostgreSQL's
 Local archive `pg-mixed-profile.ZuZbdt` contains the intervals, timers
 and drivers. These are supplemental measurements. Suite v1 is unchanged.
 
+## P01 mixed commit policies
+
+Use [mixed-reference.py](t/mixed-reference.py) for separate default and
+asynchronous runs. With `--async-commit` each fresh C and Lisp session
+verifies `synchronous_commit=on` for fixture loading, then sets and
+verifies `off` before timing. This keeps deferred fixture commits
+out of the measured snapshots. Check all 2,048 final rows after 192 transactions. An asynchronous acknowledgement
+does not guarantee survival of a crash. Only default runs perform the
+standalone and measured wire recovery probes. Reports reject mixed
+configurations and asynchronous records with recovery claims.
+
+Run from `src/lisp/t` with warm caches and the reference binaries configured.
+
+```sh
+taskset -c 8 python3 mixed-reference.py --async-commit --postgres-bin "$PG_C_BINDIR" >async.jsonl
+python3 mixed-reference.py --async-commit --report async.jsonl
+```
+
+At server revision `c7c86cfe449`, compare three fresh pairs per cell.
+Each entry shows median server CPU / C and pairs within 3×. The
+asynchronous column uses the integrated driver. Default samples used
+the preceding driver and produced identical reports under both versions.
+
+| Mode | Default CPU 6 | Default CPU 11 | Async CPU 8 | Async median allocated bytes |
+|---|---:|---:|---:|---:|
+| Serial | 1.799× (3/3) | 1.991× (3/3) | 2.487× (3/3) | 4,138,912 |
+| Pipeline | 2.448× (3/3) | 2.320× (3/3) | 2.867× (3/3) | 4,124,512 |
+| Batch | 2.654× (3/3) | 2.911× (2/3) | 3.280× (0/3) | 3,956,192 |
+
+All 30 default recovery probes passed, including index plans, lookup
+results and clean shutdown. The separate bulk UPDATE and serial controls
+passed 12/12 at 3×. Across the 39 comparisons, 35 passed 3× CPU, six
+passed 2× CPU and all passed 2× RSS growth. No GC CPU was recorded.
+Peak / growth maxima were 160,564 / 472 KiB for Lisp and 19,664 /
+5,184 KiB for C.
+
+Two additional runs enabled asynchronous commit during setup as well.
+The external driver passed 9/9 at 3× on CPU 8. Batch median CPU
+was 52.26 / 19.28 ms for
+Lisp / C versus 49.57 / 15.07 ms with the initial prototype (7/9). The
+median paired ratio moved from 2.778× to 3.290× even as both engines
+used less CPU. Both runs wrote 4,771,584 / 35,616 WAL bytes
+per batch-mode sample of 192 transactions.
+With synchronous setup the batch wrote 4,771,584 / 44,632 WAL bytes
+and used 52.49 / 14.86 ms. Keep these runs separate. Compare absolute
+costs before attributing a change to either engine. Suite v1 is unchanged.
+
+A separate CPU 6 check with the final driver passed all 15 default
+recovery probes and all nine CPU and RSS growth pairs at 3× and 2×
+respectively. Raw comparisons, CPU profiles and report checks are in
+`../pg-ha-artifacts/pg-mixed-cpu.vFJ8Co`.
+
 ## P01 snapshot settlement after reader changes
 
 At `a372d50fad5` repeat the [mixed transactions](t/mixed-reference.py)
