@@ -1071,8 +1071,11 @@ reproduce and compare results.
    consumed 582 of 1,324 ms. Relation apply alone took 250 ms.
    [Sharing the lock across scattered runs](BENCHMARKING-writes.md#scattered-transaction-writes)
    barely changed write traffic and lost all eight ordered int4 and
-   UUID comparisons. Keep the existing writer. Target image volume
-   and retain the ordered int4 and read controls.
+   UUID comparisons. Keep the existing writer.
+   [Compact WAL with reusable buffers](BENCHMARKING-writes.md#compact-wal-in-reusable-transaction-buffers)
+   cut shuffled WAL from 11.22 to 8.25 GB while preserving write
+   batching. Restoring images consumed most of the append savings.
+   Keep full images and investigate costs outside publication.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about

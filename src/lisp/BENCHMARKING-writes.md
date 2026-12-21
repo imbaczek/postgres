@@ -551,6 +551,56 @@ process `wchar` totaled 22.32 GB in each arm. Ordered int4 and UUID lost all eig
 comparisons. Discard the prototype. These diagnostics have no C
 arm and leave Suite v1 unchanged.
 
+## Compact WAL in reusable transaction buffers
+
+Archive `pg-gapbatch.KtYDCz` starts at `e5c798f15a6`. Following
+[XLogRecordAssemble](../backend/access/transam/xloginsert.c), omit
+verified zero gaps from leaf images. The live trial kept full-size
+recyclable staging vectors, wrote the used prefix to WAL and stored
+the unused length in the spool header. After validation it restored
+the pages in reverse order in the same vector. The existing contiguous
+writer and cache admission could then use full images. The separate
+`roundtrip.lisp` check compared 4,352 restored pages and offsets in
+mixed records of one to sixteen pages.
+
+The first baseline-first screen allowed all zero gaps larger than
+the four-byte encoding overhead. Across the five shuffled setups
+it saved 768 MB of WAL but raised summed allocation 10.42% and CPU
+0.16%. The four ordered controls used 2.97% more CPU.
+
+The second trial limited new gaps to those eligible for direct
+checksum validation. Run `aligned0.sh` through `aligned2.sh` on
+CPUs 6, 8 and 10. Alternate fresh baseline and live-loaded servers
+over four pairs per [setup case](#p08-primary-key-setup). Plans
+matched and constraint and prepared lookup checks passed. Changes
+below are medians of paired differences as percentages of baseline.
+
+| Setup | CPU wins | CPU | WAL bytes | Allocation | RSS growth |
+|---|---:|---:|---:|---:|---:|
+| Shuffled int4 | 2/4 | −0.27% | −28.86% | +0.81% | −3.99% |
+| Shuffled int8 | 1/4 | +0.59% | −28.39% | +0.79% | +5.66% |
+| Shuffled UUID | 4/4 | −7.86% | −28.08% | +0.90% | −4.51% |
+| Shuffled varchar | 1/4 | +1.18% | −24.47% | +0.84% | +6.02% |
+| Shuffled text | 2/4 | +2.01% | −23.28% | +0.90% | −10.36% |
+| All ordered controls | 8/16 | +0.26% | −2.88% | +0.32% | −5.57% |
+
+Shuffled WAL fell from 11.22 to 8.25 GB and process write calls
+from 590,634 to 590,492. Summed CPU fell 0.70% on shuffled loads
+and rose 2.65% on ordered controls. Maximum absolute peak / growth
+in KiB was 230,532 / 70,908 before and 225,500 / 63,652 after.
+
+In a separate instrumented pass over the five shuffled cases, the
+reader returned new scratch pages on 24,082 of 43,238 calls with
+all gaps and zero with eligible gaps. Relative to the baseline,
+the latter saved 163 ms in record append including sealing, while
+restoring images took 120 ms inside apply. Timings include wrapper
+overhead. One profiling shard failed parsing counters and was
+repeated with a signed parser. The archive retains the partial run.
+
+Discard both prototypes. Smaller records alone did not consistently
+reduce CPU on the two outstanding keys. These Lisp-only screens
+do not establish recovery safety or change Suite v1.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
