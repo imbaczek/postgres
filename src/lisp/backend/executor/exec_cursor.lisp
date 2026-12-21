@@ -5816,6 +5816,23 @@ each MIN and MAX would box the same wide bigint twice per tuple."
                  (setf (aref best 0) value seen t)))
              nil)))))
 
+(defun bind-uuid-extreme (kind slot offset)
+  "Compare in place like uuid_internal_cmp. The winner must outlive
+both pinned pages and deformed rows, so each transition owns one UUID."
+  (let ((best nil))
+    (lambda (page input)
+      (cond ((null page) (or best +null+))
+            ((and (vectorp input) (eq (svref input slot) +null+)) nil)
+            (t
+             (let ((bytes (if (vectorp input) (sql-uuid-bytes (svref input slot)) page))
+                   (start (if (vectorp input) 0 (+ input offset))))
+               (when (or (not best)
+                         (let ((cmp (compare-octet-vector-to-span (sql-uuid-bytes best)
+                                                                  bytes start +sql-uuid-size+)))
+                           (if (eq kind :min) (plusp cmp) (minusp cmp))))
+                 (setf best (sql-uuid-from-octets bytes start best))))
+             nil)))))
+
 (defun bind-fixed-scan-step (descriptor slot layout)
   "Bind one transition to a canonical tuple offset or a borrowed fallback row."
   (case (getf descriptor :kind)
@@ -5828,8 +5845,10 @@ each MIN and MAX would box the same wide bigint twice per tuple."
               (bind-float-sum type slot (car field)))
              ((and (eq kind :sum) (eq type :int8) (member input '(:int2 :int4)))
               (bind-integer-sum slot field))
-             ((and (member kind '(:min :max)) (eq type input) (member type '(:int2 :int4 :int8)))
-              (bind-integer-extreme kind type slot field)))))
+             ((and (member kind '(:min :max)) (eq type input))
+              (case type
+                ((:int2 :int4 :int8) (bind-integer-extreme kind type slot field))
+                (:uuid (bind-uuid-extreme kind slot (car field))))))))
     ((:count :count-expr)
      (let ((count 0))
        (lambda (page input)
@@ -5907,15 +5926,17 @@ caller accepts a single COUNT(*) marker, including through identity views."
         (when (and table
                    (not (getf relation :row-source)) (not (getf relation :virtual-p))
                    (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
-          ;; Shared integer columns already have a scalar reader. A shared
-          ;; floating SUM still benefits from an unboxed total.
-          (let ((floating (and (not metadata)
-                               (some (lambda (d) (and (eq (getf d :kind) :sum)
-                                                      (member (getf d :type) '(:float4 :float8))))
-                                     descriptors))))
+          ;; Even a shared column benefits from typed transitions when
+          ;; a scalar read would allocate a UUID or box a wide number.
+          (let ((typed (and (not metadata)
+                            (some (lambda (d)
+                                    (case (getf d :kind)
+                                      (:sum (member (getf d :type) '(:float4 :float8)))
+                                      ((:min :max) (member (getf d :type) '(:uuid :int8)))))
+                                  descriptors))))
             (multiple-value-bind (layout arguments)
-                (when (and (not filtered) (or (not slot) floating))
-                  (fixed-aggregate-layout columns descriptors (not floating)))
+                (when (and (not filtered) (or (not slot) typed))
+                  (fixed-aggregate-layout columns descriptors (not typed)))
               (when (and layout (not metadata))
                 (let ((iterator (make-bound-aggregate-reduction table snapshot columns descriptors layout arguments)))
                   (when iterator (return-from make-scalar-heap-reduction iterator))))

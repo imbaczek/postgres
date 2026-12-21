@@ -1706,6 +1706,41 @@
                           always (matches))))
           (close-aggregate-transition-states states))))))
 
+(cl-spec:defproperty bound-uuid-extrema-own-their-bytes
+    ((index (range integer 0 15)) (low (range integer 0 127)))
+  (:about bind-uuid-extreme)
+  (:trials (:normal 64))
+  (let* ((page (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))
+         (scratch (sql-uuid-from-octets page))
+         (minimum (bind-uuid-extreme :min 0 24))
+         (maximum (bind-uuid-extreme :max 0 24)))
+    (flet ((feed (input)
+             (funcall minimum page input)
+             (funcall maximum page input)))
+      (feed (vector +null+))
+      (and (eq (funcall minimum nil nil) +null+)
+           (eq (funcall maximum nil nil) +null+)
+           (progn
+             ;; Tuple starts at 8 and its UUID field starts at 8 + 24.
+             (fill page 128 :start 32 :end 48)
+             (feed 8)
+             (setf (aref page (+ 32 index)) low)
+             (feed (vector (sql-uuid-from-octets page 32 scratch)))
+             (setf (aref page (+ 32 index)) (- 255 low))
+             (feed 8)
+             ;; Both sources can be reused as soon as the transition returns.
+             (fill page 0)
+             (sql-uuid-from-octets page 0 scratch)
+             (feed (vector +null+))
+             (let ((lo (sql-uuid-bytes (funcall minimum nil nil)))
+                   (hi (sql-uuid-bytes (funcall maximum nil nil))))
+               (loop for i below +sql-uuid-size+
+                     always (and (= (aref lo i) (if (= i index) low 128))
+                                 (= (aref hi i) (if (= i index) (- 255 low) 128))))))))))
+
+(rove:deftest bound-uuid-scan-transitions
+    (unit-check-property 'bound-uuid-extrema-own-their-bytes))
+
 (rove:deftest bound-integer-scan-transitions
     (unit-check-property 'bound-integers-match-scalar-transitions)
   ;; bigint SUM must retain its numeric transition, even beside integer counts.

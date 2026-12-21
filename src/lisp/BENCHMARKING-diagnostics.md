@@ -469,6 +469,39 @@ KiB. These checks leave the original scores and Suite v1 unchanged.
 
 ## P02 UUID extrema
 
+### Fixed-width transitions
+
+Local archive `../pg-ha-artifacts/pg-extrema-bind.agMe1J` repeats the
+UUID and four projected-column measurements below against `8be9025b047`.
+The shared-column reader used to materialize every UUID and box wide
+bigints. On a fixed-width prefix the executor now compares UUID bytes
+directly, copying a winner into private storage, and reuses the signed
+64-bit transition for bigint. Noncanonical rows still undergo tuple
+deformation. Variable-width prefixes keep their existing reader.
+
+Each same-server pair alternated the original and new admission functions,
+reversing order each batch. Both affected inputs won 8/8 CPU and allocation
+comparisons each. The CPU/C columns use separate builds and fresh servers.
+
+| Input | Paired median CPU change | Paired median allocation change | Median CPU/C before → after | CPU pairs ≤2× after |
+|---|---|---|---|---|
+| UUID | −19.91% | −93.24% | 2.46 → 1.84 | 6/8 |
+| bigint | −25.21% | −81.60% | 2.36 → 1.88 | 8/8 |
+| numeric | −1.96% | −0.37% | 2.82 → 2.69 | 0/8 |
+| varchar(127) | +0.20% | +0.01% | 2.54 → 2.42 | 0/8 |
+| float8 | +0.65% | +0.85% | 2.89 → 2.97 | 0/8 |
+
+Fresh CPU pairs at 3× rose from 35/40 to 39/40. Float8 missed once.
+All 40 RSS growth pairs passed 2× on both builds. On UUID, maximum
+growth fell from 3,120/3,076 to 400/3,012 KiB and absolute peaks from
+162,852/17,512 to 159,880/17,368 KiB (Lisp/C). On the four-column run,
+maximum growth fell from 4,080/4,492 to 3,572/4,888 KiB and absolute
+peaks from 164,064/18,940 to 163,120/19,132 KiB. All 42 mixed SQL
+comparisons matched C, including transactional DELETE and rollback.
+Suite v1 is unchanged.
+
+### Initial catalog support
+
 The UUID probe below previously failed with SQLSTATE 42883. Adding
 PostgreSQL's aggregate signatures (6517 and 6518) lets MIN and MAX use
 the existing unsigned UUID comparison. The probe now agrees with C,
