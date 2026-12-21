@@ -962,6 +962,76 @@ were 314,428 / 311,644 / 144,672 KiB and maximum growth was
 Local archive `../pg-ha-artifacts/pg-prune-into.lX8GU4` contains
 the three patches, paired observations and compiler logs.
 
+### Foreground cleanup costs after reader changes
+
+Repeat the [four cleanup groups](#p03-vacuum-cleanup-reference) on
+`ebd67dd5bad` with the same CPU assignments. These are supplemental
+foreground measurements. No forced checkpoints or Suite v1 changes.
+
+| Group | CPU pairs ≤3× | CPU pairs ≤2× | RSS growth ≤2× | Median deletion cleanup CPU / C in reference order |
+|---|---:|---:|---:|---|
+| Bulk | 162/216 | 161/216 | 216/216 | 5.317, 4.772, 7.014 |
+| Holdout | 54/72 | 54/72 | 72/72 | 3.894, 4.268, 8.059 |
+| Single-row int4 | 35/48 | 34/48 | 48/48 | 4.641 |
+| Single-row holdouts | 39/60 | 36/60 | 60/60 | 4.411, 6.694 |
+| Total | 290/396 | 285/396 | 396/396 | |
+
+At 3× CPU, 28/38 medians and 26/38 complete phases passed. All 96
+deletion cleanups missed. The ten other misses occurred on initial
+vacuum after single-row inserts. Only heap varchar also missed on
+median (6.269×). Maximum peak RSS was 295,404 / 144,916 KiB and
+growth was 135,336 / 130,480 KiB for Lisp / C.
+
+In separate Lisp processes on CPUs 12 and 14, instrument the bulk and
+holdout cases for six repetitions each. The table gives median percentages
+of timestamp counter ticks inside the locked heap vacuum. These include
+wrapper overhead and scheduling delays. Commit includes page append,
+flush and application. The last three columns are parts of commit.
+Page application includes home writes and can transfer eligible images
+to deferred storage. Elapsed ticks do not measure server CPU directly.
+
+| Case | Maintenance commit | Append pages | Flush | Apply pages |
+|---|---:|---:|---:|---:|
+| int4 | 45.22 | 27.72 | 1.15 | 8.11 |
+| int8 | 48.88 | 29.31 | 1.18 | 8.73 |
+| Heap varchar | 55.34 | 32.46 | 1.22 | 12.91 |
+| Shuffled int4 | 41.27 | 21.89 | 1.96 | 8.87 |
+| Shuffled int8 | 42.23 | 22.45 | 1.68 | 9.20 |
+| Indexed varchar | 60.44 | 39.97 | 1.70 | 8.87 |
+
+A second instrumented pass measured allocation around the larger calls.
+The page-image encoder accounted for 8.43 of 12.81 MB on int4, 9.15 of
+13.63 MB on int8 and 7.47 of 11.46 MB on heap varchar (medians).
+In each case, record sealing and page stamping each took less than 3%
+of elapsed ticks at the median.
+For indexed int4 and int8 the first pass marked dead slots and the
+second made them reusable after index cleanup. Both passes published
+443 heap pages each, following the phase order described in
+[PostgreSQL's lazy vacuum](../backend/access/heap/vacuumlazy.c).
+
+Test retaining the existing exact-size record pool between cleanups
+in an isolated server per group. Only the cleanup statement uses the
+experimental pool. Preserve the exclusion for records still held by
+storage. Alternate off/on/on/off three times per case with a newly
+populated table each time. The 4 MiB policy won 19/36 CPU pairs
+(−1.00% CPU, −0.39% allocated bytes). It reused no bytes on the three
+bulk workloads. With the transaction pool's 8 MiB retention policy,
+25/36 CPU pairs improved (−5.00% CPU, −36.78% allocation).
+
+That gain depended on identical record lengths across repetitions.
+With the same 8 MiB policy, delete every 10th, 7th, 13th, 9th, 11th
+and 8th row in successive pairs, holding density constant within a
+pair. Both policies reused the same number of bytes in every pair.
+Only 14/36 improved on CPU (+0.93% median CPU, +0.12% allocation).
+Discarded both policies. Any replacement should separate buffer capacity
+from the validated record length while charging retained capacity and
+respecting storage ownership. Keep the varying-density check separate
+from the 396 reference pairs.
+
+Local archive `../pg-ha-artifacts/pg-cleanup-cost.V0tIyh` contains raw
+records, validation reports, timing and allocation traces and the three
+pool experiments.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)

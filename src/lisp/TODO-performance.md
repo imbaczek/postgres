@@ -469,6 +469,10 @@ The timed scan still came close to the limit at 2.998× worst.
   experiment shows substantial deferred C writes. Target foreground
   publication cost while preserving durable LP_DEAD, index removal
   and slot reuse ordering. Keep checkpoint work separate in reports.
+  [Foreground cleanup timing](BENCHMARKING-diagnostics.md#foreground-cleanup-costs-after-reader-changes)
+  found 96/96 deletion misses. Page append took 22–40% of elapsed ticks,
+  flush 1–2%. Retaining exact-size buffers saved no allocation when
+  deletion density varied. Keep this holdout for record storage changes.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
