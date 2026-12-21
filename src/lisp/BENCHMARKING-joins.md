@@ -992,6 +992,63 @@ checks cover nullable inputs, text extrema, filtered sums and empty
 frames at both memory settings. The supplemental archive is
 `../pg-ha-artifacts/pg-window-rows.2LC3kI`. Suite v1 is unchanged.
 
+## Sorting mixed window results
+
+The [relative and frame workload](#terminal-lead-and-lag) includes
+FIRST/LAST/NTH_VALUE and two combinations of LEAD/LAG, ranking and
+aggregates. At 64 KiB these three queries allocated 991–1,061 bytes
+per output row. Skewed LAG allocated 474. A fresh server collected
+garbage on skewed LAG in all three repetitions, pushing its median
+to 6.94× C. Eight executions per sample put it at 2.26×.
+
+For a default ordered RANGE frame with a final sort, use the
+[projected window path](#projecting-sorted-range-results). After
+restoring the private scan, map ranking and aggregate slots to the
+same dense vector as the value functions. As in
+[ExecWindowAgg](../backend/executor/nodeWindowAgg.c), evaluate the
+window calls before aggregate transitions and project from both.
+Keep ordinary execution for distribution functions, moving frame
+heads and expressions needing the padded row. The [interop tests](t/interop/windows.py)
+cover repeated results, peer groups, filters and a final sort on
+an unprojected column. Tracing confirmed both queries took this path
+at both memory limits.
+
+Against `df12ec9d1f9`, alternate six triples on CPU 10 per query at
+64 KiB and 4 MiB, eight executions per sample, comparing every row
+against C. The prototype improved CPU in 29/36 affected pairs
+(median −9.40%) and allocated less in 36/36 (−28.61%). All 24 CPU
+medians met 3× in both arms. Counts include the nine controls.
+
+| work_mem | CPU pairs ≤3× | CPU pairs ≤2× | Control CPU change |
+|---|---:|---:|---:|
+| 64 KiB | 68 → 68 of 72 | 18 → 17 | +3.58% |
+| 4 MiB | 69 → 72 of 72 | 29 → 41 | −2.79% |
+
+Both arms shared a process and inherited prior high-water marks.
+RSS growth met 3× in 144/144 per arm and 2× in 104 → 103. Maximum growth reached
+14,020 KiB (174,604 KiB peak) versus 5,712 KiB (20,032 KiB) for C.
+
+With separate compiled builds on CPU 10, three samples per shape,
+all 24 CPU medians and 72 RSS growth pairs stayed within 3× and
+2× respectively. CPU pairs at 3× rose from 69 to 70 of 72, at
+2× from 25 to 31. Plans matched. Absolute CPU rose 3.58% on
+affected queries and 15.61% on controls, while paired C times rose
+21.35% and 16.36%. The median change in CPU relative to C was
+−14.77% and −0.37% respectively. All 18 affected comparisons
+allocated less (−29.18%). Peak/growth in KiB was 165,308/5,272 →
+164,640/5,164 for Lisp and 20,024/5,648 → 20,024/5,712 for C.
+
+For the original single-execution sequence on three fresh server
+pairs per build at 64 KiB on CPU 6, median allocation per measured
+sequence fell from 8.32 to 7.44 MB. CPU passes rose from 31 to 32
+of 36 at 3× and from 16 to 21 at 2×. All 36 RSS pairs met 2×.
+Lisp peak/growth was 161,776/2,268 → 162,532/2,300 KiB, C
+20,148/5,840 → 20,224/5,968 KiB. Skewed LAG fell to 2.21×,
+but small partitions took all three collections and reached 7.81×.
+Measured GC CPU rose from 7.95 to 8.92 ms. This leaves 11/12
+medians passing on both builds. See local archive
+`pg-skew-cost.qmNn2e`. Suite v1 is unchanged.
+
 ## Projecting sorted RANGE results
 
 The [bounded extrema workload](#bounded-queues-for-moving-extrema)

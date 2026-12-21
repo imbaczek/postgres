@@ -903,6 +903,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced ten-partition spill medians to 2.33× and 2.53×. The eight
   shapes passed 24/24 CPU pairs at 3× and 24/24 RSS growth pairs at
   2×. The two spill directions still exceed the CPU stretch goal.
+  [Mixed window projection](BENCHMARKING-joins.md#sorting-mixed-window-results)
+  cut affected allocation by 29%. All 24 sustained CPU medians met
+  3×. Fresh 64 KiB sequences still passed 11/12. GC shifted from
+  skewed LAG to small partitions. Track allocation and total GC time
+  across the full sequence when evaluating further changes.
 - [x] Estimate computed scalar inequalities in P02/P06 joins. The
   [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
   check row estimates and incremental costs against C. All 40 affected

@@ -873,6 +873,13 @@ depend on the previous partition and require fresh readers."
     (values (when moving-head-p (make-window-range-bound-seeker store start key-slot direction t))
             (when (consp (second frame)) (make-window-range-bound-seeker store end key-slot direction nil)))))
 
+(defun window-partition-size (store row-value-p)
+  "Include any trimmed prefix and finish lazy lookahead before counting."
+  (when (and row-value-p (not (query-replay-store-eof-p store)))
+    (ensure-query-replay-row store nil))
+  (+ (query-replay-store-first-index store)
+     (query-row-spool-count (query-replay-store-spool store))))
+
 (defun make-window-buffered-frame-iterator (source stage aggregates sorted-index terminal-project)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
@@ -937,17 +944,12 @@ depend on the previous partition and require fresh readers."
                       (unless (and peer-key (window-key-equal-p key peer-key))
                         (setf peer-key key peer-head bookmark))
                       peer-head)))
-             (partition-size ()
-               (when (and row-value-p (not (query-replay-store-eof-p store)))
-                 (ensure-query-replay-row store nil))
-               (+ (query-replay-store-first-index store)
-                  (query-row-spool-count (query-replay-store-spool store))))
              (frame-tail (key)
                (cond (tail (car (funcall tail (aref key key-slot))))
-                     (whole-tail-p (partition-size))
+                     (whole-tail-p (window-partition-size store row-value-p))
                      (rows-p position)
                      (peer-end (funcall peer-end key))
-                     (t (partition-size))))
+                     (t (window-partition-size store row-value-p))))
              (aggregate-frame (start end)
                (unless (and (eql prior-head (car start)) (eql prior-tail end))
                  (multiple-value-setq (cached-results cached-origins) (funcall aggregate start end))
@@ -971,6 +973,8 @@ depend on the previous partition and require fresh readers."
                      ;; Peer and prefix readers have consumed the current row.
                      (when lookback
                        (trim-indexed-replay-prefix store (- position lookback)))
+                     (when (and result-row frame-functions)
+                       (window-project-row result-row frame-functions results row-position row-rank dense))
                      (if terminal-project
                          (funcall terminal-project (or result-row results) (cdr item))
                          (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
@@ -1278,7 +1282,13 @@ the original rows and their presence metadata."
                              (every (lambda (fn) (member (getf fn :kind) '(:lead :lag))) functions)
                              ;; Preserve bounded history for fixed backward offsets.
                              (some (lambda (fn) (not (plusp (or (fixed-window-lookback fn) 0)))) functions))
-                        :relative))))
+                        :relative)
+                       ;; The result vector has no moving-head bookmark.
+                       ((and sorted-p (getf stage :order) (equal frame '(:range :current))
+                             (some #'window-row-value-function-p functions)
+                             (notany #'window-distribution-function-p functions)
+                             (some (lambda (fn) (not (member (getf fn :kind) '(:lead :lag)))) functions))
+                        :range-prefix))))
       (when (and (or mode
                      (and (null (getf stage :partition)) (null (getf stage :order))
                           (null (third frame))
@@ -1369,20 +1379,27 @@ the next pull. Return the corresponding sort order as a second value
 when column positions change. The first zero-based result slot bounds
 the one-based input column numbers. Reject keys needing unwritten slots."
   (multiple-value-bind (indices mode width) (terminal-window-result-indices node t)
-    (when (and indices (member mode '(:relative :range)))
+    (when (and indices (member mode '(:relative :range :range-prefix)))
       (let* ((window (third node))
              (stage (second window))
              (pair (cons nil nil)))
         (when (loop for (key) in order
                     always (case (first key)
                              (:sort-output t)
-                             (:col (and (eq mode :relative) (<= 1 (second key) width)))))
+                             (:col (and (not (eq mode :range)) (<= 1 (second key) width)))))
           (multiple-value-bind (input stage keys) (terminal-window-input (third window) stage order)
             (when (or (eq mode :relative) (not (eq input (third window))))
+              ;; The restored descriptors are private. Value readers write
+              ;; by ordinal, so give ranking and aggregate targets the same layout.
+              (when (eq mode :range-prefix)
+                (loop for fn in (getf stage :functions) for ordinal from 0
+                      do (setf (getf fn :slot) ordinal)))
               (values
                (make-buffered-window-stage
                 (make-physical-plan-iterator input relations) stage
-                (when (eq mode :range) (getf stage :functions))
+                (case mode
+                  (:range (getf stage :functions))
+                  (:range-prefix (remove-if-not #'window-aggregate-descriptor-p (getf stage :functions))))
                 (if (some #'minusp indices)
                     (lambda (results row)
                       (flet ((target (index)

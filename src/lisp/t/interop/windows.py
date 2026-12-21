@@ -405,11 +405,20 @@ def check_moving_extrema_spill(peers, base, socket):
     sql = ("SELECT i, v, min(v) OVER w, max(v) FILTER (WHERE v>3) OVER w, i, count(v) OVER w "
            "FROM win_extrema WINDOW w AS (PARTITION BY i%10 ORDER BY i DESC "
            "RANGE BETWEEN 23 PRECEDING AND 2 FOLLOWING) ORDER BY i")
+    # Reorder and repeat window outputs. The final sort reads i from
+    # the current scan row even though it is absent from the projection.
+    endpoints = ("SELECT nth_value(v, 3) OVER w, first_value(i) OVER w, last_value(v) OVER w, "
+                 "nth_value(v, 3) OVER w FROM win_extrema "
+                 "WINDOW w AS (PARTITION BY i%10 ORDER BY i DESC) ORDER BY i")
+    mixed = ("SELECT rank() OVER w, lag(v, 0) OVER w, sum(i) FILTER (WHERE v>3) OVER w, "
+             "dense_rank() OVER w, rank() OVER w FROM win_extrema "
+             "WINDOW w AS (PARTITION BY v ORDER BY i/70) ORDER BY i")
     for memory in ("64kB", "4MB"):
         for peer in peers:
             peer.query(f"SET LOCAL work_mem = '{memory}'")
-        expected, actual = [peer.query(sql) for peer in peers]
-        assert len(expected) == 5000 and expected == actual
+        for statement in (sql, endpoints, mixed):
+            expected, actual = [peer.query(statement) for peer in peers]
+            assert len(expected) == 5000 and expected == actual, statement
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)

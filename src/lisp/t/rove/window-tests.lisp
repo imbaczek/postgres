@@ -1705,6 +1705,29 @@
            (null (make-integer-window-run full order 8192 (list short)))
            (null (make-integer-window-run short order 8192 (list full)))))))
 
+(cl-spec:defproperty sorted-range-prefix-targets
+    ((width (range integer 1 32)) (count (range integer 1 9)))
+  (:about terminal-window-result-indices)
+  (:trials (:normal 40))
+  (let* ((*datum-origin-capture* nil)
+         (*query-plan-instrumentation-p* nil)
+         (*query-sort-project* nil)
+         (functions (loop for kind in '(:rank :lag :sum :dense-rank)
+                          for slot from width collect (list :kind kind :slot slot)))
+         (stage (list :functions functions :order '(((:col 1))) :frame '(:range :current)))
+         (indices (loop for i below count collect (mod (- 3 i) 4)))
+         (targets (loop for index in indices collect (list :expr (list :col (+ width index 1)))))
+         (node (list :project targets (list :window stage))))
+    (multiple-value-bind (actual mode slots) (terminal-window-result-indices node t)
+      (and (eq mode :range-prefix) (= slots width) (equal indices actual)
+           (null (terminal-window-result-indices node))
+           (loop for frame in '((:range :current :current) (:rows :current) (:range :unbounded-following))
+                 do (setf (getf stage :frame) frame)
+                 always (null (terminal-window-result-indices node t)))))))
+
+(rove:deftest sorted-range-prefix-targets-check
+    (unit-check-property 'sorted-range-prefix-targets))
+
 (rove:deftest sorted-range-source-targets
     (unit-check-property 'window-run-rejects-variable-null-suffix)
   (let* ((*datum-origin-capture* nil) (*query-plan-instrumentation-p* nil) (*query-sort-project* nil)
