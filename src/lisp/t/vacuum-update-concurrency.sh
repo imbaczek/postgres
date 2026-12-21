@@ -78,7 +78,9 @@ done
 
 # Keep the race rows on block zero while extra unique values give the cost model
 # enough relation pages to choose the category index for the post-VACUUM probes.
-run -c "create table vacuum_writer_race (id int, category int)" >/dev/null
+# The fixture exceeds the insert threshold. Keep autovacuum from cleaning
+# block zero before the manual VACUUM reaches the publication hook.
+run -c "create table vacuum_writer_race (id int, category int) with (autovacuum_enabled = false)" >/dev/null
 awk 'BEGIN {
     printf "insert into vacuum_writer_race values "
     for (id = 1; id <= 64; id++)

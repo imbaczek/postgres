@@ -176,6 +176,15 @@ These trials only establish that both builds can time out. Local archive
 `../pg-ha-artifacts/pg-clean-index.AbbV7H` includes the patches,
 drivers, measurements and failure logs.
 
+On `58bf9a5f738`, a two-second delay before hook installation
+reproduced the timeout. The maintenance scheduler had already
+published block zero twice by the time the test installed the hook.
+The fixture loads 2,064 rows and deletes two.
+With autovacuum disabled on the [fixture table](t/vacuum-update-concurrency.sh),
+the same delayed run showed the manual backend rejecting its first
+proposal and accepting the retry. Three ordinary runs also passed.
+Traces are in `../pg-ha-artifacts/pg-vacuum-hook.BWzEdp`.
+
 ## P08 prepared reader validation
 
 On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)
