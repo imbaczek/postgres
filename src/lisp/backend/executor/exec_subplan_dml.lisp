@@ -1282,7 +1282,8 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
          (layout-scratch (unless record-reference
                            (cons (make-array width) (make-array width))))
          (write-row (make-inline-insert-writer columns xid cid layout-scratch))
-         (buffers (make-array 64 :initial-element nil))
+         (ordinary-size 64)
+         (buffers (make-array ordinary-size :initial-element nil))
          (compaction (unless indexes (list nil)))
          (published 0))
     (loop while rows
@@ -1297,8 +1298,18 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
                                  collect row))
           for result = (when prepared
                          (if indexes
-                             (publish-indexed-insert-batch table relfilenode xid indexes prepared
-                                                           :branch-scratches branch-scratches :inline-toast-p t)
+                             (multiple-value-bind (tids groupable)
+                                 (publish-indexed-insert-batch
+                                  table relfilenode xid indexes prepared
+                                  :branch-scratches branch-scratches :inline-toast-p t
+                                  :group-leaves-p (> (length buffers) ordinary-size))
+                               ;; Widen only after individual probes. Increasing
+                               ;; keys already share the rightmost append path.
+                               (when (and groupable (= (length buffers) ordinary-size)
+                                          (nthcdr ordinary-size rows))
+                                 (setf buffers (adjust-array buffers (loop for tail on rows repeat 1024 count tail)
+                                                             :initial-element nil)))
+                               tids)
                              (publish-inline-heap-insert-batch
                               table relfilenode xid
                               (if record-reference (mapcar #'second prepared) prepared)

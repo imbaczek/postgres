@@ -87,6 +87,73 @@ full WAL for anchors. Early probes counted unrelated batches or
 included maintenance records and were discarded. Only `timed.jsonl`
 and `verify.jsonl` contribute here. Keep durable emission unchanged.
 
+### Grouped unique INSERT
+
+Archive `pg-scattered.sNpYLM` compares the change with `582c35bbe75`.
+Literal INSERT starts with 64 rows. Only a complete set of individual
+leaf probes for one full unique index enables larger chunks of up to
+1,024 rows. Increasing keys with empty ranges keep the existing
+rightmost append path. Each new chunk checks uniqueness afresh under
+the writer lock. It links rows by leaf only with complete new probes.
+
+Each leaf accepts a prefix of plain insertions. Failed offers and the
+rest of that leaf's rows descend from the root in input order after
+all groups finish. This keeps split decisions in the scalar writer,
+as in `_bt_insertonpg` in PostgreSQL's `nbtinsert.c`. Heap order, index
+entry order within a leaf and WAL record formats stay unchanged.
+
+The earlier trial in `pg-groupcheck.04r396` widened batches even for
+ordered keys. It won all 27 setup CPU pairs but pipelined int8 misses
+used 9.6% more median CPU across four alternating server pairs.
+The revised A/B used separate warm builds, alternating fresh servers
+on one CPU. CPU and allocation changes are medians of three paired
+percentage changes. C ratios come from a separate run of the 27-pair
+setup diagnostic above.
+
+| Input | CPU change | Allocation change | CPU/C | Growth/C |
+|---|---:|---:|---:|---:|
+| Shuffled int4 | −17.5% | −1.5% | 3.37 | 1.34 |
+| Shuffled int8 | −6.9% | −3.3% | 3.78 | 1.43 |
+| Shuffled UUID | −8.6% | −0.8% | 3.65 | 1.24 |
+| Shuffled varchar | −10.8% | −1.4% | 3.14 | 0.86 |
+| Shuffled text | −5.9% | +2.5% | 3.43 | 1.24 |
+| Sorted int4 | +8.5% | 0.0% | 1.52 | 0.70 |
+| Sorted int8 | −3.9% | 0.0% | 1.56 | 0.87 |
+| Sorted UUID | −6.3% | 0.0% | 1.58 | 0.69 |
+| Sorted multibyte varchar | −11.7% | 0.0% | 1.19 | 0.48 |
+
+Shuffled CPU fell 8.6% across 15 pairs, with 13 wins. Text used
+10.4% more paired RSS growth. Sorted CPU fell 4.8% across 12 pairs
+with nine wins. Sorted int4 lost all three despite taking the
+ordinary append path. All sorted CPU pairs and all 27 growth pairs
+passed 2× C. Maximum growth was 69,584/55,832 KiB and absolute peaks
+were 229,980/70,568 KiB (Lisp/C). Shuffled CPU passed 1/15 at 3×,
+up from 0/15. All five shuffled medians still miss.
+
+The same 19 frozen read jobs ran in four parallel shards per build.
+CPU passed 110 → 101 of 114 pairs at 3× and 70 → 67 at 2×.
+Growth stayed at 114/114 at 2×. CPU medians passed 36 → 33 of 38
+at 3×. Across phases, the median change in CPU was +3.1% for Lisp
+and +4.6% for C. The pipelined subset moved +14.0% and +14.4%.
+Separate alternating fresh-server checks on one core measured
+int8 and UUID pipeline miss CPU changes of −12.1% and −11.5%
+across four pairs each. Individual int8 changes ranged from −19.5%
+to +13.9%. These comparisons leave the 19-job figures intact.
+
+A separate four-pair Lisp-only check on one core measured +0.4%
+for sorted int4 setup. Pipelined int4 hit/miss CPU moved +6.0%/−2.3%
+and prepared serial int8 moved −0.5%/+2.5%. Both signs occurred
+in every comparison. Treat the read impact as unresolved. The
+full Suite v1 score is unchanged.
+
+A property test matched each B-tree page against scalar insertion
+after the LSN and checksum fields. A live probe saw 1,024 and 960
+grouped rows after the initial 64 on a shuffled 2,048-row input.
+Ordered, partial, multi-index and duplicate batches bypassed grouping.
+An 8,192-row SQL check verified rollback, duplicate rejection, exact
+rows and indexed reads after immediate and clean restarts. The WAL
+crash suite passed.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB

@@ -571,6 +571,61 @@
            (setf (symbol-function 'btree-record-mutation) record)
            (smgr-close-all))))))
 
+(cl-spec:defproperty checked-groups-match-scalar-splits
+    ((seed (range integer 0 65535)))
+  (:about btree-insert-checked-groups)
+  (:trials (:normal 8))
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*backend* (make-backend :xid 44))
+           (scalar 8821)
+           (grouped 8822)
+           (payload (make-string 120 :initial-element #\x))
+           (state (sb-ext:seed-random-state seed)))
+       (unwind-protect
+            (progn
+              (btree-init scalar)
+              (btree-init grouped)
+              (with-btree-relation-locks ((list scalar grouped))
+                ;; Interleave disjoint key sets. Wide entries force multiple
+                ;; old leaves to split while retrying the pending suffixes.
+                (dotimes (batch 4)
+                  (let* ((size 257)
+                         (keys (make-array size))
+                         (leaves (make-array size))
+                         (step (1+ (random (1- size) state)))
+                         (tids (loop for i below size
+                                     for k = (+ batch (* 4 (mod (* step i) size)))
+                                     for tid = (cons batch (1+ i))
+                                     do (setf (svref keys i) (encode-index-key (list k payload) '(:int4 :text)))
+                                        (btree-insert-unlocked scalar (svref keys i) (car tid) (cdr tid))
+                                     collect tid)))
+                    (call-with-btree-equal-tid-probe-unlocked
+                     grouped
+                     (lambda (probe)
+                       (dotimes (i size)
+                         (setf (svref leaves i)
+                               (nth-value 1 (funcall probe (svref keys i) (constantly t)))))))
+                    (assert (every #'identity leaves))
+                    (when (plusp batch)
+                      (assert (find (svref leaves 0) leaves :test #'/=)))
+                    (btree-insert-checked-groups grouped leaves keys tids nil)))
+                (let ((start (+ +pd-checksum-off+ 2)))
+                  (and (plusp (btree-read-meta grouped))
+                       (= (buf-nblocks scalar) (buf-nblocks grouped))
+                       (loop for block below (buf-nblocks scalar)
+                             always (null (mismatch (buf-read scalar block) (buf-read grouped block)
+                                                    :start1 start :start2 start)))))))
+         (smgr-close-all)
+         (btree-forget scalar)
+         (btree-forget grouped))))))
+
+(rove:deftest test-checked-groups
+    (unit-check-property 'checked-groups-match-scalar-splits))
+
 (cl-spec:defproperty grouped-build-retains-physical-order
     ((seed (range integer 0 65535)) (groups (range integer 3 97)))
   (:about btree-insert-build-batch)

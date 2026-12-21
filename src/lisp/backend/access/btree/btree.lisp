@@ -2294,33 +2294,66 @@ must strictly exceed its predecessor so no equal-key TID can intervene."
       (setf (btree-insert-route-last-key route) last))
     added))
 
-(defun btree-insert-checked-run (node leaves row keys position stride tids)
-  "Consume consecutive probes for one leaf under the same writer lock.
-Only plain insertions preserve the validated item shapes. Stop before
-a posting overlap, rebuild or split. The scalar writer decides whether
-the remaining leaf hints are still valid."
-  (let ((target (svref leaves row))
-        (added 0))
-    (when (and target (cdr tids) (eql target (svref leaves (1+ row))))
-      (with-wal-page-batch
-        (let ((page (buf-read node target)))
-          (when (and page (btree-leaf-page-layout-p page)
-                     (btree-plain-leaf-room-p page (svref keys position))
-                     (btree-plain-leaf-items-valid-p page (page-lp-count page)))
-            (loop for (block . offset) in tids
-                  for i from position by stride
-                  for key = (svref keys i)
-                  for slot = (and (eql target (svref leaves (+ row added)))
-                                  (btree-plain-leaf-room-p page key)
-                                  (btree-validated-leaf-insert-slot page key block offset))
-                  while (and slot (page-add-item page (encode-leaf-entry key block offset)
-                                                 :offset-number slot))
-                  do (incf added))
-            (when (plusp added)
-              (buf-write node target page :main :insert-leaf)
-              (mark-dirty node)
-              (btree-record-mutation node added))))))
+(defun btree-fill-checked-leaf (node target first-key visit)
+  "Let VISIT offer entries for one checked leaf under the writer lock.
+Stop at the first refusal. Only plain insertions preserve the validated
+item shapes and the routes to other leaves."
+  (declare (dynamic-extent visit))
+  (let ((added 0))
+    (with-wal-page-batch
+      (let ((page (buf-read node target)))
+        (when (and page (btree-leaf-page-layout-p page)
+                   (btree-plain-leaf-room-p page first-key)
+                   (btree-plain-leaf-items-valid-p page (page-lp-count page)))
+          (flet ((offer (key tid)
+                   (let ((slot (and (btree-plain-leaf-room-p page key)
+                                    (btree-validated-leaf-insert-slot page key (car tid) (cdr tid)))))
+                     (when (and slot (page-add-item page (encode-leaf-entry key (car tid) (cdr tid))
+                                                    :offset-number slot))
+                       (incf added)))))
+            (declare (dynamic-extent #'offer))
+            (funcall visit #'offer))
+          (when (plusp added)
+            (buf-write node target page :main :insert-leaf)
+            (mark-dirty node)
+            (btree-record-mutation node added)))))
     added))
+
+(defun btree-insert-checked-run (node leaves row keys position stride tids)
+  "Consume consecutive probes for one leaf. Leave singletons to the scalar writer."
+  (let ((target (svref leaves row)))
+    (if (and target (cdr tids) (eql target (svref leaves (1+ row))))
+        (btree-fill-checked-leaf
+         node target (svref keys position)
+         (lambda (offer)
+           (loop for tid in tids for i from position by stride for j from row
+                 while (and (eql target (svref leaves j)) (funcall offer (svref keys i) tid)))))
+        0)))
+
+(defun btree-insert-checked-groups (node leaves keys tids scratch)
+  "Consume a private vector of unambiguous leaf probes for one unique index.
+Reuse LEAVES as next-row links. Visit rows in input order within each
+leaf. No split can invalidate another group until this pass finishes.
+Retry every unconsumed suffix in input order by descending from the root."
+  (let* ((size (length keys))
+         (heads (make-hash-table :size size))
+         (pending (coerce tids 'simple-vector)))
+    (loop for i downfrom (1- size) to 0
+          for target = (svref leaves i)
+          do (setf (svref leaves i) (gethash target heads)
+                   (gethash target heads) i))
+    (maphash
+     (lambda (target start)
+       (btree-fill-checked-leaf
+        node target (svref keys start)
+        (lambda (offer)
+          (loop for i = start then (svref leaves i)
+                while (and i (funcall offer (svref keys i) (svref pending i)))
+                do (setf (svref pending i) nil)))))
+     heads)
+    (loop for tid across pending for key across keys
+          when tid do (btree-insert-unlocked node key (car tid) (cdr tid) nil scratch)))
+  (values))
 
 (defun btree-insert-batch-unlocked (node route keys position stride tids scratch &optional refresh)
   "Insert one index's column of the prepared key matrix in input order.

@@ -294,8 +294,13 @@ heap row positions and UPDATE probes need them until all checks finish."
                    (incf kept))))
 
 
-(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates)
-  "Publish the heap batch, then each index in row order under the writer locks.
+(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates group-leaves-p)
+  "Publish the heap batch, then each index under the writer locks.
+GROUP-LEAVES-P lets large literal batches consume the private probe vector
+of a single fully checked unique index to group plain writes by leaf.
+All other index writes follow input order. The second value tells the
+literal caller whether individual probes supplied a complete set of
+hints. It conveys no page addresses across writer lock releases.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
 BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
@@ -323,6 +328,10 @@ the locks held here have been released."
                                        t)
                                  (unless free-p (return-from publish-indexed-insert-batch nil))
                                  (make-btree-insert-route :checked-leaves leaves))))
+                       (groupable (and (= index-count 1) (null update-candidates)
+                                       (null (pg-index-predicate (car indexes)))
+                                       (let ((leaves (btree-insert-route-checked-leaves (car routes))))
+                                         (and leaves (every #'identity leaves)))))
                        (tuples (mapcar #'second prepared))
                        (tids (if update-candidates
                                  (heapam-update-page-candidates relfilenode update-candidates tuples xid
@@ -334,9 +343,12 @@ the locks held here have been released."
                         for entries = (if (pg-index-predicate index)
                                           (compact-partial-index-batch route keys position index-count tids)
                                           tids)
-                        do (btree-insert-batch-unlocked node route keys position index-count entries
-                                                        (or (car scratches) branch-scratch)))
-                  tids)))))))))
+                        for scratch = (or (car scratches) branch-scratch)
+                        for leaves = (btree-insert-route-checked-leaves route)
+                        do (if (and group-leaves-p groupable)
+                               (btree-insert-checked-groups node leaves keys entries scratch)
+                               (btree-insert-batch-unlocked node route keys position index-count entries scratch)))
+                  (values tids groupable))))))))))
 
 (defun exec-insert (stream ast)
   (call-with-observed-dml ast (lambda () (exec-insert-subqueries stream ast))))
