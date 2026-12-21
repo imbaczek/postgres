@@ -942,6 +942,26 @@ control rose 10.73%. Across all 40 pairs CPU fell 2.55%. Discarded.
 Local archive `../pg-ha-artifacts/pg-snapshot-gate.GQUWB8` holds
 both group runs, profiles, report checks and the discarded experiment.
 
+### Packing and publishing vacuum pages
+
+On `6f79483dfe6`, a prototype froze eligible tuples while packing
+the page, rotated the two scan buffers and transferred the accepted
+proposal to the dirty page store. Each build ran the same four groups
+above against its own paired parent and C servers. The first version
+saved 6.54% median cleanup CPU (66/96 wins). A refactor lost the
+destination byte array type and raised CPU 3.89% (29/96 wins).
+
+Restoring specialized array access saved 3.33% median cleanup CPU
+(64/96 wins, 3.13% excluding GC). Median CPU / C fell from 4.998
+to 4.798. All 96 cleanups still missed 3×. The other 300 comparisons
+rose 2.15% on median. Allocation was flat. Across all 396 comparisons
+CPU passes held at 293 at 3× and rose from 287 to 288 at 2×.
+All RSS growth pairs met 2×. Absolute peaks for parent / prototype / C
+were 314,428 / 311,644 / 144,672 KiB and maximum growth was
+154,208 / 152,148 / 130,436 KiB. Discarded the ownership change.
+Local archive `../pg-ha-artifacts/pg-prune-into.lX8GU4` contains
+the three patches, paired observations and compiler logs.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
