@@ -24,6 +24,11 @@ from these groups. It still missed 93/96 CPU pairs in the
 The [separate DELETE diagnostic](BENCHMARKING-diagnostics.md#separating-delete-from-vacuum)
 also missed all 96 DELETE pairs at 3× CPU, median 5.847×. Keep those
 timings separate from the 396 cleanup pairs.
+With [integer DML filtering](BENCHMARKING-diagnostics.md#filtering-integer-dml-before-allocating-candidate-rows),
+paired DELETE CPU fell 17.27% to a median 4.776× C. Combined DELETE
+and VACUUM CPU fell 7.23%. Post-delete VACUUM still missed all 96
+CPU pairs in the unchanged cleanup run. Profile page processing and
+index cleanup separately before changing either.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

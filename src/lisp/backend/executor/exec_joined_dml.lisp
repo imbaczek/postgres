@@ -522,14 +522,13 @@ snapshot sees more than one candidate."
                       (values nil t)))))))))))
 
 (defun prepare-dml-prefix-filter (columns where accept)
-  "Evaluate a proven integer condition before decoding a variable-width tail.
-The single-column filter only handles equality. Here the private prefix row
-can serve several inputs, with ordinary deformation for NULLs and missing
-attributes. Only the complete matching tuple escapes the heap scan."
+  "Evaluate a proven integer condition before allocating candidate rows.
+The equality filter cannot evaluate arithmetic or several columns. Reuse
+one private row even when DELETE already limits decoding to a prefix.
+NULLs and missing attributes use ordinary deformation. Only matching
+rows need their own values for the batch and possible scalar recheck."
   (multiple-value-bind (safe-p last-slot) (batch-integer-qualification-p where)
-    (when (and safe-p (<= 0 last-slot) (< (1+ last-slot) (length columns))
-               (loop for i from (1+ last-slot) below (length columns)
-                       thereis (heap-varlena-type-p (pg-column-type (aref columns i)))))
+    (when (and safe-p (<= 0 last-slot) (< last-slot (length columns)))
       (let* ((end (1+ last-slot))
              (layout (make-fixed-heap-row-layout (subseq columns 0 end))))
         (when layout
@@ -581,9 +580,10 @@ attributes. Only the complete matching tuple escapes the heap scan."
                    (lambda (values)
                      (check-for-interrupts)
                      (true-p (funcall qualification values)))))
-         (prefix-filter (when (and accept integer-qualification-p (not decode-through) (not slot))
+         (equality-filter (when qualification (prepared-single-column-heap-filter table where)))
+         (prefix-filter (when (and accept integer-qualification-p (not slot) (not equality-filter))
                           (prepare-dml-prefix-filter columns where accept)))
-         (raw-filter (or prefix-filter (when qualification (prepared-single-column-heap-filter table where))))
+         (raw-filter (or equality-filter prefix-filter))
          (values-filter (unless prefix-filter accept))
          (prefilter (when (and slot (null qualification))
                       (let ((literal (second equality)))

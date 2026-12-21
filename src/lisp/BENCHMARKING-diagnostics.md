@@ -978,6 +978,58 @@ VACUUM missed 94/96, median 4.970×. All 192 RSS growth pairs met 2×.
 Absolute peaks reached 295,156 / 144,940 KiB, growth 135,364 / 130,564.
 See `../pg-ha-artifacts/pg-vacuum-delete.GRKUYh` for both runs.
 
+### Filtering integer DML before allocating candidate rows
+
+Like `ExecScanExtended` in `src/include/executor/execScan.h`, the scan
+can evaluate its condition on a reusable slot. For a proven safe
+integer predicate, read the fixed prefix after visibility checks, even
+on all-fixed rows and DELETE scans that already limit decoding.
+Preserve the single-column equality path. Only passing rows get
+independent values for modification and potential recheck (compare
+`EvalPlanQual` in `src/backend/executor/nodeModifyTable.c`).
+
+Against `e6e8ffdaca0`, alternating implementations inside the same
+servers won 35/36 DELETE comparisons. Median CPU fell 22.79%, but
+subsequent VACUUM CPU rose 13.43% while VACUUM samples with measured GC rose from 6
+to 18. Summing both statements within each pair gave 27/36
+wins and 8.46% less CPU.
+
+Separate builds alternated order around a common C server across
+all four groups. The table shows medians of paired changes and
+medians of ratios to C for the separate deletion diagnostic.
+
+| Statement | CPU wins | CPU change | Wall change | Allocation change | Parent / C | New / C |
+|---|---:|---:|---:|---:|---:|---:|
+| DELETE | 78/96 | −17.27% | −15.88% | −25.78% | 6.125 | 4.776 |
+| VACUUM | 45/96 | +1.14% | +0.61% | 0.00% | 5.316 | 5.268 |
+| Combined | 74/96 | −7.23% | −6.67% | −10.32% | 5.767 | 5.013 |
+
+Combined CPU fell 8.19% in bulk, 5.02% in holdout, 8.40% in single
+and 3.57% in adjacent. Holdout wall time rose 4.58%. Total measured
+GC CPU increased from 119 to 180 ms. Among the 35 pairs with no
+measured GC on either build, combined CPU fell 6.54%. DELETE passed
+3/96 CPU pairs at 3× and VACUUM passed 1/96. All 192 RSS growth pairs
+met 2×. Absolute peaks for parent / new / C were 292,728 / 302,196 /
+144,788 KiB and growth reached 132,572 / 142,584 / 130,348 KiB.
+
+The unchanged cleanup comparison excludes DELETE timing. CPU pairs at
+3× rose from 295 to 296 of 396, with 28/38 medians on both builds.
+Median paired CPU rose 1.37%. Post-delete VACUUM alone went from 2 to
+0 of 96 at 3×, median 4.998× to 4.982× C. The other 300 comparisons
+went from 293 to 296 passes. All 396 RSS growth pairs met 2×, though
+absolute peaks reached 292,448 / 320,208 / 144,768 KiB and maximum
+growth reached 132,700 / 160,100 / 130,328 KiB.
+
+The P01 UPDATE and DELETE controls each ran three times per build
+with complete row comparisons. Median CPU ratios changed from 2.206×
+to 2.230× and 2.285× to 2.056× respectively. One UPDATE exceeded 3×.
+A separate sensitivity check changed just the predicate to
+`id % 10 <> 0` to test the cost of reading matching prefixes twice.
+All six new measurements met 3×, with medians of 2.507× and 2.148×.
+The trailing text column makes UPDATE a control for the existing
+prefix path. These small samples are outside Suite v1. Scripts, raw measurements
+and reports are in `../pg-ha-artifacts/pg-delete-prefix.3ESaJ4`.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing

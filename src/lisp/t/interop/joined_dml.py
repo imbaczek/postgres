@@ -77,6 +77,12 @@ CASES = (
     "DELETE FROM jd_target t USING LATERAL(SELECT t.id) q",
     "DELETE FROM jd_target t USING (SELECT t.id) q",
     "DELETE FROM jd_target t USING jd_source s WHERE false RETURNING *",
+    "CREATE TABLE jd_fixed (id int, v bigint, tail smallint)",
+    "INSERT INTO jd_fixed VALUES (-3,1,1),(3,NULL,2),(4,1,3),(6,-1,4),(9,2,5),(NULL,1,6)",
+    "DELETE FROM jd_fixed WHERE id % 3 = 0 AND v > 0",
+    "SELECT * FROM jd_fixed ORDER BY tail",
+    "UPDATE jd_fixed SET v=42 WHERE id % 2 = 0 OR tail = 2",
+    "SELECT * FROM jd_fixed ORDER BY tail",
 )
 
 def check(reference, native):
