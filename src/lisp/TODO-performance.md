@@ -1037,6 +1037,11 @@ reproduce and compare results.
    The 512-page writeback prototype lost all 15 shuffled CPU pairs
    including the final checkpoint. Any future design must preserve
    contiguous writes and account for displaced read-cache entries.
+   [Reusing unique probe positions](BENCHMARKING-writes.md#reusing-unique-probe-positions)
+   won 14/15 shuffled comparisons and cut total setup CPU 7.1%.
+   All five shuffled medians still cost 3.07–3.67× C. Int8 has the
+   largest gap and its median RSS growth rose 8.1% in A/B. Separate
+   remaining split and leaf validation costs from WAL publication.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact

@@ -590,12 +590,16 @@
               (btree-init scalar)
               (btree-init grouped)
               (with-btree-relation-locks ((list scalar grouped))
+                ;; A physical match in a single leaf has no ambiguous separator.
+                (let ((key (encode-index-key (list -1 payload) '(:int4 :text))))
+                  (btree-insert-unlocked scalar key 5 1)
+                  (btree-insert-unlocked grouped key 5 1)
+                  (assert (null (btree-probe-insert-groups grouped (vector key)))))
                 ;; Interleave disjoint key sets. Wide entries force multiple
                 ;; old leaves to split while retrying the pending suffixes.
                 (dotimes (batch 4)
                   (let* ((size 257)
                          (keys (make-array size))
-                         (leaves (make-array size))
                          (step (1+ (random (1- size) state)))
                          (tids (loop for i below size
                                      for k = (+ batch (* 4 (mod (* step i) size)))
@@ -603,16 +607,14 @@
                                      do (setf (svref keys i) (encode-index-key (list k payload) '(:int4 :text)))
                                         (btree-insert-unlocked scalar (svref keys i) (car tid) (cdr tid))
                                      collect tid)))
-                    (call-with-btree-equal-tid-probe-unlocked
-                     grouped
-                     (lambda (probe)
-                       (dotimes (i size)
-                         (setf (svref leaves i)
-                               (nth-value 1 (funcall probe (svref keys i) (constantly t)))))))
-                    (assert (every #'identity leaves))
-                    (when (plusp batch)
-                      (assert (find (svref leaves 0) leaves :test #'/=)))
-                    (btree-insert-checked-groups grouped leaves keys tids nil)))
+                    (let ((groups (btree-probe-insert-groups grouped keys)))
+                      (assert groups)
+                      (when (plusp batch)
+                        (assert (> (hash-table-count (btree-insert-groups-heads groups)) 1)))
+                      (let ((key (svref keys 0)))
+                        (assert (null (btree-probe-insert-groups grouped (vector key (copy-seq key)))))
+                        (btree-insert-checked-groups grouped groups keys tids nil)
+                        (assert (null (btree-probe-insert-groups grouped (vector key))))))))
                 (let ((start (+ +pd-checksum-off+ 2)))
                   (and (plusp (btree-read-meta grouped))
                        (= (buf-nblocks scalar) (buf-nblocks grouped))

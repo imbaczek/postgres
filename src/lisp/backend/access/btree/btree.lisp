@@ -1639,18 +1639,19 @@ The original may advance to another leaf and overwrite its buffer."
 (defvar *btree-equality-probe-pages* nil
   "Optional statement workspace for the simultaneously held equality root and leaf.")
 
+(defun btree-equality-probe-workspace ()
+  "Provide separate branch and leaf scratch for a statement's non-nested probes."
+  (let ((workspace *btree-equality-probe-pages*))
+    (when (and workspace (not (car workspace)))
+      ;; Admit reusable clean branches even when leaves use private scratch.
+      (setf (cdr workspace) (make-page)
+            (car workspace) (make-buf-spill-read-cache :spill-only-p t)))
+    workspace))
+
 (defun call-with-btree-equal-tid-probe-unlocked (relfilenode function)
   "Call FUNCTION with an equality probe under the caller's index lease.
 A probe also returns the insertion leaf block when no separator is ambiguous."
-  (let* ((workspace *btree-equality-probe-pages*)
-         ;; The first batch probes clean leaves before its first dirty page.
-         (scratch (when workspace
-                    (unless (car workspace)
-                      ;; A clean root can serve many rows. Admit it to the
-                      ;; cache even when leaves use private scratch.
-                      (setf (cdr workspace) (make-page)
-                            (car workspace) (make-buf-spill-read-cache :spill-only-p t)))
-                    workspace))
+  (let* ((scratch (btree-equality-probe-workspace))
          ;; A callback may run another equality probe before either read ends.
          (*btree-equality-probe-pages* nil))
     (with-btree-root-page (root root-level root-block relfilenode (and scratch (car scratch)))
@@ -2305,9 +2306,9 @@ item shapes and the routes to other leaves."
         (when (and page (btree-leaf-page-layout-p page)
                    (btree-plain-leaf-room-p page first-key)
                    (btree-plain-leaf-items-valid-p page (page-lp-count page)))
-          (flet ((offer (key tid)
+          (flet ((offer (key tid &optional checked-slot)
                    (let ((slot (and (btree-plain-leaf-room-p page key)
-                                    (btree-validated-leaf-insert-slot page key (car tid) (cdr tid)))))
+                                    (or checked-slot (btree-validated-leaf-insert-slot page key (car tid) (cdr tid))))))
                      (when (and slot (page-add-item page (encode-leaf-entry key (car tid) (cdr tid))
                                                     :offset-number slot))
                        (incf added)))))
@@ -2330,27 +2331,88 @@ item shapes and the routes to other leaves."
                  while (and (eql target (svref leaves j)) (funcall offer (svref keys i) tid)))))
         0)))
 
-(defun btree-insert-checked-groups (node leaves keys tids scratch)
-  "Consume a private vector of unambiguous leaf probes for one unique index.
-Reuse LEAVES as next-row links. Visit rows in input order within each
-leaf. No split can invalidate another group until this pass finishes.
+(defstruct btree-insert-groups
+  heads links slots)
+
+(defun btree-absent-key-slot (page count key)
+  "Return the insertion gap only if binary search proved absence.
+A physical match or an inconclusive search across unused slots declines."
+  (multiple-value-bind (slot match) (btree-page-key-lower-bound page count key 1 (1+ count) 6)
+    (unless match slot)))
+
+(defun btree-probe-insert-groups (node keys)
+  "Check a batch of unique octet keys while holding the index writer lock.
+Group by downlink at each level to borrow each page once. Keep only the
+row links and original lower bounds. Ambiguous routes, repeated keys and
+physical matches need the ordinary visibility-aware path."
+  (multiple-value-bind (level root) (btree-read-meta node)
+    (let* ((size (length keys))
+           (heads (make-hash-table :size size))
+           (links (make-array size))
+           (targets (make-array size :initial-element root))
+           (scratch (btree-equality-probe-workspace)))
+      (flet ((regroup ()
+               (clrhash heads)
+               (loop for i downfrom (1- size) to 0
+                     for target = (svref targets i)
+                     do (setf (svref links i) (gethash target heads)
+                              (gethash target heads) i))))
+        (regroup)
+        (loop for depth downfrom level to 0
+              for leaf-p = (zerop depth)
+              do (call-with-buf-read-page-cache
+                  node
+                  (lambda (read-page)
+                    (maphash
+                     (lambda (block first)
+                       (let ((page (funcall read-page block)))
+                         (unless page (ereport "XX000" "index page ~a is missing" block))
+                         (loop with count = (and leaf-p (page-lp-count page))
+                               for i = first then (svref links i) while i
+                               for key = (svref keys i)
+                               for target = (if leaf-p
+                                                (btree-absent-key-slot page count key)
+                                                (btree-equal-page-children page key))
+                               do (unless (integerp target)
+                                    (return-from btree-probe-insert-groups nil))
+                                  (setf (svref targets i) target))))
+                     heads))
+                  (if leaf-p (cdr scratch) (car scratch)))
+              unless leaf-p do (regroup)))
+      (let ((seen (make-hash-table :size size :test #'equalp :hash-function #'wal-crc32)))
+        (loop for key across keys
+              do (when (gethash key seen) (return-from btree-probe-insert-groups nil))
+                 (setf (gethash key seen) t)))
+      (make-btree-insert-groups :heads heads :links links :slots targets))))
+
+(defun btree-adjusted-insert-slot (keys slots links start i)
+  "Shift the original gap by earlier plain inserts on this leaf.
+Keys in the same gap are distinct and must be compared directly."
+  (let ((at (svref slots i)))
+    (+ at (loop for j = start then (svref links j) until (= i j)
+                for other = (svref slots j)
+                count (or (< other at)
+                          (and (= other at) (key< (svref keys j) (svref keys i))))))))
+
+(defun btree-insert-checked-groups (node groups keys tids scratch)
+  "Consume GROUPS before releasing the writer lock or splitting a leaf.
 Retry every unconsumed suffix in input order by descending from the root."
-  (let* ((size (length keys))
-         (heads (make-hash-table :size size))
-         (pending (coerce tids 'simple-vector)))
-    (loop for i downfrom (1- size) to 0
-          for target = (svref leaves i)
-          do (setf (svref leaves i) (gethash target heads)
-                   (gethash target heads) i))
+  (let ((links (btree-insert-groups-links groups))
+        (slots (btree-insert-groups-slots groups))
+        (pending (coerce tids 'simple-vector)))
     (maphash
      (lambda (target start)
        (btree-fill-checked-leaf
         node target (svref keys start)
         (lambda (offer)
-          (loop for i = start then (svref leaves i)
-                while (and i (funcall offer (svref keys i) (svref pending i)))
+          ;; Bound the adjustment work on dense leaves. After a short
+          ;; prefix it is cheaper to search the current page directly.
+          (loop for i = start then (svref links i) while i
+                for rank from 0
+                for slot = (and (< rank 16) (btree-adjusted-insert-slot keys slots links start i))
+                while (funcall offer (svref keys i) (svref pending i) slot)
                 do (setf (svref pending i) nil)))))
-     heads)
+     (btree-insert-groups-heads groups))
     (loop for tid across pending for key across keys
           when tid do (btree-insert-unlocked node key (car tid) (cdr tid) nil scratch)))
   (values))

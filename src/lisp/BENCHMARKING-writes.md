@@ -244,6 +244,57 @@ with deferral. Before SIGKILL, 28 pages were pending. Recovery restored
 all 8,192 rows. A separate native backup matched all 126 pending images
 and 32,768 rows. Neither check establishes concurrency safety.
 
+## Reusing unique probe positions
+
+In a shuffled int8 load at `a6329c7dd3b`, uniqueness checks took 313 ms
+and grouped index insertion including split retries took 381 ms
+of 1,551 ms server CPU.
+Those times exclude nested WAL append, seal and apply. PostgreSQL's
+[`_bt_check_unique` and `_bt_findinsertloc`](../backend/access/nbtree/nbtinsert.c)
+reuse search bounds under the insertion lock. For large literal batches
+on a single full unique index, group rows by downlink at each level.
+Keep the insertion gap from the absence check. Each earlier plain
+insert into the same leaf shifts that gap if its key sorts before the
+new key. After 16 entries, search the current page to bound that work.
+Keep all splits until after the grouped pass. Discard positions before
+descending again. A prototype that held private leaves until heap
+insertion raised int4 peak growth from 37 to 112 MiB and was discarded.
+
+Archive `pg-readmission.3bhu8A` includes the patch, compiled A/B runs
+and separate C comparisons using the [setup diagnostic](#p08-primary-key-setup).
+Each row shows three fresh pairs per comparison on CPU 7. Changes are
+medians of paired differences in percent. Read calls use process
+`syscr`. The two CPU/C columns use independent C runs.
+
+| Shuffled key | CPU wins | CPU | Read calls | Allocated | RSS growth | Before CPU/C | After CPU/C | After growth/C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 3/3 | −9.89 | −27.48 | −0.09 | +2.82 | 3.48 | 3.27 | 1.35 |
+| int8 | 2/3 | −6.40 | −26.21 | −0.20 | +8.10 | 4.15 | 3.67 | 1.57 |
+| UUID | 3/3 | −10.12 | −20.94 | +0.05 | +1.86 | 3.68 | 3.34 | 1.27 |
+| varchar | 3/3 | −4.99 | −10.38 | −0.03 | +2.42 | 3.22 | 3.07 | 0.88 |
+| text | 3/3 | −4.18 | −3.61 | +0.36 | −2.99 | 3.42 | 3.37 | 1.24 |
+
+Total shuffled CPU fell 7.08% in A/B. Allocation fell 0.12% and summed
+RSS growth rose 0.98%. Ordered controls won 9/12 pairs with a 0.74%
+CPU reduction overall. In both C comparisons 1/15 shuffled pairs met
+3× CPU, 12/12 ordered pairs met 2× CPU and 27/27 met 2× RSS growth.
+Maximum absolute peak / growth in KiB changed from 234,112 / 74,196
+to 229,832 / 69,932 for Lisp and from 70,768 / 55,928 to 70,608 / 55,868
+for C. All five shuffled medians still need work.
+
+The split property compared page contents against scalar insertion
+after excluding LSN and checksum. After rollback and duplicate rejection,
+immediate and clean restarts preserved 8,192 rows and indexed lookups.
+
+The 19 frozen P08 point jobs on four cores passed 37/38 CPU medians
+and 108/114 pairs at 3×, 84/114 at 2× and 114/114 RSS pairs at 2×.
+Depth-32 varchar hits missed three times (3.76× median). A separate
+isolated check on the same core gave median server hit CPU of 40.1,
+41.7, 41.7 and 51.5 ms in baseline, candidate, candidate, baseline
+order against 84.7 ms in the concurrent run. The slowdown did not
+reproduce consistently. Keep the original result. These controls
+leave the full Suite v1 qualification unchanged.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB

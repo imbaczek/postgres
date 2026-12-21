@@ -235,7 +235,7 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
                                                      (make-btree-scan-bound :prefix last)))))))))
 
 
-(defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks &optional candidates)
+(defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks &optional candidates try-groups-p)
   "Prove that a prepared chunk needs no scalar uniqueness checks.
 The caller holds the index writer lock. Check only keys marked for uniqueness.
 INSERT first tries an empty range. UPDATE usually retains its keys, so
@@ -246,11 +246,16 @@ A repeated key or any other physical match requires scalar replay in
 input order for visibility, waits and errors.
 Individual probes return a second value of leaf hints in row order. Skipped
 or ambiguous probes leave NIL slots. The empty-range shortcut returns no
-hint vector. Hints expire on a split or release of the index writer lock."
+hint vector. For a single full index on INSERT, TRY-GROUPS-P permits
+returning a grouped proof as the third value instead of individual hints.
+Hints expire on a split or release of the index writer lock."
   (or (if candidates
           (loop for i from index-position below (length keys) by index-count
                 never (= 1 (sbit uniqueness-checks i)))
           (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks))
+      (when (and try-groups-p (not (find 0 uniqueness-checks)))
+        (let ((groups (btree-probe-insert-groups (pg-index-relfilenode index) keys)))
+          (when groups (return-from insert-batch-unique-keys-free-p (values t nil groups)))))
       (let* ((rows (truncate (length keys) index-count))
              ;; SBCL's general EQUALP hash visits each octet as a number.
              ;; Hash the encoded span directly. EQUALP resolves collisions.
@@ -298,11 +303,10 @@ heap row positions and UPDATE probes need them until all checks finish."
 
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates group-leaves-p)
   "Publish the heap batch, then each index under the writer locks.
-GROUP-LEAVES-P lets large literal batches consume the private probe vector
+GROUP-LEAVES-P lets large literal batches reuse leaf positions
 of a single fully checked unique index to group plain writes by leaf.
 All other index writes follow input order. The second value tells the
-literal caller whether individual probes supplied a complete set of
-hints. It conveys no page addresses across writer lock releases.
+literal caller whether every key had an unambiguous leaf. It conveys no page addresses across writer lock releases.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
 BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
@@ -320,20 +324,25 @@ the locks held here have been released."
               (ensure-current-table table)
               (when (and (or inline-toast-p (null (pg-class-toast table)))
                          (equal indexes (table-indexes table nil #'pg-index-ready-p)))
-                (let* ((routes
+                (let* ((single-p (and (= index-count 1) (null update-candidates)
+                                      (null (pg-index-predicate (car indexes)))))
+                       (groups nil)
+                       (routes
                          (loop for index in indexes for position from 0
                                collect
-                               (multiple-value-bind (free-p leaves)
+                               (multiple-value-bind (free-p leaves proof)
                                    (if (pg-index-unique-p index)
                                        (insert-batch-unique-keys-free-p
-                                        index position index-count keys uniqueness-checks update-candidates)
+                                        index position index-count keys uniqueness-checks update-candidates
+                                        (and group-leaves-p single-p))
                                        t)
                                  (unless free-p (return-from publish-indexed-insert-batch nil))
+                                 (setf groups proof)
                                  (make-btree-insert-route :checked-leaves leaves))))
-                       (groupable (and (= index-count 1) (null update-candidates)
-                                       (null (pg-index-predicate (car indexes)))
-                                       (let ((leaves (btree-insert-route-checked-leaves (car routes))))
-                                         (and leaves (every #'identity leaves)))))
+                       (groupable (or (not (null groups))
+                                      (and single-p
+                                           (let ((leaves (btree-insert-route-checked-leaves (car routes))))
+                                             (and leaves (every #'identity leaves))))))
                        (tuples (mapcar #'second prepared))
                        (tids (if update-candidates
                                  (heapam-update-page-candidates relfilenode update-candidates tuples xid
@@ -346,9 +355,8 @@ the locks held here have been released."
                                           (compact-partial-index-batch route keys position index-count tids)
                                           tids)
                         for scratch = (or (car scratches) branch-scratch)
-                        for leaves = (btree-insert-route-checked-leaves route)
-                        do (if (and group-leaves-p groupable)
-                               (btree-insert-checked-groups node leaves keys entries scratch)
+                        do (if groups
+                               (btree-insert-checked-groups node groups keys entries scratch)
                                (btree-insert-batch-unlocked node route keys position index-count entries scratch)))
                   (values tids groupable))))))))))
 
