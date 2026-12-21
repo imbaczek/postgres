@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,47 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_point_setup_keys(self):
+        setup = runpy.run_path(str(Path(__file__).with_name("point-setup-reference.py")))
+        cases = dict(setup["cases"]())
+        self.assertEqual(len(cases), 9)
+        for name, config in cases.items():
+            options = SimpleNamespace(**dict(config, rows=32))
+            keys = setup["setup_keys"](options)
+            generated = [setup["point"]["key_for"](i, options) for i in range(options.rows)]
+            if name.startswith("P08.ordered."):
+                order = int if options.key_type in ("int4", "int8") else str
+                self.assertEqual(keys, sorted(generated, key=order))
+            else:
+                self.assertEqual(options.seed, 4404)
+                self.assertCountEqual(keys, generated)
+                self.assertNotEqual(keys, generated)
+                self.assertEqual(keys, setup["setup_keys"](options))
+
+    def test_point_setup_report(self):
+        setup = runpy.run_path(str(Path(__file__).with_name("point-setup-reference.py")))
+        rows = [dict(case=name, phase="setup", sample=i, workload=config, engine=engine,
+                     cpu_ns=100, wall_ns=200, ready_rss_kib=100, peak_before_kib=110,
+                     peak_after_kib=112, peak_growth_kib=12, allocated_bytes=50, gc_cpu_ns=0,
+                     wal_insert_bytes=100 * i, process_io={"wchar": 200 * i},
+                     plan="Index Scan using idempotency_keys_pkey on idempotency_keys")
+                for name, config in setup["cases"]() for i in range(1, 4) for engine in ("c", "lisp")]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return setup["report"](path)
+
+            summary = report(rows)["P08.shuffled.int4.setup"]
+            self.assertEqual(summary["lisp"]["wal_insert_bytes"], 200)
+            self.assertEqual(summary["c"]["wchar"], 400)
+            for change in (dict(wal_insert_bytes=0), dict(process_io={"wchar": -1}),
+                           dict(plan="Seq Scan on idempotency_keys"),
+                           dict(workload=dict(rows[0]["workload"], seed=123))):
+                with self.assertRaises(ValueError):
+                    report([dict(rows[0], **change), *rows[1:]])
+
     def test_join_diagnostics(self):
         joins = runpy.run_path(str(Path(__file__).with_name("join-reference.py")))
         configs = joins["configurations"]()

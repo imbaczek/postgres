@@ -2,6 +2,60 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 primary-key setup
+
+Run [the supplemental setup diagnostic](t/point-setup-reference.py) on
+one CPU with a warm compilation cache. The existing read workload times
+probes after seeding. This diagnostic times table creation, INSERT
+batches, ANALYZE and the row count. The client generates and orders keys
+before measurement. Each pair uses fresh servers and alternates engine
+order across samples. Duplicate and length errors, prepared hits and
+misses, and literal and prepared index checks follow the measured work.
+
+```sh
+src/lisp/t/test-ramdisk.sh run taskset -c 7 sh -ec '
+  python3 -B src/lisp/t/portal-snapshot.py >&2
+  python3 -B src/lisp/t/point-setup-reference.py --postgres-bin "$PG_C_BINDIR"
+' >setup.jsonl
+python3 -B src/lisp/t/point-setup-reference.py --report setup.jsonl >setup.json
+```
+
+Archive `pg-shuffle-profile.RNYjHc` measured revision `26526df941a`.
+Each row shows medians of three paired ratios, WAL insert position
+advances in decimal MB (Lisp/C) and Lisp allocation per row.
+Shuffles use seed 4404. The sorted varchar holdout also changes the
+keys to multibyte text. Text keys have 127 characters.
+
+| Input | Rows / batch size | CPU/C | RSS growth/C | WAL MB | B/row |
+|---|---:|---:|---:|---:|---:|
+| Shuffled int4 | 260,000 / 1,536 | 3.83 | 1.40 | 602.0 / 37.1 | 2,046 |
+| Shuffled int8 | 200,000 / 1,408 | 4.20 | 1.53 | 524.0 / 29.7 | 2,394 |
+| Shuffled UUID | 150,000 / 1,024 | 4.11 | 1.29 | 477.6 / 25.8 | 2,557 |
+| Shuffled varchar | 100,000 / 768 | 3.58 | 0.85 | 538.1 / 40.3 | 4,411 |
+| Shuffled text | 100,000 / 500 | 3.83 | 1.12 | 664.6 / 51.2 | 4,498 |
+| Sorted int4 | 260,000 / 1,536 | 1.49 | 0.71 | 19.6 / 34.2 | 1,465 |
+| Sorted int8 | 200,000 / 1,408 | 1.57 | 0.88 | 18.8 / 28.0 | 1,741 |
+| Sorted UUID | 150,000 / 1,024 | 1.58 | 0.69 | 17.7 / 23.6 | 1,882 |
+| Sorted multibyte varchar | 100,000 / 768 | 1.21 | 0.48 | 32.2 / 34.8 | 3,905 |
+
+Shuffled CPU passed 0/15 at 3×. Sorted CPU passed 12/12 at 2×.
+All 27 RSS growth pairs passed 2×. Maximum growth was 72,000/55,920
+KiB and absolute peaks were 232,500/70,768 KiB (Lisp/C). The earlier
+pilot left UUID and varchar in generator order. Only the corrected
+`fixed.jsonl` contributes to this table.
+
+On shuffled loads, WAL grew 13.0–18.5× as much as C. Linux `wchar`
+reached 1.03–1.40 GB in Lisp. It includes socket writes and counts
+all Lisp server threads versus the C session backend. Separate CPU
+profiles attributed 86/506 int4, 83/429 int8 and 76/370 text samples
+to write, pwritev and CRC32C combined. This warrants testing repeated
+leaf image volume. Those samples alone do not explain the entire gap.
+
+The original serial controls passed 29/30 shuffled and 24/24 sorted
+CPU pairs at 3×. All 54 growth pairs passed 3×. The 19 frozen point
+jobs separately passed 113/114 CPU pairs at 3× and all RSS pairs at
+2×. One pipelined varchar hit missed. The full Suite v1 score is unchanged.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB

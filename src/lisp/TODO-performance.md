@@ -1008,6 +1008,11 @@ reproduce and compare results.
    binding, cursor creation, visibility checks and result handling. Compare
    prepared and unprepared hits and misses across key lengths and validate
    results and plans before selecting changes.
+   [Primary-key setup](BENCHMARKING-writes.md#p08-primary-key-setup)
+   missed 15/15 shuffled CPU pairs at 3× across five key types.
+   Sorted controls passed 12/12 at 2×. WAL advanced 13.0–18.5× as
+   much as C on shuffled loads. Use the fixed 27-pair setup diagnostic
+   to test compact leaf records alongside replay and publication checks.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about

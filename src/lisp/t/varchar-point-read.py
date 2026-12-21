@@ -128,11 +128,11 @@ def verify_prepared_index(connection, server, key):
                        "*point-probe-original*)")
 
 
-def seed(connection, args):
+def seed(connection, args, *, keys=None, batch=500):
     connection.query(f"CREATE TABLE idempotency_keys (k {args.key_type} PRIMARY KEY, payload integer NOT NULL)")
-    for start in range(0, args.rows, 500):
-        stop = min(args.rows, start + 500)
-        values = ",".join(f"('{key_for(row, args)}',{row})"
+    for start in range(0, args.rows, batch):
+        stop = min(args.rows, start + batch)
+        values = ",".join(f"('{keys[row] if keys is not None else key_for(row, args)}',{row})"
                           for row in range(start, stop))
         connection.query("INSERT INTO idempotency_keys VALUES " + values)
     connection.query("ANALYZE idempotency_keys")
