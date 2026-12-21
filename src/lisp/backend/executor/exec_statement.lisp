@@ -298,7 +298,7 @@ without a change; each actual publication captures its own schema precondition."
                                   (isolation-level :read-committed)
                                   (read-only (backend-transaction-read-only-p *backend*)))
   "Start a transaction owned by the current query or procedural segment."
-  (with-write-lock (synchronize-relation-name-cache-generation))
+  (with-catalog-read-lock (synchronize-relation-name-cache-generation))
   (sb-sys:without-interrupts
     (clear-backend-command-id-used *backend*)
     (setf (backend-isolation-level *backend*) isolation-level

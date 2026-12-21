@@ -269,6 +269,75 @@ and the shutdown tests. The local archive
 `../pg-ha-artifacts/pg-frame-credit.9cVBIQ` retains all measurements,
 patches, test logs and reports, including the failed startup.
 
+### Concurrent prepared scan validation
+
+After `e71f9190d69`, the writer mutex accounted for 115,902 of 206,430
+observed brief waits on four cores. The frontend admission mutex had
+none. On one core all mutexes together accounted for 342. Each placement
+used 288,000 prepared reads over UUID, int8 and text. Counts measure
+contention events, not time.
+
+An eligible primary backend can reuse a previous dependency check on one
+ordinary relation. A writer revokes the shared token before entering its
+critical section, even if the operation later fails. The token weakly
+identifies the catalog. A hit outside the mutex lets the backend proceed
+directly to reader registration. As in PostgreSQL's
+[`CheckCachedPlan`](../backend/utils/cache/plancache.c), verify validity
+again after locking. Always check storage, descriptors and generation.
+A revoked token requires a fresh dependency check. A regression test
+changes the definition during registration without advancing generation.
+
+In the four-client depth-32 comparison above, toggling reuse within the
+same process won 60/60 pairs (median CPU −13.40%, elapsed −9.20%,
+allocation −0.26%). With separate builds and both startup orders the
+results against `e71f9190d69` and C were as follows.
+
+| Key | CPU wins | Paired CPU | Elapsed | Median CPU / C | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|---:|
+| UUID | 19/20 | −12.79% | −5.61% | 3.686 → 3.172 | 1 → 3 |
+| int8 | 20/20 | −20.80% | −10.77% | 3.814 → 3.103 | 1 → 7 |
+| text | 18/20 | −15.54% | −10.27% | 4.271 → 3.576 | 0 → 0 |
+| int4 | 20/20 | −24.28% | −15.99% | 4.357 → 3.321 | 0 → 4 |
+| varchar(127) | 19/20 | −9.03% | −7.59% | 3.644 → 3.268 | 0 → 4 |
+| All | 96/100 | −16.77% | −10.07% | 3.993 → 3.252 | 2 → 18 |
+
+All ten hit and miss medians improved relative to C. Only int8 misses
+met 3× (2.914×). No CPU pair reached 2×. Median allocation changed by
+−0.04%. All 100 RSS growth pairs met 2× on both builds. Maximum peak
+RSS was 195,588 / 196,356 / 48,904 KiB for original / candidate / C.
+Maximum growth was 35,292 / 35,968 / 34,396 KiB.
+
+After factoring out the token comparison, the one-core four-client
+control won 22/30 CPU pairs (−4.18%, 1.904 → 1.808× C). CPU passes
+went from 30 to 29 at 3× and 24 to 26 at 2×. The int8 miss outlier
+took 254 ms against 114 ms original and 77 ms C. The first UUID pair
+overlapped unit compilation before it moved to another core. Both builds
+passed all 30 RSS growth checks at 2×.
+
+The nine P01 controls met 3× on both builds. At 2× CPU fell from nine
+passes to seven. Mixed CPU rose 9.39% across three samples. With 12
+additional paired fresh starts it changed by +0.23% (2.047 → 2.056× C).
+Both builds passed all 12 at 3× and passes at 2× rose from three to five.
+Maximum candidate RSS was 161,020 KiB with growth up to 500 KiB.
+
+One session passed 75 → 78 of 80 CPU pairs at 3× and 11 → 6 at 2×.
+All 80 growth pairs met 2×. Depth 32 saved 2.58% median CPU in 39/60
+wins. At depth 1 the candidate used 8.16% more CPU in the median paired
+comparison (5/20 wins). The serial path does not reuse dependency checks.
+
+The depth-1 difference varied with placement. Repeat in reverse key order
+with four trials per outcome and server on CPU 6 instead of 0. Sharing
+CPU 6 with the client gave −11.12% CPU (33/40 wins, 39/40 at 3× on
+both builds). Moving the client to CPU 14 gave +2.44% CPU and +0.48%
+elapsed (17/40 wins, 40/40 at 3× on both). All 80 growth pairs met
+2×. These controls do not establish a consistent serial speedup.
+
+Strict compilation, 2,596 Rove tests and 1,178 legacy checks passed.
+Physical replay, WAL crash recovery, shutdown, portal snapshots, catalog
+transactions, TRUNCATE across portal phases and concurrent index DDL passed.
+See `../pg-ha-artifacts/pg-read-admission.rQ5DRm` for raw observations,
+scripts, patches and checksums. These diagnostics leave Suite v1 unchanged.
+
 ### Isolating shared page reads
 
 On `e25c86ba90f`, alternate original, probe, probe, original three

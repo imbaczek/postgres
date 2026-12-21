@@ -735,7 +735,7 @@ Keep actual planning and its timing when planning statistics are requested."
         (when observe (attach-select-observation execution ast query-id store toplevel ticks))
         (values plan targets columns simple admitted)))))
 
-(defstruct extended-parameter-scan plan bindings generation columns formats relations nodes queryid
+(defstruct extended-parameter-scan plan bindings generation read-token columns formats relations nodes queryid
   terminal-rescan (builder #'bind-terminal-index-rescan))
 
 (defun reusable-scan-qualification-p (raw analyzed key)
@@ -806,37 +806,75 @@ and other dependencies outside the cached scan."
          (eql (pg-index-relfilenode index) (second nodes))
          (select-toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
 
+(defun reusable-parameter-scan-bindings-p (bindings)
+  "Limit reuse to concurrent primary readers of one plain relation.
+Private name caches require an accepting boundary before registration."
+  (and *backend-mutex-spins* bindings (not (recovery-in-progress-p))
+       (not (backend-catalog-transaction *backend*))
+       (not (backend-relation-replacements *backend*))
+       (not (backend-relation-name-cache *backend*))
+       (not (backend-portal-routine-catalog *backend*))
+       (not (prepared-routine-bindings-calls bindings))
+       (not (prepared-routine-bindings-regclass-literals bindings))
+       (not (prepared-routine-bindings-virtual-relation-reads bindings))
+       (prepared-routine-bindings-relations bindings)
+       (= 1 (hash-table-count (prepared-routine-bindings-relations bindings)))))
+
+(defun catalog-read-token-current-p (token)
+  "A match is a hint until confirmed under the catalog mutex."
+  (and token (eq token *catalog-read-token*)
+       (eq *catalog* (sb-ext:weak-pointer-value token))))
+
+(defun parameter-scan-registration-check (cached spec nodes simple-plan)
+  "Return NIL for a stale plan, T for ordinary admission or a revocable check.
+An unlocked hit reads only session state and the token. Never inspect a
+shared descriptor outside the mutex. Confirm the token under writer exclusion
+after obtaining relation locks, as CheckCachedPlan rechecks plan validity."
+  (let* ((bindings *prepared-routine-bindings*)
+         (generation (extended-parameter-scan-generation cached))
+         (reuse (and (not simple-plan) (reusable-parameter-scan-bindings-p bindings)))
+         (token (and reuse (extended-parameter-scan-read-token cached))))
+    (if (and (catalog-read-token-current-p token)
+             (eql generation *catalog-durable-generation*)
+             (equal (prepared-routine-bindings-search-path bindings) (effective-sql-search-path)))
+        token
+        (with-catalog-read-lock
+          (unless (transaction-select-relation-held-p (getf spec :table))
+            (accept-relation-catalog-changes))
+          (when (and (eql generation *catalog-durable-generation*)
+                     (parameter-scan-storage-current-p spec nodes)
+                     (if simple-plan
+                         (and (null bindings)
+                              (eq (extended-parameter-scan-plan cached) (simple-scan-plan-plan simple-plan)))
+                         (prepared-routine-bindings-current-p bindings)))
+            (cond
+              (reuse
+               (unless (catalog-read-token-current-p *catalog-read-token*)
+                 (setf *catalog-read-token* (sb-ext:make-weak-pointer *catalog*)))
+               (setf (extended-parameter-scan-read-token cached) *catalog-read-token*))
+              (t t)))))))
+
 (defun call-with-current-parameter-scan (cached function &optional simple-plan)
-  "Invoke FUNCTION after checking dependencies and registering fresh readers.
-As in CheckCachedPlan, check validity on both sides of reader registration.
-The cached scan has one physical relation. FUNCTION must treat the shared
-description as read-only because another portal may still be executing it."
+  "Check dependencies around fresh reader registration. Keep the shared
+plan read-only because another portal may still be executing it."
   (declare (dynamic-extent function))
   (let* ((plan (extended-parameter-scan-plan cached))
          (prepared (query-plan-prepared plan))
          (relations (extended-parameter-scan-relations cached))
          (nodes (extended-parameter-scan-nodes cached))
          (spec (first relations))
-         (generation (extended-parameter-scan-generation cached)))
-    ;; A prepared statement can survive a code reload. Rebuild any saved reader.
-    (when (and (eq (extended-parameter-scan-builder cached) #'bind-terminal-index-rescan)
-               (eq (extended-parameter-scan-bindings cached) *prepared-routine-bindings*)
-               (with-write-lock
-                 (unless (transaction-select-relation-held-p (getf spec :table))
-                   (accept-relation-catalog-changes))
-                 (and (eql generation *catalog-durable-generation*)
-                      (parameter-scan-storage-current-p spec nodes)
-                      ;; Simple scans just reopened the source and matched the
-                      ;; analyzed query or its complete parsed template.
-                      (if simple-plan
-                          (and (null *prepared-routine-bindings*)
-                               (eq plan (simple-scan-plan-plan simple-plan)))
-                          (prepared-routine-bindings-current-p *prepared-routine-bindings*)))))
+         (check (and (eq (extended-parameter-scan-builder cached) #'bind-terminal-index-rescan)
+                     (eq (extended-parameter-scan-bindings cached) *prepared-routine-bindings*)
+                     (parameter-scan-registration-check cached spec nodes simple-plan))))
+    (when check
       (with-registered-relation-access
           (registered xid :read) nodes
-          (unless (and (eql generation *catalog-durable-generation*)
+          (unless (and (eql (extended-parameter-scan-generation cached) *catalog-durable-generation*)
                        (parameter-scan-storage-current-p spec nodes)
-                       (revalidate-select-relation spec (getf spec :registered-toast) (cddr nodes)))
+                       (revalidate-select-relation spec (getf spec :registered-toast) (cddr nodes))
+                       (or (eq check t)
+                           (catalog-read-token-current-p check)
+                           (prepared-routine-bindings-current-p *prepared-routine-bindings*)))
             (return-from call-with-current-parameter-scan nil))
         (values (funcall function plan (getf prepared :targets)
                          (extended-parameter-scan-columns cached) relations cached)

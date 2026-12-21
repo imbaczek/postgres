@@ -18,6 +18,7 @@ and larger requests without mutating a prepared statement's reader set."
 MODE is the literal :READ or :WRITE.  Readers register the complete set
 atomically and use the reader identity helper, which preserves an existing
 virtual ID across a role change.  Writers must register exactly one relation.
+VALIDATION-FORM may change private plans but must not edit shared descriptors.
 Treat RELFILENODES as read-only because it may alias the input list."
   (let* ((captured-relfilenodes (gensym "CAPTURED-RELFILENODES-"))
          (register-form
@@ -38,7 +39,7 @@ Treat RELFILENODES as read-only because it may alias the input list."
                        '(get-current-xid))))
        (declare (ignorable ,relfilenodes ,xid))
        ,register-form
-       (with-write-lock ,validation-form)
+       (with-catalog-read-lock ,validation-form)
        ,@body)))
 
 (defmacro with-registered-table ((table relfilenode xid mode) &body body)

@@ -68,6 +68,12 @@ medians met 3×.
   won 56/100 four-core CPU comparisons (3.712 → 3.497× C, 5 → 16
   pairs at 3×). All ten medians still miss. Same-server CPU fell 13.12%
   in 60/60 wins. Watch whole-build UUID, int8 and short P01 mixed CPU.
+- [x] [Reuse dependency checks across concurrent prepared reads](BENCHMARKING-probes.md#concurrent-prepared-scan-validation)
+  until the next potential catalog edit. Four-core CPU fell in 96/100
+  comparisons (3.993 → 3.252× C). Int8 misses met 3×.
+- [ ] Reprofile the remaining nine four-core hit and miss medians.
+  Separate waits during transaction startup from relation registration
+  and page access. Preserve the one-core and mixed transaction controls.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

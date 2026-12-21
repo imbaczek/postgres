@@ -550,6 +550,63 @@
          (equal result (remove-duplicates before :test #'=))
          (or (> size (min 4 period)) (eq result nodes)))))
 
+(rove:deftest parameter-scan-rechecks-revoked-bindings
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (let* ((*catalog* (make-catalog))
+              (*backend* (make-backend :database "postgres"))
+              (*backend-mutex-spins* 64)
+              (*catalog-read-token* nil)
+              (*catalog-durable-generation* 7)
+              (*physical-recovery-state* nil)
+              (db (make-database :name "postgres" :oid 1))
+              (table (make-pg-class :oid 9001 :name "scan_table" :columns #()
+                                    :relfilenode 101 :indexes '(9002)))
+              (index (make-pg-index :table-oid 9001 :oid 9002 :name "scan_index"
+                                    :relfilenode 102 :columns '(1) :valid-p t))
+              (path (make-select-scan-path :kind :index-scan :index index))
+              (spec (list :table table :columns (pg-class-columns table) :path path))
+              (nodes (parameter-scan-reader-nodes spec))
+              (*prepared-routine-bindings*
+                (make-prepared-routine-bindings :search-path (effective-sql-search-path)))
+              (cached (make-extended-parameter-scan
+                       :bindings *prepared-routine-bindings* :generation 7
+                       :relations (list spec) :nodes nodes
+                       :plan (%make-query-plan :prepared (list :targets nil)))))
+         (setf (gethash "postgres" (catalog-databases *catalog*)) db
+               (gethash "scan_table" (database-tables db)) table
+               (gethash "scan_index" (database-indexes db)) index)
+         (observe-prepared-relation "scan_table" table)
+         (flet ((scan ()
+                  (call-with-current-parameter-scan
+                   cached (lambda (&rest args) (declare (ignore args)) :ran))))
+           (rove:ok (eq :ran (scan)))
+           (let ((token (extended-parameter-scan-read-token cached)))
+             (rove:ok (catalog-read-token-current-p token))
+             (rove:ok (eq :ran (scan)))
+             (rove:ok (eq token (extended-parameter-scan-read-token cached)))
+             (let ((*catalog* (make-catalog)))
+               (rove:ok (not (catalog-read-token-current-p token))))
+             (setf (gethash "search_path" (backend-settings *backend*)) "pg_catalog")
+             (rove:ok (null (scan)))
+             (remhash "search_path" (backend-settings *backend*)))
+           (let ((register (symbol-function 'register-relation-readers))
+                 (registrations 0))
+             (unwind-protect
+                  (progn
+                    (setf (symbol-function 'register-relation-readers)
+                          (lambda (files xid)
+                            (with-write-lock
+                              (when (= 2 (incf registrations))
+                                (incf (pg-class-definition-revision table))))
+                            (funcall register files xid)))
+                    (rove:ok (eq :ran (scan)) "unrelated write permits full revalidation")
+                    (rove:ok (null *catalog-read-token*))
+                    (rove:ok (null (scan)) "a changed definition blocks execution")
+                    (rove:ok (= 2 registrations))
+                    (rove:ok (= 7 *catalog-durable-generation*)))
+               (setf (symbol-function 'register-relation-readers) register))))))))
+
 (rove:deftest parameter-scan-verifies-each-storage-identity
     (unit-check-property 'relation-access-set-preserves-order)
   (let* ((table (make-pg-class :relfilenode 101))

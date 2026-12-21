@@ -31,8 +31,19 @@ only a hint. Callers still acquire the mutex normally."
     (wait-for-brief-mutex-release mutex))
   mutex)
 
-(defmacro with-write-lock (&body body)
+(defvar *catalog-read-token* nil
+  "Weak catalog identity shared by prepared scans until the next potential edit.")
+
+(defmacro with-catalog-read-lock (&body body)
+  "Inspect the catalog under writer exclusion without invalidating prior reads.
+Only use for operations that cannot edit shared descriptors."
   `(sb-thread:with-mutex ((briefly-wait-for-mutex *write-lock*)) ,@body))
+
+(defmacro with-write-lock (&body body)
+  "Revoke saved dependency checks before editing, even if DDL later aborts."
+  `(sb-thread:with-mutex ((briefly-wait-for-mutex *write-lock*))
+     (when *catalog-read-token* (setf *catalog-read-token* nil))
+     ,@body))
 
 (defmacro with-catalog-lock (&body body)
   `(sb-thread:with-mutex (*catalog-lock*) ,@body))
