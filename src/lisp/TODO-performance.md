@@ -11,6 +11,15 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [packed window qualification](BENCHMARKING.md#suite-v1-after-packed-window-sorts)
+at `b96433d83da` held 167/167 CPU medians, 166/167 complete phases and
+1,284/1,285 pairs at 3×. Every growth pair met 2×. At 2×, CPU passed
+160 medians, 142 phases and 1,202 pairs. P11 UUID view missed once.
+The tracking-off diagnostic needed a startup retry after a port collision
+to complete 29/29. All 121 supplemental CPU medians passed, with three
+single misses in bounded ranges. Keep UUID prepared and pipeline reads
+in the stretch comparison. Text to int4 now costs 1.510× C.
+
 The [private replacement qualification](BENCHMARKING.md#suite-v1-after-private-replacement-pages)
 at `2f87dedf53d` passed 167/167 CPU medians, 166/167 complete phases,
 1,284/1,285 pairs at 3× and all 29 diagnostics. CPU at 2× rose to

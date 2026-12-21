@@ -69,9 +69,67 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after packed window sorts
+
+The [current phase table](performance-v1-current.csv) covers `b96433d83da`
+on CPU 6. The 26 commits since the [previous run](#suite-v1-after-private-replacement-pages)
+include heap visibility, hash builds, rewrites and window execution.
+Joint counts equal CPU counts because every growth pair met 2×.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 166/167 | 1,284/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 160/167 | 142/167 | 1,202/1,285 | 167/167 | 1,285/1,285 |
+
+P11 primary UUID view sample 23 took 1.165 ms of Lisp CPU and 0.381 ms
+of C CPU (3.055×). The median was 1.829×. Scored samples do not record
+GC. Maximum absolute Lisp / C RSS was 243,528 / 111,868 KiB. Maximum
+growth above ready was 83,956 / 97,292 KiB, with worst paired ratio 1.352×.
+
+At 2×, three more phases passed every sample, while two fewer medians
+and eight fewer pairs passed. P11 lost eight pairs, P10 two and P05 one.
+P09 gained three. Text to int4 moved from 2.072× to 1.510× with Lisp
+CPU down from 31.22 to 22.49 ms and C down from 15.07 to 14.99 ms.
+P08 held 107/123 pairs within 2×. Prepared int4 and full-width medians
+now met 2×. UUID prepared and pipelined hits and misses and the int8
+pipeline miss exceeded 2×. For UUID pipeline misses, Lisp rose from
+29.46 to 33.83 ms while C fell from 15.45 to 13.55 ms (2.541×).
+The other two medians above 2× were P05 text join and parameterized
+index at 2.023× and 2.004×. Tracked P01 point reads held at 6,083
+median bytes per query with no measured GC.
+
+The separate holdouts passed 121/121 CPU medians and 360/363 pairs at
+3×. All growth pairs met 2×. Peak and growth are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Peak Lisp / C | Growth Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Workload | 11 | 90/90 | 50/90 | 165,476 / 30,080 | 5,476 / 15,560 |
+| Range | 9 | 132/135 | 115/135 | 274,432 / 100,380 | 114,352 / 85,916 |
+| Index | 8 | 114/114 | 95/114 | 172,964 / 31,480 | 12,932 / 17,160 |
+| Planner | 14 | 24/24 | 23/24 | 166,312 / 28,540 | 6,288 / 13,832 |
+
+Three P03 bounded probes missed once each without measured GC.
+At 10 basis points with LIMIT 10, sample 3 used 3.260 ms versus
+0.131 ms (24.973×). Lisp allocated 414,736 bytes versus 135,952–163,808
+in the other two samples. The median was 2.139×. At one basis point
+with LIMIT 10000 and 100 basis points with LIMIT 100 the respective
+medians were 2.557× and 1.780×.
+
+Archive `../pg-ha-artifacts/pg-packed-suite.ly7Qom` retains both attempts.
+The frozen manifest and all 232 Python hashes matched. All 13 frozen
+report tests passed. The first run completed all 132 scored jobs and
+28/29 diagnostics. A port collision prevented P01 tracking-off startup.
+Only that diagnostic was rerun on CPU 6, completing 29/29. The original
+and recovered phase tables matched byte for byte, and all 132 scored
+hashes held through diagnostics. Regeneration reproduced the recovered
+JSON and CSV exactly. The separate workload run stopped at server startup
+after 14 pairs with no surviving server log. Its complete replacement
+supplies all 90 workload pairs. All 45 P05 Lisp plans and P06 execution
+node sequences held. C retained the mixed sequential scan with new estimates.
+
 ## Suite v1 after private replacement pages
 
-The [current phase table](performance-v1-current.csv) covers `2f87dedf53d`
+The earlier qualification covered `2f87dedf53d`
 on CPU 6. Every growth pair met 2×, so joint counts equal CPU counts.
 
 | Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
