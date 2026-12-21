@@ -342,6 +342,7 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                   (changed nil)
                   (indexed-pruned-p nil)
                   (freezable-xmin nil)
+                  (visible-xmin nil)
                   (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)))
               (do-page-items (page offnum off flags len)
                 (case flags
@@ -360,6 +361,10 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                        ((and (zerop raw-xmax) (eql xmin freezable-xmin))
                         (page-set-u32 page (+ off +heap-tuple-xmin-off+) +frozen-xid+)
                         (setf changed t)
+                        (when count-live-p (incf live)))
+                       ;; This page already lost its all-frozen bit for this
+                       ;; committed inserter. A new xmax still needs a full check.
+                       ((and (zerop raw-xmax) (eql xmin visible-xmin))
                         (when count-live-p (incf live)))
                        ((tuple-prunable-p xmin xmax oldest-xmin)
                         (if unindexed-fsm
@@ -383,9 +388,11 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                            page off raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
                           (unless (= original xmin) (setf freezable-xmin original)))
                         (when (and (null dead-offsets) (plusp status))
-                          (setf status
-                                (logand status (vacuum-tuple-visibility-status
-                                                raw-xmin xmin raw-xmax xmax oldest-xmin))))))))))
+                          (let ((bits (vacuum-tuple-visibility-status
+                                       raw-xmin xmin raw-xmax xmax oldest-xmin)))
+                            (when (and (zerop raw-xmax) (= bits +vm-all-visible-bit+))
+                              (setf visible-xmin xmin))
+                            (setf status (logand status bits))))))))))
               (when dead-offsets (setf status 0))
               ;; Reclaim tuple bytes now, keeping indexed LP_DEAD slots reserved.
               ;; Compact redo uses the existing indexed prune layout.

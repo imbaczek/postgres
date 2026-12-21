@@ -365,8 +365,11 @@ The timed scan still came close to the limit at 2.998× worst.
   now reuse a validated parameterized range. Changing probes saved
   31.96% CPU and 53.59% allocation. All 180 short pairs passed 2× CPU
   and growth. The million-row matrix passed 45/45 CPU medians and
-  134/135 pairs at 3×. Watch the broad bounded LIMIT 10,000 sample
-  that spiked without measured GC in two runs.
+  134/135 pairs at 3×. [Insert-triggered vacuum](BENCHMARKING-diagnostics.md#p03-insert-triggered-vacuum)
+  accounted for most CPU in a reproduced broad LIMIT spike. Reusing
+  committed inserter checks saved 63.67% CPU on fresh loads. Investigate
+  skipping unchanged visible pages on repeat vacuum (10.67× C) while
+  preserving freeze horizons, dead tuple accounting and recovery.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

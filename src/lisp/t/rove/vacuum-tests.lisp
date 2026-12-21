@@ -641,6 +641,48 @@
               (symbol-function 'buf-acquire-read-page) read-page
               (symbol-function 'try-vacuum-page-publication) publish))))
 
+(rove:deftest vacuum-reuses-visible-inserter-only-for-undeleted-siblings
+    (let* ((*next-xid* 1000)
+           (*vacuum-redo-actions* nil)
+           (source (page-init (make-page)))
+           (columns (vector (make-pg-column :type :int4)))
+           (names '(buf-acquire-read-page try-vacuum-page-publication
+                    xid-committed-p xid-aborted-p vacuum-tuple-visibility-status))
+           (saved (mapcar #'symbol-function names))
+           (checked nil))
+      (flet ((add-row (xmin xmax)
+               (let ((slot (1+ (page-lp-count source))))
+                 (page-add-item source (form-heap-tuple (vector slot) columns xmin xmax 0 1 slot))))
+             (scan ()
+               (multiple-value-list (heap-vacuum-scan-page 19 5 150 50 nil nil 0 t))))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'buf-acquire-read-page)
+                     (lambda (&rest ignored) (declare (ignore ignored)) source)
+                     (symbol-function 'try-vacuum-page-publication)
+                     (lambda (&rest ignored) (declare (ignore ignored)) t)
+                     (symbol-function 'xid-committed-p) (lambda (xid) (not (null (member xid '(100 110 190)))))
+                     (symbol-function 'xid-aborted-p) (constantly nil)
+                     (symbol-function 'vacuum-tuple-visibility-status)
+                     (lambda (raw-xmin xmin raw-xmax xmax oldest)
+                       (push xmin checked)
+                       (funcall (fifth saved) raw-xmin xmin raw-xmax xmax oldest)))
+               (loop repeat 3 do (add-row 100 0))
+               (let ((result (scan)))
+                 (rove:ok (= (fifth result) +vm-all-visible-bit+))
+                 (rove:ok (= (sixth result) 3))
+                 (rove:ok (equal checked '(100))))
+               (add-row 190 0)
+               (add-row 100 110)
+               (add-row 100 0)
+               (let ((result (scan)))
+                 (rove:ok (zerop (fifth result)))
+                 (rove:ok (= (sixth result) 5))
+                 (rove:ok (= (eighth result) 1))
+                 (rove:ok (equal checked '(190 100 100)))))
+          (mapc (lambda (name function) (setf (symbol-function name) function))
+                names saved)))))
+
 (rove:deftest shared-relation-freeze-horizon-includes-toast
     (let* ((toast (make-pg-toast :relfrozenxid 20))
            (table (make-pg-class :relfilenode 1000 :relfrozenxid 30 :toast toast)))

@@ -855,6 +855,69 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 insert-triggered vacuum
+
+On `0ed1c7b8c02`, tracing Linux task CPU during repeated broad bounded
+LIMIT 10,000 probes reproduced a 26.012 ms sample with zero measured
+GC. The scheduler used 23.994 ms and the backend 1.981 ms. A separate
+job trace showed insert-triggered vacuum scanning 4,425 pages with no
+reclamation after the million-row load. Earlier untraced spikes remain
+unattributed. All threads still count towards CPU.
+
+Like the committed inserter check in C's `HeapTupleSatisfiesVacuumHorizon`,
+[lazy vacuum](backend/access/vacuum/vacuumlazy.lisp) can avoid repeating
+transaction status lookups. A surviving tuple with zero XMAX that proves
+all-visible but remains unfrozen establishes a committed full XMIN below
+the horizon that this freeze cutoff leaves alone. Later siblings with
+that XMIN and zero XMAX contribute the same visibility and live count.
+The proof expires on page retry. Scheduling and publication are unchanged.
+
+Four alternating pairs of scheduler traces included the query gaps.
+The two pairs where both Lisp builds finished two scans used 71.25 → 23.28
+and 69.98 → 25.26 ms of scheduler CPU. The other pairs had one scan
+each (24.12 → 5.85 ms) or one versus two (26.81 → 20.92 ms).
+Scan sizes varied with admission timing.
+
+For isolation, use [the vacuum fixture](t/vacuum-performance.py) with
+table autovacuum disabled. Load 100k indexed int4 or int8 rows or 50k
+varchar(127) heap rows in batches of 500. Check counts after each timed
+operation. Alternate builds around C on one core for six rounds, then
+twelve more with reversed starting order to check forced freeze.
+The table gives paired medians across both runs.
+
+| VACUUM phase | CPU wins | CPU change | Wall change | CPU / C before → after | CPU ≤3× before → after |
+|---|---:|---:|---:|---:|---:|
+| Loaded | 54/54 | −63.67% | −58.63% | 1.478 → 0.536 | 54 → 54 |
+| Repeat | 54/54 | −70.17% | −65.32% | 30.763 → 10.666 | 0 → 0 |
+| Delete 10% first | 40/54 | −6.16% | −6.31% | 5.939 → 5.549 | 0 → 0 |
+| Forced freeze | 29/54 | −1.19% | −1.65% | 3.698 → 3.572 | 17 → 15 |
+
+Freeze was mixed, including +4.38% CPU for int4. The combined 3×
+count fell from 71 to 69 of 216 while 2× rose from 52 to 54.
+Neither fresh nor repeat scans recorded GC. Total GC CPU changed from
+68.89 to 66.90 ms and median allocation change was zero in each phase.
+All 216 growth pairs met 2× for both builds. Absolute peak / growth
+in KiB for original, candidate and C was 313,060 / 153,180,
+311,416 / 151,980 and 144,176 / 129,860 in the first run. The second
+recorded 333,240 / 173,832, 388,440 / 76,208 and 155,176 / 140,648.
+The candidate started at 312,232 KiB in that run, so infer no memory
+improvement from its smaller delta.
+
+The fresh [range matrix](t/range-reference.py) passed 45/45 CPU
+medians at 2×, 126/135 pairs at 2× and 134/135 at 3×. Equality at
+10 basis points and LIMIT 10,000 had one 3.14× sample. All growth
+pairs met 2×. Peak / growth was 265,880 / 106,472 KiB for Lisp and
+99,616 / 85,152 for C.
+
+Strict compilation, 2,587 Rove tests, 1,178 legacy checks, portal
+snapshots, autovacuum recovery, promotion, mandatory freeze, shutdown
+and same-page writer tests passed. A separate 2,000-row deletion
+smoke test passed all five growth pairs at 2× but missed 3× CPU
+on all five (3.25–10.07×, slowest on external text). It has one
+sample per case and no previous-build comparison.
+Scripts, traces and results are archived in
+`../pg-ha-artifacts/pg-workers.4VHxLi`. Suite v1 is unchanged.
+
 ## P03 changing ordered bounds
 
 The [simple scan cache](backend/tcop/extended-query.lisp) can now
