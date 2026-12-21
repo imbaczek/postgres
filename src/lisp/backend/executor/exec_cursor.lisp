@@ -2257,25 +2257,8 @@ replay spool we need keyed lookups and never spill speculative results."
               (integer-join-frequency probe counts key)))))))
 
 (defun bind-range-join-operand (expression start end width)
-  "Bind one checked integer expression to a single input. Reordered outer
-rows already use query slots. Inner replay rows start at slot zero."
-  (let ((copy (copy-tree expression)) (side nil))
-    (some-local-plan-expression
-     (lambda (node walk)
-       (declare (ignore walk))
-       (case (first node)
-         (:col
-          (let* ((slot (1- (second node)))
-                 (input (if (<= start slot (1- end)) :inner :outer)))
-            (unless (and (<= 0 slot (1- width)) (or (null side) (eq side input)))
-              (return-from bind-range-join-operand nil))
-            (setf side input)
-            (when (eq side :inner) (decf (second node) start))))
-         (:parameter (return-from bind-range-join-operand nil)))
-       nil)
-     copy)
-    (when side
-      (values (make-simple-routine-expression-evaluator copy :row) side))))
+  (multiple-value-bind (local side) (local-join-operand expression start end width)
+    (when local (values (make-simple-routine-expression-evaluator local :row) side))))
 
 (defun make-integer-range-counter (store rows inner outer operator reversed-p)
   "Index non-NULL inner values for COUNT without retaining joined rows.
@@ -2904,6 +2887,12 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
                                                                     :ephemeral-slot only-slot :probe-key probe-key))
       (make-physical-plan-iterator node relations)))
 
+(defun bind-hash-input-keys (keys)
+  "Bind computed keys once per iterator. Do not mutate a shared plan."
+  (if (every #'integerp keys) keys
+      (map 'vector (lambda (key)
+                     (if (integerp key) key (make-simple-routine-expression-evaluator key :row))) keys)))
+
 (defun make-physical-hash-join-iterator (node relations &key reuse-row-p count-only-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
@@ -2931,15 +2920,18 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
          (iterator nil))
     (unwind-protect
          (destructuring-bind (probe-slots build-slots types) (getf join :hash-keys)
+           (setf probe-slots (bind-hash-input-keys probe-slots)
+                 build-slots (bind-hash-input-keys build-slots))
            ;; A pure equality COUNT(*) needs the keys even for unmatched rows,
            ;; but neither side contributes any other data to the result.
            (let ((key-only-p (and count-only-p (null qual) (= 1 (length types))
+                                  (integerp (aref probe-slots 0)) (integerp (aref build-slots 0))
                                   (not *datum-origin-capture*) (not *select-toast-slice-plan*))))
              (when build-left-p
                (rotatef probe-node build-node)
                (rotatef probe-slots build-slots)
                (rotatef probe-width build-width))
-             (when (and (null probe-width) (not key-only-p) (eq (first probe-node) :seq-scan)
+             (when (and (integerp (aref probe-slots 0)) (null probe-width) (not key-only-p) (eq (first probe-node) :seq-scan)
                         (not *query-plan-instrumentation-p*) (= 1 (length types))
                         (member (aref types 0) '(:uuid :int2 :int4 :int8)))
                (setf probe-key (make-hash-probe-key :slot (aref probe-slots 0))))

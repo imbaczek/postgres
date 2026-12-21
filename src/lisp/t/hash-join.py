@@ -856,6 +856,32 @@ def verify_small_residual_choice(connection, reference, keyed):
 
 def verify_computed_comparisons(connection, reference, keyed):
     """Compare selectivity and incremental cost on the same candidate pairs."""
+    # Hashing the division before the guard would raise on the zero IDs.
+    guarded = keyed.replace("l.k = r.k", "r.id <> 0 AND l.id = 2 / r.id")
+    for sql in (guarded, guarded + " AND l.k = r.k"):
+        expected = reference.query(sql)
+        assert expected and sorted(connection.query(sql), key=repr) == sorted(expected, key=repr)
+    # Only the right input contains k=4. Keep arithmetic behind the bare-key
+    # match when the restriction belongs to an enclosing query.
+    child = keyed + " AND l.id = -2 / (r.k - 4)"
+    for sql in (f"WITH x AS ({child}) SELECT * FROM x WHERE k <> 4",
+                f"SELECT * FROM ({child} UNION ALL {child}) AS x WHERE k <> 4"):
+        expected = reference.query(sql)
+        assert expected and sorted(connection.query(sql), key=repr) == sorted(expected, key=repr)
+    for peer in (connection, reference):
+        peer.query("CREATE TABLE guarded_keys (id int, k int)")
+        peer.query(f"WITH x AS ({child}) INSERT INTO guarded_keys SELECT * FROM x WHERE k <> 4")
+    result = "SELECT id, k, count(*) FROM guarded_keys GROUP BY id, k ORDER BY id, k"
+    expected = reference.query(result)
+    assert expected and connection.query(result) == expected
+    for peer in (connection, reference):
+        peer.query("TRUNCATE guarded_keys")
+        peer.query("INSERT INTO guarded_keys VALUES (0,1)")
+        peer.query("UPDATE guarded_keys SET id=1 FROM keys_left l JOIN keys_right r "
+                   "ON l.k=r.k AND l.id = -2 / (r.k - 4) WHERE r.k <> 4")
+        assert peer.query(result) == [["1", "1", "1"]]
+        peer.query("DROP TABLE guarded_keys")
+
     for term in ("l.k < r.k", "r.k <= l.k", "l.k::bigint * 2 > r.id + 1",
                  "r.k::bigint - 1 >= l.k", "l.k::bigint + r.k < r.id",
                  "l.k <> r.k", "r.k::bigint - 1 <> l.k", "l.id + 1 = r.id * 2"):
@@ -898,16 +924,15 @@ def verify_computed_comparisons(connection, reference, keyed):
             else:
                 assert abs(difference - base_difference) <= 0.02, (sql, actual, expected)
 
-    # C can use an expression as a merge or hash key. Compare cardinality
-    # independently of the algorithm for the equivalent equality filter.
+    # C can choose a merge join. The executor should hash both input expressions.
     for sql in (keyed + " AND l.id + 1 = r.id * 2", keyed.replace("l.k = r.k", "l.id + 1 = r.id * 2"),
                 keyed.replace("l.k = r.k", "l.k = abs(r.id)")):
-        nodes, _ = explain_plan_nodes(connection, sql)
-        actual = next(n for n in nodes if n["Node Type"] in ("Hash Join", "Nested Loop"))
+        actual, _ = hash_join_metrics(connection, sql)
         expected = json.loads(reference.query(
             "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
         for field in ("Plan Rows", "Actual Rows"):
             assert actual[field] == expected[field], (sql, field, actual, expected)
+        assert sorted(connection.query(sql), key=repr) == sorted(reference.query(sql), key=repr)
 
 
 def verify_cross_type_keys(connection, reference):
@@ -937,6 +962,11 @@ def verify_cross_type_keys(connection, reference):
             node, _ = hash_join_metrics(connection, rows)
             assert (node["Native Hash Spill Batches"] > 0) == (memory == "64kB"), node
             assert sorted(connection.query(rows), key=repr) == sorted(reference.query(rows), key=repr)
+            computed = ("SELECT l.k, r.k FROM diff_left l JOIN diff_right r "
+                        "ON r.id * 2 = l.id + 1")
+            node, _ = hash_join_metrics(connection, computed)
+            assert (node["Native Hash Spill Batches"] > 0) == (memory == "64kB"), node
+            assert sorted(connection.query(computed), key=repr) == sorted(reference.query(computed), key=repr)
         for peer in (connection, reference):
             peer.query("DROP TABLE diff_left, diff_right")
             peer.query("RESET work_mem")

@@ -880,7 +880,8 @@ and run before the destination coercion."
              (view-query-attribute-dependencies prepared t))
      :test #'equal)))
 
-(defun plan-dml-subqueries (prepared)
+(defun plan-dml-subqueries (prepared &aux (*select-planning-depth* (1+ *select-planning-depth*)))
+  ;; Joined sources and CTEs can be guarded by the enclosing DML predicate.
   (plan-query-ctes prepared)
   (when (getf prepared :insert-source)
     (setf (getf prepared :insert-source-plan)

@@ -656,7 +656,7 @@ Keep the internal sort blocking."
              (min 200 (or rows (table-row-estimate table))))))
 
 (defun planner-equality-key-pairs (join hash-keys)
-  "Normalize cross-input equalities into distinct pairs of zero-based slots.
+  "Normalize cross-input equalities into distinct pairs of slots or input expressions.
 Left slots address the possibly reordered environment, right slots the
 local input. Hash candidates use only the proven keys. Other callers require every ON
 term to be an equality before estimating matches from the key distribution."
@@ -686,7 +686,7 @@ term to be an equality before estimating matches from the key distribution."
 (defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p
                                                                       (pairs (planner-equality-key-pairs join nil)))
   "Combine key selectivities as in clauselist_selectivity without joint statistics.
-Only unfiltered base scans can use full-table distributions. A NIL offset
+Only unfiltered base scans can use full-table distributions. A noninteger key
 denotes a computed operand without statistics. Use the default distinct
 count for that side while retaining statistics for a bare column opposite it."
   (let* ((left-scan (and pairs (base-scan-through-filters left)))
@@ -699,9 +699,9 @@ count for that side while retaining statistics for a bare column opposite it."
       (let ((base (if (getf join :reordered) (getf left-relation :offset 0) 0))
             (fraction 1.0d0))
         (loop for (a . b) in pairs
-              for left-stats = (when (and a (eq (first left) :seq-scan))
+              for left-stats = (when (and (integerp a) (eq (first left) :seq-scan))
                                  (table-statistics-column left-table (- (1+ a) base)))
-              for right-stats = (when (and b (eq (first right) :seq-scan))
+              for right-stats = (when (and (integerp b) (eq (first right) :seq-scan))
                                   (table-statistics-column right-table (1+ b)))
               do (when (and require-statistics-p (not (and left-stats right-stats)))
                    (return-from explain-equality-join-selectivity nil))
@@ -782,6 +782,12 @@ term because no other predicate bounds its candidates."
               ((or fraction (null pairs))
                (values 1.0d0 (* factor (or fraction 1.0d0)) cost)))))))
 
+(defun hash-input-expression-cost (keys rows)
+  "Charge computed hash operands on input rows, before candidate filtering."
+  (* rows 0.0025d0
+     (loop for key across keys unless (integerp key)
+           sum (or (scalar-expression-cost-units key) 1))))
+
 (defun explain-hash-join-estimates (node outer inner relations)
   "Estimate input, hash and match work, including spill before the first output."
   (let* ((join (second node))
@@ -796,7 +802,11 @@ term because no other predicate bounds its candidates."
                (rows (explain-join-row-estimate join outer-rows inner-rows (* candidates filter-factor)))
                (spill-pages (getf join :hash-spill-pages)))
           (if (and outer-cost inner-cost filter-cost)
-              (let* ((input-cost (+ outer-cost inner-cost (* +hash-join-input-cpu-cost+ (+ outer-rows inner-rows))))
+              (let* ((keys (getf join :hash-keys))
+                     (outer-hash (hash-input-expression-cost (first keys) outer-rows))
+                     (inner-hash (hash-input-expression-cost (second keys) inner-rows))
+                     (input-cost (+ outer-cost inner-cost outer-hash inner-hash
+                                    (* +hash-join-input-cpu-cost+ (+ outer-rows inner-rows))))
                      (build-left-p (getf join :build-left-p))
                      (probe (if build-left-p inner outer))
                      (build-cost (if build-left-p outer-cost inner-cost))
@@ -804,7 +814,7 @@ term because no other predicate bounds its candidates."
                 (values rows
                         (if spill-pages
                             (+ input-cost spill-pages)
-                            (+ build-cost (* +hash-join-input-cpu-cost+ build-rows)
+                            (+ build-cost (if build-left-p outer-hash inner-hash) (* +hash-join-input-cpu-cost+ build-rows)
                                (or (plan-node-metadata-estimated-startup-cost probe) 0.0d0)))
                         (+ input-cost (* 2 (or spill-pages 0))
                            (* (+ +join-pair-cpu-cost+ filter-cost) (max 1 (round candidates))))))

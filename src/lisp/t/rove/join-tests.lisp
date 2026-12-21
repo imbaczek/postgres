@@ -89,8 +89,41 @@
                do (setf (svref right other) value)
                never (or (funcall single left right) (funcall both left right))))))
 
+(cl-spec:defproperty computed-hash-keys-use-input-local-slots
+    ((n (range integer -50000 50000)))
+  (:about computed-hash-key-pair)
+  (:trials (:normal 64))
+  (let* ((qual '(:binop "=" (:binop "+" (:col 4 :type :int4) (:const 1 :type :int4) :type :int4)
+                 (:col 1 :type :int8) :type :bool))
+         (join (list :left-width 2 :right-width 2 :qual qual))
+         (keys (hash-join-key-slots join t))
+         (left (bind-hash-input-keys (first keys)))
+         (right (bind-hash-input-keys (second keys)))
+         (types (third keys))
+         (test (bind-hash-join-key-test left right types))
+         (swapped (bind-hash-join-key-test right left types))
+         (a (vector (1+ n) n))
+         (b (vector (1+ n) n)))
+    (and (= 4 (second (third (third qual))))
+         (= (hash-join-row-hash a left types) (hash-join-row-hash b right types))
+         (funcall test a b) (funcall swapped b a)
+         (not (funcall test a (vector n (1- n))))
+         (not (funcall swapped (vector n +null+) a))
+         (null (hash-join-row-hash (vector n +null+) right types)))))
+
 (rove:deftest hash-join-rechecks-bound-keys
-    (unit-check-property 'bound-hash-keys-recheck-every-component))
+    (unit-check-property 'bound-hash-keys-recheck-every-component)
+  (unit-check-property 'computed-hash-keys-use-input-local-slots)
+  (let* ((a '(:col 1 :type :int4)) (b '(:col 3 :type :int4))
+                                   (join (list :left-width 2 :right-width 1))
+                                   (term (list :binop "=" a (list :binop "+" b b :type :int4) :type :bool)))
+    (setf (getf join :qual) term)
+    (rove:ok (null (hash-join-key-slots join)))
+    (rove:ok (hash-join-key-slots join t))
+    (dolist (other (list a b '(:parameter 1 :type :int4) '(:col 4 :type :int4)))
+      (let ((mixed (list :binop "+" a other :type :int4)))
+        (setf (getf join :qual) (list :binop "=" a mixed :type :bool))
+        (rove:ok (null (hash-join-key-slots join t)))))))
 
 (cl-spec:defproperty borrowed-column-equality-matches-on
     ((n (range integer 0 255)) (m (range integer 0 255))
@@ -1586,7 +1619,7 @@
     (replace page tuple :start1 offset)
     (flet ((handled-p (mask) (nth-value 1 (funcall predicate page offset end mask))))
       (and (not (handled-p 0))
-           (progn (publish-hash-build probe table nil 0) (handled-p 0))
+           (progn (publish-hash-build :probe probe table nil 0 nil) (handled-p 0))
            (not (handled-p +heap-hasnull+))
            (progn
              (setf (gethash hash table) chain)
@@ -1613,13 +1646,25 @@
       (page-add-item page (form-heap-tuple row columns +frozen-xid+ 0 0 0 0))
       (setf (gethash (hash-join-row-hash row #(0) #(:int8)) table)
             (list (make-hash-join-row :values row)))
-      (publish-hash-build probe table nil 0)
+      (publish-hash-build :probe probe table nil 0 nil)
       (let ((reader (make-visible-heap-page-reader page columns snapshot :fixed layout nil nil nil predicate)))
         (multiple-value-bind (result present) (funcall reader)
           (rove:ok present)
           (rove:ok (eq result destination))
           (rove:ok (equalp result row)))
         (rove:ok (not (nth-value 1 (funcall reader)))))))
+
+(rove:deftest empty-hash-build-skips-unneeded-probe-keys
+    (let* ((rows (list #(0)))
+           (probe (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+           (build (make-sql-iterator (lambda () (values))))
+           (join (make-hash-join-iterator probe build (vector (lambda (row) (/ 1 (aref row 0))))
+                                          #(0) #(:int4))))
+      (unwind-protect
+           (progn
+             (rove:ok (not (nth-value 1 (sql-iterator-next join))))
+             (rove:ok rows))
+        (close-sql-iterator join))))
 
 (rove:deftest heap-hash-rejects-only-definite-misses
     (unit-check-property 'heap-hash-probe-agrees-with-row)

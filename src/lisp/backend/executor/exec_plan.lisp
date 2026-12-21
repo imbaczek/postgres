@@ -223,21 +223,60 @@ physical two-way nested loop can apply checked integer comparisons at the join."
                   (list (if (select-index-range-backward-p range) :backward :forward))))))
       (t (list :seq-scan relation-index (pg-class-oid table))))))
 
-(defun hash-join-key-slots (join)
-  "Return the hash slots and the ON condition left after the bucket equality checks."
+(defun local-join-operand (expression start end width)
+  "Localize a checked integer expression without modifying the query. Reordered outer
+rows already use query slots. Inner replay rows start at slot zero."
+  (let ((copy (copy-tree expression)) (side nil))
+    (some-local-plan-expression
+     (lambda (node walk)
+       (declare (ignore walk))
+       (case (first node)
+         (:col
+          (let* ((slot (1- (second node)))
+                 (input (if (<= start slot (1- end)) :inner :outer)))
+            (unless (and (<= 0 slot (1- width)) (or (null side) (eq side input)))
+              (return-from local-join-operand nil))
+            (setf side input)
+            (when (eq side :inner) (decf (second node) start))))
+         ((:parameter :case-test) (return-from local-join-operand nil)))
+       nil)
+     copy)
+    (when side
+      (values copy side))))
+
+(defun computed-hash-key-pair (join term)
+  "Recognize a checked integer equality with one input per operand.
+Keep expressions in local coordinates so replay can hash the same row
+after a spill or a build-side reversal. Bare columns keep their slot."
+  (when (and (eq (first term) :binop) (equal (second term) "=")
+             (integer-row-comparison-p term))
+    (multiple-value-bind (start end width) (join-input-slot-bounds join)
+      (multiple-value-bind (a side) (local-join-operand (third term) start end width)
+        (multiple-value-bind (b other) (local-join-operand (fourth term) start end width)
+          (when (and a b (not (eq side other)))
+            (when (eq side :inner) (rotatef a b))
+            (flet ((key (operand)
+                     (if (eq (first operand) :col) (1- (second operand)) operand)))
+              (values (key a) (key b) (common-hash-join-key-type (expr-type a) (expr-type b))))))))))
+
+(defun hash-join-key-slots (join &optional expressions-p)
+  "Return hash keys and the ON condition left after the bucket equality checks.
+MERGE consumes only slot numbers. SELECT can also bind integer expressions."
   (let ((width (getf join :left-width))
         (right-width (getf join :right-width))
         (left nil) (right nil) (types nil))
-    (labels ((collect-key (qual)
+    (labels ((key-pair (qual)
                (multiple-value-bind (a b equality-p) (equality-column-references qual)
-                 (let ((type (and equality-p (common-hash-join-key-type (expr-type a) (expr-type b)))))
-                   (when type
-                     (when (> (second a) (second b)) (rotatef a b))
-                     (when (and (<= 1 (second a) width)
-                                (< width (second b) (1+ (+ width right-width))))
-                       (push (1- (second a)) left)
-                       (push (- (second b) width 1) right)
-                       (push type types))))))
+                 (cond (equality-p
+                        (when (> (second a) (second b)) (rotatef a b))
+                        (when (and (<= 1 (second a) width)
+                                   (< width (second b) (1+ (+ width right-width))))
+                          (values (1- (second a)) (- (second b) width 1)
+                                  (common-hash-join-key-type (expr-type a) (expr-type b)))))
+                       (expressions-p (computed-hash-key-pair join qual)))))
+             (collect-key (qual)
+               (multiple-value-bind (a b type) (key-pair qual)
+                 (when type (push a left) (push b right) (push type types))))
              (residual (qual)
                (cond ((eq (first qual) :and)
                       (let ((a (residual (second qual)))
@@ -248,6 +287,10 @@ physical two-way nested loop can apply checked integer comparisons at the join."
                      ((collect-key qual) nil)
                      (t qual))))
       (let ((filter (residual (getf join :qual))))
+        (when (and expressions-p filter (or (some #'consp left) (some #'consp right)))
+          ;; An ON filter may guard arithmetic such as division by zero.
+          ;; Preserve its evaluation order until it can run below the join.
+          (return-from hash-join-key-slots (hash-join-key-slots join)))
         (when types
           (values (list (coerce (nreverse left) 'vector)
                         (coerce (nreverse right) 'vector)
@@ -333,6 +376,20 @@ statistics on every key so a default distinct count cannot drive the choice."
          (> (* +join-pair-cpu-cost+ left-rows right-rows (- 1.0d0 fraction))
             (* +hash-join-input-cpu-cost+ (+ left-rows right-rows))))))
 
+(defvar *select-planning-depth* 0
+  "Depth of PLAN-PREPARED-SELECT, including CTE bodies and set-operation arms.")
+
+(defun allow-computed-hash-keys-p (prepared join)
+  "Keep bounded startup and the nested loop's single-comparison COUNT shortcut.
+Until input restrictions are pushed down, a parent filter can guard
+arithmetic that would otherwise run while building the hash table."
+  (and (eq (getf join :type) :inner) (not (getf prepared :limit)) (not (getf prepared :where))
+       (not (getf prepared :has-having)) (= *select-planning-depth* 1)
+       (not (getf join :qual-prefix-width)) (not (getf join :reordered))
+       (not (and (eq (first (getf join :qual)) :binop)
+                 (plusp (getf prepared :aggregate-count 0))
+                 (not (getf prepared :group-keys)) (not (prepared-sorted-aggregate-p prepared))))))
+
 (defun select-two-table-hash-input (relations joins paths prepared)
   "Choose a two-way hash join when full scans make repeated probing costly."
   (let ((join (first joins)))
@@ -346,7 +403,7 @@ statistics on every key so a default distinct count cannot drive the choice."
                       relations)
                (every (lambda (path) (eq (select-scan-path-kind path) :seq-scan)) paths)
                (hash-join-qual-reorderable-p (getf join :qual)))
-      (multiple-value-bind (keys residual) (hash-join-key-slots join)
+      (multiple-value-bind (keys residual) (hash-join-key-slots join (allow-computed-hash-keys-p prepared join))
         (when keys
           (with-write-lock
             (let ((left (getf (first relations) :table))

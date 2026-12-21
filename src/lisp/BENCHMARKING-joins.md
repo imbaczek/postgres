@@ -1875,6 +1875,95 @@ median. At 2×, 26/45 CPU and 45/45 RSS growth pairs passed. Maximum
 absolute peak / growth in KiB was 166,400 / 7,032 for Lisp and
 28,200 / 13,556 for C. The full Suite v1 score is unchanged.
 
+## Computed integer hash keys
+
+Archive `pg-exprkey.gpefJK` starts at `b29613839bc`. Use the same
+240-row inputs and two equality expressions from
+[computed join filters](#computed-join-filters). Without a second
+bare key, projection visited 57,600 candidate pairs. In a separate
+three-sample baseline the arithmetic and ABS projections cost
+8.56× and 6.50× C CPU. Their COUNT queries already used sorted
+integer bounds and cost 1.11× and 1.06×.
+
+Following [ExecInitHashJoin](../backend/executor/nodeHashjoin.c),
+bind one expression per input and recheck equality on collisions.
+Keep the original row through spill and bind the local slot numbers
+again when opening a cursor. EXPLAIN charges the expressions on input
+rows. A direct column retains its statistics. Computed operands use
+the default distinct estimate.
+
+Only top-level inner joins over two sequential scans qualify. Keep
+the single-comparison COUNT shortcut, bounded queries and queries
+with WHERE, HAVING or residual ON terms on their existing paths.
+An earlier restriction could guard arithmetic such as division by
+zero. An empty build without preserved probe rows now finishes
+without evaluating probe keys. As in C, unguarded keys can raise
+arithmetic errors during hashing before matching rows are known.
+
+### Projected and counted join measurements
+
+Run `checkedbench.sh` on CPU 7. Alternate baseline/C/candidate and
+candidate/C/baseline over four fresh sets. Check result multisets
+and plans, then time eight queries per batch at 64 KiB. Each batch
+also checks the result length. The compound queries add `l.k = r.k`.
+The arithmetic comparison is `l.id + 1 = r.id * 2` and the ABS
+comparison is `l.k = abs(r.id)`.
+
+| Comparison | Output | Before / C | After / C | CPU change | Allocation change |
+|---|---|---:|---:|---:|---:|
+| Arithmetic | Rows | 8.31 | 2.34 | −72.21% | −94.70% |
+| ABS | Rows | 6.63 | 2.40 | −64.07% | −93.30% |
+| Arithmetic | Count | 1.14 | 1.09 | −2.77% | +0.05% |
+| ABS | Count | 1.00 | 0.96 | −2.22% | +0.22% |
+| Compound arithmetic | Rows | 3.90 | 1.85 | −52.49% | +0.06% |
+| Compound ABS | Rows | 3.03 | 2.14 | −29.43% | +12.44% |
+| Compound arithmetic | Count | 4.69 | 2.13 | −54.77% | +5.62% |
+| Compound ABS | Count | 4.18 | 2.74 | −34.49% | +0.21% |
+
+These are median paired ratios and changes. The six cases switching
+to computed keys won 24/24 CPU comparisons. Including the two COUNT
+controls, CPU passes rose from 10 to 32 of 32 at 3× and from 8 to 12
+at 2×. All RSS growth pairs met 2×. Summed CPU fell from 581 to 232 ms,
+elapsed time from 2,572 to 2,188 ms and allocation from 222.24 to
+28.05 MB. Allocation rose in six cases, most visibly for compound ABS
+projection. All eight single-key projection batches previously incurred
+GC. The final build recorded no timed GC CPU. Maximum absolute peak /
+growth in KiB was 162,480 / 2,692 before, 160,008 / 612 after and
+17,880 / 3,564 for C.
+
+The strict build, 2,578 unit tests and 1,178 legacy checks passed.
+[Differential tests](t/hash-join.py) compare multisets, resident and
+spilled results, guarded division, CTEs, UNION arms and DML with C.
+The compound ABS estimate remains 27 versus 30 in C. Both return
+2,400 rows. C derives a scan filter that Lisp does not yet infer.
+
+### Join controls
+
+The separate `controls.sh` run retained the eight plain and computed
+inequality cases from the filter comparison. Both builds passed all
+32 CPU pairs at 3× and all 32 RSS growth pairs at 2×. CPU passes at
+2× fell from 16 to 15. Summed CPU rose 1.28% from 304.4 to 308.3 ms.
+The nested disjunction lost all four CPU comparisons (+2.64% median).
+Peak / growth reached 160,388 / 548 KiB before, 160,380 / 548 after
+and 17,932 / 3,552 for C.
+
+Before the guard and empty-build fixes, the first compiled build
+passed 30/32 supplemental CPU pairs at 3× and all 32 RSS growth
+pairs at 2×. The frozen P05.join subset passed 42/45 CPU pairs at
+3×, 18/45 CPU pairs at 2× and 45/45 RSS growth pairs at 2×.
+Absolute peak / growth reached 166,616 / 7,236 KiB for Lisp and
+28,064 / 13,492 for C. Int4 projection missed once. Parameterized
+index missed twice with a 5.30× median.
+
+The same-core check in `paired.py` used that first compiled candidate.
+It ran the original parameterized, lateral, int4 projection, residual,
+scan and int8 row jobs in baseline, candidate, candidate, baseline
+order. Parameterized index passed 6/6 in both builds, at 2.45× and
+2.07× median. Across six jobs the baseline passed 36/36 CPU pairs
+at 3× and the candidate 35/36, with one residual miss. CPU passes
+at 2× rose from 15 to 16. All growth pairs passed 2×. Neither
+measurement changes the Suite v1 qualification.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident

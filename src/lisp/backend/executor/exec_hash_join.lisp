@@ -20,12 +20,16 @@ use strings. Equal values within each family therefore share an SXHASH."
 (defun combine-join-hash (hash value-hash)
   (logand #x3fffffff (logxor (* hash 33) value-hash)))
 
+(declaim (inline hash-input-value))
+(defun hash-input-value (row key)
+  (if (integerp key) (aref row key) (funcall key row)))
+
 (defun hash-join-row-hash (row slots types)
   "Hash the indexed components without allocating an intermediate key."
   (let ((hash 0))
     (loop for slot across slots
           for type across types
-          for value = (aref row slot)
+          for value = (hash-input-value row slot)
           do (when (eq value +null+) (return-from hash-join-row-hash nil))
              (let ((value-hash (case type
                                  ((:numeric :float4 :float8 :interval :inet :uuid)
@@ -53,7 +57,7 @@ use strings. Equal values within each family therefore share an SXHASH."
   (loop for left-slot across left-slots
         for right-slot across right-slots
         for type across types
-        always (hash-join-key-equal-p (aref left left-slot) (aref right right-slot) type)))
+        always (hash-join-key-equal-p (hash-input-value left left-slot) (hash-input-value right right-slot) type)))
 
 (defun bind-joined-column-equality (qual)
   "Bind an ON test over a single joined row using the same NULL and
@@ -74,7 +78,7 @@ planner-visible identity calls still need ordinary expression evaluation."
   (if (= (length types) 1)
       (let ((a (aref left-slots 0)) (b (aref right-slots 0)) (type (aref types 0)))
         (lambda (left right)
-          (hash-join-key-equal-p (aref left a) (aref right b) type)))
+          (hash-join-key-equal-p (hash-input-value left a) (hash-input-value right b) type)))
       (lambda (left right)
         (hash-join-keys-equal-p left right left-slots right-slots types))))
 
@@ -667,10 +671,14 @@ the scan's scratch UUID before a possible match can expose it."
     (when (and chain probe-key) (setf (hash-probe-key-scratch probe-key) nil))
     chain))
 
-(defun publish-hash-build (probe-key buckets stats charged)
-  "Only a completed, in-memory build can reject probes at the heap."
-  (when probe-key (setf (hash-probe-key-table probe-key) buckets))
-  (when (and stats (plusp charged)) (incf (hash-join-stats-build-blocks stats))))
+(defun publish-hash-build (phase probe-key buckets stats charged preserve-probe-p)
+  "Expose only a complete resident build. An empty table needs no probe
+key evaluation unless unmatched probe rows are required."
+  (when (eq phase :probe)
+    (when probe-key (setf (hash-probe-key-table probe-key) buckets))
+    (when (and stats (plusp charged)) (incf (hash-join-stats-build-blocks stats)))
+    (unless (or buckets preserve-probe-p) (return-from publish-hash-build :done)))
+  phase)
 
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
                                 &key probe-key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
@@ -720,7 +728,7 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
                (setf active-probe nil phase :load-batch build-limit replay-limit))
              (build-table ()
                (setf phase (feed-hash-join-build build build-slots types #'add-row #'spill-inputs preserve-build-width))
-               (when (eq phase :probe) (publish-hash-build probe-key buckets stats charged)))
+               (setf phase (publish-hash-build phase probe-key buckets stats charged preserve-probe-width)))
              (load-batch ()
                (unless buckets (setf buckets (make-hash-table :test #'eql)))
                (clrhash buckets)

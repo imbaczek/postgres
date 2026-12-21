@@ -345,7 +345,7 @@ of evaluation. Preserve the original tree if a negator is unavailable."
     (walk qual nil)))
 
 (defun plan-prepared-select (prepared &key outer-relations physical-only-p
-                             &aux (*planner-relation-sizes* nil))
+                             &aux (*planner-relation-sizes* nil) (*select-planning-depth* (1+ *select-planning-depth*)))
   "Build child plans without the catalog lock, then flatten their registration.
 OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
 The resulting scan range retains only the estimated probe count.

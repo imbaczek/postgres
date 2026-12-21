@@ -898,6 +898,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [computed join filters](BENCHMARKING-joins.md#computed-join-filters)
   in P02/P06. All 18 computed `<>` row estimates and incremental costs
   matched C across keyed and unkeyed joins.
+- [x] Use [computed integer hash keys](BENCHMARKING-joins.md#computed-integer-hash-keys)
+  for eligible P02/P05/P06 inner joins. Arithmetic and ABS projection
+  fell from 8.31× and 6.63× C CPU to 2.34× and 2.40×. All 32 equality
+  pairs and 32 inequality controls met 3× CPU and 2× RSS growth.
+  Keep the guarded arithmetic and spill checks. Compound ABS projection
+  allocated 12.44% more, and inequality controls lost one 2× CPU pair.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Check equivalence-derived filters such as `l.k = r.k AND
   l.k = abs(r.id)`. C applies `r.k = abs(r.id)` to the right scan and
