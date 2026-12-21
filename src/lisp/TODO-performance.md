@@ -1064,6 +1064,11 @@ reproduce and compare results.
    still costs 3.135× and text 3.052×. Text barely spills. Profile
    the common work left in those two loads before changing buffers
    again. Watch ordered varchar growth, up 28.12% to 0.625× C.
+   The [direct downlink trial](BENCHMARKING-writes.md#direct-b-tree-downlink-insertion-trial)
+   saved allocation in 27/27 setup pairs but raised median depth-32
+   read CPU 7.39% across 20 matched comparisons. Keep parent rebuilds.
+   In the text profile, WAL append, seal and relation apply together
+   consumed 582 of 1,324 ms. Relation apply alone took 250 ms.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact

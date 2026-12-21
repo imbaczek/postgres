@@ -429,6 +429,93 @@ its readiness deadline. The retired WAL test logged the expected
 rejection but hung past its timeout during concurrent compilation.
 Both scripts passed on a warm cache.
 
+## Direct B-tree downlink insertion trial
+
+Archive `pg-firstprobe.E5MBbL` starts at `c698a6c3fb0`. Shuffled
+int8 and text still exceeded 3× CPU on the
+[primary-key setup diagnostic](#p08-primary-key-setup). Trying grouped
+uniqueness checks on the first 64 rows as well as later chunks cut
+recursive visits from 32,135 to 13,221 for text. It moved work into
+grouping. A separate single-pass screen raised summed shuffled CPU
+1.13% and allocation 0.32%. Discard that change.
+
+The baseline profile attributed 106.1 MB of text setup allocation to
+recursive insertion outside separately timed operations such as
+packing leaf splits. Each child split decoded its parent into a list,
+searched for the child again and built a new page. PostgreSQL's
+[_bt_insertonpg](../backend/access/nbtree/nbtinsert.c) inserts a
+downlink into an existing parent when space permits.
+
+The archived trial in `tested.patch` carries the
+one-based slot after the selected child across recursion under the
+index writer lock. The search skips the first separator, which may be
+stale, and goes past equal separators. After a split it checks the
+owned parent page, including every item, the selected child block and
+aligned free space. On a dense plain branch only the line pointers
+shift. A full, sparse or compressed parent takes the general rebuild or
+split path, which obtained an owned page in this trial.
+
+An instrumented pass counted 7,348 interior insertions, 184 appends
+and 104 fallbacks on shuffled loads. Ordered controls had 3,796
+appends and 52 fallbacks. A live check compared 3,440 combinations of
+branch width and probe key with the decoded insertion order. The
+property test covers stale first keys and repeated separators. Rejected
+insertions must preserve the page byte for byte.
+
+The compiled comparison alternated baseline/C/candidate and
+candidate/C/baseline for three fresh sets per case on CPUs 6, 8 and
+10, one physical core per shard. Both Lisp arms use the same C sample.
+Each setup checks constraints, index plans, prepared hits and misses.
+The table reports median paired changes and median CPU ratios.
+
+| Key | CPU wins | CPU | Allocation | Growth | Before / C | After / C |
+|---|---:|---:|---:|---:|---:|---:|
+| Shuffled int4 | 2/3 | −2.84% | −8.32% | −3.91% | 2.958 | 3.012 |
+| Shuffled int8 | 1/3 | +1.72% | −9.26% | +14.18% | 3.272 | 3.347 |
+| Shuffled UUID | 3/3 | −2.70% | −10.74% | −0.24% | 3.139 | 3.055 |
+| Shuffled varchar | 2/3 | −1.15% | −14.01% | +9.40% | 2.756 | 2.688 |
+| Shuffled text | 3/3 | −2.40% | −15.77% | −18.15% | 3.251 | 3.164 |
+| Ordered int4 | 2/3 | −3.84% | −7.42% | +7.94% | 1.430 | 1.416 |
+| Ordered int8 | 3/3 | −5.94% | −8.87% | −14.80% | 1.591 | 1.497 |
+| Ordered UUID | 3/3 | −4.89% | −10.61% | +1.81% | 1.609 | 1.557 |
+| Ordered varchar | 3/3 | −6.53% | −9.66% | −8.73% | 1.234 | 1.135 |
+
+Allocation fell in 27/27 pairs, by 12.08% overall on shuffled loads
+and 9.04% on ordered controls. Summed CPU fell 1.54% and 4.36%
+respectively. Shuffled pairs within 3× fell from seven to six of 15,
+losing one int4 pass. All 12 ordered CPU and 27 RSS growth pairs
+met 2× in both builds. Maximum absolute peak / growth in KiB was
+229,576 / 69,900 before, 217,460 / 57,956 after and 70,552 / 55,864
+for C. The live-load screen had mixed CPU results including a 28.64%
+UUID loss. Keep it separate from the compiled comparison.
+
+The frozen P08.point subset passed 100/114 CPU pairs and 33/38
+medians at 3×, 76 CPU pairs at 2× and all 114 RSS growth pairs at
+2×. Absolute peak / growth in KiB reached 204,548 / 44,980 for Lisp
+and 50,848 / 36,100 for C. All 14 CPU overruns were depth-32 reads.
+The full Suite v1 score is unchanged.
+
+The earlier P08.point control passed 110/114 CPU pairs. To check the
+drop, repeat all five depth-32 jobs in baseline, candidate, candidate,
+baseline order on CPUs 6, 8 and 10. The original measurements above
+stay in the report. Compare adjacent builds by median Lisp server
+CPU over three batches per job and hit or miss phase. The candidate
+won 7/20 comparisons with a median increase of 7.39%. At 3× CPU the
+baseline passed 57/60 pairs and the candidate 49/60. At 2× CPU the
+counts were 10 and 5. All 60 RSS growth pairs in both builds passed
+2×. Summing the phase medians gives 804.1 vs 860.0 ms for Lisp and
+361.8 vs 331.8 ms for C. Faster C samples contributed to the ratio
+change. The Lisp-only comparison also regressed.
+
+The compiled trial passed strict compilation, 2,578 unit tests, 1,178
+legacy checks, all three P04 diagnostics, index lock contention,
+physical replay and WAL crash recovery including an internal split.
+Keep the existing writer. The allocation savings did not translate
+to a consistent CPU improvement across setup and subsequent reads.
+The cause of the read difference remains open. Depth-32 int4 reads
+after ordered setup also slowed, so out-of-order separator placement
+alone cannot explain it.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
