@@ -171,11 +171,25 @@ run < "$TMP/mutations.sql" > "$TMP/mutations.out" 2>&1 \
     || fail "randomized updates/deletes failed"
 run -c "vacuum index_diff" > "$TMP/vacuum.out" 2>&1 \
     || fail "VACUUM after mutations failed"
+run -c "insert into index_diff values (999,9,0),(3,9,1),(null,9,1),(7,9,1),(5,9,null),(6,9,1)"
 run -c "analyze index_diff" >/dev/null
 
 plan=$(run -c 'explain select id from index_diff where category = 8')
 plan_contains_indented_node "$plan" "Index Scan using index_diff_category_idx on index_diff" \
     || fail "equality query did not use the populated index: $plan"
+
+# Reject the first visible candidate, retain a SQL NULL and replace a
+# previously admitted value without overwriting the sorter's retained rows.
+probe="select id from index_diff where category = 9 and score > 0 order by id desc nulls first limit 3"
+plan=$(run -c "explain $probe")
+case "$plan" in
+    "Top-N Sort (limit 3)"*) ;;
+    *) fail "expected a bounded sort: $plan" ;;
+esac
+plan_contains_indented_node "$plan" "Index Scan using index_diff_category_idx on index_diff" \
+    || fail "scalar top-N missed the index: $plan"
+[ "$(run -P null=NULL -c "$probe")" = "$(printf 'NULL\n7\n6')" ] \
+    || fail "scalar top-N lost a NULL, a residual check or a retained row"
 
 capture_results() {
     for category in 0 1 2 3 4 5 6 7 8; do

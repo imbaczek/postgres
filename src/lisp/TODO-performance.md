@@ -18,8 +18,10 @@ diagnostics passed. CPU pairs at 2× fell from 1,158 to 1,128,
 including 19 fewer point reads. Two P11 misses repeated. A separate
 probe observed GC during both of its misses at different positions.
 The supplemental P03 broad equality range with LIMIT 10 rose from
-2.571× to 3.189× without measured GC. Check the index scan and
-top-N sort against C across selectivities and limits.
+2.571× to 3.189× without measured GC. The [indexed scalar sort follow-up](BENCHMARKING-diagnostics.md#p03-indexed-scalar-top-n-input)
+brought that median to 1.630× and all 45 equality pairs under 2×.
+All 45 range medians met 3×. Two ordered composite samples missed
+without measured GC, leaving the full matrix at 133/135 CPU pairs.
 
 The [scan and transaction qualification](BENCHMARKING.md#suite-v1-after-scan-and-transaction-changes)
 at `85254049d4c` passed 165/167 CPU phases, 167/167 CPU medians

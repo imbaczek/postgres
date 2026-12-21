@@ -165,6 +165,31 @@
     (dotimes (iteration 4096) (apply function arguments))
     (- (sb-ext:get-bytes-consed) before)))
 
+(cl-spec:defproperty integer-scalar-range-matches-signed-bounds
+    ((low (range integer -32768 32767)) (high (range integer -32768 32767))
+                                        (probe (range integer -32768 32767)))
+  (:about make-integer-scalar-reader)
+  (:trials (:normal 100))
+  (loop for type in '(:int2 :int4 :int8)
+        for shift in '(0 16 48)
+        for columns = (vector (make-pg-column :name "k" :type type :attnum 1))
+        for table = (make-pg-class :columns columns)
+        for column = (list :col 1 :type type)
+        for qual = (list :and (list :binop "<=" (list :const (ash low shift) :type type) column)
+                         (list :binop "<" column (list :const (ash high shift) :type type)))
+        always
+        (multiple-value-bind (reader fallback) (make-integer-scalar-reader table 0 qual)
+          (and reader
+               (loop for value in (list (ash low shift) (ash high shift) (ash probe shift) 0 +null+)
+                     for tuple = (form-heap-tuple (vector value) columns +frozen-xid+ 0 0 0 1)
+                     for mask = (page-u16 tuple +heap-tuple-infomask-off+)
+                     always (eql (and (not (eq value +null+))
+                                      (<= (ash low shift) value) (< value (ash high shift)) value)
+                                 (read-visible-scalar-value reader fallback tuple 0 (length tuple) mask)))))))
+
+(rove:deftest scalar-ranges-handle-null-and-reversed-bounds
+    (unit-check-property 'integer-scalar-range-matches-signed-bounds))
+
 (cl-spec:defproperty install-progress-scratch-matches-canonical-writer
     ((crc (range integer 0 4294967295)) (step (range integer 1 200001)))
   (:about %physical-install-write-progress)
@@ -340,27 +365,27 @@
                        (format nil "~a ~s allocated ~d bytes" path name allocated)))))))))
 
 (rove:deftest sql-text-octet-length-counts-without-encoding
-  (let* ((backing (make-string 4100 :element-type 'character :initial-element #\λ))
-         (samples (list ""
-                        (make-string 127 :element-type 'base-char :initial-element #\a)
-                        "aé猫𝄞"
-                        (make-array 8 :element-type 'character :initial-element #\λ
-                                      :fill-pointer 3 :adjustable t)
-                        (make-array 4097 :element-type 'character :displaced-to backing
-                                         :displaced-index-offset 1)))
-         (encoded-sizes (mapcar (lambda (value) (length (string->bytes value))) samples))
-         (encoder (symbol-function 'string->bytes)))
-    (unwind-protect
-         (progn
-           (setf (symbol-function 'string->bytes)
-                 (lambda (value)
-                   (declare (ignore value))
-                   (error "Valid text was encoded to count its octets")))
-           (rove:ok (equal encoded-sizes (mapcar #'sql-text-octet-length samples))))
-      (setf (symbol-function 'string->bytes) encoder))
-    (setf (char backing 4096) (code-char #xd800))
-    (flet ((encode-error (function)
-             (handler-case (progn (funcall function backing) nil)
-               (error (condition) (list (type-of condition) (princ-to-string condition))))))
-      (let ((expected (encode-error encoder)))
-        (rove:ok (and expected (equal expected (encode-error #'sql-text-octet-length))))))))
+    (let* ((backing (make-string 4100 :element-type 'character :initial-element #\λ))
+           (samples (list ""
+                          (make-string 127 :element-type 'base-char :initial-element #\a)
+                          "aé猫𝄞"
+                          (make-array 8 :element-type 'character :initial-element #\λ
+                                        :fill-pointer 3 :adjustable t)
+                          (make-array 4097 :element-type 'character :displaced-to backing
+                                           :displaced-index-offset 1)))
+           (encoded-sizes (mapcar (lambda (value) (length (string->bytes value))) samples))
+           (encoder (symbol-function 'string->bytes)))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'string->bytes)
+                   (lambda (value)
+                     (declare (ignore value))
+                     (error "Valid text was encoded to count its octets")))
+             (rove:ok (equal encoded-sizes (mapcar #'sql-text-octet-length samples))))
+        (setf (symbol-function 'string->bytes) encoder))
+      (setf (char backing 4096) (code-char #xd800))
+      (flet ((encode-error (function)
+               (handler-case (progn (funcall function backing) nil)
+                 (error (condition) (list (type-of condition) (princ-to-string condition))))))
+        (let ((expected (encode-error encoder)))
+          (rove:ok (and expected (equal expected (encode-error #'sql-text-octet-length))))))))

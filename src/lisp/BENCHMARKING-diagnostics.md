@@ -2,6 +2,56 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P03 indexed scalar top-N input
+
+The supplemental equality index forces a scan on tenant alone. At 50%
+selectivity it visits 500,000 candidates for ten results. PostgreSQL uses
+a [bitmap heap scan](../backend/executor/nodeBitmapHeapscan.c) here.
+On CPU 9 the Lisp index scan took about 105 ms against 66 ms for a
+sequential scan. Reversing the sort order saved about 20 ms on each.
+Sampling attributed 45% of index CPU to the scan iterator including
+15% in fixed-row decoding. Sorting alone did not explain the gap.
+
+The [index iterator](backend/executor/exec_cursor.lisp) can now feed
+one integer column directly to a bounded sort after checking visibility.
+It removes exact index equalities with the ordinary filter's proof.
+If the remaining comparisons all use the projected column, one read
+supplies both bounds and the output. Noncanonical tuples still use
+row deformation. Unsupported predicates retain the ordinary iterator.
+
+The first version rechecked tenant and cost 17.8% CPU on selective
+probes. The final build alternated ordinary and fused input on one
+server, with a warmup pair and three ABBA blocks per case. Every result
+was checked. Across six cases CPU improved in 22/36 pairs with a
+median change of −12.6% and allocation changed −0.25%. Both broad
+cases improved in all 12 pairs. At 1, 10 and 100 basis points the
+median CPU change was +1.86% across 18 pairs, versus −0.70% before
+the final reader refactor. The 16,000-row smallint, bigint, nullable
+and wide varchar controls used BAAB blocks of 20 queries. CPU improved
+in 36/48 pairs with median changes of −28.8% CPU and −73.3% allocation.
+
+Three fresh server pairs ran the full [range matrix](t/range-reference.py).
+Compared with the [last qualification](BENCHMARKING.md#suite-v1-after-aggregate-and-indexed-insert-changes),
+all 135 plans per engine matched after stripping estimates.
+
+| CPU | Medians ≤3× | Complete phases ≤3× | Pairs ≤3× | Medians ≤2× | Complete phases ≤2× | Pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|
+| Previous | 44/45 | 44/45 | 133/135 | 38/45 | 25/45 | 107/135 |
+| Current | 45/45 | 43/45 | 133/135 | 44/45 | 35/45 | 124/135 |
+
+All 45 equality pairs met 2×. At 5,000 basis points the medians for
+LIMIT 10, 100 and 10000 moved from 3.189×, 2.139× and 1.563× to
+1.630×, 1.269× and 1.102×. For LIMIT 10, median Lisp CPU dropped
+from 125.5 to 72.2 ms and C rose from 41.4 to 45.5 ms.
+The two 3× misses came from ordered composite scans without a sort.
+At 1 and 5,000 basis points with LIMIT 10 the medians were 1.243×
+and 1.717×, with worst pairs of 41.071× and 5.617×. Neither recorded
+GC CPU. All 135 RSS growth pairs met 2×. Maximum peak / growth in
+KiB was 267,040 / 107,288 for Lisp and 99,520 / 85,008 for C.
+
+Archive `../pg-ha-artifacts/pg-equality.Q2uh9m` includes the profiles,
+paired trials, reference records and recovery checks. Suite v1 is unchanged.
+
 ## P02 direct integer transitions
 
 Bind integer SUM, MIN, MAX and counts to fixed field offsets. The

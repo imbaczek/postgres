@@ -1070,14 +1070,12 @@ later foreign writes. Own writes and private replacements must read afresh."
         (make-canonical-heap-row-reader columns wire-text-slots))))
 
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
-                                        &key row-destination only-slot rescan reusable-p rejector)
+                                        &key row-destination only-slot rescan reusable-p rejector project-visible)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
-Consumers may reuse ROW-DESTINATION after copying out their values.
-ONLY-SLOT limits decoding when no remaining predicate needs other columns.
-REJECTOR's second value skips decoding a visible tuple on a proven mismatch.
-The TID iterator releases the heap page on close. Streaming joins also
-receive a reopener and an optional finish function. If finish returns NIL,
-the caller must close the iterator before reopening."
+ONLY-SLOT limits decoding. REJECTOR can skip proven mismatches.
+PROJECT-VISIBLE replaces decoding and filtering for a terminal scan.
+It returns a borrowed output vector or NIL to skip the tuple.
+Streaming joins must close before reopening unless finish succeeds."
   (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment)
     (when (and state rescan)
       (setf (select-index-tid-state-key-reader state) (index-rescan-layout-key-reader rescan)))
@@ -1113,7 +1111,7 @@ the caller must close the iterator before reopening."
                     (return (values nil nil nil)))
                   (unless handle
                     (setf handle (make-buf-page-handle))
-                    (when (eq canonical-reader :unbound)
+                    (when (and (not project-visible) (eq canonical-reader :unbound))
                       (setf canonical-reader
                             (index-scan-row-reader columns row-destination only-slot capture-p wire-text-slots))))
                   (let ((block (aref tid 0))
@@ -1143,23 +1141,25 @@ the caller must close the iterator before reopening."
                               (heap-page-item-visibility
                                page offset snapshot (and *backend* (backend-xid *backend*))
                                visibility terminal-status-cache)
-                            (when (and visible-p
-                                       (or (not rejector)
-                                           ;; Stop calling a prefilter that saved no decoding
-                                           ;; during its initial sample. Survivors still run WHERE.
-                                           (cond ((nth-value 1 (funcall rejector page offset (+ offset length) infomask))
-                                                  (setf trial-rows nil) nil)
-                                                 (t (when (and trial-rows (zerop (decf trial-rows))) (setf rejector nil))
-                                                    t))))
-                              (multiple-value-bind (row origins)
-                                  (decode-visible-index-row page offset (+ offset length) infomask table columns
-                                                            snapshot canonical-reader :destination row-destination
-                                                            :text-sample text-sample
-                                                            :only-slot only-slot :reusable-p reopen-state
-                                                            :demand demand :wire-text-slots wire-text-slots)
-                                (multiple-value-bind (projected-row projected-origins)
-                                    (if placement (funcall placement row origins) (values row origins))
-                                  (return (values projected-row t projected-origins nil presence)))))))))))
+                            (cond ((and visible-p project-visible)
+                                   (let ((row (funcall project-visible page offset (+ offset length) infomask)))
+                                     (when row (return (values row t nil nil presence)))))
+                                  ((and visible-p (or (not rejector)
+                                                      ;; Stop calling a prefilter that saved no decoding
+                                                      ;; during its initial sample. Survivors still run WHERE.
+                                                      (cond ((nth-value 1 (funcall rejector page offset (+ offset length) infomask))
+                                                             (setf trial-rows nil) nil)
+                                                            (t (when (and trial-rows (zerop (decf trial-rows))) (setf rejector nil))
+                                                               t))))
+                                   (multiple-value-bind (row origins)
+                                       (decode-visible-index-row page offset (+ offset length) infomask table columns
+                                                                 snapshot canonical-reader :destination row-destination
+                                                                 :text-sample text-sample
+                                                                 :only-slot only-slot :reusable-p reopen-state
+                                                                 :demand demand :wire-text-slots wire-text-slots)
+                                     (multiple-value-bind (projected-row projected-origins)
+                                         (if placement (funcall placement row origins) (values row origins))
+                                       (return (values projected-row t projected-origins nil presence))))))))))))
                 ;; Rejected or invisible tuples can require an unbounded walk.
                 (check-for-interrupts)
                 (unless (sql-iterator-next-function tids) (return (values nil nil nil)))))
@@ -1473,9 +1473,9 @@ requires the physical column count to equal the number of decoded slots."
        (setf rows nil page-reader nil move-reader nil scan-page nil terminal-status-cache nil)
        (buf-release-page page-handle)))))
 
-(defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector)
+(defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible)
   "Capture the outer environment before later rows can change the index key.
-A residual filter needs full rows, even when the receiver reads one slot."
+Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
   (let* ((table (getf relation :table))
          (path (physical-scan-path node relation))
          (destination (and scratch (not (getf relation :join-order-base))
@@ -1486,7 +1486,7 @@ A residual filter needs full rows, even when the receiver reads one slot."
      table path *current-snapshot* relation relations
      (copy-query-sort-value *lateral-outer-environment*)
      *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
-     :row-destination destination :rejector rejector
+     :row-destination destination :rejector rejector :project-visible project-visible
      :only-slot (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot))))
 
 (defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch toast-count-p pattern-slot ephemeral-slot)
@@ -4858,7 +4858,7 @@ tuples with NULL attributes."
 
 (defun make-integer-column-page-predicate (columns slot accept &optional adaptive-rejector-p further-checks)
   "Bind the canonical layout check to the caller's page protocol.
-Direct consumers get a match flag. A prefilter can only reject mismatches,
+Direct consumers get ACCEPT's result, which may be the projected integer. A prefilter can only reject mismatches,
 and pauses when most rows would still need full decoding. Check later
 fixed fields only if the leading comparison passes."
   (let ((offset (and accept (< -1 slot (length columns)) (fixed-integer-column-offset columns slot)))
@@ -5074,8 +5074,9 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
          (scratch (and reuse-p projected-only-p (not input)
                        (projected-top-n-scratch project relations order))))
     (when scratch
-      (let ((source (make-scalar-sort-source project relations scratch)))
-        (when source (return-from make-top-n-input-iterator (values nil scratch source))))
+      (multiple-value-bind (source iterator) (make-scalar-sort-source project relations scratch)
+        (when (or source iterator)
+          (return-from make-top-n-input-iterator (values iterator scratch source))))
       (let ((project-row (bind-slot-projection (second project) :scratch scratch)))
         (return-from make-top-n-input-iterator
           (values (make-mapping-sql-iterator
@@ -5252,23 +5253,53 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
         (when test (make-scalar-page-reader table slot snapshot test filter-slot accept span)))
       (make-scalar-page-reader table slot snapshot)))
 
+(declaim (inline read-visible-scalar-value))
+
+(defun read-visible-scalar-value (reader fallback page start limit infomask)
+  "Use FALLBACK only for unhandled layouts. NIL rejects a row and +NULL+ retains it."
+  (multiple-value-bind (value handled) (funcall reader page start limit infomask)
+    (if handled value (funcall fallback page start limit))))
+
 (defmacro do-visible-scalar-values ((value page snapshot my-xid cache read-value fallback) &body body)
   "Apply BODY to each accepted scalar on one page, preserving visibility
 and fallback decoding without a per-row callback for the consumer."
   (assert (every #'symbolp (list value page snapshot my-xid cache read-value fallback)))
   (let ((state (gensym)) (offnum (gensym)) (offset (gensym)) (length (gensym))
-                         (limit (gensym)) (visible (gensym)) (infomask (gensym)) (handled (gensym)))
+                         (visible (gensym)) (infomask (gensym)))
     `(let ((,state (make-heap-page-visibility ,cache)))
        (declare (dynamic-extent ,state))
        (do-live-page-items (,page ,offnum ,offset ,length t)
          (multiple-value-bind (,visible ,infomask)
              (heap-page-item-visibility ,page ,offset ,snapshot ,my-xid ,state)
            (when ,visible
-             (let ((,limit (+ ,offset ,length)))
-               (multiple-value-bind (,value ,handled)
-                   (funcall ,read-value ,page ,offset ,limit ,infomask)
-                 (unless ,handled (setf ,value (funcall ,fallback ,page ,offset ,limit)))
-                 (when ,value ,@body)))))))))
+             (let ((,value (read-visible-scalar-value ,read-value ,fallback ,page ,offset
+                                                      (+ ,offset ,length) ,infomask)))
+               (when ,value ,@body))))))))
+
+(defun bind-integer-scalar-page-reader (columns slot bindings)
+  "Read the projected field once when all remaining tests use it.
+For multiple fields, share a later check's reader with the projection."
+  (when (loop for (index) in bindings always (eql index slot))
+    (return-from bind-integer-scalar-page-reader
+      (make-integer-column-page-predicate
+       columns slot (lambda (value)
+                      (and (loop for (nil . accept) in bindings always (funcall accept value)) value)))))
+  (let* ((first (first bindings))
+         (leading (make-integer-column-page-predicate columns (car first) (cdr first))))
+    (multiple-value-bind (checks complete shared) (integer-page-checks columns (rest bindings) slot)
+      (let ((project (or shared (make-inline-integer-reader columns nil slot))))
+        (when (and leading complete project)
+          (lambda (page start limit infomask)
+            (multiple-value-bind (accepted handled) (funcall leading page start limit infomask)
+              (if accepted
+                  (loop with result = nil
+                        for (reader . tests) in checks
+                        for value = (funcall reader page start limit)
+                        unless (loop for accept in tests always (funcall accept value))
+                          return (values nil t)
+                        when (eq reader shared) do (setf result value)
+                          finally (return (values (or result (funcall project page start limit)) t)))
+                  (values nil handled)))))))))
 
 (defun make-integer-scalar-reader (table slot qual)
   "Read the selected integer directly after proving every WHERE term.
@@ -5278,61 +5309,57 @@ use the same bound tests on a deformed row."
   (multiple-value-bind (test bindings covered) (bind-integer-scan-conjunction qual t)
     (when (and bindings covered)
       (let* ((columns (pg-class-columns table))
-             (first (first bindings))
-             (leading (make-integer-column-page-predicate columns (car first) (cdr first)))
+             (reader (bind-integer-scalar-page-reader columns slot bindings))
              (last (reduce #'max bindings :key #'car :initial-value slot))
              (scratch nil))
-        (multiple-value-bind (checks complete shared) (integer-page-checks columns (rest bindings) slot)
-          (let ((project (or shared (make-inline-integer-reader columns nil slot))))
-            (when (and leading complete project)
-              (values
-               (lambda (page start limit infomask)
-                 (multiple-value-bind (accepted handled) (funcall leading page start limit infomask)
-                   (if accepted
-                       (loop with result = nil
-                             for (reader . tests) in checks
-                             for value = (funcall reader page start limit)
-                             unless (loop for accept in tests always (funcall accept value))
-                               return (values nil t)
-                             when (eq reader shared) do (setf result value)
-                               finally (return (values (or result (funcall project page start limit)) t)))
-                       (values nil handled))))
-               (lambda (page start limit)
-                 (let ((row (deform-heap-tuple page columns :start start :limit limit
-                                                            :metadata :none :decode-through last
-                                                            :destination (or scratch (setf scratch (make-array (length columns)))))))
-                   (and (funcall test row) (aref row slot))))))))))))
+        (when reader
+          (values reader
+                  (lambda (page start limit)
+                    (let ((row (deform-heap-tuple page columns :start start :limit limit
+                                                               :metadata :none :decode-through last
+                                                               :destination (or scratch (setf scratch (make-array (length columns)))))))
+                      (and (funcall test row) (aref row slot))))))))))
 
 (defun make-scalar-sort-source (project relations scratch)
-  "Feed an eligible terminal projection to the blocking sort one page at
-a time. The ordinary iterator supports suspension between input rows but
-requires separate scan, filter and projection pulls for each survivor."
+  "Fuse a terminal integer projection with its filter. Both paths use
+the same checked reader. Index scans keep ordinary TID and visibility handling."
   (let* ((input (third project))
          (filtered (eq (first input) :filter))
          (scan (if filtered (third input) input)))
-    (when (and (= 1 (length (second project))) (eq (first scan) :seq-scan)
+    (when (and (= 1 (length (second project))) (member (first scan) '(:seq-scan :index-scan))
                (not *statement-statistics-store*) (not *select-toast-slice-plan*))
       (let* ((relation (physical-scan-relation scan relations))
              (table (getf relation :table))
              (columns (pg-class-columns table))
              (slot (1- (second (getf (first (second project)) :expr))))
-             (snapshot *current-snapshot*))
+             (snapshot *current-snapshot*)
+             (residual (and filtered (index-scan-residual-filter (second input) scan relations))))
         (when (and (not (getf relation :row-source)) (notany #'pg-column-dropped-p columns)
                    (scan-integer-column-p columns slot))
           (multiple-value-bind (reader fallback)
-              (if filtered
-                  (make-integer-scalar-reader table slot (second input))
+              (if residual
+                  (make-integer-scalar-reader table slot residual)
                   (make-scalar-page-reader table slot snapshot))
             (when reader
-              (lambda (consume)
-                (flet ((scan-page (page my-xid cache)
-                         (do-visible-scalar-values (value page snapshot my-xid cache reader fallback)
-                           ;; The collector exchanges SCRATCH on admission.
-                           (setf (svref (car scratch) 0) value)
-                           (funcall consume (car scratch)))
-                         0))
-                  (declare (dynamic-extent #'scan-page))
-                  (map-heap-scan-pages table #'scan-page))))))))))
+              (if (eq (first scan) :index-scan)
+                  (values nil
+                          (make-physical-index-iterator
+                           scan relations relation
+                           :project-visible
+                           (lambda (page start limit infomask)
+                             (let ((value (read-visible-scalar-value reader fallback page start limit infomask)))
+                               (when value
+                                 (setf (svref (car scratch) 0) value)
+                                 (car scratch))))))
+                  (lambda (consume)
+                    (flet ((scan-page (page my-xid cache)
+                             (do-visible-scalar-values (value page snapshot my-xid cache reader fallback)
+                               ;; The collector exchanges SCRATCH on admission.
+                               (setf (svref (car scratch) 0) value)
+                               (funcall consume (car scratch)))
+                             0))
+                      (declare (dynamic-extent #'scan-page))
+                      (map-heap-scan-pages table #'scan-page)))))))))))
 
 (defun make-join-page-counter (relation probe test filter-slot accept span)
   "After the first replay, count a complete new page against the sealed
