@@ -41,6 +41,35 @@ out in-place descriptor changes. Local archives
 `../pg-ha-artifacts/pg-lock-profile.Mx90pZ` (profiles and probes)
 include the drivers, initial failure and raw observations.
 
+### Catalog validation reuse prototype
+
+An eligible prepared scan reused its last locked dependency check until
+a writer revoked a shared token. Reader registration, the catalog mutex,
+and table, index and TOAST checks still ran at each Bind. A second check
+detected revocation during registration and reran dependency validation.
+Luna's checkpoint review found that required second check. Strict
+compilation, 2,594 unit checks, 1,178 legacy checks, portal snapshots,
+concurrent index DDL, TRUNCATE portals and portal reload passed.
+
+The corrected prototype saved 7.54% median CPU in 58/60 alternating
+comparisons within the same server. Across two separate build orders,
+four-client CPU fell 11.69% in 81/100 pairs, but varchar(127) rose
+5.26% and won only 9/20. Its threefold CPU passes rose from 2 to
+5/100, while 20 one-core pairs rose from 6 to 8. The 60 single-session
+depth-32 pairs rose from 1 to 4, while 20 depth-one pairs rose from
+6 to 8 despite CPU rising 4.40% in only 5/20 wins. On nine P01
+controls, mixed CPU fell 1.50%, point reads fell 6.39% and concurrent
+scans rose 2.04%. All these controls passed 3× CPU and 2× RSS growth.
+Peak RSS for the four-client comparison was 195,608 / 196,072 /
+48,864 KiB for parent / prototype / C, with growth of
+35,500 / 35,488 / 34,400 KiB.
+
+The mixed varchar result and shallow-read slowdown leave the prototype
+unqualified. It was removed. Local archive
+`../pg-ha-artifacts/pg-reader-check.D6a4xI` contains the exact
+patch, test logs, reviews and paired measurements. Suite v1 was not
+rerun for this discarded change.
+
 ## P08 session branch reuse
 
 Follow-up on `7d1cf206c5e` with the same four-client CPU placement
