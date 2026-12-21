@@ -338,6 +338,92 @@ transactions, TRUNCATE across portal phases and concurrent index DDL passed.
 See `../pg-ha-artifacts/pg-read-admission.rQ5DRm` for raw observations,
 scripts, patches and checksums. These diagnostics leave Suite v1 unchanged.
 
+### Transferring local reader grants
+
+The [private registration diagnostic](#isolating-virtual-reader-registration)
+left readers invisible to DDL. As in PostgreSQL's
+[FastPathTransferRelationLocks](../backend/storage/lmgr/lock.c), the shared
+path now collects local grants before it checks for conflicts. Each slot
+serializes grant, transfer and retirement with its own mutex. Only
+transfer and opening take both locks, always the registry first. Shared
+waiters keep admission closed while they sleep, including during XID
+wraparound. If transfer wins, the owner retires through shared cleanup
+and wakes waiters.
+
+On a primary, a connected frontend's first implicit read set can
+occupy one of 16 slots. A slot copies at most four distinct storage
+identities and draws virtual IDs from a disjoint block of 4,096. Opening
+requires an empty shared registry and capacity for all 64 possible
+object and owner pairs, regardless of how many clients remain connected.
+Collisions and later registrations use normal shared admission.
+
+Compare with `f3a518e9eee` using [four-client placement](#four-client-admission-contention),
+both server startup orders and reversed key order. Each order includes
+five hits and five misses per key, each with a fresh C comparison.
+An initial version expanded adaptive spinning and won 66/100 pairs
+(−5.49% CPU), but mixed CPU rose 4.53% across 12 fresh starts. Restoring
+the previous spin policy gave 69/100 wins (−5.50%) and mixed CPU fell
+2.40%. That build used shared admission for a lone frontend and took
+14.12% more CPU than the parent on pipelined UUID probes across two
+startup orders. The final build uses local grants for single sessions too.
+
+| Key | CPU wins | CPU | Elapsed | Allocation | Median CPU / C | Pairs at 3× |
+|---|---:|---:|---:|---:|---:|---:|
+| UUID | 19/20 | −14.22% | −11.80% | −2.38% | 2.716 → 2.329 | 18 → 20 |
+| int8 | 17/20 | −7.46% | −1.21% | −2.55% | 3.118 → 2.786 | 8 → 15 |
+| text | 8/20 | +1.90% | −2.62% | −3.43% | 3.452 → 3.258 | 1 → 7 |
+| int4 | 9/20 | +5.02% | +1.55% | −2.69% | 2.700 → 2.741 | 16 → 16 |
+| varchar(127) | 2/20 | +12.12% | −0.23% | −2.44% | 2.447 → 2.703 | 19 → 14 |
+| All | 55/100 | −2.18% | −1.31% | −2.65% | 2.830 → 2.734 | 62 → 72 |
+
+Hit and miss medians at 3× rose from six to eight of ten. Both int8
+medians passed. Text still missed at 3.176× and 3.273×. CPU pairs at
+2× rose from two to four. Both builds met 2× growth on 100/100 pairs.
+Peak RSS reached 197,472 / 197,260 / 48,772 KiB for parent / candidate / C,
+with maximum growth of 36,916 / 36,804 / 34,280 KiB. Total GC CPU fell
+from 147.8 to 136.6 ms.
+
+To isolate the slot decision, alternate shared / local / local / shared
+three times for each outcome and key on the same build. Check that the
+registries drain between batches. Local admission won 54/60 comparisons
+(−9.42% CPU, −5.86% elapsed, −2.70% allocation), including 11/12 for
+varchar (−9.94% CPU). Peak RSS was 198,700 → 198,664 KiB, growth
+38,180 → 38,144 KiB. This isolates an improvement within the candidate.
+The separate-build varchar regression remains unexplained. It occurred
+in both orders (+12.87% and +10.04%). Keep monitoring int4 as well.
+
+All nine P01 controls met 3× CPU. At 2×, passes fell from eight to seven.
+Mixed CPU rose 2.47% over three samples and fell 1.39% across 12 fresh
+starts (2.072 → 2.027× C, three → four pairs at 2×). All 12 met 3×.
+Mixed peak RSS reached 160,940 / 161,012 / 19,420 KiB and growth
+504 / 500 / 5,032 KiB.
+
+Single-session controls used CPU 0 then CPU 6 in reversed startup and
+key order. At depth 32, CPU fell 1.99% with 76/120 wins. Pairs at 3×
+rose from 109 to 113 and at 2× from 12 to 17. Depth 1 saved 3.24% CPU
+in 29/40 wins, with 40/40 at 3× and 30 → 32 at 2×. UUID saved 0.92%
+at depth 32 and 6.90% at depth 1. Four clients on one core won 20/30
+comparisons (−2.44% CPU, −2.76% allocation) with 30/30 CPU pairs at
+3× on both builds and 28 → 30 at 2×.
+
+The initial one-core controls overlapped compiler cache rewrites.
+Keep all observations. Candidate peak RSS reached 338,420 KiB and
+growth 157,752 KiB across both single-session runs. Growth passed
+128/160 at 2× against the parent's 160/160. Four clients on one core
+peaked at 335,224 KiB with growth 138,108 KiB and 20/30 pairs at 2×
+against 30/30. With a separate warmed cache, all 42 affected growth
+pairs met 2×. CPU at 3× passed 15/16 for int4, 15/16 for varchar and
+10/10 for four-client UUID. Keep caches separate from integration jobs.
+
+Strict compilation, 2,602 Rove tests and 1,178 legacy checks passed.
+Checks included DDL waiting for a transferred reader, transfer racing
+with retirement, quota and ID ownership, concurrent indexes, catalog
+transactions, portal snapshots, TRUNCATE, promotion with forced wraparound
+and suspended portals, physical replay, WAL crash recovery and shutdown.
+The first suspended promotion attempt did not start its target on the
+expected port. The isolated retry passed. See the `all/` results in
+`../pg-ha-artifacts/pg-reader-slots.rgtqPO`. Suite v1 is unchanged.
+
 ### Isolating virtual reader registration
 
 At `370cb0caad6`, sample the callers of the brief mutex wait helper

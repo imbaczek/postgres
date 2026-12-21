@@ -120,7 +120,7 @@ IDs, and keep retained transactions read-only."
                                *shutdown-abandoned-backends*)
                        :test #'eq))
             (owners (make-hash-table :test #'eql)))
-        (sb-thread:with-mutex (*relation-lock-mutex*)
+        (with-relation-registry ()
           (sb-thread:with-mutex (*xid-lock*)
             (when *active-xids*
               (error "promotion still has active real transaction IDs")))

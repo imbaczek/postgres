@@ -173,6 +173,112 @@ OWNER may be an XID or backend; a token without an owner identifies itself."
 (defvar *relation-lock-waiter-count* 0
   "Threads waiting for a relation change, including those without a backend.")
 
+(defvar *recovery-reader-xid-counter* 0)
+
+(defconstant +relation-reader-slot-width+ 4)
+
+(defstruct relation-reader-slot
+  (lock (sb-thread:make-mutex :name "pg local relation reader"))
+  open-p
+  backend
+  (next 0)
+  (end 0)
+  (nodes (make-array +relation-reader-slot-width+ :initial-element nil)))
+
+(defvar *relation-reader-slots*
+  (coerce (loop repeat 16 collect (make-relation-reader-slot)) 'simple-vector)
+  "Bound registration independently of backend churn, parking and deferred cleanup.
+PID collisions fall back to the shared registry. Never take its mutex under a slot.")
+
+(defvar *open-relation-reader-slots* nil
+  "Slots to transfer before inspecting shared registrations, under the relation mutex.")
+
+(defun transfer-relation-readers ()
+  "Like FastPathTransferRelationLocks, exclude new grants before inspecting users.
+The registry mutex excludes reopening. Each slot lock serializes publication
+against local cleanup. Leave no gap between closing a slot and publishing its owner."
+  (loop while *open-relation-reader-slots*
+        for slot = (first *open-relation-reader-slots*)
+        do (sb-thread:with-mutex ((relation-reader-slot-lock slot))
+             (sb-sys:without-interrupts
+               (setf (relation-reader-slot-open-p slot) nil)
+               (let ((backend (relation-reader-slot-backend slot)))
+                 (when backend
+                   (let ((xid (backend-virtual-reader-xid backend)))
+                     (setf (gethash xid *recovery-reader-xids*) backend)
+                     (loop for node across (relation-reader-slot-nodes slot)
+                           while node do (pushnew xid (gethash node *relation-readers*)))
+                     (setf (backend-local-reader-slot backend) nil
+                           (relation-reader-slot-backend slot) nil))))
+               (pop *open-relation-reader-slots*)))))
+
+(defmacro with-relation-registry ((&key brief) &body body)
+  "Make every local reader visible to shared observers before checking gates,
+quotas, dependencies or retirement. Waiters keep admission closed while asleep."
+  `(sb-thread:with-mutex (,(if brief '(briefly-wait-for-mutex *relation-lock-mutex*) '*relation-lock-mutex*))
+     (when *open-relation-reader-slots* (transfer-relation-readers))
+     ,@body))
+
+(defun open-relation-reader-slot (slot)
+  "Only open in an empty shared registry. Reserve capacity conservatively for all slots,
+including parked owners. ID blocks share the normal negative transaction sequence."
+  (sb-thread:with-mutex (*relation-lock-mutex*)
+    (when (and (zerop *relation-lock-waiter-count*)
+               (zerop (hash-table-count *relation-resource-requests*))
+               (zerop (hash-table-count *relation-builders*))
+               (zerop (hash-table-count *relation-reader-blockers*))
+               (zerop (hash-table-count *relation-maintainers*))
+               (zerop (hash-table-count *relation-writers*))
+               (zerop (hash-table-count *relation-readers*))
+               (zerop (hash-table-count *recovery-reader-xids*))
+               *relation-lock-object-limit* *relation-lock-owner-limit*
+               (<= (* (length *relation-reader-slots*) (length (relation-reader-slot-nodes slot)))
+                   (min *relation-lock-object-limit* *relation-lock-owner-limit*)))
+      (sb-thread:with-mutex ((relation-reader-slot-lock slot))
+        (sb-sys:without-interrupts
+          (when (= (relation-reader-slot-next slot) (relation-reader-slot-end slot))
+            (setf (relation-reader-slot-next slot) *recovery-reader-xid-counter*
+                  (relation-reader-slot-end slot) (incf *recovery-reader-xid-counter* 4096)))
+          (unless (relation-reader-slot-open-p slot)
+            (push slot *open-relation-reader-slots*)
+            (setf (relation-reader-slot-open-p slot) t))
+          t)))))
+
+(defun try-local-relation-reader (backend nodes)
+  "Grant the first small set as a unit. Borrow no storage from the plan.
+Recheck admission under the slot lock even after opening it ourselves."
+  (let ((slot (svref *relation-reader-slots* (mod (backend-pid backend) (length *relation-reader-slots*)))))
+    (when (and nodes (<= (length nodes) +relation-reader-slot-width+)
+               (or (and (relation-reader-slot-open-p slot)
+                        (< (relation-reader-slot-next slot) (relation-reader-slot-end slot)))
+                   (open-relation-reader-slot slot)))
+      (sb-thread:with-mutex ((relation-reader-slot-lock slot))
+        (when (and (relation-reader-slot-open-p slot)
+                   (not (relation-reader-slot-backend slot))
+                   (< (relation-reader-slot-next slot) (relation-reader-slot-end slot)))
+          (sb-sys:without-interrupts
+            ;; CAR and CDR of NIL clear the tail after a shorter grant.
+            (loop for i below +relation-reader-slot-width+ for rest = nodes then (cdr rest)
+                  do (setf (svref (relation-reader-slot-nodes slot) i) (car rest)))
+            (setf (relation-reader-slot-backend slot) backend
+                  (backend-local-reader-slot backend) slot
+                  (backend-virtual-reader-xid backend) (- (incf (relation-reader-slot-next slot))))))))))
+
+(defun release-local-relation-reader (backend xid)
+  "If transfer won the race, use shared retirement and its waiter notification."
+  (let ((slot (backend-local-reader-slot backend)))
+    (when slot
+      (sb-thread:with-mutex ((relation-reader-slot-lock slot))
+        ;; Retry an interrupted publication through the shared registry.
+        (when (and (relation-reader-slot-open-p slot)
+                   (eq backend (relation-reader-slot-backend slot))
+                   (eql xid (backend-virtual-reader-xid backend)))
+          (sb-sys:without-interrupts
+            (setf (relation-reader-slot-backend slot) nil
+                  (backend-local-reader-slot backend) nil
+                  (backend-virtual-reader-xid backend) nil)
+            t))))))
+
 (defun wait-for-relation-change (&optional deadline)
   "Sleep with a waiter registered under the relation mutex."
   (sb-sys:without-interrupts
@@ -271,7 +377,7 @@ Recounting after release needs no separate ledger."
 
 (defun relation-resource-footprint ()
   "Return the current object and owner-pair counts under relation exclusion."
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (relation-resource-footprint-under-lock)))
 
 (defun relation-resource-check-under-lock (requested owner)
@@ -316,7 +422,7 @@ cancellation and the grant handoff both leave no pending reservation."
         (published nil))
     (unwind-protect
          (progn
-           (sb-thread:with-mutex (*relation-lock-mutex*)
+           (with-relation-registry ()
              (sb-sys:without-interrupts
                (when (nth-value 1 (gethash token *relation-resource-requests*))
                  (error "relation request is already queued"))
@@ -326,7 +432,7 @@ cancellation and the grant handoff both leave no pending reservation."
            (funcall function token))
       (when published
         (sb-sys:without-interrupts
-          (sb-thread:with-mutex (*relation-lock-mutex*)
+          (with-relation-registry ()
             (remhash token *relation-resource-requests*)))))))
 
 ;; Exported initial-copy snapshots pin a schema view across multiple relation

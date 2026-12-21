@@ -49,7 +49,7 @@ used for MVCC or capture maps."
   (when *backend*
     (let ((owner (relation-lock-owner-xid (backend-xid *backend*))))
       (when owner
-        (sb-thread:with-mutex (*relation-lock-mutex*)
+        (with-relation-registry ()
           (member owner (gethash relfilenode (if write-p *relation-writers* *relation-readers*))
                   :test #'eql))))))
 
@@ -88,7 +88,7 @@ Mutation capture uses the real XID. Gates and quotas use the canonical owner."
                    t)))
         ;; Repeated access costs no quota. For an immediate grant the caller's
         ;; lists suffice. Only a waiter needs a private ordered set of blockers.
-        (unless (sb-thread:with-mutex ((briefly-wait-for-mutex *relation-lock-mutex*))
+        (unless (with-relation-registry (:brief t)
                   (or (and (owned-p write-relfilenodes *relation-writers*)
                            (owned-p read-relfilenodes *relation-readers*))
                       (grant write-relfilenodes read-relfilenodes nil)))
@@ -97,7 +97,7 @@ Mutation capture uses the real XID. Gates and quotas use the canonical owner."
             (call-with-relation-resource-request
              (append writes reads) (make-relation-gate-token owner)
              (lambda (request)
-               (sb-thread:with-mutex (*relation-lock-mutex*)
+               (with-relation-registry ()
                  (loop until (grant writes reads request)
                        do (wait-for-relation-dependencies
                            (nconc (loop for node in writes
@@ -239,7 +239,7 @@ must protect the return-to-owner handoff from interrupts; prefer the scoped macr
      (lambda (request)
        (unwind-protect
             (progn
-              (sb-thread:with-mutex (*relation-lock-mutex*)
+              (with-relation-registry ()
                 (loop for blockers = (loop for node in relfilenodes
                                            for token = (relation-build-admission-blocker node)
                                            when token collect token)
@@ -256,12 +256,12 @@ must protect the return-to-owner handoff from interrupts; prefer the scoped macr
                       (setf (gethash relfilenode *relation-reader-blockers*) token)))
                   (when on-acquired (funcall on-acquired relfilenodes token))))
               (loop
-                (let ((user (sb-thread:with-mutex (*relation-lock-mutex*)
+                (let ((user (with-relation-registry ()
                               (relation-build-user relfilenodes own-xid
                                                    wait-readers-p))))
                   (unless user (return))
                   (if (and (consp user) (eq (first user) :maintenance))
-                      (sb-thread:with-mutex (*relation-lock-mutex*)
+                      (with-relation-registry ()
                         (wait-for-relation-dependencies (list (second user))))
                       (wait-for-xid user))))
               (setf completed t)
@@ -273,7 +273,7 @@ must protect the return-to-owner handoff from interrupts; prefer the scoped macr
              (release-relation-build-locks relfilenodes token))))))))
 
 (defun release-relation-build-locks (relfilenodes token)
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (dolist (relfilenode relfilenodes)
       (when (eq (gethash relfilenode *relation-builders*) token)
         (remhash relfilenode *relation-builders*)
@@ -331,7 +331,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
        (lambda (request)
          (unwind-protect
               (progn
-                (sb-thread:with-mutex (*relation-lock-mutex*)
+                (with-relation-registry ()
                   (loop
                     (unless (loop for node in relfilenodes
                                     thereis (relation-maintenance-admission-blocker node))
@@ -354,7 +354,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
                (release-relation-maintenance-locks relfilenodes token)))))))))
 
 (defun release-relation-maintenance-locks (relfilenodes token)
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (dolist (relfilenode relfilenodes)
       (when (eq (gethash relfilenode *relation-maintainers*) token)
         (remhash relfilenode *relation-maintainers*)))
@@ -404,13 +404,13 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
 
 (defun referenced-key-grant-checkpoint (xid)
   "Snapshot the mode of each grant the transaction held at a savepoint."
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (loop for identity in (gethash xid *referenced-keys-by-xid*)
           collect (cons identity (cdr (assoc xid (gethash identity *referenced-key-grants*) :test #'=))))))
 
 (defun restore-referenced-key-grants (xid checkpoint)
   "Release younger grants and undo upgrades while retaining ancestor ownership."
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (sb-sys:without-interrupts
       (setf (gethash xid *referenced-keys-by-xid*)
             (loop for identity in (gethash xid *referenced-keys-by-xid*)
@@ -440,7 +440,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
                    when (member owner owners :test #'=) collect node)))
       (multiple-value-bind (readers writers)
           (when owner
-            (sb-thread:with-mutex (*relation-lock-mutex*)
+            (with-relation-registry ()
               (values (owned-relations *relation-readers*)
                       (owned-relations *relation-writers*))))
         (list readers writers (backend-virtual-relation-reads backend)
@@ -450,7 +450,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
   (setf (backend-virtual-relation-reads backend) (third checkpoint))
   (let ((owner (relation-lock-owner-xid (backend-xid backend) backend)))
     (when owner
-      (sb-thread:with-mutex (*relation-lock-mutex*)
+      (with-relation-registry ()
         (loop for table in (list *relation-readers* *relation-writers*)
               for keep in (list (first checkpoint) (second checkpoint))
               do (maphash (lambda (node owners)
@@ -671,7 +671,7 @@ Call before taking heap, B-tree, catalog or WAL write locks."
     (let ((xid (get-current-xid))
           (identity (cons index-oid key))
           (exclusive-p (ecase mode (:shared nil) (:exclusive t))))
-      (sb-thread:with-mutex (*relation-lock-mutex*)
+      (with-relation-registry ()
         (loop
           (check-for-interrupts)
           (let* ((grants (gethash identity *referenced-key-grants*))
@@ -711,9 +711,11 @@ Call before taking heap, B-tree, catalog or WAL write locks."
 For a virtual reader, BACKEND identifies the owner and its cached ID is cleared
 under the relation lock.  Real XIDs are removed from the active set under the
 XID lock.  Relation waiters are notified after the registrations are removed."
+  (when (and backend (release-local-relation-reader backend xid))
+    (return-from release-relation-writer-xid (values)))
   ;; Hold the relation lock before the XID lock so the relation gate stays
   ;; closed until a real XID is no longer in the active set.
-  (sb-thread:with-mutex ((briefly-wait-for-mutex *relation-lock-mutex*))
+  (with-relation-registry (:brief t)
     (when backend
       (unless (and (eql xid (backend-virtual-reader-xid backend)) (minusp xid))
         (error "virtual reader cleanup identity mismatch"))
@@ -812,7 +814,7 @@ Pass BACKEND when releasing its virtual reader ID."
 (defun relation-user-active-p (xid)
   "Check a virtual reader in its registry or a real XID in the active set."
   (if (minusp xid)
-      (sb-thread:with-mutex (*relation-lock-mutex*)
+      (with-relation-registry ()
         (relation-user-active-under-lock-p xid))
       (xid-active-p xid)))
 
@@ -841,7 +843,7 @@ the wait begins still counts. Later snapshots cannot enter the cohort."
 (defun wait-for-concurrent-index-snapshots (reference)
   "Drain old snapshots before a concurrent index can be scanned."
   (let ((*relation-acquisition-deadlock-check-at* :unarmed))
-    (sb-thread:with-mutex (*relation-lock-mutex*)
+    (with-relation-registry ()
       (loop for older = (sb-thread:with-mutex (*snapshot-count-lock*)
                           (concurrent-index-older-snapshots reference))
             while older do (wait-for-relation-dependencies older)))))
@@ -858,7 +860,7 @@ the wait begins still counts. Later snapshots cannot enter the cohort."
   "Wait for a fixed cohort captured after a concurrent index phase commits.
 Registrations made after this census cannot prolong the wait."
   (let ((*relation-acquisition-deadlock-check-at* :unarmed))
-    (sb-thread:with-mutex (*relation-lock-mutex*)
+    (with-relation-registry ()
       (loop with cohort = (if readers
                               (remove-duplicates
                                (append (gethash relfilenode *relation-writers*)
@@ -876,7 +878,7 @@ Registrations made after this census cannot prolong the wait."
 
 (defun acquire-concurrent-index-writer-fence (node on-acquired)
   (let ((relations (list node)))
-    (sb-thread:with-mutex (*relation-lock-mutex*)
+    (with-relation-registry ()
       (let ((owner (gethash node *relation-maintainers*)))
         (unless (and owner (eq *backend* (relation-gate-token-owner owner))
                      (eq :concurrent-index (relation-gate-token-kind owner))
@@ -901,7 +903,7 @@ proceed, and scoped cleanup removes only the writer blocker."
   "Wait without the write lock. Row waiters retain their enclosing deadline."
   (flet ((wait-for-owner ()
            (with-backend-wait-state (*backend* backend-waiting-xid xid)
-             (sb-thread:with-mutex (*relation-lock-mutex*)
+             (with-relation-registry ()
                (loop with blockers = (list xid)
                      while (relation-user-active-under-lock-p xid)
                      do (wait-for-relation-dependencies blockers)

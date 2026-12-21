@@ -104,6 +104,7 @@
   (waiting-xid nil)
   (wraparound-waiting nil)
   (thread nil)
+  local-reader-slot
   (virtual-reader-xid nil))
 
 (defvar *backend* nil)

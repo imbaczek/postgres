@@ -104,12 +104,12 @@ Old-cycle heap XIDs are frozen before their low 32 bits can be reused."
   "Return true when both virtual readers and real XIDs have drained.
 
 Take the relation lock before the XID lock, as in transaction cleanup."
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (xid-wrap-users-empty-under-relation-lock-p)))
 
 (defun wait-for-no-active-xids ()
   "Wait for both real XIDs and virtual readers to leave the relation registry."
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (with-relation-registry ()
     (loop until (xid-wrap-users-empty-under-relation-lock-p)
           do (check-for-interrupts)
              (wait-for-relation-change)))

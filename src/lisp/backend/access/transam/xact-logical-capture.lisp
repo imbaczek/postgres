@@ -31,7 +31,7 @@ uses XactLockTableWait and the deadlock-aware lock manager."
                      (t (or (eq actor backend) (and real (eql actor real))
                             (and virtual (eql actor virtual)))))))
       (and backend old-xids
-           (sb-thread:with-mutex (*relation-lock-mutex*)
+           (with-relation-registry ()
              (and (or (loop for users being the hash-values of *relation-readers*
                               thereis (some #'owned-p users))
                       (loop for users being the hash-values of *relation-writers*

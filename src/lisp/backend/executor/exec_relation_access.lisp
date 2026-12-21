@@ -11,6 +11,17 @@ and larger requests without mutating a prepared statement's reader set."
       (remove-duplicates nodes :test #'=)
       nodes))
 
+(defun try-register-local-query-readers (nodes)
+  "An implicit primary query may own its first small set locally. Subsequent
+registrations publish the full set before using the usual shared checks."
+  (let ((local (and *backend* (backend-stream *backend*)
+                    (not (backend-explicit *backend*))
+                    (not (backend-xid *backend*))
+                    (not (backend-virtual-reader-xid *backend*))
+                    (not (recovery-in-progress-p))
+                    (try-local-relation-reader *backend* nodes))))
+    (when local (accept-relation-catalog-changes) local)))
+
 (defmacro with-registered-relation-access
     ((relfilenodes xid mode) relation-expression validation-form &body body)
   "Register relation users before validating catalog state under *WRITE-LOCK*.
@@ -20,25 +31,20 @@ atomically and use the reader identity helper, which preserves an existing
 virtual ID across a role change.  Writers must register exactly one relation.
 VALIDATION-FORM may change private plans but must not edit shared descriptors.
 Treat RELFILENODES as read-only because it may alias the input list."
-  (let* ((captured-relfilenodes (gensym "CAPTURED-RELFILENODES-"))
-         (register-form
-           (ecase mode
-             (:read
-              `(register-relation-readers ,captured-relfilenodes ,xid))
-             (:write
-              `(progn
-                 (unless (= (length ,captured-relfilenodes) 1)
-                   (error "write registration requires exactly one relation"))
-                 (register-relation-writer
-                  (first ,captured-relfilenodes) ,xid))))))
-    `(let* ((,captured-relfilenodes
-              (relation-access-set ,relation-expression))
-            (,relfilenodes ,captured-relfilenodes)
-            (,xid ,(if (eq mode :read)
-                       '(get-current-reader-xid)
-                       '(get-current-xid))))
+  (let ((nodes (gensym "CAPTURED-RELFILENODES-")))
+    `(let* ((,nodes (relation-access-set ,relation-expression))
+            (,relfilenodes ,nodes)
+            (,xid ,(ecase mode
+                     (:read `(or (try-register-local-query-readers ,nodes)
+                                 (let ((reader (get-current-reader-xid)))
+                                   (register-relation-readers ,nodes reader)
+                                   reader)))
+                     (:write '(get-current-xid)))))
        (declare (ignorable ,relfilenodes ,xid))
-       ,register-form
+       ,@(when (eq mode :write)
+           `((unless (= (length ,nodes) 1)
+               (error "write registration requires exactly one relation"))
+             (register-relation-writer (first ,nodes) ,xid)))
        (with-catalog-read-lock ,validation-form)
        ,@body)))
 

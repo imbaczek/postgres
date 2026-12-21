@@ -23,15 +23,13 @@
     (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
   (or (backend-xid *backend*) (assign-xid *backend*)))
 
-(defvar *recovery-reader-xid-counter* 0)
-
 (defun ensure-recovery-reader-identity (backend)
   "Register BACKEND's virtual reader ID, allocating one if needed.
 
 A cached ID is enrolled again with the same value.  It belongs to the
 transaction until cleanup and is not a durable XID."
   (sb-sys:without-interrupts
-    (sb-thread:with-mutex (*relation-lock-mutex*)
+    (with-relation-registry ()
       (when (backend-xid backend)
         (error "recovery reader has a real transaction ID"))
       (let ((xid (or (backend-virtual-reader-xid backend)

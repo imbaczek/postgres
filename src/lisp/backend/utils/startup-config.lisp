@@ -869,7 +869,7 @@ worker locks. Auxiliary services have separate lifecycles and do not consume
 these slots."
   (multiple-value-bind (parameters objects owners) (startup-resource-capacity-plan settings)
     (let ((slots (make-array (resource-parameters-workers parameters) :initial-element nil)))
-      (sb-thread:with-mutex (*relation-lock-mutex*)
+      (with-relation-registry ()
         (sb-thread:with-mutex (*managed-worker-lock*)
           (when (or *installed-resource-parameters* *managed-worker-slots*)
             (error "resource capacity is already installed; restart is required"))
