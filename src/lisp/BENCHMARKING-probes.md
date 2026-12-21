@@ -338,6 +338,75 @@ transactions, TRUNCATE across portal phases and concurrent index DDL passed.
 See `../pg-ha-artifacts/pg-read-admission.rQ5DRm` for raw observations,
 scripts, patches and checksums. These diagnostics leave Suite v1 unchanged.
 
+### Separating reader admission from server variation
+
+The [local grant comparison](#transferring-local-reader-grants) measured
+12.12% more varchar CPU across builds but 9.94% less within one server.
+For each of the five [four-client cases](#p08-four-client-reference),
+start the parent `f3a518e9eee`, C and two independent servers A and B
+from the same `cb929c1f3e0` build. On A and B switch between shared and
+local admission between batches. Check that the registries drain.
+Rotate and reverse the six measurements per round. Each outcome gets
+two warmups then six rounds of 12,000 reads at depth 32. Check responses
+and prepared index use. Keep the two build caches separate from reloads
+and verify compiled file names, sizes and modification times after testing.
+
+Each row pairs local admission with shared admission on the same server
+and with the parent in the same round. Both current servers share one
+parent and one C observation per round. The last column compares identical
+builds with local admission, taking the median absolute CPU difference
+as a percentage of the slower measurement.
+
+| Key | Local wins vs shared | CPU vs shared | CPU vs parent | A/B difference |
+|---|---:|---:|---:|---:|
+| varchar(127) | 20/24 | −7.20% | −21.64% | 7.81% |
+| text | 24/24 | −11.76% | −17.04% | 2.15% |
+| int4 | 20/24 | −9.87% | −1.97% | 27.56% |
+| int8 | 23/24 | −9.18% | −11.29% | 16.24% |
+| UUID | 24/24 | −12.45% | −19.56% | 6.22% |
+| All | 111/120 | −9.58% | −17.30% | 8.90% |
+
+Both servers beat the parent on all 12 varchar batches. The earlier
+slowdown did not recur. For int4, A beat the parent in 10/12 and B in
+2/12, even though each improved with local admission. Across 60 local
+A/B pairs the faster server had fewer voluntary context switches in
+48, lower GC CPU in 30 and lower allocation in 28. Switches include
+socket waits. These associations do not identify the cause of the
+variation. Keep both startup orders and use within-server comparisons
+when attributing a change to a particular lock.
+
+| Server | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Peak / growth KiB |
+|---|---:|---:|---:|---:|
+| Parent | 6/10 | 32/60 | 0/60 | 197676 / 37204 |
+| A shared | 8/10 | 47/60 | 0/60 | 197196 / 36300 |
+| A local | 9/10 | 57/60 | 4/60 | 197136 / 36240 |
+| B shared | 5/10 | 31/60 | 1/60 | 198248 / 37356 |
+| B local | 8/10 | 46/60 | 4/60 | 197980 / 37088 |
+
+All growth pairs met 2× C. C peaked at 48,864 KiB with growth up to
+34,504 KiB. RSS is cumulative across modes in each process. Local text
+hit and miss medians reached 3.028× / 2.791× on A and 2.900× / 2.840×
+on B. These are supplemental diagnostics. Suite v1 is unchanged.
+
+Two further read-only experiments used all five types and six comparisons
+per outcome. Neither justified changing production code.
+
+- Rotate the ordinary B-tree lease path, lookup in a fixed lock map,
+  and thread-private lock state through all six orders. Check idle reader
+  and writer state between batches. Fixed lookup won 33/60 CPU pairs
+  (−1.57%). Private state against the original won 40/60 (−2.07% CPU,
+  −1.72% elapsed, +0.07% allocation). This would hide readers from writers.
+  Keep the existing shared leases.
+- Alternate ordinary snapshot retirement with completing unpinned,
+  non-imported releases under the first snapshot-count lock. Retain the
+  existing second cleanup step for WAL pins and boundaries, importer
+  associations, pending retries and release hooks.
+  The probe won 35/60 CPU pairs (−2.26% CPU, −0.65% elapsed, +0.14%
+  allocation). Keep the existing importer and retry synchronization.
+
+See `../pg-ha-artifacts/pg-read-split.FpMnVT` for raw samples, drivers,
+cache checks and reports.
+
 ### Transferring local reader grants
 
 The [private registration diagnostic](#isolating-virtual-reader-registration)

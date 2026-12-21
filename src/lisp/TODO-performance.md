@@ -81,11 +81,16 @@ medians met 3×.
   before shared observers inspect the registry. Four-core pairs at 3×
   rose from 62 to 72 of 100. Alternating admission modes on the final
   build saved 9.42% CPU in 54/60 wins.
-- [ ] Close four-core text hits and misses (3.176× and 3.273×).
-  Investigate the 12.12% varchar CPU regression across separate builds
-  despite the same-server win. Monitor int4 and preserve one-core and
-  mixed transaction controls. Isolate benchmark compiler caches from
-  reload tests.
+- [x] [Compare two instances of the same build](BENCHMARKING-probes.md#separating-reader-admission-from-server-variation).
+  Both beat the parent on all 12 varchar batches. Local admission won
+  111/120 comparisons within the same process. Isolating B-tree lease
+  state and combining snapshot release locks gave small gains and were
+  discarded.
+- [ ] Close four-core text hits and misses consistently (3.176× and
+  3.273× in the first comparison, 3.028× / 2.791× and 2.900× / 2.840×
+  in the follow-up). Monitor varchar and int4 across independent servers.
+  Preserve one-core and mixed controls. Keep compiler caches separate
+  from reload tests.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
