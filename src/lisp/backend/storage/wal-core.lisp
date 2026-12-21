@@ -283,6 +283,9 @@ logical catalog horizons covered by replay."
 
 (defvar *wal-lock* (sb-thread:make-mutex :name "pg wal and page cache lock"))
 (defvar *wal-page-cache* (make-hash-table :test #'equal))
+(defvar *wal-clean-read-token* nil
+  "Issued under WAL exclusion when neither dirty nor pending pages exist.
+Revoke before staging the first new page, even in a private batch.")
 (defvar *wal-page-cache-xids* (make-hash-table :test #'equal))
 
 (defconstant +wal-transaction-buffer-pages+ 1024
@@ -990,6 +993,7 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
 (defun wal-dirty-install-page (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
   "Publish a complete reference and transfer its ownership without interruption."
   (sb-sys:without-interrupts
+    (when *wal-clean-read-token* (setf *wal-clean-read-token* nil))
     (handler-case
         (let* ((reference (wal-dirty-new-reference key page recycling-mode certified-zero-gap leaf-base-lsn))
                (map (if *wal-page-batch* *wal-page-batch* *wal-page-cache*))

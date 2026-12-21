@@ -555,6 +555,83 @@
               (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease))
                               '(30 . 1))))))))))
 
+(rove:deftest session-branches-follow-newer-pages
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*smgr-clean-limit-pages* 8)
+              (*buf-borrowed-pages* (make-hash-table :test #'eq))
+              (*backend* (make-backend :xid 44))
+              (*wal-ready* nil)
+              (*wal-end-lsn* 20)
+              (*wal-poisoned* nil)
+              (*wal-control-metadata* nil)
+              (*wal-page-cache* (make-hash-table :test #'equal))
+              (*wal-page-cache-xids* (make-hash-table :test #'equal))
+              (*wal-clean-read-token* nil)
+              (*wal-pending-page-publication* nil)
+              (*wal-pending-page-publication-tail* nil)
+              (*session-index-branches* :cold)
+              (node 7315)
+              (key (encode-index-key '(42) '(:int4)))
+              (pages (make-hash-table :test #'equal)))
+         (labels ((branch (child) (btree-page-build (list (cons key child)) t))
+                  (lookup ()
+                    (call-with-btree-relation-read-lease
+                     node (lambda (lease)
+                            (btree-cursor-next-tid (open-btree-equal-rescan node key lease)))))
+                  (warm ()
+                    (rove:ok (equal (lookup) '(11 . 1)))
+                    (rove:ok (equal (lookup) '(11 . 1)))
+                    (rove:ok (btree-branch-cache-p *session-index-branches*))))
+           (unwind-protect
+                (progn
+                  (btree-init node)
+                  (smgr-write node 1 (btree-page-build (list (list key 11 1)) nil))
+                  (smgr-write node 2 (btree-page-build (list (list key 22 2)) nil))
+                  (smgr-write node 3 (branch 1))
+                  (smgr-write node 4 (branch 3))
+                  (btree-write-meta node 2 4)
+                  (setf *wal-ready* t
+                        (gethash (wal-page-key node 3) pages) (branch 2))
+                  (let ((*backend* (make-backend :xid 45 :explicit t)))
+                    (rove:ok (equal (lookup) '(11 . 1)))
+                    (rove:ok (equal (lookup) '(11 . 1)))
+                    (rove:ok (not (btree-branch-cache-p *session-index-branches*))))
+                  (warm)
+                  (let ((cache *session-index-branches*)
+                        (*statement-resource-usage* (make-statement-resource-usage)))
+                    (rove:ok (find-if #'identity (btree-branch-cache-branches cache)))
+                    (rove:ok (equal (lookup) '(11 . 1)))
+                    (rove:ok (eq cache *session-index-branches*))
+                    (rove:ok (>= (statement-resource-usage-clean-cache-hits *statement-resource-usage*) 3))
+                    (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
+                    (let ((*wal-page-cache* pages))
+                      (rove:ok (equal (lookup) '(22 . 2))))
+                    (warm)
+                    (sb-thread:with-mutex (*wal-lock*)
+                      (let ((*wal-page-batch* pages))
+                        (rove:ok (equal (lookup) '(22 . 2)))))
+                    (warm)
+                    (let* ((*wal-pending-page-publication*
+                             (%make-wal-page-publication
+                              :pages pages :contributors (make-hash-table :test #'equal)
+                              :state :pending :incarnation *wal-storage-incarnation*
+                              :timeline *wal-insert-timeline* :terminal-end 10))
+                           (*wal-pending-page-publication-tail* *wal-pending-page-publication*))
+                      (rove:ok (equal (lookup) '(22 . 2)))))
+                  (warm)
+                  (smgr-write node 3 (branch 2))
+                  (rove:ok (equal (lookup) '(22 . 2)))
+                  (smgr-write node 3 (branch 1))
+                  (warm)
+                  (with-btree-relation-lock (node)
+                    (wal-buffer-write node 3 (branch 2)))
+                  (rove:ok (null *wal-clean-read-token*))
+                  (rove:ok (equal (lookup) '(22 . 2))))
+             (smgr-close-all)))))))
+
 (rove:deftest equality-root-borrow-respects-newer-pages
     (call-with-wal-scan-test-files
      nil 0

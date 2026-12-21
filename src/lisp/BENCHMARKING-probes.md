@@ -2,6 +2,85 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 session branch reuse
+
+Repeat the [concurrent prepared reads](#p08-concurrent-prepared-reads)
+against `e38255571ed` with both server startup orders and reversed type
+order. Like PostgreSQL's [_bt_getroot](../backend/access/nbtree/nbtpage.c),
+reuse routing information only while it can be validated. A shared
+index lease excludes structural writers during traversal. Between
+leases the [session cache](backend/access/btree/btree.lisp) checks
+the storage generation and a token revoked before staging any WAL
+page. It copies at most one root and 32 internal pages (264 KiB)
+for one index per session. Leaves still use ordinary page reads.
+Unrelated writes can invalidate the whole cache.
+
+| Four clients on four cores | CPU wins | Paired CPU | Elapsed | Median CPU / C |
+|---|---:|---:|---:|---:|
+| UUID | 10/20 | −4.99% | −4.82% | 5.089 → 5.181 |
+| int8 | 13/20 | −5.64% | −7.41% | 4.888 → 4.664 |
+| text | 19/20 | −12.71% | −13.87% | 5.954 → 5.218 |
+| int4 | 20/20 | −17.43% | −14.26% | 5.749 → 4.524 |
+| varchar(127) | 10/20 | −0.60% | +0.13% | 4.075 → 3.910 |
+| All | 72/100 | −10.02% | −9.79% | 5.331 → 4.667 |
+
+Both builds missed 3× CPU in all 100 pairs. Median allocation was
+flat and total GC CPU went from 144.4 to 136.1 ms. UUID CPU changed
++20.48% then −27.68%, int8 −17.36% then +0.78%, and varchar +2.22%
+then −6.06%. Only text and int4 improved consistently across orders.
+Peak RSS (old / new / largest C backend, KiB) was 194,720 / 195,508 /
+48,852. Maximum growth above ready was 34,420 / 35,188 / 34,352 KiB.
+All 100 growth pairs met 2×.
+
+On one shared core, four clients saved 4.18% CPU. UUID fell 3.20%,
+int8 rose 1.73% and text fell 8.88%. Both passed 30/30 at 3×,
+with two → five at 2×. Peak RSS was 193,872 / 195,308 / 48,912 KiB.
+
+A single session skips the cache. On the four-core mask, CPU fell
+4.28% overall (UUID −6.17%, int8 −5.38%) but varchar rose 24.49%.
+Passes fell from 48 to 45/50 at 3×, all losses on varchar, and rose
+from five to six at 2×. Peak RSS was 195,148 / 195,284 / 48,912 KiB.
+Pinned to CPU 0, depth 32 saved 3.93% CPU (UUID −5.27%, int8 −5.33%,
+varchar −3.19%). Depth one saved 12.46%. Combined CPU passes rose
+from 74 to 75/80 at 3× and 14 to 19 at 2×. Peak RSS was 195,768 /
+194,572 / 48,924 KiB. All 160 shared-core and single-session
+growth pairs met 2×.
+
+A separate sample of blocked threads on UUID, int8 and text found
+3,757 waits on the WAL page cache out of 20,992, down from 6,131
+of 22,330. The XID wrap gate accounted for 4,119, the write lock
+3,655 and live operations 3,329. These counts measure sampling frequency.
+An attempt to bypass snapshot settlement failed a safety assertion
+on text. No snapshot or durability checks were removed.
+
+The initial comparison above exposed 16.31% more allocation in P01
+mixed transactions, where an update could invalidate a copy after a
+single read. The final build skips starting a cache in explicit
+read-write transactions. A previously warmed tree can still serve
+probes and fill empty branch slots until a write invalidates it.
+
+With that guard, mixed allocation rose 0.60% and paired CPU rose
+2.31% (2.118 → 2.110× C). Concurrent point reads used 1.79% less
+CPU and 3.31% more allocation. Scans used 0.28% less CPU. Across
+the nine P01 pairs, CPU fell 0.37% and elapsed fell 4.34%. Both
+builds passed all nine at 3× CPU and 2× growth. One mixed pair
+lost 2× CPU, leaving six of nine. Peak RSS was 160,948 / 160,872 /
+19,524 KiB and maximum growth 488 / 500 / 4,960 KiB.
+
+The final four-core comparison won 46/50 pairs against `e38255571ed`.
+CPU fell 10.86% (5.182 → 4.361× C), elapsed fell 7.63% and allocation
+rose 0.04%. CPU fell 11.06% for UUID, 6.14% for int8, 2.83% for text,
+32.79% for int4 and 11.29% for varchar. Neither build met 3× CPU
+on any pair. All 50 growth pairs met 2×. Peak RSS was 194,628 /
+195,676 / 48,660 KiB and maximum growth 34,252 / 35,748 / 34,276 KiB.
+
+Three prepared readers checked 6,000 varchar probes while a fourth
+session inserted 5,000 more rows. They also checked results after
+vacuum and both rollback and commit of TRUNCATE followed by an insert.
+Local archive `../pg-ha-artifacts/pg-snap-read.l9NNca` contains both
+startup orders, final guard measurements, mutation tests and profiles.
+These diagnostics leave the frozen Suite v1 counts unchanged.
+
 ## P08 concurrent prepared reads
 
 The [point-read workload](t/varchar-point-read.py) exposed contention when

@@ -759,6 +759,7 @@ decoded strings. Bind decodes text and copies binary fields before publication."
         (*simple-dml-cache* (list nil))
         (*simple-query-parses* (make-array 16 :initial-element nil))
         (*session-index-leaf-scratch* (list nil))
+        (*session-index-branches* nil)
         (*session-query-owner-scratch* (list nil))
         (*session-dml-scratch* (make-dml-scratch))
         (header (make-array 4 :element-type '(unsigned-byte 8)))
@@ -772,9 +773,10 @@ decoded strings. Bind decodes text and copies binary fields before publication."
         (unless type (return))
         ;; This unlocked count is only a scheduling hint. Skip owner lookups
         ;; for a lone client and retain the adaptive budget across frames.
-        (setf *backend-mutex-spins*
-              (when (> *n-backends* 1)
-                (or *backend-mutex-spins* +mutex-spin-limit+)))
+        (if (> *n-backends* 1)
+            (setf *backend-mutex-spins* (or *backend-mutex-spins* +mutex-spin-limit+)
+                  *session-index-branches* (or *session-index-branches* :cold))
+            (setf *backend-mutex-spins* nil *session-index-branches* nil))
         (flet ((dispatch (body)
                  (when (eq (dispatch-frontend-frame stream type length-bytes body) :terminate)
                    (return))))

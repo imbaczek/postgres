@@ -1492,6 +1492,77 @@ The lease owns every handle before acquisition, including on cancellation."
         ((eql block (btree-rescan-pin-block pin))
          (visit (buf-page-handle-page pin)))))))
 
+(defvar *session-index-branches* nil)
+
+(defstruct btree-branch-cache
+  state token generation incarnation streams pgdata checksum
+  level root count branches)
+
+(defun btree-branch-read-state (node)
+  "Only a shared reader can reuse immutable routing pages between probes."
+  (let* ((lease (first *btree-read-leases*))
+         (state (and lease (btree-read-lease-lock-state lease))))
+    (and state (eql node (btree-relation-lock-state-node state))
+         (eq sb-thread:*current-thread* (btree-read-lease-thread lease))
+         (btree-read-lease-active-p lease)
+         (not (btree-read-lease-writer-reentrant-p lease))
+         *wal-ready* (not *wal-poisoned*) (not *wal-page-batch*)
+         (not *wal-pending-page-publication*) (not *wal-pending-page-publication-tail*)
+         (not (recovery-in-progress-p))
+         (not (smgr-deferred-relation-owner node :main))
+         (not (current-relation-replacement node :main))
+         state)))
+
+(defun btree-branch-cache-current-p (cache node)
+  (and (btree-branch-cache-p cache)
+       (eq (btree-branch-cache-state cache) (btree-branch-read-state node))
+       (eq *wal-page-cache* (car *wal-clean-read-token*))
+       (eq (cdr *wal-clean-read-token*) (btree-branch-cache-token cache))
+       (eql *smgr-page-generation* (btree-branch-cache-generation cache))
+       (eq *wal-storage-incarnation* (btree-branch-cache-incarnation cache))
+       (eq *relation-streams* (btree-branch-cache-streams cache))
+       (equal *pgdata* (btree-branch-cache-pgdata cache))
+       (eql (getf *wal-control-metadata* :page-checksum-version)
+            (btree-branch-cache-checksum cache))))
+
+(defun btree-new-branch-cache (node)
+  "Issue a clean token under WAL exclusion. A split generation alone cannot
+account for private batches, rollback or publication after the writer exits."
+  (let ((state (btree-branch-read-state node)))
+    ;; Alternating reads and writes in a transaction would repeatedly
+    ;; pay for copies that the next write promptly invalidates.
+    (when (and state *backend* (or (not (backend-explicit *backend*))
+                                   (backend-transaction-read-only-p)))
+      (with-wal-page-state-lock
+        (when (and (zerop (hash-table-count *wal-page-cache*))
+                   (null *wal-pending-page-publication*)
+                   (null *wal-pending-page-publication-tail*))
+          (unless (eq *wal-page-cache* (car *wal-clean-read-token*))
+            (setf *wal-clean-read-token* (list *wal-page-cache* t)))
+          (make-btree-branch-cache
+           :state state :token (cdr *wal-clean-read-token*)
+           :generation *smgr-page-generation* :incarnation *wal-storage-incarnation*
+           :checksum (getf *wal-control-metadata* :page-checksum-version)
+           :streams *relation-streams* :pgdata *pgdata*))))))
+
+(defun btree-visit-cached-branch (cursor level block node)
+  (let ((cache *session-index-branches*))
+    (when (and (btree-branch-cache-current-p cache node)
+               (btree-branch-cache-branches cache))
+      (let* ((slots (btree-branch-cache-branches cache))
+             (slot (mod block (length slots)))
+             (entry (svref slots slot)))
+        (cond ((eql (first entry) block)
+               (charge-statement-resource statement-resource-usage-clean-cache-hits))
+              (entry (return-from btree-visit-cached-branch nil))
+              (t
+               (with-buf-read-page (page node block)
+                 (unless page (ereport "XX000" "index page ~a is missing" block))
+                 (setf entry (list block (copy-seq page) (btree-plain-branch-count page))
+                       (svref slots slot) entry))))
+        (btree-equal-cursor-visit cursor level (second entry) (third entry))
+        t))))
+
 (defun btree-equal-cursor-load-node (cursor level block)
   "Use the predicted leaf first, then lease pins on multilevel descents."
   (let* ((lease (btree-equal-cursor-lease cursor))
@@ -1499,6 +1570,8 @@ The lease owns every handle before acquisition, including on cancellation."
          (cache (and (zerop level) rescan))
          (node (btree-equal-cursor-relfilenode cursor)))
     (cond
+      ((and (plusp level) (not lease) *session-index-branches*
+            (btree-visit-cached-branch cursor level block node)))
       ((and cache (eql block (btree-rescan-block cache)))
        (btree-load-equal-leaf cursor (btree-rescan-leaf cache) cache))
       ((and rescan (> (btree-rescan-level rescan) 1)
@@ -1542,9 +1615,27 @@ The lease owns every handle before acquisition, including on cancellation."
 
 (defun open-btree-equal-cursor-unlocked (relfilenode key)
   "Start an equality scan under the caller's relation read or write lease."
-  (let ((cursor (make-btree-equal-cursor :relfilenode relfilenode :key key)))
-    (with-btree-root-page (page level block relfilenode)
-      (btree-equal-cursor-visit cursor level page))
+  (let* ((cursor (make-btree-equal-cursor :relfilenode relfilenode :key key))
+         (cache *session-index-branches*))
+    (cond
+      ((btree-branch-cache-current-p cache relfilenode)
+       (charge-statement-resource statement-resource-usage-clean-cache-hits 2)
+       (btree-equal-cursor-visit cursor (btree-branch-cache-level cache)
+                                 (btree-branch-cache-root cache) (btree-branch-cache-count cache)))
+      (t
+       (when cache
+         (setf *session-index-branches* :cold
+               cache (and (eql cache relfilenode) (btree-new-branch-cache relfilenode))))
+       (with-btree-root-page (page level block relfilenode)
+         (when (and *session-index-branches* (plusp level))
+           (setf *session-index-branches* relfilenode))
+         (when (and cache (plusp level))
+           (setf (btree-branch-cache-branches cache) (and (> level 1) (make-array 32 :initial-element nil))
+                 (btree-branch-cache-root cache) (copy-seq page)
+                 (btree-branch-cache-level cache) level
+                 (btree-branch-cache-count cache) (btree-plain-branch-count page)
+                 *session-index-branches* cache))
+         (btree-equal-cursor-visit cursor level page))))
     cursor))
 
 (defun clear-btree-equal-cursor (cursor)
@@ -1586,7 +1677,7 @@ including its posting list. Leave uncertain entries to ordinary descent."
 (defun open-btree-equal-rescan (node key lease &optional spare)
   "Reuse the root starting with the second probe on a shared index lease.
 SPARE must be a cleared, exclusively owned cursor from a closed probe.
-One-off lookups incur no page copies. Writer leases and private replacement
+One-off lookups need no lease-local copies. Writer leases and private replacement
 files can change between probes and must read the current image each time.
 Only cursors sharing the rescan images retain a lease reference. The caller
 protects ordinary cursors for their full traversal as for any unlocked scan."

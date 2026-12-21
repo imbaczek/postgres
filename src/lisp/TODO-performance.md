@@ -26,8 +26,11 @@ medians met 3×.
   at 3×, with both medians under 3×. Keep all samples in the score.
 - [ ] Reduce contention on [concurrent prepared reads](BENCHMARKING-probes.md#p08-concurrent-prepared-reads).
   Adaptive waiting reduced four-core CPU in 50/50 pairs, from 7.491×
-  to 4.822× C. All still missed 3×. Investigate the WAL page cache
-  and snapshot locks. Check single-session integer CPU separately.
+  to 4.822× C. [Branch reuse](BENCHMARKING-probes.md#p08-session-branch-reuse)
+  then won 46/50 in a separate comparison (5.182 → 4.361× C).
+  All 50 still missed 3× CPU and met 2× RSS growth. Investigate the
+  XID wrap gate and snapshot acquisition while preserving settlement.
+  Monitor mixed transactions and single-session varchar separately.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
