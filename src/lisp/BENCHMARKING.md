@@ -69,9 +69,70 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after local reader admission
+
+The [current phase table](performance-v1-current.csv) covers `becb504dacd`
+on CPU 6. Every growth pair met 2×, so joint counts equal CPU counts.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 165/167 | 1,283/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 151/167 | 131/167 | 1,164/1,285 | 167/167 | 1,285/1,285 |
+
+Compared with [shared clean reads](#suite-v1-after-shared-clean-reads),
+both previous 3× misses cleared. Two P11 primary samples missed.
+UUID direct sample 29 took 1.300 ms against 0.402 ms (3.230×,
+phase median 1.458×). Nested varchar127 sample 7 took 1.401 ms
+against 0.458 ms (3.057×, phase median 1.840×).
+
+At 2× seven more CPU medians passed, but 26 fewer pairs passed.
+P11 fell from 847 to 800 of 868. Primary UUID and varchar accounted
+for 39 of the 47 lost pairs. Across direct, view and nested varchar,
+the median of Lisp phase CPU medians rose from 0.739 to 0.865 ms
+and C rose from 0.459 to 0.494 ms. Across all 28 P11 phases the
+median of CPU ratios stayed close (1.371× to 1.364×).
+
+P08 gained 28 pairs at 2× (62 → 90 of 123). Prepared reads improved
+from 12 to 26 of 30 and pipelines from 1 to 8 of 30. Across ten phases
+per mode, median changes in Lisp CPU were −11.7% and −13.8% respectively.
+Simple reads increased 3.4% and kept all 30 pairs within 2×. P01 tracked
+point reads fell from 6,252 to 6,083 median bytes/query with zero measured GC.
+
+P09 ordered int4 to int8 rewrites fell from 28.47 to 21.14 ms of median
+Lisp CPU. Shuffled rewrites rose from 25.17 to 33.01 ms and text to int4
+from 29.46 to 32.72 ms. In both slower cases all three samples grew RSS
+during the rewrite, up from zero change previously. These cross-run
+comparisons cannot isolate the cause. All nine pairs met 3×.
+
+Lisp peaked on int4 spill at 159,888 / 247,796 / 87,908 KiB ready /
+peak / growth. C peaked on interval spill at 14,708 / 111,896 / 97,188 KiB.
+
+Separate holdouts passed 121/121 CPU medians and 359/363 pairs at 3×.
+All 363 growth pairs met 2×. Peak and growth are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Peak Lisp / C | Growth Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Workload | 11 | 90/90 | 49/90 | 164,904 / 30,056 | 5,144 / 15,556 |
+| Range | 9 | 131/135 | 118/135 | 273,580 / 100,092 | 113,636 / 85,780 |
+| Index | 8 | 114/114 | 90/114 | 172,668 / 31,468 | 12,656 / 17,084 |
+| Planner | 14 | 24/24 | 23/24 | 165,832 / 28,544 | 6,192 / 13,964 |
+
+All four supplemental P03 bounded misses came in sample 3 with zero measured GC.
+At 10 basis points LIMIT 10 and 100 reached 4.422× and 4.017×.
+At 100 basis points LIMIT 100 and 10000 reached 4.795× and 3.130×.
+The last median rose from 1.785× to 2.960×. Range plans were unchanged.
+
+Archive `../pg-ha-artifacts/pg-admission-suite.dpcpE3` holds the raw
+records, comparisons and independent counts. The manifest and 232 Python
+files matched the frozen harness. All 13 report tests and all 161 jobs
+passed. The 132 scored files retained their hashes through the 29
+diagnostics. Regenerated JSON and CSV matched byte for byte. All 45
+P05 Lisp join plans and P06 execution node sequences held. Only costs
+and row estimates changed in C's mixed scan.
+
 ## Suite v1 after shared clean reads
 
-The [current phase table](performance-v1-current.csv) covers
+The [shared clean read phase table](performance-v1-clean-reads.csv) covers
 `0d5a4e44347` on CPU 6. Every growth pair met 2×, so the joint
 counts equal the CPU counts.
 

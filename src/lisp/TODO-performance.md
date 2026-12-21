@@ -11,6 +11,15 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
+at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
+1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, 151 CPU
+medians and 1,164 pairs passed, up seven medians and down 26 pairs.
+Every growth pair met 2×. Both misses were P11 primary samples.
+All 121 supplemental CPU medians met 3×. Watch P03 bounded LIMIT 10000
+at 100 basis points (2.960×), P09 shuffled and text rewrite CPU and
+P11 primary varchar across paired builds.
+
 The [shared clean read qualification](BENCHMARKING.md#suite-v1-after-shared-clean-reads)
 at `0d5a4e44347` passed 167/167 CPU medians, 165/167 complete phases,
 1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, CPU passed
