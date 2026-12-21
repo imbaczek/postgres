@@ -1462,6 +1462,36 @@
             (rove:ok (equalp row (vector key)))))
         (rove:ok (not (nth-value 1 (funcall reader)))))))
 
+(rove:deftest heap-scan-writer-checks-each-command-and-keeps-visibility-epoch
+    (dolist (base (list 0 +xid-cycle+))
+      (let* ((writer (+ base 105))
+             (*backend* (make-backend :xid writer))
+             (*next-xid* (+ base 110))
+             (columns (vector (make-pg-column :name "k" :type :int4 :attnum 1)))
+             (snapshot (make-snapshot-struct :xmin (+ base 100) :xmax *next-xid* :curcid 2))
+             (page (page-init (make-page)))
+             (seen nil))
+        (flet ((add (xmin xmax cid)
+                 (page-add-item page (form-heap-tuple #(1) columns xmin xmax cid 0 1))))
+          (add +frozen-xid+ 0 0)
+          (add +frozen-xid+ writer 1)
+          (add writer 0 1)
+          (add writer 0 2)
+          (add writer 0 0))
+        (heapam-scan-page page 0 columns snapshot
+                          (lambda (tuple)
+                            (push (list (htup-offnum tuple) (htup-xmin tuple)
+                                        (htup-xmax tuple) (htup-cid tuple)) seen))
+                          nil nil
+                          (lambda (row)
+                            (declare (ignore row))
+                            ;; Force reconstruction with a different epoch if the
+                            ;; scan rereads the global reference after filtering.
+                            (when (= (length seen) 2) (incf *next-xid* +xid-cycle+))
+                            t))
+        (rove:ok (equal (nreverse seen)
+                        (list (list 1 +frozen-xid+ 0 0) (list 3 writer 0 1) (list 5 writer 0 0)))))))
+
 (rove:deftest test-scan-prefilters-before-full-deformation
     (let* ((columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
                             (make-pg-column :name "payload" :type :text :attnum 2)))

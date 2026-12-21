@@ -28,9 +28,12 @@ With [integer DML filtering](BENCHMARKING-diagnostics.md#filtering-integer-dml-b
 paired DELETE CPU fell 17.27% to a median 4.776× C. Combined DELETE
 and VACUUM CPU fell 7.23%. Post-delete VACUUM still missed all 96
 CPU pairs in the unchanged cleanup run. The [stage profile](BENCHMARKING-diagnostics.md#cpu-inside-post-delete-vacuum)
-puts 22–45% of indexed cleanup CPU in heap slot reuse. Test whether
-already compacted pages can avoid a second tuple walk while retaining
-full visibility and concurrency checks. Keep unindexed heaps as controls.
+puts 22–45% of indexed cleanup CPU in heap slot reuse. A [packed copy](BENCHMARKING-diagnostics.md#packed-heap-proposals-and-delete-scan-costs)
+still needed to walk every tuple and saved only 1.71% after subtracting GC CPU.
+Leave that approach aside. [Shared visibility checks](BENCHMARKING-diagnostics.md#sharing-page-visibility-during-writer-scans)
+reduced DELETE CPU 5.03% across 96 pairs, with 7.13% savings on integer
+tables and 0.71% on varchar. Both builds passed just 6/96 at 3×.
+Track varchar and separate-transaction inserts independently.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

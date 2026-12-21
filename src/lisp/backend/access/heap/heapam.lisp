@@ -1419,7 +1419,9 @@ reading tuples from each replacement page."
   committed-xid-cache cached-xmin cached-reference)
 
 (defun heap-page-item-visibility (page offset snapshot my-xid state &optional terminal-status-cache)
-  "Return visibility and the tuple's own infomask under this page's snapshot."
+  "Return visibility, the tuple's infomask and the XID reference used for this check.
+Only reuse a visible insert by another transaction with no deleter.
+Our own inserts require a command ID check even when xmin repeats."
   (declare (type heap-page-visibility state))
   (with-slots (committed-xid-cache cached-xmin cached-reference) state
     (multiple-value-bind (raw-xmin raw-xmax)
@@ -1427,10 +1429,10 @@ reading tuples from each replacement page."
       (let ((infomask (page-u16 page (+ offset +heap-tuple-infomask-off+)))
             (reference *next-xid*))
         (cond ((logtest +heap-xmin-invalid+ infomask)
-               (values nil infomask))
-              ((and (null my-xid) (zerop raw-xmax)
-                    (eql raw-xmin cached-xmin) (eql reference cached-reference))
-               (values t infomask))
+               (values nil infomask reference))
+              ((and (zerop raw-xmax) (eql raw-xmin cached-xmin) (eql reference cached-reference)
+                    (or (null my-xid) (/= raw-xmin (xid32-of my-xid))))
+               (values t infomask reference))
               (t
                (let* ((xmin (full-xid-from-32 raw-xmin reference))
                       (xmax (full-xid-from-32 raw-xmax reference))
@@ -1444,9 +1446,9 @@ reading tuples from each replacement page."
                               (let ((*clog-terminal-status-cache* terminal-status-cache))
                                 (check-visibility))
                               (check-visibility)))))
-                 (when (and visible (null my-xid) (zerop raw-xmax))
+                 (when (and visible (zerop raw-xmax) (not (eql xmin my-xid)))
                    (setf cached-xmin raw-xmin cached-reference reference))
-                 (values visible infomask))))))))
+                 (values visible infomask reference))))))))
 
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
   (heap-tuple-visible-p
@@ -1781,21 +1783,15 @@ Return true for external or compressed values so ordinary deformation qualifies 
           (or (not begin) (funcall matches page begin end)))))))
 
 (defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
-  ;; Check visibility from the tuple header before copying or deforming attributes.
-  ;; Like page_collect_tuples in src/backend/access/heap/heapam.c, only visible
-  ;; tuples proceed through the scan; invisible tuple payloads are never decoded.
-  ;; Reuse a positive CLOG result for tuples with the same full XID.
-  ;; Never cache an in-progress result. The cache dies with this page visit,
-  ;; and snapshot checks still run for every tuple.
-  (let ((committed-xid-cache (list nil)))
+  ;; Keep visibility state private to this page and snapshot, as in the
+  ;; fixed-width scans. Only accepted tuples need expanded HTUP metadata.
+  (let* ((committed-xid-cache (list nil))
+         (state (make-heap-page-visibility committed-xid-cache)))
+    (declare (dynamic-extent committed-xid-cache state))
     (do-live-page-items (page offnum off len)
-      (let ((xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+))))
-            (xmax (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmax-off+))))
-            (cid (page-u32 page (+ off +heap-tuple-cid-off+)))
-            (infomask (page-u16 page (+ off +heap-tuple-infomask-off+))))
-        (when (and (heap-tuple-visible-p xmin xmax cid snapshot
-                                         (and *backend* (backend-xid *backend*)) infomask
-                                         committed-xid-cache)
+      (multiple-value-bind (visible infomask reference)
+          (heap-page-item-visibility page off snapshot (and *backend* (backend-xid *backend*)) state)
+        (when (and visible
                    (or (null raw-filter)
                        (funcall raw-filter page off (+ off len) infomask))
                    (or (null prefilter)
@@ -1815,12 +1811,14 @@ Return true for external or compressed values so ordinary deformation qualifies 
                      (deform-heap-tuple page columns :start off :limit (+ off len)
                                                      :decode-through decode-through))
                     (t (deform-heap-tuple page columns :start off :limit (+ off len))))
-            (declare (ignore raw-xmin raw-xmax raw-cid raw-infomask))
+            (declare (ignore raw-infomask))
             (when (or (null values-filter) (funcall values-filter values))
               (let ((tuple (or row-buffer
                                (make-htup :block block :offnum offnum
                                           :ctid-block ctid-block :ctid-offnum ctid-offnum
-                                          :xmin xmin :xmax xmax :cid cid :infomask infomask
+                                          :xmin (full-xid-from-32 raw-xmin reference)
+                                          :xmax (full-xid-from-32 raw-xmax reference)
+                                          :cid raw-cid :infomask infomask
                                           :values values :physical-compressed physical-compressed))))
                 (when (eq (funcall callback tuple) :stop)
                   (return-from heapam-scan-page :stop))))))))))

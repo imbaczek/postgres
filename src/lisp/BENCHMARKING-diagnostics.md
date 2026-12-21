@@ -1077,14 +1077,99 @@ and fall back after concurrent changes. Compare with the
 before investing in a new publication path.
 
 Local archive `../pg-ha-artifacts/pg-cleanup-profile.xf0STN` contains
-the drivers and raw results. Run `stages.py phase*.jsonl` for CPU,
-`report.py bulk.jsonl holdout.jsonl single.jsonl adjacent.jsonl` and
+the drivers and raw results. Invoke the following with `python3 -B`.
+Use `stages.py phase*.jsonl` for CPU,
+`report.py adjacent.jsonl bulk.jsonl holdout.jsonl single.jsonl` and
 `breakdown.py io*.jsonl` for elapsed ticks, and `verify.py` and
 `verifyproof.py` for page counts. Two incomplete bulk timing runs
 skipped records with negative allocation deltas during parsing. The
 final parser accepts signed deltas and verifies that exclusive ticks
 sum to the total. The first bulk CPU run retained zero-count index
 stages for the heap case. The corrected run excludes inactive stages.
+
+### Packed heap proposals and DELETE scan costs
+
+On `4553849adb8` a prototype verified tuple positions, frozen inserts,
+absent deleters and dead offsets on the current page before copying
+the tuple region as one span. It retained the existing WAL and
+compare-and-publish path. In the bulk and holdout groups, alternate
+parent, prototype, prototype, parent three times per case on one
+server per group. Indexed cleanup won 19/30 pairs with median CPU
+down 3.34%, 1.71% after subtracting GC CPU and allocation down 0.02%.
+The unchanged heap-only case rose 6.12%. Discarded the prototype.
+Rechecking the page still required walking the surviving tuples.
+
+On the parent, measure DELETE separately for five repetitions per
+case. Subtract nested page claims from the scan. As shares of elapsed
+ticks in DELETE execution and WAL commit, the scan including predicate
+and callback took 64.6–68.3% on the four integer cases and 38.1–40.5%
+on the two varchar cases. Page claims took 13.9–19.2%. WAL commit
+took 16.3–19.1% for integers and 38.5–42.7% for varchar.
+
+### Sharing page visibility during writer scans
+
+Like PostgreSQL's [page-at-a-time scan](../backend/access/heap/heapam.c#L595),
+the [generic heap scan](backend/access/heap/heapam.lisp) can keep
+visibility state for one page and snapshot. It now shares the existing
+fixed-width reader's check. A writer can reuse visibility for another
+transaction's insert with the same xmin, no deleter, no invalid xmin
+flag and the same XID reference. Its own inserts still need individual
+command ID checks. The scan reconstructs retained tuple XIDs using
+the reference from the visibility decision even across filter calls.
+
+An initial version alternated the scan on the same servers using the
+bulk and holdout sequence above. DELETE won 29/36 pairs with median
+CPU down 7.62%. The separate builds below also preserve the visibility
+reference for retained tuples. Reverse order around the shared C server
+after each sample, using the [four groups](#p03-vacuum-cleanup-reference).
+Run the deletion diagnostic separately from the unchanged comparison.
+
+| DELETE inputs | CPU wins | Paired CPU | Parent / C | New / C |
+|---|---:|---:|---:|---:|
+| Integer | 49/66 | −7.13% | 4.443 | 4.202 |
+| Varchar | 17/30 | −0.71% | 9.103 | 7.786 |
+| All | 66/96 | −5.03% | 4.699 | 4.520 |
+
+DELETE wall time fell 5.16% and median allocation was flat. CPU passes
+at 3× held at 6/96. On the 24 samples populated one row per transaction,
+CPU fell only 0.44% and passes fell from six to five. Summing DELETE
+and subsequent VACUUM within each pair gave 58/96 wins and 2.12% less
+CPU. All 192 RSS growth pairs passed 2×. Absolute peaks for parent /
+new / C were 309,872 / 293,340 / 144,960 KiB and maximum growth was
+150,212 / 133,648 / 130,528 KiB.
+
+The original cleanup comparison excludes DELETE timing. Both builds
+passed 293/396 CPU pairs at 3×, 285 at 2× and 28/38 medians at 3×.
+Complete phases rose from 26 to 27. Median paired CPU rose 1.53%.
+Post-delete VACUUM still passed just 1/96 pairs per build. All 396
+growth pairs passed 2×. Absolute peaks for parent / new / C were
+320,556 / 319,664 / 144,536 KiB and growth reached 160,448 / 159,672 /
+130,356 KiB.
+
+P01 UPDATE and DELETE passed all six CPU pairs on the new build.
+The [dense controls](#filtering-integer-dml-before-allocating-candidate-rows)
+also passed six. Dense DELETE slowed 3.55% in the three paired samples
+and 2.06% in twelve same-server pairs. The P01 scan, sort, aggregate,
+COPY OUT and join controls passed all 15 CPU pairs on both builds at
+3× and 12/15 at 2×. COPY OUT rose 8.87% across three pairs.
+Switching only `heapam-scan-page` in a running server cannot isolate
+the effect on these five controls. Instrumentation counted zero calls
+to that function on each, versus 32 per dense DML operation. Separate
+builds also recompile inlined visibility checks.
+
+In 12 further fresh pairs each, dense DELETE and COPY OUT both won
+7/12, with median paired CPU changes of −2.12% and −0.95%. All 24
+CPU pairs met 3× on both builds. At 2× dense DELETE rose from three
+passes to five while COPY OUT fell from three to one. The larger
+sample did not reproduce a consistent slowdown. Keep both controls.
+
+All measurements here are outside Suite v1. The separate builds
+precede a local variable rename, formatting and removal of a redundant
+local inline declaration. The helper is globally inline. The final
+source passed the unit, DML, replay, crash recovery and shutdown tests.
+The [packed proposal](#packed-heap-proposals-and-delete-scan-costs),
+DELETE profiles, drivers, patches and raw comparisons are in
+`../pg-ha-artifacts/pg-reap-fast.m7zbIc`.
 
 ### Packing and publishing vacuum pages
 
