@@ -378,7 +378,9 @@ The timed scan still came close to the limit at 2.998× worst.
   All six medians passed 3×. All 96 RSS growth pairs passed 2×.
   Warm compiled files after formatting before starting independent
   RSS measurements.
-  Track missing UUID MIN/MAX support separately from UUID COUNT.
+  [UUID MIN/MAX](BENCHMARKING-diagnostics.md#p02-uuid-extrema) now resolves
+  and matches C. Combined with COUNT, median CPU was 2.48× C. Three of
+  eight batches exceeded 3×, including one without GC.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

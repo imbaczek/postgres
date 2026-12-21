@@ -37,6 +37,11 @@ CASES = [
     "count(*) OVER (ORDER BY id) FROM win_input LIMIT 1",
     "SELECT sum(10/(id-5)) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), "
     "count(*) OVER (ORDER BY id) FROM win_input",
+    "SELECT id, min(u) OVER w, max(u) OVER w FROM (VALUES "
+    "(1,'ff000000-0000-0000-0000-000000000000'::uuid), (2,NULL), "
+    "(3,'00000000-0000-0000-0000-000000000002'::uuid), "
+    "(4,'00000000-0000-0000-0000-000000000001'::uuid), (5,NULL), (6,NULL)) d(id,u) "
+    "WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
     "SELECT sum(v) OVER w, min(v) OVER w, sum(v) OVER w FROM win_input "
     "WINDOW w AS (PARTITION BY g ORDER BY id DESC RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING)",
     "SELECT max(v) OVER w, avg(v) FILTER (WHERE id > 1) OVER w FROM win_input "

@@ -1656,6 +1656,8 @@
      "maximum value of all inet input values")
     ("max" (:pg-lsn) :pg-lsn 4189 "aggregate_dummy" #\a
      "maximum value of all pg_lsn input values")
+    ("max" (:uuid) :uuid 6517 "aggregate_dummy" #\a
+     "maximum value of all UUID input values")
     ("min" (:int8) :int8 2131 "aggregate_dummy" #\a
      "minimum value of all bigint input values")
     ("min" (:int4) :int4 2132 "aggregate_dummy" #\a
@@ -1688,6 +1690,8 @@
      "minimum value of all inet input values")
     ("min" (:pg-lsn) :pg-lsn 4190 "aggregate_dummy" #\a
      "minimum value of all pg_lsn input values")
+    ("min" (:uuid) :uuid 6518 "aggregate_dummy" #\a
+     "minimum value of all UUID input values")
     ("percentile_disc" (:float8 :anyelement) :anyelement 3972 "aggregate_dummy" #\a "discrete percentile")
     ("percentile_cont" (:float8 :float8) :float8 3974 "aggregate_dummy" #\a "continuous distribution percentile")
     ("percentile_cont" (:float8 :interval) :interval 3976 "aggregate_dummy" #\a "continuous distribution percentile")

@@ -3364,6 +3364,7 @@ def verify_aggregate_and_stored_overloads(port):
             "SELECT oid, proname, prokind, provolatile, proargnames, prorettype "
             "FROM pg_catalog.pg_proc WHERE oid IN "
             "('min(integer)'::regprocedure::oid, 'max(pg_lsn)'::regprocedure::oid, "
+            "'max(uuid)'::regprocedure::oid, 'min(uuid)'::regprocedure::oid, "
             "'array_agg(anynonarray)'::regprocedure::oid, "
             "'json_agg(anyelement)'::regprocedure::oid, "
             "'string_agg(text,text)'::regprocedure::oid, "
@@ -3375,6 +3376,8 @@ def verify_aggregate_and_stored_overloads(port):
             ["3538", "string_agg", "a", "i", "{value,delimiter}", "25"],
             ["3545", "string_agg", "a", "i", "{value,delimiter}", "17"],
             ["4189", "max", "a", "i", None, "3220"],
+            ["6517", "max", "a", "i", None, "2950"],
+            ["6518", "min", "a", "i", None, "2950"],
         ]
         assert connection.query("SELECT array_agg('x'::text)") == [["{x}"]]
         connection.query("BEGIN")

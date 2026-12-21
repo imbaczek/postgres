@@ -467,6 +467,34 @@ separate pairs for those first cases passed 3× CPU and 2× RSS.
 Growth peaked at 6,556/13,544 KiB and absolute RSS at 166,852/28,048
 KiB. These checks leave the original scores and Suite v1 unchanged.
 
+## P02 UUID extrema
+
+The UUID probe below previously failed with SQLSTATE 42883. Adding
+PostgreSQL's aggregate signatures (6517 and 6518) lets MIN and MAX use
+the existing unsigned UUID comparison. The probe now agrees with C,
+as do grouped, DISTINCT, filtered, empty-input and running-window checks.
+The moving-window check uses RANGE on consecutive integer keys. The
+parser still rejects bounded ROWS offsets with SQLSTATE 0A000.
+
+Local archive `../pg-ha-artifacts/pg-uuid-extrema.xQAADZ` measures the
+first working version.
+For rows 0 through 8191, set `n = i * 3137 % 8192`. Put the low byte of
+n first and n in the final six bytes, zero-fill the rest, and use NULL
+when `i % 31 = 1`. After warmup, alternate engine order for eight pairs
+of 16 executions of `SELECT min(u),max(u),count(u) FROM vals`.
+
+Median server CPU was 2.48× C with 5/8 pairs at 3× and none at 2×.
+Two misses included GC. The third reached 3.28× without GC. Median
+allocation was 6,519,896 bytes per batch. All eight RSS growth pairs
+passed 2×. Maximum growth was 3,288/2,948 KiB and absolute peaks were
+162,840/17,336 KiB (Lisp/C).
+
+The unchanged four projected-column controls passed 30/32 CPU pairs at
+3× and none at 2×. Numeric and float8 each missed once. All four medians
+passed 3× and all 32 RSS growth pairs passed 2×. Maximum growth was
+4,084/4,832 KiB and absolute peaks were 164,172/19,144 KiB (Lisp/C).
+These diagnostics are separate from Suite v1.
+
 ## P02 projected aggregate columns
 
 For unfiltered MIN, MAX, COUNT and other plain transitions sharing a

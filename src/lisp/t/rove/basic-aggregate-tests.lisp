@@ -1392,6 +1392,13 @@
 
 (rove:deftest basic-aggregate-null-and-type-semantics
     (dolist (case '(("SELECT count(NULL),count(false),count(0),min(NULL),max(NULL)" ((0 1 1 :null :null)))
+                    ("SELECT min(NULL::uuid),max(NULL::uuid)" ((:null :null)))
+                    ("SELECT g,min(u)::text,max(u)::text FROM (VALUES
+                       (1,'80000000-0000-0000-0000-000000000000'::uuid),
+                       (2,NULL),(1,NULL),(1,'7fffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+                      ) d(g,u) GROUP BY g ORDER BY g"
+                     ((1 "7fffffff-ffff-ffff-ffff-ffffffffffff" "80000000-0000-0000-0000-000000000000")
+                      (2 :null :null)))
                     ("SELECT count(d.x),min(d.x),max(d.x) FROM (SELECT 2 AS x UNION ALL SELECT NULL UNION ALL SELECT 1) d" ((2 1 2)))
                     ("SELECT min(d.x),max(d.x) FROM (SELECT 'b'::text AS x UNION ALL SELECT 'a'::text) d" (("a" "b")))
                     ("SELECT count(d.x),min(d.x),max(d.x),avg(d.x) FROM (SELECT 1 AS x WHERE false) d" ((0 :null :null :null)))
