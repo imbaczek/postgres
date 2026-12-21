@@ -54,6 +54,16 @@ medians met 3×.
   in-place DDL changes. Shortening the XID wrap gate alone saved only
   1.35% with settlement intact and was discarded.
   Monitor mixed transactions and single-session varchar separately.
+- [ ] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
+  Isolating admission while retaining shared transaction state and query text
+  publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).
+  Model the handoff on PostgreSQL's [fast-path lock transfer](../backend/storage/lmgr/lock.c).
+  Limit local ownership to one outer frame per registered backend.
+  Close admission before collecting local credits into the global drain.
+  Always take the global lock before a backend lock when both are needed.
+  Verify races with cancellation, parking, termination, reload and shutdown,
+  including interrupted closure, physical slot cleanup and PID reuse.
+  Preserve query generations on retries and deferred cancellation on reopen.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

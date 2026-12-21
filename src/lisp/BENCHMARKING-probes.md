@@ -145,6 +145,55 @@ up 0.61% and allocation up 0.15%. Discarded before testing reload
 or shutdown. Local archive `../pg-ha-artifacts/pg-affinity.dMVtm1`
 contains both drivers, raw measurements and analysis.
 
+### Four-client admission contention
+
+At `66541fa58bc`, four clients on CPUs 14, 16, 18 and 4 each sent
+3,000 prepared reads at depth 32. Each key type used 50,000 rows.
+Within each server, pin all threads to CPU 6, then CPUs 6, 8, 10 and 12.
+The following medians cover two hit and two miss batches per placement,
+before enabling the CPU profiler. The units are microseconds per read.
+Elapsed time divides batch duration by total reads across all clients.
+
+| Key | CPU on one / four cores | Elapsed on one / four cores |
+|---|---:|---:|
+| UUID | 9.950 / 28.015 | 10.060 / 10.382 |
+| int8 | 9.550 / 30.132 | 9.605 / 10.904 |
+| text | 13.211 / 40.595 | 13.876 / 14.023 |
+
+In separate instrumented batches, count calls to
+`wait-for-brief-mutex-release` over 288,000 reads per placement.
+On four cores, 188,118 of 389,673 calls concerned live operations,
+112,356 the write lock, 28,997 XID wraparound, 28,661 relation locks,
+20,361 WAL and 11,180 CLOG. On one core there were 553 calls in total.
+These counts cover only locks using that helper. They measure how often
+a thread observed an owner, including cases resolved without sleeping.
+
+Two disposable probes isolated the cost of sharing the live-operation
+mutex and counters during extended frames. Each used a fresh server
+per key type on four cores. Alternate shared, private, private, shared
+three times each for hits and misses. Compare adjacent batches within
+each sequence. Check rows, completion tags, balanced private credits
+and prepared index use after restoring dispatch. No reload, cancellation
+or shutdown ran during the private intervals. Both probes would hide
+active frames from the global drain and cannot be used in production.
+
+| Scope of private state | CPU wins | Median paired CPU | Elapsed | Allocation | Peak / growth KiB |
+|---|---:|---:|---:|---:|---:|
+| Whole frame | 60/60 | −12.02% | −9.80% | +0.02% | 197,392 / 37,220 |
+| Keep transaction state and query text publication shared | 58/60 | −10.81% | −8.25% | −0.08% | 197,252 / 37,280 |
+
+Peak and growth are maxima across both modes. The second probe used the
+shared mutex in `set-backend-state` and `publish-backend-activity-query`.
+Query start and end still used the private mutex.
+
+The second probe reduced median CPU for UUID, int8, text, int4 and
+varchar(127) by 8.67%, 14.03%, 9.84%, 11.16% and 10.35% respectively.
+Both measurements compare pg-lisp modes. They leave Suite v1 and
+the four-client C comparison unchanged. Local archive
+`../pg-ha-artifacts/pg-core-cost.Z94itY` contains the drivers, profiles,
+raw measurements and reports. Run `python3 report.py` and
+`python3 admit-report.py` there to regenerate both summaries.
+
 ### Isolating shared page reads
 
 On `e25c86ba90f`, alternate original, probe, probe, original three
