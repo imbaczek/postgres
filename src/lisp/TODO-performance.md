@@ -11,6 +11,17 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [private replacement qualification](BENCHMARKING.md#suite-v1-after-private-replacement-pages)
+at `2f87dedf53d` passed 167/167 CPU medians, 166/167 complete phases,
+1,284/1,285 pairs at 3× and all 29 diagnostics. CPU at 2× rose to
+162 medians and 1,210 pairs. All RSS growth pairs passed 2×.
+P11 primary UUID direct missed once. The four supplemental groups
+passed all 121 CPU medians and 361/363 pairs at 3×. P03 bounded
+LIMIT 10000 at 5,000 basis points and P04 external concurrent build
+each missed once without measured GC. Keep deletion cleanup separate
+from these groups. It still missed 93/96 CPU pairs in the
+[vacuum comparison](BENCHMARKING-diagnostics.md#p03-vacuum-of-single-row-inserts).
+
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
 1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, 151 CPU

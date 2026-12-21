@@ -69,9 +69,69 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after private replacement pages
+
+The [current phase table](performance-v1-current.csv) covers `2f87dedf53d`
+on CPU 6. Every growth pair met 2×, so joint counts equal CPU counts.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 166/167 | 1,284/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 162/167 | 139/167 | 1,210/1,285 | 167/167 | 1,285/1,285 |
+
+P11 primary UUID direct was the only phase with a miss at 3×.
+Sample 11 took 1.135 ms of Lisp CPU and 0.329 ms of C CPU (3.454×).
+Its phase median was 1.657×. The same phase missed once in the
+[previous qualification](#suite-v1-after-local-reader-admission).
+The scored observations do not measure GC. Maximum absolute Lisp / C
+RSS was 245,324 / 111,744 KiB and maximum growth was 85,660 / 97,164
+KiB. The worst paired growth ratio was 1.360×.
+
+CPU pairs at 2× rose by 46. P11 gained 19, P08 gained 17, P05 five,
+P09 three and P10 two. P07 held all 15. Within P08, depth-32
+pipelines went from 8 to 27 of 30 and serial prepared reads from
+26 to 24 of 30. Prepared int4 misses used slightly less Lisp CPU
+(123.82 → 122.66 ms) while C fell from 75.37 to 57.14 ms. Four P08
+medians remained above 2×, covering hits and misses for prepared
+int4 and the full-width point case. P01 tracked point reads stayed
+at 6,083 median bytes per query with no measured GC.
+
+The fifth median above 2× was P09 text to int4 (2.072×). The
+[private replacement writer](BENCHMARKING-storage.md#p09-private-replacement-pages)
+also had separate paired comparisons. In Suite v1 shuffled int4 to
+int8 fell from 33.01 to 22.76 ms of Lisp CPU (2.327× → 1.551×).
+Ordered int4 to int8 fell from 21.14 to 18.80 ms and text to int4
+from 32.72 to 31.22 ms. The suite spans multiple changes.
+
+Separate holdouts passed 121/121 CPU medians and 361/363 pairs at
+3×. All 363 growth pairs met 2×. Peak and growth are independent
+maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Peak Lisp / C | Growth Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Workload | 11 | 90/90 | 51/90 | 164,992 / 29,824 | 5,004 / 15,368 |
+| Range | 9 | 134/135 | 114/135 | 273,364 / 100,020 | 113,616 / 85,564 |
+| Index | 8 | 113/114 | 92/114 | 172,336 / 31,448 | 12,500 / 17,132 |
+| Planner | 14 | 24/24 | 24/24 | 165,508 / 28,536 | 5,704 / 13,896 |
+
+Both misses were sample 2 with zero measured GC. P03 bounded at
+5,000 basis points and LIMIT 10000 reached 3.924× (median 1.711×).
+P04 external concurrent build reached 3.766× (median 2.529×).
+The previously flagged P03 bounded LIMIT 10000 at 100 basis points
+fell from 2.960× to 1.928× on median.
+
+Archive `../pg-ha-artifacts/pg-rewrite-suite.fYOcGQ` holds the
+observations and independent counts. The manifest and all 232
+Python files matched the frozen harness. All 13 report tests and
+161 jobs passed, including 29/29 diagnostics. The 132 scored files
+retained their hashes through diagnostics. Regenerating the report
+reproduced JSON and CSV byte for byte. All 45 P05 Lisp join plans
+and P06 execution node sequences held. C's mixed scan retained its
+node types with different cost and row estimates.
+
 ## Suite v1 after local reader admission
 
-The [current phase table](performance-v1-current.csv) covers `becb504dacd`
+The previous phase table covered `becb504dacd`
 on CPU 6. Every growth pair met 2×, so joint counts equal CPU counts.
 
 | Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
