@@ -1108,6 +1108,15 @@
                        (rove:ok (free-p 9 11))
                        (rove:ok (not (free-p 13 9 10)))
                        (rove:ok (not (free-p 13 9 13)))
+                       ;; Probe independently encoded wide keys with a common prefix.
+                       ;; The first pair descends, ruling out the empty-range shortcut.
+                       (let ((prefix (make-string 126 :initial-element #\x)))
+                         (flet ((wide (suffix)
+                                  (encode-index-key (list (concatenate 'string prefix suffix)) '(:text))))
+                           (rove:ok (insert-batch-unique-keys-free-p
+                                     index 0 1 (vector (wide "z") (wide "a") (wide "m")) #*111))
+                           (rove:ng (insert-batch-unique-keys-free-p
+                                     index 0 1 (vector (wide "z") (wide "a") (wide "z")) #*111))))
                        (multiple-value-bind (free leaves) (free-p 13 +null+ 9 +null+)
                          (rove:ok free)
                          (rove:ok (equalp leaves #(1 nil 1 nil))))

@@ -252,7 +252,9 @@ hint vector. Hints expire on a split or release of the index writer lock."
                 never (= 1 (sbit uniqueness-checks i)))
           (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks))
       (let* ((rows (truncate (length keys) index-count))
-             (seen (make-hash-table :test #'equalp :size rows))
+             ;; SBCL's general EQUALP hash visits each octet as a number.
+             ;; Hash the encoded span directly. EQUALP resolves collisions.
+             (seen (make-hash-table :test #'equalp :size rows :hash-function #'wal-crc32))
              (leaves (make-array rows :initial-element nil)))
         (call-with-btree-equal-tid-probe-unlocked
          (pg-index-relfilenode index)

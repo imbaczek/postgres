@@ -154,6 +154,46 @@ An 8,192-row SQL check verified rollback, duplicate rejection, exact
 rows and indexed reads after immediate and clean restarts. The WAL
 crash suite passed.
 
+### Hashing prepared unique keys
+
+On `4cd759d7137`, the uniqueness probe accounted for 83/450 int4,
+83/386 int8 and 74/333 text CPU samples. Reading spilled dirty pages
+accounted for 13 int4 and 11 int8 samples. On text, 24 samples included
+SBCL's general vector hash. Batch preparation has already encoded each
+key into plain octets. Use the existing CRC32C implementation for bucket
+selection and retain the full EQUALP comparison for collisions.
+
+Archive `pg-leafread.xU2mvn` compared both checks on the same live
+index before each write, alternating which ran first. All 12,987
+calls agreed on the uniqueness result and leaf hints across nine
+loads. This instrumented run measured probe CPU separately. The
+ordered controls normally bypass the hash table. A second experiment
+used three fresh server pairs per shuffled case, alternating a live
+replacement of the probe with the original build.
+
+| Key | Probe CPU ms before → after | Median setup CPU change |
+|---|---:|---:|
+| int4 | 354.0 → 353.6 | −1.1% |
+| varchar | 244.7 → 198.8 | −5.5% |
+| text | 237.0 → 160.1 | −7.3% |
+
+All six wide-key pairs used less CPU. Allocation changed by less
+than 0.1% at the median for each type. Median paired RSS growth
+moved +7.3% on int4, −1.9% on varchar and −3.5% on text.
+
+The compiled 27-pair setup diagnostic measured shuffled CPU medians
+of 3.25×, 3.78×, 3.70×, 3.03× and 3.38× C for int4, int8, UUID,
+varchar and text. Shuffled CPU stayed at 1/15 passing 3×. Sorted CPU
+passed 12/12 at 2× and growth passed 27/27 at 2×. Maximum growth
+was 69,644/55,852 KiB and absolute peaks were 230,264/70,376 KiB
+(Lisp/C).
+
+The 19 frozen read jobs passed 109/114 CPU pairs at 3× and all
+114 growth pairs at 2×. Pipelined UUID misses were the only median
+above 3× (3.12×). This subset leaves the full Suite v1 score unchanged.
+The WAL crash suite passed, as did rollback, duplicate rejection and
+indexed reads after forced and clean restart.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB

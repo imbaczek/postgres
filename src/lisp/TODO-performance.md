@@ -1016,9 +1016,12 @@ reproduce and compare results.
    stream CPU against gaps of 245–554 ms. Defer durable emission.
    [Grouped unique INSERT](BENCHMARKING-writes.md#grouped-unique-insert)
    won 13/15 shuffled setup comparisons. CPU still runs 3.14–3.78× C
-   and text RSS growth rose 10.4% in A/B. Profile uniqueness probes
-   and spill reads together on wide keys. Retain the ordered int4
-   and read controls. CPU passes fell in the 19-job read check.
+   and text RSS growth rose 10.4% in A/B.
+   [Hashing encoded keys](BENCHMARKING-writes.md#hashing-prepared-unique-keys)
+   saved 5.5% varchar and 7.3% text setup CPU. The five shuffled
+   medians still cost 3.03–3.78× C. Measure repeated page checksums
+   and publication spool copies before changing memory limits.
+   Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about
