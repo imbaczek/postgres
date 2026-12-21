@@ -330,7 +330,7 @@ and the native aggregate so a routine or a folded argument cannot qualify."
   "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
-  generation index plan columns (planner #'plan-prepared-select) literal-template)
+  generation index plan columns queryid (planner #'plan-prepared-select) literal-template)
 
 (defvar *simple-range-cache* nil
   "Separate connection-local plan and admission for non-point statements.")
@@ -568,7 +568,7 @@ admission, row checks and command snapshots remain statement-local."
        (eql generation (simple-scan-plan-generation cached))
        (eql generation *catalog-durable-generation*)))
 
-(defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter &optional literal)
+(defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter &optional literal queryid)
   "Reuse the physical shape after fresh analysis or a validated template match.
 A NIL PREPARED means the template checked the entire statement. Only
 parameterized matches need to install a new value.
@@ -597,6 +597,7 @@ until admission succeeds."
                 (list* :binop "=" (third qual) parameter (cddddr qual))
                 (subst parameter operand qual :test #'eq))))
     (when (and cached (eq index (simple-scan-plan-index cached))
+               (eql queryid (simple-scan-plan-queryid cached))
                (simple-scan-plan-current-p cached generation)
                (eq (getf previous :table) (getf prepared :table))
                (equal (getf previous :where) (getf prepared :where))
@@ -615,7 +616,7 @@ until admission succeeds."
       (values plan targets columns
               (when index
                 (make-simple-scan-plan :generation generation :index index
-                                       :plan plan :columns columns
+                                       :plan plan :columns columns :queryid queryid
                                        :literal-template
                                        (cond
                                          (exact-p
@@ -648,34 +649,50 @@ until admission succeeds."
           (prepare-simple-scan-result ast nil cache generation
                                       (simple-scan-plan-index cached) nil value parameter))))))
 
+(defun tracked-point-syntax (ast)
+  "Keep the deferred text renderer out of a cached literal template.
+Only plain point probes vary a single leaf whose analyzed type survives
+template validation. The caller retains the current message for reporting."
+  (let* ((syntax (simple-statement-syntax ast))
+         (qual (getf syntax :where)))
+    (when (and (eq (first qual) :binop) (equal (second qual) "=")
+               (eq (first (third qual)) :column) (eq (first (fourth qual)) :const))
+      (if (eq (first syntax) :normalized-statement-text) (cddr syntax) syntax))))
+
 (defun prepare-observed-select-result (ast execution cache generation)
-  "Fingerprint the analyzed query before planning can rewrite it."
+  "Fingerprint before parameterization. Like pgss_ExecutorStart, attach a
+fresh execution observation even when the validated plan carries the ID.
+Keep actual planning and its timing when planning statistics are requested."
   (multiple-value-bind (store toplevel) (statement-tracking-store)
-    (unless (and *backend* *statement-statistics-store*)
-      (let* ((eligible (simple-scan-eligible-p cache))
-             (ast (if eligible (simple-statement-syntax ast) ast)))
-        (when eligible
+    (let* ((observe (and *backend* *statement-statistics-store*))
+           (timing (and store (statement-track-planning-p)))
+           (syntax (and (not timing) (simple-scan-eligible-p cache)
+                        (if observe (tracked-point-syntax ast) (simple-statement-syntax ast)))))
+      (flet ((record (query-id ticks)
+               (setf (extended-select-execution-queryid execution) query-id
+                     (extended-select-execution-observation execution)
+                     (begin-planned-statement-observation
+                      store toplevel query-id ticks (getf ast :normalized-statement-text)))))
+        (when (and syntax (or (not observe) (and (car cache) (simple-scan-plan-queryid (car cache)))))
           (multiple-value-bind (plan targets columns simple admitted)
-              (match-simple-scan-template ast cache generation)
+              (match-simple-scan-template syntax cache generation)
             (when plan
+              (when observe (record (simple-scan-plan-queryid simple) nil))
               (return-from prepare-observed-select-result
                 (values plan targets columns simple admitted)))))
-        (return-from prepare-observed-select-result
-          (let ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t))))
-            (multiple-value-bind (index operand value parameter literal)
-                (and eligible (simple-scan-index ast prepared))
-              (if index
-                  (prepare-simple-scan-result ast prepared cache generation index operand value parameter literal)
-                  (prepare-select-result ast prepared)))))))
-    (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
-                              (query-id (statement-select-fingerprint prepared))
-                              ((plan targets columns) (prepare-select-result ast prepared))
-                              ticks (and store (statement-track-planning-p)))
-      (setf (extended-select-execution-queryid execution) query-id
-            (extended-select-execution-observation execution)
-            (begin-planned-statement-observation
-             store toplevel query-id ticks (getf ast :normalized-statement-text)))
-      (values plan targets columns))))
+        (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines
+                                              (prepare-select (or syntax ast) t)))
+                                  (query-id (when observe (statement-select-fingerprint prepared)))
+                                  ((plan targets columns simple admitted)
+                                   (multiple-value-bind (index operand value parameter literal)
+                                       (and syntax (simple-scan-index syntax prepared))
+                                     (if index
+                                         (prepare-simple-scan-result syntax prepared cache generation index
+                                                                     operand value parameter literal query-id)
+                                         (prepare-select-result ast prepared))))
+                                  ticks timing)
+          (when observe (record query-id ticks))
+          (values plan targets columns simple admitted))))))
 
 (defstruct extended-parameter-scan plan bindings generation columns formats relations nodes
   terminal-rescan (builder #'bind-terminal-index-rescan))

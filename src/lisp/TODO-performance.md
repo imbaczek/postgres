@@ -17,11 +17,11 @@ at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
 2×. CPU pairs at 2× fell from 1,162 to 1,130, including 35 fewer P11
 pairs. P05 gained six. All 121 supplemental CPU medians met 3×.
 
-- [ ] Measure P01 statement tracking overhead on point reads and mixed
-  transactions. Two qualifications measured 3,716 bytes per point read
-  with tracking off and 15,128 with tracking on. Check reuse of validated
-  scan plans while preserving query identity, planning and execution
-  statistics, current activity, resource accounting and invalidation.
+- [x] Measure [P01 tracked point reads](BENCHMARKING-diagnostics.md#p01-tracked-point-reads)
+  and mixed transactions. Reusing validated plans cut tracked CPU in
+  30/32 pairs and allocation in 32/32. All 12 tracked P01 pairs passed
+  3× CPU and all 30 tracked P08 simple read pairs passed 2×. Monitor
+  untracked four-client mixed CPU, up 4.02% in the warm comparison.
 
 The [indexed read, join and window qualification](BENCHMARKING.md#suite-v1-after-indexed-reads-joins-and-windows)
 at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases

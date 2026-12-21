@@ -330,6 +330,45 @@ def verify_index_recheck(connection):
     assert rechecks == [0] and filters == [1], (rechecks, filters)
 
 
+def verify_tracked_point_reads(connection):
+    source = "SELECT y FROM observed_index WHERE x = "
+    [[explain]] = connection.query("EXPLAIN (FORMAT JSON) " + source + "12")
+    queryid = str(json.loads(explain)[0]["Query Identifier"])
+    report(connection, "SELECT pg_stat_statements_reset()")
+    reads = ("SELECT relation_reads + clean_cache_hits FROM pg_stat_statements_resources "
+             f"WHERE queryid = {queryid}")
+    assert connection.query(source + "12") == [["12"]]
+    [[cold]] = report(connection, reads)
+    assert connection.query(source + "13") == [["13"]]
+    [[both]] = report(connection, reads)
+    assert int(both) > int(cold) > 0, (cold, both)
+    assert connection.query(source + "5000") == []
+    assert report(connection, "SELECT queryid, query, plans, calls, rows FROM pg_stat_statements") == [
+        [queryid, "select y from observed_index where x = $1", "0", "3", "2"]
+    ]
+    connection.query("SET pg_stat_statements.track_planning = on")
+    try:
+        assert connection.query(source + "14") == [["14"]]
+        assert counters(connection) == [["1", "4", "3"]]
+    finally:
+        connection.query("RESET pg_stat_statements.track_planning")
+    assert report(connection, source + "15") == [["15"]]
+    assert connection.query(source + "16") == [["16"]]
+    assert counters(connection) == [["1", "5", "4"]]
+    source = "SELECT v FROM tracked_keys WHERE k = "
+    seen = set()
+    for label in ("first", "replacement"):
+        connection.query("CREATE TABLE tracked_keys (k varchar(127) PRIMARY KEY, v text)")
+        connection.query(f"INSERT INTO tracked_keys VALUES ('a','{label}'),('b','second')")
+        report(connection, "SELECT pg_stat_statements_reset()")
+        assert connection.query(source + "'a'") == [[label]]
+        assert connection.query(source + "'b'") == [["second"]]
+        [[identity, calls, rows]] = report(connection, "SELECT queryid, calls, rows FROM pg_stat_statements")
+        assert identity is not None and identity not in seen and (calls, rows) == ("2", "2")
+        seen.add(identity)
+        connection.query("DROP TABLE tracked_keys")
+
+
 def verify_resource_totals(connection):
     for query in (
         "SELECT count(*) FROM observed_index",
@@ -1263,6 +1302,7 @@ def main():
             verify_runtime_stats(connection, server)
             verify_statistics_role_visibility(server, connection)
             verify_index_recheck(connection)
+            verify_tracked_point_reads(connection)
             verify_resource_totals(connection)
             verify_nested_loop_rescans(connection)
             verify_spill_resource_totals(server, connection)

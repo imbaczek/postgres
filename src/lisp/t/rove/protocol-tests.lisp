@@ -1,6 +1,26 @@
 ;;;; protocol-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(cl-spec:defproperty tracked-point-retains-current-message
+    ((key (range integer 0 4294967296)) (batch (member nil t)))
+  (:about tracked-point-syntax)
+  (:trials (:normal 64))
+  (let* ((sql (format nil "SELECT x FROM t WHERE x = ~D" key))
+         (message (if batch (concatenate 'string sql "; SELECT 1") sql))
+         (ast (first (parse-statements message :collect-statement-text-p :defer
+                                               :collect-activity-text-p t)))
+         (syntax (tracked-point-syntax ast)))
+    (and (equal syntax (first (parse-statements sql)))
+         (equal (getf ast :activity-statement-text) (and batch sql))
+         (equal (funcall (getf ast :normalized-statement-text))
+                "select x from t where x = $1"))))
+
+(rove:deftest tracked-point-templates-exclude-reporting-metadata
+    (unit-check-property 'tracked-point-retains-current-message)
+  (dolist (qual '("x > 1" "x = 1::bigint" "abs(x) = 1" "x = 2 AND y = 3"))
+    (let ((ast (first (parse-statements (concatenate 'string "SELECT x FROM t WHERE " qual)))))
+      (rove:ok (null (tracked-point-syntax ast)) qual))))
+
 (rove:deftest buffered-result-flush-boundaries
     ;; Observe the underlying file rather than querying the stream position,
     ;; which can itself flush output.

@@ -2,6 +2,73 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 tracked point reads
+
+Two qualifications measured 15,128 allocated bytes per simple point
+read with statement statistics enabled and 3,716 with them disabled.
+Enabling statistics skipped the validated literal scan cache. The
+backend now fingerprints the analyzed query before parameterization
+and keeps its ID with the plan. Each execution starts a new observation
+with the current message's text, like the executor hook in
+[pg_stat_statements](../../contrib/pg_stat_statements/pg_stat_statements.c).
+The cache checks the full syntax, literal type, source, catalog
+generation and reader registration. Requests for planning statistics
+still analyze and plan each query. Extended protocol Bind is unchanged.
+
+Against `59622c544e3`, two warmed servers on CPU 10 alternated in
+ABBA order for eight pairs per case. Each batch used 2,048 table rows
+and either 768 lookups or 192 transactions with one lookup and one
+UPDATE each. Four-client cases used persistent connections. The
+query IDs, normalized text, plan counts, calls and rows matched across arms.
+CPU times are medians in ms including GC. Percentages are medians of
+paired changes.
+
+| Tracking enabled | CPU before → after | CPU | Elapsed | Allocation | CPU wins |
+|---|---:|---:|---:|---:|---:|
+| Serial reads | 105.60 → 69.60 | −33.11% | −21.74% | −60.89% | 8/8 |
+| Four-client reads | 83.49 → 44.40 | −47.56% | −34.83% | −60.87% | 8/8 |
+| Serial mixed | 100.18 → 90.29 | −8.73% | −2.38% | −26.37% | 7/8 |
+| Four-client mixed | 77.88 → 63.98 | −19.13% | −15.86% | −27.66% | 7/8 |
+
+Allocation fell in 32/32 pairs. Median serial read allocation fell
+from 14,580 to 5,710 bytes per query. Total GC CPU fell from 31.89
+to 10.69 ms. With tracking disabled on CPU 8, median paired CPU
+changes in the same order were +1.03%, −13.49%, −5.88% and +4.02%.
+Allocation changes stayed within 1%. Four-client mixed won only
+3/8 untracked pairs. Its fresh median ratio fell from 2.109× to
+1.814× C, while median CPU rose from 68.13 to 68.81 ms on Lisp
+and from 34.80 to 36.13 ms on C. Keep this control in future runs.
+
+Fresh [workload comparisons](t/workload-reference.py) used CPUs 6
+and 12, three pairs per case and revision. Only Lisp enabled
+statement statistics in the tracked comparisons. C used its usual
+configuration. Each pair checked results including final mixed rows.
+
+| Workload | Tracked CPU × C before → after | Untracked CPU × C before → after |
+|---|---:|---:|
+| Serial reads | 2.284 → 1.758 | 1.261 → 1.165 |
+| Four-client reads | 2.306 → 1.157 | 1.004 → 0.985 |
+| Serial mixed | 2.869 → 2.317 | 2.166 → 2.261 |
+| Four-client mixed | 2.641 → 2.181 | 2.109 → 1.814 |
+
+Tracked CPU passed 12/12 at 3× and 6/12 at 2×, previously 11 and
+zero. Untracked CPU passed 12/12 and 10/12, previously 12 and eight.
+All 24 RSS growth pairs met 2× in each revision. Tracked candidate
+maximum peak / growth in KiB was 160,744 / 508 on Lisp and 70,136 /
+18,712 on C, summing four C backends in concurrent cases.
+
+Independent P08 simple hit and miss batches used the five existing
+key types, 50,000 rows and three samples of 3,000 reads on CPUs 4,
+7 and 10. Tracked Lisp CPU fell in 30/30 comparisons, median −35.75%.
+CPU pairs at 2× rose from 0 to 30, with medians of 1.457–1.759×.
+Untracked CPU stayed at 30/30 and RSS growth passed 2× throughout.
+Tracked maximum peak / growth was 196,252 / 36,552 KiB on Lisp
+and 48,908 / 34,260 on C. Suite v1 scoring is unchanged.
+
+Archive `../pg-ha-artifacts/pg-tracked.CWclFI` contains raw records,
+checks and scripts. Strict compilation, 2,585 Rove tests, 1,178
+legacy checks, portal lifecycle and statement statistics passed.
+
 ## P03 indexed scalar top-N input
 
 The supplemental equality index forces a scan on tenant alone. At 50%
