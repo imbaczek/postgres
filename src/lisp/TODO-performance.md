@@ -32,11 +32,13 @@ medians met 3×.
   inconsistent results and the status cache experiment covered hits only.
   An alternating comparison on CPU 16 still missed 7/24 UUID pairs
   at 3×, with both medians under 3×. Keep all samples in the score.
-- [ ] Check whether fixed-width projections can avoid unnecessary TOAST
+- [x] Check whether fixed-width projections can avoid unnecessary TOAST
   index leases. With identical keys, the [P08 declared width comparison](BENCHMARKING-probes.md#p08-declared-width-and-toast)
   measured 433 extra bytes/read and 7% extra CPU for text against
   varchar(127). Against varchar(1024), the CPU gap fell to 0.2% and
-  the allocation gap rounded to zero.
+  the allocation gap rounded to zero. [Omitting the second lease](BENCHMARKING-probes.md#fixed-width-terminal-probes)
+  saved 12.47% allocation with four clients but split CPU wins 6/12 in
+  both pipelined comparisons. Discarded the prototype.
 - [ ] Reduce contention on [concurrent prepared reads](BENCHMARKING-probes.md#p08-concurrent-prepared-reads).
   Adaptive waiting reduced four-core CPU in 50/50 pairs, from 7.491×
   to 4.822× C. [Branch reuse](BENCHMARKING-probes.md#p08-session-branch-reuse)

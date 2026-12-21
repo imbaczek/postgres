@@ -48,6 +48,30 @@ Use `python3 summary.py paired.jsonl wider.jsonl` there to reproduce the
 table. In `wider.jsonl`, the varchar label records the original fixture name.
 See `wider.py` for the DDL substitution.
 
+### Fixed-width terminal probes
+
+At `e076697fa48` a prototype kept all registrations, index-size checks
+and catalog validation. It omitted the TOAST index lease for a direct
+fixed-width projection when no preceding or projected column had an
+external missing value. On a table with a 12,000-character value, the
+prepared integer lookup took one lease and the text lookup took two.
+Both returned the expected hits and misses.
+
+For 127-byte text keys, the separate builds split depth-32 CPU wins
+6/12, with median paired CPU up 0.43%. Serial CPU fell 0.58% over four
+pairs. The text miss allocation sample fell from 2,464 to 2,158 bytes
+per read. Across text and varchar(127), 3× CPU pairs went from 32/32
+to 31/32, with the miss on the varchar control. All 32 RSS growth pairs
+met 2× in both builds.
+
+Four clients on one candidate server alternated full and reduced lease
+sets in ABBA order three times each for hits and misses. With 12,000
+reads per batch, allocation fell 12.47% and elapsed time fell 1.91%.
+CPU rose 0.65% with 3/6 wins on hits and 3/6 on misses. Discarded the
+prototype because neither comparison established a CPU benefit. See
+`../pg-ha-artifacts/pg-toast-lease.d9P05Q` for the patch, drivers,
+measurements and lease traces. Suite v1 was unchanged.
+
 ## P08 four-client reference
 
 Run the [four-session comparison](t/point-concurrency-reference.py) from
