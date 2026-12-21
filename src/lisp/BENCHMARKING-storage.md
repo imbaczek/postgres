@@ -373,6 +373,52 @@ build and tests after correcting the indexed VACUUM caller. The
 transactional catalog, VACUUM, physical replay and spill recovery
 checks passed. This work leaves Suite v1 unchanged.
 
+## P09 after local reader admission
+
+The [qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
+showed opposite movements for ordered and shuffled ALTER TYPE. Repeat the
+[paired check](#p09-rewrite-timing-and-collection) on CPU 6 with
+`0d5a4e44347` and `becb504dacd`. Alternate revision order across six rounds
+per case, each with a fresh server and C reference, 36,000 rows and one
+timed ALTER including commit. Both builds passed their own portal snapshot
+tests before restoring the frozen Python harness for measurement.
+
+| Rewrite | Median Lisp CPU ms old → new | Median paired change | New CPU / C median, max | New max RSS growth / C |
+|---|---:|---:|---:|---:|
+| Ordered int4 → int8 | 28.82 → 21.51 | −26.66% | 1.526×, 1.840× | 0.21× |
+| Shuffled int4 → int8 | 24.39 → 32.89 | +35.15% | 2.347×, 2.435× | 1.09× |
+| Text → int4 | 26.20 → 34.31 | +31.86% | 2.282×, 2.371× | 0.74× |
+
+All six pairs per case moved in the indicated direction. Both revisions
+passed 18/18 CPU pairs at 3× and 18/18 growth pairs at 2×. CPU passes
+at 2× fell from 12 to 6. Absolute Lisp/C peaks were 171,024/30,656 KiB
+before and 176,976/30,592 KiB after.
+
+Four separate instrumented pairs per case showed median GC CPU moving
+from 6.36 ms to zero for ordered keys, zero to 7.69 ms for shuffled keys
+and zero to 5.91 ms for text. Median ALTER allocation changed by less
+than 0.1 MB in each case. In one stage trace per build and case the new
+shuffled and text runs accumulated GC CPU after the rewrite executor
+returned, outside heap copying and index construction. The trace ends
+after the timed call and cannot identify the precise triggering allocation.
+
+As a diagnostic, collect the full heap immediately before ALTER in four
+more pairs per case. Neither revision collected during ALTER. Median
+paired CPU changed +0.17%, −5.83% and +1.88% respectively. The control
+changes memory residency and excludes collection cost from the timer.
+
+Including CREATE, INSERT, ANALYZE and ALTER, the newer build used less
+CPU in 12/12 pairs. Median paired changes were −14.24%, −6.86% and
+−6.95%. Median allocation fell by 13.7–13.8 MB per case. Median peak
+growth rose from 10,304 to 17,674 KiB for shuffled and 6,842 to 11,716
+KiB for text. Every run checked count, sums, index plan and point lookup.
+The combined runs also verified all ordered key and payload pairs.
+
+Keep the setup improvements and track both timing boundaries. Production
+collection policy and Suite v1 are unchanged. The local archive
+`../pg-ha-artifacts/pg-rewrite-admission.DPZ2VR` contains raw results,
+stage traces and verification scripts.
+
 ## P09 rewrite timing and collection
 
 The [December 20 qualification](BENCHMARKING.md#december-20-2026-suite-v1-qualification)

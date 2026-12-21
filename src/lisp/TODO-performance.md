@@ -20,6 +20,12 @@ All 121 supplemental CPU medians met 3×. Watch P03 bounded LIMIT 10000
 at 100 basis points (2.960×), P09 shuffled and text rewrite CPU and
 P11 primary varchar across paired builds.
 
+The [paired P09 comparison](BENCHMARKING-storage.md#p09-after-local-reader-admission)
+reproduced the shuffled and text ALTER slowdowns in 12/12 pairs.
+Both incurred GC during ALTER. Including setup, all 12 comparisons
+used less CPU and median allocation fell by 13.7–13.8 MB per case.
+Keep tracking both timing boundaries and peak growth.
+
 The [shared clean read qualification](BENCHMARKING.md#suite-v1-after-shared-clean-reads)
 at `0d5a4e44347` passed 167/167 CPU medians, 165/167 complete phases,
 1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, CPU passed
