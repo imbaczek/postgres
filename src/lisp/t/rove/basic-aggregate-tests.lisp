@@ -1870,6 +1870,31 @@
       (rove:ok (= (sb-kernel:single-float-bits (aref values 0)) (sb-kernel:single-float-bits -0.0f0)))
       (rove:ok (= 1.25d0 (aref values 1)))))
 
+(cl-spec:defproperty heap-float-bits-match-page-words
+    ((bits (range integer 0 18446744073709551615))
+     (offset (range integer 0 7)))
+  (:about heap-read-float8)
+  (:trials (:normal 512))
+  (let ((page (make-array (+ offset 8) :element-type '(unsigned-byte 8))))
+    (page-set-u64 page offset bits)
+    (and (= bits (sql-float-bits (heap-read-float8 page offset) :float8))
+         (= (ldb (byte 32 0) bits) (sql-float-bits (heap-read-float4 page offset) :float4)))))
+
+(rove:deftest heap-float-special-bit-patterns
+    (unit-check-property 'heap-float-bits-match-page-words)
+  (let* ((page (make-array 9 :element-type '(unsigned-byte 8)))
+         (view (make-array 8 :element-type '(unsigned-byte 8) :displaced-to page :displaced-index-offset 1)))
+    ;; Compare the direct and displaced-vector paths without arithmetic on NaNs.
+    (dolist (bits '(0 1 #x8000000000000000 #x7ff0000000000000 #xfff0000000000000
+                    #x7ff0000000000001 #xfff8000000000001))
+      (page-set-u64 page 1 bits)
+      (rove:ok (= bits (sql-float-bits (heap-read-float8 page 1) :float8)
+                  (sql-float-bits (heap-read-float8 view 0) :float8))))
+    (dolist (bits '(0 1 #x80000000 #x7f800000 #xff800000 #x7f800001 #xffc00001))
+      (page-set-u32 page 5 bits)
+      (rove:ok (= bits (sql-float-bits (heap-read-float4 page 5) :float4)
+                  (sql-float-bits (heap-read-float4 view 4) :float4))))))
+
 (rove:deftest numeric-assignment-and-statistics
     (let* ((ast (first (parse-statements "CREATE TABLE n (v numeric(5,2))")))
            (definition (first (getf ast :columns)))

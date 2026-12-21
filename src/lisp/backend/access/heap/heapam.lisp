@@ -798,9 +798,11 @@ scan predicates can request ordinary deformation and TOAST handling."
     (if (logbitp 15 value) (- value #x10000) value)))
 
 (defun heap-read-float4 (bytes offset)
+  (return-x86-page-word heap-read-float4 bytes offset 4 sb-sys:sap-ref-single)
   (sql-float-from-bits (page-u32 bytes offset) :float4))
 
 (defun heap-read-float8 (bytes offset)
+  (return-x86-page-word heap-read-float8 bytes offset 8 sb-sys:sap-ref-double)
   (sql-float-from-bits (page-u64 bytes offset) :float8))
 
 (defun heap-read-timetz (bytes offset)

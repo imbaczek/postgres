@@ -2,6 +2,50 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 direct heap float loads
+
+PostgreSQL's `DatumGetFloat8` reinterprets the stored bits. On x86-64
+the heap readers use the existing bounded pinned load to fetch either
+float width directly. Other architectures and displaced vectors retain
+the word decoder. This avoids boxing the unsigned 64-bit intermediate.
+The float8 mixed-row allocation profile went from 270/611 samples in
+unsigned bignum allocation to zero of 373.
+
+Local archive `pg-float-heap.AWiPxI` uses separate servers built from the
+parent and revised sources because the readers are inlined. The harness verifies their
+working directories and alternates both around one C sample. Each batch
+runs 16 queries on 8,192 nullable rows and checks results against C.
+Medians of CPU/C and paired percent changes are calculated separately.
+
+| Query | Median CPU/C before → after | Paired CPU | Allocation | Within 3× |
+|---|---|---|---|---|
+| Mixed float8 MIN/MAX, COUNT(column) | 3.14 → 2.99 | −8.74% | −44.93% | 3 → 4/8 |
+| Float4 MIN/MAX, COUNT(column) | 2.92 → 2.30 | −18.18% | −0.04% | 9 → 13/16 |
+| Float8 MIN/MAX, COUNT(column) | 2.73 → 2.78 | −5.05% | −54.91% | 12 → 11/16 |
+| Float4 and float8 SUM, COUNT(*) | 5.88 → 5.53 | −7.16% | −25.70% | 0 → 0/16 |
+
+On the separate floating table CPU improved in 35/48 pairs, median
+elapsed fell 9.13% and passes rose 21 → 24 at 3×, staying at two at 2×.
+The two-column SUM still decodes full rows. Fixed row decoding accounted
+for 85.6% of allocation samples. Mixed rows across all four types moved
+26 → 25/32 at 3× and 7 → 10 at 2×. Fresh mixed servers passed 23/32
+at 3× and two at 2×, with float8 at 2.98×. All 32 fresh RSS growth
+pairs passed 2×. Maximum growth was 3,872/4,376 KiB and absolute peaks
+were 164,256/18,768 KiB (Lisp/C).
+
+Timed integer controls retained six plan shapes and moved 25 → 29/36
+at 3×. Varying-scale controls moved 22 → 23/24 (−4.81% CPU) and
+42 → 41/48 (+9.09% CPU). Neither exercises the changed floating loads.
+Across these five paired groups, 3× CPU passes rose 136 → 142/188
+and 2× fell 24 → 22. All 188 RSS growth pairs passed 2× in both arms.
+
+Independent P01–P05 controls passed 82/83 CPU medians and 242/249
+pairs at 3× (133 at 2×). The fresh int4 full join median was 3.007×. A separate
+12-pair check passed 3× in both builds, moving from 2.195× to 2.269×
+with +1.87% paired CPU. All 249 RSS growth pairs passed 2×. Maximum
+growth was 11,832/17,256 KiB and absolute peaks were 171,852/31,524
+KiB (Lisp/C). These supplemental results leave Suite v1 unchanged.
+
 ## P02 inline field traversal
 
 The aggregate reader now gives SBCL the same simple octet page and

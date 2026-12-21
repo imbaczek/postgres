@@ -118,7 +118,11 @@ The timed scan still came close to the limit at 2.998× worst.
   [Inline field traversal](BENCHMARKING-diagnostics.md#p02-inline-field-traversal)
   improved 24/24 mixed non-integer CPU comparisons. Fresh medians
   passed 3× but six pairs missed. Float8 reached 3.06× paired and
-  2.93× fresh. Check temporary bignums from reading float8 bits. Warm compiled files after formatting before
+  2.93× fresh. [Direct float loads](BENCHMARKING-diagnostics.md#p02-direct-heap-float-loads)
+  cut mixed float8 allocation 45% and reached 2.99× paired. Extend
+  scalar reduction to aggregates over different columns. SUM(float4)
+  with SUM(float8) and COUNT(*) still took 5.53× C and missed 16/16
+  CPU pairs. Preserve input order, NULLs and aggregate overflow checks. Warm compiled files after formatting before
   starting independent RSS measurements.
   Track missing UUID MIN/MAX support separately from UUID COUNT.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
