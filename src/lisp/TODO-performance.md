@@ -1011,8 +1011,11 @@ reproduce and compare results.
    [Primary-key setup](BENCHMARKING-writes.md#p08-primary-key-setup)
    missed 15/15 shuffled CPU pairs at 3× across five key types.
    Sorted controls passed 12/12 at 2×. WAL advanced 13.0–18.5× as
-   much as C on shuffled loads. Use the fixed 27-pair setup diagnostic
-   to test compact leaf records alongside replay and publication checks.
+   much as C on shuffled loads. [Compact leaf screening](BENCHMARKING-writes.md#compact-leaf-record-screening)
+   saved 55.7% of shadow page-record bytes but only 10–17 ms of shadow
+   stream CPU against gaps of 245–554 ms. Defer durable emission.
+   Test repeated leaf work during shuffled INSERT with the fixed
+   27-pair setup diagnostic.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
    [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about

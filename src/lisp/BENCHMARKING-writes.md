@@ -56,6 +56,37 @@ CPU pairs at 3×. All 54 growth pairs passed 3×. The 19 frozen point
 jobs separately passed 113/114 CPU pairs at 3× and all RSS pairs at
 2×. One pipelined varchar hit missed. The full Suite v1 score is unchanged.
 
+### Compact leaf record screening
+
+Archive `pg-leafpack.XOL8g1` tested revision `cd54292222d` on RAM.
+After the real append, two extra streams alternated order per record.
+One sealed and wrote full transaction page-image records. The other retained full
+images every fourth transaction batch containing leaves and tried leaf
+redo against completed full batches in between. Timings cover encoding,
+checksums and buffered writes. They exclude WAL sync, segment handling,
+publication and replay. Both streams used warm pages and shared GC.
+Their virtual record positions cannot serve as a recovery log.
+
+Each row gives median stream sizes and the median paired CPU saving
+over three shuffled loads. The last column uses the earlier independent
+setup medians (Lisp CPU minus three times C CPU).
+
+| Key | Full MB | Compact MB | Saved ms | Gap ms |
+|---|---:|---:|---:|---:|
+| int4 | 598.3 | 253.8 | 14.8 | 554 |
+| int8 | 520.2 | 213.1 | 17.1 | 553 |
+| UUID | 476.1 | 191.6 | 16.7 | 391 |
+| varchar | 533.8 | 251.2 | 10.6 | 245 |
+| text | 662.2 | 321.8 | 10.1 | 300 |
+
+Across 15 loads, bytes fell 55.7%. The time saved corresponds to
+0.6–1.2% of prior setup CPU. The four sorted controls encoded no
+deltas and cost an extra 1.0–1.8 ms. A separate nine-load check
+reconstructed all 216,086 encoded pages byte for byte using the real
+full WAL for anchors. Early probes counted unrelated batches or
+included maintenance records and were discarded. Only `timed.jsonl`
+and `verify.jsonl` contribute here. Keep durable emission unchanged.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
