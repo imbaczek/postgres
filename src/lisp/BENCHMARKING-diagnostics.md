@@ -1308,6 +1308,60 @@ shutdown passed. These diagnostics are separate from Suite v1.
 Local archive `../pg-ha-artifacts/pg-int-qual.qXLo6r` includes the
 drivers, patches, observations and test logs.
 
+### Separating publication CPU from vacuum page work
+
+At `a62fc085b5d`, a prototype moved the post-compaction freeze
+into the tuple-copy loop of the first heap pass. Alternate parent, prototype,
+prototype, parent three times per case on one server per group for
+bulk and holdout. The prototype won 21/36 cleanup pairs (−4.99%
+median paired CPU, −3.39% subtracting GC, +0.08% allocation).
+Bulk int8 and heap varchar rose 7.06% and 2.04%. Combined DELETE and
+VACUUM CPU fell only 2.03%. Discarded the prototype.
+
+On fresh parent and C servers, repeat all four `--deletion-cost`
+groups with process CPU counters inside locked heap vacuum. Subtract
+nested calls so [maintenance publication](backend/storage/wal-transaction-publication.lisp)
+includes page append, flush and application even when invoked by
+index cleanup or slot reuse. Heap covers locked work outside index
+cleanup, slot reuse and publication. The counters cover a median 97.95% of statement
+CPU. Keep the remaining CPU in the statement total. GC stays charged
+to the stage where it ran.
+
+The table gives medians across the 96 post-delete VACUUM pairs.
+Every ratio uses the paired C statement's entire CPU as denominator.
+The last column subtracts publication CPU from Lisp statement CPU
+within each pair to show how much work remains elsewhere. All runs
+retained normal durability. Independent medians need not add up.
+
+| Case | CPU / C | Heap / C | Publication share | CPU outside publication / C |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 4.756 | 1.234 | 45.6% | 2.558 |
+| Bulk int8 | 5.139 | 1.188 | 51.3% | 2.551 |
+| Bulk heap varchar | 6.838 | 3.010 | 53.6% | 3.174 |
+| Shuffled int4 | 3.832 | 1.043 | 38.5% | 2.355 |
+| Shuffled int8 | 4.273 | 1.002 | 41.3% | 2.579 |
+| Indexed varchar | 13.470 | 2.608 | 67.3% | 4.280 |
+| Single int4 | 4.321 | 1.278 | 36.5% | 2.749 |
+| Single shuffled int8 | 4.328 | 1.178 | 37.0% | 2.784 |
+| Single heap varchar | 6.702 | 2.767 | 40.1% | 3.734 |
+
+Slot reuse alone accounted for 7.4–12.7% of indexed CPU across
+case medians. Subtracting that cost left all nine medians above 3×.
+Page append accounted for 64.7% of allocation but only 24.7% of
+CPU across pairs. Subtracting append alone left eight medians above
+3×. Even subtracting all publication left all three varchar medians
+above 3×. Indexed varchar hit GC in all six samples and still used
+9.681× C after subtracting measured GC from the full statement.
+
+The instrumented parent passed 2/96 CPU pairs at 3× and all 96 RSS
+growth pairs at 2×. Absolute peaks for Lisp / C were 282,792 /
+145,012 KiB and maximum growth was 122,652 / 130,512 KiB. These
+measurements guide investigation and leave Suite v1 unchanged.
+Local archive `../pg-ha-artifacts/pg-freeze-pass.Zjh82z` contains
+the discarded prototype, paired drivers, reports, and raw records.
+Run `python3 floors.py` and `python3 costs.py` there to reproduce
+the CPU breakdown.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing

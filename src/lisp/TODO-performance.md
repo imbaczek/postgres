@@ -43,6 +43,12 @@ DELETE CPU fell another 24.01% and 3× passes rose from 2 to 45 of 96
 in a fresh comparison. Bulk and shuffled integer medians met 3×.
 Separate inserts and varchar still missed, and post-delete VACUUM
 remained near 5× C. Combined CPU fell 10.99%.
+The [exclusive CPU profile](BENCHMARKING-diagnostics.md#separating-publication-cpu-from-vacuum-page-work)
+puts slot reuse at 7–13% of indexed cleanup after accounting for
+publication separately. Even excluding all publication CPU leaves
+every varchar median above 3×. Trace the movement of wide tuples
+from the initial heap read through staging and publication before
+changing another compaction loop.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
