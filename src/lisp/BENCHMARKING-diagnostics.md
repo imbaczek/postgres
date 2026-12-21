@@ -2,6 +2,62 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 timing inside scalar scans
+
+At `b68571df6cf`, timed ungrouped integer aggregates used a general
+iterator for each visible tuple. The [page reducer](backend/executor/exec_cursor.lisp)
+now follows [ExecProcNodeInstr](../backend/executor/instrument.c).
+It stops the scan clock for each aggregate transition and restarts it
+for the next pull. Startup includes the first pull, even on an empty
+scan. Total time includes EOF. Instrumented filters retain the iterator
+to count rows before rejection. Tests check NULLs, a nonlocal exit,
+resource totals and the exact clock sequence.
+
+The first version saved 17.80% timed CPU but allocated 11.16% more.
+The page walker now follows the sequential scan threshold for clean
+pages, retaining private storage for replacements and allocating dirty
+spill scratch on demand for small scans. Checking timing mode inside
+the loop slowed plain scans by 3.65% and 3.79% in two comparisons.
+Choosing the loop per page removed the repeatable slowdown.
+
+On CPU 6 each of 16 triples per mode alternated the original and revised
+functions around a shared C sample. Each batch executed COUNT(*) and
+SUM over 2,048 rows 96 times. All 64 CPU pairs passed 3× on both sides.
+Allocation fell in every pair. Changes are paired medians including GC.
+
+| Mode | CPU change | Allocation change | CPU / C before → after | Pairs ≤2× |
+|---|---:|---:|---:|---:|
+| Plain | −0.99% | −31.67% | 2.12 → 2.10 | 2 → 3 |
+| Rows | −0.64% | −24.15% | 1.84 → 1.80 | 15 → 15 |
+| Counters | −0.11% | −18.40% | 1.70 → 1.69 | 15 → 16 |
+| Timing | −19.99% | −8.77% | 2.35 → 1.88 | 0 → 14 |
+
+Timed scans also saved 14.51% elapsed time. GC CPU rose from 3.31 to
+6.41 ms in that mode. Across 24 longer plain pairs on CPU 12 with 384
+executions per batch, allocation fell 32.37% and CPU changed −0.83%.
+GC CPU was zero versus 27.33 ms. Both passed 24/24 at 3×.
+
+On CPU 8, six triples each over 8,192 nullable int2, int4 and int8
+values compared COUNT(*) with SUM and MIN/MAX with COUNT(column).
+All 36 timed batches used less CPU (median −22.44%) and 34 allocated
+less (median −9.44%). CPU passes rose from 9 to 29/36. All 18 SUM
+batches passed 3×. Extrema medians reached 2.84×, 2.99× and 3.04×,
+respectively. Plans and native counters matched the parent. Query
+results and scan row counts matched C.
+
+The fresh CPU 11 comparison passed 90/90 CPU pairs at 3× and 36 at
+2×. Timed scan median CPU fell from 2.74× to 1.99× across runs.
+Median Lisp batch CPU fell from 5.00 to 4.09 ms while C rose from
+1.90 to 2.17 ms. Counters-only scan CPU rose from 2.91 to 3.33 ms,
+without a corresponding paired slowdown. All 90 RSS deltas met 2×.
+Median ready, maximum peak and maximum growth in KiB were
+160,184 / 162,992 / 2,796 for Lisp and 14,400 / 29,816 / 15,548 for C.
+The 45 P05 join controls passed 3× CPU and 2× RSS growth.
+
+Archive `pg-timed-reduce.rDGb9D` includes the intermediate comparisons
+and the excluded fresh run that overlapped editing. These supplemental
+checks leave Suite v1 unchanged.
+
 ## P02 JSON plan rendering
 
 At `f9ffa48db50`, profiles showed temporary strings and float formatting

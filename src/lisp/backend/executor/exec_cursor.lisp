@@ -161,17 +161,19 @@ Sum the row counts supplied by MAP-PAGE."
          (my-xid (and *backend* (backend-xid *backend*)))
          (committed-xid-cache (list nil))
          (handle (make-buf-page-handle))
-         (scratch (make-page))
+         ;; As in a resumable scan, admit small clean misses. Private
+         ;; replacements and spilled dirty pages still need reusable storage.
+         (scratch (or (make-sequential-scan-page nblocks)
+                      (if (current-relation-replacement relfilenode :main)
+                          (make-page)
+                          (make-buf-spill-read-cache :spill-only-p t))))
          (visible-count 0))
     (declare (dynamic-extent committed-xid-cache))
     (dotimes (block nblocks visible-count)
       (check-for-interrupts)
-      (unwind-protect
-           (let ((page (buf-acquire-read-page handle relfilenode block :main scratch)))
-             (when page
-               (incf visible-count
-                     (funcall map-page page my-xid committed-xid-cache))))
-        (buf-release-page handle)))))
+      (with-buf-read-page (page relfilenode block :main scratch handle)
+        (when page
+          (incf visible-count (funcall map-page page my-xid committed-xid-cache)))))))
 
 (defun map-visible-fixed-heap-key-batches (table snapshot keys consume map-page &optional float-p)
   "Visit a one-column fixed-width heap within the caller's relation and snapshot domain.
@@ -2531,6 +2533,14 @@ The dynamic binding follows nested pulls without allocating per row."
        (declare (dynamic-extent ,targets))
        (let ((*plan-resource-targets* ,targets)) ,@body))))
 
+(declaim (inline record-plan-pull-time))
+(defun record-plan-pull-time (metadata started first-p)
+  "Charge the first pull to startup even when it finds no rows."
+  (let ((elapsed (- (funcall *statement-observation-clock*) started)))
+    (incf (plan-node-metadata-actual-total-time-ticks metadata) elapsed)
+    (when first-p
+      (incf (plan-node-metadata-actual-startup-time-ticks metadata) elapsed))))
+
 (defun instrument-physical-plan-iterator (node input)
   "Count and time pulls from INPUT when execution instrumentation is enabled."
   (unless *query-plan-instrumentation-p*
@@ -2560,10 +2570,7 @@ The dynamic binding follows nested pulls without allocating per row."
              (declare (inline measure))
              (if started
                  (unwind-protect (measure)
-                   (let ((elapsed (- (funcall *statement-observation-clock*) started)))
-                     (incf (plan-node-metadata-actual-total-time-ticks metadata) elapsed)
-                     (when first-p
-                       (incf (plan-node-metadata-actual-startup-time-ticks metadata) elapsed))))
+                   (record-plan-pull-time metadata started first-p))
                  (measure)))))
        (lambda () (close-sql-iterator input))))))
 
@@ -5298,26 +5305,43 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                 matches))))))))
 
 (defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata)
-  "Accumulate a count marker or apply ordered transitions in physical tuple order."
+  "Apply ordered integer transitions in physical tuple order. Timed scans
+include page acquisition, skipped tuples and EOF, excluding each transition."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
-        (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors)))
-    (flet ((reduce-page (page my-xid cache)
-             (let ((accepted 0))
-               (declare (type fixnum accepted))
-               (do-visible-scalar-values (value page snapshot my-xid cache read-value fallback)
-                 (incf accepted)
-                 (when states
-                   (step-shared-column-states states kinds value)))
-               accepted)))
+        (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
+        (timed (and metadata (eq *query-plan-instrumentation-p* t)))
+        (started nil)
+        (first-p t))
+    (labels ((visit (page my-xid cache measure-p)
+               (let ((accepted 0))
+                 (declare (type fixnum accepted))
+                 (do-visible-scalar-values (value page snapshot my-xid cache read-value fallback)
+                   (incf accepted)
+                   (when measure-p
+                     (incf (plan-node-metadata-actual-row-count metadata))
+                     (record-plan-pull-time metadata (shiftf started nil) first-p)
+                     (setf first-p nil))
+                   (when states
+                     (step-shared-column-states states kinds value))
+                   (when measure-p (setf started (funcall *statement-observation-clock*))))
+                 accepted))
+             (reduce-page (page my-xid cache)
+               ;; Keep clock and metadata checks out of the untimed tuple loop.
+               (declare (inline visit))
+               (if timed (visit page my-xid cache t) (visit page my-xid cache nil))))
       (declare (dynamic-extent #'reduce-page))
       (unwind-protect
            (let ((usage (and metadata *statement-resource-usage*)))
              (when metadata (incf (plan-node-metadata-actual-loops metadata)))
-             (let ((count (if usage
-                              (with-plan-resource-target (metadata usage)
-                                (map-heap-scan-pages table #'reduce-page))
-                              (map-heap-scan-pages table #'reduce-page))))
-               (when metadata (incf (plan-node-metadata-actual-row-count metadata) count))
+             (when timed (setf started (funcall *statement-observation-clock*)))
+             (let ((count (unwind-protect
+                               (if usage
+                                   (with-plan-resource-target (metadata usage)
+                                     (map-heap-scan-pages table #'reduce-page))
+                                   (map-heap-scan-pages table #'reduce-page))
+                            (when started (record-plan-pull-time metadata started first-p)))))
+               (when (and metadata (not timed))
+                 (incf (plan-node-metadata-actual-row-count metadata) count))
                (if descriptors (aggregate-transition-results states descriptors) count)))
         (close-aggregate-transition-states states)))))
 
@@ -5326,9 +5350,8 @@ inner frequencies. Return NIL while the caller still needs individual rows."
 caller accepts a single COUNT(*) marker, including through identity views."
   (let* ((filtered (eq (first child) :filter))
          (scan (if filtered (third child) child))
-         ;; Timed scans need per-pull clocks. A filter also needs the number
-         ;; of rows before rejection, which the page reducer does not return.
-         (metadata (and (eq *query-plan-instrumentation-p* :rows) (not filtered)
+         ;; Instrumented filters need the row count before rejection.
+         (metadata (and *query-plan-instrumentation-p* (not filtered)
                         *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
     (when (and (or filtered descriptors) (eq (first scan) :seq-scan)
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)

@@ -104,7 +104,11 @@ The timed scan still came close to the limit at 2.998× worst.
   [Direct JSON plan rendering](BENCHMARKING-diagnostics.md#p02-json-plan-rendering)
   saved 9.43% CPU and 23.44% allocation on timed point reads. All
   48 fresh P02 CPU pairs passed 3×, eight passed 2×. Timed scans
-  remain at 2.74×. Check per-row timing and visibility costs together.
+  reached 2.74× before [timing inside scalar scans](BENCHMARKING-diagnostics.md#p02-timing-inside-scalar-scans)
+  reduced paired CPU by 19.99% and reached 1.99× in fresh comparisons.
+  All 90 single-session CPU pairs passed 3×. The nullable MIN/MAX
+  and COUNT(column) holdouts still missed seven pairs, with bigint
+  at 3.04× median. Check transition costs across all integer widths.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

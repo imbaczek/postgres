@@ -1628,7 +1628,22 @@
                        (*statement-resource-usage* (make-statement-resource-usage)))
                   (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
                   ;; TIMING ON must still measure every pull, including EOF.
-                  (rove:ng (make-scalar-heap-reduction scan relations descriptors))
+                  (let ((before ticks)
+                        (iterator (make-scalar-heap-reduction scan relations descriptors)))
+                    (unwind-protect
+                         (progn
+                           (rove:ok (equalp #(4 19 3) (sql-iterator-next iterator)))
+                           (rove:ng (nth-value 1 (sql-iterator-next iterator)))
+                           (rove:ok (= 10 (- ticks before)))
+                           (rove:ok (= 1 (plan-node-metadata-actual-loops metadata)))
+                           (rove:ok (= 4 (plan-node-metadata-actual-row-count metadata)))
+                           (rove:ok (= 1 (plan-node-metadata-actual-startup-time-ticks metadata)))
+                           (rove:ok (= 5 (plan-node-metadata-actual-total-time-ticks metadata)))
+                           (rove:ok (equalp *statement-resource-usage* (plan-node-metadata-resources metadata))))
+                      (close-sql-iterator iterator)))
+                  (setf metadata (make-plan-node-metadata)
+                        (gethash scan (query-plan-metadata *cte-active-plan*)) metadata
+                        *statement-resource-usage* (make-statement-resource-usage))
                   (let ((*query-plan-instrumentation-p* :rows))
                     (let ((filtered (list :filter '(:binop ">" (:col 2 :type :int4) (:const 0 :type :int4)) scan)))
                       (rove:ng (make-scalar-heap-reduction filtered relations descriptors))
@@ -1677,6 +1692,37 @@
                         (close-sql-iterator iterator))))))
            (discard-transaction-replacements *backend*))))
      :resident-limit 1))
+
+(rove:deftest timed-scalar-scan-charges-empty-and-interrupted-pulls
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
+              (table (make-pg-class :oid 7301 :relfilenode 7301 :columns columns))
+              (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+              (metadata (make-plan-node-metadata))
+              (*query-plan-instrumentation-p* t)
+              (ticks 0)
+              (*statement-observation-clock* (lambda () (incf ticks)))
+              (page (page-init)))
+         (flet ((stop-reading (&rest args)
+                  (declare (ignore args))
+                  (throw 'stop :interrupted)))
+           (unwind-protect
+                (progn
+                  (transaction-replace-relation 7301)
+                  (buf-write 7301 0 page)
+                  (rove:ok (zerop (reduce-scalar-heap table snapshot #'stop-reading nil nil metadata)))
+                  (rove:ok (= 1 (plan-node-metadata-actual-startup-time-ticks metadata)))
+                  (page-add-item page (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 0))
+                  (buf-write 7301 0 page)
+                  (rove:ok (eq :interrupted
+                               (catch 'stop (reduce-scalar-heap table snapshot #'stop-reading nil nil metadata))))
+                  (rove:ok (= 4 ticks))
+                  (rove:ok (= 2 (plan-node-metadata-actual-loops metadata)))
+                  (rove:ok (= 2 (plan-node-metadata-actual-startup-time-ticks metadata)))
+                  (rove:ok (= 2 (plan-node-metadata-actual-total-time-ticks metadata)))
+                  (rove:ok (zerop (plan-node-metadata-actual-row-count metadata))))
+             (discard-transaction-replacements *backend*)))))))
 
 (rove:deftest scalar-aggregate-interrupt-ownership
     (dolist (scan-polls-p '(nil t))
