@@ -75,6 +75,40 @@ up 0.61% and allocation up 0.15%. Discarded before testing reload
 or shutdown. Local archive `../pg-ha-artifacts/pg-affinity.dMVtm1`
 contains both drivers, raw measurements and analysis.
 
+### Isolating shared page reads
+
+On `e25c86ba90f`, alternate original, probe, probe, original three
+times for each of the five key types and both outcomes. Use the same
+four-core placement in each disposable server. Warm the probe before
+timing and verify prepared index use after restoring the original.
+Each row compares 60 paired observations within its own experiment.
+
+| Probe | CPU wins | Median paired CPU | Elapsed | Allocation | Peak / growth KiB across both modes |
+|---|---:|---:|---:|---:|---:|
+| Poll numeric mutex owner during spin | 12 | +3.56% | +4.41% | +0.05% | 197,332 / 36,972 |
+| Reuse clean main-fork pages | 51 | −7.27% | −5.77% | +0.15% | 231,428 / 71,176 |
+| Reuse only B-tree leaves | 46 | −3.63% | −3.85% | +0.13% | 220,156 / 59,908 |
+
+The shared read probe used a 2,048-slot direct-mapped cache of
+private copies, replacing stale entries after token or storage
+generation changes. An earlier version left stale slots occupied.
+Separate counters found zero hits on both text batches in that
+version. Exclude it from the table. The corrected probe logged
+occupied and current slot counts after each timed batch, reaching
+1,783 occupied slots. The leaf probe used 1,024
+slots under the existing branch validity check.
+
+For successful lookups, median CPU fell 11.00% across heap and index
+pages versus 1.06% for leaves alone. For misses the reductions were
+5.02% and 7.97%. Different capacities and separate runs prevent
+isolating the heap contribution. These read-only probes share high-water marks
+between modes and omit initial fill from timed allocation. They
+cannot establish safe publication or eviction during writes. Pursue
+shared reads across heap and index pages within the clean buffer
+budget. PostgreSQL's [PinBuffer](../backend/storage/buffer/bufmgr.c)
+uses per-buffer atomic state and private reference counts. Local
+archive `../pg-ha-artifacts/pg-read-locks.9CavTh` retains all runs.
+
 ## P08 prepared reader validation
 
 On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)
