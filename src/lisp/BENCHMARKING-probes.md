@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 declared width and TOAST
+
+At `4dc64a5c957`, identical 127-byte ASCII keys cost more to look up in
+`text` than in `varchar(127)` on pg-lisp. Changing only the varchar column
+declaration to `varchar(1024)` also gives that table TOAST storage. The
+prepared parameter stays varchar and the keys, integer payloads and wire
+messages stay the same for the varchar trials.
+
+Each row below compares text to varchar **within one engine**, using the
+median of paired ratios and the median allocation difference per read.
+A ratio above one means text took longer. These diagnostics leave Suite v1
+unchanged.
+
+| Varchar limit | Engine | Text used more CPU | CPU ratio | Elapsed ratio | Extra bytes/read |
+|---|---|---|---|---|---|
+| 127 | pg-lisp | 60/64 | 1.070 | 1.035 | 433 |
+| 127 | C | 32/64 | 1.001 | 1.004 | unmeasured |
+| 1024 | pg-lisp | 35/64 | 1.002 | 1.002 | 0 |
+| 1024 | C | 29/64 | 0.997 | 1.000 | unmeasured |
+
+Each engine used a single connection to both 50,000-row tables. Two fresh
+server starts reversed creation order. Each included hits and misses at
+depths 1 and 32, server on CPU 6, client on 6 or 14, four alternating
+rounds after warmup and 3,000 reads per batch. The harness checked rows,
+completion and prepared index plans. Both tables contribute to the same
+server high-water mark, so this cannot isolate per-type RSS.
+
+The allocation profiles show extra work even for a query returning only
+an integer. In pg-lisp, `parameter-scan-reader-nodes` includes the TOAST
+heap and index. Before probing, `query-plan-index-relfilenodes` checks
+the TOAST index size and the executor takes a second B-tree read lease.
+The profiles include reader registration, lease management and block
+counts. Sampling cannot assign the entire difference to one function.
+
+C PostgreSQL opens TOAST storage when fetching an external value in
+`toast_fetch_datum` in `src/backend/access/common/detoast.c`. Investigate
+whether pg-lisp can prove a projection needs no external data before
+acquiring leases. Preserve ordered acquisition for paths that may fetch
+external values, including fallback decoding, and retain missing-index
+checks and catalog revalidation.
+
+The diagnostic archive is `pg-ha-artifacts/pg-key-width.dTrw6I`.
+Use `python3 summary.py paired.jsonl wider.jsonl` there to reproduce the
+table. In `wider.jsonl`, the varchar label records the original fixture name.
+See `wider.py` for the DDL substitution.
+
 ## P08 four-client reference
 
 Run the [four-session comparison](t/point-concurrency-reference.py) from
