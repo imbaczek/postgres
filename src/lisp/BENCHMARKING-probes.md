@@ -109,6 +109,73 @@ budget. PostgreSQL's [PinBuffer](../backend/storage/buffer/bufmgr.c)
 uses per-buffer atomic state and private reference counts. Local
 archive `../pg-ha-artifacts/pg-read-locks.9CavTh` retains all runs.
 
+### Sharing resident clean pages
+
+Compare against `ef3b7f8268f`. On concurrent repeat reads,
+[SMGR](backend/storage/smgr.lisp) can publish an existing cache
+entry in a 2,048-slot directory. The directory adds about 16 KiB
+of pointers on demand. Page bytes count against the existing cache.
+The [buffer manager](backend/storage/bufmgr.lisp) checks the clean
+WAL token across lookup. A reader taking an entry before removal
+can finish with its immutable vector. Eviction unlinks the entry
+and forgoes recycling that vector. A writable read must obtain
+its own storage. Heap visibility still runs for every lookup.
+
+Run the four-client reference with both server startup orders,
+reversing type order for the second block. Each block contributes
+50 comparisons against parent and C. Before the final publication
+barrier and capacity check, the prototype won 66/100 with CPU down
+7.97%, though UUID rose 5.65%. Switching shared lookup on and off
+within that build won 51/60 with CPU down 8.86% and elapsed down
+8.42%. The mixed P01 control lost one 3× pair despite median CPU
+falling 8.72%. Keep this preliminary run separate from the final build.
+
+The one-core four-session control covers UUID, int8 and text.
+The single-session controls cover all five types. Single-session
+int8 CPU rose 4.07% at depth 32 and 15.33% at depth one. At depth
+one, overall elapsed time rose 4.83%. Single-session dispatch
+disables the new lookup. These controls measure whole builds.
+
+| Final build | Paired CPU | Median CPU / C before → after | CPU ≤3× | CPU ≤2× | Growth ≤2× after |
+|---|---:|---:|---:|---:|---:|
+| Four cores | −7.22% | 4.630 → 4.347 | 1 → 1 | 0 → 0 | 100/100 |
+| One core | −4.35% | 2.175 → 2.115 | 30 → 30 | 3 → 9 | 30/30 |
+| One session, depth 32 | −3.80% | 2.539 → 2.393 | 58 → 59 | 3 → 3 | 60/60 |
+| One session, depth 1 | −4.28% | 2.194 → 2.156 | 20 → 20 | 5 → 6 | 20/20 |
+| P01 concurrent controls | +0.69% | 1.483 → 1.401 | 9 → 9 | 7 → 7 | 9/9 |
+
+| Peak / growth KiB | Parent | Final | C |
+|---|---:|---:|---:|
+| Four cores | 195,724 / 35,848 | 196,256 / 35,752 | 48,808 / 34,500 |
+| One core | 194,488 / 34,540 | 195,248 / 34,632 | 48,832 / 34,380 |
+| One session, both depths | 195,520 / 35,420 | 195,544 / 35,444 | 48,824 / 34,376 |
+| P01 concurrent controls | 161,084 / 488 | 161,056 / 488 | 19,412 / 5,104 |
+
+Four cores won 61/100 comparisons, with elapsed down 5.83% and
+median allocation 1,901 → 1,900 bytes per read. At 3× an int4
+miss lost its pass and an int8 miss gained one. All ten phase
+medians still exceed 3×. CPU fell 15.30% on int8 and 21.88% on
+text, but rose 6.69% on UUID, 6.17% on int4 and 5.24% on varchar.
+Within each final server, alternate disabled, enabled, enabled,
+disabled three times per outcome. Shared lookup won 52/60 with
+median CPU down 9.09%, elapsed down 7.55% and allocation flat.
+The three slower types above saved 6.69%, 9.86% and 6.71%
+respectively in this comparison. Keep the whole-build differences
+open for qualification. Suite v1 was unchanged.
+
+The [retirement test](t/rove/wal-dirty-page-tests.lisp) holds an
+immutable vector through eviction and replacement. In a separate
+two-session check, a reader verified visibility through ten commits
+and ten rollbacks while a saved heap image remained unchanged.
+After rollback, two dirty pages prevented reuse until the next
+commit. Physical replay, WAL crash recovery, reload and shutdown
+passed. The VACUUM concurrency test intermittently timed out
+waiting for its page-retry hook. In three trials on different
+CPU pairs the parent passed once and the candidate twice.
+These trials only establish that both builds can time out. Local archive
+`../pg-ha-artifacts/pg-clean-index.AbbV7H` includes the patches,
+drivers, measurements and failure logs.
+
 ## P08 prepared reader validation
 
 On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)

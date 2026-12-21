@@ -253,7 +253,8 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
   (sb-thread:with-mutex (*smgr-lock*)
     (multiple-value-bind (page cached clean-key)
         (smgr-read-clean-page-locked relfilenode block fork *wal-storage-incarnation*
-                                     #'buf-verify-page *buf-borrow-lock* *buf-borrowed-pages* scratch)
+                                     #'buf-verify-page *buf-borrow-lock* *buf-borrowed-pages* scratch
+                                     (and *backend-mutex-spins* *wal-clean-read-token*))
       (when clean-key
         (setf (buf-page-handle-clean-key handle) clean-key
               (buf-page-handle-clean-generation handle) *smgr-page-generation*))
@@ -271,6 +272,32 @@ use the usual storage cache admission policy."
   page
   reference
   (spill-only-p nil :read-only t))
+
+(defun buf-shared-clean-hit (node block fork)
+  "Read immutable clean entries without nesting WAL, storage and borrow locks.
+The directory references only resident clean pages. Check the same clean WAL
+interval on both sides of lookup so a concurrent write forces a normal read."
+  (let ((token *wal-clean-read-token*)
+        (directory (sb-thread:barrier (:read) *smgr-shared-reads*)))
+    (when (and directory token (eq fork :main) (eq (car token) *wal-page-cache*)
+               (not *wal-page-batch*) (not (recovery-in-progress-p))
+               (not (smgr-deferred-relation-owner node fork)))
+      (let* ((key (smgr-clean-tag node fork block))
+             (entry (and (integerp key)
+                         (sb-thread:barrier (:read)
+                           (svref directory (smgr-shared-slot key))))))
+        (when (and entry (eql key (car entry))
+                   (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
+                   (eq *relation-streams* *smgr-clean-streams*)
+                   (equal *pgdata* *smgr-clean-pgdata*)
+                   (= *smgr-clean-limit-pages* (length *smgr-clean-slots*))
+                   (eq directory *smgr-shared-reads*)
+                   (eq token *wal-clean-read-token*)
+                   (not *wal-pending-page-publication*)
+                   (not *wal-pending-page-publication-tail*))
+          (wal-check-healthy)
+          (charge-statement-resource statement-resource-usage-clean-cache-hits)
+          (wal-check-read-page (cdr entry) node block))))))
 
 (defun buf-acquire-read-page (handle relfilenode block &optional (fork :main) scratch)
   "Fill an empty, already owned HANDLE and return the page for read-only use.
@@ -291,9 +318,12 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
          (cached-reference (when cache
                              (shiftf (buf-spill-read-cache-reference cache) nil)))
          (spill-reference nil)
-         (replacement (current-relation-replacement relfilenode fork)))
+         (replacement (current-relation-replacement relfilenode fork))
+         (shared (and *backend-mutex-spins* *wal-ready* (not replacement)
+                      (buf-shared-clean-hit relfilenode block fork))))
     (multiple-value-bind (page copy-p validated-p)
         (cond
+          (shared (values shared nil t))
           (replacement (replacement-read-page
                         replacement block
                         (and (typep scratch '(simple-array (unsigned-byte 8) (*)))

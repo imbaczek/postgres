@@ -253,6 +253,37 @@ Other forks and wider identifiers use full keys, disjoint from integers."
       (logior (ash node 32) (logxor block (ldb (byte 32 0) (* node #x1e3779b9))))
       (list node fork block)))
 
+(defvar *smgr-shared-reads* nil
+  "Direct index into the clean cache. Only SMGR writers change a slot.
+Published entries must remain immutable even after their removal, since
+a reader can still be using the vector without a registered borrow.")
+
+(declaim (inline smgr-shared-slot))
+
+(defconstant +smgr-shared-slots+ 2048)
+
+(defun smgr-shared-slot (key)
+  ;; SMGR-CLEAN-TAG already mixes the relation into the low block bits.
+  (logand key (1- +smgr-shared-slots+)))
+
+(defun smgr-published-entry-p (entry)
+  (and *smgr-shared-reads* (integerp (car entry))
+       (eq entry (svref *smgr-shared-reads* (smgr-shared-slot (car entry))))))
+
+(defun smgr-publish-clean-hit (slot key)
+  "Expose only validated repeat reads. Leave collisions to the locked path
+so an entry stays marked immutable for its whole remaining cache lifetime."
+  (when (integerp key)
+    (let ((index (smgr-shared-slot key)))
+      (unless *smgr-shared-reads*
+        (let ((directory (make-array +smgr-shared-slots+ :initial-element nil)))
+          (sb-thread:barrier (:write))
+          (setf *smgr-shared-reads* directory)))
+      (unless (svref *smgr-shared-reads* index)
+        (let ((entry (svref *smgr-clean-slots* slot)))
+          (sb-thread:barrier (:write))
+          (setf (svref *smgr-shared-reads* index) entry))))))
+
 (defun smgr-take-clean-page-locked (relfilenode block fork incarnation)
   "Detach an unborrowed clean vector for an owned read. Holding the storage
 lock across the borrow check and removal excludes both readers and eviction."
@@ -263,7 +294,8 @@ lock across the borrow check and removal excludes both readers and eviction."
     (let* ((key (smgr-clean-tag relfilenode fork block))
            (slot (gethash key *smgr-clean-pages*)))
       (declare (dynamic-extent key))
-      (when (and slot (not (buf-page-borrowed-p (cdr (aref *smgr-clean-slots* slot)))))
+      (when (and slot (not (smgr-published-entry-p (svref *smgr-clean-slots* slot)))
+                 (not (buf-page-borrowed-p (cdr (aref *smgr-clean-slots* slot)))))
         (let ((page (smgr-clean-hit-locked slot relfilenode block)))
           (smgr-remove-clean-page-locked key slot)
           page)))))
@@ -285,7 +317,8 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
   (let ((slots (make-array capacity :initial-element nil)))
     (sb-sys:without-interrupts
       (clrhash *smgr-clean-pages*)
-      (setf *smgr-clean-slots* slots
+      (setf *smgr-shared-reads* nil
+            *smgr-clean-slots* slots
             *smgr-clean-next-slot* 0))))
 
 ;; A live code reload may redefine page identity or validation. Drop
@@ -299,6 +332,8 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
 (defun smgr-remove-clean-page-locked (key &optional (slot (gethash key *smgr-clean-pages*)))
   (when slot
     (sb-sys:without-interrupts
+      (when (smgr-published-entry-p (svref *smgr-clean-slots* slot))
+        (setf (svref *smgr-shared-reads* (smgr-shared-slot key)) nil))
       (remhash key *smgr-clean-pages*)
       (setf (aref *smgr-clean-slots* slot) nil))))
 
@@ -404,7 +439,7 @@ root slot, usable only under this lock after checking WAL visibility."
                 (values level root root-slot)))))))))
 
 (defun smgr-read-clean-page-locked (relfilenode block fork incarnation
-                                    verify borrow-lock borrowed-pages &optional scratch)
+                                    verify borrow-lock borrowed-pages &optional scratch publish)
   "Return a validated page and whether it is cached. Caller holds *SMGR-LOCK*.
 On a miss, a supplied SCRATCH page belongs to the caller and is never cached.
 The third value is the page key only when the validated read used SCRATCH."
@@ -428,7 +463,9 @@ The third value is the page key only when the validated read used SCRATCH."
            (slot (gethash key *smgr-clean-pages*)))
       (when slot
         (return-from smgr-read-clean-page-locked
-          (values (smgr-clean-hit-locked slot relfilenode block) t)))
+          (let ((page (smgr-clean-hit-locked slot relfilenode block)))
+            (when publish (smgr-publish-clean-hit slot key))
+            (values page t))))
       (let* ((stream (smgr-read-stream-locked relfilenode fork))
              (victim (when (and stream (not scratch))
                        (smgr-clean-victim-locked borrow-lock borrowed-pages)))
@@ -436,9 +473,9 @@ The third value is the page key only when the validated read used SCRATCH."
              (spare (when (and stream (not scratch) (not old))
                       (or *smgr-clean-read-spare*
                           (setf *smgr-clean-read-spare* (make-page)))))
-             (buffer (or scratch (cdr old) spare)))
-        ;; The victim has no readers and cannot be borrowed while SMGR-LOCK
-        ;; is held. Remove its old mapping before the read can change its bytes.
+             (buffer (or scratch (and old (not (smgr-published-entry-p old)) (cdr old)) spare)))
+        ;; Only unpublished victims without borrows can supply a buffer.
+        ;; A shared reader may still hold a published vector after removal.
         (when old
           (smgr-remove-clean-page-locked (car old) victim))
         (let ((page (funcall verify (smgr-read-locked stream relfilenode block buffer)

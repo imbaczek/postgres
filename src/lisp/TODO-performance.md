@@ -28,8 +28,12 @@ medians met 3×.
   Adaptive waiting reduced four-core CPU in 50/50 pairs, from 7.491×
   to 4.822× C. [Branch reuse](BENCHMARKING-probes.md#p08-session-branch-reuse)
   then won 46/50 in a separate comparison (5.182 → 4.361× C).
-  All 50 still missed 3× CPU and met 2× RSS growth. Target
-  [prepared reader validation](BENCHMARKING-probes.md#p08-prepared-reader-validation).
+  All 50 still missed 3× CPU and met 2× RSS growth.
+  [Shared clean reads](BENCHMARKING-probes.md#sharing-resident-clean-pages)
+  won 61/100 pairs across both startup orders (4.630 → 4.347× C).
+  All ten medians still miss 3×. Watch UUID, int4 and varchar across
+  independent servers. [Prepared reader validation](BENCHMARKING-probes.md#p08-prepared-reader-validation)
+  remains expensive, but its reuse prototype slowed shallow reads.
   Isolating saved dependency checks saved 7.50% CPU in a read-only
   probe. Preserve checks before and after registration, including
   in-place DDL changes. Shortening the XID wrap gate alone saved only
