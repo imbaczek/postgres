@@ -975,6 +975,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Median ratios reached 1.748× and 1.903×. The P05.join subset passed
   43/45 CPU pairs at 3× and 45/45 RSS growth pairs at 2×. Watch the
   first residual and parameterized samples in the next qualification.
+- [x] [Project native lengths before hashing wide rows](BENCHMARKING-joins.md#projecting-lengths-before-the-hash-build).
+  All 15 low-memory spills disappeared across skewed and single-key
+  probes. CPU improved in 30/30 comparisons across both budgets.
+  All 45 P05.join control pairs passed 3× CPU and 2× RSS growth.
 - [x] Close the hash gaps in the [P05 paired diagnostics](BENCHMARKING-joins.md#p05-paired-hash-and-loop-diagnostics).
   [Resident fixed-width counts](BENCHMARKING-joins.md#resident-fixed-width-hash-counts)
   brought million-row probe CPU to 1.673× and 1.760×. All 27 hash

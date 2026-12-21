@@ -1386,7 +1386,9 @@ def verify_network_and_uuid_hash_equality(connection, reference):
                 for offset in range(0, len(keys), 300):
                     rows = []
                     for item, key in enumerate(keys[offset:offset + 300], offset):
-                        payload = wide_payload if item == 650 - start else "'x'"
+                        payload = wide_payload if item == 650 - start else "'月'"
+                        if item == 651 - start:
+                            payload = "NULL"
                         rows.append(f"({key}, {payload})")
                     peer.query(f"INSERT INTO {table} VALUES " + ", ".join(rows))
                 peer.query(f"ANALYZE {table}")
@@ -1394,6 +1396,14 @@ def verify_network_and_uuid_hash_equality(connection, reference):
             for peer in (connection, reference):
                 peer.query(f"SET work_mem = '{memory}'")
             assert connection.query(query) == reference.query(query), (kind, memory)
+            # The build may replace a non-key payload with one strict length.
+            # Exercise unmatched rows, real NULLs and incompatible length modes.
+            for args in ("sum(length(b.payload)), max(char_length(b.payload))",
+                         "sum(octet_length(b.payload))",
+                         "sum(length(b.payload)), sum(octet_length(b.payload))"):
+                lengths = (f"SELECT count(*), count(b.payload), {args} "
+                           "FROM address_probe p FULL JOIN address_build b ON p.k = b.k")
+                assert connection.query(lengths) == reference.query(lengths), (kind, memory, args)
             plan, _ = hash_join_metrics(connection, query)
             assert (plan["Native Hash Spill Batches"] > 0) == spilling, (kind, memory, plan)
         for peer in (connection, reference):

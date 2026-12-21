@@ -6643,6 +6643,46 @@ in a separate run. Only test and documentation changes followed the
 production snapshot. The evidence directory is
 `../pg-ha-artifacts/pg-window.JBRous`.
 
+## Projecting lengths before the hash build
+
+PostgreSQL requests a small inner target list in `create_hashjoin_plan`.
+For a plain aggregate over a hash join, pg-lisp can retain the native
+length of a build column in its slot. This preserves NULLs for COUNT
+and avoids carrying an external payload through the join. Computed keys,
+key overlap, conflicting modes and residuals keep the general path.
+
+The external payload cases in `t/hash-join-memory.py` build 96 rows with
+6,400-byte values. Compare separate builds against `aa2c0c9c25f` on CPU 11,
+alternating execution order. Each row gives median paired changes.
+
+| Probes | Budget | CPU wins | CPU | Allocation |
+| --- | --- | ---: | ---: | ---: |
+| 10k skew | 64 KiB | 6/6 | −56.5% | −53.9% |
+| 100k skew | 64 KiB | 6/6 | −52.0% | −86.6% |
+| 100k single key | 64 KiB | 3/3 | −61.9% | −98.7% |
+| 10k skew | 4 MiB | 6/6 | −14.6% | +0.02% |
+| 100k skew | 4 MiB | 6/6 | −17.3% | +0.27% |
+| 100k single key | 4 MiB | 3/3 | −38.9% | +4.0% |
+
+Counting calls to `spill-hash-join-inputs` during ordinary execution
+showed 15 spills falling to zero at 64 KiB. Neither build spilled at
+4 MiB. EXPLAIN ANALYZE uses the general instrumented executor.
+At 9.6 million matches the single-key allocation median at 64 KiB fell
+from 166.4 to 2.2 MB. Its 4 MiB median grew from 2.13 to 2.22 MB.
+
+An additional diagnostic in `guard.py` moved the uniform build keys
+outside the range of 10k probes. Eager `octet_length(text)` still scans
+unmatched strings. At 4 MiB CPU rose 1.6% with 2/6 wins. At 64 KiB
+CPU fell 24.2% with 6/6 wins.
+
+The skewed cases already passed against C. Fresh paired runs kept the
+same Lisp plans and passed 12/12 at 2× CPU and RSS growth. Maximum
+absolute peaks were 165,780 KiB Lisp and 29,852 KiB C. The 15 frozen
+P05.join controls passed 45/45 at 3× CPU, 35/45 at 2× CPU and 45/45
+at 2× RSS growth. Their absolute peaks were 164,224 and 28,196 KiB.
+The single-key comparison was Lisp only. See `compiled.py`, `pair.py`
+and `audit.py` in `../pg-ha-artifacts/pg-hash-external.uby7qX`.
+
 ## Other join paths
 
 Re-run the loop cases with

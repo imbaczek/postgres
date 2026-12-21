@@ -1475,6 +1475,39 @@
                 '(:func "length" ((:const "abc" :type :text))
                   :type :int4 :builtin-argument-types (:text))))))
 
+(rove:deftest hash-build-length-requires-an-independent-slot
+    (let* ((chars '(:kind :max :input (:func "length" ((:col 3 :type :text)) :type :int4 :builtin-argument-types (:text))))
+           (bytes '(:kind :sum :input (:func "octet_length" ((:col 3 :type :text)) :type :int4 :builtin-argument-types (:text)))))
+      (flet ((bind (key &rest descriptors)
+               (hash-aggregate-build-lengths
+                (list :hash-join (list :left-width 1 :right-width 2 :hash-keys (list #(0) (vector key) #(:text)))
+                      '(:seq-scan) '(:seq-scan)) descriptors)))
+        (rove:ok (bind 0 chars chars))
+        (rove:ng (bind 0 chars bytes))
+        (rove:ng (bind 1 chars))
+        (rove:ng (bind '(:col 2 :type :text) chars))
+        (rove:ok (eq :func (first (getf chars :input)))))))
+
+(cl-spec:defproperty hash-build-length-preserves-null-and-unicode
+    ((size (range integer 0 128)))
+  (:about hash-aggregate-build-lengths)
+  (:trials (:normal 24))
+  (let ((text (make-string size :initial-element #\月)))
+    (loop for left in '(nil t)
+          for column in '(3 2)
+          always
+          (multiple-value-bind (bound project)
+              (hash-aggregate-build-lengths
+               (list :hash-join (list :build-left-p left :left-width (if left 2 1) :right-width (if left 1 2)
+                                      :hash-keys '(#(0) #(0) #(:int4))) '(:seq-scan) '(:seq-scan))
+               (list (list :kind :max :input (list :func "length" (list (list :col column :type :text))
+                                                   :type :int4 :builtin-argument-types '(:text)))))
+            (and (= column (second (getf (first bound) :input)))
+                 (loop for v in (list text +null+) for expected in (list size +null+)
+                       for row = (vector 42 v)
+                       always (and (equalp (funcall project row) (vector 42 expected))
+                                   (eq v (aref row 1)))))))))
+
 (cl-spec:defproperty scalar-aggregate-readers-match-expression-evaluation
     ((a (range integer -50000 50000)) (b (range integer -50000 50000)))
   (:about bind-ungrouped-scalar-inputs aggregate-input-row)
@@ -1907,6 +1940,7 @@
     (unit-check-property 'scalar-transitions-preserve-slot-order)
   (unit-check-property 'scalar-aggregate-consumes-borrowed-rows)
   (unit-check-property 'scalar-aggregate-readers-match-expression-evaluation)
+  (unit-check-property 'hash-build-length-preserves-null-and-unicode)
   (rove:ok (equalp '((3 2 7 1 4))
                    (subquery-test-rows
                     "SELECT count(*), count(x), sum(x+1), min(x), max(x)

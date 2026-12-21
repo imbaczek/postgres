@@ -2930,7 +2930,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
                   (and (not (eq x +null+)) (not (eq y +null+))
                        (if reverse-p (funcall predicate y x) (funcall predicate x y))))))))))))
 
-(defun make-physical-hash-join-iterator (node relations &key consume-pair reuse-row-p count-only-p)
+(defun make-physical-hash-join-iterator (node relations &key consume-pair reuse-row-p count-only-p build-length-projector)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
          (qual (getf join :hash-residual (getf join :qual)))
@@ -2977,6 +2977,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
                (setf probe-key (make-hash-probe-key :slot (aref probe-slots 0))))
              (setf probe (make-hash-join-input probe-node relations (and key-only-p (aref probe-slots 0)) probe-key)
                    build (make-hash-join-input build-node relations (and key-only-p (aref build-slots 0))))
+             (when build-length-projector (make-mapping-sql-iterator build build-length-projector))
              (setf iterator
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
@@ -3526,15 +3527,20 @@ Stored routines still resolve their descriptor for every invocation."
                           (lookup-stored-routine-for-call expression signature)
                           (list value) collation nil expected-fields))))))))))))
 
-(defun prepare-aggregate-length-column-reader (expression)
-  "Bind the inline column and length mode before the aggregate consumes its rows."
+(defun native-length-column-input (expression)
   (when (eq (first expression) :func)
     (multiple-value-bind (mode argument) (native-length-input expression)
-      (when (and mode (eq (first argument) :col))
-        (let ((slot (1- (second argument))))
-          (ecase mode
-            (:octets (lambda (row) (native-length-inline-value (aref row slot) :octets)))
-            (:characters (lambda (row) (native-length-inline-value (aref row slot) :characters)))))))))
+      (when (and mode (eq (first argument) :col) (integerp (second argument)))
+        (values mode argument)))))
+
+(defun prepare-aggregate-length-column-reader (expression)
+  "Bind the inline column and length mode before the aggregate consumes its rows."
+  (multiple-value-bind (mode argument) (native-length-column-input expression)
+    (when mode
+      (let ((slot (1- (second argument))))
+        (ecase mode
+          (:octets (lambda (row) (native-length-inline-value (aref row slot) :octets)))
+          (:characters (lambda (row) (native-length-inline-value (aref row slot) :characters))))))))
 
 (defun prepare-aggregate-integer-expression-reader (expression)
   "Bind the checked scalar evaluator for a typed integer expression over a row."
@@ -3817,6 +3823,43 @@ COUNT(*) ignores its argument, even when every projected value is NULL."
       (advance-scalar-aggregate states index (svref states index)
                                 value (svref kinds index)))))
 
+(defun hash-aggregate-build-lengths (node descriptors)
+  "Bind native lengths on the build side before retaining or spilling rows.
+Like create_hashjoin_plan's small inner target list, keep only the needed
+value. Plain aggregate slots cannot represent expressions directly. Reuse
+the source position only for non-key columns with one length mode. A bare
+COUNT of that column still sees exactly the same NULLs."
+  (let* ((join (second node))
+         (left-p (getf join :build-left-p))
+         (start (if left-p 0 (getf join :left-width)))
+         (width (getf join (if left-p :left-width :right-width)))
+         (keys (nth (if left-p 0 1) (getf join :hash-keys)))
+         (lengths nil))
+    (unless (and (eq (first (if left-p (third node) (fourth node))) :seq-scan)
+                 (every #'integerp keys)) (return-from hash-aggregate-build-lengths nil))
+    (flet ((bind-input (descriptor)
+             (let ((input (getf descriptor :input)))
+               (if (not (eq (first input) :func))
+                   descriptor
+                   (multiple-value-bind (mode column) (native-length-column-input input)
+                     (unless (and mode
+                                  (<= 1 (- (second column) start) width))
+                       (return-from hash-aggregate-build-lengths nil))
+                     (let* ((slot (- (second column) start 1))
+                            (previous (assoc slot lengths)))
+                       (when (or (find slot keys) (and previous (not (eq mode (cdr previous)))))
+                         (return-from hash-aggregate-build-lengths nil))
+                       (unless previous (push (cons slot mode) lengths)))
+                     (let ((copy (copy-list descriptor))) (setf (getf copy :input) column) copy))))))
+      (let ((bound (mapcar #'bind-input descriptors))
+            (output (make-array width)))
+        (values bound
+                (lambda (row)
+                  (replace output row)
+                  (loop for (slot . mode) in lengths
+                        do (setf (svref output slot) (native-length-inline-value (aref row slot) mode)))
+                  (values output t nil)))))))
+
 (defun make-hash-pair-aggregate (child relations descriptors)
   "Like ExecBuildAggTrans, bind plain transition arguments to input slots.
 The hash join supplies borrowed rows in logical left-to-right order.
@@ -3830,34 +3873,39 @@ Keep the row-producing path for residuals, row context and EXPLAIN ANALYZE."
              (every (lambda (descriptor)
                       (or (member (getf descriptor :kind) '(:count :count-expr))
                           (and (member (getf descriptor :kind) '(:min :max :sum :avg))
-                               (eq (first (getf descriptor :input)) :col)
+                               (member (first (getf descriptor :input)) '(:col :func))
                                (member (expr-type (getf descriptor :input)) '(:int2 :int4 :int8)))))
                     descriptors))
-    (multiple-value-bind (slots required) (plain-aggregate-slots nil descriptors)
-      (when (and slots (<= required (+ (getf (second child) :left-width) (getf (second child) :right-width))))
-        (let* ((join (second child))
-               (width (getf join :left-width))
-               (kinds (map 'simple-vector (lambda (d) (getf d :kind)) descriptors))
-               (states nil) (done nil))
-          (flet ((consume (left right)
-                   (dotimes (i (length slots))
-                     (let* ((slot (svref slots i))
-                            (value (cond ((null slot) +null+)
-                                         ((< slot width) (aref left slot))
-                                         (t (aref right (- slot width))))))
-                       (advance-scalar-aggregate states i (svref states i) value (svref kinds i))))))
-            (let ((input (make-physical-hash-join-iterator child relations :consume-pair #'consume)))
-              (make-sql-iterator
-               (lambda ()
-                 (unless done
-                   (setf done t)
-                   (with-query-temp-files ()
-                                          (setf states (make-aggregate-transition-states descriptors))
-                                          (unwind-protect
-                                               (progn (sql-iterator-next input)
-                                                      (values (aggregate-transition-results states descriptors) t))
-                                            (close-aggregate-transition-states states)))))
-               (lambda () (close-sql-iterator input))))))))))
+    (multiple-value-bind (bound build-length-projector)
+        (if (some (lambda (d) (eq (first (getf d :input)) :func)) descriptors)
+            (hash-aggregate-build-lengths child descriptors)
+            descriptors)
+      (unless bound (return-from make-hash-pair-aggregate nil))
+      (multiple-value-bind (slots required) (plain-aggregate-slots nil bound)
+        (when (and slots (<= required (+ (getf (second child) :left-width) (getf (second child) :right-width))))
+          (let* ((join (second child))
+                 (width (getf join :left-width))
+                 (kinds (map 'simple-vector (lambda (d) (getf d :kind)) descriptors))
+                 (states nil) (done nil))
+            (flet ((consume (left right)
+                     (dotimes (i (length slots))
+                       (let* ((slot (svref slots i))
+                              (value (cond ((null slot) +null+)
+                                           ((< slot width) (aref left slot))
+                                           (t (aref right (- slot width))))))
+                         (advance-scalar-aggregate states i (svref states i) value (svref kinds i))))))
+              (let ((input (make-physical-hash-join-iterator child relations :consume-pair #'consume :build-length-projector build-length-projector)))
+                (make-sql-iterator
+                 (lambda ()
+                   (unless done
+                     (setf done t)
+                     (with-query-temp-files ()
+                                            (setf states (make-aggregate-transition-states descriptors))
+                                            (unwind-protect
+                                                 (progn (sql-iterator-next input)
+                                                        (values (aggregate-transition-results states descriptors) t))
+                                              (close-aggregate-transition-states states)))))
+                 (lambda () (close-sql-iterator input)))))))))))
 
 (defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p initial-states)
   "Consume the current row directly before pulling the next one.
