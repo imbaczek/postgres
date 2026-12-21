@@ -109,22 +109,27 @@ Summing into COST avoids constructing a plist for every queued owner."
      (wal-page-publication-pages owner) (wal-page-publication-contributors owner)
      (wal-page-publication-resets owner) bytes records)))
 
-(defun wal-add-pressure-footprint (target source)
-  (loop for (key value) on source by #'cddr do (incf (getf target key) value))
-  target)
+(defun wal-incoming-pressure-exceeded-p (ticket &optional projected-p)
+  "Keep temporary admission counts private to this limit check."
+  (let ((cost (make-list (* 2 (length *wal-publication-pressure-keys*)) :initial-element 0)))
+    (declare (dynamic-extent cost))
+    (wal-publication-pressure-exceeded-p
+     (wal-publication-pressure-footprint ticket projected-p cost))))
 
-(defun wal-publication-pressure-footprint (&optional incoming projected-p)
+(defun wal-publication-pressure-footprint (&optional incoming projected-p scratch)
   "Count queued tickets and live domain resources, plus an optional incoming ticket.
-Projection includes the expected owner and file resources for a new spool."
+Projection includes the expected owner and file resources for a new spool.
+SCRATCH is private zeroed storage for two cells per pressure key."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (let ((cost (loop for key in *wal-publication-pressure-keys* nconc (list key 0))))
+  (let ((cost (or scratch (make-list (* 2 (length *wal-publication-pressure-keys*)) :initial-element 0))))
+    (loop for key in *wal-publication-pressure-keys* for tail on cost by #'cddr
+          do (setf (car tail) key))
     (loop for owner = *wal-pending-page-publication* then (wal-page-publication-next owner)
           while owner do
             (setf cost (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner) cost)))
     (when incoming (setf cost (wal-pressure-ticket-footprint incoming cost)))
     (when *wal-temp-cleanup-domain*
-      (wal-add-pressure-footprint
-       cost (query-temp-cleanup-domain-resource-counts (wal-temp-cleanup-domain-under-lock))))
+      (setf cost (query-temp-cleanup-domain-resource-counts (wal-temp-cleanup-domain-under-lock) cost)))
     (when (and incoming projected-p)
       (incf (getf cost :cleanup-owners))
       (when (> (wal-pressure-ticket-spool-bytes incoming) *wal-transaction-spool-memory-bytes*)
@@ -144,8 +149,7 @@ before asynchronous acceptance."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (flet ((project ()
            (let ((ticket (wal-project-publication-pressure keys resets)))
-             (values ticket (wal-publication-pressure-exceeded-p
-                             (wal-publication-pressure-footprint ticket t))))))
+             (values ticket (wal-incoming-pressure-exceeded-p ticket t)))))
     (multiple-value-bind (ticket exceeded-p) (project)
       (if (and exceeded-p *wal-pending-page-publication*)
           (progn (wal-settle-page-publications-under-lock) (project))
@@ -168,4 +172,4 @@ a limit is exceeded, or preflight already required it."
              (let ((projected (wal-pressure-ticket-footprint projection)))
                (loop for (key value) on (wal-pressure-ticket-footprint actual) by #'cddr
                        thereis (> value (getf projected key 0)))))
-        (wal-publication-pressure-exceeded-p (wal-publication-pressure-footprint actual)))))
+        (wal-incoming-pressure-exceeded-p actual))))

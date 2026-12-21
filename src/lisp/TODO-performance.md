@@ -823,6 +823,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   setup and asynchronous transactions, batch missed all three pairs
   at 3.280× median. Serial and pipeline passed 6/6. Use
   `mixed-reference.py --async-commit` for both capture and reporting.
+  [Temporary resource counts](BENCHMARKING-diagnostics.md#p01-resource-counts-at-commit)
+  reduced asynchronous allocation in 24/24 sustained pairs by a median
+  7.69% with flat CPU. Default mixed reached 18/18 at 3×. Async pipeline
+  and batch each passed 1/3 at 3.010× and 3.277× median. Direct
+  B-tree insertion accounted for only 1.65 ms per asynchronous batch.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)

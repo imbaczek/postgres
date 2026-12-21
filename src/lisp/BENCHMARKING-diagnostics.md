@@ -1888,6 +1888,80 @@ commit status publication as in PostgreSQL's
 Local archive `pg-mixed-profile.ZuZbdt` contains the intervals, timers
 and drivers. These are supplemental measurements. Suite v1 is unchanged.
 
+## P01 resource counts at commit
+
+On `98b80c5a372`, instrument the [mixed batch](t/mixed-reference.py)
+on CPU 8. Load each table synchronously. Alternate on/off/off/on four
+times on one Lisp server, checking all 2,048 rows after each batch.
+The process CPU timers include children and probe overhead. Some calls include
+background activity. Medians in milliseconds per 192 transactions follow.
+
+| Stage | Synchronous | Asynchronous |
+|---|---:|---:|
+| Server CPU | 50.44 | 53.93 |
+| Unique UPDATE | 9.46 | 8.78 |
+| Heap replacement | 4.47 | 3.77 |
+| B-tree insertion | 1.66 | 1.65 |
+| COMMIT | 18.29 | 10.72 |
+| Snapshot capture including settlement | 0.68 | 12.99 |
+| Save control fields | 4.57 | 5.77 |
+
+Direct B-tree insertion took only 1.65 ms in the asynchronous batch.
+This excludes the cost of writing the changed index page at commit.
+[Heap-only updates](../backend/access/heap/heapam.c) would also affect
+page placement, WAL and pruning. Preserve [snapshot settlement](backend/access/transam/xact-snapshot-export.lisp)
+and control replacement.
+
+[Asynchronous admission](backend/storage/wal-pressure.lisp) checks
+projected and actual resource use. Test accumulating charges in a
+temporary list local to each check and creating a path set only when
+the cleanup domain contains paths. Keep quota bytes and pending entries
+charged through cleanup. Compare on CPU 8 with eight alternating pairs
+per wire mode, including GC. The 768-transaction runs repeat the same
+192 keys four times, include an explicit final drain and verify the
+four increments. The 192-transaction runs use the standard mixed driver.
+
+| Async comparison | CPU wins | CPU | Elapsed | Allocation wins | Allocation |
+|---|---:|---:|---:|---:|---:|
+| Prototype, one server, 768 | 16/24 | −0.73% | −0.38% | 24/24 | −8.10% |
+| First build, two servers, 192 | 17/24 | −1.43% | −7.06% | 22/24 | −8.39% |
+| Consolidated, two servers, 192 | 7/24 | +3.22% | +13.09% | 22/24 | −7.90% |
+| Consolidated, one server, 192 | 8/24 | +2.60% | +1.51% | 20/24 | −8.13% |
+| Consolidated, one server, 768 | 12/24 | −0.01% | −0.39% | 24/24 | −7.69% |
+
+Only the prototype synchronous control used CPU 11. The first build
+ran alongside functional tests sharing its candidate cache. The final
+two-server comparison slowed under both policies, including +2.49% CPU
+and +12.33% elapsed for synchronous transactions. These usually skip
+pressure accounting when there is no predecessor. On one server,
+switch the four functions together under the WAL lock. The short
+asynchronous comparison charged all 23.53 ms of GC to the candidate.
+Subtracting GC gives +0.51% median CPU. In the longer run the two
+arms spent 23.78 and 26.94 ms in GC. Synchronous CPU moved −0.40%
+and allocation −0.15%. Keep the allocation saving. No consistent CPU
+gain was observed. The isolated swap compilation warned about the
+parent function's old arity before loading its replacement. The full
+system compiled cleanly with warnings treated as errors.
+
+Repeat the [39 comparisons](#p01-mixed-commit-policies) on the same
+CPUs. Default mixed passed 18/18 CPU pairs and all 30 recovery probes.
+The controls passed 11/12, missing one serial pair at 3.236×. Default
+timings overlapped other checks on separate cores. Asynchronous serial,
+pipeline and batch took 2.427×, 3.010× and 3.277× median CPU. They
+passed 3/3, 1/3 and 1/3 pairs at 3×. Median allocations were 3,796,880,
+3,796,784 and 3,643,392 bytes. Overall CPU passed 34/39 at 3×, down
+from 35/39, and stayed at 6/39 at 2×. All growth pairs passed 2×.
+Peak / growth reached 160,600 / 476 KiB for Lisp and 19,704 / 5,196
+KiB for C. No GC CPU was recorded in these fresh comparisons.
+
+The writer-policy test hit its 30-second barrier during a 30.89-second
+reload on the first build. On the final build in isolation it passed
+with unchanged deadlines. Portal snapshots, pending CLOG failures,
+idle writer recovery, asynchronous commit and settings, physical replay
+and shutdown passed. Suite v1 is unchanged.
+Archive `../pg-ha-artifacts/pg-update-index-cost.v3ejaY` holds the
+profiles, raw comparisons and checks.
+
 ## P01 mixed commit policies
 
 Use [mixed-reference.py](t/mixed-reference.py) for separate default and

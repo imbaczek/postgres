@@ -199,27 +199,35 @@ private, and its creating thread remains recorded."
   (assert (sb-thread:holding-mutex-p (query-temp-cleanup-domain-lock domain)))
   (null (query-temp-cleanup-domain-owners domain)))
 
-(defun query-temp-cleanup-domain-resource-counts (domain)
+(defun query-temp-cleanup-domain-resource-counts (domain &optional cost)
   "Count DOMAIN's retained resources under its lock, including pending cleanup.
-Count each pathname once and retain quota charges until cleanup discharges them."
+Add the counts to COST when supplied. Count each pathname once and retain
+quota charges until cleanup discharges them. Fileless owners need no path set."
   (assert (sb-thread:holding-mutex-p (query-temp-cleanup-domain-lock domain)))
   (let ((owners 0) (entries 0) (streams 0) (directories 0) (bytes 0)
-                   (paths (make-hash-table :test #'equal)))
-    (dolist (owner (query-temp-cleanup-domain-owners domain))
-      (incf owners)
-      (when (query-temp-cleanup-owner-directory owner) (incf directories))
-      (let ((quota (query-temp-cleanup-owner-quota owner)))
-        (incf bytes (query-temp-quota-used-bytes quota))
-        (maphash (lambda (path size) (declare (ignore size)) (setf (gethash path paths) t))
-                 (query-temp-quota-file-sizes quota)))
-      (dolist (entry (query-temp-cleanup-owner-entries owner))
-        (incf entries)
-        (when (query-temp-entry-open-p entry) (incf streams))
-        (when (query-temp-stream-entry-delete-p entry)
-          (setf (gethash (query-temp-stream-entry-pathname entry) paths) t))))
-    (list :cleanup-owners owners :cleanup-entries entries :open-streams streams
-          :private-directories directories :temporary-bytes bytes
-          :temporary-paths (hash-table-count paths))))
+                   (paths nil))
+    (flet ((record-path (path)
+             (unless paths (setf paths (make-hash-table :test #'equal)))
+             (setf (gethash path paths) t)))
+      (dolist (owner (query-temp-cleanup-domain-owners domain))
+        (incf owners)
+        (when (query-temp-cleanup-owner-directory owner) (incf directories))
+        (let ((quota (query-temp-cleanup-owner-quota owner)))
+          (incf bytes (query-temp-quota-used-bytes quota))
+          (maphash (lambda (path size) (declare (ignore size)) (record-path path))
+                   (query-temp-quota-file-sizes quota)))
+        (dolist (entry (query-temp-cleanup-owner-entries owner))
+          (incf entries)
+          (when (query-temp-entry-open-p entry) (incf streams))
+          (when (query-temp-stream-entry-delete-p entry)
+            (record-path (query-temp-stream-entry-pathname entry))))))
+    (incf (getf cost :cleanup-owners 0) owners)
+    (incf (getf cost :cleanup-entries 0) entries)
+    (incf (getf cost :open-streams 0) streams)
+    (incf (getf cost :private-directories 0) directories)
+    (incf (getf cost :temporary-bytes 0) bytes)
+    (incf (getf cost :temporary-paths 0) (if paths (hash-table-count paths) 0))
+    cost))
 
 (defun query-temp-owner-retry-authorized-p (owner domain)
   (if domain
