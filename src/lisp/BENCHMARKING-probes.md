@@ -51,23 +51,33 @@ Luna's checkpoint review found that required second check. Strict
 compilation, 2,594 unit checks, 1,178 legacy checks, portal snapshots,
 concurrent index DDL, TRUNCATE portals and portal reload passed.
 
-The corrected prototype saved 7.54% median CPU in 58/60 alternating
-comparisons within the same server. Across two separate build orders,
-four-client CPU fell 11.69% in 81/100 pairs, but varchar(127) rose
-5.26% and won only 9/20. Its threefold CPU passes rose from 2 to
-5/100, while 20 one-core pairs rose from 6 to 8. The 60 single-session
-depth-32 pairs rose from 1 to 4, while 20 depth-one pairs rose from
-6 to 8 despite CPU rising 4.40% in only 5/20 wins. On nine P01
+The corrected prototype won 58/60 alternating comparisons within the
+same four-client server and saved 7.54% median CPU. The following
+comparisons use separate parent and prototype builds paired with C.
+Counts show parent → prototype. Every RSS growth comparison met 2×.
+
+| Clients | Server cores | Depth | CPU wins | Median paired CPU | CPU ≤3× | CPU ≤2× |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 32 | 81/100 | −11.69% | 2 → 5 | 0 → 0 |
+| 4 | 1 | 32 | 16/30 | −1.26% | 30 → 30 | 11 → 12 |
+| 1 | 1 | 32 | 41/60 | −3.18% | 60 → 60 | 1 → 4 |
+| 1 | 1 | 1 | 5/20 | +4.40% | 20 → 20 | 6 → 8 |
+
+Across both four-core startup orders, varchar(127) CPU rose 5.26%
+and the prototype won only 9/20 comparisons. On nine P01
 controls, mixed CPU fell 1.50%, point reads fell 6.39% and concurrent
 scans rose 2.04%. All these controls passed 3× CPU and 2× RSS growth.
-Peak RSS for the four-client comparison was 195,608 / 196,072 /
-48,864 KiB for parent / prototype / C, with growth of
-35,500 / 35,488 / 34,400 KiB.
+
+| Placement | Peak RSS KiB, parent / prototype / C | Maximum growth KiB, parent / prototype / C |
+|---|---:|---:|
+| Four clients on four cores | 195,608 / 196,072 / 48,864 | 35,500 / 35,488 / 34,400 |
+| Four clients on one core | 194,572 / 195,192 / 48,676 | 34,692 / 34,456 / 34,444 |
+| Single session, both depths | 195,784 / 195,104 / 48,888 | 35,572 / 34,776 / 34,572 |
 
 The mixed varchar result and shallow-read slowdown leave the prototype
 unqualified. It was removed. Local archive
 `../pg-ha-artifacts/pg-reader-check.D6a4xI` contains the exact
-patch, test logs, reviews and paired measurements. Suite v1 was not
+patch, test logs and paired measurements. Suite v1 was not
 rerun for this discarded change.
 
 ## P08 session branch reuse
