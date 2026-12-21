@@ -11,6 +11,16 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [indexed read, join and window qualification](BENCHMARKING.md#suite-v1-after-indexed-reads-joins-and-windows)
+at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases
+and 1,282/1,285 observations at 3×. All RSS growth pairs met 2× and
+29/29 diagnostics passed. At 2× CPU, pairs rose from 1,128 to 1,162.
+All three misses at 3× were P11 samples. All 121 supplemental CPU
+medians passed 3×, with P02 plain join at 2.996×. Investigate the
+12–26 MiB increase in peak growth during P05 spill fixture setup.
+Across the last three runs, twelve P08 point and six P05 join phases
+consistently exceeded 2× median CPU.
+
 The [aggregate and indexed INSERT qualification](BENCHMARKING.md#suite-v1-after-aggregate-and-indexed-insert-changes)
 at `ace62e06572` retained 167/167 CPU medians, 165/167 phases and
 1,283/1,285 pairs at 3×. All RSS growth pairs met 2× and all 29
