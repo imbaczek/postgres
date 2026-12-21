@@ -127,6 +127,13 @@ full catalog scan."
   (or *catalog-oldest-relfrozenxid*
       (catalog-compute-oldest-relfrozenxid)))
 
+(defun catalog-note-durable-save (freeze-horizons)
+  "Invalidate cached plans and name lookups even if local apply failed after flush.
+CATALOG-REFRESH-OLDEST-RELFROZENXID would recompute horizons after durability."
+  (incf *catalog-durable-generation*)
+  (setf *catalog-oldest-relfrozenxid* (first freeze-horizons)
+        *catalog-earliest-table-freeze-deadline* (second freeze-horizons)))
+
 (defun save-catalog (&key deferred-relations logical-event on-record-appended final-ddl-p
                        (applied-logical-event-id *logical-event-apply-id*))
   "Persist the catalog and any deferred relation drops.
@@ -184,14 +191,12 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
                                (if final-ddl-p
                                    (record-final-ddl-wal-boundary obligation source end)
                                    (record-transaction-wal-boundary obligation source end t))))))
-            (incf *catalog-durable-generation*)
-            (setf *catalog-oldest-relfrozenxid* (first freeze-horizons)
-                  *catalog-earliest-table-freeze-deadline* (second freeze-horizons)))
+            (catalog-note-durable-save freeze-horizons))
         (error (condition)
           (if (> (wal-catalog-flush-generation) wal-generation)
-              (setf *catalog-save-error-after-durable-p* t
-                    *catalog-oldest-relfrozenxid* (first freeze-horizons)
-                    *catalog-earliest-table-freeze-deadline* (second freeze-horizons))
+              (progn
+                (setf *catalog-save-error-after-durable-p* t)
+                (catalog-note-durable-save freeze-horizons))
               (when database
                 (if previous-event-present-p
                     (setf (gethash event-key
