@@ -295,6 +295,48 @@ order against 84.7 ms in the concurrent run. The slowdown did not
 reproduce consistently. Keep the original result. These controls
 leave the full Suite v1 qualification unchanged.
 
+## Shuffled insert cost after probe reuse
+
+Archive `pg-leafcost.tOgIPN` starts at `b4797a1bf69`. Each screen used
+the nine [setup cases](#p08-primary-key-setup) once on CPU 7 with
+fresh servers and a warm compilation cache. These are diagnostic
+measurements outside Suite v1. The first three numeric columns show
+server CPU milliseconds with nested calls charged only once. Split
+includes packing the leaves and staging split pages. It excludes
+descent, ordinary retries and parent work outside those functions.
+Publication covers WAL append, spool sealing and relation apply.
+
+| Shuffled key | Setup | Split | Publication | Validation estimate | WAL bytes change | Write calls change | CPU change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 1,671.3 | 46.8 | 538.2 | 93.0 | −29.3% | +192.1% | +3.3% |
+| int8 | 1,440.9 | 43.7 | 461.5 | 50.2 | −29.1% | +167.8% | +4.7% |
+| UUID | 1,125.6 | 33.6 | 392.4 | 23.4 | −29.0% | +174.0% | +7.6% |
+| varchar | 1,270.7 | 43.3 | 504.1 | 6.8 | −25.0% | +62.5% | −0.3% |
+| text | 1,273.2 | 27.7 | 564.3 | 13.0 | −24.2% | +43.6% | +14.0% |
+
+Validation estimates divide the paired CPU increase from seven extra
+plain leaf checks per call by seven. Repeated checks use warm data.
+Server variance and dispatch overhead also affect these estimates.
+The four ordered controls gave 0.9–2.4 ms. Keep the checks.
+
+A separate int8 profile charged 86.1 ms to encoding images, 120.4 ms
+to appending records excluding 12.6 ms for sealing their headers and
+payloads, and 46.7 ms to appending spool events. The two visits to
+the spool spent 57.8 ms decoding records and 148.5 ms on traversal
+and callbacks including relation writes. This profile includes all
+record types in the append timing. Avoid adding it to the first run.
+
+The final three columns compare ordinary builds with a live trial of
+the existing zero-gap WAL encoding on transaction leaf inserts. Both
+paired screens ran the baseline first. The trial checked gap bytes
+before certifying them. Variable image sizes interfere with exact-size
+event reuse, and restored images cannot use the direct full-page run
+writer. Shuffled totals rose 5.57% for CPU and 91.26% for allocation.
+Maximum absolute peak / growth rose from 228,752 / 68,868 KiB to
+284,768 / 124,564 KiB. All four ordered CPU comparisons also lost.
+Discard the trial. A smaller record needs a way to preserve reusable
+staging buffers and contiguous relation writes.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB

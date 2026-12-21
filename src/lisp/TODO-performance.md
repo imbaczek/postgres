@@ -1040,8 +1040,12 @@ reproduce and compare results.
    [Reusing unique probe positions](BENCHMARKING-writes.md#reusing-unique-probe-positions)
    won 14/15 shuffled comparisons and cut total setup CPU 7.1%.
    All five shuffled medians still cost 3.07–3.67× C. Int8 has the
-   largest gap and its median RSS growth rose 8.1% in A/B. Separate
-   remaining split and leaf validation costs from WAL publication.
+   largest gap and its median RSS growth rose 8.1% in A/B.
+   [Split and validation measurements](BENCHMARKING-writes.md#shuffled-insert-cost-after-probe-reuse)
+   put int8 split packing and staging at 44 ms, leaf validation near
+   50 ms and WAL publication at 462 ms. Keep full transaction images
+   until a compact design can preserve buffer reuse and batched writes.
+   Gap encoding raised shuffled CPU 5.6% and allocation 91%.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
