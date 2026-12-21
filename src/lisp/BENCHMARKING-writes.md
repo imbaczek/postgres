@@ -228,7 +228,21 @@ before metadata), evicts the least recently updated page, drains on
 nontransaction appends and at end, and retires a page before an
 ineligible write to that block. Flushing everything on every split
 reduced the opportunity to 0–2.6%. Sorted controls showed no reuse.
-Eligibility can change before apply. CPU and syscall savings remain unmeasured.
+Eligibility can change before apply.
+
+The [setup workloads](t/point-setup-reference.py) at `ace62e06572`
+then ran with a final checkpoint in both arms. Archive
+`pg-leafdebt.0or6uB` holds the isolated 512-slot prototype. At durable
+apply it copied eligible stamped leaves into private reusable pages.
+It served both read paths and split contiguous writes around these
+pages. **Discarded after 0/15 shuffled CPU wins.** Median process
+write bytes fell 16–32%, but write calls rose 27–30% on shuffled int4 and int8.
+Shuffled CPU rose 1.1–10.0%. Text read bytes rose 408%. Sorted controls
+won 9/12 CPU pairs without replacing a single page. Absolute peak /
+maximum growth in KiB was 230,608 / 70,120 before and 217,100 / 55,180
+with deferral. Before SIGKILL, 28 pages were pending. Recovery restored
+all 8,192 rows. A separate native backup matched all 126 pending images
+and 32,768 rows. Neither check establishes concurrency safety.
 
 ## Walking INSERT assignments directly
 

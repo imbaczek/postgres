@@ -1021,11 +1021,10 @@ reproduce and compare results.
    saved 5.5% varchar and 7.3% text setup CPU. The five shuffled
    medians still cost 3.03–3.78× C.
    [Transaction publication](BENCHMARKING-writes.md#transaction-publication-cost)
-   took 29–42% of setup CPU. Retain the page checks. Measure bounded
-   writeback of already durable, existing leaves across transactions.
-   Recheck eligibility at apply. Verify reads, split fault points,
-   checkpoint, backup, reset and restart before enabling it. Follow
-   the WAL-before-data ordering in PostgreSQL's `FlushBuffer`.
+   took 29–42% of setup CPU. Retain the page checks and eager writes.
+   The 512-page writeback prototype lost all 15 shuffled CPU pairs
+   including the final checkpoint. Any future design must preserve
+   contiguous writes and account for displaced read-cache entries.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact
