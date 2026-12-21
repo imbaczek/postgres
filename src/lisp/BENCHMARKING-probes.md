@@ -2,6 +2,37 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 tracking overhead after scan reuse
+
+At `9e873489177`, all ten Suite v1 prepared and pipeline jobs ran as
+supplemental checks with Lisp tracking on and off. C used its usual
+settings. Plans and growth accounting passed in all 240 records. The untracked UUID
+pipeline server exited at startup. The archive retains the incomplete
+C measurements separately. Only that job was repeated.
+
+| Tracking | CPU medians ≤3× | CPU pairs ≤3× / ≤2× | RSS growth pairs ≤2× | Max growth KiB Lisp / C | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| On | 15/20 | 42/60 / 20/60 | 60/60 | 36,596 / 34,160 | 196,104 / 48,932 |
+| Off | 19/20 | 57/60 / 35/60 | 60/60 | 35,260 / 34,224 | 195,316 / 48,936 |
+
+All median misses were pipelined. With tracking, int4 hits and misses
+took 3.145× and 3.174× C, int8 took 3.582× and 3.113×, and UUID misses
+took 3.183×. Without tracking, text hits took 3.057×.
+
+To isolate collection costs, alternate the store off/on/on/off three
+times per outcome in one server per type at depth 32. Each tracked
+batch reported 3,000 calls, zero plans and the expected row count.
+Tracking increased CPU in 51/60 comparisons. Median paired changes
+were +7.54% CPU, +3.68% elapsed and +226 allocated bytes per lookup.
+Separate instrumented frame timings put median Bind at 12,026–13,572
+timestamp counter ticks across UUID, int8 and text, while Execute
+ranged from 9,484 to 21,660. These timings include wrapper overhead.
+In a read-only diagnostic, retaining branch copies without invalidation
+saved 7.89% median CPU on UUID, 3.67% on int8 and 4.43% on text.
+Production still validates page visibility on every descent.
+Local archive `../pg-ha-artifacts/pg-frames.gG1h4D` contains the scripts,
+frame traces, allocation counts and paired results.
+
 ## P08 pipeline costs after scan reuse
 
 On `e0e2c873c59`, UUID input appeared in 13 of 1,142 CPU samples across
