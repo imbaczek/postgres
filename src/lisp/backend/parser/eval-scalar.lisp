@@ -215,6 +215,10 @@ before STRING/= on long character strings."
 
 (defun compare-3way (a b)
   (cond
+    ;; Integer datums already have a total order. Mixed numeric pairs
+    ;; still need decimal scaling and the SQL ordering of special values.
+    ((and (integerp a) (integerp b))
+     (cond ((< a b) -1) ((> a b) 1) (t 0)))
     ((and (sql-jsonb-p a) (sql-jsonb-p b)) (sql-jsonb-compare a b))
     ((and (member a '(t nil)) (member b '(t nil)))
      (cond ((eq a b) 0) (a 1) (t -1)))

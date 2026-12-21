@@ -2,6 +2,47 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 integer comparisons in scalar aggregates
+
+Like PostgreSQL's `btint8cmp` and `int8larger`, `compare-3way` can order
+two integers directly. Mixed pairs still use the existing numeric rules.
+Local archive `pg-integer-states.kY36RE` alternates the parent and revised
+functions around a common C sample. Timed and plain aggregate batches ran 16 queries
+over 8,192 nullable rows. These diagnostics leave Suite v1 unchanged.
+
+Timed JSON EXPLAIN with buffers for MIN, MAX and COUNT(column) improved
+18/18 times. Paired median CPU fell 26.93%, elapsed fell 23.32% and
+allocation rose 0.24%. Median CPU/C moved from 2.88 to 2.08 for int2,
+2.95 to 2.16 for int4 and 3.00 to 2.23 for int8. All six warm plans
+including COUNT(*) and SUM controls retained their counters and scan
+cardinality. Controls stayed at 18/18 within 3× (+0.33% paired CPU).
+Across both groups 3× passes rose from 32 to 36/36 and 2× from one to two.
+
+Plain MIN, MAX and COUNT(column) on a mixed table exposed a separate
+cost. Each column has eight paired batches. Allocation is per revised
+batch. Median paired changes and medians of ratios are computed separately.
+
+| Column | CPU/C before → after | Paired CPU | Bytes | Within 3× before → after |
+|---|---|---|---|---|
+| bigint near both limits | 3.65 → 2.55 | −35.01% | 2,522,224 | 0 → 7 |
+| numeric | 8.46 → 8.53 | +0.41% | 37,250,560 | 0 → 0 |
+| varchar(127) | 8.83 → 9.54 | +1.87% | 21,028,888 | 0 → 0 |
+| float8 | 11.74 → 11.90 | −2.45% | 20,996,072 | 0 → 0 |
+
+Overall 0 → 7/32 passed 3× and neither arm passed 2×. Tuple deformation
+accounted for 62–72% of allocation samples on the three non-integer
+columns. Integer division in numeric comparison accounted for another 35% of
+allocation samples on numeric.
+
+Fresh servers passed 88/90 P01–03 CPU pairs, 112/114 P04 and 42/45
+P05 at 3× (38, 76 and 25 at 2×). Only int4 residual missed its median
+at 3.012×. Serial mixed, plain scan, partial expression lookup, ordinary
+external build and int4 full each missed once. A separate paired check
+of the two affected joins passed 23/24 at 3× in both arms, 5 → 6 at 2×.
+Each miss coincided with GC. Paired CPU changed +1.08% overall.
+All 249 fresh RSS growth pairs passed 2×. Maximum growth was 11,904 KiB
+Lisp and 17,344 KiB C, with absolute peaks of 172,052 and 31,600 KiB.
+
 ## P02 timing inside scalar scans
 
 At `b68571df6cf`, timed ungrouped integer aggregates used a general

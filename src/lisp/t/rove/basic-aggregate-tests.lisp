@@ -1900,6 +1900,24 @@
       (rove:ok (= 1700 (pgoutput-type-oid :numeric)))
       (rove:ok (string= "12.0300" (pgoutput-value-text value :numeric)))))
 
+(cl-spec:defproperty integer-comparison-matches-numeric-order
+    ((a (range integer -9223372036854775808 9223372036854775807))
+     (b (range integer -9223372036854775808 9223372036854775807)))
+  (:about compare-3way)
+  (:trials (:normal 256))
+  (and (zerop (compare-3way a a))
+       (= (compare-3way a b) (sql-numeric-compare a b))
+       (= (compare-3way b a) (sql-numeric-compare b a))))
+
+(rove:deftest integer-comparison-preserves-mixed-numeric-order
+    (unit-check-property 'integer-comparison-matches-numeric-order)
+  (dolist (integer (list (- (ash 1 63)) most-negative-fixnum 0 most-positive-fixnum
+                         (1- (ash 1 63)) (ash 1 100)))
+    (dolist (other (list 0 (make-sql-decimal (* integer 10) 1) (make-sql-decimal 15 1)
+                         :numeric-negative-infinity :numeric-positive-infinity :numeric-nan))
+      (rove:ok (= (compare-3way integer other) (sql-numeric-compare integer other)))
+      (rove:ok (= (compare-3way other integer) (sql-numeric-compare other integer))))))
+
 (cl-spec:defproperty numeric-special-total-order
     ((left (range integer 0 3)) (right (range integer 0 3)))
   (:about sql-numeric-compare)
