@@ -11,6 +11,16 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [aggregate and indexed INSERT qualification](BENCHMARKING.md#suite-v1-after-aggregate-and-indexed-insert-changes)
+at `ace62e06572` retained 167/167 CPU medians, 165/167 phases and
+1,283/1,285 pairs at 3×. All RSS growth pairs met 2× and all 29
+diagnostics passed. CPU pairs at 2× fell from 1,158 to 1,128,
+including 19 fewer point reads. Two P11 misses repeated. A separate
+probe observed GC during both of its misses at different positions.
+The supplemental P03 broad equality range with LIMIT 10 rose from
+2.571× to 3.189× without measured GC. Check the index scan and
+top-N sort against C across selectivities and limits.
+
 The [scan and transaction qualification](BENCHMARKING.md#suite-v1-after-scan-and-transaction-changes)
 at `85254049d4c` passed 165/167 CPU phases, 167/167 CPU medians
 and 1,283/1,285 CPU pairs at 3×. All RSS growth pairs met 2×.

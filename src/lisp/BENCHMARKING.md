@@ -69,9 +69,82 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after aggregate and indexed INSERT changes
+
+The [current phase table](performance-v1-current.csv) covers `ace62e06572`
+on CPU 6, 16 commits after [the scan run](performance-v1-scan.csv).
+The 3× counts held steady. At 2× CPU, passing medians fell from 141
+to 133, complete phases from 120 to 116 and pairs from 1,158 to 1,128.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 165/167 | 1,283/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 133/167 | 116/167 | 1,128/1,285 | 167/167 | 1,285/1,285 |
+
+P08 point reads lost 19 pairs at 2×, P11 lost ten, P05 joins lost two
+and P09 gained one. Prepared reads fell from 15/30 to 3/30 at 2×.
+Across those ten phases the median change in Lisp CPU was +5.97%
+and in C CPU −1.55%. All 114 point pairs still met 3×. These two
+qualifications cannot isolate the effect of any single change.
+
+| P11 miss | Sample | Median | Worst | Lisp / C CPU on miss (ms) |
+|---|---:|---:|---:|---:|
+| Ordered int8 join | 30 | 1.435× | 6.286× | 3.650 / 0.581 |
+| Shuffled int8 bounded | 31 | 1.291× | 6.388× | 4.511 / 0.706 |
+
+Both misses repeated at the same positions as in the scan run. Each
+raised peak RSS by 1,668 KiB. A separate probe on CPU 12 enabled SBCL
+GC logging before the two int8 workloads. Its only two misses coincided
+with collections during ordered join 24 and shuffled bounded 25.
+The frozen run lacks GC counters for those views, so the cause there
+remains unconfirmed. The probe contributes no pairs to the score.
+
+Interval spill set both absolute peaks. Ready / peak / growth in KiB
+were 159,336 / 232,836 / 73,500 for Lisp and 14,588 / 111,684 / 97,096
+for C. All 27 spill pairs met both 2× targets. The largest RSS growth
+ratio was 1.305× on a P08 full point miss.
+
+The separate comparisons below used three fresh pairs per case after
+all 132 scored jobs. All 363 RSS growth pairs met 2×. Peak and growth
+columns show independent maxima in KiB.
+
+| Supplemental run | CPU | Medians ≤3× | Pairs ≤3× | Pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|---:|
+| P01–P03 single session | 11 | 30/30 | 89/90 | 36/90 | 163,120 / 3,304 | 29,816 / 15,424 |
+| P03 ranges | 9 | 44/45 | 133/135 | 107/135 | 266,732 / 107,432 | 100,024 / 85,572 |
+| P04 indexes | 8 | 38/38 | 114/114 | 77/114 | 172,468 / 12,620 | 31,544 / 17,088 |
+| P06 planner | 14 | 8/8 | 24/24 | 24/24 | 165,704 / 6,376 | 28,552 / 13,892 |
+
+P03 `equality.bp5000_limit10` rose from 2.571× to 3.189×.
+Lisp used 125.5, 105.7 and 165.5 ms against 39.4, 41.4 and 43.9 ms
+in C. All 135 range plans per engine matched the scan run after
+removing cost estimates. C used a bitmap heap scan for that case.
+The separate P03 diagnostic counted 500,000 candidate TIDs across
+4,425 heap pages on the Lisp equality path. The ordered composite
+index needed ten candidates on one page for the same limit.
+
+The other CPU miss was P01 indexed INSERT
+at 3.024× with a 2.356× median. None of the three misses recorded GC
+CPU. P02 timing scan and point medians fell to 2.065× and 2.335×.
+P04 ordinary external build fell to 2.414×.
+
+P01 memory median allocation per indexed INSERT batch moved from
+6,459,072 to 6,459,584 bytes. All 45 P05 Lisp plans matched. C changed
+only estimates on the mixed sequential scan. All 118 P06 reference
+records and nine execution node sequences matched. Physical replay,
+spill crash recovery, shutdown and streaming shutdown passed.
+
+All 29 diagnostics passed. After warming with the current portal test,
+we verified all 232 Python files against `9e7930012ba` and ran 13
+report tests. The manifest matched byte for byte. The statistics reload
+changed 296 compiled files after scoring. Scored records retained their
+original hashes. Archive `../pg-ha-artifacts/pg-key-suite.mf2n05` contains
+the raw records and independent checks. Regeneration reproduced the
+JSON report and phase CSV byte for byte.
+
 ## Suite v1 after scan and transaction changes
 
-The [current phase table](performance-v1-current.csv) covers `85254049d4c`
+The [scan phase table](performance-v1-scan.csv) covers `85254049d4c`
 on CPU 6, 17 commits after [the previous run](performance-v1-projection.csv).
 All 29 diagnostics passed. At 3× CPU, complete phases rose from 163 to
 165 and passing observations from 1,281 to 1,283. At 2×, passing medians
