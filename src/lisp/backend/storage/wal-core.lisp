@@ -1121,7 +1121,7 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
   `(if *wal-page-batch*
        (progn ,@body)
        (handler-case
-           (sb-thread:with-mutex (*wal-lock*)
+           (sb-thread:with-mutex ((briefly-wait-for-mutex *wal-lock*))
              (handler-case (progn (wal-check-healthy) ,@body)
                (wal-dirty-store-error (condition)
                  (setf *wal-poisoned* t)

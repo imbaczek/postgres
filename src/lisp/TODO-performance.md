@@ -24,6 +24,10 @@ medians met 3×.
   inconsistent results and the status cache experiment covered hits only.
   An alternating comparison on CPU 16 still missed 7/24 UUID pairs
   at 3×, with both medians under 3×. Keep all samples in the score.
+- [ ] Reduce contention on [concurrent prepared reads](BENCHMARKING-probes.md#p08-concurrent-prepared-reads).
+  Adaptive waiting reduced four-core CPU in 50/50 pairs, from 7.491×
+  to 4.822× C. All still missed 3×. Investigate the WAL page cache
+  and snapshot locks. Check single-session integer CPU separately.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

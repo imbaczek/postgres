@@ -245,7 +245,7 @@ holding a portal snapshot must be allowed to run so it can release its pin."
 
 (defun wait-for-xid-wraparound (backend &optional ready-function)
   (loop
-    do (sb-thread:with-mutex (*xid-wrap-lock*)
+    do (sb-thread:with-mutex ((briefly-wait-for-mutex *xid-wrap-lock*))
          (when *xid-wrap-failure*
            (xid-wraparound-failed-error))
          ;; Real XIDs, virtual IDs and retained snapshots must drain before

@@ -172,7 +172,7 @@ Concurrent requests remain pending for their consumers."
   "Call FUNCTION while owning the admission mutex, even across interrupts."
   (let ((acquired-p nil))
     (sb-sys:without-interrupts
-      (sb-thread:grab-mutex *live-operation-lock*)
+      (sb-thread:grab-mutex (briefly-wait-for-mutex *live-operation-lock*))
       (setf acquired-p t)
       (unwind-protect
            (sb-sys:allow-with-interrupts (funcall function))

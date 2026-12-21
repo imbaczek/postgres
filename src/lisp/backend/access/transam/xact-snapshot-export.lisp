@@ -43,7 +43,7 @@ in this server's snapshot capture."
     (sb-sys:without-interrupts
       (unwind-protect
            (sb-sys:with-local-interrupts
-             (sb-thread:with-mutex (*wal-lock*)
+             (sb-thread:with-mutex ((briefly-wait-for-mutex *wal-lock*))
                (unless (and *wal-ready* (not (recovery-in-progress-p)))
                  (error "primary snapshot capture requires stable primary storage"))
                (handler-case

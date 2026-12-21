@@ -6,8 +6,33 @@
 (defvar *catalog-lock* (sb-thread:make-mutex :name "pg catalog lock"))
 (defvar *buffer-lock* (sb-thread:make-mutex :name "pg buffer lock"))
 
+(defconstant +mutex-spin-limit+ 64)
+
+(defvar *backend-mutex-spins* nil
+  "Per-session wait budget. Only frontend dispatch binds it to a count.")
+
+(defun wait-for-brief-mutex-release (mutex)
+  "Adapt like PostgreSQL's finish_spin_delay. A quick release restores the
+budget, while a preempted owner or a single shared CPU makes it shrink."
+  (loop repeat *backend-mutex-spins*
+        do (sb-ext:spin-loop-hint)
+           (unless (sb-thread:mutex-owner mutex)
+             (setf *backend-mutex-spins* +mutex-spin-limit+)
+             (return))
+        finally (setf *backend-mutex-spins* (max 1 (- *backend-mutex-spins* 4)))))
+
+(declaim (inline briefly-wait-for-mutex))
+
+(defun briefly-wait-for-mutex (mutex)
+  "Give a short critical section time to finish before entering a kernel wait.
+Immediate blocking can cost more than the protected work. The owner is
+only a hint. Callers still acquire the mutex normally."
+  (when (and *backend-mutex-spins* (sb-thread:mutex-owner mutex))
+    (wait-for-brief-mutex-release mutex))
+  mutex)
+
 (defmacro with-write-lock (&body body)
-  `(sb-thread:with-mutex (*write-lock*) ,@body))
+  `(sb-thread:with-mutex ((briefly-wait-for-mutex *write-lock*)) ,@body))
 
 (defmacro with-catalog-lock (&body body)
   `(sb-thread:with-mutex (*catalog-lock*) ,@body))

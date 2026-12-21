@@ -88,7 +88,7 @@ Mutation capture uses the real XID. Gates and quotas use the canonical owner."
                    t)))
         ;; Repeated access costs no quota. For an immediate grant the caller's
         ;; lists suffice. Only a waiter needs a private ordered set of blockers.
-        (unless (sb-thread:with-mutex (*relation-lock-mutex*)
+        (unless (sb-thread:with-mutex ((briefly-wait-for-mutex *relation-lock-mutex*))
                   (or (and (owned-p write-relfilenodes *relation-writers*)
                            (owned-p read-relfilenodes *relation-readers*))
                       (grant write-relfilenodes read-relfilenodes nil)))
@@ -713,7 +713,7 @@ under the relation lock.  Real XIDs are removed from the active set under the
 XID lock.  Relation waiters are notified after the registrations are removed."
   ;; Hold the relation lock before the XID lock so the relation gate stays
   ;; closed until a real XID is no longer in the active set.
-  (sb-thread:with-mutex (*relation-lock-mutex*)
+  (sb-thread:with-mutex ((briefly-wait-for-mutex *relation-lock-mutex*))
     (when backend
       (unless (and (eql xid (backend-virtual-reader-xid backend)) (minusp xid))
         (error "virtual reader cleanup identity mismatch"))

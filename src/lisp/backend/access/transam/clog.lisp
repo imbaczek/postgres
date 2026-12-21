@@ -466,7 +466,7 @@ so only the live lookup needs to consult pending completions."
 (defun clog-get (xid)
   "Return logical status from the pending completion or raw CLOG bits.
 An accepted completion reads committed while its raw status remains IN_PROGRESS."
-  (sb-thread:with-mutex (*clog-lock*)
+  (sb-thread:with-mutex ((briefly-wait-for-mutex *clog-lock*))
     (let ((completion (gethash (xid32-of xid) *clog-pending-commits*)))
       (if completion
           (ecase (clog-commit-completion-state completion)

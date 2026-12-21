@@ -753,7 +753,8 @@ decoded strings. Bind decodes text and copies binary fields before publication."
 
 (defun backend-loop (stream)
   "Process frontend messages until termination or suppressed output closes the session."
-  (let ((*simple-scan-cache* (list nil))
+  (let ((*backend-mutex-spins* nil)
+        (*simple-scan-cache* (list nil))
         (*simple-range-cache* (list nil))
         (*simple-dml-cache* (list nil))
         (*simple-query-parses* (make-array 16 :initial-element nil))
@@ -769,6 +770,11 @@ decoded strings. Bind decodes text and copies binary fields before publication."
       (check-backend-frontend-output)
       (multiple-value-bind (type length-bytes payload) (read-backend-frame stream header bodies)
         (unless type (return))
+        ;; This unlocked count is only a scheduling hint. Skip owner lookups
+        ;; for a lone client and retain the adaptive budget across frames.
+        (setf *backend-mutex-spins*
+              (when (> *n-backends* 1)
+                (or *backend-mutex-spins* +mutex-spin-limit+)))
         (flet ((dispatch (body)
                  (when (eq (dispatch-frontend-frame stream type length-bytes body) :terminate)
                    (return))))

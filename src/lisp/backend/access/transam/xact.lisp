@@ -393,7 +393,7 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
   "Clear frontend query interrupt state after dispatch and any gate wait."
   (clear-statement-timeout backend)
   (when backend
-    (sb-thread:with-mutex (*live-operation-lock*)
+    (sb-thread:with-mutex ((briefly-wait-for-mutex *live-operation-lock*))
       (setf (backend-executing backend) nil
             (backend-activity-state-change backend) (backend-activity-now)
             (backend-cancel-pending backend) nil)

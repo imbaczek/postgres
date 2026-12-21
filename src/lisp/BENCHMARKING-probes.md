@@ -2,6 +2,83 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 concurrent prepared reads
+
+The [point-read workload](t/varchar-point-read.py) exposed contention when
+four independent client processes each sent 3,000 checked prepared
+probes at depth 32. Each type used 50,000 rows and five alternating
+rounds per outcome against `9b687d9499b` and C. The servers shared
+CPUs 6, 8, 10 and 12. Clients used 14, 16, 18 and 4. Each timed batch
+used one engine. The driver summed CPU across the four C backends and
+checked prepared index use in every connection. These diagnostics
+leave Suite v1 unchanged.
+
+Of 68,335 sampled mutex waits during UUID, int8 and text reads,
+25,955 involved WAL and the page cache, 18,559 the write lock and
+12,004 the XID wrap gate. Like [finish_spin_delay](../backend/storage/lmgr/s_lock.c),
+the [wait helper](backend/utils/lwlock.lisp) backs off if a brief wait
+fails. It polls at most 64 times before normal acquisition. A lone
+backend skips polling. A fixed wait had raised CPU 3.19% on one shared
+core. In that placement the final change cost 0.99% CPU and 0.81%
+elapsed across UUID, int8 and text. Both builds passed 30/30 at 3×.
+
+| Four sessions, four cores | CPU wins | Paired CPU | Elapsed | Allocation | Median CPU / C |
+|---|---:|---:|---:|---:|---:|
+| UUID | 10/10 | −22.08% | −21.15% | +0.03% | 5.573 → 4.418 |
+| int8 | 10/10 | −37.77% | −35.58% | −0.11% | 7.277 → 4.616 |
+| text | 10/10 | −37.05% | −41.46% | +0.04% | 8.158 → 5.145 |
+| int4 | 10/10 | −32.46% | −31.49% | +0.07% | 8.121 → 5.572 |
+| varchar(127) | 10/10 | −33.42% | −35.38% | +0.01% | 6.986 → 4.701 |
+| All | 50/50 | −33.00% | −34.22% | +0.01% | 7.491 → 4.822 |
+
+Both builds missed all 50 CPU pairs at 3×. GC took 68.2 → 67.9 ms.
+Peak RSS reached 194,648 / 194,252 / 49,032 KiB for baseline / candidate /
+C with maximum growth of 34,420 / 34,096 / 34,456 KiB. Report the
+largest individual C backend peak and growth separately. Summing
+high-water marks would double count shared pages. On the [P01 controls](BENCHMARKING-diagnostics.md#p01-four-session-diagnostics)
+all nine CPU pairs still met 3×, with seven → six at 2× and median
+CPU +0.35%. Mixed transactions went from 2.037× to 2.116× C.
+
+Single-session results varied by placement. With the same four-core
+mask, CPU rose 15.86% and passes fell from 43 to 30/50 at 3×.
+Pinning both client and server to CPU 0 gave +1.67% CPU at depth 32
+(59 → 57/60 at 3×) and +2.78% at depth one (20/20 for both).
+These 80 pinned pairs went from 21 to 22 at 2× CPU and all met
+2× RSS growth. Peak RSS was 194,592 / 195,396 / 48,924 KiB.
+With a single session on the four-core mask, peak RSS reached
+195,600 / 195,652 / 48,468 KiB. All 50 growth pairs met 2×.
+
+Pinning the server to CPU 14 and a separate client to CPU 4 for
+three fresh sets gave +1.79% CPU and +0.03% elapsed. Passes went
+from 137 to 136 of 150 at 3× and four to 14 at 2×. Text was flat,
+UUID fell 3.68% and varchar fell 4.80%. Integer reads rose 6.79%
+for int4 and 11.82% for int8. Keep the second int8 run in the data.
+It overlapped a shutdown test reloading code in the same compilation
+cache. Its ready RSS was 208,796 KiB and peak was 330,412 KiB.
+All ten of its growth measurements missed 3×. Overall 140/150 met 2×,
+with peak RSS of 195,300 / 330,412 / 48,908 KiB. In that same set int4
+also started high at 312,504 KiB.
+
+Reversing startup order on CPUs 14 and 4 saved 2.70% CPU and won
+35/50 pairs. Int4 fell 2.34% and int8 fell 6.50%. CPU passes rose
+from 43 to 47 at 3× and 11 to 12 at 2×. Again int8 started high
+at 265,688 KiB during reload testing. Peak RSS was 195,740 / 305,316 /
+48,816 KiB. All 50 growth pairs passed 3× and 40 passed 2×.
+
+After the reload tests, repeat both startup orders with independently
+warmed caches on CPUs 14 and 4. The driver checked startup logs for
+compilation and required ready RSS below 190,000 KiB before loading data.
+All ten server sets passed those checks. CPU changed +1.45%, elapsed
+−1.55% and median CPU / C 2.504 → 2.498. CPU passes changed 88 → 87
+of 100 at 3× and two → one at 2×. Int8 changed +0.01%, int4 +1.64%,
+text −15.22%, UUID +9.82% and varchar +15.59%. All growth pairs passed
+2×, with peak RSS of 195,324 / 195,604 / 48,896 KiB. The consistent
+gain was confined to multicore contention. Single-session regressions
+varied by type and startup order and remain worth monitoring.
+
+Local archive `../pg-ha-artifacts/pg-admit-cost.V7dUVE` contains the
+paired scripts, lock samples, profiles, raw records and test logs.
+
 ## P08 tracking overhead after scan reuse
 
 At `9e873489177`, all ten Suite v1 prepared and pipeline jobs ran as
