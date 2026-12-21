@@ -379,6 +379,40 @@ statistics on every key so a default distinct count cannot drive the choice."
 (defvar *select-planning-depth* 0
   "Depth of PLAN-PREPARED-SELECT, including CTE bodies and set-operation arms.")
 
+(defun local-hash-equality (local opposite types)
+  "Recognize A = B AND A = f(C) in either order. Return the local test
+and the index of the bare equality. Keep the key order for NULL handling."
+  (when (and (integerp (aref opposite 0)) (eql (aref opposite 0) (aref opposite 1)))
+    (let ((index (position-if #'integerp local)))
+      (when (and index (consp (aref local (- 1 index))))
+        (let ((column (list :col (1+ (aref local index)) :type (aref types index)))
+              (expression (aref local (- 1 index))))
+          (values (if (zerop index)
+                      (list :binop "=" column expression :type :bool)
+                      (list :binop "=" expression column :type :bool))
+                  index))))))
+
+(defun factor-hash-equality (keys)
+  "Move an implied equality below a hash join and keep the bare key.
+The planner admits computed keys only for unguarded inner joins. With
+additional keys a NULL could skip evaluation of the selected expression."
+  (destructuring-bind (left right types) keys
+    (when (= (length types) 2)
+      (flet ((keep-key (index)
+               (mapcar (lambda (v) (vector (aref v index))) keys)))
+        (multiple-value-bind (filter index) (local-hash-equality left right types)
+          (when filter (return-from factor-hash-equality (values (keep-key index) filter nil))))
+        (multiple-value-bind (filter index) (local-hash-equality right left types)
+          (when filter (return-from factor-hash-equality (values (keep-key index) nil filter)))))))
+  keys)
+
+(defun implied-equality-rows (rows)
+  "Use PostgreSQL's default equality selectivity for a same-input expression."
+  (max 1 (round (* rows 0.005d0))))
+
+(defun implied-equality-filter-p (node)
+  (and (eq (first node) :filter) (eq (fourth node) :implied-equality)))
+
 (defun allow-computed-hash-keys-p (prepared join)
   "Keep bounded startup and the nested loop's single-comparison COUNT shortcut.
 Until input restrictions are pushed down, a parent filter can guard
@@ -389,6 +423,10 @@ arithmetic that would otherwise run while building the hash table."
        (not (and (eq (first (getf join :qual)) :binop)
                  (plusp (getf prepared :aggregate-count 0))
                  (not (getf prepared :group-keys)) (not (prepared-sorted-aggregate-p prepared))))))
+
+(defun hash-input-scan-plan (index relation path filter)
+  (let ((scan (select-scan-plan-form index relation path t)))
+    (if filter (list :filter filter scan :implied-equality) scan)))
 
 (defun select-two-table-hash-input (relations joins paths prepared)
   "Choose a two-way hash join when full scans make repeated probing costly."
@@ -418,28 +456,36 @@ arithmetic that would otherwise run while building the hash table."
                 (when (or large-p
                           (and residual (null (getf prepared :limit))
                                (pg-class-statistics left) (pg-class-statistics right)))
-                  (let* ((left-bytes (or (select-scan-path-hash-build-bytes (second paths))
-                                         (estimate-hash-build-bytes left left-rows)))
-                         (right-bytes (estimate-hash-build-bytes right right-rows))
-                         (build-left-p (< left-bytes right-bytes))
-                         (preserve-probe-p (member (getf join :type)
-                                                   (if build-left-p '(:right :full) '(:left :full))))
-                         (spill-pages (hash-join-estimated-spill-pages (min left-bytes right-bytes)
-                                                                       left-bytes right-bytes preserve-probe-p))
-                         (left-node (select-scan-plan-form 0 (first relations) (first paths) t))
-                         (right-node (select-scan-plan-form 1 (second relations) (second paths) t)))
-                    (when (if large-p
-                              (not (prefer-streaming-nested-loop-p prepared join left-node right-node relations
-                                                                   spill-pages left-rows right-rows))
-                              (and (null spill-pages)
-                                   (prefer-residual-hash-join-p join keys left-node right-node relations
-                                                                left-rows right-rows)))
-                      (list :hash-join (list* :hash-keys keys :hash-residual residual
-                                              :build-left-p build-left-p
-                                              :estimated-build-bytes (min left-bytes right-bytes)
-                                              :estimated-build-rows (if build-left-p left-rows right-rows)
-                                              :hash-spill-pages spill-pages join)
-                            left-node right-node))))))))))))
+                  (multiple-value-bind (keys left-filter right-filter) (factor-hash-equality keys)
+                    (let* ((left-input (if left-filter (implied-equality-rows left-rows) left-rows))
+                           (right-input (if right-filter (implied-equality-rows right-rows) right-rows))
+                           ;; An empty build suppresses arithmetic on the probe side.
+                           ;; Choose the direction before applying implied selectivity.
+                           (left-size (or (select-scan-path-hash-build-bytes (second paths))
+                                          (estimate-hash-build-bytes left left-rows)))
+                           (right-size (estimate-hash-build-bytes right right-rows))
+                           (build-left-p (< left-size right-size))
+                           (left-bytes (if left-filter (estimate-hash-build-bytes left left-input) left-size))
+                           (right-bytes (if right-filter (estimate-hash-build-bytes right right-input) right-size))
+                           (build-bytes (if build-left-p left-bytes right-bytes))
+                           (preserve-probe-p (member (getf join :type)
+                                                     (if build-left-p '(:right :full) '(:left :full))))
+                           (spill-pages (hash-join-estimated-spill-pages build-bytes
+                                                                         left-bytes right-bytes preserve-probe-p))
+                           (left-node (hash-input-scan-plan 0 (first relations) (first paths) left-filter))
+                           (right-node (hash-input-scan-plan 1 (second relations) (second paths) right-filter)))
+                      (when (if large-p
+                                (not (prefer-streaming-nested-loop-p prepared join left-node right-node relations
+                                                                     spill-pages left-rows right-rows))
+                                (and (null spill-pages)
+                                     (prefer-residual-hash-join-p join keys left-node right-node relations
+                                                                  left-rows right-rows)))
+                        (list :hash-join (list* :hash-keys keys :hash-residual residual
+                                                :build-left-p build-left-p
+                                                :estimated-build-bytes build-bytes
+                                                :estimated-build-rows (if build-left-p left-input right-input)
+                                                :hash-spill-pages spill-pages join)
+                              left-node right-node)))))))))))))
 
 (defun select-unreordered-input (relations joins paths physical-p)
   "Build independently right-preserving comma items before taking their product."

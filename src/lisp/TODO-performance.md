@@ -904,11 +904,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   pairs and 32 inequality controls met 3× CPU and 2× RSS growth.
   Keep the guarded arithmetic and spill checks. Compound ABS projection
   allocated 12.44% more, and inequality controls lost one 2× CPU pair.
+- [x] Apply [implied equality filters](BENCHMARKING-joins.md#implied-equality-filters)
+  before hashing repeated integer keys. Compound ABS now matches C's
+  estimate of 30 joined rows. COUNT fell from 3.02× to 2.48× C CPU,
+  projection from 2.44× to 2.17×. All 64 supplemental comparisons and
+  45 frozen P05.join pairs passed 3× CPU and 2× RSS growth.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Check equivalence-derived filters such as `l.k = r.k AND
-  l.k = abs(r.id)`. C applies `r.k = abs(r.id)` to the right scan and
-  estimates 30 joined rows. Lisp applies the residual at the join and
-  estimates 27.
+  widths. The implied ABS filter still estimates one scan row for 40.
   Window costs still need correlated offsets,
   joint NULL densities, computed ordering keys, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

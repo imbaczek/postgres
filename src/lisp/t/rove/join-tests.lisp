@@ -111,9 +111,38 @@
          (not (funcall swapped (vector n +null+) a))
          (null (hash-join-row-hash (vector n +null+) right types)))))
 
+(cl-spec:defproperty factored-integer-join-preserves-matches
+    ((n (range integer -50000 50000)))
+  (:about factor-hash-equality)
+  (:trials (:normal 64))
+  (let* ((exp '(:binop "+" (:col 1 :type :int4) (:const 1 :type :int4) :type :int4))
+         (keys (list #(1 1) (vector exp 1) #(:int8 :int8)))
+         (shared (vector n (1+ n))))
+    (multiple-value-bind (reduced left right) (factor-hash-equality keys)
+      (let ((filter (bind-implied-hash-equality right))
+            (original (bind-hash-join-key-test (first keys) (bind-hash-input-keys (second keys)) (third keys)))
+            (match (apply #'bind-hash-join-key-test reduced)))
+        (and (null left) (equalp reduced '(#(1) #(1) #(:int8)))
+             (loop for row in (list (vector n (1+ n)) (vector (1+ n) (1+ n))
+                                    (vector n n) (vector +null+ (1+ n))
+                                    (vector n +null+) (vector n (1- n)))
+                   always (eq (funcall original shared row)
+                              (and (funcall filter row) (funcall match shared row)))))))))
+
+(rove:deftest implied-equality-preserves-null-hash-short-circuit
+    (let* ((divide '(:binop "/" (:const 1 :type :int4) (:col 1 :type :int4) :type :int4))
+           (keys (list #(0 0) (vector 1 divide) #(:int4 :int4)))
+           (filter (nth-value 2 (factor-hash-equality keys)))
+           (test (bind-implied-hash-equality filter)))
+      (rove:ok (not (funcall test (vector 0 +null+))))
+      (rove:ok (funcall test #(1 1)))
+      (rove:ok (null (nth-value 2 (factor-hash-equality
+                                   (list #(0 1) (vector 1 divide) #(:int4 :int4))))))))
+
 (rove:deftest hash-join-rechecks-bound-keys
     (unit-check-property 'bound-hash-keys-recheck-every-component)
   (unit-check-property 'computed-hash-keys-use-input-local-slots)
+  (unit-check-property 'factored-integer-join-preserves-matches)
   (let* ((a '(:col 1 :type :int4)) (b '(:col 3 :type :int4))
                                    (join (list :left-width 2 :right-width 1))
                                    (term (list :binop "=" a (list :binop "+" b b :type :int4) :type :bool)))

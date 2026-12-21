@@ -934,6 +934,28 @@ def verify_computed_comparisons(connection, reference, keyed):
             assert actual[field] == expected[field], (sql, field, actual, expected)
         assert sorted(connection.query(sql), key=repr) == sorted(reference.query(sql), key=repr)
 
+    # One bare slot is shared. Check both orientations and conjunct orders.
+    for condition in ("l.k = r.k AND l.k = abs(r.id)", "abs(l.id) = r.k AND l.k = r.k"):
+        sql = keyed.replace("l.k = r.k", condition)
+        node, _ = hash_join_metrics(connection, sql)
+        filtered = next(child for child in node["Plans"] if child["Node Type"] == "Filter")
+        # Only k=1 matches ABS(id), since the other shared key is 2000000000.
+        assert filtered["Plan Rows"] == 1 and filtered["Actual Rows"] == 20, filtered
+        expected = json.loads(reference.query(
+            "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
+        assert node["Plan Rows"] == expected["Plan Rows"] == 30
+        assert sorted(connection.query(sql), key=repr) == sorted(reference.query(sql), key=repr)
+
+    # An empty build must still suppress division on the larger probe input.
+    connection.query("CREATE TABLE null_build (id int, k int)")
+    connection.query("INSERT INTO null_build VALUES " + ",".join(["(1,NULL)"] * 200))
+    connection.query("ANALYZE null_build")
+    sql = ("SELECT l.k FROM null_build l JOIN keys_right r "
+           "ON l.k = r.k AND l.k = 1 / (r.k - 4)")
+    node, _ = hash_join_metrics(connection, sql)
+    assert node["Build Side"] == "Left" and connection.query(sql) == [], node
+    connection.query("DROP TABLE null_build")
+
 
 def verify_cross_type_keys(connection, reference):
     """Keep both source types through equality, unmatched output and spill."""

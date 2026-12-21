@@ -2876,10 +2876,14 @@ retaining values must copy both the row and any borrowed fields."
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
-(defun make-hash-join-input (node relations only-slot &optional probe-key)
+(defun make-hash-join-input (node relations &optional only-slot probe-key)
   "Reuse the scan vector like a TupleTableSlot. Both build tables copy
 retained rows, partition writers consume them synchronously and a probe
 finishes its bucket before the next pull. Only a non-preserved probe can borrow a UUID until its first candidate."
+  (when (implied-equality-filter-p node)
+    (return-from make-hash-join-input
+      (instrument-physical-plan-iterator
+       node (make-physical-filter-iterator node relations nil nil #'make-hash-join-input nil t))))
   (if (eq (first node) :seq-scan)
       (instrument-physical-plan-iterator
        node (make-sequential-select-scan-iterator
@@ -4969,6 +4973,16 @@ whether those bindings cover the whole conjunction."
       (make-array-column-filter qual heap-p)
       (make-scalar-column-comparison-filter qual heap-p)))
 
+(defun bind-implied-hash-equality (qual)
+  "A NULL first key stops HASH-JOIN-ROW-HASH before the second operand.
+The ordinary comparison evaluates both sides, including checked arithmetic."
+  (let ((test (bind-integer-row-comparison qual))
+        (first (third qual)))
+    (if (eq (first first) :col)
+        (let ((slot (1- (second first))))
+          (lambda (row) (and (not (eq (aref row slot) +null+)) (funcall test row))))
+        test)))
+
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot reuse-row-p)
   (let* ((qual (second node))
@@ -4987,7 +5001,8 @@ whether those bindings cover the whole conjunction."
     (multiple-value-bind (fast-filter slot accept-value span-compare bindings)
         (let ((heap-p (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan)))
               (operator (and (eq (first qual) :binop) (second qual))))
-          (cond ((eq (first qual) :and)
+          (cond ((implied-equality-filter-p node) (bind-implied-hash-equality qual))
+                ((eq (first qual) :and)
                  (multiple-value-bind (test checks) (bind-integer-scan-conjunction
                                                      residual (and (not *query-plan-instrumentation-p*)
                                                                    (member (first child) '(:seq-scan :index-scan))))

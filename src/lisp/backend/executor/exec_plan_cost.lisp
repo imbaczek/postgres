@@ -686,7 +686,7 @@ term to be an equality before estimating matches from the key distribution."
 (defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p
                                                                       (pairs (planner-equality-key-pairs join nil)))
   "Combine key selectivities as in clauselist_selectivity without joint statistics.
-Only unfiltered base scans can use full-table distributions. A noninteger key
+Keep base statistics for implied equalities as PostgreSQL does. A noninteger key
 denotes a computed operand without statistics. Use the default distinct
 count for that side while retaining statistics for a bare column opposite it."
   (let* ((left-scan (and pairs (base-scan-through-filters left)))
@@ -699,9 +699,9 @@ count for that side while retaining statistics for a bare column opposite it."
       (let ((base (if (getf join :reordered) (getf left-relation :offset 0) 0))
             (fraction 1.0d0))
         (loop for (a . b) in pairs
-              for left-stats = (when (and (integerp a) (eq (first left) :seq-scan))
+              for left-stats = (when (and (integerp a) (or (eq (first left) :seq-scan) (implied-equality-filter-p left)))
                                  (table-statistics-column left-table (- (1+ a) base)))
-              for right-stats = (when (and (integerp b) (eq (first right) :seq-scan))
+              for right-stats = (when (and (integerp b) (or (eq (first right) :seq-scan) (implied-equality-filter-p right)))
                                   (table-statistics-column right-table (1+ b)))
               do (when (and require-statistics-p (not (and left-stats right-stats)))
                    (return-from explain-equality-join-selectivity nil))
@@ -924,6 +924,10 @@ as cost_qual_eval does even when execution can short-circuit."
   (let* ((child (third node))
          (kind (first child)))
     (when (and rows total (member kind '(:seq-scan :index-scan)))
+      (when (implied-equality-filter-p node)
+        (return-from explain-scan-filter-estimates
+          (values (implied-equality-rows rows) startup
+                  (+ total (* rows 0.0025d0 (or (scalar-expression-cost-units (second node)) 1))))))
       (let* ((conjuncts (where-conjuncts (second node)))
              (indexed-p (eq kind :index-scan))
              (relation (nth (second child) relations))

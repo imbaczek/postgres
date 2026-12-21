@@ -1964,6 +1964,55 @@ at 3× and the candidate 35/36, with one residual miss. CPU passes
 at 2× rose from 15 to 16. All growth pairs passed 2×. Neither
 measurement changes the Suite v1 qualification.
 
+## Implied equality filters
+
+Archive `pg-eqfilter.qYOuzA` compares against `f321df49630`. Follow
+[generate_base_implied_equalities_no_const](../backend/optimizer/path/equivclass.c)
+for two integer equalities sharing one bare key. For
+`l.k = r.k AND l.k = abs(r.id)`, test `r.k = abs(r.id)` on reusable
+right scan rows and hash only `k`. This avoids evaluating ABS again
+for each candidate pair. Both engines estimate 30 joined rows and
+return 2,400. The previous estimate was 27. The default 0.005
+selectivity predicts one passing scan row where 40 pass. Correlated
+expressions can still underestimate memory needs.
+
+Keep the computed-key admission rules and original conjunct order.
+A NULL first key skips the second expression. Choose the build side
+before reducing row estimates so an empty build still suppresses
+probe arithmetic. An earlier draft could swap inputs and divide by
+zero on a previously untouched probe row. The regression uses 200
+all-NULL build keys and 240 probe rows. The separate differential
+fixture includes 2000000000 in place of 2 and passes 20 scan rows.
+
+Run `campaign.sh` with the preceding comparison's eight equality
+and eight inequality cases, four alternating fresh sets on CPU 7.
+Each pair measures eight queries at 64 KiB. Check plans, result
+multisets, counts and RSS bounds. The first compiled draft won
+7/8 affected CPU comparisons but missed one inequality control
+(3.83×). The corrected build also won 7/8. Changes below are
+medians of paired differences relative to the baseline.
+
+| Compound ABS | CPU / C before | CPU / C after | CPU change | Allocation change |
+| --- | ---: | ---: | ---: | ---: |
+| Projection | 2.44× | 2.17× | −10.07% | −22.98% |
+| COUNT | 3.02× | 2.48× | −16.61% | −16.80% |
+
+Equality CPU passes rose from 30 to 32/32 at 3× and 12 to 13 at
+2×. Summed CPU fell from 229.47 to 222.21 ms. Inequality controls
+held 32/32 at 3× and fell from 17 to 16 at 2×, with summed CPU
+down from 309.64 to 301.19 ms. Neither build recorded GC CPU.
+All 64 RSS growth pairs passed 2× in both builds. Maximum absolute
+peak / growth in KiB across both sets was 160,384 / 608 before,
+160,428 / 612 after and 18,000 / 3,564 for C.
+
+The frozen P05.join subset passed 45/45 at 3× CPU, 20/45 at
+2× CPU and 45/45 at 2× RSS growth. Peak / growth reached
+166,500 / 7,196 KiB for Lisp and 28,192 / 13,428 for C.
+This subset leaves the full Suite v1 qualification unchanged.
+Strict compilation, 2,579 unit tests, 1,178 legacy checks,
+planner statistics, differential joins across ten key types
+and seven additional comparisons at both memory budgets passed.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident
