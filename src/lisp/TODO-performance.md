@@ -1227,8 +1227,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   45 frozen P05.join pairs passed 3× CPU and 2× RSS growth.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. The implied ABS filter still estimates one scan row for 40.
-  Window costs still need correlated offsets,
-  joint NULL densities, computed ordering keys, remaining casts, subplans,
+  [Computed window keys](BENCHMARKING-joins.md#p02-and-p06-computed-window-keys)
+  now have startup and total costs for priced scalar expressions.
+  Window costs still need correlated offsets, joint NULL densities,
+  stacked sorts, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

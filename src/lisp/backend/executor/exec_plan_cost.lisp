@@ -10,9 +10,7 @@
     (:project
      (when (every (lambda (target) (eq (first (getf target :expr)) :col)) (second node))
        (explain-sort-input-table (third node) relations)))
-    (:window-input
-     (when (every (lambda (key) (member (first key) '(:col :const))) (second node))
-       (explain-sort-input-table (third node) relations)))
+    (:window-input (explain-sort-input-table (third node) relations))
     ((:limit :filter) (explain-sort-input-table (third node) relations))))
 
 (defconstant +query-sort-merge-fan-in+ 32)
@@ -209,21 +207,28 @@ A partial result may prefer cheap startup. Keep that choice for bounded queries.
               (or (merge-path) (hash-path))))))))
 
 (defun explain-window-group-size (table keys rows)
-  "Estimate rows per partition or peer group from the underlying columns.
-Collapse repeated keys and constants. In the absence of joint statistics,
-assume independent columns and cap the product at the available rows."
+  "Estimate rows per group from component columns as in estimate_num_groups.
+Count shared columns once, including across partition and peer keys since
+a partition key cannot distinguish peers within its own partition."
   (let ((columns nil) (groups 1))
-    (dolist (key keys)
-      (let ((input (window-input-expression key)))
-        (case (first input)
-          (:const)
-          (:col
-           (let ((column (second input)))
-             (unless (member column columns)
-               (push column columns)
-               ;; DEFAULT_NUM_DISTINCT in utils/selfuncs.h.
-               (setf groups (min rows (* groups (or (explain-column-groups table column rows) 200)))))))
-          (otherwise (return-from explain-window-group-size nil)))))
+    (dolist (key (remove-duplicates keys :test #'equal))
+      (let ((input (window-input-expression key)) (variable-p nil))
+        (cond
+          ((eq (expr-type input) :bool) (setf groups (min rows (* groups 2))))
+          (t
+           (some-local-plan-expression
+            (lambda (node walk)
+              (declare (ignore walk))
+              (case (first node)
+                (:col (setf variable-p t) (pushnew (second node) columns))
+                ((:outer-ref :subplan) (return-from explain-window-group-size nil)))
+              nil)
+            input)
+           (when (and (not variable-p) (analyzed-expression-volatile-p input))
+             (return-from explain-window-group-size 1))))))
+    (dolist (column columns)
+      ;; DEFAULT_NUM_DISTINCT in utils/selfuncs.h.
+      (setf groups (min rows (* groups (or (explain-column-groups table column rows) 200)))))
     (/ rows groups)))
 
 (defun strict-integer-operator (input)
@@ -583,9 +588,20 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
       (charge (getf function :aggregate-filter)))
     units))
 
-(defun explain-window-cost (stage rows startup total table)
+(defun window-key-cost (keys rows)
+  "Price each projected input slot once, even when several functions share it."
+  (when rows
+    (* rows 0.0025d0
+       (loop for key in keys
+             for units = (scalar-expression-cost-units (window-input-expression key))
+             unless units do (return-from window-key-cost nil)
+               sum units))))
+
+(defun explain-window-cost (stage rows startup total table &optional projected-keys)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
-Keep the internal sort blocking."
+Keep the internal sort blocking. As in create_windowagg_path, charge
+projected expressions in the target separately from the input path.
+This estimates target costs even when execution reuses a stored key."
   (let* ((functions (getf stage :functions))
          (frame (getf stage :frame))
          (moving-head-p (window-frame-head-moves-p frame))
@@ -605,11 +621,16 @@ Keep the internal sort blocking."
                         for count = (window-function-cost-units function moving-offset-p)
                         unless count do (return-from explain-window-cost rows)
                           sum count))
-           (operators (+ calls (length (getf stage :partition)) (length (getf stage :order))))
+           (operators (+ calls
+                         (length (remove-duplicates (getf stage :partition) :test #'equal))
+                         (length (remove-duplicates (mapcar #'car (getf stage :order)) :test #'equal))))
+           ;; create_windowagg_path adds target evaluation after prorating startup.
+           (projection (window-key-cost projected-keys rows))
            (cost (+ total (* rows (+ 0.01d0 (* 0.0025d0 operators)))))
-           (first-rows (explain-window-startup-rows stage rows table)))
+           (first-rows (and projection (explain-window-startup-rows stage rows table))))
       (if first-rows
-          (values rows (+ startup (* (- cost startup) (/ (1- (max 1 (round first-rows))) rows))) cost)
+          (values rows (+ startup (* (- cost startup) (/ (1- (max 1 (round first-rows))) rows)))
+                  (+ cost projection))
           rows))))
 
 (defun explain-equality-join-mcv-selectivity (left-stats right-stats left-mcv right-mcv)
@@ -1115,15 +1136,16 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                   (explain-nested-loop-estimates node input (second children)
                                                  (getf (query-plan-prepared plan) :relations)))
                  (:window-input
-                  (if (every (lambda (key) (member (first key) '(:col :const))) (second node))
-                      (values rows startup total)
-                      rows))
+                  (let ((cost (and total (window-key-cost (second node) rows))))
+                    (if cost (values rows startup (+ total cost)) rows)))
                  (:window
                   (let* ((stage (second node))
                          (table (when total
                                   (explain-sort-input-table
                                    (third node) (getf (query-plan-prepared plan) :relations)))))
-                    (explain-window-cost stage rows startup total table)))
+                    (explain-window-cost stage rows startup total table
+                                         (when (eq (first (third node)) :window-input)
+                                           (second (third node))))))
                  (:hash-aggregate
                   (explain-hash-aggregate-estimates
                    node rows total (getf (query-plan-prepared plan) :relations)))

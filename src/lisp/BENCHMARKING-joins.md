@@ -894,6 +894,55 @@ planning stayed at 17.50 MB. Candidate peak and maximum growth were
 Other jobs ran on separate cores. The supplemental archive is
 `../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
 
+## P02 and P06 computed window keys
+
+The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) prices
+shared partition and order expressions before sorting. As in
+[create_windowagg_path](../backend/optimizer/util/pathnode.c#L3477),
+the target charge also contributes to total cost after startup has
+been prorated. Execution still computes a shared key once. This change
+affects EXPLAIN estimates only and leaves path selection unchanged.
+
+On the [1,000-row window fixture](t/interop/windows.py), compare
+WindowAgg startup and total costs for 24 computed shapes and two plain
+controls. At `60b8dfb3bc7` only the controls had both costs. Now 24/26
+match C to the printed precision. For example, ordering by `k*2+1`
+gives 71.58 startup and 92.33 total on both engines. Ordering by
+a volatile stored call with cost seven gives 84.08 and 117.33.
+
+Two exceptions remain. With `PARTITION BY k+1 ORDER BY k+1`, both totals
+are 89.83. Lisp counts the shared column once and estimates startup at
+69.31. C estimates order groups inside the partition and gives 67.53.
+Two frames requiring stacked sorts still lack a top-level cost.
+Group counts use component column statistics, treat variable-free
+stored calls conservatively as volatile, and lack joint statistics.
+Sort I/O still uses heap width, which can understate wide computed keys.
+
+On CPU 10 alternate the original and new estimators in both orders
+on one server. Run eight pairs of 16 requests per shape for nine
+computed orderings and two plain controls. Check the estimated row
+count and presence of startup cost for EXPLAIN, or the first result
+row for LIMIT. The table gives paired median changes including GC.
+Computed EXPLAIN now produces additional JSON fields.
+
+| Keys | Request | Pairs | CPU | Elapsed | Allocation |
+|---|---|---:|---:|---:|---:|
+| Computed | EXPLAIN JSON | 72 | +6.92% | +2.83% | +5.20% |
+| Computed | LIMIT 1 | 72 | −0.18% | −0.34% | −0.02% |
+| Plain | EXPLAIN JSON | 16 | +0.35% | +0.43% | +1.41% |
+| Plain | LIMIT 1 | 16 | +0.30% | −0.95% | −0.001% |
+
+On CPU 6 both builds passed all 24 P06 CPU pairs at 3× and all 24
+RSS growth pairs at 2×. CPU pairs at 2× fell from 24 to 23, with one
+narrow range execution at 2.013×. Both planning medians improved
+relative to C and all three execution medians rose. These controls
+do not use window keys. Other work ran on separate cores. Peak and
+maximum growth in KiB were 165,896 / 6,096 → 165,680 / 5,784 for Lisp
+and 28,600 / 13,848 → 28,356 / 13,896 for C.
+The archive `../pg-ha-artifacts/pg-window-key-cost.AgQrm2` contains
+`parent.log`, `more.log`, `allkeys.log`, `paired.py` and
+`p06summary.py parent candidate`. Suite v1 is unchanged.
+
 ## P06 startup for integer RANGE lookups
 
 The [estimator](backend/executor/exec_plan_cost.lisp) can now price

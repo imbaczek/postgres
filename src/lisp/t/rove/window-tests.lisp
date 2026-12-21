@@ -399,8 +399,21 @@
       ;; Each bucket spans residues 1, 2, 3, 0, 1, plus the current row.
       (rove:ok (< (abs (- (estimate "%" 4) 2.4d0)) 1d-9)))))
 
+(cl-spec:defproperty window-computed-key-cost
+    ((rows (range integer 1 5000)) (distinct (range integer 1 100)))
+  (:about explain-window-group-size window-key-cost)
+  (:trials (:normal 64))
+  (let* ((stats (make-pg-column-statistics :distinct-count distinct :null-fraction 0d0))
+         (table (make-pg-class :statistics (make-pg-table-statistics :columns (vector stats))))
+         (input '(:binop "+" (:col 1 :type :int4) (:col 1 :type :int4) :type :int4))
+         (key (list :col 2 :type :int4 :window-input-expression input)))
+    (and (= (/ rows (min rows distinct)) (explain-window-group-size table (list key) rows))
+         (= (* rows 0.0025d0) (window-key-cost (list key) rows)))))
+
 (rove:deftest window-operator-cost-coverage
     (unit-check-property 'window-operator-cost-scales-with-input)
+  (unit-check-property 'window-computed-key-cost)
+  (rove:ng (window-key-cost '((:subplan nil)) 1000))
   (unit-check-property 'window-typmod-cost-follows-relabel)
   (rove:ng (scalar-cast-cost-units '(:cast (:col 1) :typmod -1)))
   (rove:ok (= 2 (scalar-cast-cost-units '(:cast (:col 1 :type :json) :type :jsonb :typmod -1))))
