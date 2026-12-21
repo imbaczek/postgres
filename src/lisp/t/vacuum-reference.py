@@ -33,9 +33,12 @@ def phases(group):
     yield "freeze", "VACUUM (FREEZE) vacuum_probe"
 
 
-def workload(group, rows):
-    return dict(group=group, rows=rows, single_row=group in ("single", "adjacent"),
-                delete_stride=10, count_after_each_phase=True, repeat_scan=group == "adjacent")
+def workload(group, rows, deletion_cost=False):
+    config = dict(group=group, rows=rows, single_row=group in ("single", "adjacent"),
+                  delete_stride=10, count_after_each_phase=True, repeat_scan=group == "adjacent")
+    if deletion_cost:
+        config["deletion_cost"] = True
+    return config
 
 
 def session(connections, server):
@@ -46,9 +49,9 @@ def session(connections, server):
     return conn, pid, counters, ready
 
 
-def measure(engine, group, case, rows, sample):
+def measure(engine, group, case, rows, sample, *, deletion_cost=False):
     conn, pid, counters, ready = engine
-    config = workload(group, rows)
+    config = workload(group, rows, deletion_cost)
     populate(conn, case, rows, single_row=config["single_row"])
     expected = rows
     stride = config["delete_stride"]
@@ -59,16 +62,23 @@ def measure(engine, group, case, rows, sample):
 
     for phase, sql in phases(group):
         if phase == "deleted":
-            conn.query(f"DELETE FROM vacuum_probe WHERE id % {stride} = 0")
+            delete = f"DELETE FROM vacuum_probe WHERE id % {stride} = 0"
+            if deletion_cost:
+                yield reference["measure_record"](conn, pid, counters, sample, case, "delete",
+                                                  delete, ready, config, capture_io=True, capture_wal=True)
+            else:
+                conn.query(delete)
             expected -= rows // stride
         record = reference["measure_record"](conn, pid, counters, sample, case, phase,
-                                             scan if phase == "scan" else sql, ready, config, capture_io=True)
+                                             scan if phase == "scan" else sql, ready, config, capture_io=True,
+                                             capture_wal=deletion_cost and phase == "deleted")
         # Preserve the interphase reads from the original four comparisons.
         if phase == "scan":
             scan(conn)
         if conn.query("SELECT count(*) FROM vacuum_probe") != [[str(expected)]]:
             raise ValueError(f"{case} wrong row count after {phase}")
-        yield record
+        if not deletion_cost or phase == "deleted":
+            yield record
     [[pages, frozen]] = conn.query("SELECT relpages, relallfrozen FROM pg_catalog.pg_class "
                                   "WHERE oid = 'vacuum_probe'::regclass")
     if int(pages) <= 0 or pages != frozen:
@@ -76,7 +86,7 @@ def measure(engine, group, case, rows, sample):
     conn.query("DROP TABLE vacuum_probe")
 
 
-def run(binaries, group):
+def run(binaries, group, *, deletion_cost=False):
     blocks, repeats, cases = GROUPS[group]
     for block in range(blocks):
         with reference["paired_servers"](binaries, block + 1) as servers:
@@ -85,17 +95,18 @@ def run(binaries, group):
                 for i in range(repeats):
                     sample = block * repeats + i + 1
                     records = [record for engine in engines
-                               for record in measure(engine, group, case, rows, sample)]
+                               for record in measure(engine, group, case, rows, sample, deletion_cost=deletion_cost)]
                     for record in records:
                         print(json.dumps(record), flush=True)
                     engines.reverse()
 
 
-def report(path, group):
+def report(path, group, *, deletion_cost=False):
     blocks, repeats, cases = GROUPS[group]
-    expected = {case + "." + phase: workload(group, rows)
-                for case, rows in cases.items() for phase, _ in phases(group)}
-    results = reference["diagnostic_report"](path, expected, blocks * repeats, set())
+    labels = ("delete", "deleted") if deletion_cost else [phase for phase, _ in phases(group)]
+    expected = {case + "." + phase: workload(group, rows, deletion_cost)
+                for case, rows in cases.items() for phase in labels}
+    results = reference["diagnostic_report"](path, expected, blocks * repeats, set(), wal=deletion_cost)
     io = {}
     for line in path.read_text().splitlines():
         record = json.loads(line)
@@ -114,16 +125,18 @@ def report(path, group):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", required=True, choices=GROUPS)
+    parser.add_argument("--deletion-cost", action="store_true",
+                        help="report only DELETE and the following VACUUM, with WAL insert byte counts")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--postgres-bin", type=Path)
     action.add_argument("--report", type=Path, metavar="JSONL")
     args = parser.parse_args()
     if args.report:
-        print(json.dumps(report(args.report, args.group), indent=2))
+        print(json.dumps(report(args.report, args.group, deletion_cost=args.deletion_cost), indent=2))
     else:
         if len(os.sched_getaffinity(0)) != 1 or not __debug__:
             parser.error("pin to one CPU and enable Python assertions")
-        run(args.postgres_bin.resolve(), args.group)
+        run(args.postgres_bin.resolve(), args.group, deletion_cost=args.deletion_cost)
 
 
 if __name__ == "__main__":

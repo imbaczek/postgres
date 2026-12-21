@@ -21,6 +21,9 @@ LIMIT 10000 at 5,000 basis points and P04 external concurrent build
 each missed once without measured GC. Keep deletion cleanup separate
 from these groups. It still missed 93/96 CPU pairs in the
 [vacuum comparison](BENCHMARKING-diagnostics.md#p03-vacuum-of-single-row-inserts).
+The [separate DELETE diagnostic](BENCHMARKING-diagnostics.md#separating-delete-from-vacuum)
+also missed all 96 DELETE pairs at 3× CPU, median 5.847×. Keep those
+timings separate from the 396 cleanup pairs.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

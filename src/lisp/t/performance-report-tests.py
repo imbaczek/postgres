@@ -13,6 +13,34 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_vacuum_deletion_cost(self):
+        vacuum = runpy.run_path(str(Path(__file__).with_name("vacuum-reference.py")))
+        config = vacuum["workload"]("single", 5000, True)
+        counters = dict.fromkeys(("syscr", "syscw", "rchar", "wchar", "read_bytes", "write_bytes"), 0)
+        rows = [dict(engine=engine, case="int4_index", phase=phase, sample=i,
+                     workload=config, cpu_ns=100, wall_ns=200, ready_rss_kib=100, peak_before_kib=110,
+                     peak_after_kib=112, peak_growth_kib=12, allocated_bytes=50, gc_cpu_ns=0,
+                     wal_insert_bytes=i * size, process_io=counters)
+                for phase, size in (("delete", 10), ("deleted", 20))
+                for i in range(1, 13) for engine in ("c", "lisp")]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records, deletion_cost=True):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return vacuum["report"](path, "single", deletion_cost=deletion_cost)
+
+            result = report(rows)
+            self.assertEqual(result["int4_index.delete"]["lisp"]["wal_insert_bytes"], 65)
+            self.assertEqual(result["int4_index.deleted"]["c"]["wal_insert_bytes"], 130)
+            with self.assertRaises(ValueError):
+                report(rows, False)
+            with self.assertRaises(ValueError):
+                report(rows[1:])
+            for change in (dict(wal_insert_bytes=0), dict(workload=vacuum["workload"]("single", 5000))):
+                with self.assertRaises(ValueError):
+                    report([dict(rows[0], **change), *rows[1:]])
+
     def test_point_setup_keys(self):
         setup = runpy.run_path(str(Path(__file__).with_name("point-setup-reference.py")))
         cases = dict(setup["cases"]())

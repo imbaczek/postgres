@@ -942,6 +942,42 @@ control rose 10.73%. Across all 40 pairs CPU fell 2.55%. Discarded.
 Local archive `../pg-ha-artifacts/pg-snapshot-gate.GQUWB8` holds
 both group runs, profiles, report checks and the discarded experiment.
 
+### Separating DELETE from VACUUM
+
+At `8d0624d37ba` the [four groups](#p03-vacuum-cleanup-reference)
+passed 295/396 CPU pairs at 3× and all 396 growth pairs at 2×.
+Deletion cleanup passed 2/96 CPU pairs, median 5.200× C. Peak RSS
+maxima were 291,868 / 144,732 KiB for Lisp / C, with growth of
+132,172 / 130,420 KiB.
+
+For a separate diagnostic add `--deletion-cost` to both invocations
+of `vacuum-reference.py` above. Use separate output paths. The same
+setup, scans, counts and final freeze checks run, with only the DELETE
+(`delete`) and following VACUUM (`deleted`) reported. Each operation has
+96 paired observations. Run bulk and holdout together, then single
+and adjacent as the first two finish. Keep CPUs 8 and 9 separate in time.
+
+| Group and key | DELETE CPU / C | VACUUM CPU / C | DELETE WAL KiB Lisp / C | VACUUM WAL KiB Lisp / C |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 5.522 | 5.057 | 3564 / 552 | 8769 / 129 |
+| Bulk int8 | 5.847 | 5.096 | 3627 / 552 | 9460 / 129 |
+| Bulk heap varchar | 9.158 | 7.014 | 8205 / 282 | 7360 / 72 |
+| Shuffled int4 | 5.493 | 3.627 | 1429 / 221 | 3296 / 53 |
+| Shuffled int8 | 5.715 | 4.124 | 1429 / 221 | 3581 / 53 |
+| Indexed varchar | 7.393 | 8.800 | 3291 / 113 | 7665 / 60 |
+| Single int4 | 5.472 | 3.875 | 193 / 28 | 420 / 7 |
+| Single shuffled int8 | 4.815 | 3.711 | 193 / 28 | 456 / 7 |
+| Single heap varchar | 6.333 | 5.070 | 835 / 28 | 737 / 8 |
+
+CPU and process I/O cover the Lisp process and C session backend.
+WAL measures cluster insert-position movement across the statement
+and surrounding counter probes. It includes padding and concurrent
+activity. Physical writes have separate counters. The table gives
+medians. DELETE alone missed 96/96 CPU pairs at 3×, median 5.847×.
+VACUUM missed 94/96, median 4.970×. All 192 RSS growth pairs met 2×.
+Absolute peaks reached 295,156 / 144,940 KiB, growth 135,364 / 130,564.
+See `../pg-ha-artifacts/pg-vacuum-delete.GRKUYh` for both runs.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing
