@@ -1308,6 +1308,77 @@ shutdown passed. These diagnostics are separate from Suite v1.
 Local archive `../pg-ha-artifacts/pg-int-qual.qXLo6r` includes the
 drivers, patches, observations and test logs.
 
+### Reusing visibility map pages during row changes
+
+Like [heap_delete](../backend/access/heap/heapam.c), a page claim must
+publish its header changes and visibility clear together. Successive
+heap blocks often share the same 8 KiB map page. The first clear can
+stage a private copy. Subsequent clears can update a single byte at
+outer batch publication if the map is still resident, recyclable
+and unborrowed, and the current write would preserve the entire WAL
+contributor list. The [shared publication code](backend/access/heap/visibilitymap.lisp)
+also serves lazy VACUUM. Nested batches stage replacements so reads
+see the edit and abort can discard it.
+
+Instrumenting the new build on the bulk and holdout groups found
+one full map write per DELETE. The heap varchar case deferred 1,020
+of 1,021 edits to publication, indexed varchar 408 of 409, both bulk
+integers 442 of 443 and both shuffled integers 176 of 177.
+
+Against `f5cc8d14a13`, run the [separate DELETE diagnostic](#separating-delete-from-vacuum)
+on all four groups with C and both builds in each block. Reverse
+order after each sample. Changes are medians of paired changes and
+ratios are medians of individual comparisons to C.
+
+| DELETE inputs | CPU wins | CPU | Allocation | Parent / C | New / C |
+|---|---:|---:|---:|---:|---:|
+| Integer | 45/66 | −6.61% | −78.13% | 2.818 | 2.563 |
+| Varchar | 21/30 | −10.48% | −59.22% | 6.045 | 5.334 |
+| All | 66/96 | −8.82% | −75.21% | 3.141 | 3.032 |
+
+DELETE wall time fell 9.16%. CPU passes rose from 45 to 48 at 3×
+and 4 to 9 at 2×. The following VACUUM fell from 7 to 4 at 3×.
+Combined within each pair, the statements won 58/96 with 5.81% less
+CPU, 6.22% less wall time and 19.75% less allocation. The 48 pairs
+without measured GC saved 3.71% CPU. Combined CPU rose 2.03% and
+3.09% in the two separate-insert groups. All 192 RSS growth pairs
+met 2×. Absolute peaks for parent / new / C were 287,660 / 278,884 /
+144,760 KiB and growth reached 127,348 / 119,208 / 130,384 KiB.
+
+On one server per group, alternate parent and new code in ABBA
+order six times per bulk and holdout case. DELETE won 67/72
+(−7.50% CPU, −79.06% allocation). The following VACUUM rose 3.11%
+and the combined CPU fell 2.78%. [Varying the deletion stride](#varying-the-size-of-maintenance-records)
+gave 35/36 DELETE wins (−8.65% CPU, −78.11% allocation), with
+VACUUM down 0.94% and combined CPU down 4.53%.
+
+The original 396 comparisons leave DELETE untimed. CPU passes fell
+from 295 to 292 at 3× and 290 to 282 at 2×. Complete 3× phases
+fell from 27 to 25, with 28/38 medians passing on both builds.
+Post-delete VACUUM gained one 3× pair, with median CPU down 1.66%.
+Four control misses coincided with GC on the new build. These were
+bulk heap varchar repeat samples 2, 8 and 14, and single int4 freeze
+sample 6. Repeat heap varchar CPU rose 11.34%. On a shared server
+it fell 8.89% over 12 pairs, with no measured GC in that phase.
+Keep the separate-build misses in the record and monitor GC timing.
+All 396 RSS growth pairs met 2×. Absolute peaks for parent / new / C
+were 284,968 / 274,096 / 144,728 KiB and maximum growth was
+124,888 / 114,048 / 130,424 KiB.
+
+All 12 P01 DML and 15 read control pairs met 3× CPU and 2× RSS
+growth. Dense DELETE rose 7.12% in three fresh comparisons and
+7.56% on one server over 12 pairs. Two more servers alternated
+modes in reverse order of each other (+3.26% and −1.46% over 24 pairs each),
+with a pooled median of −0.54%. All final rows matched.
+
+Strict compilation, 2,617 unit tests, 1,178 legacy checks, DML,
+concurrency, portal snapshots, VACUUM, physical replay, crash recovery
+and shutdown passed. The local archive `../pg-ha-artifacts/pg-claims.ruv47C`
+includes the scripts, records, test logs and reports. Use `bytype.py`
+for the separate diagnostic, `summary.py` for the original comparison
+and `aggregate.py verify*.jsonl` or `aggregate.py vary*.jsonl` for
+the paired implementation switches. Suite v1 is unchanged.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze

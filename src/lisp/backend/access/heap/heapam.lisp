@@ -1371,9 +1371,10 @@ sees page edits that reached the buffer manager."
         (let ((tid (pop successors)))
           (write-heap-successor page (cdr item) (car tid) (cdr tid)))))
     (sb-sys:without-interrupts
-      (if *wal-dirty-page-recycle-pool*
-          (publish-heap-page relfilenode block page :recycle)
-          (publish-heap-page relfilenode block page t))
+      (with-visibilitymap-page-batch (relfilenode block 0)
+        (buf-write relfilenode block page :main
+                   (if *wal-dirty-page-recycle-pool* :recycle :take-ownership))
+        t)
       (when recording (setf (backend-heap-undo-log *backend*) journal))
       (mark-dirty relfilenode)))
   (if update-p (values t successors) t))

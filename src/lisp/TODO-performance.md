@@ -53,6 +53,12 @@ and all-phase 3× passes rose from 293 to 294 of 396. All nine
 cleanup medians still miss. Watch initial int8 VACUUM and the
 varying-density shuffled int8 control. Further work needs to address
 both page staging and durable publication.
+[Reusing private visibility map pages](BENCHMARKING-diagnostics.md#reusing-visibility-map-pages-during-row-changes)
+cut DELETE CPU 8.82% and allocation 75.21%. DELETE passed 48/96
+at 3× and combined DELETE plus VACUUM CPU fell 5.81%. The original
+cleanup run kept 28/38 passing medians but lost three 3× pairs net.
+Track repeat heap varchar GC and separate-insert costs. The two
+varchar layouts and separate inserts still miss the DELETE target.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

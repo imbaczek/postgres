@@ -180,50 +180,42 @@ the compare and publication from concurrent heap writers.
 COMPACTED-P certifies that rebuilding this proposal cleared its free space.
 VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
   (unless
-      (let ((outer (null *wal-page-batch*)) vm-page vm-offset vm-byte)
-        (with-write-lock
-          (with-wal-page-batch
-            :on-publish (when vm-page (setf (aref vm-page vm-offset) vm-byte))
-            (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
-                                                  source-page relfilenode block :main)
-                      (with-buf-read-page
-                          (current-page relfilenode block :main
-                                        *vacuum-compare-page* *vacuum-compare-page-handle*)
-                        (and current-page
-                             (or (eq current-page source-page)
-                                 (zerop (compare-octet-vector-to-span
-                                         source-page current-page 0 (length current-page)))))))
-              (when write-page-p
-                (multiple-value-bind (anchor source-crc)
-                    (vacuum-page-committed-anchor block source-page)
-                  (let ((redo (when anchor
-                                (destructuring-bind (batch-start start end &rest ownership) anchor
-                                  (declare (ignore ownership))
-                                  (wal-encode-vacuum-page-redo
-                                   source-page page *vacuum-redo-scratch* relfilenode block
-                                   batch-start start end nil source-crc *vacuum-redo-actions*
-                                   *vacuum-compaction-page* derived-action-bytes)))))
-                    (buf-write relfilenode block page :main nil t
-                               (if (and compacted-p *wal-certified-page-gaps-p*)
-                                   (- (page-upper page) (page-lower page))
-                                   0))
-                    (when *vacuum-redo-candidates*
-                      (if redo
-                          (setf (gethash block *vacuum-redo-candidates*)
-                                (list (sb-ext:make-weak-pointer
-                                       (gethash (wal-page-key relfilenode block) *wal-page-batch*))
-                                      anchor redo))
-                          (remhash block *vacuum-redo-candidates*))))))
-              (if (zerop visibility-status)
-                  (unless vm-known-clear-p
-                    (visibilitymap-clear relfilenode block))
-                  (progn
-                    (when outer
-                      (multiple-value-setq (vm-page vm-offset vm-byte)
-                        (visibilitymap-prepare-dirty-byte-update relfilenode block visibility-status)))
-                    (unless vm-page
-                      (visibilitymap-set-status relfilenode block visibility-status *vacuum-visibility-page*))))
-              t))))
+      (with-write-lock
+        (with-visibilitymap-page-batch
+            (relfilenode block (unless (and vm-known-clear-p (zerop visibility-status))
+                                 visibility-status)
+                         *vacuum-visibility-page*)
+          (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
+                                                source-page relfilenode block :main)
+                    (with-buf-read-page
+                        (current-page relfilenode block :main
+                                      *vacuum-compare-page* *vacuum-compare-page-handle*)
+                      (and current-page
+                           (or (eq current-page source-page)
+                               (zerop (compare-octet-vector-to-span
+                                       source-page current-page 0 (length current-page)))))))
+            (when write-page-p
+              (multiple-value-bind (anchor source-crc)
+                  (vacuum-page-committed-anchor block source-page)
+                (let ((redo (when anchor
+                              (destructuring-bind (batch-start start end &rest ownership) anchor
+                                (declare (ignore ownership))
+                                (wal-encode-vacuum-page-redo
+                                 source-page page *vacuum-redo-scratch* relfilenode block
+                                 batch-start start end nil source-crc *vacuum-redo-actions*
+                                 *vacuum-compaction-page* derived-action-bytes)))))
+                  (buf-write relfilenode block page :main nil t
+                             (if (and compacted-p *wal-certified-page-gaps-p*)
+                                 (- (page-upper page) (page-lower page))
+                                 0))
+                  (when *vacuum-redo-candidates*
+                    (if redo
+                        (setf (gethash block *vacuum-redo-candidates*)
+                              (list (sb-ext:make-weak-pointer
+                                     (gethash (wal-page-key relfilenode block) *wal-page-batch*))
+                                    anchor redo))
+                        (remhash block *vacuum-redo-candidates*))))))
+            t)))
     (return-from try-vacuum-page-publication nil))
   (when (and write-page-p *vacuum-publication-countdown*
              (zerop (decf *vacuum-publication-countdown*)))

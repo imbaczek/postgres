@@ -1086,6 +1086,18 @@ REUSE-RETIRED-PAGE-P allows an owned read of a spilled page to reuse a retired v
          (when (and scratch (not (eq page scratch))) (vector-push scratch pool))
          (values page nil))))))
 
+(defun wal-page-write-contributors (xids dirty)
+  "Extend the immutable contributor list for the current page write.
+Return the same list when it already covers the writer and all required
+markers, so a private byte edit can preserve the page's bookkeeping."
+  (let ((xid (and *backend* (backend-xid *backend*))))
+    (when (and dirty (not (member 1 xids :test #'eql))) (pushnew 0 xids :test #'eql))
+    (pushnew 1 xids :test #'eql)
+    (unless (and *wal-row-page-write-p* xid (>= xid 3) (>= (logand xid #xffffffff) 3))
+      (pushnew 0 xids :test #'eql))
+    (when xid (pushnew xid xids :test #'eql))
+    xids))
+
 (defun wal-note-page-xid-under-lock (key)
   "Carry contributors from the visible dirty page into the new version.
 The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
@@ -1098,17 +1110,8 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
                    (wal-pending-page-reference key)
                  (declare (ignore reference))
                  (values present contributors))))
-    (let ((contributors (if *wal-page-batch* *wal-page-batch-xids* *wal-page-cache-xids*))
-          ;; Contributor lists are immutable. PUSHNEW extends only this
-          ;; binding, leaving older and pending page versions unchanged.
-          (xids prior)
-          (xid (and *backend* (backend-xid *backend*))))
-      (when (and dirty (not (member 1 xids :test #'eql))) (pushnew 0 xids :test #'eql))
-      (pushnew 1 xids :test #'eql)
-      (unless (and *wal-row-page-write-p* xid (>= xid 3) (>= (logand xid #xffffffff) 3))
-        (pushnew 0 xids :test #'eql))
-      (when xid (pushnew xid xids :test #'eql))
-      (setf (gethash key contributors) xids)))
+    (setf (gethash key (if *wal-page-batch* *wal-page-batch-xids* *wal-page-cache-xids*))
+          (wal-page-write-contributors prior dirty)))
   (values))
 
 (defun wal-merge-page-xids (source destination)

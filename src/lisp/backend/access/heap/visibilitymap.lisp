@@ -104,8 +104,9 @@ all-frozen range because new XIDs cannot precede its removal horizon."
                                           (aref page last))))))))))
     (values visible frozen)))
 
-(defun visibilitymap-clear (relfilenode heap-block)
-  "Clear set visibility bits without replacing absent or already clear pages."
+(defun visibilitymap-clear (relfilenode heap-block &optional (ownership :take-ownership))
+  "Clear set visibility bits without replacing absent or already clear pages.
+:RECYCLE allows later batch edits to reuse the private map copy."
   (with-wal-page-batch
     (multiple-value-bind (vm-block byte-offset bit-shift)
         (visibilitymap-location heap-block)
@@ -117,7 +118,7 @@ all-frozen range because new XIDs cannot precede its removal horizon."
         (when replacement
           (setf (aref replacement byte-offset)
                 (logandc2 (aref replacement byte-offset) mask))
-          (buf-write relfilenode vm-block replacement :visibility :take-ownership)))))
+          (buf-write relfilenode vm-block replacement :visibility ownership)))))
   (values))
 
 (defun visibilitymap-check-status (status)
@@ -138,11 +139,10 @@ the ordinary copy-on-write path."
       (let* ((key (wal-page-key node vm-block :visibility))
              (reference (gethash key *wal-page-cache*))
              (page (and (wal-dirty-reference-p reference) (wal-dirty-reference-page reference)))
-             (xids (gethash key *wal-page-cache-xids*))
-             (xid (and *backend* (backend-xid *backend*))))
+             (xids (gethash key *wal-page-cache-xids*)))
         (when (and page (wal-dirty-reference-recyclable-p reference)
                    (not (gethash key *wal-page-batch*))
-                   (member 0 xids) (member 1 xids) (or (not xid) (member xid xids))
+                   (eq xids (wal-page-write-contributors xids t))
                    (not (buf-page-borrowed-p page)))
           (values page offset (dpb status (byte 2 shift) (aref page offset))))))))
 
@@ -179,6 +179,32 @@ WORKSPACE is a private page buffer whose contents WAL copies before retaining th
                            (setf (aref new-page byte-offset) (ash status bit-shift)))
                          (buf-write relfilenode map-block new-page :visibility :take-ownership))))))))
   (values))
+
+(defun visibilitymap-stage-update (node block status workspace outer)
+  "Stage a replacement or return one deferred edit for the outer publication."
+  (when status
+    (when outer
+      (multiple-value-bind (page offset byte) (visibilitymap-prepare-dirty-byte-update node block status)
+        (when page (return-from visibilitymap-stage-update (values page offset byte)))))
+    (if (zerop status)
+        (visibilitymap-clear node block :recycle)
+        (visibilitymap-set-status node block status workspace)))
+  (values))
+
+(defmacro with-visibilitymap-page-batch ((node block status &optional workspace) &body body)
+  "Publish BODY's heap writes and finish with one visibility map edit.
+A false body result or NIL status skips the map edit. Nested batches
+stage a full map version for subsequent reads and rollback. Only the
+outer batch can defer the byte store until publication succeeds."
+  (let ((outer (gensym "OUTER-")) (page (gensym "VM-PAGE-"))
+                                  (offset (gensym "OFFSET-")) (byte (gensym "BYTE-")))
+    `(let ((,outer (null *wal-page-batch*)) ,page ,offset ,byte)
+       (with-wal-page-batch
+         :on-publish (when ,page (setf (aref ,page ,offset) ,byte))
+         (when (progn ,@body)
+           (multiple-value-setq (,page ,offset ,byte)
+             (visibilitymap-stage-update ,node ,block ,status ,workspace ,outer))
+           t)))))
 
 (defun visibilitymap-mark-visible (relfilenode heap-block &optional all-frozen)
   (visibilitymap-set-status
