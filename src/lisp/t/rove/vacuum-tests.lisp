@@ -413,8 +413,8 @@
                    (symbol-function 'heap-fsm-for-relation) (constantly t)
                    (symbol-function 'heap-vacuum-scan-page)
                    (lambda (node block oldest cutoff accounting fsm status
-                            &optional count-live-p survey vm-known-clear-p)
-                     (declare (ignore node oldest cutoff accounting fsm count-live-p survey))
+                            &optional count-live-p survey vm-known-clear-p try-pack-p)
+                     (declare (ignore node oldest cutoff accounting fsm count-live-p survey try-pack-p))
                      (push (list block status vm-known-clear-p) scanned)
                      (values nil (zerop block) 0 (if (zerop block) +vacuum-max-dead-tids+ 0) 0))
                    (symbol-function 'heap-vacuum-finish-batch)
@@ -548,8 +548,8 @@
                      1)
                    (symbol-function 'heap-vacuum-scan-page)
                    (lambda (node block oldest cutoff accounting fsm status
-                            &optional live-p survey vm-known-clear-p)
-                     (declare (ignore node oldest cutoff accounting fsm live-p vm-known-clear-p))
+                            &optional live-p survey vm-known-clear-p try-pack-p)
+                     (declare (ignore node oldest cutoff accounting fsm live-p vm-known-clear-p try-pack-p))
                      (when survey (funcall survey block (1+ block) status source-page))
                      (values nil nil 1 0 0 0 nil)))
              (rove:ok (eq :paused
@@ -615,6 +615,37 @@
         (setf (symbol-function 'buf-acquire-read-page) read-page
               (symbol-function 'try-vacuum-page-publication) publish))))
 
+(cl-spec:defproperty vacuum-visible-pack-matches-general-pruning
+    ((width (range integer 1 144)) (stride (range integer 1 6))
+                                   (indexed (member nil t)) (cutoff (member 9 15)))
+  (:about vacuum-pack-visible-survivors)
+  (:trials (:normal 64))
+  (let* ((*next-xid* 100)
+         (*vacuum-redo-actions* nil)
+         (*vacuum-compaction-page* (make-page))
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (columns (vector (make-pg-column :type :varchar)))
+         (source (page-init (make-page)))
+         (proposal (fill (make-page) 165)))
+    (setf (svref *clog-terminal-status-cache* 0) 10
+          (svref *clog-terminal-status-cache* 1) +clog-committed+
+          (svref *clog-terminal-status-cache* 2) 20
+          (svref *clog-terminal-status-cache* 3) +clog-committed+)
+    (loop for slot from 1 to 16
+          for row = (vector (make-string (+ width slot) :initial-element #\x))
+          for xmax = (if (zerop (mod slot stride)) 20 0)
+          do (page-add-item source (form-heap-tuple row columns 10 xmax 0 1 slot)))
+    (let ((expected (copy-seq source))
+          (original (copy-seq source)))
+      (multiple-value-bind (removed offsets live)
+          (vacuum-pack-visible-survivors source proposal 30 indexed)
+        (multiple-value-bind (pending retained reclaimed status survivors dead-count write-p compacted-p)
+            (vacuum-scan-page-proposal expected 30 cutoff nil (not indexed) t)
+          (and write-p compacted-p (= status 3) (zerop retained)
+               (= removed (+ reclaimed dead-count) (floor 16 stride))
+               (equalp offsets pending) (= live survivors)
+               (equalp original source) (equalp proposal expected)))))))
+
 (cl-spec:defproperty vacuum-reap-freezes-only-complete-visible-images
     ((width (range integer 1 128)) (recent (member nil t))
                                    (compact-redo-enabled (member nil t)) (pending (member nil t)))
@@ -649,6 +680,69 @@
           (and reaped (null derived) (eq normalized freeze)
                (= bits status (cond ((or recent pending) 0) (freeze 3) (t 1)))
                (equalp saved source) (equalp expected proposal)))))))
+
+(rove:deftest vacuum-packs-only-when-all-survivors-can-freeze
+    (unit-check-property 'vacuum-visible-pack-matches-general-pruning)
+  (let* ((*next-xid* 100)
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (columns (vector (make-pg-column :type :int4)))
+         (source (page-init (make-page)))
+         (page (make-page)))
+    (setf (svref *clog-terminal-status-cache* 0) 10
+          (svref *clog-terminal-status-cache* 1) +clog-committed+
+          (svref *clog-terminal-status-cache* 2) 20
+          (svref *clog-terminal-status-cache* 3) +clog-committed+)
+    (page-add-item source (form-heap-tuple #(1) columns 10 0 0 1 1))
+    (rove:ok (null (vacuum-pack-visible-survivors source page 30 t)))
+    (page-add-item source (form-heap-tuple #(2) columns 10 20 0 1 2))
+    (rove:ok (null (vacuum-pack-visible-survivors source page 20 t)))
+    (rove:ok (= 1 (vacuum-pack-visible-survivors source page 30 t)))
+    (page-add-item source (form-heap-tuple #(3) columns 30 0 0 1 3))
+    (rove:ok (null (vacuum-pack-visible-survivors source page 30 t)))
+    (page-mark-dead source 3)
+    (rove:ok (null (vacuum-pack-visible-survivors source page 30 t)))))
+
+(rove:deftest vacuum-retries-a-packed-proposal-against-newer-survivors
+    (let* ((*next-xid* 100)
+           (*vacuum-redo-actions* nil)
+           (*vacuum-proposal-page* (make-page))
+           (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+           (columns (vector (make-pg-column :type :int4)))
+           (source (page-init (make-page)))
+           (read-page (symbol-function 'buf-acquire-read-page))
+           (publish (symbol-function 'try-vacuum-page-publication))
+           (general (symbol-function 'vacuum-scan-page-proposal))
+           (fallbacks 0)
+           (attempts nil))
+      (setf (svref *clog-terminal-status-cache* 0) 10
+            (svref *clog-terminal-status-cache* 1) +clog-committed+
+            (svref *clog-terminal-status-cache* 2) 20
+            (svref *clog-terminal-status-cache* 3) +clog-committed+)
+      (page-add-item source (form-heap-tuple #(1) columns 10 10 0 1 1))
+      (page-add-item source (form-heap-tuple #(2) columns 10 0 0 1 2))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-acquire-read-page)
+                   (lambda (&rest ignored) (declare (ignore ignored)) source)
+                   (symbol-function 'vacuum-scan-page-proposal)
+                   (lambda (&rest args) (incf fallbacks) (apply general args))
+                   (symbol-function 'try-vacuum-page-publication)
+                   (lambda (node block original &key page visibility-status &allow-other-keys)
+                     (declare (ignore node block original))
+                     (push (list fallbacks visibility-status (page-lp-count page)
+                                 (page-u32 page (+ (page-get-lp page 2) +heap-tuple-xmin-off+)))
+                           attempts)
+                     (if (cdr attempts)
+                         t
+                         (progn
+                           (setf source (copy-seq source))
+                           (page-add-item source (form-heap-tuple #(3) columns 20 0 0 1 3))
+                           nil))))
+             (heap-vacuum-scan-page 19 5 20 9 nil (make-heap-fsm) 0 nil nil nil t)
+             (rove:ok (equal (nreverse attempts) (list (list 0 3 2 +frozen-xid+) '(1 0 3 10)))))
+        (setf (symbol-function 'buf-acquire-read-page) read-page
+              (symbol-function 'try-vacuum-page-publication) publish
+              (symbol-function 'vacuum-scan-page-proposal) general))))
 
 (rove:deftest vacuum-freezes-survivors-before-releasing-index-slots
     (unit-check-property 'vacuum-reap-freezes-only-complete-visible-images)

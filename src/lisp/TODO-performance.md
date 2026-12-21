@@ -46,9 +46,13 @@ remained near 5× C. Combined CPU fell 10.99%.
 The [exclusive CPU profile](BENCHMARKING-diagnostics.md#separating-publication-cpu-from-vacuum-page-work)
 puts slot reuse at 7–13% of indexed cleanup after accounting for
 publication separately. Even excluding all publication CPU leaves
-every varchar median above 3×. Trace the movement of wide tuples
-from the initial heap read through staging and publication before
-changing another compaction loop.
+every varchar median above 3×. [Packing visible survivors during the scan](BENCHMARKING-diagnostics.md#packing-visible-survivors-during-the-heap-scan)
+eliminated the initial page copy and separate compaction and freeze
+walks on eligible pages. Post-delete CPU fell 6.63% in 67/96 wins
+and all-phase 3× passes rose from 293 to 294 of 396. All nine
+cleanup medians still miss. Watch initial int8 VACUUM and the
+varying-density shuffled int8 control. Further work needs to address
+both page staging and durable publication.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

@@ -1362,6 +1362,70 @@ the discarded prototype, paired drivers, reports, and raw records.
 Run `python3 floors.py` and `python3 costs.py` there to reproduce
 the CPU breakdown.
 
+### Packing visible survivors during the heap scan
+
+After a page yields removable tuples or pending index offsets,
+[lazy VACUUM](backend/access/vacuum/vacuumlazy.lisp) can try to
+classify and pack the next page in one pass. Each normal tuple
+must have an old committed delete, or an old committed insert with
+no deleter. As in [heap_page_prune_and_freeze](../backend/access/heap/pruneheap.c),
+the visibility horizon still governs removal. The private destination
+starts clear, including alignment padding. The ordinary scan takes
+over on the same source if any tuple fails those checks or there
+is nothing to remove. Both proposals share the same publication
+check, retry and visibility map rules. Indexed slots stay dead until
+index cleanup is durable.
+
+Trying every eligible page with clear VM bits increased initial VACUUM
+CPU by 48.74% over 36 bulk and holdout pairs. Using the preceding
+page as a hint avoids that work on a fresh table. In the final
+same-server comparison, alternate parent and new code in ABBA order
+six times per case. Initial VACUUM won 40/72 pairs (−0.68% CPU).
+Post-delete cleanup won 50/72 (−6.95%, −6.91% excluding GC).
+Separately, [vary the deletion stride](#varying-the-size-of-maintenance-records)
+across six pairs per case. Check surviving key sums and varchar
+payloads after the final freeze. Cleanup won 25/36 (−4.22%). Shuffled
+int8 rose 5.35% including GC and fell 5.81% after subtracting GC.
+
+The original four groups compared separate builds against the same
+C server per block, reversing order after each sample. Parent was
+`8d3c2048657`. Changes are paired medians and CPU ratios are medians
+of individual ratios to C.
+
+| Post-delete VACUUM | Wins | CPU change | Parent / C | New / C |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 13/18 | −9.32% | 4.994 | 4.476 |
+| Bulk int8 | 11/18 | −10.44% | 5.140 | 4.605 |
+| Bulk heap varchar | 15/18 | −5.82% | 6.778 | 6.331 |
+| Shuffled int4 | 5/6 | −6.42% | 4.161 | 3.972 |
+| Shuffled int8 | 4/6 | −1.96% | 4.372 | 4.202 |
+| Indexed varchar | 4/6 | −5.82% | 6.097 | 6.067 |
+| Single int4 | 7/12 | −5.32% | 4.172 | 3.914 |
+| Single shuffled int8 | 4/6 | −7.89% | 3.652 | 3.878 |
+| Single heap varchar | 4/6 | −7.29% | 5.995 | 4.994 |
+| All | 67/96 | −6.63% | 5.211 | 4.571 |
+
+Cleanup wall time fell 6.94% with flat median allocation. The 75 pairs
+without measured GC saved 7.63% CPU. Cleanup lost its two 3× passes.
+Other phases gained three, with median CPU up 1.26%. Initial bulk
+int8 rose 11.16% across builds (+75.19%, +11.16%, −5.08% by block)
+and 3.50% on one server. Repeat VACUUM rose 5.06% across builds
+and fell 1.84% on one server. All repeat pairs stayed within 3×.
+
+Across all 396 comparisons, CPU passes rose from 293 to 294 at
+3× and 284 to 285 at 2×. Complete phases at 3× rose from 25 to 28
+of 38, with 28 medians passing on both builds. Summing timed phases
+per sample gave 65/96 wins and 5.27% less CPU. All 396 RSS growth
+pairs met 2×. Absolute peaks for parent / new / C were 284,764 /
+284,432 / 144,672 KiB and growth reached 124,948 / 124,692 /
+130,420 KiB.
+
+These are supplemental measurements. The local archive
+`../pg-ha-artifacts/pg-scan-pack.bF9H6A` contains raw records,
+drivers, test logs and reports. Use `defaultreport.py` and `totals.py`
+for independent builds and `summary.py verify*.jsonl` or
+`summary.py vary*.jsonl` for the two same-server comparisons.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing
