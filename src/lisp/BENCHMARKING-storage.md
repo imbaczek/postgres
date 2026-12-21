@@ -315,6 +315,63 @@ and 164,224 / 4,956 for Lisp. Suite v1 was unchanged.
 Profiles, comparison scripts, raw samples and test logs are in
 `../pg-ha-artifacts/pg-view-scan.abq0LH`.
 
+## P09 decimal input during heap rewrites
+
+The [C integer reader](../backend/utils/adt/numutils.c) tries signed
+decimal digits before general syntax. For a direct cast of the column
+being rewritten, the private scan now tries the existing Bind decimal
+reader over the bounded plain text span. This avoids constructing an
+intermediate string. The normal assignment still handles overflow,
+other syntax, missing values and TOAST. In particular a failed probe
+does not raise a cast error before the rest of the tuple is decoded.
+
+Compare against `30f1c1cc82d` using the 36,000-row storage workloads.
+Alternate build order over six fresh pairs per case on CPU 6. Each arm
+has a separate C server. Include commit and verify totals, index choice
+and lookup. The table shows medians and the paired change in Lisp CPU.
+
+| Rewrite | CPU ms before → after | Paired CPU | CPU / C before → after | Worst new CPU / C |
+|---|---:|---:|---:|---:|
+| Ordered int4 → int8 | 19.07 → 19.08 | +0.60% | 1.328 → 1.337 | 2.354 |
+| Shuffled int4 → int8 | 22.97 → 23.23 | +2.79% | 1.562 → 1.572 | 1.660 |
+| Text → int4 | 37.86 → 23.55 | −37.58% | 2.110 → 1.549 | 1.599 |
+
+Both builds passed all 18 pairs at 3× CPU and 2× RSS growth. CPU
+pairs at 2× rose from 14 to 17. One ordered ALTER used 37.01 ms.
+Peak RSS maxima in KiB for Lisp / C went from 172,552 / 30,644 to
+165,260 / 30,604. Maximum growth went from 12,980 / 15,944 to
+5,028 / 15,980. Median ordered growth increased from 1,450 to 2,834 KiB.
+
+The fresh timing gain includes effects outside decimal parsing. In
+four separate allocation samples, both text builds collected every
+time. Median ALTER allocation fell from 11.02 to 9.86 MB. Paired
+CPU fell 15.2%, or 11.9% in a separate run with a full collection
+before timing. The ordinary timing runs did not measure GC.
+
+Alternate eight batches per build on CPU 8. Each batch averages eight
+ALTERs with transaction control outside the timer. Verify a final
+committed ALTER. Text won 8/8 within one server (−7.8% CPU, −17.4%
+allocation) and 8/8 across separate builds (−6.1%, −17.6%).
+The within-server comparison switches the rewrite callback and keeps
+the new heap decoder in both arms. The separate builds include the
+decoder change. Their ordered and shuffled controls changed −0.25%
+and +5.32% CPU, respectively, with allocation within 0.1%.
+
+The integer controls warrant attention. Four fresh instrumented ALTERs
+showed +26.1% ordered and +15.5% shuffled CPU. With a full collection
+before timing, the differences were −2.6% and +6.5%. Including setup
+in four fresh runs cost +7.9% ordered, +4.4% shuffled and +3.6% text.
+Across eight alternating setup and ALTER pairs on long-lived servers,
+the totals changed +2.1%, +3.5% and −5.0%. The shuffled slowdown
+recurred despite the integer conversion never using the byte reader.
+
+All 45 P05.join control pairs passed 3× CPU and 2× RSS growth, with
+32 at 2× CPU. The four P02 diagnostics and P05 wide and single passed
+manifest validation. Crash recovery verified all three committed
+rewrites, including index selection. See `campaign.sh`, `production.py`,
+`corrected.py` and `pairedwhole.py` in
+`../pg-ha-artifacts/pg-rewrite-text.mX5nlt`.
+
 ## P09 private replacement pages
 
 On `43567c75b26`, the [rewrite trace](#p09-after-local-reader-admission)

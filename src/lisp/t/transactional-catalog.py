@@ -2106,6 +2106,34 @@ def verify_restored_column_drop(connection):
     ) == [["1", "f"], ["2", "t"], ["3", "f"], ["4", "f"]]
 
 
+def verify_rewrite_integer_inputs(connection):
+    connection.query("CREATE TABLE rewrite_inputs (id integer, note text)")
+    connection.query("INSERT INTO rewrite_inputs VALUES (1, '001')")
+    connection.query("ALTER TABLE rewrite_inputs ADD COLUMN k text DEFAULT ' 17 '")
+    connection.query("ALTER TABLE rewrite_inputs ALTER COLUMN k DROP DEFAULT")
+    connection.query("ALTER TABLE rewrite_inputs ALTER COLUMN k SET STORAGE EXTERNAL")
+    connection.query(
+        "INSERT INTO rewrite_inputs VALUES (2,'002','-2147483648'),(3,'003','0x2a'),"
+        "(4,'004',NULL),(5,'005','1_000'),(6,'006','" + " " * 8000 + "12'),"
+        "(7,'007','0002147483648')"
+    )
+    rewrite = "ALTER TABLE rewrite_inputs ALTER COLUMN k TYPE integer USING k::integer"
+    try:
+        connection.query(rewrite)
+    except WireError as error:
+        assert error.sqlstate == "22003" and "0002147483648" in str(error), error
+    else:
+        raise AssertionError("ALTER TYPE accepted an out-of-range integer")
+    assert connection.query("SELECT k FROM rewrite_inputs WHERE id=7") == [["0002147483648"]]
+    connection.query("UPDATE rewrite_inputs SET k='0' WHERE id=7")
+    connection.query(rewrite)
+    assert connection.query("SELECT note,k FROM rewrite_inputs ORDER BY id") == [
+        ["001", "17"], ["002", "-2147483648"], ["003", "42"], ["004", None],
+        ["005", "1000"], ["006", "12"], ["007", "0"],
+    ]
+    connection.query("DROP TABLE rewrite_inputs")
+
+
 def verify_column_type_rewrite(connection):
     connection.query("CREATE TABLE evolved_rewrite (id integer PRIMARY KEY, code text, payload text)")
     connection.query("ALTER TABLE evolved_rewrite ALTER COLUMN payload SET STORAGE EXTERNAL")
@@ -6321,6 +6349,7 @@ def main(server_log=None):
         with contextlib.closing(Connection(server.port)) as connection:
             verify_column_addition(connection)
             verify_column_drop(connection)
+            verify_rewrite_integer_inputs(connection)
             verify_column_type_rewrite(connection)
             verify_multilevel_rewrite(connection)
             verify_column_type_rewrite_invalid_index(connection)

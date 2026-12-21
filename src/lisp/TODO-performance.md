@@ -42,6 +42,12 @@ Both incurred GC during ALTER. Including setup, all 12 comparisons
 used less CPU and median allocation fell by 13.7–13.8 MB per case.
 Keep tracking both timing boundaries and peak growth.
 
+The [P09 decimal reader](BENCHMARKING-storage.md#p09-decimal-input-during-heap-rewrites)
+reduced text ALTER CPU from 2.110× to 1.549× C. All 18 rewrite pairs
+passed 3× CPU and 2× RSS growth, with 17 at 2× CPU. Track shuffled
+integer CPU in the next qualification. It rose 2.8% in fresh timings
+and 5.3% in separate-build batches.
+
 The [P09 private replacement writer](BENCHMARKING-storage.md#p09-private-replacement-pages)
 won 18/18 fresh ALTER CPU comparisons. Shuffled int4 to int8
 fell from 2.324× to 1.608× C. Text to int4 still collected during

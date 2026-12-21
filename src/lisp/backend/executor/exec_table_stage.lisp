@@ -412,12 +412,27 @@
           (values target indexes attnum (analyze-subquery-assignment expression column)
                   (mapcar #'index-build-routine-bindings indexes)))))))
 
+(defun column-rewrite-text-reader (expression attnum)
+  "Parse plain decimal bytes before allocating source strings, like Bind.
+Only replace the column being rewritten. Other USING expressions can
+observe the original text. Leave uncommon syntax and overflow to the
+ordinary assignment so errors retain the complete original input."
+  (let ((input (row-assignment-input expression))
+        (target (expr-type expression)))
+    (when (and (eq (first input) :col) (eql (second input) attnum)
+               (member (expr-type input) '(:text :varchar))
+               (member target '(:int2 :int4 :int8)))
+      (lambda (slot bytes start end)
+        (when (= slot (1- attnum))
+          (sql-plain-decimal-integer bytes start end target))))))
+
 (defun copy-column-type-rewrite-rows (source target attnum expression)
   "Convert visible rows in scan order into a fresh private heap.
 Complete constraints and TOAST writes before evaluating the next row."
   (let* ((columns (pg-class-columns target))
          (width (length columns))
          (convert (bind-row-assignment expression))
+         (reader (column-rewrite-text-reader expression attnum))
          (layout (cons (make-array width) (make-array width)))
          (toast (pg-class-toast target))
          (toast-locks (when toast (list (pg-toast-index-relfilenode toast))))
@@ -440,7 +455,8 @@ Complete constraints and TOAST writes before evaluating the next row."
         (lambda (values)
           (check-for-interrupts)
           (when materialize-p (materialize-select-row source values protection nil))
-          (setf (aref values (1- attnum)) (funcall convert values))
+          (unless (and reader (integerp (aref values (1- attnum))))
+            (setf (aref values (1- attnum)) (funcall convert values)))
           (check-not-null values columns)
           (check-table-constraints target values)
           (when varlena-p
@@ -449,7 +465,7 @@ Complete constraints and TOAST writes before evaluating the next row."
                 (setf values (toast-externalize-tuple-unlocked toast values columns xid cid)))))
           (setf bytes (funcall write-row values bytes))
           (funcall append-tuple bytes))
-        :row-buffer (make-array width))))))
+        :row-buffer (make-array width) :inline-text-reader reader)))))
 
 (defun exec-stage-column-type-rewrite (stream ast)
   "Drain users of the old storage and publish the replacement via catalog WAL."

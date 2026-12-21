@@ -289,6 +289,18 @@ two-pass analyzer for the entire row when any input needs that step."
 (defun eval-subquery-assignment (expression environment)
   (coerce-subquery-assignment-value expression (eval-expr (second expression) environment)))
 
+(defun row-assignment-input (expression)
+  "Fold a direct integer cast only when destination coercion performs the same conversion."
+  (let ((target (expr-type expression))
+        (input (second expression)))
+    (if (and (eq (first input) :cast)
+             (eq (first (second input)) :col)
+             (member target '(:int2 :int4 :int8))
+             (eq (expr-type input) target)
+             (member (expr-type (second input)) '(:int2 :int4 :int8 :text :varchar)))
+        (second input)
+        input)))
+
 (defun bind-row-assignment (expression)
   "Prepare a repeated assignment over a projected or materialized row.
 EVAL-SUBQUERY-ASSIGNMENT resolves type metadata on each call. Bind it once
@@ -298,14 +310,7 @@ width of stored integers. Other explicit casts retain their own typmod
 and run before the destination coercion."
   (let* ((target (expr-type expression))
          (typmod (expr-typmod expression))
-         (input (second expression))
-         (value (if (and (eq (first input) :cast)
-                         (eq (first (second input)) :col)
-                         (member target '(:int2 :int4 :int8))
-                         (eq (expr-type input) target)
-                         (member (expr-type (second input)) '(:int2 :int4 :int8 :text :varchar)))
-                    (second input)
-                    input))
+         (value (row-assignment-input expression))
          (source (expr-type value)))
     (if (eq (first value) :col)
         (let ((slot (1- (second value))))

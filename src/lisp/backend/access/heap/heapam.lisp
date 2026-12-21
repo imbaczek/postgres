@@ -900,7 +900,7 @@ equality alone cannot establish the contents of a heap attribute."
                (bytes->string bytes :start start :end end :compact-ascii-p t :reuse reuse)))))
 
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
-                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots text-sample)
+                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots text-sample inline-text-reader)
   "Return values, XIDs, command ID, infomask, and successor TID.
 Decoded values never retain the page. Inline compressed attributes are decompressed,
 and external attributes remain physical descriptors for deferred TOAST fetching.
@@ -913,6 +913,8 @@ The caller must ensure its previous value is no longer retained.
 OCTET-SLOTS and CHARACTER-SLOTS request private byte or character counts for proven zero-based slots.
 INLINE-OCTET-SLOTS leaves compressed and external datum decoding in place.
 WIRE-TEXT-SLOTS requests owned UTF-8 bytes at zero-based terminal output slots.
+INLINE-TEXT-READER may consume a plain text span (slot, bytes, start, end).
+It must return an owned value or NIL to request ordinary decoding.
 TEXT-SAMPLE permits borrowing an equal plain string until the next outer pull.
 DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length bytes))
@@ -951,8 +953,9 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                                (/= 2 (logand 3 (aref bytes cursor))))
                           (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
                             (setf (aref values i)
-                                  (if character-count-p
-                                      (heap-text-character-count bytes start end)
+                                  (or (and character-count-p (heap-text-character-count bytes start end))
+                                      (and inline-text-reader (member type '(:text :varchar))
+                                           (funcall inline-text-reader i bytes start end))
                                       (decode-plain-heap-value bytes start end type i octet-slots
                                                                inline-octet-slots wire-text-slots text-sample
                                                                (when (eql i reuse-slot) reuse)))
@@ -1777,7 +1780,7 @@ Return true for external or compressed values so ordinary deformation qualifies 
         (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
           (or (not begin) (funcall matches page begin end)))))))
 
-(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout)
+(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
   ;; Check visibility from the tuple header before copying or deforming attributes.
   ;; Like page_collect_tuples in src/backend/access/heap/heapam.c, only visible
   ;; tuples proceed through the scan; invisible tuple payloads are never decoded.
@@ -1807,7 +1810,7 @@ Return true for external or compressed values so ordinary deformation qualifies 
                      (or (and fixed-layout
                               (decode-fixed-heap-row page off (+ off len) infomask fixed-layout row-buffer))
                          (deform-heap-tuple page columns :start off :limit (+ off len)
-                                                         :metadata :none :destination row-buffer :decode-through decode-through)))
+                                                         :metadata :none :destination row-buffer :inline-text-reader inline-text-reader :decode-through decode-through)))
                     (decode-through
                      (deform-heap-tuple page columns :start off :limit (+ off len)
                                                      :decode-through decode-through))
@@ -1822,7 +1825,7 @@ Return true for external or compressed values so ordinary deformation qualifies 
                 (when (eq (funcall callback tuple) :stop)
                   (return-from heapam-scan-page :stop))))))))))
 
-(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer)
+(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader)
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
 PREFILTER receives values from a narrow deformation using zero-based DEMAND.
 Only tuples passing PREFILTER reach the main deformation. DECODE-THROUGH is the
@@ -1830,7 +1833,8 @@ last required zero-based slot, -1 for header only, or NIL for all slots.
 Later slots remain SQL NULL. VALUES-FILTER tests the resulting vector before
 constructing an HTUP. RAW-FILTER can reject a tuple before deformation using
 its page, bounds, and infomask. With ROW-BUFFER, CALLBACK receives that reused
-values vector instead of an HTUP and must consume it before returning."
+values vector instead of an HTUP and must consume it before returning.
+Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPLE."
   (let ((nblocks (buf-nblocks relfilenode))
         (handle (make-buf-page-handle))
         (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
@@ -1838,7 +1842,7 @@ values vector instead of an HTUP and must consume it before returning."
       (unwind-protect
            (let ((page (buf-acquire-read-page handle relfilenode block)))
              (when (and page (eq (heapam-scan-page page block columns snapshot callback prefilter demand
-                                                   values-filter raw-filter decode-through row-buffer fixed-layout)
+                                                   values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
                                  :stop))
                (return)))
         (sb-sys:without-interrupts (buf-release-page handle)))))

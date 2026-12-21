@@ -96,6 +96,32 @@
                                     always (equal (outcome reader row)
                                                   (outcome (lambda (r) (eval-subquery-assignment assignment r)) row)))))))
 
+(cl-spec:defproperty column-rewrite-decimal-spans-preserve-assignment
+    ((n (range integer -2147483648 2147483647)))
+  (:about column-rewrite-text-reader bind-row-assignment)
+  (:trials (:normal 48))
+  (let* ((assignment '(:assignment (:cast (:col 2 :type :text) :type :int4 :typmod -1)
+                       :type :int4 :typmod -1))
+         (read-span (column-rewrite-text-reader assignment 2))
+         (text (write-to-string n))
+         (bytes (string->bytes (concatenate 'string "9" text "8"))))
+    (and (null (funcall read-span 0 bytes 1 (1- (length bytes))))
+         (= (funcall read-span 1 bytes 1 (1- (length bytes)))
+            (funcall (bind-row-assignment assignment) (vector 42 text))))))
+
+(rove:deftest column-rewrite-decimal-fallback
+    (unit-check-property 'column-rewrite-decimal-spans-preserve-assignment)
+  (let* ((assignment '(:assignment (:cast (:col 2 :type :text) :type :int4 :typmod -1)
+                       :type :int4 :typmod -1))
+         (read-span (column-rewrite-text-reader assignment 2)))
+    (rove:ng (column-rewrite-text-reader assignment 1))
+    (rove:ng (column-rewrite-text-reader
+              '(:assignment (:cast (:col 2 :type :text) :type :int2 :typmod -1)
+                :type :int4 :typmod -1) 2))
+    (dolist (text '("" " 12" "+12" "0x12" "1_2" "é" "2147483648" "-2147483649"))
+      (let ((bytes (string->bytes text)))
+        (rove:ng (funcall read-span 1 bytes 0 (length bytes)) text)))))
+
 (rove:deftest repeated-row-assignments-keep-explicit-cast-and-parameter-semantics
     (unit-check-property 'bound-integer-assignments-preserve-cast-results)
   (let ((narrow (bind-row-assignment
