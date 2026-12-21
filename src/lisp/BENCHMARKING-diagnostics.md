@@ -855,6 +855,52 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 transaction status read-ahead
+
+PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
+uses SLRU pages. The [pg-lisp visibility cache](backend/access/transam/clog.lisp)
+reads 512 packed bytes after nearby misses and reuses only committed
+and aborted bits for that scan. A pending commit requires a raw zero,
+which always goes through the live lookup. Full XID bounds and stream
+identity guard the window. A short refill below the known extent signals
+corruption. As with individual cached statuses, external truncation after
+a successful read can go undetected until a live read or extent check.
+
+Against `b11dfcbc816`, repeat the [four vacuum phases](#p03-freezing-during-compaction)
+on the same cores. Add six alternating rounds on CPU 8 for each of
+shuffled indexed int8 and heap varchar(127), 5,000 single-row transactions
+each. These start with count and sum, then ANALYZE, initial vacuum,
+10% deletion cleanup and forced freeze. Each row below reports paired
+median changes including GC and median server CPU ratios to C.
+
+| Single-row loads | CPU wins | CPU | Elapsed | Allocation | CPU / C |
+|---|---:|---:|---:|---:|---:|
+| Indexed int4 initial vacuum | 12/12 | −68.03% | −59.21% | +0.27% | 4.811 → 1.514 |
+| Indexed int4 cleanup | 11/12 | −43.73% | −41.28% | +0.05% | 8.797 → 4.766 |
+| Holdout aggregate | 12/12 | −66.86% | −60.02% | +0.01% | 4.121 → 1.404 |
+| Holdout ANALYZE | 12/12 | −61.04% | −56.48% | +0.28% | 2.523 → 0.936 |
+| Holdout initial vacuum | 12/12 | −66.59% | −58.80% | −1.07% | 10.691 → 3.649 |
+| Holdout cleanup | 12/12 | −37.06% | −34.93% | +0.07% | 8.083 → 6.014 |
+
+Separate instrumentation on indexed int4 and heap varchar counted
+5,000 → 4 CLOG transfers per aggregate, ANALYZE and initial vacuum.
+The aggregate passed 12/12 at 3× from 2/12. Across all phases, CPU
+pairs ≤3× went from 24 to 35 of 48 for int4 single-row loads and
+23 to 41 of 60 for the two added holdouts.
+
+Bulk controls moved from 162 to 161 of 216 (one repeat int4 miss)
+and stayed at 55 of 72 on shuffled and indexed varchar holdouts.
+Main cleanup changed +0.12% at 5.811× C, missing all 54 pairs.
+Maintenance commits accounted for 39–57% of instrumented main cleanup.
+Reusing scan scratch across passes won only 22/40 CPU pairs and was dropped.
+
+These supplemental measurements leave Suite v1 unchanged. Across all
+396 pairs, CPU passes rose from 264 to 292 at 3× and 250 to 284 at 2×.
+All RSS growth pairs met 2×. Absolute peaks for baseline / candidate / C
+were 313,264 / 314,180 / 144,564 KiB, with maximum growth of
+153,520 / 154,276 / 130,176 KiB. Scripts, counters, raw measurements
+and checks are in `../pg-ha-artifacts/pg-reap-bulk.hw7yD2`.
+
 ## P03 freezing during compaction
 
 Like [heap_page_prune_and_freeze](../../src/backend/access/heap/pruneheap.c),

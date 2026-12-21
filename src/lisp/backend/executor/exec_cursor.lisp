@@ -164,6 +164,8 @@ Sum the row counts supplied by MAP-PAGE."
          (nblocks (buf-nblocks relfilenode))
          (my-xid (and *backend* (backend-xid *backend*)))
          (committed-xid-cache (list nil))
+         (terminal-cache (when (> nblocks 1) (make-clog-terminal-status-cache)))
+         (*clog-terminal-status-cache* terminal-cache)
          (handle (make-buf-page-handle))
          ;; As in a resumable scan, admit small clean misses. Private
          ;; replacements and spilled dirty pages still need reusable storage.
@@ -172,7 +174,7 @@ Sum the row counts supplied by MAP-PAGE."
                           (make-page)
                           (make-buf-spill-read-cache :spill-only-p t))))
          (visible-count 0))
-    (declare (dynamic-extent committed-xid-cache))
+    (declare (dynamic-extent committed-xid-cache terminal-cache))
     (dotimes (block nblocks visible-count)
       (check-for-interrupts)
       (with-buf-read-page (page relfilenode block :main scratch handle)

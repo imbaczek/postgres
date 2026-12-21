@@ -389,7 +389,12 @@ The timed scan still came close to the limit at 2.998× worst.
   [Freezing during compaction](BENCHMARKING-diagnostics.md#p03-freezing-during-compaction)
   brought the following forced freeze from 3.989× to 0.145× C and
   saved 32.28% CPU across cleanup and freeze. The 10% deletion pass
-  still missed 54/54 pairs (6.166× median). Prioritize cleanup itself.
+  still missed 54/54 pairs (6.166× median).
+  [Transaction status read-ahead](BENCHMARKING-diagnostics.md#p03-transaction-status-read-ahead)
+  brought single-row load aggregate scans from 4.121× to 1.404× and
+  indexed int4 initial vacuum from 4.811× to 1.514×. Bulk deletion
+  cleanup still missed 54/54 at 5.811×. Maintenance commits took
+  39–57% of cleanup CPU in the instrumented runs.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

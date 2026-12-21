@@ -2,6 +2,58 @@
 
 (in-package #:pg)
 
+(cl-spec:defproperty packed-visibility-observes-pending-commits
+    ((slot (range integer 0 3)) (committed-neighbor-p boolean))
+  (:about clog-get-for-visibility)
+  (:trials (:normal 24))
+  (call-with-queued-clog-test
+   (lambda ()
+     (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+            (xid (+ 44 slot))
+            (neighbor (+ 44 (mod (1+ slot) 4)))
+            (status (if committed-neighbor-p +clog-committed+ +clog-aborted+)))
+       (clog-set 40 +clog-committed+)
+       (clog-set 41 +clog-committed+)
+       (clog-set neighbor status)
+       (clog-get-for-visibility 40)
+       (clog-get-for-visibility 41)
+       (sb-thread:with-mutex (*wal-lock*)
+         (let* ((window (svref *clog-terminal-status-cache* +clog-terminal-window-slot+))
+                (owner (wal-admit-transaction-under-lock xid nil))
+                (before (clog-get-for-visibility xid)))
+           (clog-accept-publication-under-wal-lock owner)
+           (let ((after (clog-get-for-visibility xid))
+                 (raw (pending-clog-raw-status xid)))
+             (wal-settle-page-publications-under-lock)
+             (and (eql status (clog-window-status window neighbor))
+                  (not (clog-window-status window (+ neighbor (ash 1 32))))
+                  (= before raw +clog-in-progress+)
+                  (= after +clog-committed+)))))))))
+
+(rove:deftest packed-visibility-only-reuses-terminal-bits
+    (unit-check-property 'packed-visibility-observes-pending-commits)
+  (call-with-queued-clog-test
+   (lambda ()
+     (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+            (next +clog-visibility-window-xids+))
+       (clog-set 40 +clog-committed+)
+       (clog-set 41 +clog-committed+)
+       (clog-set 48 +clog-aborted+)
+       (clog-set (+ next 40) +clog-committed+)
+       (clog-get-for-visibility 40)
+       (clog-get-for-visibility 41)
+       (rove:ok (= +clog-committed+ (clog-get-for-visibility (+ next 40))))
+       ;; The shorter refill must exclude the previous window's aborted bits.
+       (rove:ok (= +clog-in-progress+ (clog-get-for-visibility (+ next 48))))
+       (clog-set (+ next 48) +clog-committed+)
+       (rove:ok (= +clog-committed+ (clog-get-for-visibility (+ next 48))))
+       (sb-posix:ftruncate (sb-sys:fd-stream-fd *clog-stream*) 11)
+       (rove:ok (equal "XX001"
+                       (handler-case (clog-get-for-visibility 48)
+                         (pg-error (e) (pg-error-sqlstate e)))))
+       (let ((*clog-stream* nil))
+         (rove:ok (null (clog-window-status (make-clog-visibility-window) 48))))))))
+
 (defun accepted-clog-neighbor-result (slot committed-neighbor-p)
   (call-with-queued-clog-test
    (lambda ()

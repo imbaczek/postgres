@@ -405,12 +405,63 @@ truncation."
 
 (defconstant +clog-terminal-cache-bucket-offset+ 4)
 
+(defconstant +clog-terminal-window-slot+
+  (+ +clog-terminal-cache-bucket-offset+ (* 2 +clog-terminal-cache-buckets+)))
+(defconstant +clog-visibility-window-bytes+ 512)
+(defconstant +clog-visibility-window-xids+ (* 4 +clog-visibility-window-bytes+))
+
 (declaim (inline make-clog-terminal-status-cache))
 
 (defun make-clog-terminal-status-cache ()
-  "Allocate two hot XID/status pairs followed by power-of-two direct-mapped buckets."
-  (make-array (+ +clog-terminal-cache-bucket-offset+ (* 2 +clog-terminal-cache-buckets+))
-              :initial-element nil))
+  "Allocate two hot pairs, direct-mapped buckets and a lazy read-ahead slot."
+  (make-array (1+ +clog-terminal-window-slot+) :initial-element nil))
+
+(defstruct clog-visibility-window
+  "One aligned range of packed CLOG bytes in a scan's terminal cache.
+BASE is a full XID, so a repeated low word in a later epoch cannot hit."
+  stream base end
+  (bytes (make-array +clog-visibility-window-bytes+ :element-type '(unsigned-byte 8))))
+
+(defun clog-window-status (window xid)
+  "Return only immutable statuses. A zero slot might already have a
+pending commit or a new on-disk status and must use the live lookup."
+  (when (and window *clog-stream* (eq *clog-stream* (clog-visibility-window-stream window))
+             (<= (clog-visibility-window-base window) xid)
+             (< xid (clog-visibility-window-end window)))
+    (let ((status (ldb (byte 2 (clog-bit-shift xid))
+                       (aref (clog-visibility-window-bytes window)
+                             (ash (- xid (clog-visibility-window-base window)) -2)))))
+      (when (or (= status +clog-committed+) (= status +clog-aborted+)) status))))
+
+(defun clog-prefetch-terminal-status (cache xid)
+  "Fetch a packed range on nearby misses. Like the individual cache entries,
+terminal bits are immutable for this scan. A reservation requires a raw zero,
+so only the live lookup needs to consult pending completions."
+  (let* ((last (svref cache 0))
+         (window (svref cache +clog-terminal-window-slot+))
+         (base (logandc2 xid (1- +clog-visibility-window-xids+))))
+    (when (and last (<= (abs (- last xid)) +clog-visibility-window-xids+)
+               *clog-stream*
+               (not (and window (eql base (clog-visibility-window-base window))
+                         (eq *clog-stream* (clog-visibility-window-stream window)))))
+      (sb-thread:with-mutex (*clog-lock*)
+        (when (and *clog-stream* (open-stream-p *clog-stream*))
+          (unless window
+            (setf window (make-clog-visibility-window)
+                  (svref cache +clog-terminal-window-slot+) window))
+          ;; Invalidate before overwriting bytes in case a refill fails.
+          (setf (clog-visibility-window-stream window) nil)
+          (let* ((bytes (clog-visibility-window-bytes window))
+                 (start (clog-byte-index base))
+                 (count (port-transfer-file-bytes (sb-sys:fd-stream-fd *clog-stream*)
+                                                  bytes (length bytes) start nil)))
+            (when (and (< count (length bytes))
+                       (< (+ start count) (gethash *clog-stream* *clog-stream-extents* 0)))
+              (ereport "XX001" "transaction status file ~a is truncated" (clog-path)))
+            (setf (clog-visibility-window-base window) base
+                  (clog-visibility-window-end window) (+ base (* 4 count))
+                  (clog-visibility-window-stream window) *clog-stream*)
+            (clog-window-status window xid)))))))
 
 (defun clog-get (xid)
   "Return logical status from the pending completion or raw CLOG bits.
@@ -432,7 +483,9 @@ An accepted completion reads committed while its raw status remains IN_PROGRESS.
                              (* 2 (logand xid (1- +clog-terminal-cache-buckets+)))))
                     (status (if (eql xid (svref cache slot))
                                 (svref cache (1+ slot))
-                                (clog-get xid))))
+                                (or (clog-window-status (svref cache +clog-terminal-window-slot+) xid)
+                                    (clog-prefetch-terminal-status cache xid)
+                                    (clog-get xid)))))
                (when (or (eql status +clog-committed+) (eql status +clog-aborted+))
                  (setf (svref cache slot) xid
                        (svref cache (1+ slot)) status
