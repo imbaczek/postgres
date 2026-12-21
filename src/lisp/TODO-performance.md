@@ -20,6 +20,11 @@ All 121 supplemental CPU medians met 3×. Watch P03 bounded LIMIT 10000
 at 100 basis points (2.960×), P09 shuffled and text rewrite CPU and
 P11 primary varchar across paired builds.
 
+The [paired P03 and P11 checks](BENCHMARKING.md#paired-range-and-view-checks-after-local-reader-admission)
+passed all 270 range CPU pairs at 3× per build. The newer build passed
+1,734/1,736 P11 CPU pairs at 3× and gained 11 pairs at 2×. The
+qualification losses did not repeat. Keep the original scores.
+
 The [paired P09 comparison](BENCHMARKING-storage.md#p09-after-local-reader-admission)
 reproduced the shuffled and text ALTER slowdowns in 12/12 pairs.
 Both incurred GC during ALTER. Including setup, all 12 comparisons

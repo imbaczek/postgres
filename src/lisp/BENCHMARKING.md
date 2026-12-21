@@ -130,6 +130,59 @@ diagnostics. Regenerated JSON and CSV matched byte for byte. All 45
 P05 Lisp join plans and P06 execution node sequences held. Only costs
 and row estimates changed in C's mixed scan.
 
+### Paired range and view checks after local reader admission
+
+Compare `0d5a4e44347` and `becb504dacd` on the workloads that lost
+pairs in qualification. Each build passed its portal snapshot test
+and used its own compilation cache. These are supplemental comparisons.
+The [qualification counts](#suite-v1-after-local-reader-admission) stand.
+
+On CPU 9 alternate build order across six rounds of the full
+million-row range matrix with fresh C and Lisp servers per build.
+Both builds passed all 270 CPU pairs at 3× and all 270 growth pairs
+at 2×. All 45 CPU medians met 2×. Ordered results and plan checks
+passed. Plans matched after removing cost and row estimates.
+
+| P03 scan | CPU pairs ≤2× old → new | Median paired Lisp CPU change | C change |
+|---|---:|---:|---:|
+| Sequential | 86 → 90 of 90 | +1.56% | +0.08% |
+| Equality | 90 → 90 of 90 | −2.90% | −0.35% |
+| Bounded | 84 → 84 of 90 | +1.58% | +0.39% |
+
+At 100 basis points and LIMIT 10000, bounded median CPU moved from
+1.868× to 1.866× with a new maximum of 2.023×. Neither build recorded
+GC in that phase. The other three bounded phases that missed 3× in
+the supplemental qualification run all passed 6/6 at 2× on both builds, though median paired
+Lisp CPU increased 5.53–11.22% on those short probes. Median paired
+allocation change across bounded probes was zero. Maximum Lisp/C RSS
+was 274,056/108,048 KiB on the newer comparison with maximum growth
+114,196/93,652 KiB.
+
+On CPU 6 run all 12 frozen P11 commands twice per build, reversing
+build order for each command in the second round. Each command keeps
+31 observations per phase. Validate with the frozen report reader.
+All 28 pooled CPU medians met 2× on each build. The prior 47-pair
+drop at 2× did not repeat. Counts moved from 819 to 823 in round one
+and 799 to 806 in round two, out of 868 each.
+
+| P11 group | CPU pairs ≤3× old → new | CPU pairs ≤2× old → new | Median paired Lisp CPU change | C change |
+|---|---:|---:|---:|---:|
+| Primary | 741 → 744 of 744 | 645 → 658 | −3.14% | −2.59% |
+| Ordered | 496 → 495 of 496 | 484 → 481 | −0.92% | +0.96% |
+| Shuffled | 494 → 495 of 496 | 489 → 490 | +0.26% | −0.51% |
+
+Primary UUID and varchar improved from 139 to 153 and 138 to 140
+of 186 pairs at 2× respectively. C CPU also fell on both types.
+The two new 3× misses were ordered UUID join sample 11 in round one
+(3.101×) and shuffled varchar join sample 31 in round two (7.095×).
+All 1,736 growth pairs per build met 2×. Maximum Lisp/C RSS on the
+new build was 165,368/25,952 KiB with growth up to 5,508/11,588 KiB.
+The frozen view commands omit allocation counters. Keep the two misses
+without assigning a cause.
+
+See `../pg-ha-artifacts/pg-range-admission.Zjf2ZF` for the raw
+comparisons, phase reports and scripts.
+
 ## Suite v1 after shared clean reads
 
 The [shared clean read phase table](performance-v1-clean-reads.csv) covers
