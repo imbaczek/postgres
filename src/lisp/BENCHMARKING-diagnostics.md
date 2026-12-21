@@ -1379,6 +1379,71 @@ for the separate diagnostic, `summary.py` for the original comparison
 and `aggregate.py verify*.jsonl` or `aggregate.py vary*.jsonl` for
 the paired implementation switches. Suite v1 is unchanged.
 
+### DELETE execution and publication costs
+
+At `db60909d6fd`, repeat the [separate DELETE diagnostic](#separating-delete-from-vacuum)
+with all four groups and normal durability. Measure process CPU inside
+`exec-delete-subqueries` (including scan and row claims) and [transaction
+publication](backend/storage/wal-transaction-publication.lisp). Subtract
+nested calls to avoid double counting. Publication includes commit,
+page encoding, record append, flush and application. The counters can
+include other threads. Five of 96 DELETE samples had measured GC.
+Keep that cost and CPU outside the wrappers in the statement total.
+
+Each cell is a median of paired measurements. CPU ratios use the
+entire paired C DELETE as denominator. The fourth column is a share
+of Lisp CPU. The fifth subtracts only page encoding, record append
+and remaining page append CPU from each Lisp total, keeping flush,
+application and other commit costs. This hypothetical subtraction
+does not measure an alternative implementation. WAL compares observed
+insert position deltas.
+
+| DELETE case | CPU / C | Execution / C | Publication | CPU less encoding and append / C | WAL bytes / C |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 2.284 | 1.495 | 33.7% | 1.901 | 6.46 |
+| Bulk int8 | 2.211 | 1.453 | 32.3% | 1.834 | 6.57 |
+| Bulk heap varchar | 5.101 | 2.234 | 54.8% | 3.606 | 29.07 |
+| Shuffled int4 | 2.228 | 1.417 | 32.3% | 1.839 | 6.47 |
+| Shuffled int8 | 2.204 | 1.456 | 30.4% | 1.870 | 6.47 |
+| Indexed varchar | 4.043 | 1.747 | 53.1% | 2.857 | 29.14 |
+| Single int4 | 3.030 | 1.942 | 25.2% | 2.742 | 6.98 |
+| Adjacent shuffled int8 | 2.980 | 1.843 | 24.5% | 2.660 | 6.98 |
+| Adjacent heap varchar | 3.769 | 1.911 | 41.8% | 3.043 | 29.53 |
+
+In this instrumented run, 57/96 DELETE and 1/96 following VACUUM
+pairs met 3× CPU. All 192 RSS growth pairs met 2×. Absolute peaks
+were 287,108 KiB for Lisp and 144,948 KiB for C, with growth of
+127,424 and 130,572 KiB respectively. Use the uninstrumented runs
+above for performance comparisons.
+
+[C heap DELETE](../backend/access/heap/heapam.c#L3138) registers a
+tuple deletion with its buffer. The Lisp transaction path stages
+[page images](backend/storage/wal-core.lisp). On bulk heap varchar,
+page application alone used 0.889× C CPU. Encoding and record append
+used 0.527× and 0.667× respectively. A design that addresses only
+WAL volume leaves substantial costs on both sides of the append.
+
+Bulk heap varchar took a median 524 process read calls versus seven
+on indexed varchar. A disposable build copied published or borrowed
+clean pages for owned reads. Alternate parent, trial, trial, parent
+six times per bulk and holdout case. Median read calls stayed the
+same in every case. DELETE won 44/72 pairs (−1.99% CPU), combined
+DELETE and VACUUM won 36/72 (+0.06%). Discarded the trial.
+
+In a separate instrumented pass per case on the parent,
+bulk heap varchar took 1,021 clean cache entries. Of the 509 calls to
+`smgr-read-locked` during that DELETE, zero came through the owned
+`smgr-read-wal-visible` path. Indexed varchar took 409 clean entries
+with zero such reads. Process read counts include other file activity
+and do not measure physical device reads.
+
+Local archive `../pg-ha-artifacts/pg-delete-breakdown.6h6pIa` contains
+the raw pairs, wrappers and trial. Run `python3 analyse.py bulk holdout single adjacent`
+for exclusive CPU, `python3 io.py cpu*.jsonl verify*.jsonl` for reads
+and `python3 aggregate.py verify*.jsonl` for the trial. The two
+`observe*.txt` reports give other reads, owned reads and clean takes
+in that order. Suite v1 is unchanged.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze
