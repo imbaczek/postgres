@@ -1154,6 +1154,17 @@ belong to the stage input and must be detached for the consumer."
     (values (if (scalar-replay-row-p row) row (copy-query-sort-value row))
             t nil nil (copy-query-sort-value (query-sort-item-with-metadata-presence item)))))
 
+(defun window-singleton-row (row presence)
+  "Keep a private scalar row until lookahead finds another peer.
+Charge the same compact entry as a replay store, including the index
+allowance. Presence can change on the next pull."
+  (when (and (not *datum-origin-capture*) (scalar-replay-row-p row))
+    (let ((item (cons row presence)))
+      (when (<= (+ +replay-index-entry-bytes+ (compact-query-row-charge item nil))
+                (effective-query-work-memory-bytes))
+        (setf (cdr item) (copy-query-sort-value presence))
+        item))))
+
 (defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
@@ -1166,7 +1177,7 @@ belong to the stage input and must be detached for the consumer."
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
                           (first (getf stage :frame))))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
-         (buffer nil) (reader nil) (results nil)
+         (single nil) (buffer nil) (reader nil) (results nil)
          (source (make-window-stage-source input stage
                                            (when (and (or whole-p peers-p) (not *datum-origin-capture*))
                                              (lambda (items) (setf resident items))))))
@@ -1180,7 +1191,7 @@ belong to the stage input and must be detached for the consumer."
         ((close-buffer ()
            (when reader (close-sql-iterator reader) (setf reader nil))
            (when buffer (close-query-replay-store buffer) (setf buffer nil))
-           (setf results nil results-origins nil))
+           (setf results nil results-origins nil single nil))
          (take-item ()
            (if pending
                (let ((saved (prog1 pending (setf pending nil))))
@@ -1202,13 +1213,21 @@ belong to the stage input and must be detached for the consumer."
              ;; Retain only the padded row, with ranks already in place.
              (let ((row (cdr item)))
                (when rankings (window-project-row row rankings nil position rank dense))
-               (if resident
-                   (incf remaining)
-                   (append-query-replay-row buffer row origins presence (scalar-replay-row-p row))))))
+               (cond
+                 (resident (incf remaining))
+                 ((and (not same-group-p) (setf single (window-singleton-row row presence))))
+                 (t
+                  (unless buffer
+                    (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t))
+                    (when single
+                      (append-query-replay-row buffer (car single) nil (cdr single) t)
+                      (setf single nil)))
+                  (append-query-replay-row buffer row origins presence (scalar-replay-row-p row)))))))
          (next-output ()
            ;; The sort cursor can be one item ahead in PENDING. Consume exactly
            ;; the rows advanced for this group, leaving that item for the next.
-           (cond (reader (sql-iterator-next reader))
+           (cond (single (let ((item (shiftf single nil))) (values (car item) t nil nil (cdr item))))
+                 (reader (sql-iterator-next reader))
                  ((plusp remaining) (decf remaining) (take-window-sort-row (pop resident))))))
       (make-sql-iterator
        (lambda ()
@@ -1230,9 +1249,6 @@ belong to the stage input and must be detached for the consumer."
                                                      position rank dense) t
                                  (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
                                  nil presence))))
-             ;; Reuse the sorted list when available. Otherwise retain just
-             ;; this group in the ordinary spillable replay store.
-             (unless resident (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t)))
              (let* ((group-key (car first))
                     (key-count (if whole-p (length partition) (length group-key))))
                (advance-group-row first origins presence nil)

@@ -1231,8 +1231,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   now have startup and total costs for priced scalar expressions.
   [Stacked windows](BENCHMARKING-joins.md#p02-and-p06-stacked-window-ordering)
   now reuse compatible input order. CPU fell 11.73% across 64 affected
-  pairs. Investigate peer replay on the shorter prefix at 4 MiB
-  (2.271× → 3.201× C) and integer frames at 64 KiB (5.606×).
+  pairs. [Single-row groups](BENCHMARKING-joins.md#p02-and-p06-single-row-window-groups)
+  now skip replay storage, cutting CPU 10.49% and allocation 31% across
+  32 affected pairs. Multirow replay remains expensive on the shorter
+  prefix at 4 MiB (3.296× C). Integer frames at 64 KiB still cost 4.344×
+  even after eliminating all 1,000 replay stores.
   Window costs still need correlated offsets, joint NULL densities,
   incompatible stacked sorts, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

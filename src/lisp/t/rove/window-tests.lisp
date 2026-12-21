@@ -1495,8 +1495,45 @@
                  collect (list i (if whole-p size (min size (* 2 (1+ group))))
                                (1+ (* 2 group)) (1+ group))))))
 
+(cl-spec:defproperty window-singleton-promotion
+    ((peers (range integer 2 9)) (spill-p boolean))
+  (:about make-window-group-iterator)
+  (:trials (:normal 24))
+  (let ((*backend* nil)
+        (*datum-origin-capture* nil)
+        (*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let* ((presence (vector 0))
+             (seen 0)
+             (limit (+ 2 peers))
+             (*query-work-memory-bytes*
+               (if spill-p
+                   (+ +replay-index-entry-bytes+ (compact-query-row-charge (cons (vector 1 +null+) presence) nil))
+                   65536))
+             (input (make-sql-iterator
+                     (lambda ()
+                       (when (< seen limit)
+                         (setf (svref presence 0) (incf seen))
+                         (values (vector (cond ((= seen 1) 1) ((= seen limit) 3) (t 2)))
+                                 t nil nil presence)))))
+             (stage '(:order (((:col 1 :type :int4))) :frame (:range :current)
+                      :width 2 :sort-required nil :presorted t
+                      :functions ((:kind :count :slot 1 :type :int8))))
+             (iterator (make-window-plan-iterator input stage)))
+        (unwind-protect
+             (and (loop for i from 1 to limit
+                        always (multiple-value-bind (row present origins toast metadata) (sql-iterator-next iterator)
+                                 (declare (ignore origins toast))
+                                 (and present (equalp metadata (vector i))
+                                      (equalp row (cond ((= i 1) #(1 1))
+                                                        ((= i limit) (vector 3 limit))
+                                                        (t (vector 2 (1+ peers))))))))
+                  (not (nth-value 1 (sql-iterator-next iterator))))
+          (close-sql-iterator iterator))))))
+
 (rove:deftest window-group-transfers-private-output-once
     (unit-check-property 'window-group-preserves-ranks-and-aggregates)
+  (unit-check-property 'window-singleton-promotion)
   (let* ((*datum-origin-capture* nil)
          (store (make-query-replay-store nil 65536 nil t))
          (scalar (vector 42))

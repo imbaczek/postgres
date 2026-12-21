@@ -894,6 +894,50 @@ planning stayed at 17.50 MB. Candidate peak and maximum growth were
 Other jobs ran on separate cores. The supplemental archive is
 `../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
 
+## P02 and P06 single-row window groups
+
+On the [stacked window fixture](#p02-and-p06-stacked-window-ordering)
+at 64 KiB, integer frames, partitioned rank, reverse order and NULLS FIRST
+each opened 1,000 replay stores for 1,000 rows. The
+[group iterator](backend/executor/exec_cursor_window.lisp) can keep one
+private scalar row and a copy of its presence metadata within the same
+budget. A second peer moves both rows into ordinary spillable replay
+in order. Origin capture keeps the original path. Compare lookahead in
+[spool_tuples](../backend/executor/nodeWindowAgg.c#L1358).
+All four cases now open zero replay stores. Ten-group cases still open ten.
+
+Use the same eight queries at both memory settings, alternating both
+orders for eight pairs of five requests per cell against `103534620f8`.
+Check every result against C and retain GC samples. The initial CPU 10
+comparison won 28/32 affected pairs with median CPU down 12.29% and
+allocation down 30.22%. The other 96 pairs rose 1.72% in CPU. After
+sharing the admission cons, CPU 9 gave the following paired changes.
+
+| Queries | CPU wins | CPU | Wall | Allocation |
+|---|---:|---:|---:|---:|
+| Four affected cases at 64 KiB | 27/32 | −10.49% | −4.79% | −31.00% |
+| Other cases | 47/96 | +0.27% | −0.05% | 0.00% |
+| All | 74/128 | −1.20% | −0.66% | −0.04% |
+
+Across both comparisons, computed peers and shorter prefixes trended
+slower. Their final CPU changes across both memory settings were +2.53%
+and +2.34%. Keep these multirow cases as controls.
+
+Separate CPU 8 builds before the admission cleanup gave 27 → 29 of 48
+CPU pairs within 3× C and 7 → 9 within 2×. Both had 9/16 medians within
+3×. At 64 KiB the affected medians moved from 6.511× to 4.344× for
+integer frames, 3.721× to 3.004× for partitioned rank, 4.545× to 3.860×
+for reverse order and 4.586× to 3.964× for NULLS FIRST. Single-window
+CPU rose from 3.949× to 4.845× with GC in 0 → 3 samples out of three.
+The 4 MiB shorter prefix stayed high at 3.289× → 3.296×.
+All 48 RSS growth pairs met 2× in each build. Maximum absolute peak
+and growth above ready in KiB were 163,172 / 3,088 → 163,372 / 3,280
+for Lisp and 17,660 / 3,136 → 17,788 / 3,328 for C.
+
+Local evidence in `../pg-ha-artifacts/pg-window-peers.KHAwy3` includes
+`stack.py`, replay counters, raw samples, `report.txt` and `confirm.txt`.
+These supplemental queries leave Suite v1 unchanged.
+
 ## P02 and P06 stacked window ordering
 
 After frame normalization, [adjacent window stages](backend/executor/exec_window.lisp)
