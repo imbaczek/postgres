@@ -855,6 +855,61 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 changing ordered bounds
+
+The [simple scan cache](backend/tcop/extended-query.lisp) can now
+recognize a changing integer endpoint after an ordered LIMIT scan.
+It analyzes the changed query and tries a parameterized plan. The
+same plain index must supply the order and use the parameter as a
+runtime range key. Otherwise the server plans the original literal
+again, which can cost an extra planning pass. Subsequent hits check
+the entire syntax except for that endpoint, its integer width, the
+source, catalog generation and storage. Each execution binds the new
+value and takes a fresh snapshot. Arithmetic residuals can throw on
+rows skipped by LIMIT, so they retain exact matching.
+
+Compare PostgreSQL's [custom plan decision](../backend/utils/cache/plancache.c)
+and [runtime index key evaluation](../backend/executor/nodeIndexscan.c).
+This simple-protocol optimization uses the chosen access path as its
+guard. It does not implement PostgreSQL's prepared-plan cost history.
+
+Repeat the [short probe comparison](#p03-exact-ordered-scan-templates)
+against `97c79e081f8` on CPU 11 using separate warmed processes.
+Alternate the two Lisp builds with C between them. The diagnostic
+favors index scans on both engines. Check plans at both ends of each
+sequence and every result. Each mode covers five selectivities at
+LIMIT 10 and 100 with six pairs of 120 queries after 40 warmups.
+Percentages are medians of paired changes including GC.
+
+| Bounds | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤2× C |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 38/60 | −2.63% | −2.06% | 0.00% | 60 → 60 |
+| Changing | 60/60 | −31.96% | −9.95% | −53.59% | 40 → 60 |
+| Twice per bound | 58/60 | −22.93% | −6.47% | −34.35% | 56 → 60 |
+
+Changing bounds fell from 19,090 to 8,732 allocated bytes per query.
+Across the three modes GC CPU fell from 16.34 to 8.26 ms. Treat the
+fixed control as neutral since it slowed 3–4% in earlier prototypes.
+Both builds passed all 180 CPU pairs at 3× and all growth pairs at 2×.
+Absolute peak / maximum growth in KiB was 256,688 / 97,264 before,
+253,992 / 94,180 after and 80,592 / 66,124 for C.
+
+The separate [million-row matrix](t/range-reference.py) passed 45/45
+CPU medians and 134/135 pairs at 3×, 44/45 medians and 122/135 pairs
+at 2×. All growth pairs passed 2×. Peak / growth was 265,988 / 106,096
+KiB for Lisp and 100,012 / 85,824 for C. The broadest bounded LIMIT
+10,000 had a 1.915× median and a 28.78× sample with zero measured GC.
+The same phase spiked once before the arithmetic guard. Its cause is
+unresolved. That earlier build also passed 30/30 single-session CPU
+medians and 88/90 pairs at 3×, with 90/90 growth pairs at 2×.
+
+Strict compilation, 2,586 Rove tests, 1,178 legacy checks,
+[wire coverage](t/portal-snapshot.py), 144 composite
+range comparisons, 28 ordering and LIMIT cases, and 348 changing-bound
+checks across smallint, integer and bigint passed. The archive
+`../pg-ha-artifacts/pg-wire.gfOJ6h` includes the initial P08 profile,
+two intermediate builds and the final runs. Suite v1 is unchanged.
+
 ## P03 exact ordered scan templates
 
 At `bda59557416`, a repeated ordered probe at 100 basis points and LIMIT

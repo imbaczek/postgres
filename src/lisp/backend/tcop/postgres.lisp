@@ -757,7 +757,6 @@ decoded strings. Bind decodes text and copies binary fields before publication."
         (*simple-range-cache* (list nil))
         (*simple-dml-cache* (list nil))
         (*simple-query-parses* (make-array 16 :initial-element nil))
-        (*ordered-scan-history* (cons nil t))
         (*session-index-leaf-scratch* (list nil))
         (*session-query-owner-scratch* (list nil))
         (*session-dml-scratch* (make-dml-scratch))

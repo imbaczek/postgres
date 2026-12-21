@@ -641,12 +641,10 @@ def check_literal_versions(server, reader, writer, query):
 
 
 def check_ordered_ranges(server, reader, writer):
-    """Reopen the ordered query on every snapshot, even after an exact hit."""
+    """Reopen the ordered query on every snapshot, including template hits."""
     query = "SELECT v FROM literal_probe WHERE k >= 77 AND k < 80 ORDER BY k DESC LIMIT 2"
     expected = [["90"], ["89"]]
-    # Allow the repeat detector to admit the first ordered plan.
-    for _ in range(2):
-        assert reader.query(query) == expected
+    assert reader.query(query) == expected
     server.control("(setf *probe-template-hits* 0)")
     assert reader.query(query) == expected
     server.control("(assert (= 1 *probe-template-hits*))")
@@ -674,6 +672,39 @@ def check_ordered_ranges(server, reader, writer):
     server.control("(assert (= 2 *probe-template-hits*))")
     reader.query("RESET search_path")
     writer.query("UPDATE literal_probe SET v = 90 WHERE k = 79")
+
+    # First plan a literal, then parameterize the one changing endpoint.
+    # Include an empty interval and both traversal directions.
+    for sql, bounds, rows in (
+        ("k >= {} AND k < 80 ORDER BY k LIMIT 2", (75, 76, 80, 79), ([86, 87], [87, 88], [], [90])),
+        ("k < {} ORDER BY k DESC LIMIT 2", (78, 79, 0, 80), ([88, 87], [89, 88], [], [90, 89])),
+    ):
+        server.control("(setf *probe-template-hits* 0 *probe-plans* nil)")
+        for bound, result in zip(bounds, rows):
+            statement = "SELECT v FROM literal_probe WHERE " + sql.format(bound)
+            assert reader.query(statement) == [[str(value)] for value in result], statement
+        server.control("""
+            (assert (= 2 *probe-template-hits*))
+            (assert (eq (first *probe-plans*) (third *probe-plans*)))
+            (assert (not (eq (first *probe-plans*) (fourth *probe-plans*))))""")
+    # The second comparison is a residual, so it cannot become a scan key.
+    server.control("(setf *probe-template-hits* 0)")
+    for bound in (100, 89, 88):
+        sql = f"SELECT k FROM literal_probe WHERE k >= 77 AND v < {bound} ORDER BY k LIMIT 2"
+        assert reader.query(sql) == [[str(k)] for k in (77, 78) if k + 11 < bound]
+    # Arithmetic residuals can throw on rows skipped by an ordered LIMIT.
+    # Only an exact repeat can reuse such a plan.
+    for bound, result in ((75, "75"), (76, "77"), (77, "77")):
+        sql = f"SELECT k FROM literal_probe WHERE k >= {bound} AND v % 2 = 0 ORDER BY k LIMIT 1"
+        assert reader.query(sql) == [[result]]
+    server.control("(assert (zerop *probe-template-hits*))")
+    assert reader.query(sql) == [["77"]]
+    server.control("(assert (= 1 *probe-template-hits*))")
+    for predicate in ("k >= {}::int", "{} <= k"):
+        for bound in (73, 74, 75):
+            sql = f"SELECT k FROM literal_probe WHERE {predicate.format(bound)} ORDER BY k LIMIT 1"
+            assert reader.query(sql) == [[str(bound)]]
+    server.control("(assert (= 1 *probe-template-hits*))")
 
 
 def check_literal_ranges(server, reader, writer):

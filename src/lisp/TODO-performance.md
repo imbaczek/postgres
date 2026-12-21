@@ -360,7 +360,13 @@ The timed scan still came close to the limit at 2.998× worst.
   [Exact ordered scan templates](BENCHMARKING-diagnostics.md#p03-exact-ordered-scan-templates)
   reduced repeated short-probe CPU by 20.34% and allocation by 38.74%.
   All 45 fresh medians and 132/135 pairs met 3× CPU. Changing lower
-  bounds still require analysis and planning. Keep both modes in checks.
+  bounds still required analysis and planning in that run.
+  [Changing ordered bounds](BENCHMARKING-diagnostics.md#p03-changing-ordered-bounds)
+  now reuse a validated parameterized range. Changing probes saved
+  31.96% CPU and 53.59% allocation. All 180 short pairs passed 2× CPU
+  and growth. The million-row matrix passed 45/45 CPU medians and
+  134/135 pairs at 3×. Watch the broad bounded LIMIT 10,000 sample
+  that spiked without measured GC in two runs.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

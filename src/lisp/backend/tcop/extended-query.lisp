@@ -330,7 +330,7 @@ and the native aggregate so a routine or a folded argument cannot qualify."
   "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
-  generation index plan columns queryid (planner #'plan-prepared-select) literal-template)
+  generation index plan columns queryid (planner #'plan-prepared-select) literal-template ordered-syntax)
 
 (defvar *simple-range-cache* nil
   "Separate connection-local plan and admission for non-point statements.")
@@ -387,28 +387,49 @@ the original constants. The normal planner must select this index."
                      (index-predicate-implied-p (pg-index-predicate index) (where-conjuncts filter)))
             (values index operand value (list :parameter 1 :type (expr-type call) :typmod -1) literal)))))))
 
-(defvar *ordered-scan-history* nil
-  "Connection-local activity text hash and whether the previous ordered query repeated.")
-
-(defun consider-ordered-scan-p ()
-  "Bypass cache maintenance during a stream of changing probes.
-The bounded activity text is only a hint. Truncation or a hash collision
-can trigger an extra attempt, never authorize use of a saved plan."
-  (let ((history *ordered-scan-history*))
-    (or (null history)
-        (let* ((key (sxhash (backend-activity-query *backend*)))
-               (repeated (eql key (shiftf (car history) key))))
-          (or (shiftf (cdr history) repeated) repeated)))))
+(defun changing-ordered-bound (ast prepared previous)
+  "Recognize one varying integer endpoint after a successful ordered scan.
+The prior syntax is only a hint. Plan the parameterized query from fresh
+analysis and let the normal planner choose the index and scan direction."
+  (let ((terms (and previous (getf prepared :limit) (where-conjuncts (getf ast :where)))))
+    ;; A different path can evaluate a residual on more rows before
+    ;; LIMIT. Keep potentially throwing arithmetic on literal plans.
+    (unless (and terms
+                 (every (lambda (term)
+                          (and (eq (first term) :binop)
+                               (eq (first (third term)) :column)
+                               (eq (first (fourth term)) :const)))
+                        terms))
+      (return-from changing-ordered-bound nil))
+    (loop for raw in terms
+          for old in (where-conjuncts (getf previous :where))
+          for qual in (where-conjuncts (getf prepared :where))
+          unless (equal raw old)
+            return
+            (when (and (member (second raw) '("<" "<=" ">" ">=") :test #'equal)
+                       (eq (first (third qual)) :col)
+                       (eq (first (fourth qual)) :const))
+              (let* ((operand (fourth qual))
+                     (type (expr-type operand))
+                     (value (second operand))
+                     (literal (fourth raw))
+                     (parameter (list* :parameter 1 (cddr operand))))
+                (when (and (eq type (expr-type (third qual)))
+                           (eql value (second literal))
+                           (index-key-value-fits-p value type type)
+                           (let ((match (bind-literal-scan-template ast literal parameter (getf prepared :table))))
+                             (and match (funcall match previous))))
+                  (values :ordered operand value parameter literal)))))))
 
 (defun ordered-literal-scan-p (ast prepared)
-  "Admit column ordering and literal bounds for an exact syntax match.
+  "Admit column ordering and integer bounds for validated scan templates.
 PREPARE-SELECT-ROW-COUNT leaves nonliteral counts as expression trees."
   (and (or (null (getf ast :limit)) (integerp (getf prepared :limit)))
        (every (lambda (item) (eq (first (getf item :expr)) :column)) (getf ast :order-by))
        (every (lambda (entry) (member (caar entry) '(:col :sort-output))) (getf prepared :order))
        (reusable-scan-qualification-p (getf ast :where) (getf prepared :where) nil)))
 
-(defun simple-scan-index (ast prepared)
+(defun simple-scan-index (ast prepared &optional cached)
   "Admit parameterized equalities or fully matched integer scans."
   (let ((raw (getf ast :where))
         (qual (getf prepared :where))
@@ -416,7 +437,6 @@ PREPARE-SELECT-ROW-COUNT leaves nonliteral counts as expression trees."
         (order (getf ast :order-by))
         (count-p (and (getf prepared :aggregate-p) (plain-count-projection-p ast prepared))))
     (unless (and table (member (first raw) '(:binop :and))
-                 (or (not order) (consider-ordered-scan-p))
                  (plain-scan-projection-p ast (getf prepared :relations) order count-p)
                  (eq table (getf (first (getf prepared :relations)) :table)))
       (return-from simple-scan-index nil))
@@ -424,7 +444,11 @@ PREPARE-SELECT-ROW-COUNT leaves nonliteral counts as expression trees."
       (return-from simple-scan-index
         (and (not order) (reusable-scan-qualification-p raw qual nil) :exact)))
     (when order
-      (return-from simple-scan-index (and (ordered-literal-scan-p ast prepared) :exact)))
+      (return-from simple-scan-index
+        (when (ordered-literal-scan-p ast prepared)
+          (multiple-value-bind (index operand value parameter literal)
+              (changing-ordered-bound ast prepared (and cached (simple-scan-plan-ordered-syntax cached)))
+            (values (or index :exact) operand value parameter literal)))))
     (when (and (or (eq (first raw) :and) (member (second raw) '("<" ">" "<=" ">=") :test #'equal))
                (reusable-scan-qualification-p raw qual nil))
       (return-from simple-scan-index :exact))
@@ -568,14 +592,29 @@ admission, row checks and command snapshots remain statement-local."
        (eql generation (simple-scan-plan-generation cached))
        (eql generation *catalog-durable-generation*)))
 
+(defun chosen-literal-scan-index (plan ast)
+  "Inspect the winning path once. Only an ordered LIMIT range can
+suggest parameterizing an endpoint on a subsequent query."
+  (let* ((prepared (query-plan-prepared plan))
+         (spec (first (getf prepared :relations)))
+         (chosen (select-reader-index spec)))
+    (when (and chosen (not (pg-index-predicate chosen))
+               (not (index-has-expressions-p chosen)))
+      (let* ((path (getf spec :path))
+             (range (and path (select-scan-path-range path))))
+        (values chosen (and (getf ast :order-by) (getf prepared :limit)
+                            range (select-index-range-ordered-p range) range))))))
+
 (defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter &optional literal queryid)
   "Reuse the physical shape after fresh analysis or a validated template match.
 A NIL PREPARED means the template checked the entire statement. Only
 parameterized matches need to install a new value.
-Return an admitted scan only for an exact match. Each execution registers
+Return an admitted scan only for a validated match. Each execution registers
 fresh readers and uses its statement snapshot and literal. Clear both cache entries
 until admission succeeds."
   (let* ((exact-p (eq index :exact))
+         (original (and (eq index :ordered) (copy-list prepared)))
+         (ordered-range nil)
          (qual (getf prepared :where))
          (cached (shiftf (car cache) nil))
          (admitted (shiftf (cdr cache) nil))
@@ -594,7 +633,7 @@ until admission succeeds."
     (when parameter
       (setf (getf prepared :where)
             (if (eq operand (fourth qual))
-                (list* :binop "=" (third qual) parameter (cddddr qual))
+                (list* :binop (second qual) (third qual) parameter (cddddr qual))
                 (subst parameter operand qual :test #'eq))))
     (when (and cached (eq index (simple-scan-plan-index cached))
                (eql queryid (simple-scan-plan-queryid cached))
@@ -607,16 +646,20 @@ until admission succeeds."
       (return-from prepare-simple-scan-result
         (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
     (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
-      ;; For literal bounds, inspect the winning path instead of looking
-      ;; up candidate indexes a second time before planning.
-      (when exact-p
-        (let ((chosen (select-reader-index (first (getf (query-plan-prepared plan) :relations)))))
-          (setf index (and chosen (not (pg-index-predicate chosen))
-                           (not (index-has-expressions-p chosen)) chosen))))
+      (when (or exact-p original)
+        (multiple-value-setq (index ordered-range) (chosen-literal-scan-index plan ast))
+        ;; Generic selectivity can favor a sort or leave this comparison
+        ;; as a residual. In either case plan the original literal instead.
+        (when (and original
+                   (not (and ordered-range (eq index (simple-scan-plan-index cached))
+                             (find parameter (select-index-range-runtime-terms ordered-range)
+                                   :key #'sixth :test #'equal))))
+          (return-from prepare-simple-scan-result (prepare-select-result ast original))))
       (values plan targets columns
               (when index
                 (make-simple-scan-plan :generation generation :index index
                                        :plan plan :columns columns :queryid queryid
+                                       :ordered-syntax (and ordered-range ast)
                                        :literal-template
                                        (cond
                                          (exact-p
@@ -642,10 +685,6 @@ until admission succeeds."
     (when (and template (cdr cache) (simple-scan-plan-current-p cached generation))
       (multiple-value-bind (value parameter) (funcall template ast)
         (when (and value (eql generation *catalog-durable-generation*))
-          ;; An exact hit skips SIMPLE-SCAN-INDEX. Record the repeat so the
-          ;; next distinct ordered query can cache its first execution.
-          (when (and *ordered-scan-history* (getf ast :order-by))
-            (setf (cdr *ordered-scan-history*) t))
           (prepare-simple-scan-result ast nil cache generation
                                       (simple-scan-plan-index cached) nil value parameter))))))
 
@@ -687,7 +726,7 @@ Keep actual planning and its timing when planning statistics are requested."
                                 (query-id (when observe (statement-select-fingerprint prepared)))
                                 ((plan targets columns simple admitted)
                                  (multiple-value-bind (index operand value parameter literal)
-                                     (and syntax (simple-scan-index syntax prepared))
+                                     (and syntax (simple-scan-index syntax prepared (car cache)))
                                    (if index
                                        (prepare-simple-scan-result syntax prepared cache generation index
                                                                    operand value parameter literal query-id)
