@@ -1019,8 +1019,13 @@ reproduce and compare results.
    and text RSS growth rose 10.4% in A/B.
    [Hashing encoded keys](BENCHMARKING-writes.md#hashing-prepared-unique-keys)
    saved 5.5% varchar and 7.3% text setup CPU. The five shuffled
-   medians still cost 3.03–3.78× C. Measure repeated page checksums
-   and publication spool copies before changing memory limits.
+   medians still cost 3.03–3.78× C.
+   [Transaction publication](BENCHMARKING-writes.md#transaction-publication-cost)
+   took 29–42% of setup CPU. Retain the page checks. Measure bounded
+   writeback of already durable, existing leaves across transactions.
+   Recheck eligibility at apply. Verify reads, split fault points,
+   checkpoint, backup, reset and restart before enabling it. Follow
+   the WAL-before-data ordering in PostgreSQL's `FlushBuffer`.
    Retain the ordered int4 and read controls.
    [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
    prepared int4 CPU by about 9% in alternating trials. Compact

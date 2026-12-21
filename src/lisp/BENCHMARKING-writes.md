@@ -194,6 +194,42 @@ above 3× (3.12×). This subset leaves the full Suite v1 score unchanged.
 The WAL crash suite passed, as did rollback, duplicate rejection and
 indexed reads after forced and clean restart.
 
+### Transaction publication cost
+
+Archive `pg-pagecost.O4hd6B` measured `27d83b9af60` on the nine setup
+cases. Each probe used one fresh server per case. The first three
+columns are server CPU milliseconds inside publication. Append
+includes image encoding and writes to WAL and the spool. Seal includes
+preflight. Apply includes validation, relation writes and cache admission.
+Instrumentation overhead and concurrent work count. The share uses
+the same instrumented load. Ordered shares were 3.2–6.8%.
+
+| Shuffled key | Append | Seal | Apply | Share | Recheck saving ms | Modeled share superseded |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 295.1 | 63.2 | 162.8 | 28.9% | 9.3 | 66.9% |
+| int8 | 255.5 | 53.2 | 139.9 | 29.5% | 9.4 | 61.9% |
+| UUID | 222.2 | 42.6 | 124.2 | 32.9% | 9.1 | 68.5% |
+| varchar | 270.3 | 55.2 | 144.8 | 37.9% | 6.2 | 40.1% |
+| text | 257.6 | 45.5 | 214.7 | 42.2% | 13.6 | 32.9% |
+
+A separate probe read each sealed spool three extra times in rotating
+order. It timed ordinary span validation, the maintenance check against
+the appended record CRC, and frame traversal alone. The recheck column
+subtracts the second from the first. Even before retaining spans or
+accounting for their memory, this saved under 1% of prior setup CPU.
+Keep both validation passes. All real publication and recovery rules
+remained in force.
+
+The last column models the fraction of all transaction page images
+that a later write could replace. It uses a separate trace of plain
+leaf inserts with a stamped ancestor and an unborrowed recyclable
+resident vector at append time. The model holds 512 pages (4 MiB
+before metadata), evicts the least recently updated page, drains on
+nontransaction appends and at end, and retires a page before an
+ineligible write to that block. Flushing everything on every split
+reduced the opportunity to 0–2.6%. Sorted controls showed no reuse.
+Eligibility can change before apply. CPU and syscall savings remain unmeasured.
+
 ## Walking INSERT assignments directly
 
 The 12,000-row P11 int4 setup allocated 16.47 MB. Of that, 7.13 MB
