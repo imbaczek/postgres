@@ -1507,6 +1507,57 @@ builds, `python3 aggregate.py guarded*.jsonl` for the final switch
 and `python3 aggregate.py vary*.jsonl` for varying strides.
 `verify*.jsonl` covers the earlier prototype. Suite v1 is unchanged.
 
+### Visibility map lookups during deletion cleanup
+
+At `a4abee1f4aa`, repeat the bulk and holdout cases from the
+[DELETE diagnostic](#separating-delete-from-vacuum) on CPUs 9 and 16.
+Profile five post-delete VACUUMs per case. Count page acquisitions
+across heap, index and visibility map reads, including cache hits.
+Subtract nested counters when attributing allocation. The single-pass
+compactor accepted all 13,320 attempts. Each of the 30 initial heap
+scans called `vacuum-scan-page-proposal` only for its first page.
+Indexed tables still built separate proposals after index cleanup.
+
+The [scan](backend/access/vacuum/vacuumlazy.lisp) can already skip
+uniform frozen ranges. A disposable prototype checked the first and
+last partial bytes and intervening bytes for uniform status, including
+zero. For clear ranges it still scanned every heap page, skipping
+individual map lookups and redundant clears until the batch ended.
+The [index cleanup boundary](../backend/access/heap/vacuumlazy.c#L2767)
+and durability settings stayed in place. Two instrumented trials per
+case confirmed zero individual status calls and the same compactor
+acceptance. The counts below are medians per VACUUM.
+
+| Case | Page acquisitions before → trial | CPU wins | Paired CPU | Paired CPU less GC |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 2,050 → 1,163 | 7/12 | −10.96% | −6.80% |
+| Bulk int8 | 2,159 → 1,272 | 6/12 | +0.38% | −3.66% |
+| Heap varchar | 2,047 → 1,025 | 5/12 | +5.01% | +4.84% |
+| Shuffled int4 | 841 → 486 | 7/12 | −4.80% | −3.14% |
+| Shuffled int8 | 929 → 574 | 4/12 | +7.85% | +3.66% |
+| Indexed varchar | 1,676 → 857 | 8/12 | −9.58% | −7.16% |
+
+For timing, alternate parent, trial, trial, parent six times per case
+on one server per group without the stage counters. VACUUM won 37/72
+pairs, with median CPU down 1.92%, wall time down 1.82% and allocation
+down 0.36%. The unchanged DELETE phase also moved down 1.62% in CPU.
+Combined DELETE and VACUUM won 38/72 pairs. The shared
+server peaks / growth above ready were 372,808 / 212,584 KiB for
+bulk and 340,468 / 179,656 KiB for holdout. These comparisons have
+no C denominator. Discarded the trial because the CPU improvement
+did not hold across types or layouts.
+
+Across the 30 parent profiles, `buf-write` and `wal-primary-append-pages`
+together accounted for a median 90.80% of statement allocation. The
+corresponding case medians ranged from 84.34% to 94.11%. This measures
+allocated bytes, including instrumentation overhead. It does not show
+how much CPU eliminating a copy would save.
+
+Local archive `../pg-ha-artifacts/pg-cleanup-page.Rc8wTM` contains the
+prototype and raw samples. Use `python3 summary.py` for count and
+allocation checks and `python3 aggregate.py verify*.jsonl` for timing.
+The Suite v1 score is unchanged.
+
 ### Cost of rebuilding pages after index cleanup
 
 At `e8530ea5525`, run five repetitions per bulk and holdout case on

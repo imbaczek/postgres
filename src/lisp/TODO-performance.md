@@ -78,6 +78,11 @@ cut CPU 9.43%, bringing both separate-insert integer medians under 3×.
 All six integer medians passed. All three varchar medians still missed,
 and indexed varchar rose 7.44% in the separate builds. Track the P01
 allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
+  [Clear visibility ranges](BENCHMARKING-diagnostics.md#visibility-map-lookups-during-deletion-cleanup)
+  eliminated individual status reads but won only 37/72 cleanup pairs.
+  Leave that approach aside. The compactor accepted 13,320/13,320
+  attempts. Page staging and append together accounted for a median
+  90.80% of allocated bytes across 30 VACUUMs.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
