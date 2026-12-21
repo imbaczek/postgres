@@ -5164,7 +5164,8 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
   "Read one owned value without constructing preceding datums. Fixed
 layouts cannot locate fields beyond multiple variable-length attributes.
 Return unhandled for compressed or external data, or noncanonical rows."
-  (let* ((column (aref columns slot))
+  (let* ((natts (length columns))
+         (column (aref columns slot))
          (type (pg-column-type column))
          (reader (fixed-heap-column-reader column))
          (width (column-fixed-size column))
@@ -5177,18 +5178,25 @@ Return unhandled for compressed or external data, or noncanonical rows."
                       unless (or size (heap-varlena-type-p (pg-column-type col)))
                         do (return-from make-inline-aggregate-reader nil)
                       collect (cons size (column-align col)))))
+    (declare (type fixnum natts prefix alignment))
     (when (or reader (member type '(:numeric :varchar :text)))
       (lambda (page start limit infomask)
+        (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                 (type fixnum start limit infomask)
+                 (inline page-u16 page-u32 maxalign heap-inline-varlena-range)
+                 (optimize (speed 3)))
         (block read-column
-          (unless (canonical-inline-heap-row-p page start limit infomask (length columns))
+          (unless (canonical-inline-heap-row-p page start limit infomask natts)
             (return-from read-column nil))
           (let ((cursor prefix))
             (declare (type fixnum cursor))
             (flet ((payload (align)
+                     (declare (type fixnum align))
                      (let ((offset (inline-varlena-field-cursor page start limit cursor (align-up cursor align))))
                        (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
                          (unless begin (return-from read-column nil))
                          (values begin end)))))
+              (declare (inline payload))
               (loop for (size . align) in steps
                     do (setf cursor (if size (+ (align-up cursor align) size)
                                         (- (nth-value 1 (payload align)) start))))

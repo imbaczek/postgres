@@ -1937,6 +1937,23 @@
         (check (vector "first" +null+) +null+ nil)
         (check (vector "first") "added" nil)))))
 
+(rove:deftest projected-column-respects-tuple-end
+    ;; The page still contains the last byte when LIMIT excludes it.
+    (let* ((columns (vector (make-pg-column :type :text) (make-pg-column :type :varchar)))
+           (reader (make-inline-aggregate-reader columns 1))
+           (page (make-page))
+           (start 128))
+      (dolist (n '(12 180))
+        (let* ((text (make-string n :initial-element #\x))
+               (tuple (form-heap-tuple (vector "ab" text) columns 1 0 0 0 1))
+               (end (+ start (length tuple)))
+               (mask (page-u16 tuple +heap-tuple-infomask-off+)))
+          (replace page tuple :start1 start)
+          (multiple-value-bind (value handled) (funcall reader page start end mask)
+            (rove:ok handled)
+            (rove:ok (string= value text)))
+          (rove:ok (rove:signals (funcall reader page start (1- end) mask) 'simple-error))))))
+
 (cl-spec:defproperty integer-comparison-matches-numeric-order
     ((a (range integer -9223372036854775808 9223372036854775807))
      (b (range integer -9223372036854775808 9223372036854775807)))

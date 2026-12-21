@@ -115,8 +115,10 @@ The timed scan still came close to the limit at 2.998× worst.
   [Decimal alignment](BENCHMARKING-diagnostics.md#p02-decimal-ordering)
   cut numeric extrema allocation 78% on mixed rows and 71% on varying
   scales. All 16 isolated varying-scale extrema pairs passed 3×.
-  Mixed rows still exceed 3×. Investigate variable-width field traversal
-  and datum construction. Warm compiled files after formatting before
+  [Inline field traversal](BENCHMARKING-diagnostics.md#p02-inline-field-traversal)
+  improved 24/24 mixed non-integer CPU comparisons. Fresh medians
+  passed 3× but six pairs missed. Float8 reached 3.06× paired and
+  2.93× fresh. Check temporary bignums from reading float8 bits. Warm compiled files after formatting before
   starting independent RSS measurements.
   Track missing UUID MIN/MAX support separately from UUID COUNT.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)

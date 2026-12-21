@@ -2,6 +2,53 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 inline field traversal
+
+The aggregate reader now gives SBCL the same simple octet page and
+fixnum offset declarations as the scan predicate. Like PostgreSQL's
+`att_addlength_pointer`, it advances by each field's stored length.
+SBCL inlines the existing header and payload checks. The boundary test
+excludes the last byte of a datum with a short or four-byte header
+while leaving it on the page.
+
+In local archive `pg-inline-scan.W3xFXZ`, the harness alternates the parent
+and revised reader around one C sample on the same mixed rows as the decimal test.
+All 24 non-integer batches improved in both CPU and elapsed time.
+Each input has eight matched triples of 16 queries over 8,192 rows.
+The bigint control uses its existing reader. Fresh results use separate
+servers after warming the compilation cache.
+
+| Input | Median CPU/C before → after | Paired CPU | Within 3× | Fresh CPU/C |
+|---|---|---|---|---|
+| bigint | 2.45 → 2.46 | +0.56% | 7 → 8 | 2.55 |
+| numeric | 3.19 → 2.73 | −12.78% | 1 → 8 | 2.78 |
+| varchar(127) | 3.26 → 2.52 | −20.95% | 1 → 8 | 2.23 |
+| float8 | 4.03 → 3.06 | −23.36% | 0 → 2 | 2.93 |
+
+Overall paired CPU fell 17.05%, elapsed fell 16.11% and median paired
+allocation was flat. CPU passes rose from 9 to 26/32 at 3× with zero
+at 2×. Fresh servers passed 26/32 at 3×, two at 2× and 32/32 at 2×
+RSS growth. Maximum growth was 3,924/4,904 KiB (Lisp/C) and absolute
+peaks were 164,152/19,364 KiB. Float8 still spent 44.2% of allocation
+samples on unsigned bignums in the heap reader.
+
+Varying-scale extrema, SUM and AVG improved in 23/24 shared-server
+pairs. CPU passes rose 18 → 24 at 3× and 0 → 6 at 2×. With independent
+Lisp servers, 44/48 improved, paired CPU fell 19.22% and elapsed fell
+16.79%. CPU passes rose 34 → 46 at 3× and 0 → 6 at 2×. All 48 RSS
+growth pairs passed 2× in each arm. Growth peaked at 3,232/3,624/3,796
+KiB and absolute RSS at 163,560/163,908/18,196 KiB (parent/revised/C).
+Timed integer controls retained six plan shapes and counters, stayed
+at 35/36 CPU pairs within 3× and moved 9 → 10 at 2×.
+
+Independent P01–P05 checks passed 83/83 CPU medians and 243/249
+pairs at 3× (134 at 2×). A plain join, two expression index inserts
+and three P05 joins missed once each. All 249 RSS growth pairs passed
+2×. Maximum growth was 11,872/17,256 KiB and absolute peaks were
+171,860/31,516 KiB (Lisp/C). Additional SQL checks matched C with
+staggered NULLs, Unicode, both header widths and external text extrema
+after three variable-width columns. Suite v1 remains unchanged.
+
 ## P02 decimal ordering
 
 As in PostgreSQL's `cmp_var_common`, compare finite values without
