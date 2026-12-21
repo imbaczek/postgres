@@ -2,6 +2,44 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 UUID collections
+
+At `9f82e6e72ab`, a diagnostic replay of all 12 P11 jobs on CPU 6
+recorded a collection in the measurement window for **bounded sample 22**
+for both ordered and shuffled UUID. No other window contained a collection. All
+866 other CPU pairs met 3×. This reproduces the position of the shuffled
+miss in the [last qualification](BENCHMARKING.md#suite-v1-after-shared-clean-reads).
+The original records have no GC counters.
+
+The launcher set `sb-ext:gc-logfile` to a file on the RAM disk. With
+the usual 12,000 rows, 31 samples and allocation sampling off, the driver
+read the log size around each Lisp measurement, including resource reads
+and JSON output outside the SQL timer. Both changed
+byte ranges contained GC start and end records. Logging itself adds work
+to collections, so keep these timings separate from Suite v1.
+
+In fresh servers, measure byte and GC CPU counters around setup and then
+around 31 executions of each warmed query separately. The empty counter
+pair cost about 131 kB. Figures below include that overhead once per cell.
+
+| UUID input | Setup bytes | Bounded bytes | Join bytes | Bounded GC CPU |
+|---|---:|---:|---:|---:|
+| Ordered | 14,053,040 | 2,733,312 | 2,002,192 | 3.379 ms |
+| Shuffled | 13,958,560 | 2,730,352 | 1,933,840 | 2.590 ms |
+
+Setup includes 24 batches of 500 literal rows, ANALYZE and view creation.
+In separate shuffled setup allocation profiles, `parse-simple-message`
+and `analyze-insert-values-rows` appeared on the stack in 180 and 146
+of 486 UUID samples, 131 and 105 of 346 int8 samples, 131 and 93 of
+333 int4 samples and 205 and 117 of 569 varchar(127) samples. Shuffled
+varchar setup used 18,286,496 bytes and already collected during setup.
+Track total allocation and GC across setup and reads so that moving a
+collection across a timing boundary cannot by itself count as a win.
+
+Archive `../pg-ha-artifacts/pg-after-check.3RyjkI` contains the drivers,
+raw logs, offsets and allocation profiles. Run `python3 summary.py` there
+to check all 868 observations against the logs.
+
 ## P11 sequential page readers
 
 At `64ca12c7fb3`, constructing readers accounted for 42% and 41% of

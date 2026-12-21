@@ -71,9 +71,11 @@ medians met 3×.
 - [x] [Reuse dependency checks across concurrent prepared reads](BENCHMARKING-probes.md#concurrent-prepared-scan-validation)
   until the next potential catalog edit. Four-core CPU fell in 96/100
   comparisons (3.993 → 3.252× C). Int8 misses met 3×.
-- [ ] Reprofile the remaining nine four-core hit and miss medians.
-  Separate waits during transaction startup from relation registration
-  and page access. Preserve the one-core and mixed transaction controls.
+- [x] [Reprofile concurrent readers](BENCHMARKING-probes.md#reader-contention-after-dependency-reuse).
+  Neither skipping the startup mutex nor combining virtual reader
+  enrollment with registration gave a consistent improvement.
+- [ ] Nine four-core hit and miss medians remain above 3×. Preserve
+  the one-core and mixed transaction controls.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
@@ -1141,6 +1143,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   in bounded P11 sorts. Shuffled int4 and int8 medians reached
   1.189× and 1.291× C. All 28 CPU medians and 868 RSS growth pairs
   met 2×. Eight CPU samples still exceeded 3×.
+- [ ] Reduce allocation across literal INSERT batches. [P11 GC logs](BENCHMARKING-storage.md#p11-uuid-collections)
+  place both UUID collections in bounded sample 22. Measure setup and reads
+  together across integer, UUID and varchar inputs.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
   [Direct INSERT walks](BENCHMARKING-writes.md#walking-insert-assignments-directly)
   saved about 1.7 MB per setup. GC traces showed collections moving

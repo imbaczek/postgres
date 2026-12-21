@@ -338,6 +338,28 @@ transactions, TRUNCATE across portal phases and concurrent index DDL passed.
 See `../pg-ha-artifacts/pg-read-admission.rQ5DRm` for raw observations,
 scripts, patches and checksums. These diagnostics leave Suite v1 unchanged.
 
+### Reader contention after dependency reuse
+
+At `9f82e6e72ab`, repeat the [four-client profile](#four-client-admission-contention).
+On four cores, brief waits fell from 206,430 to 109,667 per 288,000 reads.
+The writer mutex dropped from 115,902 to 23,296. Relation locks accounted
+for 32,867, XID wraparound for 22,908, WAL for 19,801 and CLOG for 10,795.
+On one core there were 295 total. Virtual reader enrollment acquires the
+relation mutex directly, outside this counter.
+
+Two independent same-server probes used three off/on/on/off sequences
+per outcome and key across all five types. Neither justified a source change.
+
+| Probe | CPU wins | Median CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Skip startup mutex for absent name cache and matching generation | 38/60 | −2.49% | −2.71% | +0.02% |
+| Enroll virtual reader and grant access under one mutex acquisition | 32/60 | −0.83% | −2.45% | +0.74% |
+
+The first follows the early return in [SIGetDataEntries](../backend/storage/ipc/sinvaladt.c).
+Both probes lost on varchar. The second also lost on int8.
+See `../pg-ha-artifacts/pg-after-check.3RyjkI` for profiles, counters
+and paired measurements.
+
 ### Isolating shared page reads
 
 On `e25c86ba90f`, alternate original, probe, probe, original three
