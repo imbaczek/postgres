@@ -27,6 +27,16 @@ CASES = [
     "IGNORE NULLS OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY g,id",
     "SELECT lead(v,2,-id) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
+    "SELECT id, rank() OVER (ORDER BY v DESC NULLS LAST, id), "
+    "sum(id) OVER (ORDER BY v DESC NULLS LAST) FROM win_input ORDER BY id",
+    "SELECT id, rank() OVER (ORDER BY v NULLS LAST), "
+    "sum(id) OVER (ORDER BY v NULLS FIRST) FROM win_input ORDER BY id",
+    "SELECT id, row_number() OVER (ORDER BY id), "
+    "sum(v) OVER (ORDER BY id DESC) FROM win_input ORDER BY id",
+    "SELECT sum(10/(id-5)) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), "
+    "count(*) OVER (ORDER BY id) FROM win_input LIMIT 1",
+    "SELECT sum(10/(id-5)) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), "
+    "count(*) OVER (ORDER BY id) FROM win_input",
     "SELECT sum(v) OVER w, min(v) OVER w, sum(v) OVER w FROM win_input "
     "WINDOW w AS (PARTITION BY g ORDER BY id DESC RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING)",
     "SELECT max(v) OVER w, avg(v) FILTER (WHERE id > 1) OVER w FROM win_input "
@@ -413,10 +423,14 @@ def check_moving_extrema_spill(peers, base, socket):
     mixed = ("SELECT rank() OVER w, lag(v, 0) OVER w, sum(i) FILTER (WHERE v>3) OVER w, "
              "dense_rank() OVER w, rank() OVER w FROM win_extrema "
              "WINDOW w AS (PARTITION BY v ORDER BY i/70) ORDER BY i")
+    stacked = ("SELECT i, rank() OVER (PARTITION BY i%10 ORDER BY i DESC), "
+               "sum(v) OVER (PARTITION BY i%10 ORDER BY i DESC), "
+               "lag(v) OVER (PARTITION BY i%10 ORDER BY i DESC ROWS UNBOUNDED PRECEDING) "
+               "FROM win_extrema ORDER BY i%10, i DESC")
     for memory in ("64kB", "4MB"):
         for peer in peers:
             peer.query(f"SET LOCAL work_mem = '{memory}'")
-        for statement in (sql, endpoints, mixed):
+        for statement in (sql, endpoints, mixed, stacked):
             expected, actual = [peer.query(statement) for peer in peers]
             assert len(expected) == 5000 and expected == actual, statement
     for peer in peers:
@@ -681,6 +695,13 @@ def check_window_costs(peers):
     ):
         reference, native = [costs(peer, expression) for peer in peers]
         assert all(abs(a - b) <= 0.02 for a, b in zip(reference, native)), (expression, reference, native)
+    # The upper ROWS prefix can emit the first row immediately. PostgreSQL
+    # includes another input row for lookahead in its startup estimate.
+    stacked = ("sum(v) OVER (ORDER BY k+1), "
+               "max(v) OVER (ORDER BY k+1 ROWS UNBOUNDED PRECEDING)")
+    reference, native = [costs(peer, stacked) for peer in peers]
+    assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
+    assert native[0] == costs(peers[1], "sum(v) OVER (ORDER BY k+1)")[0], native
     # Native distribution functions read the partition before emitting a row.
     # C estimates startup from the normalized ROWS frame alone.
     reference, native = [costs(peer, "cume_dist() OVER (PARTITION BY k ORDER BY v)") for peer in peers]

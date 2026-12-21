@@ -1936,8 +1936,30 @@
 (rove:deftest window-generated-prefix-totals-check
     (unit-check-property 'window-generated-prefix-totals))
 
+(cl-spec:defproperty stacked-window-order-prefix
+    ((size (range integer 2 24)) (descending boolean) (reverse-p boolean))
+  (:about window-plan-stages window-stage-satisfies-order-p)
+  (:trials (:normal 48))
+  (let* ((direction (if descending "DESC" "ASC"))
+         (second-desc (if reverse-p (not descending) descending))
+         (sql (format nil "SELECT i, row_number() OVER (ORDER BY i ~a, i%2),
+                              sum(i) OVER (ORDER BY i ~a)
+                            FROM generate_series(1,~d) s(i) ORDER BY i"
+                      direction (if second-desc "DESC" "ASC") size))
+         (ast (first (parse-statements sql)))
+         (stages (window-plan-stages (prepare-select ast))))
+    (and (= 2 (length stages))
+         (eq (not reverse-p) (getf (second stages) :presorted))
+         (equal (subquery-test-rows sql)
+                (loop for i from 1 to size
+                      collect (list i (if descending (- (1+ size) i) i)
+                                    (if second-desc
+                                        (loop for j from i to size sum j)
+                                        (loop for j from 1 to i sum j))))))))
+
 (rove:deftest window-ordered-limit-rows-check
-    (unit-check-property 'window-ordered-limit-rows))
+    (unit-check-property 'window-ordered-limit-rows)
+  (unit-check-property 'stacked-window-order-prefix))
 
 (rove:deftest final-window-order-must-cover-the-requested-prefix
     (let ((*backend* nil))

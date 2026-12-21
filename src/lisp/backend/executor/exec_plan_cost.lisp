@@ -597,6 +597,11 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
              unless units do (return-from window-key-cost nil)
                sum units))))
 
+(defun window-stage-needs-sort-p (stage &optional default)
+  "An ordered stage can inherit a sorted input. DEFAULT lets the executor
+sort keyed stages without planner metadata while EXPLAIN prices explicit sorts."
+  (and (getf stage :sort-required default) (not (getf stage :presorted))))
+
 (defun explain-window-cost (stage rows startup total table &optional projected-keys)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
 Keep the internal sort blocking. As in create_windowagg_path, charge
@@ -614,7 +619,7 @@ This estimates target costs even when execution reuses a stored key."
                (not (moving-window-extrema-fit-p functions
                                                  (unless (some #'window-row-value-function-p functions) rows))))
       (return-from explain-window-cost rows))
-    (when (getf stage :sort-required)
+    (when (window-stage-needs-sort-p stage)
       (unless table (return-from explain-window-cost rows))
       (multiple-value-setq (rows startup total) (explain-sort-cost total rows rows table)))
     (let* ((calls (loop for function in functions
@@ -1140,12 +1145,16 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                     (if cost (values rows startup (+ total cost)) rows)))
                  (:window
                   (let* ((stage (second node))
+                         ;; Reused order leaves the original projected slots intact.
+                         (source (loop for child = node then (third child)
+                                       while (and (eq (first child) :window)
+                                                  (getf (second child) :presorted))
+                                       finally (return (third child))))
                          (table (when total
                                   (explain-sort-input-table
-                                   (third node) (getf (query-plan-prepared plan) :relations)))))
+                                   source (getf (query-plan-prepared plan) :relations)))))
                     (explain-window-cost stage rows startup total table
-                                         (when (eq (first (third node)) :window-input)
-                                           (second (third node))))))
+                                         (when (eq (first source) :window-input) (second source)))))
                  (:hash-aggregate
                   (explain-hash-aggregate-estimates
                    node rows total (getf (query-plan-prepared plan) :relations)))
@@ -1241,21 +1250,24 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   "Partition columns precede the peer keys and use default ascending order."
   (nconc (mapcar #'list (getf stage :partition)) (getf stage :order)))
 
+(defun window-stage-satisfies-order-p (stage order &optional targets)
+  "Check a prefix of the order guaranteed by STAGE, including NULL placement.
+Both window and final keys refer to shared projected slots. Final aliases
+and ordinals need TARGETS. Array sorts can require additional checks."
+  (and (getf stage :sort-required)
+       (loop with available = (window-stage-order stage)
+             for entry in order
+             for expected = (pop available)
+             for key = (planner-order-expression entry targets)
+             always (and expected (eq (cdr entry) (cdr expected))
+                         (eq (first key) :col)
+                         (not (sql-array-element-type (expr-type key)))
+                         (analyzed-expression-identical-p key (car expected))))))
+
 (defun window-satisfies-order-p (projection order)
-  "Match the final ORDER BY against a prefix of the last WindowAgg's sort.
-Window analysis assigns shared key slots even for computed expressions."
-  (when (and (eq (first projection) :project) (eq (first (third projection)) :window))
-    (let ((stage (second (third projection))))
-      (and (getf stage :sort-required)
-           (loop with available = (window-stage-order stage)
-                 for entry in order
-                 for expected = (pop available)
-                 for key = (planner-order-expression entry (second projection))
-                 always (and expected (eq (cdr entry) (cdr expected))
-                             (eq (first key) :col)
-                             ;; Final sorts can make additional array ordering checks.
-                             (not (sql-array-element-type (expr-type key)))
-                             (analyzed-expression-identical-p key (car expected))))))))
+  "Match final ORDER BY against the last WindowAgg stage."
+  (and (eq (first projection) :project) (eq (first (third projection)) :window)
+       (window-stage-satisfies-order-p (second (third projection)) order (second projection))))
 
 (defun finish-select-plan-tree (input prepared physical-p &optional ordered-input-p)
   "Add final ordering and limit nodes to INPUT.

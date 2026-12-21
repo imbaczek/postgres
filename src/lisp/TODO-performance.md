@@ -1229,8 +1229,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   widths. The implied ABS filter still estimates one scan row for 40.
   [Computed window keys](BENCHMARKING-joins.md#p02-and-p06-computed-window-keys)
   now have startup and total costs for priced scalar expressions.
+  [Stacked windows](BENCHMARKING-joins.md#p02-and-p06-stacked-window-ordering)
+  now reuse compatible input order. CPU fell 11.73% across 64 affected
+  pairs. Investigate peer replay on the shorter prefix at 4 MiB
+  (2.271× → 3.201× C) and integer frames at 64 KiB (5.606×).
   Window costs still need correlated offsets, joint NULL densities,
-  stacked sorts, computed key widths, remaining casts, subplans,
+  incompatible stacked sorts, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

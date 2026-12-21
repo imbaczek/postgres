@@ -113,7 +113,15 @@ Merge with an existing stage only when its keys and retained offset expressions 
       (setf (getf stage :functions) (nreverse (getf stage :functions))
             (getf stage :frame) (fold-window-frame-offsets (getf stage :frame))
             (getf stage :key) (window-specification-key stage)))
-    (normalize-window-plan-stages stages)))
+    (setf stages (normalize-window-plan-stages stages))
+    ;; Adjacent stages preserve row order. Match only after frame normalization,
+    ;; which can merge stages and remove an intervening sort.
+    (loop for tail on stages
+          for next = (second tail)
+          when (and (getf next :sort-required)
+                    (window-stage-satisfies-order-p (first tail) (window-stage-order next)))
+            do (setf (getf (second tail) :presorted) t))
+    stages))
 
 (defun window-key-prefix-equal-p (left right count)
   "Compare the partition prefix or all partition and peer keys of a stage."

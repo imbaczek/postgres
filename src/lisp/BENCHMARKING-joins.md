@@ -894,6 +894,63 @@ planning stayed at 17.50 MB. Candidate peak and maximum growth were
 Other jobs ran on separate cores. The supplemental archive is
 `../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
 
+## P02 and P06 stacked window ordering
+
+After frame normalization, [adjacent window stages](backend/executor/exec_window.lisp)
+can use the same order when the later partition and peer keys match
+a prefix of the earlier ones. Check the projected slots, direction
+and NULL placement. Keep separate frame transitions and output slots.
+Like [create_one_window_path](../backend/optimizer/plan/planner.c#L4976),
+skip a sort only when the entire requested order is available.
+
+The [computed-key comparison](#p02-and-p06-computed-window-keys) below
+previously lacked costs for the two frames ordered by `k+1`. Both engines
+now estimate 104.83 total. Startup is 69.08 in Lisp and 69.11 in C.
+The upper ROWS prefix emits immediately, while C budgets for lookahead.
+The window suite checks the first row under LIMIT and a later division
+error on full consumption, plus resident and spilled results.
+
+Use the existing 1,000-row window cost fixture on CPU 10. Alternate
+`8685726921a` and revised stage planning in both orders for eight pairs
+of five complete requests per query and memory setting. Compare all
+rows to C. Opposite directions and different NULL placement have no
+final ORDER BY and can return different sequences, so compare those
+two as multisets. A preliminary run stopped at the first ordering
+difference. In a separate pass, count sort iterator constructions.
+Four queries dropped from two sorts to one. The partitioned rank
+control already normalized to one stage. Keep all eight queries.
+
+| Query | CPU wins | CPU at 4 MiB | CPU at 64 KiB | Allocation across both |
+|---|---:|---:|---:|---:|
+| Computed peers | 12/16 | −4.72% | −12.80% | −14.17% |
+| Integer frames | 10/16 | −11.83% | −0.29% | −9.55% |
+| Shorter prefix | 9/16 | +7.49% | −36.24% | −13.46% |
+| LAG | 16/16 | −20.31% | −16.82% | −15.66% |
+| Four unchanged sort counts | 26/64 | +0.76% | +5.43% | 0.00% |
+| All | 73/128 | −0.51% | −8.61% | −2.65% |
+
+Across 64 affected pairs, median CPU fell 11.73%, elapsed 4.06% and
+allocation 10.94%. Control CPU rose 1.84%. With controls included,
+CPU fell 3.93% and elapsed 2.11%. An earlier prototype disabled
+bounded LAG history and raised LAG CPU 19.65%. The final version
+preserves the ordering requirement separately from sort construction.
+
+On CPU 8 run three fresh pairs per query and setting against C.
+Both builds passed 27/48 CPU pairs at 3× and 48/48 RSS growth pairs
+at 2×. CPU pairs at 2× rose from 4 to 11. Maximum peak / growth in
+KiB was 162,992 / 3,012 → 162,916 / 3,044 for Lisp and
+17,728 / 3,280 → 17,664 / 3,392 for C. Other jobs ran on separate cores.
+Shorter prefix at 64 KiB fell from 3.979× to 2.215×. At 4 MiB it rose
+from 2.271× to 3.201×, with GC on all three new samples. The upper
+stage now uses peer replay instead of a resident second sort's rows.
+Measure replay and GC separately before attributing the slowdown.
+Integer frames at 64 KiB still measured 5.606×.
+
+Archive `../pg-ha-artifacts/pg-window-order.EwHCtJ` includes
+`stack.py`, `observe.py` and `observedreport.py`. The timing builds
+precede extraction of the shared sort predicate. The final source
+passed 362 C differential cases. These probes are outside Suite v1.
+
 ## P02 and P06 computed window keys
 
 The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) prices

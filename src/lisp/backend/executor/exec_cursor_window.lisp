@@ -1109,7 +1109,7 @@ depend on the previous partition and require fresh readers."
                          (values (cons (if keys (map 'vector (lambda (key) (eval-expr key row)) keys) #()) padded) t
                                  (if private-p *query-row-origins*
                                      (window-pad-origins *query-row-origins* (length padded)))))))))
-    (if (and keys (getf stage :sort-required t))
+    (if (and keys (window-stage-needs-sort-p stage t))
         (make-select-sort-iterator
          decorated
          (loop for entry in order for position from 1
@@ -1633,9 +1633,9 @@ again, so detach that output before handing it to the caller."
            charge))))))
 
 (defun make-window-history-iterator (input stage functions)
-  "Use bounded column histories when the stage sort already consumes
-the source. Unsorted sources retain their normal peer lookahead and
-error timing. Range offsets require separate frame validation."
+  "Use bounded column histories for sorted input, including order inherited
+from a previous stage. Unordered sources retain normal peer lookahead.
+Range offsets require separate frame validation."
   (when (and (not *datum-origin-capture*) (getf stage :sort-required)
              (not (eq (first (getf stage :frame)) :range-offset)))
     (let ((budget (effective-query-work-memory-bytes))
