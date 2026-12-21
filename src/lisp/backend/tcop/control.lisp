@@ -259,6 +259,40 @@ admission remains closed; the terminal fence closes every lane."
       (setf *live-operation-count* next-count)))
   lane)
 
+(defun try-enter-frontend-frame (backend token)
+  "Publish one normal frame on its registered owner. Admission closes before
+the closer takes each frame lock, so it either sees the credit or prevents
+entry. A failed attempt leaves generation publication to the global path."
+  (when (and *backend-mutex-spins* backend (not *live-operation-parked-p*))
+    (sb-thread:with-mutex ((backend-frame-lock backend))
+      (when (and (backend-frame-registered-p backend)
+                 (eq (backend-thread backend) sb-thread:*current-thread*)
+                 (not (backend-frame-token backend))
+                 (not (backend-termination-pending backend))
+                 ;; Drain predicates may run only under the global mutex.
+                 *live-operation-admission-open*
+                 (not *live-operation-terminal-shutdown*)
+                 (not *physical-slot-cold-cleanup-owner*))
+        (begin-backend-query-execution-locked backend)
+        (setf (backend-frame-token backend) token)
+        :normal))))
+
+(defun adopt-frontend-frame-locked (backend)
+  "Transfer a local credit to the global count with both locks held.
+Like FastPathTransferRelationLocks, leave the original owner to release it."
+  (when (backend-frame-token backend)
+    (sb-sys:without-interrupts
+      (enter-live-operation-locked :normal backend)
+      (setf (backend-frame-token backend) nil))))
+
+(defun adopt-frontend-frames ()
+  "Census after closing admission under the global mutex. Registration
+also uses that mutex and retirement transfers any remaining credit."
+  (let ((backends (when (fboundp 'list-backends) (list-backends))))
+    (dolist (backend backends backends)
+      (sb-thread:with-mutex ((backend-frame-lock backend))
+        (adopt-frontend-frame-locked backend)))))
+
 (defun try-enter-live-operation (drain-p &optional backend start-query)
   "Count an operation if its admission lane remains open; never wait here."
   (with-live-operation-lock
@@ -297,18 +331,23 @@ admission remains closed; the terminal fence closes every lane."
           do (progn
                (handler-case
                    (sb-sys:without-interrupts
-                     (when (sb-thread:grab-mutex *live-operation-lock* :waitp nil)
-                       (setf lock-acquired-p t)
-                       (unwind-protect
-                            (progn
-                              (when token
-                                (unless (and (eq :active (live-operation-token-state token))
-                                             (eq backend (live-operation-token-backend token)))
-                                  (error "live operation cleanup token mismatch")))
-                              (remove-live-operation-credit-under-lock backend)
-                              (when token (setf (live-operation-token-state token) :released))
-                              (setf finished-p t))
-                         (sb-thread:release-mutex *live-operation-lock*))))
+                     (let* ((local (and token backend (eq token (backend-frame-token backend))))
+                            (lock (if local (backend-frame-lock backend) *live-operation-lock*)))
+                       (when (sb-thread:grab-mutex lock :waitp nil)
+                         (unwind-protect
+                              ;; If adopted while taking the local lock, retry globally.
+                              (when (or (not local) (eq token (backend-frame-token backend)))
+                                (setf lock-acquired-p t)
+                                (when token
+                                  (unless (and (eq :active (live-operation-token-state token))
+                                               (eq backend (live-operation-token-backend token)))
+                                    (error "live operation cleanup token mismatch")))
+                                (if local
+                                    (setf (backend-frame-token backend) nil)
+                                    (remove-live-operation-credit-under-lock backend))
+                                (when token (setf (live-operation-token-state token) :released))
+                                (setf finished-p t))
+                           (sb-thread:release-mutex lock)))))
                  (error (condition)
                    (if lock-acquired-p (error condition)
                        (setf pending-interrupt condition))))
@@ -366,11 +405,16 @@ The caller masks interrupts.  The operation retains one parked owner until its
 credit is restored."
   (unless (and (eq token *live-operation-current-token*)
                (eq (live-operation-token-thread token) sb-thread:*current-thread*)
-               (eq (live-operation-token-state token) :active)
-               (plusp *live-operation-count*)
-               (let ((backend (live-operation-token-backend token)))
-                 (or (null backend) (plusp (gethash backend *live-operation-backend-counts* 0)))))
+               (eq (live-operation-token-state token) :active))
     (error "parking requires the current active admission token"))
+  (let ((backend (live-operation-token-backend token)))
+    (when backend
+      (sb-thread:with-mutex ((backend-frame-lock backend))
+        (when (eq token (backend-frame-token backend))
+          (adopt-frontend-frame-locked backend))))
+    (unless (and (plusp *live-operation-count*)
+                 (or (null backend) (plusp (gethash backend *live-operation-backend-counts* 0))))
+      (error "parking requires the current active admission token")))
   (let ((published nil))
     (unwind-protect
          (progn
@@ -486,11 +530,10 @@ ownership on every exit."
   "Capture all cleanup targets and the narrower set eligible for transaction drain."
   (let ((drain-backends (make-hash-table :test #'eq))
         (cleanup-backends (make-hash-table :test #'eq)))
-    (when (fboundp 'list-backends)
-      (dolist (backend (list-backends))
-        (setf (gethash backend cleanup-backends) t)
-        (when (member (backend-state backend) '(:in-progress :aborted))
-          (setf (gethash backend drain-backends) t))))
+    (dolist (backend (adopt-frontend-frames))
+      (setf (gethash backend cleanup-backends) t)
+      (when (member (backend-state backend) '(:in-progress :aborted))
+        (setf (gethash backend drain-backends) t)))
     (maphash (lambda (backend count)
                (when (plusp count)
                  (setf (gethash backend cleanup-backends) t
@@ -500,7 +543,8 @@ ownership on every exit."
             (loop for backend being the hash-keys of cleanup-backends collect backend))))
 
 (defun capture-live-operation-cancel-target (body)
-  "Capture the active query named by BODY while owning the admission lock."
+  "Capture the active query named by BODY under the closed gate.
+The closer has already adopted local frames before releasing the gate lock."
   (let* ((pid (bytes-to-u32 body 4))
          (key (bytes-to-u32 body 8))
          (backend (lookup-backend pid)))
@@ -571,11 +615,13 @@ The primary finalizer separately holds reload exclusion."
      (when (and (eq *live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
                 (plusp (hash-table-count *live-operation-parked*)))
        (error "release owned quiescence before draining parked shutdown cleanup"))
-     (setf *live-operation-terminal-shutdown* t
-           *live-operation-admission-open* nil
-           *live-operation-drain-open* nil
-           *live-operation-shutdown-drain-open* nil)
-     (sb-thread:condition-broadcast *live-operation-cv*)
+     (sb-sys:without-interrupts
+       (setf *live-operation-terminal-shutdown* t
+             *live-operation-admission-open* nil
+             *live-operation-drain-open* nil
+             *live-operation-shutdown-drain-open* nil)
+       (adopt-frontend-frames)
+       (sb-thread:condition-broadcast *live-operation-cv*))
      (loop while (or (plusp *live-operation-count*)
                      (plusp (hash-table-count *live-operation-parked*)))
            do (sb-thread:condition-wait *live-operation-cv* *live-operation-lock*))))
@@ -593,12 +639,6 @@ The primary finalizer separately holds reload exclusion."
                 (error "nested live-operation quiescence is not allowed"))
               (wait-for-reload-condition *live-operation-cv* *live-operation-lock*
                                          *live-operation-drain-cancel-check*))
-     ;; Transaction-state setters and operation counters use this lock. Capture
-     ;; both open transactions and sessions already executing admitted work.
-     (multiple-value-bind (drain-backends cleanup-backends)
-         (snapshot-live-operation-backends)
-       (setf *live-operation-drain-backends* drain-backends
-             *live-operation-cleanup-backends* cleanup-backends))
      (let ((finished-p nil))
        ;; Do not allow an asynchronous interrupt between claiming the gate and
        ;; installing the cleanup that releases it.
@@ -609,6 +649,9 @@ The primary finalizer separately holds reload exclusion."
                *live-operation-drain-open* t)
          (unwind-protect
               (sb-sys:allow-with-interrupts
+                (multiple-value-bind (drain cleanup) (snapshot-live-operation-backends)
+                  (setf *live-operation-drain-backends* drain
+                        *live-operation-cleanup-backends* cleanup))
                 (finish-live-operation-drain)
                 (setf finished-p t))
            ;; CONDITION-WAIT may unwind with the mutex held or released. Restore
@@ -659,9 +702,12 @@ The primary finalizer separately holds reload exclusion."
              (loop
                (sb-sys:without-interrupts
                  ;; Publish once. A retry must preserve cancellation and generation.
-                 (setf ,admitted (try-enter-live-operation
-                                  ,drain-test ,backend
-                                  ,@(when start-query `((shiftf ,start nil)))))
+                 (setf ,admitted
+                       ,(if start-query
+                            `(or (and ,start (eq ,start ,backend)
+                                      (try-enter-frontend-frame ,backend ,token))
+                                 (try-enter-live-operation ,drain-test ,backend (shiftf ,start nil)))
+                            `(try-enter-live-operation ,drain-test ,backend)))
                  (unless (or ,admitted ,wait-p)
                    (return-from ,operation-block nil))
                  (when ,admitted

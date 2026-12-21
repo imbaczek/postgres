@@ -194,6 +194,81 @@ the four-client C comparison unchanged. Local archive
 raw measurements and reports. Run `python3 report.py` and
 `python3 admit-report.py` there to regenerate both summaries.
 
+### Backend-local frontend admission
+
+For ordinary concurrent extended frames, a registered backend now records
+one active operation under its own mutex. Reload and terminal shutdown
+close admission first, then take each backend mutex under the global lock
+and transfer any outstanding operation into the existing drain count.
+A concurrent exit rechecks the token before releasing it. Parking and
+backend retirement transfer ownership under the same lock order. This
+follows the handoff in [FastPathTransferRelationLocks](../backend/storage/lmgr/lock.c).
+Standalone simple queries, nested work, blocked admission and drain lanes retain
+their existing admission paths.
+
+Compare with `4b0dabd58c0` and C on the four-client reference above.
+Each startup order contributes five pairs per key and outcome. The second
+order also reverses the order of the key types. CPU changes are medians
+of paired percentage changes. CPU multiples are medians of individual
+ratios to C. These diagnostics leave Suite v1 unchanged.
+
+| Key | CPU wins | Paired CPU | Elapsed | Median CPU / C | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|---:|
+| UUID | 9/20 | +8.53% | +4.82% | 3.387 → 3.765 | 1 → 3 |
+| int8 | 6/20 | +2.66% | +2.27% | 3.690 → 3.953 | 0 → 1 |
+| text | 12/20 | −10.03% | −7.62% | 4.047 → 3.806 | 0 → 1 |
+| int4 | 12/20 | −5.54% | −1.66% | 3.275 → 3.144 | 4 → 7 |
+| varchar(127) | 17/20 | −13.16% | −8.57% | 3.761 → 3.276 | 0 → 4 |
+| All | 56/100 | −3.60% | −2.02% | 3.712 → 3.497 | 5 → 16 |
+
+All ten CPU medians still exceeded 3×. No CPU pair reached 2×.
+All 100 RSS growth pairs met 2× on both builds. Maximum ready RSS
+was 160,284 / 160,648 / 14,584 KiB for parent / candidate / C.
+Absolute peaks were 195,488 / 195,852 / 48,864 KiB and maximum
+growth was 35,448 / 35,352 / 34,344 KiB. Median allocation was
+1,899 → 1,900 bytes per read. GC took 135.3 → 144.4 ms.
+
+On one shared server core, four clients retained 30/30 CPU pairs
+at 3× and improved from 10 to 13 at 2× with paired CPU up 0.29%.
+One session retained 74/80 at 3×. Pipeline passes fell 55 → 54
+and serial passes rose 19 → 20. At 2× the combined count fell
+16 → 15. Watch pipelined int4 (+9.78% CPU). All 110 growth pairs
+met 2× in both builds.
+
+P01 kept all 9/9 concurrent CPU controls at 3×. At 2×, passes
+fell from eight to six. Mixed transactions took 4.77% more CPU
+over three samples (1.935 → 2.053× C). Six longer batches with
+128 transactions per client instead of 48 took 2.66% less CPU
+(2.199 → 2.118× C). All 15 growth comparisons passed 2× on
+both builds. Retain the short mixed result for future checks.
+
+To check the UUID and int8 differences, switch only
+`try-enter-frontend-frame` between returning NIL and its normal
+implementation inside each candidate server. Use the same four-client
+placement and three off/on/on/off sequences for each outcome. Local
+admission won 60/60 CPU pairs (−13.12% CPU, −10.06% elapsed,
+−0.01% allocation). UUID and int8 saved 14.75% and 14.12% CPU.
+The consistent improvement in this comparison supports keeping the
+change. The whole-build differences above remain open.
+
+Strict compilation, 2,595 Rove tests and 1,178 legacy checks passed.
+The [lifecycle tests](t/rove/backend-lifecycle-tests.lisp) cover interrupted
+closure, parking, nonlocal exits, a closed shutdown lane and a closer
+waiting on another thread's active frame. A separate 100-iteration check
+raced release against reload and ended with a shutdown fence. Physical
+replay and WAL crash recovery passed.
+
+The first development build won 89/100 CPU pairs (−11.12%). Two later
+comparisons shared compiler caches with reload tests. Candidate ready RSS
+reached 312,940 and 195,556 KiB, respectively, and absolute peaks reached
+331,628 and 332,552 KiB. These runs won 34/50 and 71/100 CPU comparisons.
+Keep them separate from the isolated comparison above. Hot reload passed.
+The first parking server missed its startup deadline after hot reload.
+A separate invocation passed SQL parking, snapshot and peer cleanup checks
+and the shutdown tests. The local archive
+`../pg-ha-artifacts/pg-frame-credit.9cVBIQ` retains all measurements,
+patches, test logs and reports, including the failed startup.
+
 ### Isolating shared page reads
 
 On `e25c86ba90f`, alternate original, probe, probe, original three

@@ -78,7 +78,12 @@
   ;; Interrupt state: the equivalents of QueryCancelPending and the
   ;; backend's own thread, used by pg_cancel_backend()/pg_terminate_backend().
   (executing nil)
-  ;; Under *LIVE-OPERATION-LOCK*. Never reset or wrap on the same backend.
+  ;; Registered frontends may publish one outer frame under this mutex.
+  ;; Shared observers take the admission mutex first, then this lock.
+  (frame-lock (sb-thread:make-mutex :name "pg frontend frame") :read-only t)
+  frame-registered-p
+  frame-token
+  ;; Never reset or wrap on the same backend.
   (query-generation 0 :type (integer 0 *))
   (activity-backend-start nil :read-only t)
   (client-hostname nil)
@@ -374,7 +379,7 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
     (backend-query-generation backend)))
 
 (defun begin-backend-query-execution-locked (backend)
-  "Publish one generation under the admission mutex before checking cancellation."
+  "Publish one generation under the admission or frame mutex before checking cancellation."
   ;; Clear an idle cancel before publishing EXECUTING. A cancel request
   ;; arriving after this transition will be observed by admission waiters.
   (incf (backend-query-generation backend))
@@ -393,11 +398,20 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
   "Clear frontend query interrupt state after dispatch and any gate wait."
   (clear-statement-timeout backend)
   (when backend
-    (sb-thread:with-mutex ((briefly-wait-for-mutex *live-operation-lock*))
-      (setf (backend-executing backend) nil
-            (backend-activity-state-change backend) (backend-activity-now)
-            (backend-cancel-pending backend) nil)
-      (notify-live-operation-drain)))
+    (flet ((finish ()
+             (setf (backend-executing backend) nil
+                   (backend-activity-state-change backend) (backend-activity-now)
+                   (backend-cancel-pending backend) nil)))
+      ;; Closure adopts a local credit before waiting. Once adopted the
+      ;; global path must wake waiters, including a concurrent shutdown.
+      (when (backend-frame-token backend)
+        (sb-thread:with-mutex ((backend-frame-lock backend))
+          (when (backend-frame-token backend)
+            (finish)
+            (return-from end-backend-query-execution (values)))))
+      (sb-thread:with-mutex ((briefly-wait-for-mutex *live-operation-lock*))
+        (finish)
+        (notify-live-operation-drain))))
   (values))
 
 (defmacro with-backend-query-execution

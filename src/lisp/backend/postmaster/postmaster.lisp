@@ -164,6 +164,7 @@ then XID exclusion."
         (setf (gethash (backend-pid backend) *backend-registry*) backend)
         (incf *n-backends*)
         (backend-lifetime-enroll-under-registry-lock backend)
+        (setf (backend-frame-registered-p backend) t)
         (unless *live-operation-admission-open*
           (pushnew backend *live-operation-cleanup-backends* :test #'eq)))))
   ;; Close the race where fast shutdown snapshots the registry just before
@@ -209,10 +210,13 @@ Registry removal is conditional on exact ownership; repeated cleanup is safe."
     (sb-thread:grab-mutex *live-operation-lock*)
     (unwind-protect
          (progn
-           (setf (backend-executing backend) nil
-                 (backend-cancel-pending backend) nil
-                 (backend-termination-pending backend) nil
-                 (backend-thread backend) nil)
+           (sb-thread:with-mutex ((backend-frame-lock backend))
+             (adopt-frontend-frame-locked backend)
+             (setf (backend-frame-registered-p backend) nil
+                   (backend-executing backend) nil
+                   (backend-cancel-pending backend) nil
+                   (backend-termination-pending backend) nil
+                   (backend-thread backend) nil))
            (sb-thread:condition-broadcast *live-operation-cv*))
       (sb-thread:release-mutex *live-operation-lock*))
     (sb-thread:grab-mutex *backend-registry-lock*)
@@ -273,10 +277,11 @@ nothing if a cooperative check has already delivered it."
       (when (or self-p (and thread (sb-thread:thread-alive-p thread)))
         (sb-sys:without-interrupts
           (sb-thread:with-mutex (*live-operation-lock*)
-            (when (eq thread (backend-thread backend))
-              (setf current t
-                    (backend-termination-pending backend) t)
-              (sb-thread:condition-broadcast *live-operation-cv*)))
+            (sb-thread:with-mutex ((backend-frame-lock backend))
+              (when (eq thread (backend-thread backend))
+                (setf current t
+                      (backend-termination-pending backend) t)
+                (sb-thread:condition-broadcast *live-operation-cv*))))
           (when current
             (if self-p
                 (deliver-backend-termination backend)
@@ -299,9 +304,10 @@ command (idle) is ignored; the connection and its transaction state survive."
      ;; Query start/end and reload admission use this lock too. Wake a backend
      ;; waiting on the reload gate so it can observe the cancel promptly.
      (sb-thread:with-mutex (*live-operation-lock*)
-       (when (backend-executing backend)
-         (setf (backend-cancel-pending backend) t)
-         (sb-thread:condition-broadcast *live-operation-cv*)))))
+       (sb-thread:with-mutex ((backend-frame-lock backend))
+         (when (backend-executing backend)
+           (setf (backend-cancel-pending backend) t)
+           (sb-thread:condition-broadcast *live-operation-cv*))))))
   (values))
 
 (defun terminate-all-backends ()
