@@ -212,6 +212,27 @@
             (rove:ok (eq expected (not (null (inline-insert-select-plan-p (query-plan-physical source)))))
                      sql))))))
 
+(rove:deftest heap-insert-batches-require-independent-projections
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (columns (vector (make-pg-column :name "id" :type :int4 :typmod -1 :attnum 1)))
+           (dst (make-pg-class :oid 9001 :name "dst" :relfilenode 9001 :columns columns))
+           (src (make-pg-class :oid 9002 :name "src" :relfilenode 9002 :columns columns)))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "dst" (database-tables database)) dst
+            (gethash "src" (database-tables database)) src)
+      (flet ((eligible (sql)
+               (let* ((dml (prepare-dml-subqueries (first (parse-statements sql))))
+                      (plan (getf dml :insert-source-plan))
+                      (*subquery-registered-relations* (getf (query-plan-prepared plan) :relations)))
+                 (inline-heap-insert-select-source-p plan dst))))
+        (rove:ok (eligible "INSERT INTO dst SELECT id FROM src"))
+        (rove:ok (eligible "INSERT INTO dst SELECT (id + 1)::int4 FROM src"))
+        (rove:ng (eligible "INSERT INTO dst SELECT id + 1 FROM dst"))
+        (rove:ng (eligible "INSERT INTO dst SELECT random()::int4 FROM src"))
+        (rove:ng (eligible "INSERT INTO dst SELECT id FROM src WHERE id > 2")))))
+
 (rove:deftest inline-insert-select-batches-generated-text
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))

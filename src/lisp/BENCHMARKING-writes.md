@@ -2,6 +2,74 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P05 heap projection setup
+
+The [fixed-width join](t/hash-join-fixed-width.py) loads one million
+bigints and projects them twice into separate heaps on Lisp. The frozen
+score times the join. A separate diagnostic measures setup through both
+ANALYZE and row-count checks, using the same source table and SQL on C
+in place of its normal generate_series. Preserve the two denominators.
+
+### Where the extra memory went
+
+One fresh server per type and revision on CPUs 6, 8 and 10 compared
+`9567b235f24`, the [larger transaction pools](#transaction-page-spill-thresholds)
+in `c698a6c3fb0` and `9ea5ba879f5`. Order rotated across cores.
+Across the nine types the buffer change raised peak growth by a median
+4,504 KiB after the source load and 25,796 KiB at the end of setup.
+After the warm query the median difference was 25,052 KiB. A full GC
+after all measurements left 8,225 KiB more live heap. A separate int4
+profile observed 1,024 retired pages and 8,325,112 bytes of record
+buffers. The extra retained capacity accounts for about 8 MiB. The
+larger transient peak arose during loading, before hash join execution.
+
+### Publishing heap projections in batches
+
+On int4, 145 of 1,560 CPU samples included the free-space lookup's
+locked section. Reuse the existing 64-row publisher for independent
+fixed-width scans. Like [heap_multi_insert](../backend/access/heap/heapam.c),
+it shares page work across consecutive rows. Self-inserts, indexed
+destinations, user calls and checks keep their previous paths.
+
+One setup per type against `9ea5ba879f5` reduced CPU and allocation
+in all nine cases. Median paired changes were −75.08% CPU, −72.65%
+elapsed, −69.74% allocated and −60.43% GC CPU. Across types the
+median allocation per inserted row fell from 1,060 to 330 bytes
+including the source load. Peak growth fell in seven cases, rising
+1,820 KiB on date and 3,264 KiB on timestamptz. Live heap after GC
+was essentially unchanged. The transaction budgets are unchanged.
+
+Three fresh candidate/C pairs per type used the same cores. C ran
+first on the initial sweep. Two additional pairs reversed order each
+time. Lisp setup includes control snapshots between stages. The parent
+column uses only the first C sweep. Ratios are server CPU.
+
+| Key | Parent × C | Candidate median × C | Worst × C |
+|---|---:|---:|---:|
+| int4 | 6.521 | 1.272 | 1.380 |
+| int8 | 7.082 | 1.328 | 1.360 |
+| float4 | 7.038 | 1.904 | 1.990 |
+| float8 | 7.372 | 1.603 | 1.630 |
+| date | 7.300 | 1.628 | 1.655 |
+| time | 6.920 | 2.091 | 2.177 |
+| timestamp | 7.813 | 2.214 | 2.216 |
+| timestamptz | 8.881 | 2.817 | 2.817 |
+| interval | 8.061 | 2.063 | 2.109 |
+
+Setup passed 27/27 CPU pairs at 3×, 16/27 at 2× and 27/27 RSS
+growth pairs at 2×. Maximum absolute peaks were 248,040/149,116 KiB
+and maximum growth was 88,432/134,348 KiB (Lisp/C). The subsequent
+queries in the first diagnostic had a median paired CPU increase of
+2.43%. The unmodified P05.spill subset passed 27/27 at 2× CPU and
+RSS growth. Absolute peaks reached 245,300/111,880 KiB and growth
+85,168/97,220 KiB. Full Suite v1 qualification remains unchanged.
+
+See `../pg-ha-artifacts/pg-spill-setup.SXgVo4` for the stage traces,
+profiles, scripts and tests. Strict compilation, portal lifecycle,
+2,583 Rove tests and 1,178 legacy checks passed. The DML comparison
+passed 158 cases, 26 concurrency checks and restart verification,
+including projected values after a late division error and rollback.
+
 ## P08 primary-key setup
 
 Run [the supplemental setup diagnostic](t/point-setup-reference.py) on

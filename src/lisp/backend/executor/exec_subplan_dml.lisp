@@ -1347,7 +1347,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
 
 (defun map-insert-select-rows (source prepared relfilenode insert-row &key (capture-origins-p t))
   "Stream the SELECT projection under its snapshot into the target relation.
-Generated input with no heap scan has no compressed datum origin to reuse."
+Generated inputs and fixed-width projections need no compressed datum origins."
   (let* ((relations (subquery-registered-relations source))
          (expressions (mapcar (lambda (target) (getf target :expr))
                               (getf prepared :source-assignments)))
@@ -1408,8 +1408,30 @@ can batch with generated rows without invoking a routine or reading a table."
     (or (not (heap-varlena-type-p type))
         (member type '(:bytea :text :varchar :bpchar)))))
 
+(defun inline-heap-insert-select-source-p (source table)
+  "Permit delayed heap publication for a distinct, read-only scan.
+Only built-in arithmetic over fixed-width scalars can run between writes.
+There are no TOAST origins to retain or user calls to observe pending rows."
+  (let* ((plan (query-plan-physical source))
+         (scan (and (eq (first plan) :project) (third plan))))
+    (labels ((scalar-p (type)
+               (member type '(:int2 :int4 :int8 :float4 :float8 :date :time :timestamp :timestamptz :interval)))
+             (safe-p (expr)
+               (and (scalar-p (expr-type expr))
+                    (case (first expr)
+                      ((:col :const :parameter) t)
+                      (:cast (safe-p (second expr)))
+                      (:binop (and (member (second expr) '("+" "-" "*" "/") :test #'equal)
+                                   (safe-p (third expr)) (safe-p (fourth expr))))))))
+      (and (eq (first scan) :seq-scan) (not (fourth plan))
+           (every (lambda (column) (scalar-p (pg-column-type column))) (pg-class-columns table))
+           (every (lambda (target) (safe-p (getf target :expr))) (second plan))
+           (let ((relation (physical-scan-relation scan (subquery-registered-relations source))))
+             (and (not (or (getf relation :virtual-p) (getf relation :row-source)))
+                  (/= (pg-class-oid (getf relation :table)) (pg-class-oid table))))))))
+
 (defun inline-insert-select-p (source prepared table xid)
-  "Check that every target value is supplied by an independent generated source."
+  "Check that every target value is supplied by a generated source or an independent heap scan."
   (let ((columns (pg-class-columns table))
         (assignments (getf prepared :source-assignments)))
     (and (= (length columns) (length assignments))
@@ -1420,8 +1442,9 @@ can batch with generated rows without invoking a routine or reading a table."
                          (consp (second assignment))
                          (member (first (second assignment)) '(:col :const :parameter)))))
                 assignments)
-         (inline-insert-select-plan-p (query-plan-physical source))
-         (inline-heap-insert-target-p prepared table xid t))))
+         (let ((generated (inline-insert-select-plan-p (query-plan-physical source))))
+           (and (or generated (inline-heap-insert-select-source-p source table))
+                (inline-heap-insert-target-p prepared table xid generated))))))
 
 (defun batch-replayable-row-error-p (condition)
   "Recognize the data and NOT NULL errors a speculative row can raise.
@@ -1434,7 +1457,7 @@ and internal failures propagate immediately."
                   (string= state "22" :end1 2))))))
 
 (defun insert-inline-select-batches (source prepared table relfilenode xid &optional indexes)
-  "Publish bounded batches from an independent generated SELECT.
+  "Publish bounded batches from an independent SELECT.
 Replay rejected batches in input order. A later source error must allow the
 pending prefix to report an earlier scalar error. The publisher copies tuple
 bytes before releasing the batch, so tuple buffers can be reused. Pending

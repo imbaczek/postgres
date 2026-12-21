@@ -16,8 +16,12 @@ at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases
 and 1,282/1,285 observations at 3×. All RSS growth pairs met 2× and
 29/29 diagnostics passed. At 2× CPU, pairs rose from 1,128 to 1,162.
 All three misses at 3× were P11 samples. All 121 supplemental CPU
-medians passed 3×, with P02 plain join at 2.996×. Investigate the
-12–26 MiB increase in peak growth during P05 spill fixture setup.
+medians passed 3×, with P02 plain join at 2.996×. The
+[P05 setup comparison](BENCHMARKING-writes.md#p05-heap-projection-setup)
+traced the 12–26 MiB increase to loading after transaction pools grew.
+Batching independent heap projections cut setup CPU 75% and allocation
+70% across nine types. All 27 matched setup pairs passed 3× CPU and
+2× RSS growth. All 27 frozen spill pairs passed 2× on both measures.
 Across the last three runs, twelve P08 point and six P05 join phases
 consistently exceeded 2× median CPU.
 
