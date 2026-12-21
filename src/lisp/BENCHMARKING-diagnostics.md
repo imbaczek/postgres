@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 projected aggregate columns
+
+For unfiltered MIN, MAX, COUNT and other plain transitions sharing a
+column, stop decoding unrelated fields. PostgreSQL's `slot_deform_heap_tuple`
+bounds deformation by the requested attribute count. Here the reader
+also skips constructing preceding values. It binds sizes and alignments
+once and follows inline lengths up to the target. NULL-bearing rows,
+shorter physical layouts and non-inline values retain ordinary deformation
+and TOAST handling. Origin tracking still uses the general executor.
+
+Local archive `pg-scalar-columns.P7orgG` repeats the 8,192-row mixed
+experiment below. One backend alternated parent and revised admission
+around the same C sample. All 24 non-integer batches improved CPU and
+allocation. Each batch executes 16 queries. The bigint control keeps
+its existing reader. The last column uses separate fresh servers.
+
+| Input | Paired median CPU/C before → after | Paired CPU | Paired allocation | Fresh median CPU/C |
+|---|---|---|---|---|
+| bigint | 2.74 → 2.57 | −16.56% | +0.95% | 2.23 |
+| numeric | 7.72 → 3.99 | −49.67% | −44.23% | 3.62 |
+| varchar(127) | 9.09 → 3.47 | −60.70% | −78.49% | 3.04 |
+| float8 | 10.65 → 4.53 | −60.31% | −78.44% | 3.61 |
+
+Paired median elapsed fell 48.23% overall. Both arms passed 5/32 at
+3× CPU, all bigint, and zero at 2×. Fresh servers passed 15/32 and
+2/32 respectively. All 32 RSS growth pairs were within 0.89× C.
+Maximum growth was 4,144/4,696 KiB and absolute peak 164,448/19,160 KiB
+(Lisp/C). Numeric comparison now accounts for 78.8% of allocation
+samples on numeric. Locating inline payloads took 18–23% of CPU samples
+on varchar and float8.
+
+Timed integer controls retained six plan shapes and counters. Across
+36 pairs CPU changed −1.34%, allocation −0.13%, passes at 3× fell
+33 → 32 and at 2× rose 2 → 6. Six additional queries agreed with C
+on wide text, numeric, float8 and UUID counts. A separate UUID MIN/MAX
+probe failed with SQLSTATE 42883 in pg-lisp. A further text query
+returned both 22,001-character extrema intact across TOAST fetches.
+
+Independent P01–P05 controls passed all 83 CPU medians at 3×.
+P01–03 passed 89/90 pairs, P04 110/114 and P05 43/45, respectively
+31, 81 and 21 at 2×. The seven misses were one update, three expression
+index cases, an external index build and two int4 joins (projection and
+full). All 249 RSS growth pairs passed 2×. Maximum growth was 11,936
+and 17,128 KiB with absolute peaks of 172,056 and 31,656 KiB (Lisp/C).
+These supplemental measurements leave Suite v1 unchanged.
+
 ## P02 integer comparisons in scalar aggregates
 
 Like PostgreSQL's `btint8cmp` and `int8larger`, `compare-3way` can order

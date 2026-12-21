@@ -1900,6 +1900,43 @@
       (rove:ok (= 1700 (pgoutput-type-oid :numeric)))
       (rove:ok (string= "12.0300" (pgoutput-value-text value :numeric)))))
 
+(cl-spec:defproperty projected-aggregate-matches-deformation
+    ((n (range integer 0 260)))
+  (:about make-inline-aggregate-reader)
+  (:trials (:normal 64))
+  (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                       '(:int2 :varchar :int4 :numeric :text :float4 :float8 :uuid)))
+         (values (vector 42 (make-string n :initial-element #\x) -123
+                         (make-sql-decimal (- n 127) 2) "λ" -1.5f0 1.25d0
+                         (sql-uuid-from-octets (make-array 16 :element-type '(unsigned-byte 8)
+                                                              :initial-element (mod n 256)))))
+         (tuple (form-heap-tuple values columns 1 0 0 0 1))
+         (decoded (deform-heap-tuple tuple columns)))
+    (loop for slot from 1 below (length columns)
+          for reader = (make-inline-aggregate-reader columns slot)
+          always (multiple-value-bind (value handled)
+                     (funcall reader tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))
+                   (and handled (equalp value (aref decoded slot)))))))
+
+(rove:deftest projected-aggregate-column-layouts
+    (unit-check-property 'projected-aggregate-matches-deformation)
+  (let* ((columns (vector (make-pg-column :type :text)
+                          (make-pg-column :type :varchar :missing-value "added")))
+         (table (make-pg-class :columns columns)))
+    (multiple-value-bind (reader fallback) (make-scalar-page-reader table 1 nil)
+      (flet ((check (row expected canonical)
+               (let* ((tuple (form-heap-tuple row (subseq columns 0 (length row)) 1 0 0 0 1))
+                      (end (length tuple)))
+                 (multiple-value-bind (value handled)
+                     (funcall reader tuple 0 end (page-u16 tuple +heap-tuple-infomask-off+))
+                   (rove:ok (eq handled canonical))
+                   (rove:ok (equal expected (if handled value (funcall fallback tuple 0 end))))))))
+        (dolist (n '(0 1 125 126 127 128))
+          (check (vector (make-string n :initial-element #\a) "target") "target" t))
+        (check (vector +null+ "target") "target" nil)
+        (check (vector "first" +null+) +null+ nil)
+        (check (vector "first") "added" nil)))))
+
 (cl-spec:defproperty integer-comparison-matches-numeric-order
     ((a (range integer -9223372036854775808 9223372036854775807))
      (b (range integer -9223372036854775808 9223372036854775807)))

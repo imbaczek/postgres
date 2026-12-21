@@ -109,10 +109,11 @@ The timed scan still came close to the limit at 2.998× worst.
   All 90 single-session CPU pairs passed 3×. The nullable MIN/MAX
   and COUNT(column) holdouts still missed seven pairs, with bigint
   at 3.04× median. [Direct integer comparisons](BENCHMARKING-diagnostics.md#p02-integer-comparisons-in-scalar-aggregates)
-  brought all 18 timed extrema pairs within 3×. Extend single-column
-  scans to avoid decoding unused fields on nullable mixed rows.
-  Plain numeric, varchar and float8 extrema missed all 24 pairs.
-  Check decimal comparison allocation separately.
+  brought all 18 timed extrema pairs within 3×. [Projected aggregate columns](BENCHMARKING-diagnostics.md#p02-projected-aggregate-columns)
+  saved 50–61% CPU in all three non-integer groups. Fresh numeric,
+  varchar and float8 medians still reached 3.62×, 3.04× and 3.61×.
+  Address decimal comparison allocation and variable-width field traversal.
+  Track missing UUID MIN/MAX support separately from UUID COUNT.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

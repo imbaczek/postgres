@@ -219,8 +219,8 @@ Short varlena headers may start at the unaligned offset."
         (+ start aligned)
         cursor)))
 
-(declaim (inline read-inline-heap-integer))
-(defun read-inline-heap-integer (page offset limit reader width)
+(declaim (inline read-inline-heap-fixed))
+(defun read-inline-heap-fixed (page offset limit reader width)
   "Check the tuple boundary before calling a fixed-width column reader.
 Inline this check in the page predicate to avoid a second scan callback."
   (unless (<= (+ offset width) limit)
@@ -250,7 +250,7 @@ Inline this check in the page predicate to avoid a second scan callback."
            (let ((offset (fixed-integer-column-offset columns key-slot)))
              (when offset
                (lambda (page start limit)
-                 (read-inline-heap-integer page (+ start offset) limit reader width)))))
+                 (read-inline-heap-fixed page (+ start offset) limit reader width)))))
           ((> key-slot varlena-slot)
            (let* ((aligned (align-up varlena-prefix (column-align (aref columns varlena-slot))))
                   (max-alignment (maxalign 1))
@@ -266,7 +266,7 @@ Inline this check in the page predicate to avoid a second scan callback."
                  (let* ((cursor (inline-varlena-field-cursor page start limit varlena-prefix aligned))
                         (end (nth-value 1 (heap-inline-varlena-range page cursor limit)))
                         (offset (+ end (svref offsets (mod (- end start) max-alignment)))))
-                   (read-inline-heap-integer page offset limit reader width)))))))))))
+                   (read-inline-heap-fixed page offset limit reader width)))))))))))
 
 (defun make-inline-text-key-reader (columns text-slot key-slot)
   "Project a sparse join row for an accepted inline text predicate."
@@ -1240,11 +1240,11 @@ COLUMN default needs ordinary deformation to supply the catalog value."
         (when reject-row-p
           (make-adaptive-page-rejector reject-row-p)))))
 
-(defun make-select-filter-materializer (table snapshot filter-slot pattern-slot)
-  "Materialize only the operand columns of a scan filter with external values."
+(defun make-select-slot-materializer (table snapshot slot pattern-slot)
+  "Fetch external values only for a projected column or scan filter operands."
   (let ((demand (if pattern-slot
-                    (list table (1+ filter-slot) (1+ pattern-slot))
-                    (list table (1+ filter-slot)))))
+                    (list table (1+ slot) (1+ pattern-slot))
+                    (list table (1+ slot)))))
     (lambda (row)
       (materialize-select-row table row snapshot nil :demand demand))))
 
@@ -1382,7 +1382,7 @@ requires the physical column count to equal the number of decoded slots."
          (always-materialize-p (and (not values-mode) (or capture-p (some #'pg-column-dropped-p columns))))
          (materialize-filter-row
            (when (eq values-mode :toast-count)
-             (make-select-filter-materializer table snapshot filter-slot pattern-slot)))
+             (make-select-slot-materializer table snapshot filter-slot pattern-slot)))
          (scratch (and (not placement) (not source)
                        (select-scan-row-scratch columns values-mode scratch ephemeral-slot
                                                 (and reuse-row-p (not capture-p) (not slice-plan)))))
@@ -3632,7 +3632,7 @@ only one input column is needed by a SUM or shared integer transitions."
                                                        :reuse-row-p t :prefix-layout layout))))))
   (let* ((expression (and (null groups) (not *datum-origin-capture*) (eq (first child) :seq-scan)
                           (or (getf (ungrouped-sum-descriptor groups descriptors) :input)
-                              (integer-aggregate-column descriptors))))
+                              (shared-aggregate-column descriptors))))
          (column (case (first expression)
                    (:col expression)
                    (:func (nth-value 1 (native-length-input expression))))))
@@ -3765,7 +3765,7 @@ Return a second value indicating whether evaluation needs row context."
 (declaim (inline step-shared-column-states))
 
 (defun step-shared-column-states (states kinds value)
-  "Apply one integer column to every transition in descriptor order.
+  "Apply one shared column to every transition in descriptor order.
 COUNT(*) ignores VALUE and counts even when the column is NULL."
   (declare (type simple-vector states kinds))
   (dotimes (index (length kinds))
@@ -3781,7 +3781,7 @@ polling heap scan can own the interrupt check."
   (let* ((scratch (make-array (length descriptors) :initial-element +null+))
          (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
          (tracks-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
-         (column (integer-aggregate-column descriptors))
+         (column (shared-aggregate-column descriptors))
          (slot (and column (1- (second column))))
          (done nil))
     (multiple-value-bind (read-inputs needs-context)
@@ -4869,7 +4869,7 @@ fixed fields only if the leading comparison passes."
                           (inline page-u16 maxalign)
                           (optimize (speed 3)))
                  (when (canonical-inline-heap-row-p page start limit infomask width)
-                   (let ((match (funcall accept (read-inline-heap-integer page (the fixnum (+ start offset)) limit reader size))))
+                   (let ((match (funcall accept (read-inline-heap-fixed page (the fixnum (+ start offset)) limit reader size))))
                      (values (if adaptive-rejector-p
                                  (or (not match)
                                      (and further-checks
@@ -5135,15 +5135,15 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                 do (setf (aref keys position) (query-sort-item-key item entry position))))))
      (lambda () keys))))
 
-(defun integer-aggregate-column (descriptors)
-  "Identify a single shared input column for unordered integer transitions."
+(defun shared-aggregate-column (descriptors &optional (types '(:int2 :int4 :int8)))
+  "Identify a single shared input column for plain transitions over TYPES."
   (let ((column nil))
     (dolist (descriptor descriptors column)
       (unless (plain-scalar-aggregate-p descriptor) (return nil))
       (unless (eq (getf descriptor :kind) :count)
         (let ((input (getf descriptor :input)))
           (unless (and (eq (first input) :col)
-                       (member (expr-type input) '(:int2 :int4 :int8))
+                       (member (expr-type input) types)
                        (or (not column) (eql (second input) (second column))))
             (return nil))
           (setf column input))))))
@@ -5160,6 +5160,44 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             ((member type '(:int2 :int4 :int8))
              (make-integer-column-page-predicate columns slot accept))))))
 
+(defun make-inline-aggregate-reader (columns slot)
+  "Read one owned value without constructing preceding datums. Fixed
+layouts cannot locate fields beyond multiple variable-length attributes.
+Return unhandled for compressed or external data, or noncanonical rows."
+  (let* ((column (aref columns slot))
+         (type (pg-column-type column))
+         (reader (fixed-heap-column-reader column))
+         (width (column-fixed-size column))
+         (alignment (column-align column))
+         (first (or (position-if-not #'column-fixed-size columns :end slot) slot))
+         (prefix (heap-fixed-prefix-end columns first))
+         (steps (loop for i from first below slot
+                      for col = (aref columns i)
+                      for size = (column-fixed-size col)
+                      unless (or size (heap-varlena-type-p (pg-column-type col)))
+                        do (return-from make-inline-aggregate-reader nil)
+                      collect (cons size (column-align col)))))
+    (when (or reader (member type '(:numeric :varchar :text)))
+      (lambda (page start limit infomask)
+        (block read-column
+          (unless (canonical-inline-heap-row-p page start limit infomask (length columns))
+            (return-from read-column nil))
+          (let ((cursor prefix))
+            (declare (type fixnum cursor))
+            (flet ((payload (align)
+                     (let ((offset (inline-varlena-field-cursor page start limit cursor (align-up cursor align))))
+                       (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
+                         (unless begin (return-from read-column nil))
+                         (values begin end)))))
+              (loop for (size . align) in steps
+                    do (setf cursor (if size (+ (align-up cursor align) size)
+                                        (- (nth-value 1 (payload align)) start))))
+              (values (if reader
+                          (read-inline-heap-fixed page (+ start (align-up cursor alignment)) limit reader width)
+                          (multiple-value-bind (begin end) (payload alignment)
+                            (decode-plain-heap-value page begin end type slot nil nil nil nil nil)))
+                      t))))))))
+
 (defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
   "Return a canonical reader and a fallback for rows requiring deformation.
 The reader returns a value and a handled flag. A handled NIL rejects
@@ -5171,24 +5209,26 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
            (varlena-slot (when (and predicate (inline-filter-type-p (pg-column-type (aref columns filter-slot))))
                            filter-slot))
            (read-key (when slot (make-inline-integer-reader columns varlena-slot slot)))
-           (materialize (when varlena-slot
-                          (make-select-filter-materializer table snapshot varlena-slot nil)))
+           (project (when (and slot (not test) (not read-key)) (make-inline-aggregate-reader columns slot)))
+           (toast-slot (or varlena-slot (when (and project (heap-varlena-type-p (pg-column-type (aref columns slot)))) slot)))
+           (materialize (when toast-slot
+                          (make-select-slot-materializer table snapshot toast-slot nil)))
            (last (max (or filter-slot 0) (or slot 0))))
-      (when (and (or (not test) predicate) (or (not slot) read-key))
+      (when (and (or (not test) predicate) (or (not slot) read-key project))
         (values
-         (if slot
-             (lambda (page start limit infomask)
-               (if predicate
-                   (multiple-value-bind (accepted handled) (funcall predicate page start limit infomask)
-                     (values (and handled accepted (funcall read-key page start limit)) handled))
-                   (when (canonical-inline-heap-row-p page start limit infomask width)
-                     (values (funcall read-key page start limit) t))))
-             predicate)
+         (or project (if slot
+                         (lambda (page start limit infomask)
+                           (if predicate
+                               (multiple-value-bind (accepted handled) (funcall predicate page start limit infomask)
+                                 (values (and handled accepted (funcall read-key page start limit)) handled))
+                               (when (canonical-inline-heap-row-p page start limit infomask width)
+                                 (values (funcall read-key page start limit) t))))
+                         predicate))
          (lambda (page start limit)
            (let ((row (deform-heap-tuple page columns :start start :limit limit
                                                       :metadata :none :destination (or scratch (setf scratch (make-array width)))
                                                       :demand (or filter-slot slot) :decode-through last)))
-             (when (and materialize (heap-external-varlena-p (aref row varlena-slot)))
+             (when (and materialize (heap-external-varlena-p (aref row toast-slot)))
                (funcall materialize row))
              (and (or (not test) (funcall test row)) (or (not slot) (aref row slot))))))))))
 
@@ -5305,7 +5345,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                 matches))))))))
 
 (defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata)
-  "Apply ordered integer transitions in physical tuple order. Timed scans
+  "Apply scalar transitions in physical tuple order. Timed scans
 include page acquisition, skipped tuples and EOF, excluding each transition."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
         (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
@@ -5356,7 +5396,8 @@ caller accepts a single COUNT(*) marker, including through identity views."
     (when (and (or filtered descriptors) (eq (first scan) :seq-scan)
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))
-      (let* ((column (integer-aggregate-column descriptors))
+      (let* ((column (if filtered (shared-aggregate-column descriptors)
+                         (shared-aggregate-column descriptors '(:int2 :int4 :int8 :uuid :float4 :float8 :numeric :text :varchar))))
              (slot (and column (1- (second column))))
              (relation (physical-scan-relation scan relations))
              (table (getf relation :table))
