@@ -69,9 +69,80 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
-## Suite v1 after indexed reads, joins and windows
+## Suite v1 after join and VALUES changes
 
 The [current phase table](performance-v1-current.csv) covers
+`d495a3a06fc` on CPU 6. All 161 jobs completed, including the 29
+diagnostics. Every median met 3× CPU, with a maximum of 2.576× on
+int4 pipeline misses. RSS growth met 2× throughout, so joint scores
+equal CPU scores.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 162/167 | 1,280/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 137/167 | 116/167 | 1,130/1,285 | 167/167 | 1,285/1,285 |
+
+Compared with the [previous run](performance-v1-indexed-windows.csv),
+two fewer phases passed 3×. Each of the following phases missed once.
+The ordered varchar join also missed previously, at sample 19.
+The two previous int8 view misses cleared. Neither the repeated UUID
+sample number nor RSS changes establish GC without per-query counters.
+
+| Phase | Sample | Median | Worst | Lisp / C CPU on miss (ms) |
+|---|---:|---:|---:|---:|
+| P10 width timestamp cascade | 1 | 1.230× | 3.153× | 1.011 / 0.321 |
+| P11 primary UUID direct | 13 | 1.697× | 3.156× | 1.030 / 0.326 |
+| P11 ordered UUID join | 22 | 1.562× | 6.015× | 3.690 / 0.613 |
+| P11 ordered varchar(127) join | 25 | 1.790× | 3.160× | 1.884 / 0.596 |
+| P11 shuffled UUID bounded | 22 | 1.322× | 4.257× | 3.328 / 0.782 |
+
+At 2× CPU the net change was −32 pairs. P05 joins gained six and
+P08 containment gained two. Point reads lost three, P10 lost two and
+P11 lost 35. Primary UUID direct, view and nested queries accounted
+for 21 of those P11 losses. Their median Lisp CPU rose 1.7–3.6%
+while C fell 4–7%. All 28 P11 CPU medians remained below 2×.
+Across the last three qualifications, 16 P08 point and five P05
+phases consistently exceeded 2× median CPU.
+
+P05 passed 72/72 CPU pairs at 3×. The Cartesian sum fell from 2.199×
+to 0.185×, right join from 2.167× to 1.788× and int4 residual from
+2.021× to 1.811×. All 27 spill pairs passed 2× CPU. Setup growth
+fell in seven of nine spill cases, with a median change of −6,880 KiB.
+Timed queries added at most 1,100 KiB. Maximum absolute Lisp RSS
+occurred on timestamp, with ready / peak / growth of 159,440 /
+247,580 / 88,140 KiB. C peaked on interval at 14,604 / 111,888 /
+97,284 KiB. The highest paired growth ratio was 1.349×.
+
+Separate comparisons began after the 132 scored jobs. All 121 CPU
+medians met 3× and all 363 growth pairs met 2×. P02 plain join
+fell from 2.996× to 1.180×. Three bounded P03 ranges and one P04
+partial expression lookup missed 3× once each, with zero measured
+GC CPU. Peak and growth columns are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| P01–P02 workloads | 11 | 90/90 | 45/90 | 162,968 / 3,128 | 29,812 / 15,360 |
+| P03 ranges | 9 | 132/135 | 111/135 | 266,632 / 107,004 | 100,272 / 86,016 |
+| P04 indexes | 8 | 113/114 | 79/114 | 172,120 / 12,540 | 31,536 / 17,280 |
+| P06 planner | 14 | 24/24 | 24/24 | 165,808 / 6,024 | 28,544 / 13,832 |
+
+P01 tracking off/on again measured 3,716 / 15,128 median allocated
+bytes per point read. Concurrent reads measured 6,641 / 18,020.
+Neither recorded GC. The tracking diagnostics use coarse CPU samples.
+Measure this overhead separately before changing plan reuse.
+
+Archive `../pg-ha-artifacts/pg-join-suite.uIzCA7` contains raw records,
+scripts and checks. All 232 frozen Python files and the manifest matched.
+The 13 report tests passed. All scored output hashes held through the
+statistics reload, which changed 298 compiled files after scoring.
+Independent recalculation confirmed the thresholds and ratios. Regeneration
+reproduced the JSON and CSV byte for byte. P05 Lisp plans and P06 node
+sequences held. C's mixed scan row estimate changed with the same plan.
+Physical replay, spill crash recovery, shutdown and streaming shutdown passed.
+
+## Suite v1 after indexed reads, joins and windows
+
+The [indexed read and window phase table](performance-v1-indexed-windows.csv) covers
 `14e4e9b404e` on CPU 6, 15 commits after the
 [aggregate and INSERT run](performance-v1-aggregate.csv).
 Every CPU median met 3×. The complete CPU phase count fell by one

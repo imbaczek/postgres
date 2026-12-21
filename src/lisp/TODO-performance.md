@@ -11,6 +11,18 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
+at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
+1,280/1,285 pairs at 3× and 29/29 diagnostics. Every growth pair met
+2×. CPU pairs at 2× fell from 1,162 to 1,130, including 35 fewer P11
+pairs. P05 gained six. All 121 supplemental CPU medians met 3×.
+
+- [ ] Measure P01 statement tracking overhead on point reads and mixed
+  transactions. Two qualifications measured 3,716 bytes per point read
+  with tracking off and 15,128 with tracking on. Check reuse of validated
+  scan plans while preserving query identity, planning and execution
+  statistics, current activity, resource accounting and invalidation.
+
 The [indexed read, join and window qualification](BENCHMARKING.md#suite-v1-after-indexed-reads-joins-and-windows)
 at `14e4e9b404e` passed 167/167 CPU medians, 164/167 complete phases
 and 1,282/1,285 observations at 3×. All RSS growth pairs met 2× and
