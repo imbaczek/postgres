@@ -92,6 +92,35 @@ Each entry in SEGMENTS contains a segment number followed by its byte vectors."
 (rove:deftest positional-clog-preserves-offset-and-neighbor-status
     (unit-check-property 'positional-clog-roundtrip))
 
+(cl-spec:defproperty vacuum-inserter-window-boundaries
+    ((xid (range integer 12 1024)))
+  (:about vacuum-visible-inserter-p)
+  (:trials (:normal 12))
+  (call-with-pending-clog-test
+   (lambda ()
+     (let ((*clog-terminal-status-cache* (make-clog-terminal-status-cache)))
+       (clog-set (- xid 2) +clog-committed+)
+       (clog-set (1- xid) +clog-committed+)
+       (clog-set xid +clog-committed+)
+       (clog-set (+ xid 2) +clog-aborted+)
+       (flet ((visible (id) (vacuum-visible-inserter-p id id (+ xid 3) xid)))
+         ;; Warm a packed range without promoting XID to a hot pair.
+         (and (xid-committed-p (- xid 2))
+              (xid-committed-p (1- xid))
+              (svref *clog-terminal-status-cache* +clog-terminal-window-slot+)
+              (visible xid)
+              (= (svref *clog-terminal-status-cache* 0) (1- xid))
+              (not (vacuum-visible-inserter-p xid xid xid xid))
+              (not (vacuum-visible-inserter-p xid xid (+ xid 2) (1+ xid)))
+              (not (visible (+ xid 2)))
+              (not (visible (1+ xid)))
+              ;; The zero bit in the window must not hide a later commit.
+              (progn (clog-set (1+ xid) +clog-committed+)
+                     (visible (1+ xid)))))))))
+
+(rove:deftest vacuum-rechecks-unfinished-inserters
+    (unit-check-property 'vacuum-inserter-window-boundaries))
+
 (cl-spec:defproperty probe-status-rechecks-visibility
     ((xid (range integer 12 1024)))
   (:about terminal-index-status-cache heap-tuple-visible-p)

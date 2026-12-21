@@ -962,6 +962,64 @@ were 314,428 / 311,644 / 144,672 KiB and maximum growth was
 Local archive `../pg-ha-artifacts/pg-prune-into.lX8GU4` contains
 the three patches, paired observations and compiler logs.
 
+### P03 vacuum of single-row inserts
+
+On `d8646b9cd17`, page scans accounted for 64% and 69% of elapsed
+ticks inside the first locked vacuum of shuffled int8 and heap
+varchar. These are medians of three instrumented runs per type.
+Each of the 5,000 inserts had its own transaction. The usual reuse
+of one committed inserter across adjacent tuples did little here.
+
+[HeapTupleSatisfiesVacuumHorizon](../backend/access/heap/heapam_visibility.c)
+checks the inserting transaction before reasoning about a deleter.
+In [the Lisp page scan](backend/access/vacuum/vacuumlazy.lisp),
+a normal committed insert with no deleter and
+`freeze-cutoff ≤ xmin < oldest-xmin` contributes one live tuple
+and clears the all-frozen bit. This one decision covers pruning,
+accounting, normalization and visibility. Read a committed bit from
+the current CLOG window when possible. Unfinished slots still use
+the live lookup. A newer insert, a possible delete or a required
+freeze takes the ordinary path.
+
+The [four cleanup groups](#p03-vacuum-cleanup-reference) used
+the same cores and workloads with a parent, candidate and C server
+per block. Reverse measurement order after each sample. Run the
+two groups on sibling CPUs 8 and 9 separately. The validator
+rejected the second bulk block because the driver assumed a fixed
+session order. Identify C by the missing Lisp server handle and
+replace just that invalid block. Both reports cover all 396 pairs.
+
+| First vacuum after single-row inserts | CPU wins | Paired CPU | Median CPU / C before → after | Same-server CPU |
+|---|---:|---:|---:|---:|
+| Indexed int4 | 10/12 | −24.31% | 1.588 → 1.163 | −32.87% |
+| Shuffled indexed int8 | 5/6 | −27.17% | 3.179 → 2.318 | −26.36% |
+| Heap varchar(127) | 5/6 | −19.99% | 5.017 → 4.508 | −29.69% |
+
+Across those 24 pairs CPU fell 23.77% and elapsed 17.97%, with
+flat median allocation. The separate same-server ABBA comparison
+won 18/18. The subsequent 24 deletion cleanups saved 10.34% CPU.
+Across all load sizes, deletion cleanup still missed 93/96 pairs
+on both builds. Its median moved from 5.610× to 5.513×.
+
+Overall CPU fell 3.25% (221/396 wins). Bulk alone changed +0.10%
+and bulk plus holdout passed 218/288 CPU pairs at 3× versus 219
+before. Bulk int8 deletion cleanup varied across two runs with
+opposite batch orders. Alternating implementations on one server in
+ABBA order showed a 33.87% slowdown, with GC on all six candidate
+samples and zero parent samples. In BAAB order on a fresh server it
+saved 15.11%, with GC on zero candidate samples and five parent
+samples. Subtracting measured GC gave +18.56% and −2.39%.
+Separate builds saved 5.41% (10/18 wins). Keep monitoring this
+control without assuming GC explains all of the variation.
+
+Overall CPU medians within 3× rose from 27 to 28 of 38. Complete
+phases fell from 27 to 26. The sixth indexed int4 initial vacuum
+spent 2.594 of 3.463 ms CPU in GC and reached 6.806×. It remains
+in the score. CPU pairs at 3× went from 294 to 296,
+with 284 at 2× on both. All 396 RSS growth pairs met 2×. Maximum
+absolute RSS in KiB was 292,956 / 291,972 / 144,660 for parent /
+candidate / C. Maximum growth was 132,860 / 132,060 / 130,160 KiB.
+
 ### Foreground cleanup costs after reader changes
 
 Repeat the [four cleanup groups](#p03-vacuum-cleanup-reference) on

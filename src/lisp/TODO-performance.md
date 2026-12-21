@@ -494,6 +494,12 @@ The timed scan still came close to the limit at 2.998× worst.
   indexed int4 initial vacuum from 4.811× to 1.514×. Bulk deletion
   cleanup still missed 54/54 at 5.811×. Maintenance commits took
   39–57% of cleanup CPU in the instrumented runs.
+  [One visibility decision per committed insert](BENCHMARKING-diagnostics.md#p03-vacuum-of-single-row-inserts)
+  reduced first vacuum CPU by 23.77% after single-row inserts.
+  Shuffled int8 reached 2.318× but heap varchar still measured
+  4.508×. The four groups passed 28/38 CPU medians and 296/396
+  pairs at 3×, with all growth pairs within 2×. Deletion cleanup
+  still missed 93/96 CPU pairs.
   The [reproducible cleanup comparison](BENCHMARKING-diagnostics.md#p03-vacuum-cleanup-reference)
   isolates 95/104 CPU misses to deletion cleanup. The forced checkpoint
   experiment shows substantial deferred C writes. Target foreground

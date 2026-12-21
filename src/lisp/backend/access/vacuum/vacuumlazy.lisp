@@ -337,6 +337,19 @@ Compact redo actions cannot describe these additional changes."
     (setf status (logior status +vm-all-frozen-bit+)))
   status)
 
+(defun vacuum-visible-inserter-p (raw-xmin xmin oldest-xmin freeze-cutoff)
+  "Check a normal insert without a deleter that can stay unfrozen.
+Single-row loads walk consecutive XIDs. Read the terminal window directly
+to avoid populating the hot pairs and hash bucket for every tuple."
+  (and (>= raw-xmin +first-normal-xid+)
+       (< xmin oldest-xmin)
+       (>= xmin freeze-cutoff)
+       (let ((cache *clog-terminal-status-cache*))
+         (or (and cache
+                  (eql (clog-window-status (svref cache +clog-terminal-window-slot+) xmin)
+                       +clog-committed+))
+             (xid-committed-p xmin)))))
+
 (defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
                               old-status &optional count-live-p survey-range-function vm-known-clear-p)
   "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
@@ -383,6 +396,12 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                        ;; This page already lost its all-frozen bit for this
                        ;; committed inserter. A new xmax still needs a full check.
                        ((and (zerop raw-xmax) (eql xmin visible-xmin))
+                        (when count-live-p (incf live)))
+                       ;; A committed insert with no deleter needs just one
+                       ;; visibility decision, even when each row has a new XID.
+                       ((and (zerop raw-xmax) (vacuum-visible-inserter-p raw-xmin xmin oldest-xmin freeze-cutoff))
+                        (setf visible-xmin xmin
+                              status (logand status +vm-all-visible-bit+))
                         (when count-live-p (incf live)))
                        ((tuple-prunable-p xmin xmax oldest-xmin)
                         (if unindexed-fsm
