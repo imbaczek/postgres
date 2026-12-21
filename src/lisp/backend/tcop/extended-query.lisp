@@ -807,7 +807,7 @@ and other dependencies outside the cached scan."
          (select-toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
 
 (defun reusable-parameter-scan-bindings-p (bindings)
-  "Limit reuse to concurrent primary readers of one plain relation.
+  "Limit reuse to primary frontend readers of one plain relation.
 Private name caches require an accepting boundary before registration."
   (and *backend-mutex-spins* bindings (not (recovery-in-progress-p))
        (not (backend-catalog-transaction *backend*))

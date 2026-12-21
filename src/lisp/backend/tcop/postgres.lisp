@@ -639,6 +639,9 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
           (send-ready-for-query stream (transaction-status-char))))))
   :continue)
 
+(defun extended-frontend-frame-p (type-byte)
+  (find (code-char type-byte) "PBESCHD"))
+
 (defun %dispatch-frontend-frame (stream type-byte length-bytes payload)
   "Admit a raw frame before protocol validation."
   (when (and (eq (backend-replication-mode *backend*) :physical)
@@ -687,7 +690,7 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
      (with-live-operation
        (validate-frontend-frame type-byte length-bytes payload)
        :continue))
-    ((find (code-char type-byte) "PBESCHD")
+    ((extended-frontend-frame-p type-byte)
      (handle-extended-query-frame stream type-byte length-bytes payload))
     ;; A captured active session may terminate during drain so its transaction
     ;; cleanup can complete. Idle sessions wait for ordinary admission.
@@ -772,9 +775,10 @@ decoded strings. Bind decodes text and copies binary fields before publication."
       (check-backend-frontend-output)
       (multiple-value-bind (type length-bytes payload) (read-backend-frame stream header bodies)
         (unless type (return))
-        ;; This unlocked count is only a scheduling hint. Skip owner lookups
-        ;; for a lone client and retain the adaptive budget across frames.
-        (if (> *n-backends* 1)
+        ;; Extended queries amortize local frame admission and validated
+        ;; catalog and branch reads even on a single connection. The
+        ;; unlocked backend count remains only a scheduling hint.
+        (if (or (> *n-backends* 1) (extended-frontend-frame-p type))
             (setf *backend-mutex-spins* (or *backend-mutex-spins* +mutex-spin-limit+)
                   *session-index-branches* (or *session-index-branches* :cold))
             (setf *backend-mutex-spins* nil *session-index-branches* nil))

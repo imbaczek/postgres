@@ -3774,3 +3774,64 @@ Keep the shared pipeline path in scope for the integer and text gaps.
 
 Local archive `../pg-ha-artifacts/pg-stat-cost.8ijUOy` contains the
 drivers, samples, checks and summary in `report.txt`.
+
+## P08 single-client extended queries
+
+At `c5b10ba469f`, keeping an idle second connection open cut CPU for
+one active client in 59/60 tracked pipeline comparisons. Median paired
+CPU fell 15.33%. The backend count controlled both mutex spinning and
+access to local frame admission, prepared dependency checks, B-tree
+branch copies and clean-page reads. The seven extended message types
+now use those paths even with a lone connection. Other frames keep
+the existing policy. As in [PostgreSQL Bind](../backend/tcop/postgres.c),
+each lookup still starts its portal and uses its own snapshot. Every
+request includes Sync.
+
+The cache-only prototype won 41/60 same-server pairs (−4.79% CPU).
+On that build, switching on the remaining concurrent paths won 43/60
+(−8.82%). These are separate comparisons. On the final build, alternate
+the complete policy off/on/on/off three times per type and outcome in
+one server per type. Each batch verified 3,000 calls, zero plans and
+the expected rows. The new policy won 46/60 pairs with median changes
+of −8.98% CPU, −6.19% elapsed and +0.02% allocation.
+
+Compare separate builds with C on 50,000 rows per key type. Use UUID,
+int8, text, int4 and varchar(127), 3,000 reads per sample, hits and
+misses, alternating measurement order. Tracked runs used CPU 14 and
+untracked runs used CPU 0. Only Lisp enabled tracking. Compare each
+row to its own parent measurements. These supplemental results leave
+Suite v1 unchanged.
+
+| Tracking | Depth | CPU wins | Paired CPU | Median CPU / C | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|
+| On | 32 | 52/60 | −17.99% | 2.535 → 2.155 | 51 → 59 | 4 → 20 |
+| On | 1 | 15/20 | −3.26% | 1.910 → 1.769 | 20 → 20 | 17 → 18 |
+| Off | 32 | 51/60 | −9.88% | 2.473 → 2.056 | 53 → 59 | 7 → 24 |
+| Off | 1 | 17/20 | −10.32% | 1.802 → 1.620 | 20 → 20 | 16 → 19 |
+
+All 20 hit and miss CPU medians met 3× in each mode. Tracked pipeline
+hits and misses reached 2.320× / 2.680× for int4, 2.130× / 2.197× for
+int8 and 2.161× / 1.977× for text. One tracked UUID miss took 3.521×
+and one untracked int8 hit took 3.075×. Both builds met 2× growth on
+all 160 pairs. Maximum RSS in KiB for parent / candidate / C was
+197,120 / 198,076 / 49,116 with tracking and 196,096 / 196,484 / 48,960
+without it. Maximum growth was 37,532 / 37,964 / 34,668 and
+35,772 / 36,452 / 34,496 respectively.
+
+The cache-only prototype raised P01 mixed allocation 22.46% in three
+pairs. The final build kept all nine four-client P01 controls at 3× CPU
+and 2× growth, with seven at 2× CPU on both builds. Mixed allocation
+fell 1.49%, but concurrent scan CPU rose 25.10%. Across 12 additional
+fresh starts per workload, mixed CPU fell 3.23% and allocation rose
+1.80%. Scan CPU rose 1.18% and allocation rose 0.05%. All 24 met 3× CPU
+and 2× growth, including all 12 scans at 2× CPU. Maximum candidate peak
+and growth across the 33 controls were 161,008 and 508 KiB.
+
+Local archive `../pg-ha-artifacts/pg-stat-profile.nLyPu8` holds CPU
+profiles, the idle-client probe and the cache-only prototype. The
+`combined/` directory holds the final patch, drivers and raw measurements.
+
+Strict compilation, formatting, 2,602 Rove tests, 1,178 legacy checks,
+statement statistics, physical replay, WAL crash recovery and shutdown
+passed. Portal snapshots, catalog transactions, TRUNCATE across portal
+phases, concurrent index DDL and portal lifecycle including reload passed.

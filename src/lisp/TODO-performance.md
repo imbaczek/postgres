@@ -108,10 +108,11 @@ pairs. P05 gained six. All 121 supplemental CPU medians met 3×.
   60/60 fresh comparisons. Tracked medians at 3× rose from 1 to 18 of 20.
 - [x] Check [pipeline misses with tracking enabled](BENCHMARKING-probes.md#p08-tracking-overhead-after-scan-reuse).
   Collecting statistics added 7.54% median CPU across five types.
-- [ ] Close [tracked pipeline hits and misses](BENCHMARKING-probes.md#p08-tracking-after-local-reader-admission)
-  for int4, int8 and text. UUID misses passed this time at 2.787×.
-  Watch UUID across fresh servers. All 60 untracked pairs passed 3× CPU.
-  Same-server tracking added 9.43% median CPU across five types.
+- [x] Close [tracked pipeline median gaps](BENCHMARKING-probes.md#p08-single-client-extended-queries)
+  for int4, int8 and text. After [isolating tracking costs](BENCHMARKING-probes.md#p08-tracking-after-local-reader-admission),
+  enabling local frame admission and validated reads for single-client
+  extended queries brought all 20 medians in each mode within 3× CPU.
+  Watch the tracked UUID miss and untracked int8 hit in longer runs.
 - [x] Drain [compact hash buckets in aggregates](BENCHMARKING-joins.md#consuming-compact-hash-buckets-in-aggregates).
   Projection, right and full joins won 85/90 three-query CPU pairs
   and 27/30 long pairs. All 15 P05.join medians passed 3×. Watch the
