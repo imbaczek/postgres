@@ -676,8 +676,11 @@ on exit unless cleanup has resolved the owner."
   (enter-query-temp-owner *query-temp-cleanup-owner*)
   (or *query-temp-scope-directory*
       (if *query-temp-directory*
-          (setf *query-temp-scope-directory*
-                (uiop:ensure-directory-pathname (pathname *query-temp-directory*)))
+          ;; The configured directory can be bound inside the scope.
+          ;; Publish its borrowed status before exposing the pathname.
+          (let ((path (uiop:ensure-directory-pathname (pathname *query-temp-directory*))))
+            (setf (query-temp-cleanup-owner-temporary-directory *query-temp-cleanup-owner*) path
+                  *query-temp-scope-directory* path))
           (let* ((instance (or *query-temp-instance-directory* (initialize-query-temp-storage)))
                  (scope (merge-pathnames
                          (format nil "session-~d-query-~d/"
@@ -686,7 +689,8 @@ on exit unless cleanup has resolved the owner."
             (query-temp-private-directory instance)
             (sb-sys:without-interrupts
               (create-query-temp-scope-directory scope)
-              (setf *query-temp-scope-directory* scope
+              (setf (query-temp-cleanup-owner-temporary-directory *query-temp-cleanup-owner*) nil
+                    *query-temp-scope-directory* scope
                     (query-temp-cleanup-owner-directory *query-temp-cleanup-owner*) scope))))))
 
 (declaim (notinline unlink-query-temp-file))

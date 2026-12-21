@@ -394,21 +394,40 @@
              (close-query-temp-owner owner)))))
       (uiop:delete-directory-tree root :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest temp-scope-preserves-directory-selected-after-entry
+    (call-with-cleanup-domain-file-test
+     (lambda (root lock identity domain)
+       (declare (ignore lock identity domain))
+       (let ((*query-temp-directory* nil)
+             (*query-temp-file-scope-active-p* nil)
+             (*query-temp-pending-cleanups* nil)
+             (marker (merge-pathnames "keep" root))
+             (spill nil))
+         (with-open-file (stream marker :direction :output) (write-line "keep" stream))
+         (with-query-temp-files
+           (let ((*query-temp-directory* root))
+             (setf spill (open-query-temp-io))
+             (rove:ok (probe-file spill))))
+         (rove:ok (not (probe-file spill)))
+         (rove:ok (probe-file marker))))))
+
 (rove:deftest fileless-temp-scope-still-removes-private-directory
     (call-with-cleanup-domain-file-test
      (lambda (root lock identity domain)
        (declare (ignore lock identity domain))
-       (let* ((*query-temp-directory* nil)
-              (*query-temp-instance-directory* root)
-              (*query-temp-pending-cleanups* nil)
-              (*query-temp-file-scope-active-p* nil)
-              (path nil))
-         (with-query-temp-files
-           (setf path (query-temp-scope-directory))
-           (rove:ok (probe-file path))
-           (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))))
-         (rove:ok (not (probe-file path)))
-         (rove:ok (null *query-temp-pending-cleanups*))))))
+       (dolist (configured (list nil root))
+         (let ((*query-temp-directory* configured)
+               (*query-temp-instance-directory* root)
+               (*query-temp-pending-cleanups* nil)
+               (*query-temp-file-scope-active-p* nil)
+               (path nil))
+           (with-query-temp-files
+             (let ((*query-temp-directory* nil))
+               (setf path (query-temp-scope-directory))
+               (rove:ok (probe-file path))
+               (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*)))))
+           (rove:ok (not (probe-file path)))
+           (rove:ok (null *query-temp-pending-cleanups*)))))))
 
 (rove:deftest cleanup-domain-survives-creator-and-ordinary-retry
     (call-with-cleanup-domain-file-test
