@@ -132,6 +132,13 @@ generation, so an older WAL-pin release cannot retire this snapshot."
             (snapshot-registration-active-p registration) t)))
   snapshot)
 
+(defun statement-protection-snapshot (&optional (fallback *current-snapshot*))
+  "Return an enclosing active statement snapshot that protects tuple lifetimes."
+  (or (loop for registration in *statement-snapshot-registrations*
+            when (snapshot-registration-active-p registration)
+              return (snapshot-registration-snapshot registration))
+      fallback))
+
 (defun oldest-active-snapshot-xmin (&optional exclude-snapshot)
   (sb-thread:with-mutex (*snapshot-count-lock*)
     (let ((oldest nil))

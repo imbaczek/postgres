@@ -64,6 +64,11 @@ places 53–55% of bulk and indexed varchar CPU in publication.
 Even subtracting encoding and append leaves bulk heap varchar at
 3.606× C. Address application and execution together. Copying shared
 clean hits saved no read calls and was discarded.
+[Using all-visible pages during DELETE](BENCHMARKING-diagnostics.md#using-all-visible-pages-during-delete)
+cut CPU 9.43%, bringing both separate-insert integer medians under 3×.
+All six integer medians passed. All three varchar medians still missed,
+and indexed varchar rose 7.44% in the separate builds. Track the P01
+allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

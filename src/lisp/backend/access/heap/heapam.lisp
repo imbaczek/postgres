@@ -1828,6 +1828,25 @@ Return true for external or compressed values so ordinary deformation qualifies 
                     (when (eq (funcall callback tuple) :stop)
                       (return-from heapam-scan-page :stop)))))))))))
 
+(defun acquire-delete-scan-page (handle relfilenode block)
+  "Pin the heap version and check its visibility map bit under one WAL lock.
+Use the same batch boundary as heap writers. The map borrow ends here,
+but the heap handle protects this version through subsequent callbacks."
+  (with-wal-page-batch
+    (values (buf-acquire-read-page handle relfilenode block)
+            (logtest +vm-all-visible-bit+ (visibilitymap-status relfilenode block)))))
+
+(defun scan-visible-page-tids (page block callback raw-filter)
+  "Visit qualified slots on a page already visible to the DELETE snapshot.
+Like page_collect_tuples in heapam.c, avoid per-row
+transaction lookups. Still exclude invalidated subtransaction inserts."
+  (do-live-page-items (page offnum off len)
+    (let ((infomask (page-u16 page (+ off +heap-tuple-infomask-off+))))
+      (when (and (not (logtest +heap-xmin-invalid+ infomask))
+                 (funcall raw-filter page off (+ off len) infomask)
+                 (eq (funcall callback block offnum) :stop))
+        (return-from scan-visible-page-tids :stop)))))
+
 (defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader tid-only-p)
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
 PREFILTER receives values from a narrow deformation using zero-based DEMAND.
@@ -1844,13 +1863,30 @@ arguments. The caller must retain its snapshot while using these locations."
     (assert (not (or row-buffer prefilter demand values-filter decode-through inline-text-reader))))
   (let ((nblocks (buf-nblocks relfilenode))
         (handle (make-buf-page-handle))
+        ;; Only the current writer's retained snapshot can use this shortcut.
+        ;; Newly created map pages can be ignored for the rest of the scan.
+        (mapped (if (and tid-only-p raw-filter *backend* (>= (or (backend-xid *backend*) 0) +first-normal-xid+)
+                         *wal-ready* (null *wal-page-batch*) (not (recovery-in-progress-p))
+                         snapshot (eq snapshot *current-snapshot*)
+                         (eq snapshot (statement-protection-snapshot nil))
+                         (not (current-relation-replacement relfilenode :main))
+                         (not (current-relation-replacement relfilenode :visibility)))
+                    (* +vm-heap-blocks-per-page+ (buf-nblocks relfilenode :visibility))
+                    0))
         (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
     (dotimes (block nblocks)
       (unwind-protect
-           (let ((page (buf-acquire-read-page handle relfilenode block)))
-             (when (and page (eq (heapam-scan-page page block columns snapshot callback prefilter demand
-                                                   values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader tid-only-p)
-                                 :stop))
+           (multiple-value-bind (page visible)
+               (if (< block mapped)
+                   (acquire-delete-scan-page handle relfilenode block)
+                   (buf-acquire-read-page handle relfilenode block))
+             (when (and page
+                        (eq :stop
+                            (if visible
+                                (scan-visible-page-tids page block callback raw-filter)
+                                (heapam-scan-page page block columns snapshot callback prefilter demand
+                                                  values-filter raw-filter decode-through row-buffer
+                                                  fixed-layout inline-text-reader tid-only-p))))
                (return)))
         (sb-sys:without-interrupts (buf-release-page handle)))))
   (values))

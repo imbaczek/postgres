@@ -8,13 +8,6 @@
       (call-with-current-select-index-domain relfilenode function)
       (call-with-btree-relation-read-lock relfilenode function)))
 
-(defun statement-protection-snapshot (&optional (fallback *current-snapshot*))
-  "Return an enclosing active statement snapshot that protects tuple lifetimes."
-  (or (loop for registration in *statement-snapshot-registrations*
-            when (snapshot-registration-active-p registration)
-              return (snapshot-registration-snapshot registration))
-      fallback))
-
 (defvar *select-toast-demand* nil
   "NIL means full materialization; otherwise a cons of table and needed slots.")
 

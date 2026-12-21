@@ -1492,6 +1492,38 @@
         (rove:ok (equal (nreverse seen)
                         (list (list 1 +frozen-xid+ 0 0) (list 3 writer 0 1) (list 5 writer 0 0)))))))
 
+(cl-spec:defproperty visible-tid-filter-agrees-with-heap-scan
+    ((invalid (range integer 0 65535)) (stride (range integer 1 6)) (stop (range integer 1 16)))
+  (:about scan-visible-page-tids)
+  (:trials (:normal 64))
+  (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
+         (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+         (page (page-init))
+         (checked 0)
+         (seen nil))
+    (dotimes (i 16)
+      (let ((tuple (form-heap-tuple (vector i) columns +frozen-xid+ 0 0 0 (1+ i))))
+        (when (logbitp i invalid)
+          (page-set-u16 tuple +heap-tuple-infomask-off+
+                        (logior +heap-xmin-invalid+ (page-u16 tuple +heap-tuple-infomask-off+))))
+        (page-add-item page tuple)))
+    (flet ((visit (block slot)
+             (push (cons block slot) seen)
+             (when (= (length seen) stop) :stop))
+           (accept (bytes start limit infomask)
+             (declare (ignore bytes start limit infomask))
+             (zerop (mod (incf checked) stride))))
+      (let ((result (heapam-scan-page page 7 columns snapshot #'visit
+                                      nil nil nil #'accept nil nil nil nil t))
+            (expected seen)
+            (calls checked))
+        (setf checked 0 seen nil)
+        (and (eq result (scan-visible-page-tids page 7 #'visit #'accept))
+             (= checked calls) (equal expected seen))))))
+
+(rove:deftest visible-tid-scan-preserves-filter-and-stop-order
+    (unit-check-property 'visible-tid-filter-agrees-with-heap-scan))
+
 (rove:deftest heap-scan-tid-only-filters-after-visibility-and-stops
     (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
            (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))

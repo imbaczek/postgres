@@ -1444,6 +1444,69 @@ and `python3 aggregate.py verify*.jsonl` for the trial. The two
 `observe*.txt` reports give other reads, owned reads and clean takes
 in that order. Suite v1 is unchanged.
 
+### Using all-visible pages during DELETE
+
+[PostgreSQL's heap scan](../backend/access/heap/heapam.c#L742)
+can skip tuple visibility checks on all-visible pages outside recovery.
+The [Lisp DELETE scan](backend/access/heap/heapam.lisp) uses the separate
+visibility map. It pins the heap version and reads its bit under one
+WAL lock. Predicate evaluation and callbacks run after releasing the
+lock. Restrict the shortcut to qualified TID scans under the active
+writer's registered statement snapshot on the primary. Private relation
+replacements, nested batches and unmapped pages use ordinary visibility.
+Invalidated inserts remain excluded. The writer still checks every claim.
+
+Compare `56f5f15615f` and the change to C across the four
+[DELETE diagnostic](#separating-delete-from-vacuum) groups, reversing
+the order of the three servers after each sample. CPU changes are
+medians of paired changes. The last two columns give median ratios.
+
+| DELETE inputs | CPU wins | CPU | Parent / C | New / C |
+|---|---:|---:|---:|---:|
+| Integer | 57/66 | −10.62% | 2.401 | 2.131 |
+| Varchar | 16/30 | −1.14% | 5.669 | 5.554 |
+| All | 73/96 | −9.43% | 2.636 | 2.254 |
+
+DELETE wall time fell 8.50% and median allocation was flat.
+CPU passes rose from 56 to 65 at 3× and from 6 to 16 at 2×.
+Single-row insert groups benefited most. Int4 went from 3.045×
+to 2.399× and shuffled int8 from 3.244× to 2.166×. All six
+integer medians passed 3×. The three varchar medians still missed.
+Bulk heap varchar was flat (−0.03%) and indexed varchar rose 7.44%
+over six pairs. Adjacent heap varchar fell 14.24% to 3.555×.
+
+The following VACUUM kept 2/96 CPU pairs at 3×. Within each pair,
+combined DELETE and VACUUM CPU fell 4.92% (66/96 wins), with 3×
+passes up from 12 to 26. All 192 RSS growth pairs met 2×. Absolute
+peaks were 279,700 / 279,976 / 144,952 KiB for parent / new / C,
+with maximum growth of 119,964 / 120,420 / 130,504 KiB.
+
+On one server per bulk and holdout group, alternate parent, new,
+new, parent six times per case. DELETE won 51/72 pairs (−5.27% CPU)
+and combined CPU fell 3.62%. Bulk heap and indexed varchar DELETE
+fell 1.60% and 2.03%. Treat both as inconclusive. With
+[varying strides](#varying-the-size-of-maintenance-records), DELETE
+won 29/36 pairs (−9.25% CPU) and combined CPU fell 5.52%.
+
+All 12 P01 DML and 15 read controls met 3× CPU and 2× RSS growth.
+Read CPU rose 3.49% and ordinary DELETE rose 8.44% over three pairs.
+On one server across 12 pairs, ordinary DELETE rose 0.79% in CPU
+and 13.33% in measured allocation. Separate-build allocation fell
+0.01%. Track the control alongside indexed varchar.
+
+The two-session check held a repeatable-read snapshot across a later
+insert and VACUUM. DELETE visited 20 pages through the shortcut and
+preserved the later insert. Own inserts, savepoint rollback and outer
+rollback passed. The property test compares filter and stop order
+including invalidated tuples. The page test publishes a replacement
+while retaining the old handle and checks both versions.
+
+Local archive `../pg-ha-artifacts/pg-visible-claims.9UpoHk` contains
+the comparisons and test logs. Run `python3 bytype.py` for separate
+builds, `python3 aggregate.py guarded*.jsonl` for the final switch
+and `python3 aggregate.py vary*.jsonl` for varying strides.
+`verify*.jsonl` covers the earlier prototype. Suite v1 is unchanged.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze

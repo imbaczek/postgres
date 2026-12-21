@@ -1237,6 +1237,38 @@
         (buf-release-page new)
         (clear-wal-test-page-cache))))
 
+(rove:deftest visible-delete-scan-pins-the-checked-version
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*wal-ready* t) (*wal-poisoned* nil)
+                              (*wal-dirty-resident-limit-pages* 8)
+                              (*wal-dirty-store* nil)
+                              (*wal-page-cache* (make-wal-page-map 4))
+                              (*wal-page-cache-xids* (make-wal-page-map 4))
+                              (*backend* (make-backend :xid 42))
+                              (node 7313)
+                              (columns (vector (make-pg-column :attnum 1 :type :int4)))
+                              (initial (page-init)))
+         (page-add-item initial (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 1))
+         (unwind-protect
+              (progn
+                (buf-write node 0 initial)
+                (visibilitymap-mark-visible node 0)
+                (with-buf-page-handle (handle)
+                  (multiple-value-bind (page visible) (acquire-delete-scan-page handle node 0)
+                    (rove:ok visible)
+                    (rove:ok (not (sb-thread:holding-mutex-p *wal-lock*)))
+                    (let ((replacement (page-init)))
+                      (publish-heap-page node 0 replacement t))
+                    (rove:ok (= 1 (page-lp-count page)))
+                    (with-buf-page-handle (next)
+                      (multiple-value-bind (current still-visible) (acquire-delete-scan-page next node 0)
+                        (rove:ok (not still-visible))
+                        (rove:ok (zerop (page-lp-count current))))))))
+           (clear-wal-test-page-cache)
+           (smgr-close-all))))))
+
 (rove:deftest visibilitymap-clear-reuses-only-private-contributor-stable-pages
     (unit-check-property 'wal-page-write-preserves-existing-contributors)
   (let* ((*wal-dirty-resident-limit-pages* 8)
