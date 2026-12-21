@@ -5557,6 +5557,64 @@ The peak difference cannot be attributed to sorting. Scripts, plans
 and raw results are in `../pg-ha-artifacts/pg-projected-sort.k9IPmK`.
 These diagnostics leave Suite v1 unchanged.
 
+## Streaming forward window targets
+
+Archive `pg-forward.A3LoQ2` starts at `c3b6e522363`. Reuse the
+[six window cases](#bounded-backward-window-history) and the separate
+[four scale checks](#forward-ignore-nulls-searches). Follow
+[leadlag_common](../backend/utils/adt/windowfuncs.c) for forward
+LEAD and negative LAG with IGNORE NULLS. The first row of each
+partition can never be a target. For a fixed distance D, the newest
+non-NULL value answers every remaining row before the oldest of
+the last D matches. Track those positions in a ring bounded by
+work_mem. Emit the default for the remaining rows at partition end.
+
+Only a terminal projection of one repeatable lookup after a required
+sort can discard source rows this way. Keep replay for row-dependent
+defaults, dynamic offsets, oversized rings and volatile expressions.
+The terminal reader copies partition keys and consumes a packed sort
+row before the next pull. Reusing the private row matters. An earlier
+version allocating fresh rows saved 13% CPU on nullable LEAD but
+raised allocation 11% for offset 400 and 25% for the long NULL tail.
+
+On CPU 9, `paired.sh` alternated the parent and candidate terminal
+dispatchers within each server. Each arm checked ten ordered 1,000-row
+results against C in each of eight pairs. On CPU 7, `compare.sh`
+used three fresh server pairs per revision for each set with warm
+caches. Cases in the same set shared each pair.
+The C columns below are fresh median ratios at 64 KiB.
+
+| Lookup | Paired CPU | Allocation | CPU wins | Parent / C | Candidate / C |
+|---|---:|---:|---:|---:|---:|
+| Nullable LEAD | −15.71% | −45.04% | 8/8 | 2.592× | 1.945× |
+| Offset 400 | −12.93% | −34.20% | 7/8 | 0.949× | 0.866× |
+| Negative LAG with NULL tail | −15.63% | −24.17% | 7/8 | 0.917× | 0.798× |
+
+At 4 MiB nullable LEAD saved 9.49% CPU and 24.94% allocation.
+Control timings varied. At 64 KiB bigint LAG rose 9.15% with
+6.51 ms more GC CPU while varchar LAG fell 13.47%. At 4 MiB
+the frame control rose 8.06%. Control allocation stayed within
+0.6% of baseline. The sparse case uses a row-dependent default
+and the ten-partition case needs a final sort. Both retain replay.
+
+Fresh CPU passes at 3× rose from 17 to 18/18 on the six cases.
+The sole parent miss was varchar LAG. The four scale checks held
+12/12. At 2× CPU the two sets held 5/18 and 9/12. All RSS growth
+pairs met 2× with no measured GC CPU on fresh servers.
+
+| 64 KiB set | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|
+| Six before | 160,528 / 696 | 20,164 / 5,656 |
+| Six after | 160,484 / 696 | 20,036 / 5,656 |
+| Scale before | 160,508 / 652 | 20,228 / 5,848 |
+| Scale after | 160,436 / 652 | 20,420 / 5,912 |
+
+Eight 70,000-row comparisons at 64 KiB and 4 MiB matched C,
+including offset 9,000 and a default using the requesting row.
+The window differential suite covered cancellation, forced spill,
+portal resume and first-row division guards. These supplemental
+checks leave Suite v1 unchanged.
+
 ## Bounded backward window history
 
 For sorted stages with only fixed backward column references, keep

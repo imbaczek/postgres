@@ -10,6 +10,35 @@
   (:post (equal result (if peer (list prior-rank prior-dense)
                            (list row-position (1+ prior-dense))))))
 
+(cl-spec:defproperty forward-window-matches-partition-search
+    ((bits (range integer 0 1048575)) (size (range integer 0 20))
+                                      (width (range integer 1 20)) (distance (range integer 1 7)))
+  (:about make-forward-window-iterator)
+  (:trials (:normal 300))
+  (let* ((cursor 0)
+         ;; A packed sort can overwrite both vectors on every pull.
+         (item (cons (vector nil) (vector nil)))
+         (source (make-sql-iterator
+                  (lambda ()
+                    (when (< cursor size)
+                      (let ((i cursor))
+                        (incf cursor)
+                        (setf (svref (car item) 0) (floor i width)
+                              (svref (cdr item) 0) (if (logbitp i bits) i +null+))
+                        (values item t))))
+                  (constantly nil)))
+         (result (vector nil nil))
+         (reader (make-forward-window-iterator source 1 distance
+                                               (lambda (row) (svref row 0)) -1 result result)))
+    (unwind-protect
+         (and (loop for i below size
+                    for end = (min size (* width (1+ (floor i width))))
+                    for targets = (loop for j from (1+ i) below end when (logbitp j bits) collect j)
+                    for expected = (or (nth (1- distance) targets) -1)
+                    always (equalp (sql-iterator-next reader) (vector expected expected)))
+              (not (nth-value 1 (sql-iterator-next reader))))
+      (close-sql-iterator reader))))
+
 (cl-spec:defproperty window-ranking-peer-sequence
     ((bits (range integer 0 1048575)) (size (range integer 1 20)))
   (:about window-rank-step)
@@ -529,6 +558,9 @@
                      (explain-window-cost '(:functions ((:kind :lead :input ((:col 1) (:col 1))))
                                             :frame (:range :current))
                                           1000 0 15 table))))))
+
+(rove:deftest forward-window-position-ring
+    (unit-check-property 'forward-window-matches-partition-search))
 
 (rove:deftest window-ranking-contracts
     (let ((data (cl-spec:result-data

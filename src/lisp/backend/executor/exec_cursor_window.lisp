@@ -1091,7 +1091,7 @@ depend on the previous partition and require fresh readers."
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 
-(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index)
+(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index borrow-p)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
          (keys (mapcar #'car order))
@@ -1115,7 +1115,7 @@ depend on the previous partition and require fresh readers."
          :resident-items-consumer (or resident-items-consumer
                                       (when sorted-index
                                         (lambda (items) (setf (car sorted-index) items))))
-         :window-p (null resident-items-consumer))
+         :window-p (cond (borrow-p :borrow) ((null resident-items-consumer) t)))
         decorated)))
 
 (defun make-window-group-reader (store)
@@ -1382,6 +1382,78 @@ the one-based input column numbers. Reject keys needing unwritten slots."
                 (values pair t)))
              keys)))))))
 
+(defun bind-forward-window-value (expression)
+  "Repeated IGNORE NULLS targets must give the same result on each visit.
+The integer binder admits only replayable expressions. NULLIF has no
+bound evaluator, so use its ordinary semantics with the same operand guard."
+  (or (bind-integer-aggregate-expression expression t)
+      (when (and (eq (first expression) :nullif)
+                 (bind-integer-aggregate-expression (second expression) t)
+                 (bind-integer-aggregate-expression (third expression) t))
+        (lambda (row) (eval-expr expression row)))))
+
+(defun make-forward-window-iterator (source key-count distance read-value default results output)
+  "Emit the Dth following non-NULL value until its oldest contributing
+position becomes current. A ring of D positions replaces row replay,
+including across arbitrarily long NULL gaps. The first partition row
+is never a target. Its expression must not run."
+  (let ((positions (make-array distance :initial-element nil))
+        (next 0) (filled 0) (rows-seen 0) (output-end 0) (remaining 0)
+        (partition nil) (done nil))
+    (labels ((finish-partition ()
+               (when (plusp rows-seen)
+                 (setf remaining (- rows-seen output-end))
+                 (fill results default)))
+             (accept (value)
+               (setf (svref positions next) rows-seen)
+               (when (= (incf next) distance) (setf next 0))
+               (when (< filled distance) (incf filled))
+               (when (= filled distance)
+                 (let ((end (svref positions next)))
+                   (setf remaining (- end output-end) output-end end)
+                   (fill results value))))
+             (advance ()
+               (multiple-value-bind (item present) (sql-iterator-next source)
+                 (cond ((not present)
+                        (finish-partition)
+                        (setf done t))
+                       ((or (zerop rows-seen)
+                            (and (plusp key-count)
+                                 (not (window-key-prefix-equal-p partition (car item) key-count))))
+                        (finish-partition)
+                        (when (plusp key-count) (setf partition (subseq (car item) 0 key-count)))
+                        (setf rows-seen 1 output-end 0 next 0 filled 0))
+                       (t
+                        (let ((value (funcall read-value (cdr item))))
+                          (unless (eq value +null+) (accept value)))
+                        (incf rows-seen))))))
+      (make-sql-iterator
+       (lambda ()
+         (loop while (and (zerop remaining) (not done)) do (advance))
+         (when (plusp remaining)
+           (decf remaining)
+           (values output t)))
+       (lambda () (close-sql-iterator source))))))
+
+(defun try-forward-window-iterator (input stage results output)
+  "Stream one terminal integer IGNORE NULLS lookup after a required sort.
+Defaults needing a source row and dynamic offsets require ordinary replay."
+  (let* ((functions (getf stage :functions))
+         (fn (first functions))
+         (back (fixed-window-lookback fn))
+         (args (getf fn :input))
+         (default (third args)))
+    (when (and (null (rest functions)) (getf stage :sort-required)
+               (eq (getf fn :null-treatment) :ignore)
+               (or (null default) (eq (first default) :const))
+               back (< (- array-dimension-limit) back 0)
+               (<= (+ 128 (* -8 back)) (effective-query-work-memory-bytes)))
+      (let ((read-value (bind-forward-window-value (first args))))
+        (when read-value
+          (make-forward-window-iterator
+           (make-window-stage-source input stage nil nil t) (length (getf stage :partition))
+           (- back) read-value (if default (second default) +null+) results output))))))
+
 (defun make-terminal-window-iterator (node relations values-only-p)
   "Project bare window results for the synchronous wire encoder.
 The receiver borrows the result and never needs the source environment."
@@ -1398,14 +1470,16 @@ The receiver borrows the result and never needs the source environment."
         (let* ((values (make-array (length indices)))
                (output (if values-only-p values (cons values nil))))
           (multiple-value-bind (input stage) (terminal-window-input (third window) stage)
-            (return-from make-terminal-window-iterator
-              (make-buffered-window-stage
-               (make-physical-plan-iterator input relations) stage (when (eq mode :range) (getf stage :functions))
-               (lambda (results row)
-                 (declare (ignore row))
-                 (loop for index in indices for slot from 0
-                       do (setf (svref values slot) (aref results index)))
-                 (values output t)))))))
+            (let ((source (make-physical-plan-iterator input relations)))
+              (return-from make-terminal-window-iterator
+                (or (and (eq mode :relative) (try-forward-window-iterator source stage values output))
+                    (make-buffered-window-stage
+                     source stage (when (eq mode :range) (getf stage :functions))
+                     (lambda (results row)
+                       (declare (ignore row))
+                       (loop for index in indices for slot from 0
+                             do (setf (svref values slot) (aref results index)))
+                       (values output t)))))))))
       (when reducer
         (let* ((input (make-physical-plan-iterator (third window) relations))
                (remaining nil)

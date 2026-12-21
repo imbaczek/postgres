@@ -3325,6 +3325,7 @@ The ordered scan may stop as soon as the preserved input runs out."
   "Prepare the sort on the first pull and return one sorted row per call.
 SOURCE can replace INPUT for a blocking sort. It calls the sort consumer
 synchronously for each row and owns its scan resources.
+WINDOW-P set to :BORROW permits reuse of the decorated row until the next pull.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
 when a full sort fits in memory. Keep the keys and list structure intact
@@ -3363,7 +3364,8 @@ owner, the iterator creates one and closes it after the reader and input."
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator))
                                              (unless (or distinct-node sorted-item-consumer)
-                                               (cond (window-p :window)
+                                               (cond ((eq window-p :borrow) :borrow-window)
+                                                     (window-p :window)
                                                      ((and projected-only-p (not (or resident-items-consumer resident-index-consumer)))
                                                       :projection)
                                                      (t t)))

@@ -1000,7 +1000,7 @@ for a full run and fall back without evaluating input expressions again."
   (read-compact-sort-run-item (compact-sort-index-run index)
                               (aref (compact-sort-index-indices index) ordinal) scratch private-p))
 
-(defun make-compact-sort-run-reader (run order)
+(defun make-compact-sort-run-reader (run order &optional borrow-p)
   "Share the immutable permutation with independent readers."
   (let* ((indices (compact-sort-run-permutation run order))
          (index (make-compact-sort-index run indices))
@@ -1010,7 +1010,7 @@ for a full run and fall back without evaluating input expressions again."
      (make-sql-iterator
       (lambda ()
         (when (< position (length indices))
-          (setf envelope (compact-sort-index-item index position envelope))
+          (setf envelope (compact-sort-index-item index position envelope borrow-p))
           (incf position)
           (values envelope t))))
      index)))
@@ -1076,14 +1076,14 @@ that would need another pass must first write the remaining rows."
       (setf (query-sort-run-buffer-items buffer) nil)
       (sort-query-items (nreverse items) (query-sort-run-buffer-order buffer)))))
 
-(defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish reuse-mode)
+(defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish reuse-mode borrow-p)
   "Return the sorted iterator and method, transferring buffered items to the reader."
   (let ((order (query-sort-run-buffer-order buffer))
         (compact (query-sort-run-buffer-compact-run buffer)))
     (when compact
       (if (query-sort-run-buffer-runs buffer)
           (flush-compact-sort-run buffer)
-          (multiple-value-bind (reader index) (make-compact-sort-run-reader compact order)
+          (multiple-value-bind (reader index) (make-compact-sort-run-reader compact order borrow-p)
             (setf (query-sort-run-buffer-compact-run buffer) nil
                   (query-sort-run-buffer-compact-key-slots buffer) nil
                   (query-sort-run-buffer-spill-buffer buffer) nil)
@@ -1240,6 +1240,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
   (check-query-sort-collations order)
   (let* ((sequence 0)
          (window-item nil)
+         (window-p (member reuse-envelope-p '(:window :borrow-window)))
          (single-order-key (and (null (cdr order)) (caar order)))
          ;; Both row layouts retain the projection through merge and spill.
          ;; Keep a separate vector only when the order includes computed keys.
@@ -1250,7 +1251,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                   :compact-key-slots
                   (when (and reuse-envelope-p (not (or limit arena *datum-origin-capture*))
                              (<= 1 (length order) 2))
-                    (cond ((and (eq reuse-envelope-p :window) (not projected-only-p)
+                    (cond ((and window-p (not projected-only-p)
                                 projected-keys-p
                                 (loop for entry in order for i from 1 always (eql i (second (car entry)))))
                            :window)
@@ -1305,7 +1306,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                                       (query-spill-record-size item))
                       arena)
                      ;; A packed run copied the fields. Fallback retained ITEM.
-                     (when (eq reuse-envelope-p :window)
+                     (when window-p
                        (setf window-item (and (query-sort-run-buffer-compact-run buffer) item)))))
                nil))
       (unwind-protect
@@ -1318,7 +1319,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                    (collect-ordered-projections input order memory-limit buffer)
                  (when reader (return-from prepare-select-sort (values reader :in-memory)))
                  (setf sequence count)))
-             (when (and indexed-window-p (eq reuse-envelope-p :window) projected-keys-p
+             (when (and indexed-window-p window-p projected-keys-p
                         (not (or limit source arena projected-only-p *datum-origin-capture*)))
                (multiple-value-bind (entries complete-p)
                    (collect-ordered-window-rows input order memory-limit #'consume)
@@ -1330,5 +1331,6 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
              (when top-n
                (setf (query-sort-run-buffer-items buffer)
                      (map 'list retain (select-top-n-collector-heap top-n))))
-             (finish-query-sort-run-buffer buffer arena top-n publish (and reuse-envelope-p :envelope)))
+             (finish-query-sort-run-buffer buffer arena top-n publish (and reuse-envelope-p :envelope)
+                                           (eq reuse-envelope-p :borrow-window)))
         (close-query-sort-run-buffer buffer)))))

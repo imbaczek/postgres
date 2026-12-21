@@ -702,8 +702,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   18/18 RSS pairs passing overall.
   [Bounded backward history](BENCHMARKING-joins.md#bounded-backward-window-history)
   reduced bigint and varchar lag CPU by 35% and 41%. Fresh comparisons
-  passed 14/18 CPU pairs and 18/18 RSS pairs. Nullable lead remains
-  above target at 3.21× median CPU.
+  passed 14/18 CPU pairs and 18/18 RSS pairs. Nullable lead measured
+  3.21× median CPU in that run.
+  [Streaming forward targets](BENCHMARKING-joins.md#streaming-forward-window-targets)
+  reduced nullable LEAD CPU by 15.71% and allocation by 45.04%.
+  Its fresh median fell from 2.592× to 1.945× C. All 18 original
+  and 12 scale pairs met 3× CPU and 2× RSS growth. Keep the
+  row-dependent default and final sort controls on replay.
   [Bounded extrema queues](BENCHMARKING-joins.md#bounded-queues-for-moving-extrema)
   brought the 5,000-row single partition from 7.06×/7.09× to
   1.50×/1.67× at 64 KiB. [Flat partition replay](BENCHMARKING-joins.md#flat-partition-replay)

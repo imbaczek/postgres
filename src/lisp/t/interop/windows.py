@@ -20,6 +20,12 @@ SETUP = (
 )
 
 CASES = [
+    "SELECT lead(NULLIF(v,20),2,42) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT lag(v,-1,42) IGNORE NULLS OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY g,id",
+    "SELECT lead(10/(id-1)) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT lead(10/(id-CASE WHEN g=1 THEN 1 WHEN g=2 THEN 4 ELSE 6 END),1,42) "
+    "IGNORE NULLS OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY g,id",
+    "SELECT lead(v,2,-id) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
     "SELECT sum(v) OVER w, min(v) OVER w, sum(v) OVER w FROM win_input "
     "WINDOW w AS (PARTITION BY g ORDER BY id DESC RANGE BETWEEN 2 FOLLOWING AND 3 FOLLOWING)",
