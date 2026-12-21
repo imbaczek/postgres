@@ -333,6 +333,62 @@
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))
 
+(rove:deftest vacuum-skips-visible-pages-only-with-a-sufficient-freeze-horizon
+    (let* ((names '(buf-nblocks buf-acquire-read-page heap-fsm-for-relation heap-vacuum-scan-page))
+           (saved (mapcar #'symbol-function names))
+           (map-page (make-page))
+           (scanned nil)
+           (skipped nil))
+      ;; One all-visible, one dirty, and one all-frozen page.
+      (setf (aref map-page +size-of-page-header+) #b110001)
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-nblocks)
+                   (lambda (node &optional fork)
+                     (declare (ignore node))
+                     (if (eq fork :visibility) 1 3))
+                   (symbol-function 'buf-acquire-read-page)
+                   (lambda (&rest ignored) (declare (ignore ignored)) map-page)
+                   (symbol-function 'heap-fsm-for-relation) (constantly t)
+                   (symbol-function 'heap-vacuum-scan-page)
+                   (lambda (node block oldest cutoff accounting fsm status &rest ignored)
+                     (declare (ignore node oldest cutoff accounting fsm ignored))
+                     (push block scanned)
+                     (values nil nil 0 0 status 0 nil 0)))
+             (loop for (horizon count-live-p expected)
+                     in '((150 nil (1)) (151 nil (1)) (149 nil (0 1))
+                          (nil nil (0 1)) (150 t (0 1)))
+                   do (setf scanned nil skipped nil)
+                      (multiple-value-bind (retained reclaimed pages frozen visible)
+                          (heap-vacuum-relation-locked
+                           6203 nil 200 150 :relfrozenxid horizon :count-live-p count-live-p
+                           :survey-range-function
+                           (lambda (start end status source)
+                             (when (zerop start)
+                               (setf skipped (list end status source)))))
+                        (rove:ok (equal expected (reverse scanned)))
+                        (rove:ok (equal skipped
+                                        (unless (member 0 expected)
+                                          (list 1 +vm-all-visible-bit+ nil))))
+                        (rove:ok (= 0 retained reclaimed))
+                        (rove:ok (= pages 3))
+                        (rove:ok (= frozen 1))
+                        (rove:ok (= visible 2))))
+             ;; All three visible, none frozen. The fourth slot is outside the heap.
+             (setf (aref map-page +size-of-page-header+) #b010101
+                   skipped nil scanned nil)
+             (multiple-value-bind (retained reclaimed pages frozen visible)
+                 (heap-vacuum-relation-locked
+                  6203 nil 200 150 :relfrozenxid 150
+                  :survey-range-function
+                  (lambda (&rest args) (push args skipped)))
+               (rove:ok (null scanned))
+               (rove:ok (equal skipped (list (list 0 3 +vm-all-visible-bit+ nil))))
+               (rove:ok (= 0 retained reclaimed frozen))
+               (rove:ok (= 3 pages visible))))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names saved))))
+
 (rove:deftest vacuum-refreshes-known-clear-boundary-after-batch-callback
     (let* ((names '(buf-nblocks visibilitymap-status visibilitymap-range-all-frozen-p
                     heap-fsm-for-relation heap-vacuum-scan-page heap-vacuum-finish-batch))

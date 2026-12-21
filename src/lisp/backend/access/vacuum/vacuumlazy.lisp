@@ -672,15 +672,38 @@ Return NIL for fully covered relations or short scans that skip the shortcut."
     (let ((covered (* (buf-nblocks relfilenode :visibility) +vm-heap-blocks-per-page+)))
       (when (< covered nblocks) covered))))
 
+(defun vacuum-skippable-range-status (node start end skip-mask)
+  "Return a uniform VM status for a skippable batch, or NIL for per-page checks.
+After the packed frozen check fails, the visible-only pass borrows each
+map page once. Reject mixed states to preserve exact frozen counts and
+recovery survey status."
+  (cond
+    ((visibilitymap-range-all-frozen-p node start end)
+     (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
+    ((logtest +vm-all-visible-bit+ skip-mask)
+     (map-visibilitymap-range
+      node start end
+      (lambda (block status)
+        (declare (ignore block))
+        (unless (= status +vm-all-visible-bit+)
+          (return-from vacuum-skippable-range-status nil))))
+     +vm-all-visible-bit+)))
+
 (defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
-                                    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p)
+                                    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p relfrozenxid)
   "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
-sampled visibility bits, and a read-only source valid during the call, or NIL for a frozen range."
+sampled visibility bits, and a read-only source valid during the call, or NIL for a skipped range."
   (call-with-heap-vacuum-workspace
    relfilenode
    (lambda ()
      (let* ((fsm (heap-fsm-for-relation relfilenode))
             (unindexed-fsm (unless index-relfilenodes fsm))
+            ;; An all-visible page needs no pruning. Skip it only when the
+            ;; catalog already rules out every XMIN below the freeze cutoff.
+            (skip-mask (if (and relfrozenxid (<= freeze-cutoff relfrozenxid)
+                                (not count-live-p))
+                           (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)
+                           +vm-all-frozen-bit+))
             (nblocks (buf-nblocks relfilenode))
             ;; The scan visits each block once under the relation maintenance
             ;; lock. Row writers only clear bits, and any map page created
@@ -730,21 +753,22 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                                                 (>= block first-known-clear-block)))
                          (end (when (and (zerop pages-in-batch)
                                          (null after-page-function))
-                                (min nblocks (+ block +vacuum-max-pages-per-batch+)))))
+                                (min nblocks (+ block +vacuum-max-pages-per-batch+))))
+                         (batch-status (when (and end (not vm-known-clear-p))
+                                         (vacuum-skippable-range-status relfilenode block end skip-mask))))
                     (cond
-                      ((and end (not vm-known-clear-p)
-                            (visibilitymap-range-all-frozen-p relfilenode block end))
+                      (batch-status
                        (when survey-range-function
-                         (funcall survey-range-function block end
-                                  (logior +vm-all-visible-bit+ +vm-all-frozen-bit+) nil))
+                         (funcall survey-range-function block end batch-status nil))
                        (let ((pages (- end block)))
                          (incf all-visible-pages pages)
-                         (incf all-frozen-pages pages)
+                         (when (logtest +vm-all-frozen-bit+ batch-status)
+                           (incf all-frozen-pages pages))
                          (setf pages-in-batch pages
                                block (1- end))))
                       (t
                        (let ((status (if vm-known-clear-p 0 (visibilitymap-status relfilenode block))))
-                         (if (logtest +vm-all-frozen-bit+ status)
+                         (if (logtest skip-mask status)
                              (when survey-range-function
                                (funcall survey-range-function block (1+ block) status nil))
                              (multiple-value-bind

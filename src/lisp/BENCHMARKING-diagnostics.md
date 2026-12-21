@@ -855,6 +855,71 @@ composite range control pairs passed 3×. All 123 RSS growth pairs
 passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
 for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
 
+## P03 skipping visible pages
+
+PostgreSQL's `vacuumlazy.c` distinguishes normal scans from aggressive
+scans that must inspect every unfrozen page. pg-lisp publishes the
+requested cutoff directly. [Lazy vacuum](backend/access/vacuum/vacuumlazy.lisp)
+can therefore skip an all-visible page when the existing relation
+horizon covers that cutoff and the caller needs no live count.
+Advancing the horizon still scans unfrozen pages. Uniform batches
+report their actual visibility bits to the recovery survey. Mixed
+batches check pages individually, keeping frozen counts separate.
+
+The per-page prototype won 54/54 repeat comparisons but still cost
+3.43× C for varchar. Deletion CPU rose 7.45%. The second run started
+at 261,000 KiB for the candidate. Across both runs 8/216 growth pairs missed 3×.
+Its range run passed 127/135 CPU pairs at 3×. See
+`../pg-ha-artifacts/pg-vmskip.pcvfds` for both runs.
+
+The batch version used separate recovery and benchmark builds. Against
+`fbf09adcec8`, repeat CPU fell 88.51% and wall time fell 71.84%.
+Each of three fresh server sets ran six alternating rounds of the
+[four vacuum phases](#p03-insert-triggered-vacuum). All row counts
+matched. The table shows median paired changes and CPU ratios.
+
+| Phase | CPU wins | CPU change | Allocation change | CPU / C before → after | CPU ≤3× before → after |
+|---|---:|---:|---:|---:|---:|
+| Loaded | 20/54 | +2.68% | +0.01% | 0.521 → 0.554 | 54 → 54 |
+| Repeat int4 | 18/18 | −87.46% | −14.98% | 7.678 → 1.063 | 0 → 18 |
+| Repeat int8 | 18/18 | −86.93% | −14.97% | 8.255 → 0.981 | 0 → 17 |
+| Repeat varchar | 18/18 | −92.84% | −38.61% | 14.411 → 1.060 | 0 → 18 |
+| Delete 10% first | 27/54 | −0.98% | 0.00% | 5.648 → 5.371 | 0 → 0 |
+| Forced freeze | 22/54 | +3.55% | 0.00% | 3.612 → 3.972 | 20 → 16 |
+
+Across 216 comparisons, CPU passes rose from 74 to 123 at 3× and
+56 to 108 at 2×. Total CPU fell from 1,691 to 1,644 ms including
+98 → 112 ms of GC. All growth pairs passed 2×. Maximum absolute
+peak / growth in KiB was 317,912 / 158,084 before, 313,680 / 154,344
+after and 144,384 / 130,124 for C.
+
+An earlier long run lost its connection during a delete as concurrent
+compilation exhausted the temporary workspace. Its separate partial
+records include 47/47 repeat wins (−88.68% CPU), −2.14% deletion
+CPU and +3.05% forced freeze CPU. The completed comparison above
+uses only the three intact blocks.
+
+To check the freeze slowdown, run forced freeze directly after loading
+with the opposite starting order. CPU fell 1.75% (30/54 wins) with
+35 → 33 passes at 3× and 25 → 27 at 2×. This leaves the post-delete
+slowdown open. All 54 growth pairs passed 2×. Peak / growth in KiB was
+272,764 / 113,060 before, 272,428 / 112,456 after and 144,184 / 129,728
+for C. The initial report expected four phases. The corrected report
+checks 54 records per block for the single phase using the original logs.
+
+Strict compilation, 2,588 Rove tests, 1,178 legacy checks, portal
+snapshots, autovacuum recovery, restart, promotion, mandatory freeze,
+shutdown and concurrent writer tests passed. The separate 2,000-row
+deletion smoke test passed 1/5 CPU pairs at 3× and 5/5 growth pairs
+at 2×. External text remained slowest at 9.03× CPU.
+
+The million-row range matrix passed 45/45 CPU medians and 134/135
+pairs at 3×, 43/45 and 123/135 at 2×. Bounded LIMIT 100 at 10 basis
+points reached 6.35× once. All growth pairs passed 2×. Peak / growth
+was 267,292 / 107,404 KiB for Lisp and 99,876 / 85,544 for C.
+The archive is `../pg-ha-artifacts/pg-vmbatch.kUgpmh`. These are
+supplemental diagnostics. Suite v1 is unchanged.
+
 ## P03 insert-triggered vacuum
 
 On `0ed1c7b8c02`, tracing Linux task CPU during repeated broad bounded

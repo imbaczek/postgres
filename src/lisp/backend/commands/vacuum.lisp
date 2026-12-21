@@ -94,7 +94,7 @@ requested relations and an ownership callback, published atomically with gates."
 
 (defun vacuum-heap-with-counter-feedback
     (node indexes oldest-xmin cutoff after-page-function after-batch-function
-     &optional count-live-p)
+     &key count-live-p relfrozenxid)
   "Vacuum NODE and reconcile maintenance counters, preserving survey progress on interruption."
   (let* ((entry (sb-thread:with-mutex (*maintenance-counters-lock*)
                   (or (gethash node *maintenance-counters*)
@@ -115,7 +115,7 @@ requested relations and an ownership callback, published atomically with gates."
                 (let ((floor (maintenance-recovery-xid-floor)))
                   (lambda (start end status source-page)
                     (when (and (<= start survey-next) (< survey-next end))
-                      ;; Multi-page callbacks are proved all-frozen by the heap scan.
+                      ;; The heap scan proves every page of a skipped range visible.
                       (let ((dead (if (logtest +vm-all-visible-bit+ status)
                                       0
                                       (heap-page-dead-tuple-estimate source-page floor))))
@@ -123,7 +123,7 @@ requested relations and an ownership callback, published atomically with gates."
                           (incf recovered-dead dead)
                           (setf survey-next end)))))))
               :after-page-function after-page-function :after-batch-function after-batch-function
-              :count-live-p count-live-p
+              :count-live-p count-live-p :relfrozenxid relfrozenxid
               :accounting-xmin (when (> accounting-xmin oldest-xmin) accounting-xmin))
            (declare (ignore reclaimed))
            (sb-thread:with-mutex (*maintenance-counters-lock*)
@@ -172,7 +172,7 @@ requested relations and an ownership callback, published atomically with gates."
            (flet ((scan ()
                     (vacuum-heap-with-counter-feedback
                      node index-relfilenodes oldest-xmin freeze-cutoff
-                     after-page-function after-batch-function)))
+                     after-page-function after-batch-function :relfrozenxid old-relfrozenxid)))
              (if index-relfilenodes
                  (call-with-wal-deferred-heap-pages node #'scan)
                  (scan)))
@@ -261,7 +261,7 @@ to the TOAST pass independently of the main relation."
                  (lambda ()
                    (vacuum-heap-with-counter-feedback
                     heap-node (list index-node) oldest-xmin cutoff
-                    after-page-function after-batch-function t)))
+                    after-page-function after-batch-function :count-live-p t)))
               (with-write-catalog-locks
                 (verify-ownership)
                 (let* ((previous-xid (pg-toast-relfrozenxid toast))

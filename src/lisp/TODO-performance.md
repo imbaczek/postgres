@@ -367,9 +367,10 @@ The timed scan still came close to the limit at 2.998× worst.
   and growth. The million-row matrix passed 45/45 CPU medians and
   134/135 pairs at 3×. [Insert-triggered vacuum](BENCHMARKING-diagnostics.md#p03-insert-triggered-vacuum)
   accounted for most CPU in a reproduced broad LIMIT spike. Reusing
-  committed inserter checks saved 63.67% CPU on fresh loads. Investigate
-  skipping unchanged visible pages on repeat vacuum (10.67× C) while
-  preserving freeze horizons, dead tuple accounting and recovery.
+  committed inserter checks saved 63.67% CPU on fresh loads.
+  [Skipping visible pages](BENCHMARKING-diagnostics.md#p03-skipping-visible-pages)
+  brought repeat vacuum from 9.31× to 1.03× C. Investigate the 10%
+  deletion pass (5.37×) and subsequent forced freeze (3.97×).
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
