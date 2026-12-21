@@ -39,6 +39,42 @@ with median CPU up 0.51% and elapsed up 0.40%. Discarded. Archive
 `../pg-ha-artifacts/pg-name-cache.dvLnIs` contains both runs,
 the probe and the nine P01 concurrent controls.
 
+### Scaling the server with fixed clients
+
+On `9500fa7d07f`, hold the four clients on CPUs 14, 16, 18 and 4.
+Use the four-client reference above with six rounds. Within each
+round, rotate the server affinity among CPU 6, CPUs 6 and 8, and
+CPUs 6, 8, 10 and 12. Reverse the rotation after three rounds.
+Apply the mask to every Lisp server thread and each C session
+backend. Keep the same sessions and prepared plans throughout each
+type. Check every response and verify the plans after all rounds.
+These 180 supplemental pairs are separate from Suite v1.
+
+| Server cores | Median CPU µs/read Lisp / C | Median paired CPU / C | CPU ≤3× | CPU ≤2× | Median voluntary switches per batch Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| 1 | 11.670 / 5.841 | 1.994 | 60/60 | 31/60 | 443 / 376 |
+| 2 | 18.586 / 6.594 | 2.897 | 34/60 | 3/60 | 971.5 / 376 |
+| 4 | 32.181 / 7.232 | 4.501 | 0/60 | 0/60 | 2,276 / 376 |
+
+Pair by type, outcome and round. Going from one to four cores raised
+Lisp CPU in 60/60 comparisons, with a median increase of 189.2%.
+Elapsed time rose 2.5% for Lisp and fell 15.4% for C. Voluntary
+switch counts include socket waits and the Lisp counter collection
+calls. They cannot identify a contended mutex. Median allocation
+ranged from 1,898 to 1,905 bytes per read.
+GC took 0.31% of four-core CPU. Peak RSS reached 199,164 / 48,736
+KiB and growth reached 39,088 / 34,244 KiB for Lisp / C. Shared
+process lifetimes prevent attributing peaks to a particular mask.
+
+In a separate four-core probe, finish query execution and return
+the admission credit under one mutex acquisition. Both modes used
+the same release wrapper in disposable, read-only sessions. Alternate
+original, probe, probe, original three times per type and outcome.
+The probe won 36/60 comparisons with median CPU down 0.78%, elapsed
+up 0.61% and allocation up 0.15%. Discarded before testing reload
+or shutdown. Local archive `../pg-ha-artifacts/pg-affinity.dMVtm1`
+contains both drivers, raw measurements and analysis.
+
 ## P08 prepared reader validation
 
 On `8bc22dab6f8`, profile the [four-core workload](#p08-concurrent-prepared-reads)
