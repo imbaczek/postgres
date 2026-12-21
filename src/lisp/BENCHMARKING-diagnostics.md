@@ -1507,6 +1507,47 @@ builds, `python3 aggregate.py guarded*.jsonl` for the final switch
 and `python3 aggregate.py vary*.jsonl` for varying strides.
 `verify*.jsonl` covers the earlier prototype. Suite v1 is unchanged.
 
+### Cost of rebuilding pages after index cleanup
+
+At `e8530ea5525`, run five repetitions per bulk and holdout case on
+one Lisp server per group. Use the existing deletion diagnostic and
+measure the following VACUUM. Subtract nested process CPU counters
+inside locked heap vacuum. Each column gives the median percentage of
+that locked interval, including GC and instrumentation. The first pass
+measures the cost of building the slot reuse proposal separately from
+publishing it. A second run splits out encoding, record append excluding
+sealing, and page record reading and validation across the interval.
+The latter includes collecting page locations when requested.
+
+| Case | Reuse proposal | All page append work | Encoding (second run) | Record append (second run) | Validation (second run) |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 6.8 | 25.9 | 13.5 | 10.7 | 13.1 |
+| Bulk int8 | 6.0 | 23.5 | 11.1 | 9.6 | 19.6 |
+| Heap varchar | 0 | 30.2 | 13.5 | 12.6 | 4.4 |
+| Shuffled int4 | 8.1 | 22.8 | 11.9 | 9.7 | 4.0 |
+| Shuffled int8 | 7.1 | 23.0 | 12.0 | 10.2 | 4.0 |
+| Indexed varchar | 3.7 | 38.1 | 22.8 | 12.6 | 4.3 |
+
+Validation included GC in three of five bulk int4 and all five bulk
+int8 runs. Avoid attributing that CPU to the validation algorithm.
+Even eliminating the whole proposal would leave most cleanup work
+intact. Preserve [index cleanup before slot reuse](../backend/access/heap/vacuumlazy.c#L2767).
+
+A disposable single-worker prototype retained the previous scan's
+retired page and record buffers across scans with the same watermark.
+Alternate parent, prototype, prototype, parent six times per case with
+fresh data. VACUUM won 42/72 pairs, with median paired CPU down 2.14%,
+wall time down 2.73% and allocation down 27.41%. Indexed varchar CPU
+fell 11.72%, but heap varchar rose 0.11% and recorded GC in six samples
+versus one. Combined DELETE and VACUUM CPU fell only 1.56%. Discarded
+the prototype. Shared server peak / growth above ready reached
+371,668 / 210,996 KiB for bulk and 332,320 / 172,016 KiB for holdout.
+These runs have no C denominator and leave Suite v1 unchanged.
+
+Local archive `../pg-ha-artifacts/pg-reap-proof.9dqjmX` contains the
+drivers, trial and raw samples. Run `python3 report.py meter*.jsonl`,
+`python3 report.py deep*.jsonl` and `python3 aggregate.py verify*.jsonl`.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze
