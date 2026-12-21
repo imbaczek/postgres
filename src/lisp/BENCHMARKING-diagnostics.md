@@ -1187,6 +1187,36 @@ images. Bulk int4 wrote 3,965,712 additional bytes, compared with
 The discarded patch, drivers and observations are in
 `../pg-ha-artifacts/pg-prune-compact.gibHs8`. Suite v1 is unchanged.
 
+### First vacuum after single-row inserts
+
+At `3c1c4d57d46`, instrument the first manual VACUUM in the single and
+adjacent groups on CPUs 10 and 12. The 5,000 varchar rows occupied
+103 pages, versus 23 for each integer case. Within VACUUM-TABLE,
+heap page scans took a median 50.8% of elapsed ticks for varchar,
+including 16.1% of VACUUM-TABLE ticks for publication. The shares were
+38.2% and 7.8% for int4, 35.2% and 8.9% for shuffled int8.
+Finish-batch took 23.0% on varchar. These shares include timing
+overhead and exclude work outside VACUUM-TABLE.
+
+Test checking for committed inserts directly on the borrowed page
+before copying it. Keep the compare-and-publish check for visibility
+map changes and fall back to the full scan on any uncertain tuple.
+Run [all four groups](#p03-vacuum-cleanup-reference) in separate Lisp
+servers on CPUs 6, 10, 14 and 12 for bulk, holdout, single and adjacent
+respectively. Alternate default, prototype, prototype, default three
+times per case. Check counts after each phase and final frozen coverage.
+
+| Load | First vacuum CPU wins | Paired median CPU | Elapsed | Allocation | Peak / growth KiB |
+|---|---:|---:|---:|---:|---:|
+| Single-row and adjacent | 11/18 | −2.90% | +0.77% | −0.01% | 180,100 / 15,848 |
+| Bulk and holdout | 28/36 | −7.07% | −5.25% | 0.00% | 342,152 / 177,868 |
+
+The single-row varchar target won 3/6 with CPU down 1.29%. Bulk heap
+varchar deletion cleanup lost 4/6 with CPU up 8.48%. Discard the extra
+scan. These same-server measurements leave the paired C and Suite v1
+results unchanged. The patch, profiles and records are in
+`../pg-ha-artifacts/pg-first-vacuum.W2Cs0N`.
+
 ### Compact replay during indexed cleanup
 
 At `f8c8955b4f9`, compare the default with two ways to publish the
