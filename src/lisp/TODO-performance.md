@@ -1192,6 +1192,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   fresh servers. Warm alternating batches showed about 1% with the
   client sharing the server CPU and 13.21% with a separate client CPU.
   Keep both placements as controls when isolating the responsible path.
+  [Paired duplicate servers](BENCHMARKING-portals.md#serial-reads-with-duplicate-servers)
+  narrowed the historical differences to +2.79% and +0.15%. Switching
+  only the packed equality cursor changed CPU +1.56% and +2.37%.
+  The original size remains unexplained. At `fd00180976f`, all 32
+  medians and 127/128 batches met 3× CPU. All eight RSS growth checks
+  met 2×. Revisit only if a sustained regression returns.
 - [x] [Reduce filtered arrays directly](BENCHMARKING-storage.md#scalar-reductions-over-array-predicates)
   for P08 counts and shared integer aggregates. Counts passed 9/9 CPU
   pairs at 3× and 8/9 at 2×. Overlap aggregates used 76–86% less CPU

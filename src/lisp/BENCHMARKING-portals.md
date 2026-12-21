@@ -29,6 +29,83 @@ The [original comparison](BENCHMARKING.md#p08-serial-prepared-reads-across-revis
 ran without hooks. The instrumented records and checks are archived
 at `../pg-ha-artifacts/pg-p08-path.yWA6IY`.
 
+### Serial reads with duplicate servers
+
+The [historical comparison](BENCHMARKING.md#p08-serial-prepared-reads-across-revisions)
+spans ten commits. Compare `9e7930012ba` (A), `c8c099787e5` (B) and
+`fd00180976f` (H) using two independent Lisp servers per revision and
+one C backend per key type. All seven run on CPU 6. Reuse the four
+warm cases above, with 50,000 keys and 3,000 serial prepared requests
+per batch. Check rows, completion tags and prepared index use. Rotate
+the measurement order and reverse it within each client placement.
+
+Each placement has 32 matched batches across four key types, hits
+and misses and four repetitions. Compare the sum of the two server
+CPU samples per revision within a batch, then take the median paired
+change. Each individual Lisp process also has its own ratio against
+the shared C measurement. These are supplemental checks.
+
+| Client CPU | B vs A CPU | B slower | H vs B CPU | H faster | H vs B allocation | Median absolute difference between H servers |
+|---|---:|---:|---:|---:|---:|---:|
+| 6 | +2.79% | 22/32 | −12.56% | 31/32 | −14.99% | 6.58% |
+| 10 | +0.15% | 17/32 | −13.87% | 31/32 | −14.85% | 6.60% |
+
+The earlier +13.21% between A and B on separate cores did not recur.
+Key type still mattered. With clients on CPU 6 and 10 respectively,
+int8 changed −6.43% and −3.00%, UUID +2.79% and −0.65%, varchar
++5.13% and +2.99%, and multibyte varchar +7.26% and +4.53%.
+Two instances of B differed by more than 10% in 13/32 and 9/32
+comparisons. The data do not identify a single cause of the historical
+slowdown. H beat A in 61/64 comparisons across placements.
+
+| Client CPU | Revision | CPU pairs ≤3× | CPU pairs ≤2× | Median CPU / C | Worst CPU / C |
+|---|---|---:|---:|---:|---:|
+| 6 | A | 64/64 | 39/64 | 1.960 | 2.477 |
+| 6 | B | 63/64 | 37/64 | 1.964 | 3.772 |
+| 6 | H | 63/64 | 60/64 | 1.751 | 3.040 |
+| 10 | A | 64/64 | 27/64 | 2.045 | 2.615 |
+| 10 | B | 64/64 | 28/64 | 2.054 | 2.627 |
+| 10 | H | 64/64 | 55/64 | 1.787 | 2.251 |
+
+On H, 32/32 per-server key, outcome and placement medians met 3×,
+30/32 met 2×. The one UUID miss batch above 3× recorded zero GC
+milliseconds. Each server's footprint includes setup and both placements.
+Use the final observed VmHWM from the separate observer in `rss.jsonl`
+minus that process's ready RSS. The raw `contrast.jsonl` field called
+`peak` sampled current RSS. All eight H growth comparisons passed 2×,
+worst 1.161×. Maximum absolute peaks for H / C were 200,388 / 49,440
+KiB and growth was 40,340 / 34,740 KiB.
+
+#### Isolating packed equality cursors
+
+The B-tree change at `14534f73b11` is the only change to that file
+between A and B. On one B server per key type, alternate its five
+changed cursor functions with the earlier bodies recompiled in that
+server. Switch between batches on the same connection. In an untimed
+check of 100 int8 hits and 100 misses per implementation, each batch
+recorded 100 leaf loads and 100 calls to the expected TID or span visitor.
+The packed path appended a span only on hits. The first call-count
+probe stacked two wrappers. Restore all observed functions between
+arms to count each invocation once.
+
+| Server / client CPU | Packed slower | Median CPU change | Median absolute change | Allocation change |
+|---|---:|---:|---:|---:|
+| 12 / 12 | 21/32 | +1.56% | 4.45% | +0.01% |
+| 12 / 16 | 21/32 | +2.37% | 3.88% | +0.04% |
+
+CPU 16 also ran the lightweight RSS observer for the separate
+revision comparison. These unique keys exercise singleton lookups
+and misses. They cannot establish the cost for duplicate postings.
+The switch did not reproduce the earlier +13.62% on fresh servers.
+Keep the packed cursor and retain the original
+qualification results.
+
+The [point read driver](t/varchar-point-read.py) supplied the queries
+and checks. The archived drivers, raw observations and validation scripts
+are in `../pg-ha-artifacts/pg-serial-contrast.Bd8VRn`. Run
+`python3 -B detail.py` and `python3 -B confirm.py` there to verify the
+pairing, source revisions, placement order and reported ratios.
+
 ## Index metapage probes
 
 PostgreSQL's [_bt_getroot](../backend/access/nbtree/nbtpage.c) caches
