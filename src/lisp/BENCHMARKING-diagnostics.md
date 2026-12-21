@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 multiple aggregate input columns
+
+Following PostgreSQL's `ExecBuildAggTrans`, bind direct arguments before
+scanning. The unfiltered scalar reducer now reuses a fixed-width prefix
+through the last requested column. Each transition reads its own slot,
+including repeated and reordered inputs. COUNT(*) advances on every row.
+NULL-bearing and physically shorter tuples use the general decoder through
+the same boundary. Variable-width prefixes retain the ordinary executor.
+
+Archive `pg-multi-agg.ZAuZQy` compares separate parent and revised servers
+around C. Each row below has 16 matched batches of 16 queries on 8,192
+rows. The integer holdout combines int2, int4 and int8 with staggered
+NULLs and trailing text. CPU/C medians and paired deltas are independent.
+
+| Query | Median CPU/C before → after | Paired CPU | Allocation | Within 3× |
+|---|---|---|---|---|
+| Float4 and float8 sums, COUNT(*) | 5.44 → 4.20 | −25.03% | −48.70% | 0 → 0 |
+| Int2 and int4 sums, COUNT(*) | 7.60 → 3.57 | −54.05% | −96.50% | 0 → 5 |
+| Reordered extrema and counts | 6.81 → 2.62 | −57.65% | −95.58% | 0 → 10 |
+| Three column counts | 7.42 → 2.76 | −63.07% | −96.25% | 0 → 10 |
+
+Floating sums improved CPU in 15/16 batches and elapsed time by 20.67%
+at the median. The profile now places 56.8% of allocation samples in
+float8 reads and 36.3% in addition. The integer holdout improved all 48
+batches, cutting median elapsed time by 51.62%. Passes rose from zero
+to 25 at 3× and one at 2×. All 48 RSS growth pairs passed 2× for
+both builds. Maximum growth was 4,520/1,148/4,100 KiB (parent/revised/C)
+and absolute peaks were 165,624/161,448/18,568 KiB.
+
+The five existing paired groups moved from 149 to 151/188 at 3× CPU
+and 29 to 26 at 2×. Both builds passed 188/188 at 2× RSS growth.
+The 48 varying-scale controls slowed 7.76% across separate processes,
+while the 24-pair set changed −0.22%. Alternating the reducer functions
+within one server gave −0.82% overall and 48/48 at 3× in both arms.
+SUM still took 6.83% more CPU with 18.48 ms of GC versus zero, while
+AVG took 4.38% less. Timed integer controls kept all six warm plans.
+Empty scans, NULLs, repeated inputs, scan counters and three overflow
+queries agreed with C.
+
+Independent P01–P05 controls passed 82/83 CPU medians and 237/249
+pairs at 3× (118 at 2×). The int4 projection join missed all three pairs
+with a median of 3.47×. Its separate paired check passed 12/12 for both
+builds, moving from 2.38× to 2.27×. All 249 RSS growth pairs passed
+2×. Peak growth was 11,940/17,152 KiB with absolute peaks of
+172,196/31,536 KiB (Lisp/C). Suite v1 remains unchanged.
+
 ## P02 direct heap float loads
 
 PostgreSQL's `DatumGetFloat8` reinterprets the stored bits. On x86-64

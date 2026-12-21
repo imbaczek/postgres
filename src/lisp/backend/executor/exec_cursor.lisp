@@ -3554,21 +3554,23 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
        (not (getf descriptor :aggregate-sort))
        (not (getf descriptor :aggregate-filter))))
 
-(defun grouped-aggregate-slots (groups descriptors)
-  "Bind source positions for plain grouped transitions. COUNT(*) has a
+(defun plain-aggregate-slots (groups descriptors)
+  "Bind source positions for group keys and plain transitions.
+Return the required prefix width as a second value. COUNT(*) has a
 NULL placeholder in the transition row and reads no input column."
-  (when (and groups (not *datum-origin-capture*))
+  (unless *datum-origin-capture*
     (let ((slots (make-array (+ (length groups) (length descriptors)) :initial-element nil))
-          (i 0))
+          (width 0) (i 0))
       (flet ((include-column (expr)
                (unless (and (eq (first expr) :col) (integerp (second expr)) (plusp (second expr)))
-                 (return-from grouped-aggregate-slots nil))
-               (setf (svref slots i) (1- (second expr)))
+                 (return-from plain-aggregate-slots nil))
+               (setf (svref slots i) (1- (second expr))
+                     width (max width (second expr)))
                (incf i)))
         (mapc #'include-column groups)
-        (dolist (descriptor descriptors slots)
+        (dolist (descriptor descriptors (values slots width))
           (unless (plain-scalar-aggregate-p descriptor)
-            (return-from grouped-aggregate-slots nil))
+            (return-from plain-aggregate-slots nil))
           (if (and (eq (getf descriptor :kind) :count) (null (getf descriptor :input)))
               (incf i)
               (include-column (getf descriptor :input))))))))
@@ -3576,9 +3578,8 @@ NULL placeholder in the transition row and reads no input column."
 (defun grouped-scan-prefix-layout (columns groups descriptors)
   "Find a fixed prefix covering direct group keys and plain aggregate inputs.
 The aggregate copies these values into its own row before advancing the scan."
-  (let* ((slots (grouped-aggregate-slots groups descriptors))
-         (width (when slots (1+ (loop for slot across slots when slot maximize slot)))))
-    (when (and width (< width (length columns)) (notany #'pg-column-dropped-p columns))
+  (multiple-value-bind (slots width) (plain-aggregate-slots groups descriptors)
+    (when (and slots (< width (length columns)) (notany #'pg-column-dropped-p columns))
       (make-fixed-heap-row-layout (subseq columns 0 width)))))
 
 (defun make-sorted-aggregate-input (child relations groups descriptors)
@@ -3762,15 +3763,19 @@ Return a second value indicating whether evaluation needs row context."
                     when reader do (setf (svref scratch slot) (funcall reader row))))
             needs-context)))
 
-(declaim (inline step-shared-column-states))
+(declaim (inline step-scan-aggregate-states))
 
-(defun step-shared-column-states (states kinds value)
-  "Apply one shared column to every transition in descriptor order.
-COUNT(*) ignores VALUE and counts even when the column is NULL."
+(defun step-scan-aggregate-states (states kinds input &optional slots)
+  "Use the shared scalar or read each transition's slot from a borrowed row.
+COUNT(*) ignores its argument, even when every projected value is NULL."
   (declare (type simple-vector states kinds))
   (dotimes (index (length kinds))
-    (advance-scalar-aggregate states index (svref states index)
-                              value (svref kinds index))))
+    (let ((value (if slots
+                     (let ((slot (svref slots index)))
+                       (if slot (svref input slot) +null+))
+                     input)))
+      (advance-scalar-aggregate states index (svref states index)
+                                value (svref kinds index)))))
 
 (defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p)
   "Consume the current row directly before pulling the next one.
@@ -3793,7 +3798,7 @@ polling heap scan can own the interrupt check."
                           (unless present (return))
                           (let ((general-input-p (or *datum-origin-capture* toast *statement-statistics-store*)))
                             (if (and slot (not general-input-p))
-                                (step-shared-column-states states kinds (aref row slot))
+                                (step-scan-aggregate-states states kinds (aref row slot))
                                 (progn
                                   (cond
                                     (general-input-p
@@ -3855,7 +3860,7 @@ including when finalization or input evaluation fails."
          ;; Evaluated rows already begin with their grouping keys. Keep the
          ;; metadata-bearing sort only when datum origins must survive spill.
          (projected-p (and group-keys (not *datum-origin-capture*)))
-         (slots (grouped-aggregate-slots group-keys descriptors))
+         (slots (and group-keys (plain-aggregate-slots group-keys descriptors)))
          (keys (loop for key in group-keys for position from 1
                      collect (annotate-expression-collation
                               (list (if projected-p :sort-output :col) position :type (expr-type key) :typmod (expr-typmod key))
@@ -5352,7 +5357,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                   (incf matches (integer-join-frequency probe counts key)))
                 matches))))))))
 
-(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata)
+(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata slots)
   "Apply scalar transitions in physical tuple order. Timed scans
 include page acquisition, skipped tuples and EOF, excluding each transition."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
@@ -5370,7 +5375,7 @@ include page acquisition, skipped tuples and EOF, excluding each transition."
                      (record-plan-pull-time metadata (shiftf started nil) first-p)
                      (setf first-p nil))
                    (when states
-                     (step-shared-column-states states kinds value))
+                     (step-scan-aggregate-states states kinds value slots))
                    (when measure-p (setf started (funcall *statement-observation-clock*))))
                  accepted))
              (reduce-page (page my-xid cache)
@@ -5393,6 +5398,30 @@ include page acquisition, skipped tuples and EOF, excluding each transition."
                (if descriptors (aggregate-transition-results states descriptors) count)))
         (close-aggregate-transition-states states)))))
 
+(defun make-fixed-aggregate-reader (columns descriptors)
+  "Bind arguments from multiple columns once, as in ExecBuildAggTrans.
+Borrow one fixed prefix until the transitions finish. NULL-bearing and older
+tuples use the ordinary decoder through the same last required column."
+  (multiple-value-bind (slots width) (plain-aggregate-slots nil descriptors)
+    (when (and slots (<= width (length columns))
+               (some (lambda (slot) (and slot (< slot (1- width)))) slots)
+               (loop for slot across slots for descriptor in descriptors
+                     always (or (not slot)
+                                (eq (expr-type (getf descriptor :input))
+                                    (pg-column-type (aref columns slot))))))
+      (let ((layout (make-fixed-heap-row-layout (subseq columns 0 width))))
+        (when layout
+          (let* ((row (make-array (length columns)))
+                 (read-prefix (make-scan-slot-reader columns row nil nil layout)))
+            (values
+             (lambda (page start limit infomask)
+               (when (funcall read-prefix page start limit infomask)
+                 (values row t)))
+             (lambda (page start limit)
+               (deform-heap-tuple page columns :start start :limit limit
+                 :metadata :none :destination row :decode-through (1- width)))
+             slots)))))))
+
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
   "Consume an admitted sequential scan directly. With no descriptors the
 caller accepts a single COUNT(*) marker, including through identity views."
@@ -5411,20 +5440,22 @@ caller accepts a single COUNT(*) marker, including through identity views."
              (table (getf relation :table))
              (columns (and table (pg-class-columns table)))
              (snapshot *current-snapshot*))
-        (when (and table (or (null descriptors)
-                             (and slot (< -1 slot (length columns))
-                                  (eq (expr-type column) (pg-column-type (aref columns slot)))))
+        (when (and table
                    (not (getf relation :row-source)) (not (getf relation :virtual-p))
                    (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
-          (multiple-value-bind (reader fallback)
-              (make-aggregate-value-reader table slot (and filtered (second child)) snapshot)
+          (multiple-value-bind (reader fallback slots)
+              (cond ((or (null descriptors)
+                         (and slot (< -1 slot (length columns))
+                              (eq (expr-type column) (pg-column-type (aref columns slot)))))
+                     (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
+                    ((not filtered) (make-fixed-aggregate-reader columns descriptors)))
             (when reader
               (make-sql-iterator
                (lambda ()
                  (when reader
                    ;; A suspended portal need not retain the last deformed row.
                    (values (reduce-scalar-heap table snapshot (shiftf reader nil)
-                                               (shiftf fallback nil) descriptors metadata) t)))))))))))
+                                               (shiftf fallback nil) descriptors metadata slots) t)))))))))))
 
 (defun sort-merge-keys (keys uuid-p)
   "Verify monotonicity on the full input before skipping the general sort.

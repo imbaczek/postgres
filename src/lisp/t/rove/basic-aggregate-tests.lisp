@@ -1580,6 +1580,39 @@
 (rove:deftest grouped-transition-keys-ignore-trailing-inputs
     (unit-check-property 'materialized-groups-match-expression-comparison))
 
+(cl-spec:defproperty fixed-aggregate-inputs-match-heap-row
+    ((mask (range integer 0 7)) (n (range integer -32768 32767)))
+  (:about make-fixed-aggregate-reader)
+  (:trials (:normal 64))
+  (let* ((columns (vector (make-pg-column :type :int2)
+                          (make-pg-column :type :float8 :missing-value 9.5d0)
+                          (make-pg-column :type :text)))
+         (inputs '((:kind :sum :input (:col 2 :type :float8))
+                   (:kind :count)
+                   (:kind :min :input (:col 1 :type :int2))))
+         (row (vector (if (logbitp 0 mask) +null+ n)
+                      (if (logbitp 1 mask) +null+ (+ 0.25d0 n)) "tail"))
+         (width (if (logbitp 2 mask) 1 3))
+         (tuple (form-heap-tuple (subseq row 0 width) (subseq columns 0 width) 1 0 0 0 1))
+         (decoded (deform-heap-tuple tuple columns)))
+    (multiple-value-bind (reader fallback slots) (make-fixed-aggregate-reader columns inputs)
+      (multiple-value-bind (values handled)
+          (funcall reader tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))
+        (unless handled (setf values (funcall fallback tuple 0 (length tuple))))
+        (and (eq handled (zerop mask))
+             (equalp slots #(1 nil 0))
+             (equalp (subseq values 0 2) (subseq decoded 0 2)))))))
+
+(rove:deftest fixed-aggregate-input-admission
+    (unit-check-property 'fixed-aggregate-inputs-match-heap-row)
+  (let ((columns (vector (make-pg-column :type :int2) (make-pg-column :type :float8)))
+        (first '(:kind :min :input (:col 1 :type :int2))))
+    (dolist (other '((:kind :max :input (:col 2 :type :float4))
+                     (:kind :max :input (:col 3 :type :float8))
+                     (:kind :max :input (:col 2 :type :float8) :aggregate-filter (:const t))
+                     (:kind :max :input (:const 2 :type :int2))))
+      (rove:ng (make-fixed-aggregate-reader columns (list first other))))))
+
 (rove:deftest instrumented-integer-aggregates-preserve-scan-pulls
     (call-with-page-publication-test
      (lambda ()
@@ -1664,6 +1697,22 @@
                           (close-sql-iterator iterator))))
                     (rove:ok (equalp *statement-resource-usage* (plan-node-metadata-resources metadata)))
                     (rove:ok (zerop (plan-node-metadata-actual-total-time-ticks metadata)))))
+                (let* ((descriptors '((:kind :sum :type :int8 :input (:col 2 :type :int4))
+                                      (:kind :count :type :int8)
+                                      (:kind :count-expr :type :int8 :input (:col 1 :type :int2))
+                                      (:kind :min :type :int4 :input (:col 2 :type :int4))))
+                       (metadata (make-plan-node-metadata))
+                       (before ticks))
+                  (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                  (let ((iterator (make-scalar-heap-reduction scan relations descriptors)))
+                    (unwind-protect
+                         (progn
+                           (rove:ok (equalp #(19 4 2 -2) (sql-iterator-next iterator)))
+                           (rove:ng (nth-value 1 (sql-iterator-next iterator)))
+                           (rove:ok (= 10 (- ticks before)))
+                           (rove:ok (= 4 (plan-node-metadata-actual-row-count metadata)))
+                           (rove:ok (= 1 (plan-node-metadata-actual-loops metadata))))
+                      (close-sql-iterator iterator))))
                 (dolist (slot '(2 1))
                   (let* ((descriptors
                            (list '(:kind :count :type :int8)
