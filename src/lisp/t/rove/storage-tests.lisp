@@ -233,6 +233,68 @@
 (rove:deftest heap-batch-keeps-tuple-bytes-and-slot-order
     (unit-check-property 'heap-append-matches-individual-inserts))
 
+(cl-spec:defproperty rewrite-page-layout-matches-individual-inserts
+    ((seed (range integer 0 65535)) (count (range integer 0 100)))
+  (:about call-with-heap-rewrite-writer)
+  (:trials (:normal 24))
+  (call-with-queued-clog-test
+   (lambda ()
+     (let* ((*heap-fsms* (make-hash-table :test #'eql))
+            (node 7311)
+            (width (+ +size-of-heap-tuple-header+ (mod seed 768)))
+            (block 0)
+            (expected (page-init))
+            (pages nil))
+       (call-with-heap-rewrite-writer
+        node 44
+        (lambda (emit)
+          (dotimes (i count)
+            (let ((bytes (make-array width
+                                     :element-type '(unsigned-byte 8) :initial-element i)))
+              (unless (heap-page-add-tuple expected bytes block nil)
+                (push expected pages)
+                (incf block)
+                (setf expected (page-init))
+                (heap-page-add-tuple expected bytes block nil))
+              (funcall emit bytes)
+              (fill bytes 0)))))
+       (when (plusp count) (push expected pages))
+       (and (= (buf-nblocks node) (length pages))
+            (loop for want in (nreverse pages) for index from 0
+                  for actual = (buf-read node index)
+                  for entry = (gethash index (heap-fsm-pages (heap-fsm-for-relation node)))
+                  always (and (= (page-free-space want) (if entry (heap-fsm-page-capacity entry) 0))
+                              (= (page-upper want) (page-upper actual))
+                              (= (page-lower want) (page-lower actual))
+                              (equalp (subseq want +size-of-page-header+)
+                                      (subseq actual +size-of-page-header+)))))))))
+
+(rove:deftest rewrite-pages-preserve-layout-and-tuple-ownership
+    (unit-check-property 'rewrite-page-layout-matches-individual-inserts))
+
+(rove:deftest rewrite-revisits-free-space-without-rejournaling-old-slots
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*heap-fsms* (make-hash-table :test #'eql))
+              (node 7311)
+              (small (make-array 2000 :element-type '(unsigned-byte 8) :initial-element 7))
+              (large (make-array 6200 :element-type '(unsigned-byte 8) :initial-element 9)))
+         (setf (backend-savepoints *backend*) (list (make-backend-savepoint)))
+         (call-with-heap-rewrite-writer
+          node 44
+          (lambda (emit)
+            (funcall emit small)
+            (funcall emit large)
+            (funcall emit small)))
+         (rove:ok (= (buf-nblocks node) 2))
+         (rove:ok (equal (backend-heap-undo-log *backend*)
+                         '((:insert 7311 0 2 44) (:insert 7311 1 1 44) (:insert 7311 0 1 44))))
+         (let* ((page (buf-read node 0))
+                (offset (page-get-lp page 2)))
+           (rove:ok (= (page-lp-count page) 2))
+           (rove:ok (= (page-u32 page (+ offset +heap-tuple-ctid-block-off+)) 0))
+           (rove:ok (= (page-u16 page (+ offset +heap-tuple-ctid-offnum-off+)) 2)))))))
+
 (rove:deftest rewrite-batch-maintenance-and-savepoint-accounting
     (call-with-queued-clog-test
      (lambda ()
@@ -242,9 +304,10 @@
               (xid 44)
               (tuple (form-heap-tuple #() #() xid 0 0 0 0)))
          (setf (backend-savepoints *backend*) (list (make-backend-savepoint)))
-         (with-write-lock
-           (heapam-insert-formed-tuples node (list tuple tuple) xid
-                                        :return-tids-p nil :maintenance-p nil))
+         (call-with-heap-rewrite-writer node xid
+                                        (lambda (emit)
+                                          (funcall emit tuple)
+                                          (funcall emit tuple)))
          (rove:ok (null (maintenance-statement-write-entry node nil))
                   "replacement rows do not inflate foreground insert counts")
          (rove:ok (equal (backend-heap-undo-log *backend*)

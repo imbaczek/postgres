@@ -2224,7 +2224,7 @@ def verify_column_type_rewrite_failure(server, connection, fault, sqlstate):
                             (prog1 (apply insert args)
                               (setf wrote-row t)))"""
     action = exhaust_scratch if fault == "scratch" else cancel
-    writer = "btree-build-private-level" if fault == "index_cancel" else "heapam-insert-formed-tuples"
+    writer = "btree-build-private-level" if fault == "index_cancel" else "publish-heap-insert-page"
     server.control(f"""
         (defparameter pg::*test-rewrite-writer* (fdefinition 'pg::{writer}))
         (defparameter pg::*test-original-scratch* (fdefinition 'pg::wal-dirty-ensure-spool))

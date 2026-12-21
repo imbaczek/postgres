@@ -315,6 +315,78 @@ and 164,224 / 4,956 for Lisp. Suite v1 was unchanged.
 Profiles, comparison scripts, raw samples and test logs are in
 `../pg-ha-artifacts/pg-view-scan.abq0LH`.
 
+## P09 private replacement pages
+
+On `43567c75b26`, the [rewrite trace](#p09-after-local-reader-admission)
+again showed collections after the executor returned for shuffled
+integer and text keys. Copying 36,000 rows allocated 4.19–5.03 MB.
+The executor flushed after 256 tuples or at least 64 KiB, so a
+partially filled page could be published, read back and published
+again. PostgreSQL's [ATRewriteTable](../backend/commands/tablecmds.c)
+keeps bulk insertion state across rows.
+
+The [heap writer](backend/access/heap/heapam.lisp) now owns a
+replacement page until the next tuple needs another page. Each tuple
+is copied before the caller reuses its buffer. On overflow, search
+the free space map if an earlier page might fit this row. Only the
+new slots enter savepoint undo. Publication still covers both heap
+and visibility map. The same trace measured 2.34–3.19 MB for copying.
+
+The first prototype always extended the heap on overflow. Widening
+an integer key to bigint on 80 alternating 1,920 and 6,168 byte
+PLAIN payloads took 80 pages versus 50 before. The revised writer
+matched the parent at 50 pages, at 107 for 1,000 mixed-width rows
+and at 23 for 700 rows including external text. Each check read back
+every key and payload. The page test also checks the slot numbers,
+tuple identifiers and savepoint records after returning to block zero.
+
+Alternate candidate, parent, parent, candidate four times on CPU 8
+in one process per case. Each batch averages eight timed ALTERs,
+with BEGIN and ROLLBACK outside the timer. Verify a final committed
+rewrite. Across 24 comparisons the writer won 24, with paired CPU
+down 10.74% and allocation down 20.63%, including GC.
+
+| Rewrite | Median batch CPU ms per ALTER, before → after | Paired CPU | Paired allocation |
+|---|---:|---:|---:|
+| Ordered int4 → int8 | 19.43 → 17.49 | −11.10% | −20.52% |
+| Shuffled int4 → int8 | 23.61 → 21.20 | −7.16% | −20.60% |
+| Text → int4 | 26.32 → 23.80 | −9.29% | −22.08% |
+
+For the [fresh-server comparison](#p09-after-local-reader-admission),
+alternate build order for six rounds on CPU 6, with a separate C
+reference for each arm. Include commit. All 18 comparisons improved
+(median −7.98% CPU and −8.08% elapsed). Both builds passed 18/18
+at 3× CPU and 2× RSS growth. CPU pairs at 2× rose from 6 to 12.
+
+| Rewrite | Median CPU ms before → after | Paired CPU | Median CPU / C before → after | Worst new CPU / C |
+|---|---:|---:|---:|---:|
+| Ordered int4 → int8 | 21.24 → 19.56 | −7.98% | 1.484 → 1.325 | 1.363 |
+| Shuffled int4 → int8 | 34.23 → 24.17 | −29.18% | 2.324 → 1.608 | 1.637 |
+| Text → int4 | 34.48 → 32.40 | −5.16% | 2.237 → 2.100 | 2.209 |
+
+Maximum absolute Lisp / C RSS in KiB was 176,520 / 30,432 before
+and 172,488 / 30,680 after. Maximum growth was 16,876 / 15,916
+and 12,844 / 16,052. Median text growth increased from 11,536
+to 12,206 KiB. Four more instrumented rounds per case showed
+13.05% lower median paired ALTER allocation. Shuffled ALTER incurred
+GC in four parent runs and zero candidate runs. Text still collected
+in all four on both builds. A separate single candidate stage trace
+also caught GC on shuffled keys, so collection can still overlap ALTER.
+
+With CREATE and population included, 11/12 CPU comparisons improved
+(median −2.42% CPU, −4.01% elapsed, −3.51% allocation). Text alone
+changed −0.40% CPU. Maximum Lisp RSS went from 177,844 to 173,200 KiB
+and growth from 17,816 to 13,552 KiB. Collecting immediately before
+ALTER in a separate diagnostic left no GC inside the timer and
+showed 9.54% lower CPU across 12 pairs. This changes memory residency
+and excludes the collection itself.
+
+All three cases passed immediate restart after checkpoint and ALTER,
+including type, aggregate, plan and lookup checks. The combined runs
+checked every ordered key and payload. The local archive
+`../pg-ha-artifacts/pg-rewrite-stage.v3f6yE/checked` contains the
+final drivers, results and logs. These are supplemental comparisons.
+
 ## P09 heap batch append
 
 On `d6533e6c5b1`, PAGE-ADD-ITEM accounted for 10–14% of inclusive

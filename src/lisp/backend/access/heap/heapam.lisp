@@ -1173,10 +1173,69 @@ The caller handles any fragmentation through ordinary page insertion."
     (setf (page-lower page) lower (page-upper page) upper)
     (values tuples first slot)))
 
-(defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell (maintenance-p t))
+(defun call-with-heap-rewrite-writer (node xid function)
+  "Pass FUNCTION a tuple sink for an empty, exclusively owned replacement heap.
+Ordinary insertion publishes even partially filled pages at batch boundaries.
+Keep the active page private until the next tuple needs another page.
+Only then look for room left by larger rows on earlier pages.
+Copy the supplied tuple before returning so the caller can reuse its bytes."
+  (declare (dynamic-extent function)
+           (inline maxalign page-set-u32 page-set-lp write-heap-successor))
+  (unless (zerop (buf-nblocks node))
+    (error "Expected an empty replacement heap for relation ~d" node))
+  (let ((fsm (heap-fsm-for-relation node))
+        (page (page-init))
+        (block 0)
+        (next-block 1)
+        (prior-slots 0)
+        (largest-gap 0)
+        (slot 0)
+        (lower +size-of-page-header+)
+        (upper +blcksz+))
+    (declare (type fixnum block slot lower upper next-block prior-slots largest-gap)
+             (type (simple-array (unsigned-byte 8) (*)) page))
+    (labels ((publish ()
+               (setf (page-lower page) lower (page-upper page) upper)
+               (with-write-lock
+                 (let ((offsets (when (heap-savepoint-recording-p)
+                                  (loop for i from slot above prior-slots collect i))))
+                   (publish-heap-insert-page node block page offsets xid nil (- slot prior-slots))
+                   (heap-fsm-record-page fsm block (- upper lower))
+                   (setf largest-gap (max largest-gap (- upper lower))))))
+             (next-page (needed)
+               (publish)
+               (let ((earlier (when (<= needed largest-gap)
+                                (heap-fsm-take-page fsm needed))))
+                 (if earlier
+                     ;; All existing pages belong to this writer. No slot has been deleted.
+                     (progn
+                       (setf block earlier page (buf-read node block)
+                             lower (page-lower page) upper (page-upper page)
+                             prior-slots (page-lp-count page) slot prior-slots)
+                       (when (< (- upper lower) needed)
+                         (error "Stale space estimate for replacement heap ~d block ~d" node block)))
+                     (progn
+                       (setf block next-block page (page-init) slot 0 prior-slots 0
+                             lower +size-of-page-header+ upper +blcksz+)
+                       (incf next-block)))))
+             (append-tuple (bytes)
+               (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
+               (let ((needed (heap-insert-space bytes)))
+                 (when (> needed (- upper lower))
+                   (when (> needed (- +blcksz+ +size-of-page-header+))
+                     (ereport "54000" "row is too large for a heap page"))
+                   (next-page needed)))
+               (incf slot)
+               (incf lower +size-of-item-id+)
+               (setf upper (copy-normal-page-item bytes page slot 0 (length bytes) upper))
+               (write-heap-successor page upper block slot)))
+      (declare (dynamic-extent #'append-tuple))
+      (funcall function #'append-tuple)
+      (when (plusp slot) (publish)))))
+
+(defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell)
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
 When RETURN-TIDS-P is false, report whether any tuples were supplied.
-Replacement heaps pass NIL for MAINTENANCE-P because copied rows are not new inserts.
 The caller holds the write lock. Each page remains private until its heap and
 visibility-map changes publish together. As in C heap_multi_insert, the page
 copy and publication are shared across rows, while each row gets a stable TID.
@@ -1213,7 +1272,7 @@ reuse a private workspace across batches, allocated only when compaction runs."
                                      (heap-page-insert-capacity page reuse-start-slot)
                                      (page-free-space page))))
                    (when (plusp inserted-count)
-                     (publish-heap-insert-page relfilenode block page offsets xmin maintenance-p inserted-count))
+                     (publish-heap-insert-page relfilenode block page offsets xmin t inserted-count))
                    (heap-fsm-record-page fsm block capacity)))))
         (loop while tuples
               for required = (heap-insert-space (first tuples))

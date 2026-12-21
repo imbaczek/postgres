@@ -413,9 +413,8 @@
                   (mapcar #'index-build-routine-bindings indexes)))))))
 
 (defun copy-column-type-rewrite-rows (source target attnum expression)
-  "Convert visible rows in scan order and batch writes to the private heap.
-Only formed tuples survive the scan callback. TOAST writes and constraint
-checks still happen for each row before evaluating the next expression."
+  "Convert visible rows in scan order into a fresh private heap.
+Complete constraints and TOAST writes before evaluating the next row."
   (let* ((columns (pg-class-columns target))
          (width (length columns))
          (convert (bind-row-assignment expression))
@@ -431,43 +430,26 @@ checks still happen for each row before evaluating the next expression."
          (cid (backend-command-id *backend*))
          (write-row (make-heap-batch-writer columns xid cid layout))
          (protection (statement-protection-snapshot))
-         (pending nil)
-         (workspace (make-array 256 :initial-element nil))
-         (batch-bytes 0)
-         (compaction-scratch (list nil))
-         (count 0))
+         (bytes nil))
     (note-backend-command-id-used)
-    (flet ((flush-batch ()
-             (when pending
-               (with-write-lock
-                 (heapam-insert-formed-tuples (pg-class-relfilenode target)
-                                              (nreverse pending) xid
-                                              :return-tids-p nil :maintenance-p nil
-                                              :compaction-scratch-cell compaction-scratch))
-               (setf pending nil count 0 batch-bytes 0))))
-      (heapam-scan
-       (pg-class-relfilenode source) (pg-class-columns source) *current-snapshot*
-       (lambda (values)
-         (check-for-interrupts)
-         (when materialize-p (materialize-select-row source values protection nil))
-         (setf (aref values (1- attnum)) (funcall convert values))
-         (check-not-null values columns)
-         (check-table-constraints target values)
-         (when varlena-p
-           (with-btree-relation-locks (toast-locks)
-             (with-write-lock
-               (setf values (toast-externalize-tuple-unlocked toast values columns xid cid)))))
-         (let ((bytes (funcall write-row values (aref workspace count))))
-           (when (> (heap-insert-space bytes)
-                    (- +blcksz+ +size-of-page-header+))
-             (ereport "54000" "row is too large for a heap page"))
-           (setf (aref workspace count) bytes)
-           (incf batch-bytes (length bytes))
-           (push bytes pending))
-         (when (or (= (incf count) (length workspace)) (>= batch-bytes 65536))
-           (flush-batch)))
-       :row-buffer (make-array width))
-      (flush-batch))))
+    (call-with-heap-rewrite-writer
+     (pg-class-relfilenode target) xid
+     (lambda (append-tuple)
+       (heapam-scan
+        (pg-class-relfilenode source) (pg-class-columns source) *current-snapshot*
+        (lambda (values)
+          (check-for-interrupts)
+          (when materialize-p (materialize-select-row source values protection nil))
+          (setf (aref values (1- attnum)) (funcall convert values))
+          (check-not-null values columns)
+          (check-table-constraints target values)
+          (when varlena-p
+            (with-btree-relation-locks (toast-locks)
+              (with-write-lock
+                (setf values (toast-externalize-tuple-unlocked toast values columns xid cid)))))
+          (setf bytes (funcall write-row values bytes))
+          (funcall append-tuple bytes))
+        :row-buffer (make-array width))))))
 
 (defun exec-stage-column-type-rewrite (stream ast)
   "Drain users of the old storage and publish the replacement via catalog WAL."

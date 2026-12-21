@@ -31,6 +31,11 @@ Both incurred GC during ALTER. Including setup, all 12 comparisons
 used less CPU and median allocation fell by 13.7–13.8 MB per case.
 Keep tracking both timing boundaries and peak growth.
 
+The [P09 private replacement writer](BENCHMARKING-storage.md#p09-private-replacement-pages)
+won 18/18 fresh ALTER CPU comparisons. Shuffled int4 to int8
+fell from 2.324× to 1.608× C. Text to int4 still collected during
+ALTER and reached 2.100×. All 18 growth comparisons met 2×.
+
 The [shared clean read qualification](BENCHMARKING.md#suite-v1-after-shared-clean-reads)
 at `0d5a4e44347` passed 167/167 CPU medians, 165/167 complete phases,
 1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, CPU passed
