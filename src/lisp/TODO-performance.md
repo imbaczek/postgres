@@ -473,6 +473,9 @@ The timed scan still came close to the limit at 2.998× worst.
   found 96/96 deletion misses. Page append took 22–40% of elapsed ticks,
   flush 1–2%. Retaining exact-size buffers saved no allocation when
   deletion density varied. Keep this holdout for record storage changes.
+  [Variable-length buffer reuse](BENCHMARKING-diagnostics.md#varying-the-size-of-maintenance-records)
+  cut varying-density cleanup allocation 23.70% but lost 24/36 CPU
+  comparisons in the instrumented toggle. Skip further pool tuning.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

@@ -1032,6 +1032,71 @@ Local archive `../pg-ha-artifacts/pg-cleanup-cost.V0tIyh` contains raw
 records, validation reports, timing and allocation traces and the three
 pool experiments.
 
+### Varying the size of maintenance records
+
+At `240401c8993`, test whether the same 4 MiB pool can serve different
+deletion densities. The prototype retained retired records between
+vacuum scans. For one resident maintenance record, it could borrow
+a larger vector and append just the used prefix, as C tracks the length
+of registered data separately in [XLogRecordAssemble](../backend/access/transam/xloginsert.c).
+The spool validated the prefix and storage charged the entire vector.
+
+An early build returned the used length in the wrong position and
+failed portal snapshots. After correction, borrowing any larger vector
+changed the deferred retention boundary in a unit test. Limiting all
+loans to the same power-of-two size class passed that test but raised
+bulk heap varchar cleanup CPU by 32.61%. GC occurred in 15/18 candidate
+samples, with 47–59 ms of GC CPU in samples 5, 11 and 17. The last build
+restricted the size class only when storage could retain deferred pages.
+Bulk heap varchar cleanup then won 17/18 CPU pairs (−20.81% CPU,
+−64.32% allocation) with no measured cleanup GC.
+
+Run the [four groups](#p03-vacuum-cleanup-reference) with original,
+C and candidate servers, reversing measurement order after each sample.
+Run the two varying-density groups separately on CPUs 12 and 14,
+six samples per case with the deletion strides above. Keep the
+non-cleanup phases in both totals. CPU and allocation changes are
+paired medians. CPU multiples are medians of individual ratios to C.
+
+| Group | CPU wins | CPU change | Allocation change | Median CPU / C | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|
+| Fixed cleanup | 62/96 | −8.12% | −25.02% | 5.245 → 4.851 | 3 → 3 | 2 → 0 |
+| Other fixed phases | 159/300 | −1.77% | +0.01% | 0.778 → 0.761 | 290 → 288 | 281 → 281 |
+| Fixed total | 221/396 | −3.41% | −0.06% | 1.018 → 1.037 | 293 → 291 | 283 → 281 |
+| Varying cleanup | 19/36 | −1.45% | −23.70% | 5.406 → 5.092 | 1 → 1 | 0 → 0 |
+| Other varying phases | 46/108 | +3.27% | +0.01% | 0.579 → 0.643 | 108 → 108 | 108 → 108 |
+| Varying total | 65/144 | +1.95% | −0.06% | 0.842 → 0.950 | 109 → 109 | 108 → 108 |
+
+Both builds passed 27/38 fixed CPU medians and 18/24 varying medians
+at 3×. All growth pairs passed 2×. Peak RSS for original / candidate / C
+in KiB was 295,360 / 296,200 / 144,664 at fixed density and
+292,820 / 339,232 / 144,364 at varying density. Maximum growth was
+135,612 / 136,172 / 130,228 and 132,804 / 179,236 / 130,196 respectively.
+The varying-density candidate had already reached the peak before
+the timed heap varchar cleanup at stride seven. That sample's current
+RSS went from 152,020 to 156,404 KiB during cleanup.
+
+In a separate instrumented comparison on one Lisp server per group,
+alternate the combined retention and prefix policy off/on/on/off three
+times per case with matching deletion strides in each pair. The setting
+persists through freeze and the next setup. This allows carryover
+between samples. Cleanup won 12/36 CPU pairs, with CPU up 8.53% and
+allocation down 24.07%. Excluding measured GC still gave +3.51% CPU.
+Discarded the prototype. The reduced allocation did not yield consistent
+CPU improvement across layouts. Leave maintenance buffer sizing alone.
+
+Strict compilation, 2,603 Rove tests and 1,178 legacy checks passed
+on the final prototype. An immediate stop after using larger vectors
+on heap varchar and indexed int4 recovered the expected counts, sums,
+hits and misses. Physical replay, WAL crash recovery, shutdown, concurrent
+index DDL and portal lifecycle including reload passed. The
+additional autovacuum sweep stopped at the test workspace free-space
+guard. The first six-way benchmark launch exhausted its temporary
+workspace. Only completed runs with at most two benchmark groups
+at once contribute above. Archive `../pg-ha-artifacts/pg-cleanup-span.YdgRRS`
+holds all trials, including the incomplete launch in `partial/` and
+the last build in `resident/`. Suite v1 is unchanged.
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
