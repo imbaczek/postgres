@@ -6,17 +6,13 @@
 ;; one-based diagnostics by SYNTAX-ERROR.  Their quoted flag prevents quoted
 ;; identifiers from matching keywords; numeric token values preserve spelling.
 
-;; TOKENS is the scanner's list, terminated by an :EOF token.  POS is a
-;; zero-based cursor into that list.  Parser routines normally leave it at
+;; TOKENS is the scanner's vector, terminated by an :EOF token.  POS is a
+;; zero-based cursor into that vector.  Parser routines normally leave it at
 ;; the next unconsumed token; advancing beyond :EOF makes PCUR return NIL,
 ;; which PKIND, PVAL, and SYNTAX-ERROR do not accept.
 (defstruct (sql-parser (:constructor make-sql-parser
-                           (&key tokens source source-fields (pos 0)
-                            &aux (token-vector (coerce tokens 'simple-vector)))))
-  ;; Statement text collection walks token spans through the list. Parser
-  ;; lookahead and backtracking use indexed access without rescanning it.
-  tokens
-  (token-vector #() :type simple-vector :read-only t)
+                           (&key tokens source source-fields (pos 0))))
+  (tokens #() :type simple-vector :read-only t)
   (pos 0)
   source
   ;; Optional collector for literal nodes in short simple-query messages.
@@ -31,9 +27,10 @@
   "Preserve unary plus when parsing type modifier expressions.")
 
 (defun pcur (p &optional (ahead 0))
-  "Return the current token or look ahead AHEAD tokens. Return NIL past the end."
+  "Return the current token or look ahead AHEAD tokens. Return NIL past EOF.
+A borrowed vector has only NIL slots after the EOF token."
   (declare (type sql-parser p))
-  (let ((tokens (sql-parser-token-vector p))
+  (let ((tokens (sql-parser-tokens p))
         (position (+ (sql-parser-pos p) ahead)))
     (when (< position (length tokens))
       (svref tokens position))))
@@ -148,11 +145,11 @@
 (defvar *statement-structural-tokens* nil
   "When collecting representative SQL, holds tokens whose values are part of SQL syntax.")
 
-(defun normalized-statement-text (tokens count structural-tokens)
+(defun normalized-statement-text (tokens count structural-tokens &optional (start 0))
   "Render bounded representative SQL from scanner tokens, with literal values removed."
   (let ((parameter 0)
         (length-bound 0))
-    (loop for token in tokens repeat count
+    (loop for i from start below (+ start count) for token = (svref tokens i)
           for kind = (token-kind token)
           for value = (token-value token)
           do (when (eq kind :parameter) (setf parameter (max parameter value)))
@@ -170,7 +167,7 @@
                  (format stream "~d" index))))
       (declare (inline write-parameter))
       (with-output-to-string (stream)
-        (loop for token in tokens repeat count for position from 0
+        (loop for i from start below (+ start count) for token = (svref tokens i) for position from 0
               for kind = (token-kind token)
               for value = (token-value token)
               do (unless (zerop position) (write-char #\Space stream))
@@ -212,31 +209,30 @@
              (*statement-structural-tokens* (when collect-statement-text-p '(nil)))
              (statement (parse-statement p return-query-p)))
         (when (eq (getf statement :type) :create-view)
-          (let ((from (token-pos (nth (getf statement :view-query-start) tokens)))
-                (through (token-pos (nth (sql-parser-pos p) tokens))))
+          (let ((from (token-pos (svref tokens (getf statement :view-query-start))))
+                (through (token-pos (svref tokens (sql-parser-pos p)))))
             (remf statement :view-query-start)
             (setf (getf statement :source)
                   (string-right-trim '(#\Space #\Tab #\Newline #\Return)
                                      (subseq sql from through)))))
         (when (and collect-statement-text-p
                    (member (getf statement :type) '(:select :insert :update :delete :merge)))
-          (let ((statement-tokens (nthcdr start tokens))
-                (count (- (sql-parser-pos p) start))
+          (let ((count (- (sql-parser-pos p) start))
                 (structural-tokens *statement-structural-tokens*))
             (setf (getf statement :normalized-statement-text)
                   ;; Keep scanner tokens only for short simple-query messages.
                   (if (and (eq collect-statement-text-p :defer) (<= (length sql) 4096))
-                      (lambda () (normalized-statement-text statement-tokens count structural-tokens))
-                      (normalized-statement-text statement-tokens count structural-tokens)))))
+                      (lambda () (normalized-statement-text tokens count structural-tokens start))
+                      (normalized-statement-text tokens count structural-tokens start)))))
         (when collect-activity-text-p
-          (let ((following (nthcdr (sql-parser-pos p) tokens)))
+          (let ((following (sql-parser-pos p)))
             (when (or stmts
-                      (loop for token in following
+                      (loop for i from following below (length tokens) for token = (svref tokens i)
                             while (and (eq (token-kind token) :punct)
                                        (string= (token-value token) ";"))
                             finally (return (and token (not (eq (token-kind token) :eof))))))
-              (let* ((from (token-pos (nth start tokens)))
-                     (through (min (+ from 1024) (token-pos (first following)))))
+              (let* ((from (token-pos (svref tokens start)))
+                     (through (min (+ from 1024) (token-pos (svref tokens following)))))
                 (let ((text (string-right-trim '(#\Space #\Tab #\Newline #\Return)
                                                (subseq sql from through))))
                   (setf (getf statement :activity-statement-text) text)
@@ -300,11 +296,25 @@ this message and leave integer type selection to normal analysis."
                          (t node))))
           (restore tree))))))
 
+(defvar *simple-query-token-buffer* nil
+  "One cleared scanner vector per frontend, bounded to 64 KiB of slots on 64-bit hosts.")
+
+(defun parse-uncached-simple-message (sql)
+  "Borrow token storage only for untracked messages outside syntax reuse.
+Detach it before scanning so nested parses and errors cannot reuse live data."
+  (multiple-value-bind (tokens used)
+      (tokenize sql (shiftf *simple-query-token-buffer* nil))
+    (prog1 (parse-statements sql :tokens tokens :collect-activity-text-p t)
+      (when (<= 128 (length tokens) 8192)
+        (setf *simple-query-token-buffer* (fill tokens nil :end used))))))
+
 (defun parse-simple-message (sql)
   "Use bounded syntax reuse only for ordinary, short, untracked SQL.
 Exclude strings, parameters, casts and nested syntax with their own
 source text or type resolution. A miss always uses the normal grammar."
-  (let* ((cache (and (<= (length sql) 256) *simple-query-parses*))
+  (when (and *simple-query-parses* (> (length sql) 256))
+    (return-from parse-simple-message (parse-uncached-simple-message sql)))
+  (let* ((cache *simple-query-parses*)
          (slot (and cache (mod (length sql) (length cache))))
          (old (and cache (svref cache slot))))
     (or (and old (match-query-syntax sql old))
@@ -790,8 +800,8 @@ source text or type resolution. A miss always uses the normal grammar."
            ;; PERFORM is analyzed as SELECT; preserve the corresponding
            ;; representative SQL for the nested plan.
            (let ((text (normalized-statement-text
-                        (nthcdr start (sql-parser-tokens p)) (- (sql-parser-pos p) start)
-                        *statement-structural-tokens*)))
+                        (sql-parser-tokens p) (- (sql-parser-pos p) start)
+                        *statement-structural-tokens* start)))
              (when text
                (setf (getf query :normalized-statement-text) (concatenate 'string "select " text)))))
          (list :type :perform :query query)))
@@ -1463,8 +1473,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
                        (using nil))
                   (when (and *statement-structural-tokens* (not call-order-p)
                              (eq (first expr) :const) (integerp (second expr)))
-                    (loop for token in (nthcdr start (sql-parser-tokens p))
-                          repeat (- (sql-parser-pos p) start)
+                    (loop for i from start below (sql-parser-pos p) for token = (svref (sql-parser-tokens p) i)
                           when (eq (token-kind token) :integer)
                             do (push token *statement-structural-tokens*)))
                   (cond ((match-kw p "desc") (setf desc t))
@@ -1942,13 +1951,13 @@ A cast or subscript can bind more tightly than a leading sign."
 
 (defun routine-reference-type-name (p start type)
   "Render an admitted TypeName as PostgreSQL does in missing routine notices."
-  (let* ((tokens (nthcdr start (sql-parser-tokens p)))
-         (name (token-value (first tokens)))
-         (qualified-p (and (second tokens) (equal (token-value (second tokens)) ".")))
+  (let* ((tokens (sql-parser-tokens p))
+         (name (token-value (svref tokens start)))
+         (qualified-p (equal (token-value (svref tokens (1+ start))) "."))
          (element-type (sql-array-element-type type)))
     (with-output-to-string (stream)
       (cond
-        ((and (not qualified-p) (not (token-quoted-p (first tokens)))
+        ((and (not qualified-p) (not (token-quoted-p (svref tokens start)))
               (member name '("int" "integer" "smallint" "bigint" "boolean"
                              "real" "float" "double" "numeric" "decimal"
                              "time" "timestamp" "interval" "bit" "varchar" "json"
@@ -1957,9 +1966,9 @@ A cast or subscript can bind more tightly than a leading sign."
          (format stream "pg_catalog.~a" (sql-type-catalog-name (or element-type type))))
         (t
          (write-string name stream)
-         (loop for (dot component) on (rest tokens) by #'cddr
-               while (and dot component (equal (token-value dot) "."))
-               do (format stream ".~a" (token-value component)))))
+         (loop for i from (1+ start) below (sql-parser-pos p) by 2
+               while (equal (token-value (svref tokens i)) ".")
+               do (format stream ".~a" (token-value (svref tokens (1+ i)))))))
       (when element-type (write-string "[]" stream)))))
 
 (defun parse-routine-parameters (p &key reference-p drop-p notice-type-names-p)
@@ -2443,7 +2452,7 @@ A cast or subscript can bind more tightly than a leading sign."
 (defun parser-expression-sql (p start)
   "Render a consumed token span without retaining the original statement."
   (format nil "~{~a~^ ~}"
-          (loop for token in (subseq (sql-parser-tokens p) start (sql-parser-pos p))
+          (loop for i from start below (sql-parser-pos p) for token = (svref (sql-parser-tokens p) i)
                 collect (case (token-kind token)
                           (:ident (if (token-quoted-p token)
                                       (catalog-sql-quote-ident (token-value token))
@@ -2461,7 +2470,7 @@ A cast or subscript can bind more tightly than a leading sign."
   "Distinguish a column clause from COLLATE inside a nested default expression."
   (when *column-default-start*
     (let ((depth 0)
-          (tokens (sql-parser-token-vector p)))
+          (tokens (sql-parser-tokens p)))
       (loop for index from *column-default-start* below (sql-parser-pos p)
             for token = (aref tokens index)
             for value = (token-value token)
@@ -3767,8 +3776,7 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
     (multiple-value-bind (type typmod) (parse-scalar-cast-type p named-row-p)
       (setf type (parse-array-type-suffix p type))
       (when start
-        (loop for token in (nthcdr start (sql-parser-tokens p))
-              repeat (- (sql-parser-pos p) start)
+        (loop for i from start below (sql-parser-pos p) for token = (svref (sql-parser-tokens p) i)
               when (member (token-kind token) '(:integer :numeric))
                 do (push token *statement-structural-tokens*)))
       (values type typmod))))

@@ -22,8 +22,8 @@
     (let* ((tokens (tokenize "$1 + $2"))
            (*query-parameter-types* #(:int4 :text))
            (*query-parameter-values* (vector 17 "hello")))
-      (rove:ok (eq (token-kind (first tokens)) :parameter))
-      (rove:ok (= (token-value (first tokens)) 1))
+      (rove:ok (eq (token-kind (svref tokens 0)) :parameter))
+      (rove:ok (= (token-value (svref tokens 0)) 1))
       (let ((first (analyze-expr '(:parameter 1) nil))
             (second (analyze-expr '(:parameter 2) nil)))
         (rove:ok (eq (expr-type first) :int4))
@@ -721,13 +721,13 @@
 
 (rove:deftest test-quoted-token-positions-and-bit-errors
     (let ((tokens (tokenize "b'101' \"a\"\"b\" 'a''b'")))
-      (rove:ok (eq (token-kind (first tokens)) :bit-string))
-      (rove:ok (string= (token-value (first tokens)) "b101"))
-      (rove:ok (= (token-pos (first tokens)) 0))
-      (rove:ok (string= (token-value (second tokens)) "a\"b"))
-      (rove:ok (= (token-pos (second tokens)) 7))
-      (rove:ok (string= (token-value (third tokens)) "a'b"))
-      (rove:ok (= (token-pos (third tokens)) 14)))
+      (rove:ok (eq (token-kind (svref tokens 0)) :bit-string))
+      (rove:ok (string= (token-value (svref tokens 0)) "b101"))
+      (rove:ok (= (token-pos (svref tokens 0)) 0))
+      (rove:ok (string= (token-value (svref tokens 1)) "a\"b"))
+      (rove:ok (= (token-pos (svref tokens 1)) 7))
+      (rove:ok (string= (token-value (svref tokens 2)) "a'b"))
+      (rove:ok (= (token-pos (svref tokens 2)) 14)))
   (rove:ok (handler-case
                (progn (tokenize "b'101") nil)
              (error (condition) (search "unterminated quoted string" (princ-to-string condition))))))
@@ -743,21 +743,21 @@
          (opening (format nil "$~a$" tag))
          (sql (concatenate 'string "SELECT " opening body opening "; $2"))
          (tokens (tokenize sql))
-         (literal (second tokens)))
+         (literal (svref tokens 1)))
     (and (= 5 (length tokens))
          (eq :string (token-kind literal))
          (= 7 (token-pos literal))
          (string= body (token-value literal))
-         (eq :parameter (token-kind (fourth tokens)))
-         (= 2 (token-value (fourth tokens))))))
+         (eq :parameter (token-kind (svref tokens 3)))
+         (= 2 (token-value (svref tokens 3))))))
 
 (rove:deftest dollar-quoted-strings-preserve-content-and-parameters
     (unit-check-property 'dollar-quoted-token-preserves-verbatim-body))
 
 (rove:deftest dollar-quoted-delimiters-are-exact-and-errors-point-to-opening
     (let ((tokens (tokenize "SELECT $Tag$a$tag$b$Tag$, ident$tag$;")))
-      (rove:ok (string= "a$tag$b" (token-value (second tokens))))
-      (rove:ok (string= "ident$tag$" (token-value (fourth tokens)))))
+      (rove:ok (string= "a$tag$b" (token-value (svref tokens 1))))
+      (rove:ok (string= "ident$tag$" (token-value (svref tokens 3)))))
   (dolist (entry '(("SELECT $$unterminated" . 8) ("SELECT $Tag$x$tag$" . 8)
                    ("SELECT $1$x$1$" . 10) ("SELECT $a-b$x$a-b$" . 8)))
     (rove:ok

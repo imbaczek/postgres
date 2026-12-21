@@ -1143,9 +1143,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   in bounded P11 sorts. Shuffled int4 and int8 medians reached
   1.189× and 1.291× C. All 28 CPU medians and 868 RSS growth pairs
   met 2×. Eight CPU samples still exceeded 3×.
-- [ ] Reduce allocation across literal INSERT batches. [P11 GC logs](BENCHMARKING-storage.md#p11-uuid-collections)
-  place both UUID collections in bounded sample 22. Measure setup and reads
-  together across integer, UUID and varchar inputs.
+- [x] [Reuse scanner storage](BENCHMARKING-storage.md#p11-scanner-storage)
+  across literal INSERT batches. Setup plus reads allocated 14.31% less
+  in the median, with savings in all 24 pairs. Total GC CPU fell from
+  40.56 to 23.26 ms. The [UUID collections](BENCHMARKING-storage.md#p11-uuid-collections)
+  disappeared in the new trace, while varchar collected during reads.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
   [Direct INSERT walks](BENCHMARKING-writes.md#walking-insert-assignments-directly)
   saved about 1.7 MB per setup. GC traces showed collections moving

@@ -3802,11 +3802,58 @@
                       a b most-positive-fixnum (1+ most-positive-fixnum) (- b) a))
          (general (make-array (length sql) :element-type 'character :adjustable t :initial-contents sql)))
     (flet ((scan (source)
-             (loop for token in (tokenize source)
+             (loop for token across (tokenize source)
                    collect (list (token-kind token) (token-value token) (token-pos token)
                                  (token-quoted-p token)))))
       (and (simple-string-p sql) (not (simple-string-p general))
            (equal (scan sql) (scan general))))))
+
+(cl-spec:defproperty scanner-blocks-preserve-order-and-positions
+    ((count (range integer 1 540)))
+  (:about tokenize)
+  (:trials (:normal 64))
+  (let* ((sql (with-output-to-string (s)
+                (dotimes (i count) (format s "~d," (mod i 10)))))
+         (tokens (tokenize sql)))
+    (and (= (length tokens) (1+ (* 2 count)))
+         (eq :eof (token-kind (svref tokens (* 2 count))))
+         (loop for token across tokens for index from 0
+               always (and (= index (token-pos token))
+                           (or (= index (* 2 count))
+                               (equal (if (oddp index) "," (mod (ash index -1) 10))
+                                      (token-value token))))))))
+
+(rove:deftest scanner-storage-lifetime
+    (unit-check-property 'scanner-blocks-preserve-order-and-positions)
+  (dolist (size '(127 128 129 256 257))
+    (let ((tokens (tokenize (make-string (1- size) :initial-element #\;))))
+      (rove:ok (and (= size (length tokens))
+                    (eq :eof (token-kind (svref tokens (1- size))))
+                    (loop for i below (1- size) always (= i (token-pos (svref tokens i))))))))
+  (let* ((*simple-query-parses* (make-array 16 :initial-element nil))
+         (*simple-query-token-buffer* nil)
+         (sql (format nil "SELECT ~{~d~^,~}; SELECT 8::numeric(7)" (loop for i below 180 collect i)))
+         (original (parse-simple-message sql))
+         (scratch *simple-query-token-buffer*)
+         (deferred (parse-statements sql :collect-statement-text-p :defer))
+         (shorter (concatenate 'string "SELECT 'λ'" (make-string 300 :initial-element #\Space))))
+    (rove:ok (and scratch (every #'null scratch)))
+    (rove:ok (equalp (parse-simple-message shorter)
+                     (parse-statements shorter :collect-activity-text-p t)))
+    (rove:ok (and (eq scratch *simple-query-token-buffer*) (every #'null scratch)))
+    (rove:ok (equalp original (parse-statements sql :collect-activity-text-p t)))
+    (rove:ok (equal "select $1 :: numeric ( 7 )"
+                    (funcall (getf (second deferred) :normalized-statement-text))))
+    (rove:ok (rove:signals (parse-simple-message (concatenate 'string shorter " '")) 'pg-error))
+    (rove:ok (null *simple-query-token-buffer*))
+    (rove:ok (equalp original (parse-simple-message sql)))
+    (let ((larger (concatenate 'string sql "; " sql)))
+      (rove:ok (equalp (parse-simple-message larger)
+                       (parse-statements larger :collect-activity-text-p t)))
+      (rove:ok (and (> (length *simple-query-token-buffer*) (length scratch))
+                    (every #'null *simple-query-token-buffer*))))
+    (rove:ok (rove:signals (parse-simple-message (concatenate 'string shorter " +")) 'pg-error))
+    (rove:ok (null *simple-query-token-buffer*))))
 
 (rove:deftest integer-list-scanning-preserves-token-and-error-positions
     (unit-check-property 'integer-list-tokens-match-general-scanning)
@@ -3847,17 +3894,17 @@
                         (= pos (token-pos token))
                         (not (token-quoted-p token)))))))
   ;; Only the type modifier is structural, even with identical literals.
-  (let ((tokens (butlast (tokenize "select 7::numeric(7), 7"))))
+  (let ((tokens (tokenize "select 7::numeric(7), 7")))
     (rove:ok (string= "select $1 :: numeric ( 7 ) , $2"
-                      (normalized-statement-text tokens (length tokens) (list (sixth tokens)))))))
+                      (normalized-statement-text tokens (1- (length tokens)) (list (svref tokens 5)))))))
 
 (rove:deftest punctuation-follows-leading-dot-number-detection
-    (let ((tokens (butlast (tokenize "(.5,[.]) ;"))))
-      (rove:ok (equal '(:punct :numeric :punct :punct :punct :punct :punct :punct)
-                      (mapcar #'token-kind tokens)))
-      (rove:ok (equal '("(" ".5" "," "[" "." "]" ")" ";")
-                      (mapcar #'token-value tokens)))
-      (rove:ok (equal '(0 1 3 4 5 6 7 9) (mapcar #'token-pos tokens)))))
+    (let ((tokens (tokenize "(.5,[.]) ;")))
+      (rove:ok (equal '(:punct :numeric :punct :punct :punct :punct :punct :punct :eof)
+                      (map 'list #'token-kind tokens)))
+      (rove:ok (equal '("(" ".5" "," "[" "." "]" ")" ";" nil)
+                      (map 'list #'token-value tokens)))
+      (rove:ok (equal '(0 1 3 4 5 6 7 9 10) (map 'list #'token-pos tokens)))))
 
 (rove:deftest generated-numeric-literal-roundtrip
     (let ((data (cl-spec:result-data

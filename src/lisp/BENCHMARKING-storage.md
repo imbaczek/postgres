@@ -2,6 +2,64 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 scanner storage
+
+The scanner used to allocate a list cell per token. The recursive descent
+parser copied that list to a vector for lookahead and backtracking. It now
+uses the vector for source spans too. PostgreSQL's [base_yylex](../backend/parser/parser.c)
+needs only one lookahead token, while pg-lisp also revisits earlier offsets
+for grammar alternatives, representative SQL and activity text.
+
+The scanner stages 128 tokens on the stack, spills full blocks and returns
+an owned vector. Untracked simple messages outside the short syntax cache
+can borrow one cleared vector per frontend, capped at 8,192 slots. The
+parser detaches it before scanning and only returns it cleared on success.
+Deferred normalization and PL/pgSQL caches retain independently owned tokens.
+
+Compare with `40c290f35af` on CPU 6 in both startup orders. Each comparison
+includes the 12,000-row setup, one warmup and 31 rounds of every query in
+that job. The three jobs per type cover primary, ordered and shuffled
+inputs. Each engine ran its sequence uninterrupted. The driver checked
+outputs across all engines. CPU and allocation changes are paired medians.
+GC CPU is summed over both orders. These diagnostics leave Suite v1 unchanged.
+
+| Input | Setup CPU | Total CPU | Allocation | Total GC ms before / after |
+|---|---:|---:|---:|---:|
+| UUID | −5.44% | −7.82% | −12.15% | 18.06 / 0.00 |
+| int8 | +2.57% | +1.44% | −15.18% | 0 / 0 |
+| int4 | −0.65% | +0.72% | −15.50% | 0 / 0 |
+| varchar(127) | −7.92% | +3.87% | −9.86% | 22.50 / 23.26 |
+| All | −3.49% | +0.60% | −14.31% | 40.56 / 23.26 |
+
+Allocation fell in 24/24 comparisons. The vector alone saved 4.86%
+before adding reuse. With reuse, setup CPU fell in 17/24 pairs and total
+CPU in 10/24. Total CPU passed 23 → 24 pairs at 2× C. Both builds met
+2× RSS growth in every pair. Peak RSS reached 165,804 / 165,588 / 25,884
+KiB for parent / candidate / C. Maximum growth was 5,364 / 5,152 / 11,384 KiB.
+
+Separately, run the 12 original P11 jobs without allocation counters or
+GC logging on CPU 6, parent first and candidate second. Both passed 28/28 CPU
+medians and 868/868 growth pairs at 2×. CPU pairs at 3× rose from 848 to
+859 and complete phases rose from 17 to 20. At 2× they fell from 771 to
+761 and from nine to four. Median paired server CPU increased 5.08% for
+Lisp and 4.39% for C between runs. A separate candidate GC trace on CPU 8
+found collections in varchar primary direct sample 12 and both varchar
+join samples 6. The same three samples missed without logging. No timed
+UUID window collected in the trace. Keep monitoring varchar.
+
+For P10, alternate builds per case and sample over all 22 cases, six
+rounds each, on CPU 10. Plain and FK INSERT allocations fell 12.23%
+and 6.33% respectively. Cascade changed by −0.02%. Across 396 pairs,
+median CPU changed by −1.08% and GC CPU totaled 33.55 → 18.52 ms.
+A separate comparison grouped by suite in both orders passed 65 → 66
+of 66 CPU medians at 3× C and all 396 growth pairs at 2×. Its larger
+CPU effect varied by startup order and did not repeat when interleaved.
+The nine P01 controls met 3× on both builds, seven at 2×.
+
+See `../pg-ha-artifacts/pg-values.faWywt` for raw observations and
+reports. Use `report.py combined.jsonl`, `views-report.py`, `summary.py`,
+`alt-report.py`, `fkreport.py` and `finalreportctrl.py` in that directory.
+
 ## P11 UUID collections
 
 At `9f82e6e72ab`, a diagnostic replay of all 12 P11 jobs on CPU 6
