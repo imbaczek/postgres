@@ -778,6 +778,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   modes. Batch was still at 3.09× in the shared-cache recovery run.
   With an isolated warm cache it reached 2.80× median and 3.002×
   worst. All 12 bulk UPDATE and serial controls across two cores passed.
+  The [post-reader comparison](BENCHMARKING-diagnostics.md#p01-snapshot-settlement-after-reader-changes)
+  passed all 18 default CPU pairs and 30 recovery probes. Asynchronous
+  pipeline and batch still missed at 3.107× and 3.042×. Settlement took
+  13.08 ms per asynchronous batch against 0.61 ms by default. Keep the
+  pending publication and recovery checks in any scheduling changes.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)

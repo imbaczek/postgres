@@ -1760,6 +1760,55 @@ commit status publication as in PostgreSQL's
 Local archive `pg-mixed-profile.ZuZbdt` contains the intervals, timers
 and drivers. These are supplemental measurements. Suite v1 is unchanged.
 
+## P01 snapshot settlement after reader changes
+
+At `a372d50fad5` repeat the [mixed transactions](t/mixed-reference.py)
+on CPUs 6 and 11 with isolated warm caches. Use fresh C and Lisp servers
+for each pair. Separately set `synchronous_commit=off` on both engines on
+CPU 8. Each cell covers three pairs of 192 transactions. Ratios are
+medians of server CPU ratios. Bytes are median Lisp allocation per batch.
+
+| Mode | CPU 6 | CPU 11 | Default bytes | Async CPU 8 | Async pairs ≤3× | Async bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Serial | 2.148× | 2.085× | 3,509,904 | 2.411× | 3/3 | 4,174,528 |
+| Pipeline | 2.668× | 2.550× | 3,510,448 | 3.107× | 0/3 | 4,174,720 |
+| Batch | 2.791× | 2.405× | 3,368,272 | 3.042× | 1/3 | 4,021,664 |
+
+Default durability passed 18/18 CPU pairs at 3×. The separate bulk
+UPDATE and serial controls passed 11/12, missing serial sample 1 on
+CPU 6 at 3.261×. In total 33/39 CPU pairs passed 3× and 6/39 passed
+2×. All 39 growth pairs passed 2× and no sample recorded GC CPU.
+Maximum peak / growth in KiB was 160,544 / 472 Lisp and 19,616 / 5,180 C.
+All 30 default-durability crash probes passed, including 12 standalone
+COMMIT probes. Restarts checked the complete table, index plan, lookup
+and shutdown. The asynchronous timings check final rows without crashes.
+
+On CPU 6 alternate default and asynchronous commit on one instrumented
+Lisp server in four on/off/off/on blocks. Check all 2,048 rows after
+each batch. Median server CPU rose from 49.35 to 53.56 ms. The timers
+below measure overlapping process CPU in milliseconds and include probe
+overhead. Counts include background activity.
+
+| Stage | Default | Async |
+|---|---:|---:|
+| COMMIT | 19.28 | 11.45 |
+| Fresh snapshot including settlement | 1.44 | 13.94 |
+| Settle pending publications | 0.61 | 13.08 |
+| Build snapshot under XID lock | 0.29 | 0.29 |
+| Save durable position | 4.57 | 5.60 |
+
+Each batch captured 384 statement snapshots. Both modes saved control
+fields 192–197 times per batch. With asynchronous commit the next
+[snapshot](backend/access/transam/xact-snapshot-export.lisp) can flush
+and drain pending writes. [GetSnapshotData](../backend/storage/ipc/procarray.c)
+in C reads the process array separately from flushing. The observed cost
+shift leaves little opportunity in snapshot construction itself. Preserve
+settlement until pending writes can remain visible and recoverable under
+the [queue and failure rules](backend/storage/wal-page-publication.lisp).
+
+Archive `../pg-ha-artifacts/pg-mixed-current.v3FuHl` holds the raw pairs,
+recovery records and traces. These diagnostics leave Suite v1 unchanged.
+
 ## P01 batch CPU and the durable control boundary
 
 At `18bce6844f7` repeat the [two-core recovery comparison](#p01-mixed-transaction-recovery-after-update-changes)
