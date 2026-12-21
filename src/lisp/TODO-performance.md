@@ -11,6 +11,13 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [shared clean read qualification](BENCHMARKING.md#suite-v1-after-shared-clean-reads)
+at `0d5a4e44347` passed 167/167 CPU medians, 165/167 complete phases,
+1,283/1,285 CPU pairs at 3× and 29/29 diagnostics. At 2×, CPU passed
+1,190 pairs and RSS growth passed all 1,285. All 121 supplemental CPU
+medians met 3×. The two individual misses were P08 text127 hit
+sample 2 and P11 shuffled UUID bounded sample 22.
+
 The [scan and vacuum qualification](BENCHMARKING.md#suite-v1-after-scan-reuse-and-vacuum-changes)
 at `29dccbd250a` passed 165/167 CPU medians, 162/167 complete phases,
 1,278/1,285 CPU pairs at 3× and 29/29 diagnostics. Every growth pair
@@ -19,8 +26,9 @@ medians met 3×.
 
 - [x] Profile [P08 pipeline costs](BENCHMARKING-probes.md#p08-pipeline-costs-after-scan-reuse)
   across UUID, int8 and text. Check int4 and varchar(127) controls.
-- [ ] Close UUID pipeline hits and misses (3.094× and 3.183×).
-  Focus on work shared by Bind and Execute. Fewer page pins gave
+- [x] Bring UUID pipeline hit and miss medians below 3×.
+  At `0d5a4e44347` they reached 2.458× and 2.561× with all six
+  samples passing, after 3.094× and 3.183×. Fewer page pins gave
   inconsistent results and the status cache experiment covered hits only.
   An alternating comparison on CPU 16 still missed 7/24 UUID pairs
   at 3×, with both medians under 3×. Keep all samples in the score.

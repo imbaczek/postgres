@@ -69,9 +69,56 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
-## Suite v1 after scan reuse and vacuum changes
+## Suite v1 after shared clean reads
 
 The [current phase table](performance-v1-current.csv) covers
+`0d5a4e44347` on CPU 6. Every growth pair met 2×, so the joint
+counts equal the CPU counts.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 165/167 | 1,283/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 144/167 | 125/167 | 1,190/1,285 | 167/167 | 1,285/1,285 |
+
+Compared with the [previous qualification](performance-v1-scan-reuse.csv),
+six previous 3× misses cleared and one new miss appeared. P08 UUID
+pipeline hits and misses now have medians of 2.458× and 2.561×.
+All six UUID pipeline pairs passed. P08 text127 hit sample 2 reached
+3.029×. P11 shuffled UUID bounded sample 22 reached 4.999× and
+missed at the same position in the previous run. Neither record
+measured GC. The [four-client P08 gap](BENCHMARKING-probes.md#sharing-resident-clean-pages)
+remains separate from these single-session results.
+
+Lisp reached its highest absolute RSS on int4 spill at 159,400 /
+248,236 / 88,836 KiB ready / peak / growth. C peaked on interval
+spill at 14,512 / 111,668 / 97,156 KiB.
+
+The separate holdouts passed 121/121 CPU medians at 3× and
+363/363 growth pairs at 2×. P03 bounded LIMIT 100 at one basis
+point missed once at 3.287× with zero measured GC. Peak and
+growth are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Peak Lisp / C | Growth Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Workload | 11 | 90/90 | 52/90 | 163,060 / 29,804 | 3,080 / 15,484 |
+| Range | 9 | 134/135 | 118/135 | 264,860 / 111,592 | 104,744 / 97,348 |
+| Index | 8 | 114/114 | 88/114 | 171,816 / 31,468 | 12,172 / 17,020 |
+| Planner | 14 | 24/24 | 23/24 | 165,864 / 28,476 | 6,112 / 13,764 |
+
+Archive `../pg-ha-artifacts/pg-clean-suite.Yl6kMJ` holds the raw
+records and independent calculations. The frozen manifest and all
+232 Python files matched. All 13 report tests passed. The 132 scored
+jobs finished before the 29 diagnostics. All jobs succeeded, and the
+scored files kept their hashes through the statistics reload. After
+restoring the baseline and previous CSV inputs for comparison, the
+regenerated JSON and CSV matched the original outputs byte for byte.
+All 45 P05 Lisp plans and the P06 node sequences held. Only costs and
+row estimates changed in C's mixed scan. P01 tracked point reads
+stayed at 6,252 median bytes per query with no measured GC.
+
+## Suite v1 after scan reuse and vacuum changes
+
+The [scan reuse phase table](performance-v1-scan-reuse.csv) covers
 `29dccbd250a` on CPU 6. All 161 jobs completed, including all 29
 diagnostics. Joint scores equal CPU scores because every growth pair
 met 2×.
