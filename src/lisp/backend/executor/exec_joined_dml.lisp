@@ -540,7 +540,7 @@ rows need their own values for the batch and possible scalar recheck."
                            (deform-heap-tuple page columns :start start :limit limit :metadata :none
                                                            :destination row :decode-through last-slot))))))))))
 
-(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p)
+(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p delete-tid-function)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
   ;; bit belongs to one target tuple and is set only after an actual mutation, so
@@ -618,10 +618,19 @@ rows need their own values for the batch and possible scalar recheck."
       (unwind-protect
            (multiple-value-bind (candidate handled)
                (unless (or plan decode-through) (probe-dml-target table where))
-             (if handled
-                 (when candidate (visit candidate nil))
-                 (do-table-tuples (tuple table :prefilter prefilter :demand slot
-                                               :values-filter values-filter :raw-filter raw-filter
-                                               :decode-through decode-through)
-                   (visit tuple qualification))))
+             (cond
+               (handled (when candidate (visit candidate nil)))
+               ((and delete-tid-function (null store) prefix-filter)
+                ;; The retained snapshot protects each TID through a batch claim.
+                ;; The prefix filter checked the whole predicate. On rejection
+                ;; heapam-delete-tid fetches the row and rechecks changed versions.
+                (let ((*query-row-presence* target-presence)
+                      (*query-row-origins* nil))
+                  (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
+                               delete-tid-function
+                               :raw-filter prefix-filter :tid-only-p t)))
+               (t (do-table-tuples (tuple table :prefilter prefilter :demand slot
+                                                :values-filter values-filter :raw-filter raw-filter
+                                                :decode-through decode-through)
+                    (visit tuple qualification)))))
         (when store (close-query-replay-store store))))))

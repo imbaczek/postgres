@@ -1462,6 +1462,7 @@ Our own inserts require a command ID check even when xmin repeats."
   "Validate a page of distinct scan TIDs under the writer lock.
 Return live (offnum . offset) pairs and the private page, or NIL for scalar
 rechecks. END is the exclusive list tail for this page.
+Same-page DELETE may supply just the offsets after full qualification.
 The statement snapshot protects the candidates against slot reuse."
   (let ((page (buf-read relfilenode block))
         (items nil)
@@ -1469,7 +1470,7 @@ The statement snapshot protects the candidates against slot reuse."
     (unless page (return-from validate-heap-page-claims nil))
     (loop for tail on candidates until (eq tail end)
           for candidate = (first tail)
-          do (let ((offnum (htup-offnum candidate)))
+          do (let ((offnum (if (integerp candidate) candidate (htup-offnum candidate))))
                (unless (with-live-page-item (page offnum offset length)
                          (unless (and (>= length +size-of-heap-tuple-header+)
                                       (<= (+ offset length) (length page)))
@@ -1782,7 +1783,7 @@ Return true for external or compressed values so ordinary deformation qualifies 
         (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
           (or (not begin) (funcall matches page begin end)))))))
 
-(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
+(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader tid-only-p)
   ;; Keep visibility state private to this page and snapshot, as in the
   ;; fixed-width scans. Only accepted tuples need expanded HTUP metadata.
   (let* ((committed-xid-cache (list nil))
@@ -1797,33 +1798,36 @@ Return true for external or compressed values so ordinary deformation qualifies 
                    (or (null prefilter)
                        (funcall prefilter (deform-heap-tuple page columns :demand demand
                                                                           :start off :limit (+ off len)))))
-          ;; Deform within this line pointer's bounds while the page is held.
-          ;; Decoded values do not borrow the page. A caller-supplied row buffer
-          ;; is reused for the next tuple and must not escape the callback.
-          (multiple-value-bind (values raw-xmin raw-xmax raw-cid raw-infomask
-                                ctid-block ctid-offnum physical-compressed)
-              (cond (row-buffer
-                     (or (and fixed-layout
-                              (decode-fixed-heap-row page off (+ off len) infomask fixed-layout row-buffer))
+          (if tid-only-p
+              (when (eq (funcall callback block offnum) :stop)
+                (return-from heapam-scan-page :stop))
+              ;; Deform within this line pointer's bounds while the page is held.
+              ;; Decoded values do not borrow the page. A caller-supplied row buffer
+              ;; is reused for the next tuple and must not escape the callback.
+              (multiple-value-bind (values raw-xmin raw-xmax raw-cid raw-infomask
+                                    ctid-block ctid-offnum physical-compressed)
+                  (cond (row-buffer
+                         (or (and fixed-layout
+                                  (decode-fixed-heap-row page off (+ off len) infomask fixed-layout row-buffer))
+                             (deform-heap-tuple page columns :start off :limit (+ off len)
+                                                             :metadata :none :destination row-buffer :inline-text-reader inline-text-reader :decode-through decode-through)))
+                        (decode-through
                          (deform-heap-tuple page columns :start off :limit (+ off len)
-                                                         :metadata :none :destination row-buffer :inline-text-reader inline-text-reader :decode-through decode-through)))
-                    (decode-through
-                     (deform-heap-tuple page columns :start off :limit (+ off len)
-                                                     :decode-through decode-through))
-                    (t (deform-heap-tuple page columns :start off :limit (+ off len))))
-            (declare (ignore raw-infomask))
-            (when (or (null values-filter) (funcall values-filter values))
-              (let ((tuple (or row-buffer
-                               (make-htup :block block :offnum offnum
-                                          :ctid-block ctid-block :ctid-offnum ctid-offnum
-                                          :xmin (full-xid-from-32 raw-xmin reference)
-                                          :xmax (full-xid-from-32 raw-xmax reference)
-                                          :cid raw-cid :infomask infomask
-                                          :values values :physical-compressed physical-compressed))))
-                (when (eq (funcall callback tuple) :stop)
-                  (return-from heapam-scan-page :stop))))))))))
+                                                         :decode-through decode-through))
+                        (t (deform-heap-tuple page columns :start off :limit (+ off len))))
+                (declare (ignore raw-infomask))
+                (when (or (null values-filter) (funcall values-filter values))
+                  (let ((tuple (or row-buffer
+                                   (make-htup :block block :offnum offnum
+                                              :ctid-block ctid-block :ctid-offnum ctid-offnum
+                                              :xmin (full-xid-from-32 raw-xmin reference)
+                                              :xmax (full-xid-from-32 raw-xmax reference)
+                                              :cid raw-cid :infomask infomask
+                                              :values values :physical-compressed physical-compressed))))
+                    (when (eq (funcall callback tuple) :stop)
+                      (return-from heapam-scan-page :stop)))))))))))
 
-(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader)
+(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader tid-only-p)
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
 PREFILTER receives values from a narrow deformation using zero-based DEMAND.
 Only tuples passing PREFILTER reach the main deformation. DECODE-THROUGH is the
@@ -1832,7 +1836,11 @@ Later slots remain SQL NULL. VALUES-FILTER tests the resulting vector before
 constructing an HTUP. RAW-FILTER can reject a tuple before deformation using
 its page, bounds, and infomask. With ROW-BUFFER, CALLBACK receives that reused
 values vector instead of an HTUP and must consume it before returning.
-Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPLE."
+Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPLE.
+With TID-ONLY-P, pass the block and line-pointer number of each visible raw match as two
+arguments. The caller must retain its snapshot while using these locations."
+  (when tid-only-p
+    (assert (not (or row-buffer prefilter demand values-filter decode-through inline-text-reader))))
   (let ((nblocks (buf-nblocks relfilenode))
         (handle (make-buf-page-handle))
         (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
@@ -1840,7 +1848,7 @@ Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPL
       (unwind-protect
            (let ((page (buf-acquire-read-page handle relfilenode block)))
              (when (and page (eq (heapam-scan-page page block columns snapshot callback prefilter demand
-                                                   values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
+                                                   values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader tid-only-p)
                                  :stop))
                (return)))
         (sb-sys:without-interrupts (buf-release-page handle)))))

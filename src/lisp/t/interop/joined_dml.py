@@ -83,6 +83,15 @@ CASES = (
     "SELECT * FROM jd_fixed ORDER BY tail",
     "UPDATE jd_fixed SET v=42 WHERE id % 2 = 0 OR tail = 2",
     "SELECT * FROM jd_fixed ORDER BY tail",
+    "CREATE TABLE jd_batch (id int PRIMARY KEY, v bigint)",
+    "INSERT INTO jd_batch SELECT i,i FROM generate_series(1,513) AS g(i)",
+    "BEGIN",
+    "SAVEPOINT before_delete",
+    "DELETE FROM jd_batch WHERE id % 5 <> 0 AND v > 1",
+    "SELECT id FROM jd_batch ORDER BY id",
+    "ROLLBACK TO before_delete",
+    "SELECT count(*),sum(v) FROM jd_batch",
+    "COMMIT",
 )
 
 def check(reference, native):

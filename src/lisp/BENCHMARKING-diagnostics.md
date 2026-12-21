@@ -1171,6 +1171,77 @@ The [packed proposal](#packed-heap-proposals-and-delete-scan-costs),
 DELETE profiles, drivers, patches and raw comparisons are in
 `../pg-ha-artifacts/pg-reap-fast.m7zbIc`.
 
+### Passing qualified heap offsets to DELETE
+
+[PostgreSQL's DELETE executor](../backend/executor/nodeModifyTable.c#L1531)
+can identify a target by its physical location. For a single-table
+DELETE eligible for batching, [the Lisp scan](backend/access/heap/heapam.lisp)
+now passes a block and line-pointer number when the fixed prefix test
+decides the entire predicate. It checks visibility before qualifying
+each tuple. The retained snapshot prevents slot reuse. The writer
+still validates every claim on the page before publishing any change
+and reads external TOAST pointers from the claimed versions. On a
+rejected batch the scalar path fetches the row and rechecks successors.
+UPDATE, RETURNING and joined deletes retain their normal tuple inputs.
+
+On `4c9a6d4752c`, alternate parent, experiment, experiment, parent
+three times per bulk and holdout case on one Lisp server per group.
+Giving each matching row an otherwise empty tuple object won 31/36
+DELETE comparisons with median CPU down 11.84% and allocation down
+17.06%. Passing offset numbers directly won 34/36 with CPU down
+12.39% and allocation down 33.78%. Combining each DELETE with its
+following VACUUM gave 28/36 wins and 8.14% less CPU. The final code
+shares batch boundaries with the tuple path and restricts offset
+delivery to scans with a complete predicate filter.
+
+Run the [separate DELETE diagnostic](#separating-delete-from-vacuum)
+on independent builds with the same C server in each block. Reverse
+order after every sample. These are medians of paired changes and
+medians of individual CPU ratios to C.
+
+| DELETE inputs | CPU wins | CPU | Allocation | Parent / C | New / C |
+|---|---:|---:|---:|---:|---:|
+| Integer | 57/66 | −13.08% | −33.87% | 4.229 | 3.681 |
+| Varchar | 25/30 | −11.17% | −7.86% | 7.582 | 7.153 |
+| All | 82/96 | −12.57% | −26.95% | 4.472 | 3.887 |
+
+DELETE wall time fell 11.92% and 3× CPU passes rose from 7 to 13.
+All nine DELETE medians still missed 3×. The 24 separate-insert
+cases won 20 pairs with 7.88% less CPU. Subsequent VACUUM lost two
+3× passes (6 to 4) and its median ratio rose from 4.964 to 5.005.
+Summing the two statements within each pair gave 71/96 wins, 7.33%
+less CPU and 10.19% less allocation. All 192 RSS growth comparisons
+passed 2×. Absolute peaks for parent / new / C were 296,052 /
+279,252 / 144,952 KiB and growth reached 136,276 / 119,200 /
+130,508 KiB.
+
+The P01 UPDATE and DELETE controls and their dense variants each ran
+three times. All 12 CPU comparisons met 3× on both builds. DELETE CPU
+fell 12.01% at 25% selectivity and 18.34% at 90%. Dense UPDATE rose
+3.48%. In 12 further same-server comparisons per dense case, UPDATE
+won six with median CPU up 1.31%. DELETE won eleven with CPU down
+24.10%. The five P01 read controls passed 15/15 CPU pairs at 3× on
+both builds, with 2× passes up from eight to nine.
+
+The unchanged cleanup comparison excludes DELETE timing. CPU passes
+at 3× rose from 293 to 295 of 396, with 28/38 medians on both builds
+and complete phases up from 27 to 28. Post-delete VACUUM passed only
+1/96, median 4.872× C. All 396 growth comparisons met 2×. Absolute
+peaks were 320,308 / 284,968 / 144,544 KiB and growth reached
+160,020 / 124,956 / 130,188 KiB.
+
+The [savepoint comparison](t/interop/joined_dml.py) spans three heap
+pages. A separate instrumented run forced the second of eight batches
+to reject all 64 candidates before publication. Scalar retry produced
+the expected 103 survivors after 410 deletions. Rolling back to the
+savepoint restored all 513 keys. The [concurrent UPDATE test](t/update-concurrency.sh)
+also verified that DELETE leaves a changed row whose successor fails
+the predicate.
+
+These diagnostics are separate from Suite v1. The local archive
+`../pg-ha-artifacts/pg-dml-qual.u8abGU` contains the patches, drivers,
+raw measurements, forced rejection check and test logs.
+
 ### Packing and publishing vacuum pages
 
 On `6f79483dfe6`, a prototype froze eligible tuples while packing

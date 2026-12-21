@@ -1152,43 +1152,44 @@
           (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
 (rove:deftest delete-batch-collects-claimed-physical-external-attributes
-    (call-with-wal-scan-test-files
-     nil 0
-     (lambda ()
-       (let* ((*relation-streams* (make-hash-table :test #'equal))
-              (*wal-ready* nil)
-              (*backend* (make-backend :xid 44))
-              (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 0))
-              (node 7374)
-              (columns (vector (make-pg-column :attnum 1 :type :text)))
-              (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
-                                                   :id-width 4 :value-id 1 :relation-id 2))
-              (page (page-init))
-              (inline (make-htup :block 0 :offnum 1 :infomask 0))
-              (external (make-htup :block 0 :offnum 2 :infomask 0))
-              (absent (make-htup :block 0 :offnum 3)))
-         (unwind-protect
-              (progn
-                (smgr-create node)
-                (heap-page-add-tuple page (form-heap-tuple #("inline") columns +frozen-xid+ 0 0 0 0)
-                                     0 nil)
-                (heap-page-add-tuple page (form-heap-tuple (vector pointer) columns +frozen-xid+ 0 0 0 0)
-                                     0 nil)
-                (buf-write node 0 page)
-                (let ((original (buf-read node 0)))
+    (dolist (offsets-p '(nil t))
+      (call-with-wal-scan-test-files
+       nil 0
+       (lambda ()
+         (let* ((*relation-streams* (make-hash-table :test #'equal))
+                (*wal-ready* nil)
+                (*backend* (make-backend :xid 44))
+                (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 0))
+                (node 7374)
+                (columns (vector (make-pg-column :attnum 1 :type :text)))
+                (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
+                                                     :id-width 4 :value-id 1 :relation-id 2))
+                (page (page-init))
+                (inline (make-htup :block 0 :offnum 1 :infomask 0))
+                (external (make-htup :block 0 :offnum 2 :infomask 0))
+                (absent (make-htup :block 0 :offnum 3)))
+           (unwind-protect
+                (progn
+                  (smgr-create node)
+                  (heap-page-add-tuple page (form-heap-tuple #("inline") columns +frozen-xid+ 0 0 0 0)
+                                       0 nil)
+                  (heap-page-add-tuple page (form-heap-tuple (vector pointer) columns +frozen-xid+ 0 0 0 0)
+                                       0 nil)
+                  (buf-write node 0 page)
+                  (let ((original (buf-read node 0)))
+                    (multiple-value-bind (accepted pointers)
+                        (heapam-delete-page-candidates node 0 (if offsets-p '(1 2 3) (list inline external absent)) 44 0
+                                                       :toast-columns columns)
+                      (rove:ok (null accepted))
+                      (rove:ok (null pointers)))
+                    (rove:ok (equalp original (buf-read node 0))))
+                  ;; The scan candidate has no values and no external flag.
                   (multiple-value-bind (accepted pointers)
-                      (heapam-delete-page-candidates node 0 (list inline external absent) 44 0
+                      (heapam-delete-page-candidates node 0 (if offsets-p '(1 2) (list inline external)) 44 0
                                                      :toast-columns columns)
-                    (rove:ok (null accepted))
-                    (rove:ok (null pointers)))
-                  (rove:ok (equalp original (buf-read node 0))))
-                ;; The scan candidate has no values and no external flag.
-                (multiple-value-bind (accepted pointers)
-                    (heapam-delete-page-candidates node 0 (list inline external) 44 0
-                                                   :toast-columns columns)
-                  (rove:ok accepted)
-                  (rove:ok (equalp pointers (list pointer)))))
-           (smgr-close-all))))))
+                    (rove:ok accepted)
+                    (rove:ok (equalp pointers (list pointer)))))
+             (smgr-close-all)))))))
 
 (rove:deftest update-batch-relinks-same-page-and-restores-savepoint
     (call-with-wal-scan-test-files

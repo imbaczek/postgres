@@ -1492,6 +1492,25 @@
         (rove:ok (equal (nreverse seen)
                         (list (list 1 +frozen-xid+ 0 0) (list 3 writer 0 1) (list 5 writer 0 0)))))))
 
+(rove:deftest heap-scan-tid-only-filters-after-visibility-and-stops
+    (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
+           (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+           (page (page-init))
+           (checked 0)
+           (seen nil))
+      (dolist (xmin (list 100 +frozen-xid+ +frozen-xid+ +frozen-xid+))
+        (page-add-item page (form-heap-tuple #(1) columns xmin 0 0 0 0)))
+      (rove:ok (eq :stop
+                   (heapam-scan-page page 7 columns snapshot
+                                     (lambda (block slot) (push (list block slot) seen) :stop)
+                                     nil nil nil
+                                     (lambda (bytes start limit infomask)
+                                       (declare (ignore bytes start limit infomask))
+                                       (> (incf checked) 1))
+                                     nil nil nil nil t)))
+      (rove:ok (= checked 2))
+      (rove:ok (equal seen '((7 3))))))
+
 (rove:deftest test-scan-prefilters-before-full-deformation
     (let* ((columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
                             (make-pg-column :name "payload" :type :text :attnum 2)))

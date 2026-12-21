@@ -1877,13 +1877,16 @@ On success also return its last required zero-based column, or -1 for none."
                        (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
       (values (or (null where) (predicate-p where)) last-slot))))
 (defconstant +dml-page-batch-size+ 64)
-(defun map-dml-page-batches (prepared table scalar publish toast-demand &key decode-through inline-only-p (page-limit 1))
+(defun map-dml-page-batches (prepared table scalar publish toast-demand &key decode-through delete-tids-p inline-only-p (page-limit 1))
   "Offer distinct TIDs from one target scan without a joined source.
 Replay a rejected group in its original expression environment. Return only
 the number published in batches. INLINE-ONLY-P keeps expanded TOAST values
 out of the pending group and preserves their origins through scalar execution.
+DELETE-TIDS-P accepts page offsets for qualified deletes. Materialize
+an HTUP for scalar retry only when a batch claim fails.
 Only UPDATE admits multiple pages. Keep distinct blocks increasing within each batch
 so a private page is never published twice from the same validation."
+  (when delete-tids-p (assert (= page-limit 1)))
   (let ((block nil)
         (candidates nil)
         (candidate-origins nil)
@@ -1891,30 +1894,25 @@ so a private page is never published twice from the same validation."
         (size 0)
         (pages 0)
         (published 0))
-    (flet ((flush ()
-             (when candidates
-               (check-for-interrupts)
-               (setf candidates (nreverse candidates)
-                     candidate-origins (nreverse candidate-origins))
-               (detach-select-index-scans)
-               (if (funcall publish block candidates)
-                   (incf published size)
-                   (let ((*query-row-presence* presence))
-                     (loop for candidate in candidates
-                           for origins in candidate-origins
-                           do (let ((*query-row-origins* origins))
-                                (funcall scalar candidate #() (htup-values candidate) nil)))))
-               (setf candidates nil candidate-origins nil size 0 pages 0 block nil))))
-      (stream-joined-dml-candidates
-       prepared table
-       (lambda (candidate source environment modified-p)
-         (if (and inline-only-p
-                  (or (logtest +heap-hasexternal+ (htup-infomask candidate))
-                      (htup-physical-compressed candidate)))
-             (progn
-               (flush)
-               (funcall scalar candidate source environment modified-p))
-             (let ((candidate-block (htup-block candidate)))
+    (labels ((flush ()
+               (when candidates
+                 (check-for-interrupts)
+                 (setf candidates (nreverse candidates)
+                       candidate-origins (nreverse candidate-origins))
+                 (detach-select-index-scans)
+                 (if (funcall publish block candidates)
+                     (incf published size)
+                     (let ((*query-row-presence* presence))
+                       (if (htup-p (first candidates))
+                           (loop for candidate in candidates
+                                 for origins in candidate-origins
+                                 do (let ((*query-row-origins* origins))
+                                      (funcall scalar candidate #() (htup-values candidate) nil)))
+                           (let ((*query-row-origins* nil))
+                             (dolist (offnum candidates)
+                               (funcall scalar (make-htup :block block :offnum offnum) #() nil nil))))))
+                 (setf candidates nil candidate-origins nil size 0 pages 0 block nil)))
+             (enqueue (candidate-block candidate)
                ;; Stop at a page boundary once half full to avoid splitting dense pages.
                (when (or (= size +dml-page-batch-size+)
                          (and candidates (/= block candidate-block)
@@ -1926,9 +1924,23 @@ so a private page is never published twice from the same validation."
                      presence *query-row-presence*)
                (incf size)
                (push candidate candidates)
-               (push *query-row-origins* candidate-origins)
-               nil)))
-       toast-demand decode-through t)
+               (when (htup-p candidate) (push *query-row-origins* candidate-origins))
+               nil))
+      (stream-joined-dml-candidates
+       prepared table
+       (lambda (candidate source environment modified-p)
+         (if (and inline-only-p
+                  (or (logtest +heap-hasexternal+ (htup-infomask candidate))
+                      (htup-physical-compressed candidate)))
+             (progn
+               (flush)
+               (funcall scalar candidate source environment modified-p))
+             (enqueue (htup-block candidate) candidate)))
+       toast-demand decode-through t
+       (when delete-tids-p
+         (lambda (candidate-block offnum)
+           (check-for-interrupts)
+           (enqueue candidate-block offnum))))
       (flush))
     published))
 (defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
@@ -1948,7 +1960,7 @@ so a private page is never published twice from the same validation."
              (setf *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
            (delete-batched-toast-pointers table pointers xid cid))
          accepted))
-     toast-demand :decode-through
+     toast-demand :delete-tids-p t :decode-through
      (when (< (1+ last-slot) (length (pg-class-columns table))) last-slot))))
 
 (defun check-merge-self-modification (tuple xid cid)
