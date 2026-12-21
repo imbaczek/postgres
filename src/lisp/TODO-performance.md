@@ -74,6 +74,16 @@ medians met 3×.
 - [x] [Reprofile concurrent readers](BENCHMARKING-probes.md#reader-contention-after-dependency-reuse).
   Neither skipping the startup mutex nor combining virtual reader
   enrollment with registration gave a consistent improvement.
+- [x] [Isolate virtual reader registration](BENCHMARKING-probes.md#isolating-virtual-reader-registration).
+  Private registration tables saved 5.50% CPU and one slot per backend
+  saved 9.59% in 56/60 four-core wins. Neither diagnostic supports DDL.
+- [ ] Prototype a bounded first read set for virtual transactions.
+  Preserve unique IDs and both quotas, including parked owners. Under
+  the relation mutex, close admission before taking local locks and
+  transfer active grants before shared observers inspect the registry.
+  Cover cleanup racing with transfer, blocked DDL, savepoints, writer
+  upgrades, index builds, logical capture, wraparound and promotion.
+  Compare with both the four-core and one-core controls above.
 - [ ] Nine four-core hit and miss medians remain above 3×. Preserve
   the one-core and mixed transaction controls.
 

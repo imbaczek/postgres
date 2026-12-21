@@ -338,6 +338,59 @@ transactions, TRUNCATE across portal phases and concurrent index DDL passed.
 See `../pg-ha-artifacts/pg-read-admission.rQ5DRm` for raw observations,
 scripts, patches and checksums. These diagnostics leave Suite v1 unchanged.
 
+### Isolating virtual reader registration
+
+At `370cb0caad6`, sample the callers of the brief mutex wait helper
+during 48,000 four-client int8 reads. The relation mutex accounted
+for 4,788 observations. Two of six sampled stacks showed registration,
+four showed release. Virtual ID enrollment takes this mutex directly,
+outside the helper. The wraparound samples came from statement snapshots,
+WAL from primary snapshot settlement and CLOG from heap visibility.
+Leave all three paths intact for the following comparison.
+
+Use the [four-client placement](#four-client-admission-contention) and
+12 alternating batches per outcome and type. Each batch checks 3,000
+prepared reads per client at depth 32. Compare adjacent batches within
+each original / private / private / original sequence. Run two separate
+diagnostics on isolated servers after seeding. No other transactions,
+maintenance or DDL run during the measurements.
+
+1. Give each backend private relation registration tables and a mutex.
+   Keep the ordinary registration, resource checks and release scans.
+2. Keep one slot per backend for the first read set, with a private
+   mutex, virtual ID and up to four nodes. Check the worst case of
+   16 registrations against the installed 17,408 object and 34,816
+   owner limits. Assert balanced grants and releases between batches.
+
+| Key | Private tables CPU | Single slot CPU | Slot wins | Slot elapsed | Slot allocation |
+|---|---:|---:|---:|---:|---:|
+| UUID | −8.88% | −6.90% | 10/12 | −1.26% | −2.79% |
+| int8 | −3.90% | −11.77% | 12/12 | −8.19% | −2.30% |
+| text | −5.38% | −11.19% | 12/12 | −8.58% | −3.49% |
+| int4 | −2.61% | −12.51% | 12/12 | −8.28% | −2.43% |
+| varchar(127) | −7.03% | −6.62% | 10/12 | −1.02% | −2.51% |
+| All | −5.50% | −9.59% | 56/60 | −5.84% | −2.70% |
+
+Private tables won 46/60 CPU pairs. The single slot won 28/30 hits
+and 28/30 misses. Peak RSS with private tables was 198,908 → 198,556
+KiB and maximum growth 38,652 → 38,300 KiB. For the slot these were
+198,472 → 198,408 KiB and 38,152 → 38,088 KiB. Both four-core runs
+checked prepared index use after restoring shared registration.
+
+On one server core the slot won 44/60 CPU pairs (median −5.58% CPU,
+−4.83% elapsed, −2.55% allocation). Int4 split 6/12 at +0.06% CPU.
+Peak RSS reached 198,344 → 198,336 KiB, growth 37,872 → 37,864 KiB.
+All 20 sessions counted 45,000 private grants each, including warmup.
+The driver initially expected 42,000, omitting one warmup. Keep all UUID
+timings collected before that assertion stopped the run. The final UUID
+plan check was skipped in this control. Resume with the other four types.
+
+Neither diagnostic publishes readers to global observers. They measure
+the opportunity only. See PostgreSQL's [LockAcquireExtended](../backend/storage/lmgr/lock.c)
+for how strong lockers interlock with local grants. Archive
+`../pg-ha-artifacts/pg-mutex-source.WrsAE3` includes the drivers, sampled
+stacks and paired measurements. Suite v1 is unchanged.
+
 ### Reader contention after dependency reuse
 
 At `9f82e6e72ab`, repeat the [four-client profile](#four-client-admission-contention).
