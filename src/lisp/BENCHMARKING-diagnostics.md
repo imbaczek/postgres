@@ -2792,6 +2792,58 @@ Discard the prototype before recovery qualification. The comparison
 measures primary execution only. Suite v1 is unchanged. Run
 `python3 report.py verify` in `../pg-ha-artifacts/pg-pruned-replay.AIVBx6`.
 
+### P03 CPU above target and page changes after pruning
+
+At `898d75a69c5`, run the [four cleanup groups](#p03-vacuum-cleanup-reference)
+and the [separate DELETE diagnostic](#separating-delete-from-vacuum) on their
+original CPUs. Each group runs cleanup first, then starts fresh server pairs
+for the DELETE diagnostic. Both retain the row counts and final freeze check.
+For prioritization, sum `max(0, Lisp CPU − 3 × C CPU)` over pairs. Faster
+samples cannot offset misses. The sum depends on the repetitions and sizes
+in these supplemental workloads. Suite v1 is unchanged.
+
+| Selection | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Excess ms | Maximum peak / growth KiB, Lisp | C |
+|---|---:|---:|---:|---:|---:|---:|
+| Cleanup, all phases | 28/38 | 295/396 | 288/396 | 393.58 | 274,304 / 114,640 | 144,928 / 130,488 |
+| Of which post-delete VACUUM | 0/9 | 3/96 | 0/96 | 392.44 | 274,304 / 114,640 | 144,928 / 130,488 |
+| Separate DELETE | 6/9 | 62/96 | 15/96 | 138.67 | 279,788 / 119,828 | 144,800 / 130,520 |
+| VACUUM following timed DELETE | 0/9 | 0/96 | 0/96 | 391.61 | 279,788 / 119,828 | 144,800 / 130,520 |
+
+All 396 cleanup and 192 diagnostic RSS growth pairs met 2×.
+Subtracting measured Lisp GC CPU would leave 355.93 ms above target
+for cleanup after deletion and raise passes from three to four. The
+other missed median was the first VACUUM after single-row varchar
+loads at 4.040×. In the separate DELETE phase, varchar accounted for
+136.94 of 138.67 excess ms. The three varchar medians were 5.410×
+for bulk heap, 4.391× for indexed and 3.940× after single-row inserts.
+
+In 96 timed VACUUMs following timed DELETE, WAL insert positions advanced
+590.58 MB for Lisp and 7.28 MB for C. Process write counters recorded
+989.33 MB for Lisp and zero for the C session backend. The counters omit
+C background writes and later checkpoints and do not measure disk traffic.
+
+In separate Lisp processes, trace three post-delete VACUUMs per layout.
+The [first pass](backend/access/vacuum/vacuumlazy.lisp#L339) accepted
+all 8,430 attempts to pack visible survivors. On the indexed second pass,
+independently copy each source and mark just the requested dead offsets
+unused. Compare against the normal proposal byte for byte after the final
+freeze decision and before stamping. All 5,085 matched. The survivor
+tuples totaled 32,076,000 bytes, occupying 33,696,000 bytes with alignment
+padding. Only 186,000 bytes changed across 93,000 line pointers.
+
+PostgreSQL's [lazy_vacuum_heap_page](../backend/access/heap/vacuumlazy.c#L2776)
+checks visibility before releasing slots. pg-lisp also requires
+[durable index cleanup](backend/access/vacuum/vacuumlazy.lisp#L668).
+The comparison only covers the sampled pages. Concurrent updates and
+unfrozen survivors can invalidate the shortcut. A future design would
+need evidence tied to the exact pruned image and reuse of its local data
+during publication. [Rechecking every survivor](#p03-vacuum-cleanup-reference)
+and [changing replay alone](#compact-replay-from-retained-pruned-images)
+already gave little CPU benefit. Heap-only varchar has no second pass.
+
+Run `python3 report.py` and `python3 movement.py` in
+`../pg-ha-artifacts/pg-cleanup-current.AWPhVb` to reproduce the summaries.
+
 ### VACUUM page validation after DELETE
 
 At `9196fa58d8f`, trace three post-delete VACUUMs per layout in the

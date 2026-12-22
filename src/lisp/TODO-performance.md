@@ -148,6 +148,12 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   [Heap validation after DELETE](BENCHMARKING-diagnostics.md#vacuum-page-validation-after-delete)
   needed zero comparison reads in 13,542 checks across all nine layouts.
   Preserve the fallback for concurrent modifications.
+  [Cleanup CPU and page changes](BENCHMARKING-diagnostics.md#p03-cpu-above-target-and-page-changes-after-pruning)
+  put 392.44 of 393.58 excess ms in post-delete VACUUM. Every indexed
+  second-pass proposal in the trace changed only line pointers while
+  rebuilding 32.08 MB of survivor tuples. Preserve the visibility checks
+  and durable index boundary. Varchar accounts for 98.8% of excess CPU
+  in the separate DELETE diagnostic.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
