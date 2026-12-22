@@ -3182,6 +3182,64 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 asynchronous flushes at snapshot boundaries
+
+At `3cfc217038a`, run [mixed-reference.py](t/mixed-reference.py) on
+CPUs 6 and 11 in opposite policy orders. Each cell gives the median
+server CPU ratio for three fresh C/Lisp pairs of 192 transactions.
+
+| Wire mode | Default 6 | Default 11 | Async 6 | Async 11 |
+|---|---:|---:|---:|---:|
+| Serial | 2.077× | 2.202× | 2.184× | 2.526× |
+| Pipeline | 2.458× | 2.397× | 2.645× | 2.672× |
+| Batch | 2.494× | 2.170× | 3.128× | 2.608× |
+
+Default passed 18/18 CPU pairs at 3×. All 18 Lisp samples passed
+restart checks (30 restarts in total).
+Async checked final rows and passed 16/18. Four of 36 pairs met 2× CPU
+and all 36 met 2× RSS growth. Maximum peak / growth in KiB was
+160,652 / 472 Lisp and 19,704 / 5,180 C. No timed batch recorded GC.
+Median Lisp batch allocation was 3.01 MB default and 3.30 MB async.
+On CPU 6 the two async misses took 49.48 and 48.80 ms versus 15.74
+and 15.60 ms for C. On CPU 11 even the fastest Lisp sample took
+50.34 ms, but C took at least 18.46 ms. Bulk UPDATE and serial
+controls on CPU 14 passed 6/6 at 3× CPU and 2× growth.
+
+Trace separate fresh pairs on CPU 6 using the
+[relation write method](#p01-relation-writes-per-commit). Count WAL
+syncs from first request to final reply, excluding final row checks.
+The C column covers only the session backend. Lisp includes all server
+threads. Tracing affects background scheduling.
+
+| Wire mode | Default C / Lisp | Async C / Lisp |
+|---|---:|---:|
+| Serial | 192 / 196 | 0 / 195 |
+| Pipeline | 192 / 197 | 0 / 194 |
+| Batch | 192 / 192 | 0 / 191 |
+
+The async C batch backend issued zero WAL writes, versus 192 by
+default. [RecordTransactionCommit](../backend/access/transam/xact.c)
+reports the async LSN to the writer and associates it with CLOG.
+Background work is outside this count. Lisp still wrote 4,771,544
+WAL bytes versus 4,771,584 by default. Calls on the PID file descriptor
+rose from 4 to 196 fstats, consistent with the additional
+[writer authority check](#p01-writer-authority-and-pid-ownership).
+
+Confirm without strace by counting `wal-flush-core` on CPU 9 for two
+on/off/off/on blocks per mode. All four async batches reached 191
+flushes by the last reply and 192 after checking the table. The next
+[fresh snapshot](backend/access/transam/xact-snapshot-export.lisp)
+[flushes and drains](backend/storage/wal-page-publication.lisp)
+pending publications. Async moves almost every flush to the next
+transaction. A useful redesign must let successive snapshots see
+committed rows while retaining WAL-before-data ordering and bounding
+page copies. Earlier queue threshold trials increased allocation.
+
+Local archive `../pg-ha-artifacts/pg-mixed-samples.o1OwoP` contains
+the fresh reports (`python3 base-report.py`), traces (`python3 diff.py`),
+counter results (`count.log`) and separate backend CPU samples.
+Suite v1 is unchanged.
+
 ## P01 allocation during WAL admission
 
 The [temporary quota](backend/executor/exec_spill.lisp) used to create
