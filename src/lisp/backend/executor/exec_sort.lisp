@@ -596,7 +596,7 @@ and the 256-entry histogram in BUCKETS."
   (leading (make-array 0 :element-type '(signed-byte 32)))
   (trailing (make-array 0 :element-type '(signed-byte 32)))
   (offsets (make-array 0 :element-type '(unsigned-byte 32)))
-  (key-bytes 4) (count 0) (used 0) pack-row unpack-row)
+  (key-bytes 4) (count 0) (used 0) pack-row unpack-row item-charge)
 
 (defconstant +compact-sort-run-fixed-bytes+
   (+ +query-sort-spill-buffer-size+ 1024 512))
@@ -965,7 +965,9 @@ for a full run and fall back without evaluating input expressions again."
                              always (eq :accepted (append-item old))))
             (setf (query-sort-run-buffer-compact-key-slots buffer) nil)
             (return-from offer-integer-sort-item nil)))
-        (setf (query-sort-run-buffer-items buffer) nil
+        ;; An earlier ordinary spill may have a larger merge reservation.
+        (setf (compact-sort-run-item-charge run) bytes
+              (query-sort-run-buffer-items buffer) nil
               (query-sort-run-buffer-compact-run buffer) run))
       (let ((status (append-item item)))
         (when (and (eq status :full) (>= used limit))
@@ -1064,6 +1066,20 @@ for a full run and fall back without evaluating input expressions again."
     (push item (query-sort-run-buffer-items buffer))
     (when (>= (incf (query-sort-run-buffer-bytes buffer) bytes) limit)
       (flush-query-sort-run buffer arena))))
+
+(declaim (inline offer-projected-sort-item))
+
+(defun offer-projected-sort-item (buffer item)
+  "Use the existing logical charge only when the integer packer accepts ITEM.
+The prefix established fixed vector lengths, presence and padding. Subsequent
+slots contain only immediate integers or NULL, so the ordinary charge stays
+constant even after a flush. Rejection restores ordinary rows before sizing
+the rejected item, which can retain arbitrary values."
+  (let* ((run (query-sort-run-buffer-compact-run buffer))
+         (charge (and run (compact-sort-run-item-charge run))))
+    (unless (and charge (<= #x7fffffff most-positive-fixnum)
+                 (offer-integer-sort-item buffer item charge))
+      (offer-query-sort-run-item buffer item (projected-sort-item-charge item)))))
 
 (defun close-query-sort-run-buffer (buffer)
   "Release the run files still owned by BUFFER."
@@ -1223,7 +1239,7 @@ reader may borrow the reusable sort item."
                      (loop for (saved . projected) in (nreverse entries)
                            do (check-for-interrupts)
                               (let ((record (make-query-sort-item sequence (when keys (vector saved)) projected)))
-                                (offer-query-sort-run-item buffer record (projected-sort-item-charge record))
+                                (offer-projected-sort-item buffer record)
                                 (incf sequence)))
                      (return-from offer :stop))))
                nil)
@@ -1332,11 +1348,9 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                                      (incf sequence)
                                      window-item)
                                    (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row)))))
-                     (offer-query-sort-run-item
-                      buffer item (if (and (not arena) (null limit))
-                                      (projected-sort-item-charge item)
-                                      (query-spill-record-size item))
-                      arena)
+                     (if (or arena limit)
+                         (offer-query-sort-run-item buffer item (query-spill-record-size item) arena)
+                         (offer-projected-sort-item buffer item))
                      ;; A packed run copied the fields. Fallback retained ITEM.
                      (when window-p
                        (setf window-item (and (query-sort-run-buffer-compact-run buffer) item)))))

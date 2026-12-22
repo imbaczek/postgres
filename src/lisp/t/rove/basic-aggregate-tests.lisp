@@ -959,7 +959,7 @@
                                              (v (if (eq special :text) "late" (if (evenp i) +null+ i)))
                                              (item (make-query-sort-item i (vector k (mod i 3)) (vector i v))))
                                         (push item expected)
-                                        (offer-query-sort-run-item buffer item (projected-sort-item-charge item)))
+                                        (offer-projected-sort-item buffer item))
                                       (when (= i 99) (rove:ok (query-sort-run-buffer-compact-run buffer))))
                                     (rove:ok (eq (not (null (member mode '(:resident :spill))))
                                                  (not (null (query-sort-run-buffer-compact-run buffer)))))
@@ -970,6 +970,51 @@
                                       (rove:ok (equalp actual (sort expected (lambda (a b) (select-sort-item-less-p a b order)))))))
                                (when reader (close-sql-iterator reader))
                                (close-query-sort-run-buffer buffer))))))
+
+(rove:deftest packed-sort-charge-excludes-earlier-spills
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (*query-temp-quota* (make-query-temp-quota 4194304))
+           (buffer (make-query-sort-run-buffer :order '(((:col 1 :type :int4)))
+                                               :memory-limit 65536 :compact-key-slots :projection))
+           (wide (make-query-sort-item 0 #(0) (vector (make-string 65536 :element-type 'base-char
+                                                                         :initial-element #\x))))
+           (expected 0))
+      (with-query-temp-files
+        (unwind-protect
+             (progn
+               (offer-projected-sort-item buffer wide)
+               (rove:ok (query-sort-run-buffer-runs buffer))
+               (loop for i from 1 to 100
+                     for item = (make-query-sort-item i (vector i) (vector i))
+                     do (incf expected (projected-sort-item-charge item))
+                        (offer-projected-sort-item buffer item))
+               (rove:ok (query-sort-run-buffer-compact-run buffer))
+               (rove:ok (= expected (query-sort-run-buffer-bytes buffer)))
+               (rove:ok (= (projected-sort-item-charge wide)
+                           (query-sort-run-buffer-max-item-bytes buffer))))
+          (close-query-sort-run-buffer buffer)))))
+
+(rove:deftest packed-sort-charges-late-variable-width-values
+    (dolist (layout '(:projection :window))
+      (let* ((buffer (make-query-sort-run-buffer :order '(((:sort-output 1)))
+                                                 :memory-limit 65536 :compact-key-slots layout))
+             (expected 0)
+             (wide (make-string 1024 :element-type 'base-char :initial-element #\x)))
+        (unwind-protect
+             (dotimes (i 101)
+               (let* ((key (vector i))
+                      (row (vector (if (= i 100) wide i) +null+))
+                      (item (if (eq layout :window)
+                                (make-query-sort-item-with-metadata i nil (cons key row) nil #(1))
+                                (make-query-sort-item i key row))))
+                 (incf expected (projected-sort-item-charge item))
+                 (offer-projected-sort-item buffer item)
+                 (when (>= i 99)
+                   (rove:ok (eq (= i 99) (not (null (query-sort-run-buffer-compact-run buffer)))))
+                   (rove:ok (= expected (query-sort-run-buffer-bytes buffer)))
+                   (rove:ok (= (projected-sort-item-charge item)
+                               (query-sort-run-buffer-max-item-bytes buffer))))))
+          (close-query-sort-run-buffer buffer)))))
 
 (rove:deftest packed-window-runs-preserve-ties-and-late-fallback
     (dolist (size '(81 1000 4000))
@@ -986,7 +1031,7 @@
                                                    (vector i (if (and (= size 81) (= i 80)) (ash 1 40) (- i)) +null+))))
                                       (dotimes (i size)
                                         (let ((item (make-query-sort-item-with-metadata i nil (row i) nil #(77))))
-                                          (offer-query-sort-run-item buffer item (projected-sort-item-charge item)))
+                                          (offer-projected-sort-item buffer item))
                                         (when (= i 79) (rove:ok (query-sort-run-buffer-compact-run buffer))))
                                       (rove:ok (eq (= size 81) (null (query-sort-run-buffer-compact-run buffer))))
                                       (rove:ok (eq (> size 1000) (not (null (query-sort-run-buffer-runs buffer)))))

@@ -1412,6 +1412,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   brought 64 KiB LIMIT to 2.331×. Fresh controls passed 29/30 CPU
   medians and 85/90 pairs at 3×. The 64 KiB NULLS FIRST median
   remains at 3.975× with GC in all three samples.
+  [Packed integer sort accounting](BENCHMARKING-joins.md#p06-accounting-for-packed-integer-sorts)
+  won 81/96 low-memory CPU comparisons. Fresh CPU pairs at 2× rose
+  from 49 to 57/90 and at 3× fell from 87 to 85/90. Watch LIMIT at
+  4 MiB and singleton partitions at 64 KiB. NULLS FIRST still took
+  3.893× C with GC. Profile row reconstruction across stacked sorts.
   Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

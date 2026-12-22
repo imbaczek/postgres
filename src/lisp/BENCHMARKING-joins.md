@@ -2,6 +2,56 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P06 accounting for packed integer sorts
+
+PostgreSQL's [tuplesort_puttuple_common](../backend/utils/sort/tuplesort.c#L1076)
+charges the tuple size supplied by its caller. In pg-lisp, the window
+and projection packers already validate fixed vector lengths, key types
+and payload layouts before accepting a row. On builds with 32-bit signed
+integers fitting in fixnums, each accepted row has the same logical
+charge. Store it on that run. Recompute the ordinary charge on rejection
+and keep the maximum across runs for the merge. A prior oversized spill
+can make that maximum much larger than the current charge.
+
+At `42dbc16fc62`, the generic value charge accounted for 24/333 CPU
+samples on 64 KiB NULLS FIRST and 14/291 on partitioned rank. A separate
+scan and projection reuse trial saved 5.8% allocation but won only
+61/128 CPU pairs on the eight window controls. Discarded it.
+
+Alternate two warm builds eight times per case and memory setting,
+checking five executions of each 1,000-row query against C per observation.
+Use CPU 10 for the eight window controls and CPU 12 for four partition
+stacks. Each cell reports medians of paired changes.
+
+| work_mem | CPU wins | CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| 64 KiB | 81/96 | −10.09% | −1.69% | <0.01% |
+| 4 MiB | 58/96 | −4.54% | −3.03% | <0.01% |
+
+In a separate trace of the four partition stacks, all four 4 MiB cases
+accepted zero packed offers. At 64 KiB, LIMIT accepted 1,030 and the
+others accepted 1,930 each. These counts exclude the ordinary prefix.
+Three fresh samples per setting on CPUs 8 and
+16 plus six spill controls on CPU 6 gave the following results against C.
+
+| Workload | CPU pairs ≤3× | CPU pairs ≤2× | Candidate C peak / growth KiB | Candidate Lisp peak / growth KiB |
+|---|---:|---:|---:|---:|
+| Windows | 45 → 45/48 | 27 → 26/48 | 17,464 / 3,104 | 163,384 / 3,764 |
+| Partitions | 24 → 22/24 | 10 → 17/24 | 17,788 / 3,336 | 161,308 / 1,748 |
+| Spill | 18 → 18/18 | 12 → 14/18 | 20,420 / 5,972 | 160,728 / 696 |
+
+Both builds passed 29/30 CPU medians at 3× and 90/90 RSS growth pairs
+at 2×. NULLS FIRST at 64 KiB moved from 4.364× to 3.893× with median GC
+CPU of 5.446 and 4.094 ms. The two additional misses were LIMIT at
+4 MiB (2.989× median, 3.569× worst) and singleton partitions at 64 KiB
+(2.538×, 3.040×). Their alternating CPU changes were −0.57% and −9.69%.
+Across all 90 fresh pairs, Lisp CPU rose from 529 to 559 ms and C CPU
+from 261 to 292 ms. Allocation stayed near 225 MB.
+
+Run `python3 dual-report.py`, `python3 gdual-report.py` and
+`python3 summary.py` in `../pg-ha-artifacts/pg-window-order.BNkKo4`.
+These supplemental measurements leave Suite v1 unchanged.
+
 ## Consuming compact hash buckets in aggregates
 
 Plain equijoin aggregates can consume every match for a probe row
