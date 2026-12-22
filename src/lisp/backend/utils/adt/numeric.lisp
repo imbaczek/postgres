@@ -97,14 +97,18 @@ Cache through 38 digits, enough to scale a pair of 64-bit magnitudes."
 
 (declaim (inline sql-numeric-align))
 
+(declaim (inline align-numeric-coefficients))
+
+(defun align-numeric-coefficients (x sx y sy)
+  "Align finite coefficients without constructing a decimal for a running total."
+  (cond ((= sx sy) (values x y sx))
+        ((< sx sy) (values (* x (sql-numeric-power-of-ten (- sy sx))) y sy))
+        (t (values x (* y (sql-numeric-power-of-ten (- sx sy))) sx))))
+
 (defun sql-numeric-align (left right)
-  "Return both finite coefficients and their common display scale.
-Keep the larger scale so comparison and addition need no division or rounding."
-  (let ((x (sql-numeric-coefficient left)) (y (sql-numeric-coefficient right))
-                                           (sx (sql-numeric-scale left)) (sy (sql-numeric-scale right)))
-    (cond ((= sx sy) (values x y sx))
-          ((< sx sy) (values (* x (sql-numeric-power-of-ten (- sy sx))) y sy))
-          (t (values x (* y (sql-numeric-power-of-ten (- sx sy))) sx)))))
+  "Return both finite coefficients and their common display scale."
+  (align-numeric-coefficients (sql-numeric-coefficient left) (sql-numeric-scale left)
+                              (sql-numeric-coefficient right) (sql-numeric-scale right)))
 
 (defun sql-numeric-compare (left right)
   "Compare finite and special numeric values in PostgreSQL's total order."

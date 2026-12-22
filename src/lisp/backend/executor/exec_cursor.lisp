@@ -3811,7 +3811,7 @@ Return a second value indicating whether evaluation needs row context."
 
 (declaim (inline step-scan-aggregate-states))
 
-(defun step-scan-aggregate-states (states kinds input &optional slots)
+(defun step-scan-aggregate-states (states kinds input &optional slots (compare #'compare-3way))
   "Use the shared scalar or read each transition's slot from a borrowed row.
 COUNT(*) ignores its argument, even when every projected value is NULL."
   (declare (type simple-vector states kinds))
@@ -3821,7 +3821,7 @@ COUNT(*) ignores its argument, even when every projected value is NULL."
                        (if slot (svref input slot) +null+))
                      input)))
       (advance-scalar-aggregate states index (svref states index)
-                                value (svref kinds index)))))
+                                value (svref kinds index) compare))))
 
 (defun hash-aggregate-build-lengths (node descriptors)
   "Bind native lengths on the build side before retaining or spilling rows.
@@ -5699,11 +5699,18 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                   (incf matches (integer-join-frequency probe counts key)))
                 matches))))))))
 
-(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata slots)
+(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata slots column)
   "Apply scalar transitions in physical tuple order. Timed scans
 include page acquisition, skipped tuples and EOF, excluding each transition."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
         (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
+        ;; Unlike a filter literal, both extrema operands come from the
+        ;; same physical decoder. Bind its exact representation here.
+        (compare (case (and column (expr-type column))
+                   ((:float4 :float8) #'sql-float-compare)
+                   (:numeric #'sql-numeric-compare)
+                   ((:text :varchar) #'sql-string-compare)
+                   (otherwise #'compare-3way)))
         (timed (and metadata (eq *query-plan-instrumentation-p* t)))
         (started nil)
         (first-p t))
@@ -5717,7 +5724,7 @@ include page acquisition, skipped tuples and EOF, excluding each transition."
                      (record-plan-pull-time metadata (shiftf started nil) first-p)
                      (setf first-p nil))
                    (when states
-                     (step-scan-aggregate-states states kinds value slots))
+                     (step-scan-aggregate-states states kinds value slots compare))
                    (when measure-p (setf started (funcall *statement-observation-clock*))))
                  accepted))
              (reduce-page (page my-xid cache)
@@ -5952,7 +5959,7 @@ caller accepts a single COUNT(*) marker, including through identity views."
                      (when reader
                        ;; A suspended portal need not retain the last deformed row.
                        (values (reduce-scalar-heap table snapshot (shiftf reader nil)
-                                                   (shiftf fallback nil) descriptors metadata slots) t)))))))))))))
+                                                   (shiftf fallback nil) descriptors metadata slots column) t)))))))))))))
 
 (defun sort-merge-keys (keys uuid-p)
   "Verify monotonicity on the full input before skipping the general sort.

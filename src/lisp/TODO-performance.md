@@ -381,6 +381,10 @@ The timed scan still came close to the limit at 2.998× worst.
   [UUID and bigint MIN/MAX](BENCHMARKING-diagnostics.md#p02-uuid-extrema)
   with COUNT reached 1.84× and 1.88× C median CPU. All 16 affected pairs
   passed 3×, including 14 at 2×. Float8 missed once among 24 controls.
+  [Numeric totals and scalar extrema](BENCHMARKING-diagnostics.md#p02-numeric-totals-and-scalar-extrema)
+  cut SUM and AVG allocation by 48%. CPU pairs within 3× rose from 229
+  to 233/244 and those within 2× from 45 to 63. Five SUM batches still
+  missed 3× without GC in the reverse run.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

@@ -413,6 +413,52 @@ and three P05 joins missed once each. All 249 RSS growth pairs passed
 staggered NULLs, Unicode, both header widths and external text extrema
 after three variable-width columns. Suite v1 remains unchanged.
 
+## P02 numeric totals and scalar extrema
+
+Following PostgreSQL's `do_numeric_accum`, SUM and AVG retain a private
+coefficient and display scale across finite decimal additions. The first
+addition involving a decimal creates the accumulator. Integer inputs
+can still sum directly. Finalization checks result bounds and returns
+an immutable value, so a later window row cannot change earlier results.
+For MIN and MAX on one shared heap column, bind the comparator once
+using the physical type. Mixed inputs retain general comparison.
+
+Local archive `../pg-ha-artifacts/pg-numeric-accum.opwVgc` compares
+separate builds against `f001ef93130` and C. The accumulator alone won
+59/64 SUM and AVG CPU comparisons, but mixed extrema slowed 2.66% and
+3× passes fell from 60 to 55/64. That version was discarded.
+
+The combined change repeats the nullable varying-scale and mixed-column
+queries over 8,192 rows, 16 executions per batch. Within each run the
+Lisp servers alternate around a shared C sample. The second run reverses
+launch and initial sample order. The table pools both orders. Changes
+are medians of paired ratios, computed separately from CPU/C medians.
+
+| Input and query | CPU wins | CPU change | Allocation change | Median CPU/C before → after | CPU pairs ≤3× |
+|---|---|---|---|---|---|
+| Varying scales, MIN/MAX and COUNT | 29/32 | −7.55% | +0.01% | 2.07 → 1.89 | 31 → 32 |
+| Varying scales, SUM and COUNT(*) | 23/32 | −3.92% | −47.70% | 2.58 → 2.52 | 28 → 27 |
+| Varying scales, AVG | 27/32 | −4.45% | −48.07% | 2.42 → 2.32 | 31 → 32 |
+| Mixed bigint extrema | 11/16 | −1.48% | +0.86% | 1.80 → 1.75 | 15 → 16 |
+| Mixed numeric extrema | 14/16 | −5.82% | +0.02% | 2.74 → 2.57 | 14 → 14 |
+| Mixed varchar extrema | 12/16 | −5.15% | 0.00% | 2.32 → 2.18 | 15 → 14 |
+| Mixed float8 extrema | 13/16 | −8.87% | 0.00% | 2.74 → 2.44 | 12 → 15 |
+
+All five SUM misses occurred in the reverse run without measured GC.
+In that run, batch CPU ranged from 20.68 to 41.23 ms on the parent, 19.17 to
+38.46 ms on the candidate and 8.18 to 14.99 ms on C. Only one of
+the five mixed misses included GC.
+
+The six timed integer plans retained their node types, row counts and
+loops. Timed passes rose from 35 to 36/36. The separate integer prefix
+holdout fell from 48 to 47/48 with one counts miss. Across these 84
+controls median paired CPU rose 0.29%. Across all 244 comparisons CPU
+passes rose from 229 to 233 at 3× and 45 to 63 at 2×. Both builds
+passed all 244 RSS growth pairs at 2×. Maximum growth was
+3,924/3,888/5,088 KiB and absolute peaks were 164,020/163,860/19,400
+KiB (parent/revised/C). All 40 special-value and window comparisons
+and six nullable layout comparisons matched C. Suite v1 is unchanged.
+
 ## P02 decimal ordering
 
 As in PostgreSQL's `cmp_var_common`, compare finite values without

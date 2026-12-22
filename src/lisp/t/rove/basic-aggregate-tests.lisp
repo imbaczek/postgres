@@ -1588,6 +1588,35 @@
          (= 2 (average-transition-count (svref states 5)))
          (= (+ a b) (sql-numeric-coefficient (average-transition-sum (svref states 5)))))))
 
+(cl-spec:defproperty exact-aggregates-preserve-published-results
+    ((n (range integer -1000000 1000000)) (scale (range integer 0 12)))
+  (:about accumulate-exact-total)
+  (:trials (:normal 64))
+  (let* ((states (vector (make-sum-transition :type :numeric) (make-average-transition)))
+         (kinds #(:sum :avg))
+         (values (list (make-sql-decimal n scale) +null+ 42
+                       (make-sql-decimal (- n) scale) (make-sql-decimal 1 13)))
+         (published nil)
+         (expected nil)
+         (count 0)
+         (sum 0))
+    (dolist (input values)
+      (step-scalar-aggregate-states states kinds (vector input input))
+      (unless (eq input +null+)
+        (incf count)
+        (setf sum (sql-numeric-accumulate sum input)))
+      (push (list sum (sql-numeric-division sum count)) expected)
+      (push (map 'list #'scalar-aggregate-transition-result states) published))
+    (equalp expected published)))
+
+(rove:deftest exact-aggregate-results-are-immutable
+    (unit-check-property 'exact-aggregates-preserve-published-results)
+  (rove:ok (equalp (subquery-test-expected '(("NaN" "NaN")))
+                   (subquery-test-rows
+                    "SELECT sum(n)::text,avg(n)::text FROM (VALUES
+                       (1.20::numeric),(2.3::numeric),('Infinity'::numeric),
+                       (4::numeric),('-Infinity'::numeric),(5::numeric)) v(n)"))))
+
 (rove:deftest scalar-aggregate-uses-current-source-presence
     (let* ((*query-row-presence* #(7))
            (*datum-origin-capture* nil)

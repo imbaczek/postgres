@@ -244,6 +244,36 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
 
 (defstruct sum-transition (value +null+) type)
 
+(defstruct decimal-total
+  "Private SUM or AVG state. SQL decimals are immutable and may still
+be in use by another aggregate or a previous window result."
+  (coefficient 0 :type integer)
+  (scale 0 :type (integer 0 *)))
+
+(defun accumulate-exact-total (total value)
+  "Keep integer totals unboxed when possible and reuse one decimal
+accumulator after the first scaled input. Only finalization checks bounds."
+  (cond ((and (integerp total) (integerp value)) (+ total value))
+        ((sql-numeric-special-p total) (sql-numeric-special-arithmetic "+" total value))
+        ((sql-numeric-special-p value) value)
+        (t
+         (let ((state (if (decimal-total-p total) total
+                          (make-decimal-total :coefficient (sql-numeric-coefficient total)
+                                              :scale (sql-numeric-scale total)))))
+           (multiple-value-bind (x y scale)
+               (align-numeric-coefficients (decimal-total-coefficient state) (decimal-total-scale state)
+                                           (sql-numeric-coefficient value) (sql-numeric-scale value))
+             (setf (decimal-total-coefficient state) (+ x y)
+                   (decimal-total-scale state) scale))
+           state))))
+
+(defun exact-total-result (total)
+  "Publish a bounded SQL number without exposing mutable transition state."
+  (cond ((decimal-total-p total)
+         (sql-numeric-result (decimal-total-coefficient total) (decimal-total-scale total)))
+        ((integerp total) (sql-decimal-coefficient (sql-numeric-result total 0)))
+        (t total)))
+
 (defun scalar-aggregate-transition-result (state)
   ;; Grouped and window aggregates share finalization: empty SUM/AVG is NULL,
   ;; exact totals are bounded at output, and AVG uses numeric division scale.
@@ -254,18 +284,12 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
                (/ (float-average-transition-sum state) (float-average-transition-count state)))))
         ((average-transition-p state)
          (if (zerop (average-transition-count state)) +null+
-             (let ((sum (average-transition-sum state)))
+             (let ((sum (exact-total-result (average-transition-sum state))))
                (if (sql-numeric-special-p sum) sum
-                   (sql-numeric-division
-                    (sql-numeric-result (sql-numeric-coefficient sum) (sql-numeric-scale sum))
-                    (average-transition-count state))))))
+                   (sql-numeric-division sum (average-transition-count state))))))
         ((sum-transition-p state)
          (let ((value (sum-transition-value state)))
-           (if (and (eq (sum-transition-type state) :numeric) (not (eq value +null+))
-                    (not (sql-numeric-special-p value)))
-               (let ((result (sql-numeric-result (sql-numeric-coefficient value) (sql-numeric-scale value))))
-                 (if (integerp value) (sql-decimal-coefficient result) result))
-               value)))
+           (if (eq (sum-transition-type state) :numeric) (exact-total-result value) value)))
         (t state)))
 
 (defstruct json-aggregate-transition
@@ -669,7 +693,7 @@ so arena-backed objects cannot outlive that call."
         ((eq value +null+) state)
         ((eq state +null+) value)
         ((member result-type '(:float4 :float8)) (sql-float-arithmetic "+" state value))
-        (t (sql-numeric-accumulate state value))))
+        (t (accumulate-exact-total state value))))
 
 (declaim (inline aggregate-transition-retains-origin-p))
 
@@ -701,7 +725,7 @@ For supported strict ordered transitions the aggregate has one input."
 
 (declaim (inline advance-scalar-aggregate))
 
-(defun advance-scalar-aggregate (states index state value kind)
+(defun advance-scalar-aggregate (states index state value kind &optional (compare #'compare-3way))
   "Share transition semantics between the bound and general aggregate loops."
   (ecase kind
     (:count (incf (aref states index)))
@@ -713,16 +737,15 @@ For supported strict ordered transitions the aggregate has one input."
     ((:min :max)
      (unless (eq value +null+)
        (when (or (eq state +null+)
-                 (if (eq kind :min)
-                     (not (plusp (compare-3way value state)))
-                     (not (minusp (compare-3way value state)))))
+                 (let ((order (funcall compare value state)))
+                   (if (eq kind :min) (not (plusp order)) (not (minusp order)))))
          (setf (aref states index) value))))
     (:avg
      (unless (eq value +null+)
        (cond ((interval-aggregate-transition-p state) (interval-aggregate-accumulate state value))
              ((float-average-transition-p state) (float-average-accumulate state value))
              (t (setf (average-transition-sum state)
-                      (sql-numeric-accumulate (average-transition-sum state) value))
+                      (accumulate-exact-total (average-transition-sum state) value))
                 (incf (average-transition-count state))))))))
 
 (defun step-scalar-aggregate-states (states kinds inputs)
