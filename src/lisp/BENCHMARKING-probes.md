@@ -2,6 +2,58 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 prepared scan checks after reader registration
+
+At `a7f64d7ab6b`, a prepared point lookup could reuse its binding check
+but still acquired the catalog writer mutex after registering readers.
+Following [CheckCachedPlan](../backend/utils/cache/plancache.c#L961),
+register the files on every admission and recheck validity afterwards.
+Save a token only after a locked check of the table, columns, TOAST,
+index and physical identities. Reuse that result only while the same
+token and generation survive registration. Writers revoke the token
+before editing, including edits that abort without advancing generation.
+
+Toggle the post-registration check on the final build in ABBA order
+three times per type and outcome. Each sample verified 3,000 lookups
+per client at depth 32 with 50,000 keys. CPU fell 6.55% in the median
+paired comparison for one client (39/60 wins) and 5.48% for four
+clients on four cores (48/60 wins). Shared peak / growth reached
+196,092 / 35,444 and 197,628 / 36,652 KiB respectively.
+
+Compare separate builds against C in both startup orders, with four
+clients, five samples per order after warmup, hits and misses on int4,
+int8, UUID, text and varchar(127). The one-core and four-core campaigns
+partly overlapped on disjoint CPUs. CPU changes are paired medians.
+
+| Server cores | CPU wins | CPU | Elapsed | Allocation | Median CPU / C | Pairs ≤3× | Pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 77/100 | −10.66% | −5.70% | −0.01% | 2.508 → 2.249 | 83 → 94 | 5 → 17 |
+| 1 | 69/100 | −2.71% | −2.54% | +0.01% | 1.736 → 1.667 | 100 → 100 | 97 → 97 |
+
+Four-core medians within 3× rose from eight to ten. Five individual
+int4 pairs and one UUID hit still missed. One-core UUID hit CPU rose
+2.28%. All 200 RSS growth pairs met 2× on both builds. Maximum peak /
+growth in KiB was 197,500 / 37,188 before, 197,420 / 37,140 after
+and 48,876 / 34,368 for C.
+
+All 12 four-client mixed controls passed 3× CPU and 2× growth on both
+builds. CPU rose 1.00% (5/12 wins), elapsed fell 2.55%, allocation
+fell 1.50% and CPU pairs at 2× fell from four to two. Peak / growth
+reached 161,192 / 504, 161,028 / 508 and 71,496 / 19,052 KiB for
+parent, candidate and C respectively.
+
+Run `python3 validate.py` and `python3 summary.py r` in
+`../pg-ha-artifacts/pg-bind-path.jRkhrW`. The first exploratory run
+stopped on token revocation. An intermediate build broke lexical
+reader overrides in two unit tests and one legacy test. Its separate
+results (`python3 summary.py ''`) are excluded. The final macro version
+passed 2,647 unit tests, 1,178 legacy checks, strict compilation,
+portal snapshots, TRUNCATE portals, concurrent index DDL, physical
+replay and shutdown. An additional prepared statement returned correct
+results for 1,680 reads per engine across five cycles of DROP INDEX,
+UPDATE, CREATE INDEX, TRUNCATE and reload of table data by another
+session. These supplemental comparisons leave Suite v1 unchanged.
+
 ## P08 transaction cleanup without an assigned XID
 
 At `ec8f37089ac` use the [four-client placement](#p08-scheduling-across-identical-servers)

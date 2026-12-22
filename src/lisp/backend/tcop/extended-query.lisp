@@ -821,15 +821,15 @@ Private name caches require an accepting boundary before registration."
        (= 1 (hash-table-count (prepared-routine-bindings-relations bindings)))))
 
 (defun catalog-read-token-current-p (token)
-  "A match is a hint until confirmed under the catalog mutex."
+  "Test catalog identity and revocation without inspecting shared descriptors."
   (and token (eq token *catalog-read-token*)
        (eq *catalog* (sb-ext:weak-pointer-value token))))
 
 (defun parameter-scan-registration-check (cached spec nodes simple-plan)
   "Return NIL for a stale plan, T for ordinary admission or a revocable check.
 An unlocked hit reads only session state and the token. Never inspect a
-shared descriptor outside the mutex. Confirm the token under writer exclusion
-after obtaining relation locks, as CheckCachedPlan rechecks plan validity."
+shared descriptor outside the mutex. Only cache the token after a
+locked post-registration check of all descriptors and physical identities."
   (let* ((bindings *prepared-routine-bindings*)
          (generation (extended-parameter-scan-generation cached))
          (reuse (and (not simple-plan) (reusable-parameter-scan-bindings-p bindings)))
@@ -851,8 +851,27 @@ after obtaining relation locks, as CheckCachedPlan rechecks plan validity."
               (reuse
                (unless (catalog-read-token-current-p *catalog-read-token*)
                  (setf *catalog-read-token* (sb-ext:make-weak-pointer *catalog*)))
-               (setf (extended-parameter-scan-read-token cached) *catalog-read-token*))
+               *catalog-read-token*)
               (t t)))))))
+
+(defun registered-parameter-scan-current-p (cached spec nodes check)
+  "Recheck plan validity after reader registration, as in CheckCachedPlan.
+Only a prior full check of this scan can authorize reuse. Registration can
+wait behind DDL, so read the revocable token again after publishing the
+reader. A writer invalidates it even when the catalog generation survives."
+  (when (eq check (extended-parameter-scan-read-token cached))
+    (sb-thread:barrier (:memory))
+    (when (and (catalog-read-token-current-p check)
+               (eql (extended-parameter-scan-generation cached) *catalog-durable-generation*))
+      (return-from registered-parameter-scan-current-p t)))
+  (with-catalog-read-lock
+    (and (eql (extended-parameter-scan-generation cached) *catalog-durable-generation*)
+         (parameter-scan-storage-current-p spec nodes)
+         (revalidate-select-relation spec (getf spec :registered-toast) (cddr nodes))
+         (or (eq check t)
+             (and (catalog-read-token-current-p check)
+                  (setf (extended-parameter-scan-read-token cached) check))
+             (prepared-routine-bindings-current-p *prepared-routine-bindings*)))))
 
 (defun call-with-current-parameter-scan (cached function &optional simple-plan)
   "Check dependencies around fresh reader registration. Keep the shared
@@ -867,15 +886,8 @@ plan read-only because another portal may still be executing it."
                      (eq (extended-parameter-scan-bindings cached) *prepared-routine-bindings*)
                      (parameter-scan-registration-check cached spec nodes simple-plan))))
     (when check
-      (with-registered-relation-access
-          (registered xid :read) nodes
-          (unless (and (eql (extended-parameter-scan-generation cached) *catalog-durable-generation*)
-                       (parameter-scan-storage-current-p spec nodes)
-                       (revalidate-select-relation spec (getf spec :registered-toast) (cddr nodes))
-                       (or (eq check t)
-                           (catalog-read-token-current-p check)
-                           (prepared-routine-bindings-current-p *prepared-routine-bindings*)))
-            (return-from call-with-current-parameter-scan nil))
+      (register-query-readers (relation-access-set nodes))
+      (when (registered-parameter-scan-current-p cached spec nodes check)
         (values (funcall function plan (getf prepared :targets)
                          (extended-parameter-scan-columns cached) relations cached)
                 t)))))

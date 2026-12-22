@@ -22,6 +22,17 @@ registrations publish the full set before using the usual shared checks."
                     (try-local-relation-reader *backend* nodes))))
     (when local (accept-relation-catalog-changes) local)))
 
+(defmacro register-query-readers (nodes)
+  "Register a distinct set of files before checking the plan that chose them.
+Expand in the caller's lexical environment, like WITH-REGISTERED-RELATION-ACCESS,
+so scoped reader identity and registration functions apply to both paths."
+  (let ((files (gensym "FILES-")))
+    `(let ((,files ,nodes))
+       (or (try-register-local-query-readers ,files)
+           (let ((reader (get-current-reader-xid)))
+             (register-relation-readers ,files reader)
+             reader)))))
+
 (defmacro with-registered-relation-access
     ((relfilenodes xid mode) relation-expression validation-form &body body)
   "Register relation users before validating catalog state under *WRITE-LOCK*.
@@ -35,10 +46,7 @@ Treat RELFILENODES as read-only because it may alias the input list."
     `(let* ((,nodes (relation-access-set ,relation-expression))
             (,relfilenodes ,nodes)
             (,xid ,(ecase mode
-                     (:read `(or (try-register-local-query-readers ,nodes)
-                                 (let ((reader (get-current-reader-xid)))
-                                   (register-relation-readers ,nodes reader)
-                                   reader)))
+                     (:read `(register-query-readers ,nodes))
                      (:write '(get-current-xid)))))
        (declare (ignorable ,relfilenodes ,xid))
        ,@(when (eq mode :write)

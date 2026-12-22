@@ -694,9 +694,20 @@
          (flet ((scan ()
                   (call-with-current-parameter-scan
                    cached (lambda (&rest args) (declare (ignore args)) :ran))))
+           ;; A dependency check can succeed even though the access path
+           ;; is stale. Never promote that token on a failed registration.
+           (setf (pg-index-valid-p index) nil)
+           (rove:ok (null (scan)))
+           (rove:ok (null (extended-parameter-scan-read-token cached)))
+           (rove:ok (null (scan)) "a retry still checks the invalid index")
+           (with-write-lock (setf (pg-index-valid-p index) t))
            (rove:ok (eq :ran (scan)))
            (let ((token (extended-parameter-scan-read-token cached)))
              (rove:ok (catalog-read-token-current-p token))
+             ;; The original reader is still registered. Reacquiring this
+             ;; nonrecursive mutex would signal a recursive lock error.
+             (with-catalog-read-lock
+               (rove:ok (registered-parameter-scan-current-p cached spec nodes token)))
              (rove:ok (eq :ran (scan)))
              (rove:ok (eq token (extended-parameter-scan-read-token cached)))
              (let ((*catalog* (make-catalog)))

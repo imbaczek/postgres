@@ -312,6 +312,11 @@ medians met 3×.
   3×, including 20/20 for text. All growth pairs passed 2×. Keep
   int8 in both startup orders. It missed three four-core samples in
   the second block and cost 2.51% more CPU across both one-core controls.
+  [Rechecking prepared scans after registration](BENCHMARKING-probes.md#p08-prepared-scan-checks-after-reader-registration)
+  reduced four-core CPU 10.66% and raised passes from 83 to 94/100.
+  All ten medians met 3×, including text at 2.239× / 2.157×. Five
+  int4 pairs and one UUID hit still missed. All 100 one-core and 12
+  mixed CPU pairs passed 3×. Mixed CPU rose 1.00%.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,

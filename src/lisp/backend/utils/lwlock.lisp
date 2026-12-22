@@ -42,7 +42,9 @@ Only use for operations that cannot edit shared descriptors."
 (defmacro with-write-lock (&body body)
   "Revoke saved dependency checks before editing, even if DDL later aborts."
   `(sb-thread:with-mutex ((briefly-wait-for-mutex *write-lock*))
-     (when *catalog-read-token* (setf *catalog-read-token* nil))
+     (when *catalog-read-token*
+       (setf *catalog-read-token* nil)
+       (sb-thread:barrier (:write)))
      ,@body))
 
 (defmacro with-catalog-lock (&body body)
