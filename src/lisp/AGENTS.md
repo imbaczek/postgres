@@ -589,6 +589,23 @@ Remove the trace and its temporary helper after the demo:
   process limit. Spend the budget on the largest measured contributors; isolated
   allocation or kernel gains do not establish that the suites are faster.
 
+### Performance campaign lessons
+
+- **Stop spinning on diminishing-returns walls.** After 2–3 consecutive neutral
+  or negative end-to-end CPU experiments on the same mechanism, record the
+  measured ceiling and pivot to a higher-leverage bottleneck. Confirm a path's
+  share of total CPU before editing it.
+- **Avoid self-inflicted benchmark noise.** Run timed comparisons against an
+  isolated source tree and compiler cache, verify fixture invariants and that
+  peak RSS reflects the OS high-water mark, and reverse startup order or toggle
+  old/new code in the same warmed server before acting on small swings. Report
+  GC time and phase shifts separately rather than chasing single-sample noise.
+- **Re-verify semantics on every fast path.** Whenever bypassing work, check
+  exact PostgreSQL edge cases (rounding/tie-breaking, error suppression under
+  `LIMIT`, row padding/reordering), detach mutable values before returning
+  reused rows, and guard multi-field cache updates against mid-update
+  cancellation and unbumped-generation invalidations.
+
 ## Milestone verification timing
 
 - Keep test data, temporary files, compiler caches, and live logs on disk by
