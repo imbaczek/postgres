@@ -827,6 +827,52 @@
          (= (bytes-to-u32 buffer 7) (length expected))
          (equalp expected (subseq buffer 11)))))
 
+(cl-spec:defproperty integer-batch-matches-data-row
+    ((value (range integer -9223372036854775808 9223372036854775807))
+     (start (range integer 0 16)))
+  (:about encode-integer-text-data-row)
+  (:trials (:normal 100))
+  (let* ((*select-result-formats* nil)
+         (row (vector +int8-min+ +null+ value 0 +int8-max+))
+         (targets '((:type :int8) (:type :int4) (:type :int8) (:type :int2) (:type :int8)))
+         (expected (make-array 128 :element-type '(unsigned-byte 8) :initial-element 255))
+         (end (encode-small-select-data-row row targets expected start))
+         (actual (make-array end :element-type '(unsigned-byte 8) :initial-element 255)))
+    (and (eql end (encode-integer-text-data-row row actual start))
+         (equalp actual (subseq expected 0 end))
+         (null (encode-integer-text-data-row row actual (1+ start))))))
+
+(rove:deftest integer-batch-frame-boundaries
+    (unit-check-property 'integer-batch-matches-data-row)
+  (rove:ok (null (encode-integer-text-data-row (vector (1+ +int8-max+))
+                                               (make-array 64 :element-type '(unsigned-byte 8)) 0))))
+
+(rove:deftest integer-batch-drain-and-fallback
+    (let* ((*backend* (make-backend))
+           (targets '((:type :int8) (:type :int8)))
+           (rows (list #(1 2) #(3 4) (vector +null+ -5)
+                       (vector +int8-min+ +int8-max+) #(6 7))))
+      ;; The first row is sent directly. Two short rows cannot both fit
+      ;; and the extrema need the streaming fallback even after a drain.
+      (setf (backend-select-data-row-buffer *backend*)
+            (make-array 32 :element-type '(unsigned-byte 8)))
+      (dolist (*select-result-formats* '(nil #(0 0) #(1 0) #(1 1)))
+        (let* ((remaining rows)
+               (iterator (make-sql-iterator
+                          (lambda () (when remaining (values (pop remaining) t)))))
+               (expected (make-array 256 :element-type '(unsigned-byte 8)))
+               (end 0))
+          (dolist (row rows)
+            (setf end (encode-small-select-data-row row targets expected end)))
+          (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+            (unwind-protect
+                 (rove:ok (= (length rows) (extended-send-batched-rows out iterator targets)))
+              (close-sql-iterator iterator))
+            (file-position out 0)
+            (let ((actual (make-array 256 :element-type '(unsigned-byte 8))))
+              (rove:ok (= end (read-sequence actual out)))
+              (rove:ok (null (mismatch expected actual :end1 end :end2 end)))))))))
+
 (defun wire-integer-matches-p (value)
   (let* ((expected (format nil "~d" value))
          (size (wire-integer-size value))

@@ -315,6 +315,49 @@ Use the complete ASCII spelling for other formats. Leave short buffers untouched
               (fill buffer (char-code #\0) :start (+ first digits) :end end)))
         end))))
 
+(declaim (inline finish-select-data-row try-store-integer-text))
+
+(defun finish-select-data-row (buffer start position width)
+  "Fill the reserved DataRow header after all fields fit. Return the exclusive end."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start position width))
+  (setf (aref buffer start) (char-code #\D)
+        (aref buffer (+ start 5)) (ldb (byte 8 8) width)
+        (aref buffer (+ start 6)) (ldb (byte 8 0) width))
+  (store-wire-u32 buffer (1+ start) (- position start 1))
+  position)
+
+(defun try-store-integer-text (value buffer position)
+  "Return the end of the signed integer text, or NIL if it would exceed BUFFER."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type (signed-byte 64) value) (type fixnum position))
+  (let ((end (+ position (wire-integer-size value))))
+    (when (<= end (length buffer))
+      (store-wire-integer value buffer end)
+      end)))
+
+(defun encode-integer-text-data-row (row buffer start)
+  "Encode a row whose batch has a known integer text layout.
+The generic encoder also inspects target plists and formats per field.
+NIL leaves scratch at and after START unspecified for the generic retry."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start) (optimize (speed 3)))
+  (let ((position (+ start 7)))
+    (declare (type fixnum position))
+    (when (> position (length buffer)) (return-from encode-integer-text-data-row nil))
+    (loop for value across row
+          for offset = position
+          do (incf position 4)
+             (when (> position (length buffer)) (return-from encode-integer-text-data-row nil))
+             (if (eq value +null+)
+                 (store-wire-u32 buffer offset #xffffffff)
+                 (let ((end (and (typep value '(signed-byte 64))
+                                 (try-store-integer-text value buffer position))))
+                   (unless end (return-from encode-integer-text-data-row nil))
+                   (store-wire-u32 buffer offset (- end position))
+                   (setf position end))))
+    (finish-select-data-row buffer start position (length row))))
+
 (defun encode-small-select-data-row (values targets buffer &optional (start 0))
   "Build a bounded text or binary DataRow at START in BUFFER and return its exclusive end.
 Return NIL when a field needs the streaming encoder or the frame cannot fit."
@@ -346,9 +389,8 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                    ((eq value +null+))
                    ((and (= format 0) (member type '(:int2 :int4 :int8))
                          (typep value '(signed-byte 64)))
-                    (let ((end (+ position (wire-integer-size value))))
-                      (when (> end limit) (return-from encode-small-select-data-row nil))
-                      (store-wire-integer value buffer end)
+                    (let ((end (try-store-integer-text value buffer position)))
+                      (unless end (return-from encode-small-select-data-row nil))
                       (setf position end)))
                    ((and (= format 0) (member type '(:float4 :float8)))
                     (let ((end (try-store-float-text value type buffer position)))
@@ -390,11 +432,7 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                (store-wire-u32 buffer length-offset
                                (if (eq value +null+) #xffffffff
                                    (- position length-offset 4)))))
-    (setf (aref buffer start) (char-code #\D)
-          (aref buffer (+ start 5)) (ldb (byte 8 8) width)
-          (aref buffer (+ start 6)) (ldb (byte 8 0) width))
-    (store-wire-u32 buffer (1+ start) (- position start 1))
-    position))
+    (finish-select-data-row buffer start position width)))
 
 (defun write-frontend-frame-buffer (stream buffer end flush-p)
   "Write BUFFER through END and optionally flush STREAM.

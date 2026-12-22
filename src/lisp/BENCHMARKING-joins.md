@@ -2452,6 +2452,67 @@ miss measured 7.85 ms Lisp and 2.51 ms C (3.132×). Its median was 2.368×.
 All 36 RSS growth pairs met 2×, peaking at 1.397×. Independent absolute
 peaks were 172,244 KiB Lisp and 26,380 KiB C. Suite v1 scores are unchanged.
 
+## P03 and P05 integer text batches
+
+Like [printtup_prepare_info](../backend/access/common/printtup.c),
+the [batch sender](backend/tcop/extended-query.lisp) can inspect
+the target list once. After the immediate first row, all-integer
+text results skip per-field type and format dispatch. Both encoders
+share the integer writer and frame header. A short buffer drains
+prior complete frames before generic retry. Binary and mixed formats
+keep the generic encoder.
+
+At `33c8e223389`, alternate the original and compiled functions in
+one server per fixture. Each observation checks four repetitions of
+the usual query batch, reversing the order of C and both Lisp arms
+on alternate steps. CPU and elapsed changes are median paired deltas.
+
+| Workload | CPU wins | CPU | Elapsed | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|---:|
+| P05 bigint rows | 10/12 | −5.08% | +0.42% | 12 → 12 | 4 → 10 |
+| P05 all nine joins including bigint rows | 53/108 | +0.30% | +0.98% | 107 → 105 | 68 → 72 |
+| P03 bounded probes returning 10,000 rows | 16/24 | −6.77% | −3.14% | 24 → 24 | 23 → 22 |
+| P03 all 15 bounded cases | 62/120 | −1.86% | +1.14% | 117 → 115 | 104 → 104 |
+
+Bigint output moved from 2.033× to 1.923× C. The other eight
+queries return a single aggregate row and never enter the batch
+encoder. All nine CPU medians met 3×. The two additional misses were
+the integer residual counts. For P03 use the million-row fixture
+after sequential and equality scans, verifying ordered index plans.
+An abbreviated setup stopped at the C bitmap scan for 0.01% LIMIT
+100. With the full setup, all 15 bounded medians met 3×. The three
+10,000-row results moved from 1.775× to 1.692× together. The other
+96 pairs split 46 wins with CPU up 1.39%.
+
+Separate builds compared three C/Lisp samples per case. Joins shared
+a server pair per case. Window controls used three fresh server pairs.
+All 15 CPU
+medians met 3× on both builds, but individual passes fell from 45
+to 39 at 3× and 27 to 25 at 2×. Text join and parameterized index
+each missed once. Four 64 KiB window controls missed once each
+(bigint LAG, smallint LEAD, frame and varchar). The six window
+controls won 37/72 same-server CPU pairs (−1.45%), with bigint LAG
+up 12.08%. The wider window matrix won 65/128 (−1.01%) and the
+partition stacks 38/64 (−6.44%). Median allocation changed by less
+than 0.01% in all three groups. Increasing the spill checks from
+eight to 32 queries per timing split 36/72 CPU wins (−0.46%).
+Bigint LAG split 6/12 (+1.67%). The varchar control went from
+−3.15% to +9.84% despite using the generic encoder throughout.
+Keep watching short and spill cases.
+
+All 45 fresh RSS growth pairs met 2× on each build. Maximum peak /
+growth in KiB was 164,380 / 4,852 → 164,848 / 5,028 Lisp and
+26,688 / 11,988 → 26,364 / 11,652 C. An earlier build shared a
+compiler cache with a reload test, timed out starting a join server
+and missed 18/18 spill RSS comparisons. Isolate reloads from timing.
+
+In the final wire check, all 2,048 rows matched C for default text,
+explicit text, binary and mixed formats. The sender called the integer encoder 2,047
+times in each text mode and never in the other two. Suite v1 is
+unchanged. In `../pg-ha-artifacts/pg-row-layout.NFWUUO` use
+`balanced-report.py`, `range-report.py`, `summary.py`, `paired.py`,
+`holdouts.py`, `holdreport.py`, `longreport.py` and `final.py`.
+
 ## Integer text output for returned rows
 
 The `int8_rows` profile in `../pg-ha-artifacts/pg-row-joins.7HGNKM`

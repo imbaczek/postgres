@@ -541,6 +541,10 @@ The timed scan still came close to the limit at 2.998× worst.
   and 135/135 RSS growth pairs. [Single-column LIMIT output](BENCHMARKING-diagnostics.md#p03-single-column-limit-output)
   reduced allocation 91% for 10,000-row ordered probes. The refresh
   passed 81/135 CPU and 135/135 RSS growth pairs.
+  [Integer text batches](BENCHMARKING-joins.md#p03-and-p05-integer-text-batches)
+  later saved 6.77% CPU on bounded probes returning 10,000 rows.
+  Monitor smaller results (+1.39% across 96 pairs) and the four
+  isolated spill misses in the fresh window controls.
   [Bounded leaf intervals](BENCHMARKING-diagnostics.md#p03-bounded-leaf-intervals)
   reduced broad ordered CPU 21.53% in paired trials. The supplemental
   refresh passed 77/135 CPU and 135/135 RSS growth pairs. Ordered

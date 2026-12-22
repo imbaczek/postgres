@@ -1029,16 +1029,23 @@ while no outer encoder owns it. Oversized fields still use streaming."
 (defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
   "Send an unbounded result, writing runs of complete small frames together.
 PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
-  (let ((buffer nil) (count 0)
+  (let ((buffer nil) (count 0) (integer-text-p nil)
                      (flush-p (not (eq stream *buffered-select-stream*)))
                      (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
     (with-frontend-frame-batch (stream buffer used drain)
       (flet ((emit (row)
                (check-select-data-row-layout row targets)
                (unless buffer
-                 (setf buffer (extended-data-row-buffer)
+                 ;; As in printtup_prepare_info, inspect the target list once.
+                 (setf integer-text-p (and (every #'zerop *select-result-formats*)
+                                           (every (lambda (target)
+                                                    (member (getf target :type) '(:int2 :int4 :int8)))
+                                                  targets))
+                       buffer (extended-data-row-buffer)
                        *extended-data-row-buffer-in-use-p* t))
-               (let ((end (encode-small-select-data-row row targets buffer used)))
+               (let ((end (if integer-text-p
+                              (encode-integer-text-data-row row buffer used)
+                              (encode-small-select-data-row row targets buffer used))))
                  (when (and (null end) (plusp used))
                    (drain nil)
                    (setf end (encode-small-select-data-row row targets buffer)))
