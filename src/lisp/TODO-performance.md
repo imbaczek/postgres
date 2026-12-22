@@ -21,6 +21,9 @@ on the same engine passed 54/54 CPU pairs for those three phases and
 809/810 across six full range matrices. Repeated probes still showed
 occasional misses under concurrent load. Run the standalone range check
 separately when diagnosing these tails.
+The remaining 5000 bp LIMIT 10000 miss is consistent with
+[insert-triggered autovacuum](BENCHMARKING-diagnostics.md#p03-autovacuum-overlap-on-the-broad-bounded-range).
+Six timed overlaps exceeded 3× process CPU. All six immediate repeats passed.
 
 The [shared page admission qualification](BENCHMARKING.md#suite-v1-after-shared-page-admission-changes)
 at `8a0f98ab596` passed 167/167 CPU medians, 161/167 complete phases

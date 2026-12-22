@@ -2,6 +2,50 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P03 autovacuum overlap on the broad bounded range
+
+The strongest explanation for the [8.901× sample](#p03-bounded-range-tail-checks)
+is an insert-triggered autovacuum during the 5000 bp LIMIT 10000 query.
+The [sampler](t/foreign-key-performance.py#L113) counts all Lisp server
+threads and the C session backend. The original observation recorded
+8.722 ms versus 0.980 ms C, 386,272 allocated bytes and zero GC. It
+did not retain thread IDs. A second spike on that query in `after.jsonl`
+split 8.085 ms into 1.767 ms backend, 6.300 ms on a separate thread
+and 0.019 ms postmaster. The OS reported the other thread as `sbcl`.
+
+On the same engine, match live SBCL thread names to OS thread IDs and
+measure worker CPU with the thread clock. Like [C PostgreSQL](../backend/postmaster/autovacuum.c#L3273),
+[pg-lisp](backend/commands/vacuum.lisp#L708) can vacuum on insert count
+alone. The first pass ran during the million-row load. Between 244,000
+and 739,000 inserts remained after that pass, with zero dead tuples.
+The [scheduler](backend/commands/vacuum.lisp#L957) revisited the table
+5.000–5.012 seconds later, during the bounded queries when timings aligned.
+
+For diagnosis only, vary the delay before loading and start the final
+probe just before the expected maintenance poll. Keep the SQL, ordered
+result checks and autovacuum settings unchanged. Each row summarizes
+three fresh server pairs. CPU ratios include the entire Lisp process.
+
+| Timing | SQL backend ms | Scheduler ms | GC ms | CPU / C |
+|---|---:|---:|---:|---:|
+| Overlap without GC | 1.715–1.863 | 3.922–5.905 | 0 | 4.99–6.95× |
+| Immediate repeat | 1.693–1.749 | 0 | 0 | 1.47–1.69× |
+| Overlap with GC | 1.699–1.796 | 8.139–10.592 | 2.255–2.517 | 9.41–11.01× |
+| Immediate repeat | 1.587–1.676 | 0 | 0 | 1.53–1.62× |
+
+All six overlapping probes enclosed a complete autovacuum job on
+`range_workload`. Without GC, heap work consumed 3.757–5.737 ms and
+the process allocated 280,256–280,528 bytes during the job. Compared
+with the earlier 1000 bp LIMIT 10000 probe, the original sample allocated
+280,240 extra bytes and the second spike allocated 280,432 extra bytes.
+This reproduces the mechanism but cannot prove which thread ran in the
+original interval. Keep the miss in the score. For future diagnosis,
+retain per-thread CPU deltas and the maintenance thread ID alongside
+the process total. The unaligned instrumented matrix passed 134/135
+CPU pairs, missing once on 10 bp LIMIT 100. In
+`../pg-ha-artifacts/pg-range-worker.BHzgng`, run `python3 original.py`, `python3 verify.py`,
+`python3 aligned.py last` and `python3 aligned.py align`.
+
 ## P03 bounded range tail checks
 
 The [window qualification](BENCHMARKING.md#suite-v1-after-window-peer-and-projection-changes)
