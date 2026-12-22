@@ -2047,6 +2047,45 @@ while preserving durable dead pointers, index removal and slot reuse
 in that order. Keep the integrity checks and measure checkpoint work
 separately.
 
+### P03 wide DELETE overflow and home reads
+
+At `9c982fec010`, isolate the two costs above using the bulk and
+holdout groups of [the DELETE comparison](#separating-delete-from-vacuum).
+Use one server per group per experiment on CPUs 9 and 16. Repeat
+parent, trial, trial, parent four times per layout. Repopulate each
+time, verify counts after each phase and check final frozen coverage.
+Pair adjacent samples and include GC. For combined CPU, sum DELETE
+and its following VACUUM before computing each paired change.
+
+* Allow 32 KiB of extra transaction spool space during DELETE only.
+  Separate seal probes counted 8,399,056 bytes for bulk varchar.
+  The extra space kept all 64 records resident instead of 63.
+  The other five layouts stayed resident in both modes.
+  Avoiding overflow reduced median process reads
+  from 4.417 to 4.186 MB and writes from 16.903 to 16.788 MB.
+  The median WAL advance was unchanged at 8.402 MB.
+* In two separate traces per layout, bulk varchar read heap blocks
+  512 through 1020 once each in order. None of the 509 home reads
+  occurred inside row claim validation. The other five layouts
+  recorded zero home reads. Following PostgreSQL's
+  [batched heap scan](../backend/access/heap/heapam.c#L538), try
+  the existing eight-page read window on cache misses during heap
+  scan acquisition. Median bulk varchar DELETE read calls fell from
+  524 to 80 with essentially unchanged read volume.
+
+| Trial | Bulk varchar DELETE wins | CPU | Allocation | Combined CPU | Other DELETE wins | Other DELETE CPU | Shared peak / growth KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Extra space | 6/8 | −7.13% | −4.91% | −1.12% | 16/40 | +0.68% | 328,720 / 168,864 |
+| Read window | 5/8 | −2.17% | +0.74% | −8.79% | 19/40 | +0.97% | 331,816 / 171,120 |
+
+Discard both. Extra space moves the overflow threshold and leaves
+smaller layouts untouched. Most of the apparent combined gain in
+the second comparison came from VACUUM (−9.96%), which already
+has its own read window. Neither experiment demonstrates a broad
+reduction in foreground CPU. Suite v1 is unchanged. Run
+`python3 report.py`, `python3 areport.py` and `python3 validate.py`
+in `../pg-ha-artifacts/pg-cleanup-overflow.odPURY` for the results.
+
 ### P03 clean page reuse after DELETE
 
 At `9ac31eaf778`, count [home page reads](backend/storage/smgr.lisp)

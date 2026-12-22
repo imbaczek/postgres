@@ -651,6 +651,9 @@ The timed scan still came close to the limit at 2.998× worst.
   shows that spool overflow adds three checksum passes for the bulk
   varchar DELETE. The smaller varchar misses do not overflow. Focus
   on foreground page movement shared across sizes.
+  [Avoiding overflow and batching home reads](BENCHMARKING-diagnostics.md#p03-wide-delete-overflow-and-home-reads)
+  did not help across layouts. Row claims made no duplicate home
+  reads. Keep the 8 MiB limit and target bytes moved per dirty page.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
