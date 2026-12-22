@@ -330,17 +330,11 @@ Compact redo actions cannot describe these additional changes."
   status)
 
 (defun vacuum-visible-inserter-p (raw-xmin xmin oldest-xmin freeze-cutoff)
-  "Check a normal insert without a deleter that can stay unfrozen.
-Single-row loads walk consecutive XIDs. Read the terminal window directly
-to avoid populating the hot pairs and hash bucket for every tuple."
+  "Check a normal insert without a deleter that can stay unfrozen."
   (and (>= raw-xmin +first-normal-xid+)
        (< xmin oldest-xmin)
        (>= xmin freeze-cutoff)
-       (let ((cache *clog-terminal-status-cache*))
-         (or (and cache
-                  (eql (clog-window-status (svref cache +clog-terminal-window-slot+) xmin)
-                       +clog-committed+))
-             (xid-committed-p xmin)))))
+       (xid-committed-p xmin)))
 
 (defun vacuum-pack-visible-survivors (source page oldest-xmin indexed)
   "Pack a page of normal tuples with old committed inserts and deletes.

@@ -30,6 +30,31 @@
                   (= before raw +clog-in-progress+)
                   (= after +clog-committed+)))))))))
 
+(rove:deftest packed-visibility-preserves-hot-entries-across-a-scan
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((cache (make-clog-terminal-status-cache))
+              (*clog-terminal-status-cache* cache)
+              (next +clog-visibility-window-xids+))
+         (clog-set 40 +clog-committed+)
+         (clog-set 41 +clog-aborted+)
+         ;; Include direct-map collisions with both hot entries, every
+         ;; bit position in a byte and the last XID in this window.
+         (let ((keys (list 168 169 170 171 (1- next))))
+           (dolist (xid keys)
+             (clog-set xid (if (oddp xid) +clog-committed+ +clog-aborted+)))
+           (clog-set next +clog-committed+)
+           (clog-get-for-visibility 40)
+           (clog-get-for-visibility 41)
+           (let ((before (copy-seq cache)))
+             (dolist (xid keys)
+               (rove:ok (= (clog-get-for-visibility xid)
+                           (if (oddp xid) +clog-committed+ +clog-aborted+))))
+             (rove:ok (equalp cache before)))
+           (rove:ok (= +clog-committed+ (clog-get-for-visibility next)))
+           (rove:ok (= +clog-aborted+ (clog-get-for-visibility 41)))
+           (rove:ok (= +clog-committed+ (clog-get-for-visibility 40))))))))
+
 (rove:deftest packed-visibility-only-reuses-terminal-bits
     (unit-check-property 'packed-visibility-observes-pending-commits)
   (call-with-queued-clog-test

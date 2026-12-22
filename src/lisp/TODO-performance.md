@@ -102,6 +102,14 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   Leave that approach aside. The compactor accepted 13,320/13,320
   attempts. Page staging and append together accounted for a median
   90.80% of allocated bytes across 30 VACUUMs.
+  The [publication trace](BENCHMARKING-diagnostics.md#p03-publication-after-pruning)
+  found all 5,085 indexed first-pass images already deferred.
+  Slot reuse still publishes a second image after index cleanup.
+  [Packed transaction status hits](BENCHMARKING-diagnostics.md#p03-packed-transaction-status-hits)
+  cut scan and ANALYZE CPU 7.77% across single-row loads. All 24
+  passed 2×. The complete comparison reached 297/396 CPU pairs at
+  3× and 396/396 growth pairs at 2×. Watch initial bulk VACUUM.
+  Cleanup still missed all nine medians and 94/96 CPU pairs.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

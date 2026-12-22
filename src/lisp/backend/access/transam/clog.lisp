@@ -24,7 +24,8 @@
   (logand xid +xid-mask+))
 
 (defun clog-byte-index (xid) (floor (xid32-of xid) 4))
-(defun clog-bit-shift (xid) (* 2 (mod (xid32-of xid) 4)))
+(declaim (inline clog-bit-shift))
+(defun clog-bit-shift (xid) (* 2 (logand xid 3)))
 
 (defvar *clog-pending-commits* (make-hash-table :test #'eql)
   "Process-local map from 32-bit XID to completion, protected by CLOG lock.
@@ -422,14 +423,17 @@ BASE is a full XID, so a repeated low word in a later epoch cannot hit."
   stream base end
   (bytes (make-array +clog-visibility-window-bytes+ :element-type '(unsigned-byte 8))))
 
+(declaim (sb-ext:maybe-inline clog-window-status))
+
 (defun clog-window-status (window xid)
   "Return only immutable statuses. A zero slot might already have a
 pending commit or a new on-disk status and must use the live lookup."
+  (declare (optimize (speed 3)))
   (when (and window *clog-stream* (eq *clog-stream* (clog-visibility-window-stream window))
              (<= (clog-visibility-window-base window) xid)
              (< xid (clog-visibility-window-end window)))
     (let ((status (ldb (byte 2 (clog-bit-shift xid))
-                       (aref (clog-visibility-window-bytes window)
+                       (aref (the (simple-array (unsigned-byte 8) (*)) (clog-visibility-window-bytes window))
                              (ash (- xid (clog-visibility-window-base window)) -2)))))
       (when (or (= status +clog-committed+) (= status +clog-aborted+)) status))))
 
@@ -475,16 +479,19 @@ An accepted completion reads committed while its raw status remains IN_PROGRESS.
           (clog-read-status-under-lock xid)))))
 
 (defun clog-get-for-visibility (xid)
+  (declare (optimize (speed 3)) (inline clog-window-status))
   (let ((cache *clog-terminal-status-cache*))
     (cond ((null cache) (clog-get xid))
           ((eql xid (svref cache 0)) (svref cache 1))
           ((eql xid (svref cache 2)) (svref cache 3))
+          ;; The packed window already owns immutable statuses. Streaming
+          ;; through it need not evict the hot pairs or rewrite a bucket.
+          ((clog-window-status (svref cache +clog-terminal-window-slot+) xid))
           (t (let* ((slot (+ +clog-terminal-cache-bucket-offset+
                              (* 2 (logand xid (1- +clog-terminal-cache-buckets+)))))
                     (status (if (eql xid (svref cache slot))
                                 (svref cache (1+ slot))
-                                (or (clog-window-status (svref cache +clog-terminal-window-slot+) xid)
-                                    (clog-prefetch-terminal-status cache xid)
+                                (or (clog-prefetch-terminal-status cache xid)
                                     (clog-get xid)))))
                (when (or (eql status +clog-committed+) (eql status +clog-aborted+))
                  ;; Session probes can reuse this vector after cancellation.

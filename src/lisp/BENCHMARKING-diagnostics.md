@@ -2527,6 +2527,116 @@ profile failed its accounting check when the parser skipped negative
 allocation deltas. The repeat disabled wrapper allocation sampling. Allocation in
 the table comes from the separate uninstrumented comparisons.
 
+## P03 publication after pruning
+
+Trace three fresh cleanups for each of the nine existing deletion
+layouts at `16840202b57`. As in PostgreSQL's
+[lazy VACUUM](../backend/access/heap/vacuumlazy.c), index entries
+must disappear before the heap can reuse their slots. pg-lisp first
+logs pruned pages with dead pointers. When the storage owner accepts
+a [validated resident record](backend/storage/smgr.lisp#L562), reads
+can use those immutable bytes until replacement or writeback.
+
+All 5,085 initial heap images in the 21 indexed cleanups took that
+path. There were zero immediate scalar or batched relation writes
+for those images. The second heap pass still encoded another set of
+pages. Deferring the first home write again cannot help these cases.
+The two unindexed layouts reclaim slots during the first pass.
+
+| Indexed layout | Deferred pages | First heap MB | Index MB | Reuse MB | Reuse publication CPU share |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 443 | 3.30 | 1.81 | 3.32 | 31.53% |
+| Bulk int8 | 443 | 3.30 | 2.54 | 3.32 | 27.76% |
+| Shuffled int4 | 177 | 1.32 | 0.73 | 1.33 | 16.80% |
+| Shuffled int8 | 177 | 1.32 | 1.02 | 1.33 | 16.03% |
+| Indexed varchar | 409 | 2.98 | 0.24 | 2.99 | 32.64% |
+| Single int4 | 23 | 0.17 | 0.09 | 0.17 | 11.86% |
+| Single shuffled int8 | 23 | 0.17 | 0.13 | 0.17 | 9.88% |
+
+Cells are medians. MB counts the encoded primary page records,
+including their spool prefixes and associated map pages. CPU share
+divides process CPU in maintenance commits during reuse, including
+the final terminal, by statement CPU. The counters include GC and
+instrumentation. Heap-only varchar encoded 7.47 MB in bulk and
+0.75 MB after single inserts. Maximum absolute RSS was 253,520 KiB
+and maximum growth was 93,528 KiB. Run `python3 report.py` in
+`../pg-ha-artifacts/pg-cleanup-copies.RgzSqG` to reproduce the trace.
+
+## P03 packed transaction status hits
+
+Like [TransactionIdGetStatus](../backend/access/transam/clog.c#L738),
+read the two status bits directly for the requested transaction.
+After the two hot entries, [clog-get-for-visibility](backend/access/transam/clog.lisp)
+can return a terminal window hit without rewriting both entries and a
+hash bucket. Use the same lookup for the first VACUUM and cleanup.
+Window bounds include the epoch. An in-progress bit still needs a
+live check for pending commits. The existing limitation remains for
+external truncation of a file whose terminal bits are already cached.
+
+On the three 5,000-transaction layouts, the first VACUUM found 4,996
+window hits and four misses per table. Cleanup found 4,495 window hits
+per table. On 100,000 rows loaded in batches, the initial integer
+VACUUM used only 635 window hits. Repeat VACUUM and forced freeze
+recorded no lookups inside locked heap vacuum in any of the nine cases.
+
+The [four cleanup groups](#p03-vacuum-cleanup-reference) alternated
+the parent `16840202b57`, C and candidate in forward and reverse order
+on each fixture. CPU changes are medians of paired ratios including GC.
+Keep all 396 observations outside the frozen Suite v1 score.
+
+| Group | CPU wins | CPU change | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|
+| Single int4 | 24/48 | −2.14% | 37 → 37 | 35 → 36 |
+| Single shuffled int8 and varchar | 41/60 | −5.83% | 42 → 43 | 36 → 36 |
+| Bulk | 100/216 | +1.35% | 162 → 162 | 161 → 162 |
+| Shuffled and indexed varchar | 29/72 | +2.82% | 55 → 55 | 54 → 53 |
+| All | 194/396 | +0.42% | 296 → 297 | 286 → 287 |
+
+Across single-insert layouts, CPU fell 5.23%. Scans and ANALYZE
+won 22/24 pairs with CPU down 7.77% and elapsed time down 8.00%.
+All 24 passed 2×. The complete comparison kept 28/38 CPU medians at
+3× and gained one complete phase to 28. Median paired allocation
+was flat. All 396 RSS growth pairs passed 2× on both builds.
+Maximum absolute RSS for parent / candidate / C was 273,388 /
+273,740 / 144,608 KiB. Maximum growth was 113,892 / 114,276 /
+130,284 KiB.
+
+Post-delete VACUUM still passed just 2/96 CPU pairs at 3× per build,
+with the median ratio moving from 4.537× to 4.591×. Bulk and
+holdout CPU rose 2.08% overall. To check for a regression, alternate
+the three lookup functions on the candidate server with the same
+bit-shift helper in both arms. Use three ABBA blocks per case,
+then three BAAB blocks on fresh servers. Initial VACUUM rose
+5.65% and 0.27% respectively. Across both orders cleanup fell
+3.82% and initial VACUUM rose 3.83%. Across all 288 comparisons
+CPU rose 0.65% with 139 wins. Summed CPU rose from 993.44 to
+1,033.77 ms including 46.05 and 86.60 ms of GC. Subtracting GC
+for diagnosis gave 947.39 and 947.17 ms. On this basis initial
+VACUUM still rose from 99.49 to 100.28 ms with 26/72 wins, and
+repeat VACUUM from 8.30 to 8.70 ms with 31/72 wins. Watch initial
+VACUUM and GC separately.
+
+The separate P01–P03 reference passed 90/90 CPU pairs at 3× and
+59 at 2×. RSS growth passed 88/90 at both limits. Two scans
+(`P01.memory` sample 1 and `P02.counters` sample 2) inherited
+unchanged pre-scan peaks of 337,048 and 340,632 KiB. Compilation
+was active in the shared cache during this run. Maximum absolute
+RSS was 340,632 / 29,704 KiB and growth 83,128 / 15,448 KiB for
+Lisp / C. Repeat only those two cases with an isolated warm cache.
+All six pairs passed CPU at 3× and growth at 2×, with maximum peaks
+160,252 / 17,636 KiB and growth 400 / 3,248 KiB. Keep the two
+original misses. Use separate compilation caches for reload tests.
+
+Strict compilation, 2,633 unit tests, 1,178 legacy checks, portal
+and snapshot tests, async commit and pending status failure cases,
+concurrent VACUUM, autovacuum freeze, physical replay, crash recovery
+and shutdown passed. Suite v1 was unchanged.
+
+Archive `../pg-ha-artifacts/pg-cleanup-copies.RgzSqG` includes
+the earlier VACUUM-only trial (`verify`), shared lookup prototype
+(`window`), compiled comparison (`python3 audit.py`) and controls
+(`python3 byphase.py isolate*.jsonl reverse*.jsonl`).
+
 ## P03 transaction status read-ahead
 
 PostgreSQL's [TransactionIdGetStatus](../backend/access/transam/clog.c)
