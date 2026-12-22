@@ -155,7 +155,12 @@ statuses can be reused across pages, and the cache lasts for this scan."
                                        (member (pg-column-type column) '(:int2 :int4 :int8 :uuid))))
                                 (pg-class-columns table))
                       (make-array +analyze-sample-size+))))
-    (declare (type double-float weight))
+    ;; Even 2^32 heap blocks of 8 KiB fit in a 64-bit build's fixnum.
+    ;; NEXT can skip past the relation by an arbitrary number of rows.
+    (declare (type double-float weight)
+             #+64-bit (type fixnum row-count tuple-bytes)
+             (inline heap-page-xid-fields page-u16)
+             (optimize (speed 3)))
     (dotimes (block nblocks)
       (check-for-interrupts)
       (with-buf-read-page (page relfilenode block :main scratch)
@@ -166,9 +171,9 @@ statuses can be reused across pages, and the cache lasts for this scan."
               (when (heap-page-item-visibility page off snapshot my-xid state)
                 (incf row-count)
                 (incf tuple-bytes len)
-                (when (or (< row-count +analyze-sample-size+) (= row-count next))
+                (when (or (< row-count +analyze-sample-size+) (eql row-count next))
                   (analyze-add-reservoir-tuple page off len row-count sample positions)
-                  (when (= row-count next)
+                  (when (eql row-count next)
                     (multiple-value-setq (next weight) (analyze-next-selection row-count weight))))))))))
     (values row-count (coerce sample 'vector) tuple-bytes nblocks
             (when positions

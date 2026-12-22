@@ -1404,6 +1404,8 @@ A NIL result leaves ownership with the caller."
 
 (declaim (inline heap-page-item-visibility))
 
+(declaim (sb-ext:maybe-inline heap-page-xid-fields))
+
 (defun heap-page-xid-fields (page offset)
   "Read the adjacent raw xmin and xmax fields without boxing a combined XID word."
   #+x86-64

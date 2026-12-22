@@ -911,6 +911,46 @@ scan choices and candidate counts matched the parent. See the local
 archive `../pg-ha-artifacts/pg-sample-decode.ktPovy` for raw evidence.
 These diagnostics leave the frozen Suite v1 score unchanged.
 
+### ANALYZE visibility loop
+
+The [reservoir scan](backend/commands/analyze.lisp) can inline the
+existing checked XID and infomask readers. On 64-bit SBCL, the exact
+visible row count and tuple byte total fit fixnums even at the heap
+block limit. The next selection ordinal stays unbounded because a
+geometric skip can overshoot the table. Against `682c19a20aa`, compare
+all five return values under identical random draws on newly loaded
+tables, after DELETE and after VACUUM FREEZE. All 135 comparisons
+matched, including the owned sample bytes and physical ordering.
+
+On the candidate server alternate the parent sampler and compiled
+candidate in both orders, eight pairs per input, 15 ANALYZE calls
+per batch. Use CPU 9 for the three 36,000-row inputs and CPU 11
+for the skew and varchar controls. Last column uses three fresh
+server pairs per input on CPU 6 at the 300-row target.
+
+| Input | CPU wins | Paired CPU | Allocation | Median CPU / C before → after |
+|---|---:|---:|---:|---:|
+| Integer | 6/8 | −10.32% | +0.38% | 2.598× → 2.293× |
+| Float | 8/8 | −18.44% | −0.33% | 2.260× → 1.966× |
+| Numeric | 6/8 | −14.90% | +0.32% | 2.477× → 2.145× |
+| Wide skew | 5/8 | −3.14% | +0.04% | |
+| Varchar join input | 5/8 | −2.61% | −0.60% | |
+
+At the 300-row target, CPU passes rose from 8 to 9/9 at 3× and
+zero to two at 2×. At default settings passes fell from 24 to 23/24
+at both thresholds. One residual range execution took 3.186× C
+with a 1.588× median. Default float ANALYZE rose from 18.30 to
+24.31 ms while C rose from 169.61 to 260.41 ms. All 33 RSS growth
+pairs met 2× on both builds. Maximum peak / growth in KiB was
+166,368 / 6,248 → 166,528 / 6,480 for Lisp and 28,712 / 14,124 →
+28,564 / 13,896 for C.
+
+Strict compilation, 2,631 unit tests, 1,178 legacy checks and portal
+snapshots passed. All 118 planner records and nine execution node
+sequences matched. See `paired-ab.log`, `paired-extra.log`, `seed.log`
+and `verify.py` in `../pg-ha-artifacts/pg-sample-loop.AK1W2u`.
+The supplemental runs leave Suite v1 unchanged.
+
 ## Planner statistics and costing
 
 The same harness accepts `--analyze-memory` and an optional
