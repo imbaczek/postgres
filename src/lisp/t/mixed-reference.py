@@ -1,10 +1,11 @@
-"""Compare P01 serial transactions across simple-query message boundaries outside Suite v1."""
+"""Compare P01 wire modes or interleaved Repeatable Read transactions outside Suite v1."""
 
 import argparse
 import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import select
 import signal
@@ -13,6 +14,8 @@ HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "workload-reference.py"))
 memory = reference["memory"]
 OPTIONS, = (args for _, case, args in reference["cases"]() if case == "mixed_serial")
+KEY_STRIDE = 16
+STEPS = OPTIONS.repeat * 16
 NAME = "P01.mixed"
 MODES = ("serial", "pipeline", "batch")
 RECOVERY_POINTS = ("after-page-images", "after-wal-flush", "acknowledged")
@@ -76,8 +79,8 @@ def measure(conn, server, sample, mode, *, async_commit=False):
 
     def exercise(connection):
         for worker in range(memory["CLIENT_COUNT"]):
-            for i in range(OPTIONS.repeat * 16):
-                transaction(connection, i * 16 + worker, mode)
+            for i in range(STEPS):
+                transaction(connection, i * KEY_STRIDE + worker, mode)
 
     record = reference["measure_record"](conn, pid, server, sample, NAME, mode, exercise,
                                          ready, configuration(mode, async_commit=async_commit), capture_wal=True)
@@ -88,13 +91,82 @@ def measure(conn, server, sample, mode, *, async_commit=False):
 def check_table(conn, mode, extra_updates=0):
     """Check all measured commits and any durable recovery probes on key zero."""
     def expected_row(i):
-        step, worker = divmod(i, 16)
-        updated = step < OPTIONS.repeat * 16 and worker < memory["CLIENT_COUNT"]
+        step, worker = divmod(i, KEY_STRIDE)
+        updated = step < STEPS and worker < memory["CLIENT_COUNT"]
         return [str(i), str(i % 64 + updated + (extra_updates if i == 0 else 0)), "x" * 80]
 
     expected = [expected_row(i) for i in range(OPTIONS.rows)]
     if conn.query("SELECT id,grp,payload FROM items ORDER BY id") != expected:
         raise ValueError(f"{mode} final table mismatch")
+
+
+def repeatable_read_configuration(async_commit):
+    return dict(rows=OPTIONS.rows, repeat=OPTIONS.repeat, clients=memory["CLIENT_COUNT"],
+                synchronous_commit="off" if async_commit else "on", isolation="repeatable read",
+                setup_synchronous_commit="on", final_lisp_drain=True)
+
+
+def measure_repeatable_read(connections, server, sample, async_commit):
+    """Interleave four sessions so each group takes its snapshots before any UPDATE."""
+    baseline = reference["ready_processes"](connections, server)
+    workload = repeatable_read_configuration(async_commit)
+    first = connections[0]
+    first.query("SET synchronous_commit=on")
+    memory["prepare"](first, "mixed_serial", OPTIONS.rows, reference=server is None)
+    policy = workload["synchronous_commit"]
+    for conn in connections:
+        conn.query("SET synchronous_commit=" + policy)
+        if conn.query("SHOW synchronous_commit") != [[policy]]:
+            raise ValueError("unexpected synchronous_commit setting")
+
+    evidence = {}
+
+    def exercise(_):
+        for step in range(STEPS):
+            base = step * KEY_STRIDE
+            for worker, conn in enumerate(connections):
+                key = base + worker
+                conn.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                if conn.query(f"SELECT id FROM items WHERE id={key}") != [[str(key)]]:
+                    raise ValueError(f"missing Repeatable Read key {key}")
+            for worker, conn in enumerate(connections):
+                conn.query(f"UPDATE items SET grp=grp+1 WHERE id={base + worker}")
+                conn.query("COMMIT")
+        # Charge the final group to the measured interval even if the next
+        # snapshot would otherwise settle its pending commits during verification.
+        if server:
+            response = server.control(
+                "(sb-thread:with-mutex (*wal-lock*) "
+                "(let ((n (getf (wal-publication-pressure-footprint) :owners))) "
+                "(wal-settle-page-publications-under-lock) "
+                "(assert (null *wal-pending-page-publication*)) "
+                "(format t \"~%drained=~D~%\" n)))")
+            match = re.search(r"^drained=(\d+)$", response, re.MULTILINE)
+            if not match:
+                raise ValueError(f"missing final drain confirmation: {response}")
+            evidence["owners_before_final_drain"] = int(match[1])
+
+    record = reference["measure_processes"](connections, server, baseline, sample, NAME,
+                                            "repeatable_read", exercise, workload)
+    record.update(evidence)
+    check_table(first, "repeatable_read")
+    return record
+
+
+def repeatable_read_report(path, async_commit):
+    name = NAME + ".repeatable_read"
+    expected = {name: repeatable_read_configuration(async_commit)}
+    results = reference["diagnostic_report"](path, expected, OPTIONS.runs, set(), concurrent=True)
+    counts = []
+    for line in path.read_text().splitlines():
+        record = json.loads(line)
+        if record["engine"] == "lisp":
+            count = record.get("owners_before_final_drain")
+            if type(count) is not int or count < 0:
+                raise ValueError("missing or invalid final publication count")
+            counts.append(count)
+    results[name]["lisp"]["owners_before_final_drain"] = counts
+    return results
 
 
 class RecoveryWire:
@@ -205,12 +277,22 @@ def main():
     action.add_argument("--report", type=Path, metavar="JSONL")
     parser.add_argument("--async-commit", action="store_true",
                         help="measure or report synchronous_commit=off with final row checks only")
+    parser.add_argument("--repeatable-read", action="store_true",
+                        help="interleave four sessions with final row checks and no crash probes")
     args = parser.parse_args()
     if args.report:
-        print(json.dumps(report(args.report, async_commit=args.async_commit), indent=2))
+        summarize = repeatable_read_report if args.repeatable_read else report
+        print(json.dumps(summarize(args.report, async_commit=args.async_commit), indent=2))
         return
     if len(os.sched_getaffinity(0)) != 1 or not __debug__:
         parser.error("pin to one CPU and enable Python assertions")
+    if args.repeatable_read:
+        for sample in range(1, OPTIONS.runs + 1):
+            with reference["paired_servers"](args.postgres_bin, sample, memory["CLIENT_COUNT"]) as engines:
+                records = [measure_repeatable_read(*engine, sample, args.async_commit) for engine in engines]
+            for record in records:
+                print(json.dumps(record), flush=True)
+        return
     for sample, point in enumerate(RECOVERY_POINTS, 1):
         for mode in MODES:
             with reference["paired_servers"](args.postgres_bin, sample) as engines:

@@ -990,6 +990,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   after final verification. Default passed 18/18 and async 16/18 CPU
   pairs at 3×. Preserve writer authority and WAL-before-data ordering
   when separating snapshot visibility from foreground flushes.
+  Keep the [four-session Repeatable Read control](BENCHMARKING-diagnostics.md#p01-interleaved-repeatable-read)
+  for changes to queued publication. All 12 CPU pairs met 3× and
+  eight met 2×. Retaining additional map pairs gave no consistent win.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)

@@ -3182,6 +3182,60 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 interleaved Repeatable Read
+
+The [four-session map reuse control](#p01-recycling-superseded-pages)
+now runs against C. On each CPU run these commands with an isolated
+warm cache in the RAM test workspace under `src/lisp/t`. Repeat with
+`--async-commit` on both commands and a separate output file.
+
+```sh
+taskset -c 6 python3 mixed-reference.py --repeatable-read --postgres-bin "$PG_C_BINDIR" >rr.jsonl
+python3 mixed-reference.py --repeatable-read --report rr.jsonl
+```
+
+In each of 48 groups all four sessions read their distinct keys
+before any updates. Each then updates and commits in turn. Unlike
+the [single-session case](#p01-asynchronous-flushes-at-snapshot-boundaries),
+the other sessions reuse their existing snapshots during UPDATE.
+The Lisp timing includes one final control round trip to count and
+settle pending publications, even if the writer already emptied the
+queue. Verify all 2,048 rows after timing. This diagnostic has no
+crash probes and leaves Suite v1 unchanged.
+
+At `5811547446c`, run three fresh pairs per mode and CPU, default
+first on CPU 6 and async first on CPU 11. Compare all Lisp server
+threads with the sum of four C session backends. Times exclude C
+background work. The extra Lisp control call is included under both
+policies. These foreground measurements include a Lisp drain and
+do not establish equal durability at the last reply. Allocation is the median
+per 192 transactions.
+
+| CPU | Commit | CPU median / worst | ≤2× | Lisp bytes | Owners before final drain |
+|---|---|---:|---:|---:|---|
+| 6 | Default | 1.740× / 1.942× | 3/3 | 3,762,208 | 0, 0, 0 |
+| 6 | Async | 2.260× / 2.430× | 1/3 | 4,430,528 | 4, 4, 4 |
+| 11 | Default | 1.933× / 2.037× | 2/3 | 3,762,144 | 0, 0, 0 |
+| 11 | Async | 1.691× / 2.083× | 2/3 | 4,438,400 | 0, 4, 4 |
+
+All 12 pairs passed 3× CPU, eight passed 2× and no Lisp sample
+reported GC. Maximum Lisp peak / growth above ready was 161,172 /
+548 KiB. C sums reached 70,780 / 19,184 KiB. Shared pages and peaks
+at different times prevent scoring the sum as one process peak.
+
+In a separate profile of Lisp SQL backend threads, hash table growth accounted for
+162 of 1,930 async allocation samples across twelve batches. Test retaining up
+to 16 pairs of small retired page and contributor maps on one server
+on CPU 14. Alternate arms, including the final drain. Percentages are
+median paired changes. Async CPU won
+9/16 pairs (−2.33% median) and allocation fell in 8/16 (−1.50%).
+Default CPU won 2/8 (+2.38%). Discard the prototype.
+
+Local archive `../pg-ha-artifacts/pg-mixed-owners.esPSjv` includes the
+four final reports (`python3 summary.py`), earlier driver runs, allocation
+profiles (`python3 sample-report.py`), trial (`python3 abreport.py ab`)
+and report validation (`check.log`).
+
 ## P01 asynchronous flushes at snapshot boundaries
 
 At `3cfc217038a`, run [mixed-reference.py](t/mixed-reference.py) on
