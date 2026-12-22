@@ -2,6 +2,40 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P05 equality probe experiments
+
+At `7be05c7fb6a`, profile the existing parameterized and LATERAL
+index joins with 64 kB work memory. Both use a nested loop with
+800 outer rows and 546 matches. Over 6,000 executions per case,
+leaf lower bounds and plain branch searches together accounted for
+6.2% and 6.9% of CPU samples respectively. The executor already
+[reuses the leased root and predicts interior leaf positions](backend/access/btree/btree.lisp#L1651).
+
+On CPU 9 alternate the original and trial functions in ten ABBA
+blocks per case and batch size. Each trial starts a fresh server.
+Check every result. Changes below are median paired ratios across
+the two joins and both batches of seven and 60 queries.
+
+| Trial | CPU wins | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Reject keys strictly beyond a proven end leaf | 63/80 | −3.93% | 0.00% |
+| Register a borrowed cursor only if the first pull leaves work | 49/80 | −1.33% | −12.25% |
+
+Like [ExecNestLoop](../backend/executor/nodeNestloop.c#L142), the second
+trial pulls the first result after a rescan. If that pull exhausts
+the cursor, pg-lisp can skip registering it for detachment. This saved
+allocation in 80/80 pairs, but LATERAL CPU rose 0.86% at seven queries.
+Repeat the six [irregular-key controls](BENCHMARKING-joins.md#reusing-the-inner-row-across-index-probes)
+with four ABBA blocks and 24 queries per sample. All six used
+index scans. Allocation fell 4.99% with 47/48 wins, while CPU rose
+0.70% with 18/48 wins. Clustered varchar rose 2.98%.
+
+Discarded both trials. The end check applies only at the extremes
+of a two-level tree and the cursor change failed to generalize.
+Archive `../pg-ha-artifacts/pg-join-probes.fRu5mB` holds the profiles,
+original fixture source, trial functions and raw timings. These
+same-server comparisons have no C denominator. Suite v1 is unchanged.
+
 ## P08 four-client consistency after index builds
 
 Compare `d8646b9cd17` with `83ea6ad5f52`, 42 commits later, using
