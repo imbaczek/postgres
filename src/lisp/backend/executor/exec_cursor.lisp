@@ -2927,6 +2927,21 @@ retaining values must copy both the row and any borrowed fields."
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
+(defun hash-input-relations (relations)
+  "Hash expressions use scan-local slots. A greedy nested-loop base would
+pad its row to query width and shift the key by the relation offset."
+  (mapcar (lambda (relation)
+            (if (getf relation :join-order-base)
+                (let ((copy (copy-list relation)))
+                  (setf (getf copy :join-order-base) nil)
+                  copy)
+                relation))
+          relations))
+
+(defun make-implied-equality-input (node relations)
+  "Leave filter instrumentation to the iterator or COUNT observer."
+  (make-physical-filter-iterator node relations nil nil #'make-hash-join-input nil t))
+
 (defun make-hash-join-input (node relations &optional only-slot probe-key)
   "Reuse the scan vector like a TupleTableSlot. Both build tables copy
 retained rows, partition writers consume them synchronously and a probe
@@ -2934,7 +2949,7 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
   (when (implied-equality-filter-p node)
     (return-from make-hash-join-input
       (instrument-physical-plan-iterator
-       node (make-physical-filter-iterator node relations nil nil #'make-hash-join-input nil t))))
+       node (make-implied-equality-input node relations))))
   (if (eq (first node) :seq-scan)
       (instrument-physical-plan-iterator
        node (make-sequential-select-scan-iterator
@@ -2979,15 +2994,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
          (build-width (when (member (getf join :type) '(:right :full)) (getf join :left-width)))
          (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
                         (gethash node (query-plan-metadata *cte-active-plan*))))
-         ;; A greedy nested-loop base pads its row to query width. Hash join
-         ;; consumes independent scan rows and assembles the source slots itself.
-         (relations (mapcar (lambda (relation)
-                              (if (getf relation :join-order-base)
-                                  (let ((copy (copy-list relation)))
-                                    (setf (getf copy :join-order-base) nil)
-                                    copy)
-                                  relation))
-                            relations))
+         (relations (hash-input-relations relations))
          (probe-key nil)
          (probe-node (third node))
          (build-node (fourth node))
@@ -5554,30 +5561,44 @@ and fallback decoding without a per-row callback for the consumer."
                                                       (+ ,offset ,length) ,infomask)))
                (when ,value ,@body))))))))
 
+(defun map-filtered-hash-keys (node relations slot emit)
+  "Consume borrowed rows before the next filter pull, counting even NULL keys."
+  (declare (dynamic-extent emit))
+  (let ((input (make-implied-equality-input node (hash-input-relations relations)))
+        (rows 0))
+    (unwind-protect
+         (progn
+           (map-sql-iterator input (lambda (row)
+                                     (funcall emit (aref row slot))
+                                     (incf rows)))
+           rows)
+      (close-sql-iterator input))))
+
 (defun projected-integer-hash-reader (node relations slot wide-p)
-  "Feed an integer column through the aggregate scan's visibility and fallback
-readers. Count NULL rows for EXPLAIN but omit them from equality batches."
-  (when (and (eq (first node) :seq-scan) (integerp slot))
-    (let* ((relation (physical-scan-relation node relations))
-           (table (getf relation :table))
-           (columns (pg-class-columns table))
-           (snapshot *current-snapshot*))
-      (when (and (not (getf relation :row-source)) (not (getf relation :virtual-p))
-                 (notany #'pg-column-dropped-p columns)
-                 (scan-integer-column-p columns slot)
-                 (or wide-p (not (eq (pg-column-type (aref columns slot)) :int8))))
-        (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot)
-          (when reader
-            (values
-             (lambda (batch consume)
-               (declare (type (simple-array (signed-byte 32) (*)) batch))
-               (let ((used 0))
-                 (declare (type fixnum used))
-                 (flet ((scan-page (page my-xid cache)
-                          (let ((rows 0))
-                            (declare (type fixnum rows))
-                            (do-visible-scalar-values (key page snapshot my-xid cache reader fallback)
-                              (incf rows)
+  "Return a batch reader and the physical table bounding its input.
+An implied equality needs its source columns until the filter runs. Let
+the ordinary filter read them and instrument its child. The hash counter
+observes the filter itself. Open either input only when the counter asks
+for it, so an empty build still suppresses probe-side arithmetic."
+  (let* ((filtered (implied-equality-filter-p node))
+         (scan (if filtered (third node) node)))
+    (when (and (eq (first scan) :seq-scan) (integerp slot))
+      (let* ((relation (physical-scan-relation scan relations))
+             (table (getf relation :table))
+             (columns (pg-class-columns table))
+             (snapshot *current-snapshot*))
+        (when (and (not (getf relation :row-source)) (not (getf relation :virtual-p))
+                   (notany #'pg-column-dropped-p columns)
+                   (scan-integer-column-p columns slot)
+                   (or wide-p (not (eq (pg-column-type (aref columns slot)) :int8))))
+          (multiple-value-bind (reader fallback) (unless filtered (make-scalar-page-reader table slot snapshot))
+            (when (or reader filtered)
+              (values
+               (lambda (batch consume)
+                 (declare (type (simple-array (signed-byte 32) (*)) batch))
+                 (let ((used 0))
+                   (declare (type fixnum used))
+                   (labels ((emit (key)
                               (unless (eq key +null+)
                                 (if wide-p
                                     (setf (aref batch used) (signed-hash-low-word key)
@@ -5586,11 +5607,19 @@ readers. Count NULL rows for EXPLAIN but omit them from equality batches."
                                 (when (= (incf used (if wide-p 2 1)) (length batch))
                                   (funcall consume batch used)
                                   (setf used 0))))
-                            rows)))
-                   (declare (dynamic-extent #'scan-page))
-                   (prog1 (map-heap-scan-pages table #'scan-page)
-                     (when (plusp used) (funcall consume batch used))))))
-             table)))))))
+                            (scan-page (page my-xid cache)
+                              (let ((rows 0))
+                                (declare (type fixnum rows))
+                                (do-visible-scalar-values (key page snapshot my-xid cache reader fallback)
+                                  (incf rows)
+                                  (emit key))
+                                rows)))
+                     (declare (dynamic-extent #'scan-page) (inline emit))
+                     (prog1 (if filtered
+                                (map-filtered-hash-keys node relations slot #'emit)
+                                (map-heap-scan-pages table #'scan-page))
+                       (when (plusp used) (funcall consume batch used))))))
+               table))))))))
 
 (defun make-projected-integer-hash-count (node relations)
   "Use the resident frequency table for a single integer equality.

@@ -1424,6 +1424,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   estimate of 30 joined rows. COUNT fell from 3.02× to 2.48× C CPU,
   projection from 2.44× to 2.17×. All 64 supplemental comparisons and
   45 frozen P05.join pairs passed 3× CPU and 2× RSS growth.
+- [x] [Count filtered integer joins](BENCHMARKING-joins.md#counting-joins-after-implied-equality-filters)
+  with the resident frequency table when physical pages bound the build.
+  ABS COUNT fell from 2.24× to 1.30× C CPU. All 45 P05.join pairs
+  met 3× CPU and 2× RSS growth. Supplemental CPU passes rose from
+  61 to 63/64 at 3× with all 16 medians passing.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. The implied ABS filter still estimates one scan row for 40.
   [Computed window keys](BENCHMARKING-joins.md#p02-and-p06-computed-window-keys)

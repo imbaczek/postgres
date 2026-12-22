@@ -3047,6 +3047,66 @@ Strict compilation, 2,579 unit tests, 1,178 legacy checks,
 planner statistics, differential joins across ten key types
 and seven additional comparisons at both memory budgets passed.
 
+## Counting joins after implied equality filters
+
+Archive `pg-hash-estimate.lh6psN/fixed` compares with `15a8f34e068`. For
+integer COUNT joins, feed the accepted keys from the implied equality
+filter into the existing frequency table. Consume each borrowed row
+before advancing the scan. Count accepted NULL rows for EXPLAIN and
+omit their keys. Open the probe only after finding a nonempty build.
+
+The first draft let a reordered input pad its row to the full join
+width. A mixed-width key test caught COUNT returning zero instead of
+16,384. Both hash paths now clear the nested-loop placement flag on
+private relation descriptors. Regression cases cover signed minima,
+a key above 32 bits and a nullable text prefix. The parent archive
+holds that rejected draft and the diagnostic traces.
+
+The ABS estimate remains one row for 40. PostgreSQL can increase
+batches at runtime (see `ExecHashIncreaseNumBatches` in
+[nodeHash.c](../backend/executor/nodeHash.c)). Our resident counter
+requires a physical upper bound from heap pages. Keep the ordinary
+path for planned spills and inputs beyond that bound. With 64 KiB
+and 1,800 integer rows per side the build filter passed 300 rows,
+returned 135,000 matches and avoided 34,792 bytes each of writes
+and reads. At 2,400 rows the join still used two batches. Scaling
+the fixture from 240 to 4,800 rows in both orientations matched C
+in 30/30 checks across smallint, integer and bigint including keys
+above 32 bits. The reversed orientation plans a spill even at 240
+rows. The differential test checks that path and resident execution
+at 4 MiB, including an empty build suppressing division by zero.
+
+Repeat the preceding eight equality cases on CPU 7 and eight
+inequality controls on CPU 16. Each uses four fresh alternating
+comparisons of eight executions at 64 KiB. Compound ABS COUNT won
+4/4 with median paired CPU down 43.84% (2.24× to 1.30× C) and
+allocation down 0.95%. All 16 CPU medians passed 3×. No GC CPU
+was recorded. Maximum absolute peak / growth in KiB was
+160,824 / 608 before, 160,780 / 608 after and 17,948 / 3,564 for C.
+All 64 candidate RSS growth pairs passed 2×.
+
+| Supplemental CPU | Total ms before → after | Pairs ≤3× | Pairs ≤2× |
+| --- | ---: | ---: | ---: |
+| Equality | 259.67 → 244.12 | 30 → 32 | 18 → 20 |
+| Inequality | 352.32 → 363.89 | 31 → 31 | 19 → 19 |
+
+Inequality controls cost 3.28% more total CPU. The missed 3× pair
+moved from arithmetic inequality to ABS inequality in sample three.
+Neither query uses the new reader. Across the 24 computed inequality
+comparisons the candidate won only eight. On the existing
+P02 join, separate builds moved between −0.30% and +4.37% CPU
+across the four instrumentation modes. Timing lost all ten pairs.
+Switching readers on one server for 192 executions per sample won
+22/40 including five timing pairs. Median changes ranged from
+−2.07% to −0.32% CPU and −0.33% to +0.52% allocation.
+
+The frozen P05.join subset passed 45/45 at 3× CPU, 40/45 at 2×
+CPU and 45/45 at 2× RSS growth. Peak / growth reached 166,316 /
+3,676 KiB for Lisp and 27,804 / 13,284 for C. This leaves the full
+Suite v1 scoreboard unchanged. Strict compilation, 2,648 unit tests,
+1,178 legacy checks, planner statistics, differential joins across
+ten key types, physical replay and shutdown passed.
+
 ## Choosing hash joins for small inputs
 
 The [planner](backend/executor/exec_plan.lisp) can now choose a resident

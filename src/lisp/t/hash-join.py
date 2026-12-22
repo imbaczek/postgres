@@ -939,7 +939,8 @@ def verify_computed_comparisons(connection, reference, keyed):
         assert sorted(connection.query(sql), key=repr) == sorted(reference.query(sql), key=repr)
 
     # One bare slot is shared. Check both orientations and conjunct orders.
-    for condition in ("l.k = r.k AND l.k = abs(r.id)", "abs(l.id) = r.k AND l.k = r.k"):
+    for condition, probes in (("l.k = r.k AND l.k = abs(r.id)", 180),
+                              ("abs(l.id) = r.k AND l.k = r.k", 20)):
         sql = keyed.replace("l.k = r.k", condition)
         node, _ = hash_join_metrics(connection, sql)
         filtered = next(child for child in node["Plans"] if child["Node Type"] == "Filter")
@@ -949,6 +950,19 @@ def verify_computed_comparisons(connection, reference, keyed):
             "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
         assert node["Plan Rows"] == expected["Plan Rows"] == 30
         assert sorted(connection.query(sql), key=repr) == sorted(reference.query(sql), key=repr)
+        count = sql.replace("l.id, r.k", "count(*)")
+        # With the unfiltered build, 64 kB plans a spill even though the
+        # actual rows fit. Preserve that path and exercise resident COUNT too.
+        if probes == 20:
+            fallback, _ = hash_join_metrics(connection, count)
+            assert fallback["Native Hash Candidates"] == 1200, fallback
+            connection.query("SET work_mem = '4MB'")
+        counted, temp = hash_join_metrics(connection, count)
+        child = next(child for child in counted["Plans"] if child["Node Type"] == "Filter")
+        assert child["Actual Rows"] == 20 and child["Plans"][0]["Actual Rows"] == 240, child
+        assert counted["Native Hash Key Probes"] == probes, counted
+        assert temp == 0 and counted["Actual Rows"] == 1200, counted
+        assert connection.query(count) == reference.query(count) == [["1200"]]
 
     # An empty build must still suppress division on the larger probe input.
     connection.query("CREATE TABLE null_build (id int, k int)")
@@ -958,7 +972,11 @@ def verify_computed_comparisons(connection, reference, keyed):
            "ON l.k = r.k AND l.k = 1 / (r.k - 4)")
     node, _ = hash_join_metrics(connection, sql)
     assert node["Build Side"] == "Left" and connection.query(sql) == [], node
+    count = sql.replace("SELECT l.k", "SELECT count(*)")
+    counted, _ = hash_join_metrics(connection, count)
+    assert counted["Native Hash Key Probes"] == 0 and connection.query(count) == [["0"]], counted
     connection.query("DROP TABLE null_build")
+    connection.query("SET work_mem = '64kB'")
 
 
 def verify_cross_type_keys(connection, reference):
@@ -1142,6 +1160,14 @@ def verify_projected_hash_counts(connection, reference):
             plan, temp = hash_join_metrics(connection, query)
             assert temp == 0 and plan["Native Hash Key Probes"] == 384, plan
             assert sorted(scan["Actual Rows"] for scan in plan["Plans"]) == [256, 512]
+        # Only the first copy of each nonzero build key has suffix zero.
+        filtered = ("SELECT count(*) FROM probe_keys p JOIN build_keys b "
+                    "ON p.k = b.k AND p.k = b.k + b.suffix")
+        assert connection.query(filtered) == reference.query(filtered) == [["16384"]]
+        plan, temp = hash_join_metrics(connection, filtered)
+        assert temp == 0 and plan.get("Native Hash Key Probes") == 384, plan
+        assert any(child["Node Type"] == "Filter" and child["Actual Rows"] == 64
+                   for child in plan["Plans"]), plan
         # Leave the build's statistics stale. No hashable keys means no probe scan.
         for peer in (connection, reference):
             peer.query("UPDATE build_keys SET k = NULL")
