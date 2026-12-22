@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P06 streaming singletons from resident window sorts
+
+For a sorted list in memory, the next key tells us whether the current
+row forms a group on its own. Compare all ordering keys for RANGE peers
+and only the partition prefix for whole partitions, following PostgreSQL's
+[WindowAgg](../backend/executor/nodeWindowAgg.c#L1860) peer boundaries.
+Stream singletons through the ROWS projection path. Resume buffering at
+any tie, including NULLs. A pending row after a tie still occupies the
+head of the resident list. Packed runs and spilled input keep their readers.
+
+Before projecting a singleton, detach mutable columns and presence
+metadata with `take-window-sort-row`. A property that mutates both
+outputs failed on the initial shortcut and passed with detachment.
+
+Against `1645bd0ac57`, seven 4 MiB cases used this path. Eight alternating
+pairs per case measured five statements over 1,000 rows. The corrected
+build reduced allocation with no consistent CPU improvement.
+
+| Comparison | CPU wins | Median CPU change | Wall | Allocation |
+|---|---:|---:|---:|---:|
+| Live function swap | 30/56 | −0.98% | −1.82% | −9.75% |
+| Separate builds | 25/56 | +1.91% | +0.50% | −10.21% |
+
+Across all twelve cases in separate builds, median paired CPU rose
+1.91% at 4 MiB and 2.26% at 64 KiB. No 64 KiB case used the shortcut.
+The 48 additional spill controls had a median CPU change of −0.07%.
+
+Fresh C comparisons used three samples per setting, separate from Suite v1.
+
+| Build | CPU pairs ≤3× / ≤2× of 90 | CPU medians ≤3× / ≤2× of 30 | RSS growth ≤2× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|
+| Parent | 86 / 68 | 29 / 25 | 90/90 | 164068 / 3832 | 20264 / 5800 |
+| Candidate | 86 / 64 | 29 / 23 | 90/90 | 163624 / 3500 | 20204 / 5800 |
+
+Lisp allocation fell from 213.53 to 207.28 MB while GC CPU rose from
+14.26 to 27.23 ms. At 64 KiB NULLS FIRST improved from 3.359× to 2.031×.
+All three computed-key samples incurred GC on the candidate and missed
+at 3.657× median. One varchar(127) spill sample also missed.
+
+In `../pg-ha-artifacts/pg-window-resident.qwIePL/owned`, run
+`python3 affected.py`, `python3 summary.py`, `python3 sixdual-report.py`
+and `python3 breakdown.py`. See `count.log` for branch counts.
+
 ## P06 singletons in packed window sorts
 
 PostgreSQL's [WindowAgg](../backend/executor/nodeWindowAgg.c#L1860)

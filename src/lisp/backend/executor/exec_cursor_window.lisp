@@ -1276,6 +1276,21 @@ columns, with zero meaning one group for the entire input."
                   (reject-window-null-treatment invalid-null-treatment)))
         source)))
 
+(defun window-resident-singleton-p (items key prefix)
+  "At group start the resident cursor still points at the current item.
+Only its immediate successor can extend the group. A whole partition
+compares the partition prefix, including the empty prefix."
+  (let ((next (second items)))
+    (or (null next)
+        (not (window-key-prefix-equal-p key (car (query-sort-item-row next))
+                                        (or prefix (length key)))))))
+
+(defun window-group-needs-peers-p (restart-frame rankings)
+  "ROW_NUMBER needs only position. The group reader already identifies
+RANGE peers unless a frame restart or ranking also needs the peer key."
+  (or (eq restart-frame :range)
+      (some (lambda (f) (member (getf f :kind) '(:rank :dense-rank))) rankings)))
+
 (defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
@@ -1284,13 +1299,11 @@ columns, with zero meaning one group for the entire input."
          (resident nil) (remaining 0)
          (rankings (remove-if #'window-aggregate-descriptor-p functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
+         (prefix (when whole-p (length partition)))
          (buffered-p (or whole-p (and aggregates (eq (first (getf stage :frame)) :range))))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
                           (first (getf stage :frame))))
-         ;; ROW_NUMBER uses only position. The group reader already
-         ;; identifies the end of each RANGE peer group for projection.
-         (track-peers (or (eq restart-frame :range)
-                          (some (lambda (f) (member (getf f :kind) '(:rank :dense-rank))) rankings)))
+         (track-peers (window-group-needs-peers-p restart-frame rankings))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
          (single nil) (buffer nil) (reader nil) (results nil)
          (source (make-window-group-source
@@ -1298,7 +1311,7 @@ columns, with zero meaning one group for the entire input."
                   (when (and buffered-p (not *datum-origin-capture*))
                     (lambda (run)
                       (if (compact-sort-index-p run)
-                          (when (compact-window-singletons-p run (when whole-p (length partition)))
+                          (when (compact-window-singletons-p run prefix)
                             (setf buffered-p nil))
                           (setf resident run)))))))
     (setf (window-transition-read-inputs transition) (bind-window-aggregate-inputs aggregates))
@@ -1362,15 +1375,18 @@ columns, with zero meaning one group for the entire input."
            (multiple-value-bind (first present origins toast presence) (take-item)
              (declare (ignore toast))
              (unless present (return (values nil nil)))
-             (unless buffered-p
+             (when (or (not buffered-p)
+                       (and resident (window-resident-singleton-p resident (car first) prefix)))
                (multiple-value-bind (position rank dense) (advance first origins presence)
-                 (return (values (window-project-row (cdr first) functions
-                                                     (window-group-results transition aggregates)
-                                                     position rank dense) t
-                                 (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
-                                 nil presence))))
+                 (multiple-value-bind (row ok metadata saved mask)
+                     (if resident (take-window-sort-row (pop resident)) (values (cdr first) t nil nil presence))
+                   (declare (ignore ok metadata saved))
+                   (return (values (window-project-row row functions (window-group-results transition aggregates)
+                                                       position rank dense) t
+                                   (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
+                                   nil mask)))))
              (let* ((group-key (car first))
-                    (key-count (if whole-p (length partition) (length group-key))))
+                    (key-count (or prefix (length group-key))))
                (advance-group-row first origins presence nil)
                (loop
                  (multiple-value-bind (item present item-origins toast item-presence) (sql-iterator-next source)

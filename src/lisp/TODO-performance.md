@@ -1481,6 +1481,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   All 30 fresh CPU medians passed 3×, including NULLS FIRST at 2.867×.
   CPU pairs at 2× rose from 53 to 60/90 and at 3× fell from 87 to 85/90.
   Keep LAG and duplicate-heavy keys as controls.
+  [Resident singleton groups](BENCHMARKING-joins.md#p06-streaming-singletons-from-resident-window-sorts)
+  saved 10.21% allocation on seven 4 MiB cases. Separate builds took
+  1.91% more CPU while the live comparison saved 0.98%. Fresh CPU
+  medians held at 29/30 and pairs at 86/90 within 3×. The duplicate-heavy
+  computed key at 64 KiB missed with GC at 3.657× C.
   Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

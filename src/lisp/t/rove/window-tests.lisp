@@ -1642,9 +1642,52 @@
                      (rove:ok (null (nth-value 1 (sql-iterator-next iterator)))))
                 (close-sql-iterator iterator))))))))
 
+(cl-spec:defproperty resident-window-mixed-groups
+    ((peers (range integer 2 9)) (whole boolean))
+  (:about make-window-group-iterator)
+  (:trials (:normal 24))
+  ;; The middle partition starts with two distinct keys, then has a
+  ;; NULL peer group. Its neighbours must stream even after replay.
+  (let ((*backend* nil)
+        (*datum-origin-capture* nil)
+        (*query-temp-directory* (uiop:temporary-directory))
+        (*query-work-memory-bytes* (* 4 1024 1024)))
+    (with-query-temp-files
+      (let* ((size (+ peers 4))
+             (left size)
+             (payload (copy-seq "abc"))
+             (mask (vector 1))
+             (stage (list :partition '((:col 1 :type :int4)) :order '(((:col 2 :type :int4)))
+                          :frame (if whole '(:range :unbounded-following) '(:range :current))
+                          :width 5 :functions '((:kind :rank :slot 3 :type :int8)
+                                                (:kind :count :slot 4 :type :int8))))
+             (input (make-sql-iterator
+                     (lambda ()
+                       (when (plusp left)
+                         (let* ((i (decf left))
+                                (part (cond ((zerop i) 0) ((= i (1- size)) 2) (t 1)))
+                                (key (if (and (= part 1) (> i 2)) +null+ i)))
+                           (values (vector part key payload) t nil nil mask))))))
+             (iterator (make-window-plan-iterator input stage)))
+        (unwind-protect
+             (and (loop for i below size
+                        for part = (cond ((zerop i) 0) ((= i (1- size)) 2) (t 1))
+                        for rank = (if (= part 1) (min i 3) 1)
+                        for count = (cond ((/= part 1) 1) ((or whole (> i 2)) (+ peers 2)) (t i))
+                        always (multiple-value-bind (row present origins toast presence) (sql-iterator-next iterator)
+                                 (declare (ignore origins toast))
+                                 (and present (equalp presence #(1))
+                                      (equalp row (vector part (if (= rank 3) +null+ i) "abc" rank count))
+                                      (progn
+                                        (setf (char (aref row 2) 0) #\x (aref presence 0) 0)
+                                        (and (string= payload "abc") (= (aref mask 0) 1))))))
+                  (not (nth-value 1 (sql-iterator-next iterator))))
+          (close-sql-iterator iterator))))))
+
 (rove:deftest window-group-transfers-private-output-once
     (unit-check-property 'window-group-preserves-ranks-and-aggregates)
   (unit-check-property 'window-singleton-promotion)
+  (unit-check-property 'resident-window-mixed-groups)
   (let* ((*datum-origin-capture* nil)
          (store (make-query-replay-store nil 65536 nil t))
          (scalar (vector 42))
