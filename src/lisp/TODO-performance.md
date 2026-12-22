@@ -11,6 +11,15 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [window state qualification](BENCHMARKING.md#suite-v1-after-window-state-reuse)
+at `203c6166e1a` held 167/167 CPU medians and 166/167 complete phases
+at 3×. Two P11 int4 view samples missed, leaving 1,283/1,285 pairs.
+Every growth pair met 2× and all 29 diagnostics passed. At 2× CPU
+fell to 151 medians, 126 phases and 1,181 pairs. P08 lost 21 pairs
+despite better UUID results. Keep int8 hits and text reads in paired
+comparisons. The holdouts passed 121/121 CPU medians and 355/363
+pairs at 3×. Watch P04 partial expression lookup and external build.
+
 The [packed window qualification](BENCHMARKING.md#suite-v1-after-packed-window-sorts)
 at `b96433d83da` held 167/167 CPU medians, 166/167 complete phases and
 1,284/1,285 pairs at 3×. Every growth pair met 2×. At 2×, CPU passed
