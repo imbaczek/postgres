@@ -1929,6 +1929,35 @@ while preserving durable dead pointers, index removal and slot reuse
 in that order. Keep the integrity checks and measure checkpoint work
 separately.
 
+### P03 clean page reuse after DELETE
+
+At `9ac31eaf778`, count [home page reads](backend/storage/smgr.lisp)
+by cleanup stage once for each deletion case. Bulk int4 and int8 each
+made 444 reads during the heap pass, then 272 and 381 respectively in
+index cleanup. Indexed varchar made 410 and 34. Each of these three
+cases made one additional home read during slot reuse. The heap pass
+includes visibility map reads. Bulk heap varchar made 509 home reads
+during DELETE and 1,024 during VACUUM. These are page requests before
+read-ahead, so several can share a system call.
+
+The [DELETE batch](backend/executor/exec_subplan_dml.lisp) normally
+transfers private pages without permitting recycling until it needs
+a TOAST pool. Start with the two-slot pool so eligible dirty vectors
+can enter the clean cache after the home write. Preserve the existing
+512-page publication limit. On one server per group, alternate parent,
+trial, trial, parent three times per case with fresh tables.
+
+Median VACUUM process reads (`rchar`) fell from 3.66 to 0.30 MB
+for indexed varchar and 1.46 to 0.008 MB for shuffled int4. Bulk
+heap varchar stayed at 8.41 MB. DELETE CPU rose 4.71% and VACUUM CPU
+rose 1.34%. Combined CPU won only 24/54 pairs (+2.51% median,
+−0.81% after subtracting measured GC CPU). Allocation fell 1.27%. Maximum shared
+peak and growth were 345,136 and 184,472 KiB. Discarded the trial.
+Run `python3 reads.py` and `python3 aggregate.py ab-*.jsonl` in
+`../pg-ha-artifacts/pg-cleanup-reads.Er6PWz`. Use the four group
+JSONL files for stage counts. Earlier captures with a `.raw` suffix
+omitted the first counter after the REPL prompt. No C or Suite v1 change.
+
 ### P03 wider checksum experiment
 
 At `3380629df78`, test four independent 256-bit folds per 128 bytes
