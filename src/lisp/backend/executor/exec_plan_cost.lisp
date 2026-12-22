@@ -602,9 +602,23 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
 sort keyed stages without planner metadata while EXPLAIN prices explicit sorts."
   (and (getf stage :sort-required default) (not (getf stage :presorted))))
 
+(defun explain-window-sort-cost (stage rows startup total table)
+  "Charge first-group startup and per-group sorting as in cost_incremental_sort."
+  (let* ((prefix (getf stage :presorted-prefix))
+         (size (when prefix
+                 (explain-window-group-size table (mapcar #'car (subseq (window-stage-order stage) 0 prefix)) rows))))
+    (if size
+        (multiple-value-bind (ignored first-cost group-cost) (explain-sort-cost 0 size size table)
+          (declare (ignore ignored))
+          (let ((groups (/ rows size)))
+            (values rows (+ startup (/ (- total startup) groups) first-cost)
+                    ;; Check group boundaries and reset the sort for each group.
+                    (+ total (* groups group-cost) (* 0.01d0 rows) (* 0.02d0 groups)))))
+        (explain-sort-cost total rows rows table))))
+
 (defun explain-window-cost (stage rows startup total table &optional projected-keys)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
-Keep the internal sort blocking. As in create_windowagg_path, charge
+As in create_windowagg_path, charge
 projected expressions in the target separately from the input path.
 This estimates target costs even when execution reuses a stored key."
   (let* ((functions (getf stage :functions))
@@ -621,7 +635,7 @@ This estimates target costs even when execution reuses a stored key."
       (return-from explain-window-cost rows))
     (when (window-stage-needs-sort-p stage)
       (unless table (return-from explain-window-cost rows))
-      (multiple-value-setq (rows startup total) (explain-sort-cost total rows rows table)))
+      (multiple-value-setq (rows startup total) (explain-window-sort-cost stage rows startup total table)))
     (let* ((calls (loop for function in functions
                         for count = (window-function-cost-units function moving-offset-p)
                         unless count do (return-from explain-window-cost rows)
@@ -1250,19 +1264,28 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   "Partition columns precede the peer keys and use default ascending order."
   (nconc (mapcar #'list (getf stage :partition)) (getf stage :order)))
 
+(defun window-stage-order-prefix-length (stage order &optional targets)
+  "Count matching keys in a prefix of the order guaranteed by STAGE, including NULL placement.
+Both window and final keys refer to shared projected slots. Final aliases
+and ordinals need TARGETS. Array sorts can require additional checks."
+  (if (getf stage :sort-required)
+      (loop with available = (window-stage-order stage)
+            for entry in order
+            for expected = (pop available)
+            for key = (planner-order-expression entry targets)
+            while (and expected (eq (cdr entry) (cdr expected))
+                       (eq (first key) :col)
+                       (not (sql-array-element-type (expr-type key)))
+                       (analyzed-expression-identical-p key (car expected)))
+            count t)
+      0))
+
 (defun window-stage-satisfies-order-p (stage order &optional targets)
   "Check a prefix of the order guaranteed by STAGE, including NULL placement.
 Both window and final keys refer to shared projected slots. Final aliases
 and ordinals need TARGETS. Array sorts can require additional checks."
   (and (getf stage :sort-required)
-       (loop with available = (window-stage-order stage)
-             for entry in order
-             for expected = (pop available)
-             for key = (planner-order-expression entry targets)
-             always (and expected (eq (cdr entry) (cdr expected))
-                         (eq (first key) :col)
-                         (not (sql-array-element-type (expr-type key)))
-                         (analyzed-expression-identical-p key (car expected))))))
+       (= (length order) (window-stage-order-prefix-length stage order targets))))
 
 (defun window-satisfies-order-p (projection order)
   "Match final ORDER BY against the last WindowAgg stage."

@@ -2027,9 +2027,57 @@
                                         (loop for j from i to size sum j)
                                         (loop for j from 1 to i sum j))))))))
 
+(cl-spec:defproperty window-incremental-prefix-groups
+    ((size (range integer 1 32)) (width (range integer 1 8)) (descending boolean) (stop-early boolean))
+  (:about make-window-incremental-sort)
+  (:trials (:normal 64))
+  (let* ((position 0)
+         (closed nil)
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (< position size)
+                     (let ((i position))
+                       (incf position)
+                       (values (cons (vector (if (< i width) +null+ (floor i width)) i)
+                                     (vector i)) t))))
+                 (lambda () (setf closed t))))
+         (reader (make-window-incremental-sort
+                  input (list (list '(:sort-output 1)) (cons '(:sort-output 2) descending)) 1))
+         (expected (loop for start from 0 below size by width
+                         for group = (loop for i from start below (min size (+ start width)) collect i)
+                         append (if descending (reverse group) group))))
+    (and (unwind-protect
+              (let ((first (sql-iterator-next reader)))
+                (and (= position (min size (1+ width)))
+                     (if stop-early
+                         (= (first expected) (aref (cdr first) 0))
+                         (equal expected
+                                (cons (aref (cdr first) 0)
+                                      (loop for row = (sql-iterator-next reader)
+                                            while row collect (aref (cdr row) 0)))))))
+           (close-sql-iterator reader))
+         closed)))
+
 (rove:deftest window-ordered-limit-rows-check
     (unit-check-property 'window-ordered-limit-rows)
-  (unit-check-property 'stacked-window-order-prefix))
+  (unit-check-property 'stacked-window-order-prefix)
+  (unit-check-property 'window-incremental-prefix-groups))
+
+(rove:deftest incremental-window-sort-needs-direct-limit-demand
+    (let ((*backend* nil))
+      (flet ((prefix (suffix &optional (modifier ""))
+               (let* ((sql (format nil "SELECT ~a i, sum(i) OVER (PARTITION BY i%2 ORDER BY i DESC),
+                                         count(*) OVER (PARTITION BY i%2 ORDER BY i)
+                                       FROM generate_series(1,8) s(i) ~a" modifier suffix))
+                      (stages (window-plan-stages (prepare-select (first (parse-statements sql))))))
+                 (getf (second stages) :presorted-prefix))))
+        (rove:ok (eql 1 (prefix "LIMIT 1")))
+        (rove:ok (eql 1 (prefix "ORDER BY i%2, i LIMIT 4")))
+        (rove:ok (null (prefix "LIMIT 1 OFFSET 2")))
+        (rove:ok (null (prefix "ORDER BY i LIMIT 1")))
+        (rove:ok (null (prefix "ORDER BY i%2, i FETCH FIRST 1 ROW WITH TIES")))
+        (rove:ok (null (prefix "LIMIT 1" "DISTINCT")))
+        (rove:ok (null (prefix ""))))))
 
 (rove:deftest final-window-order-must-cover-the-requested-prefix
     (let ((*backend* nil))

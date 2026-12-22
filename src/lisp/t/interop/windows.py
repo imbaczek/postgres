@@ -445,12 +445,17 @@ def check_moving_extrema_spill(peers, base, socket):
     reordered = ("SELECT i, v, lead(v, 7) OVER (ORDER BY i), "
                  "sum(i) OVER (ORDER BY i DESC ROWS UNBOUNDED PRECEDING) "
                  "FROM win_extrema ORDER BY i")
+    incremental = ("SELECT i, sum(i) OVER (PARTITION BY i%2 ORDER BY i DESC), "
+                   "count(*) OVER (PARTITION BY i%2 ORDER BY i) FROM win_extrema "
+                   "ORDER BY i%2, i LIMIT 2701")
     for memory in ("64kB", "4MB"):
         for peer in peers:
             peer.query(f"SET LOCAL work_mem = '{memory}'")
         for statement in (sql, endpoints, mixed, stacked, reordered):
             expected, actual = [peer.query(statement) for peer in peers]
             assert len(expected) == 5000 and expected == actual, statement
+        expected, actual = [peer.query(incremental) for peer in peers]
+        assert len(expected) == 2701 and expected == actual, incremental
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)
@@ -660,6 +665,13 @@ def check_window_costs(peers):
     def costs(peer, expression, table="win_cost", rows=1000):
         node = window_node(peer, expression, table, rows)
         return node["Startup Cost"], node["Total Cost"]
+
+    # Compare the WindowAgg below Limit, including the first prefix group's sort.
+    limited = ("EXPLAIN (FORMAT JSON) SELECT sum(v) OVER (PARTITION BY k ORDER BY v), "
+               "count(*) OVER (PARTITION BY k ORDER BY v DESC) FROM win_cost LIMIT 1")
+    plans = [json.loads(peer.query(limited)[0][0])[0]["Plan"]["Plans"][0] for peer in peers]
+    for key in ("Startup Cost", "Total Cost"):
+        assert abs(plans[0][key] - plans[1][key]) <= 0.02, (key, plans)
 
     for expression in (
         "count(*) OVER ()",

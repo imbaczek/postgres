@@ -118,9 +118,20 @@ Merge with an existing stage only when its keys and retained offset expressions 
     ;; which can merge stages and remove an intervening sort.
     (loop for tail on stages
           for next = (second tail)
-          when (and (getf next :sort-required)
-                    (window-stage-satisfies-order-p (first tail) (window-stage-order next)))
-            do (setf (getf (second tail) :presorted) t))
+          when (getf next :sort-required)
+            do (let* ((order (window-stage-order next))
+                      (prefix (window-stage-order-prefix-length (first tail) order)))
+                 (cond ((= prefix (length order)) (setf (getf (second tail) :presorted) t))
+                       ;; A whole-stage sort can reuse its resident index for replay.
+                       ;; Trade that for early output only under direct LIMIT demand.
+                       ((and (plusp prefix) (null (cddr tail))
+                             (typep (getf prepared :limit) '(integer 1))
+                             (not (or (getf prepared :distinct) (getf prepared :offset)
+                                      (getf prepared :with-ties-p) (getf prepared :set-functions)))
+                             (or (null (getf prepared :order))
+                                 (window-stage-satisfies-order-p next (getf prepared :order)
+                                                                 (getf prepared :targets))))
+                        (setf (getf (second tail) :presorted-prefix) prefix)))))
     stages))
 
 (defun window-key-prefix-equal-p (left right count)

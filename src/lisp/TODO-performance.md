@@ -1265,8 +1265,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   seven of eight alternating CPU comparisons.
   [Stacked sort estimates](BENCHMARKING-joins.md#p06-costs-across-stacked-window-sorts)
   now cover all ten previously unpriced cases. Nine totals match C.
-  The shared partition prefix still uses a full sort where C can use
-  an incremental sort. Window costs still need correlated offsets,
+  [Incremental sorting under LIMIT](BENCHMARKING-joins.md#p06-incremental-window-sorting-under-limit)
+  brought first-row CPU from 3.770× to 2.200× at 4 MiB and 4.979×
+  to 2.285× at 64 KiB. Unrestricted stacks still use a full sort
+  where C can use an incremental sort. Singleton partitions took
+  3.457× at 4 MiB. Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and

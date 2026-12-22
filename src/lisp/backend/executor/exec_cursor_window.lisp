@@ -1095,6 +1095,49 @@ depend on the previous partition and require fresh readers."
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 
+(defun make-window-incremental-sort (input order prefix)
+  "Sort one equal prefix at a time, retaining one lookahead from the next group.
+An earlier window stage owns private rows. Keep their full decorated keys
+so the ordinary compact window sort and peer comparisons can use them."
+  (let (pending origins presence exhausted reader)
+    (labels ((advance ()
+               (multiple-value-bind (row present row-origins toast row-presence) (sql-iterator-next input)
+                 (declare (ignore toast))
+                 (setf pending row origins row-origins presence row-presence exhausted (not present))))
+             (same-group-p (key)
+               (and pending (window-key-prefix-equal-p key (car pending) prefix)))
+             (next-group ()
+               (let* ((first pending) (key (car first)) (first-origins origins)
+                                      (first-presence (copy-query-sort-value presence)))
+                 (advance)
+                 (unless (same-group-p key)
+                   (return-from next-group (values first t first-origins nil first-presence)))
+                 (setf reader
+                       (make-select-sort-iterator
+                        (make-sql-iterator
+                         (lambda ()
+                           (cond (first (values (shiftf first nil) t first-origins nil first-presence))
+                                 ((same-group-p key)
+                                  (multiple-value-prog1
+                                      (values pending t origins nil (copy-query-sort-value presence))
+                                    (advance))))))
+                        order :window-p t))
+                 (values nil nil)))
+             (pull ()
+               (loop
+                 (when reader
+                   (multiple-value-bind (row present row-origins toast row-presence) (sql-iterator-next reader)
+                     (when present (return (values row t row-origins toast row-presence))))
+                   (close-sql-iterator (shiftf reader nil)))
+                 (unless (or pending exhausted) (advance))
+                 (unless pending (return (values nil nil)))
+                 (multiple-value-bind (row present row-origins toast row-presence) (next-group)
+                   (when present (return (values row t row-origins toast row-presence)))))))
+      (make-sql-iterator #'pull
+                         (lambda ()
+                           (unwind-protect (close-sql-iterator reader)
+                             (close-sql-iterator input)))))))
+
 (defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index borrow-p)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
@@ -1110,18 +1153,23 @@ depend on the previous partition and require fresh readers."
                                  (if private-p *query-row-origins*
                                      (window-pad-origins *query-row-origins* (length padded)))))))))
     (if (and keys (window-stage-needs-sort-p stage t))
-        (make-select-sort-iterator
-         decorated
-         (loop for entry in order for position from 1
-               collect (cons (list :sort-output position) (cdr entry)))
-         :resident-index-consumer (when sorted-index
-                                    (lambda (index) (setf (car sorted-index) index)))
-         :resident-items-consumer (or resident-items-consumer
-                                      (when sorted-index
-                                        (lambda (items) (setf (car sorted-index) items))))
-         ;; A list consumer only takes ordinary resident runs.
-         ;; Packed runs still return private rows unless borrowing is explicit.
-         :window-p (if borrow-p :borrow t))
+        (let ((sort-order (loop for entry in order for position from 1
+                                collect (cons (list :sort-output position) (cdr entry))))
+              (prefix (getf stage :presorted-prefix)))
+          ;; Input spills must outlive each group's temporary file owner.
+          ;; Resident indexes cover a whole stage. Group readers only stream.
+          (if (and prefix *query-temp-cleanup-owner*)
+              (make-window-incremental-sort decorated sort-order prefix)
+              (make-select-sort-iterator
+               decorated sort-order
+               :resident-index-consumer (when sorted-index
+                                          (lambda (index) (setf (car sorted-index) index)))
+               :resident-items-consumer (or resident-items-consumer
+                                            (when sorted-index
+                                              (lambda (items) (setf (car sorted-index) items))))
+               ;; A list consumer only takes ordinary resident runs.
+               ;; Packed runs still return private rows unless borrowing is explicit.
+               :window-p (if borrow-p :borrow t))))
         decorated)))
 
 (defun make-window-group-reader (store)

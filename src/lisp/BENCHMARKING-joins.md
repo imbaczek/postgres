@@ -1145,6 +1145,61 @@ residual at 2.342×. Peak / growth in KiB was 165,964 / 5,928 →
 Run `cost-report.py`, `paired.py` and `p06summary.py parent candidate`
 in the archive. These checks are separate from Suite v1.
 
+## P06 incremental window sorting under LIMIT
+
+When consecutive window stages share a strict ordering prefix, the
+last stage can return rows after sorting just the first group. Use
+this path for a positive constant LIMIT with no offset, ties, DISTINCT,
+set expansion or intervening final sort. Compare with PostgreSQL's
+[incremental sort](../backend/executor/nodeIncrementalSort.c) and
+[group cost model](../backend/optimizer/path/costsize.c#L2058).
+Lisp passes singletons through and uses the existing spillable window
+sort for larger groups. The first stage still sorts the input.
+
+Local archive `../pg-ha-artifacts/pg-prefix-sort.sgEF9I` compares
+`bf04c9187ee` with this change. Run `python3 greport.py` for the
+four cases in `groups.py`. Each sample executes five queries on
+1,000 rows. The LIMIT 1 query computes count and sum over ten
+partitions with opposite orders. Alternating the planner on CPU 10
+won all 16 LIMIT comparisons, reducing median CPU by 45.58% and
+allocation by 50.33%. Three fresh pairs per setting on CPU 8 gave
+the following results against C.
+
+| work_mem | CPU median before | CPU median after | Pairs within 3× after | Median Lisp allocation before → after (bytes) |
+|---|---:|---:|---:|---:|
+| 4 MiB | 3.770× | 2.200× | 3/3 | 3,142,080 → 1,637,200 |
+| 64 KiB | 4.979× | 2.285× | 2/3 | 3,597,664 → 1,737,024 |
+
+The remaining LIMIT miss was 3.038×. Across all four cases, CPU
+pairs within 3× rose from 12 to 20/24 and within 2× from 4 to 11/24.
+All 24 RSS growth pairs passed 2× on both builds. Peak / growth in
+KiB was 161,636 / 1,608 → 161,428 / 1,572 for Lisp and 17,712 /
+3,276 → 17,656 / 3,212 for C.
+
+The unrestricted prototype in `unrestricted/` raised median CPU by
+13.61% on full reads at 4 MiB and 17.25% on running windows at
+64 KiB. Keep the whole-stage sort for those plans. The three
+unlimited controls still measured +2.62%, +2.03% and +5.58% median
+paired CPU for full, running and singleton partitions respectively,
+with median allocation changes within 0.01%. Singleton partitions at 4 MiB
+still took 3.457× C. The unrestricted cost discrepancy above remains.
+
+The eight prior window controls (`python3 report.py`) moved −0.09%
+in paired CPU across 128 comparisons, with unchanged median allocation.
+Both builds passed 44/48 fresh CPU pairs at 3× and all 48 RSS growth
+pairs at 2×. CPU pairs at 2× rose from 8 to 10. The 64 KiB LAG median
+remained over target at 3.566×. Peak / growth in KiB was 163,036 /
+3,400 → 163,188 / 3,444 for Lisp and 17,540 / 3,212 → 17,792 / 3,356
+for C.
+
+Both builds passed all 24 P06 CPU and RSS growth pairs at 2×
+(`python3 p06summary.py p06parent p06candidate`). Peak / growth in KiB
+was 165,988 / 5,936 → 165,792 / 6,136 for Lisp and 28,536 / 13,852 →
+28,548 / 13,836 for C. The first baseline jobs shared an output path.
+Exclude `collided.jsonl` and use the separate complete replacement
+files `parent.jsonl` and `p06parent.jsonl`. All results here are
+supplemental to Suite v1.
+
 ## P02 and P06 computed window keys
 
 The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) prices
