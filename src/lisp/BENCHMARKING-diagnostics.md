@@ -2601,6 +2601,55 @@ instrumentation. Heap-only varchar encoded 7.47 MB in bulk and
 and maximum growth was 93,528 KiB. Run `python3 report.py` in
 `../pg-ha-artifacts/pg-cleanup-copies.RgzSqG` to reproduce the trace.
 
+### How much can the second heap pass save?
+
+At `d81d02fae46`, pair all four supplemental P03 deletion groups with
+C on CPUs 9, 16, 5 and 12 (bulk, holdout, single and adjacent). Keep
+the original 96 pairs, alternating order, row counts and final freeze
+checks. Time post-delete VACUUM separately from DELETE. PostgreSQL logs
+[pruning](../backend/access/heap/pruneheap.c#L2619) and
+[slot release](../backend/access/heap/vacuumlazy.c#L2868) separately.
+In Lisp, time the second heap pass including its nested maintenance
+commits and the final commit after it returns. Attribute that terminal
+to reuse once. First-pass publication includes maintenance commits
+outside index cleanup and reuse. Publication covers the full
+`wal-commit-maintenance` call, including checks before append.
+
+Layout ratios are medians. Measurements include GC and instrumentation.
+The last three columns subtract intervals from each Lisp sample before
+dividing by its paired C statement CPU. The first subtraction removes
+just reuse publication. The next removes the whole second pass. The last
+also removes first-pass publication, keeping index cleanup and all
+other work. These are optimistic estimates of remaining work at fixed
+cost elsewhere. No run skipped a durability or visibility step.
+
+| Layout | Pairs | Measured | Less reuse publication | Less second pass | Less second pass and first publication |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 18 | 4.591× | 3.195× | 2.608× | 1.975× |
+| Bulk int8 | 18 | 4.358× | 3.373× | 2.832× | 2.194× |
+| Bulk heap varchar | 18 | 6.383× | 6.383× | 6.383× | 2.606× |
+| Shuffled int4 | 6 | 3.814× | 3.195× | 2.699× | 1.976× |
+| Shuffled int8 | 6 | 3.808× | 3.208× | 2.749× | 2.238× |
+| Indexed varchar | 6 | 7.960× | 5.288× | 4.447× | 2.380× |
+| Single int4 | 12 | 3.849× | 3.327× | 2.998× | 2.440× |
+| Single shuffled int8 | 6 | 4.005× | 3.444× | 3.097× | 2.588× |
+| Single heap varchar | 6 | 5.746× | 5.746× | 5.746× | 3.160× |
+| Pairs ≤3× | 96 | 1 | 5 | 48 | 87 |
+
+Even eliminating the whole second pass and the first pass's append
+and apply calls leaves all three varchar medians above 3× (3.366×,
+3.340× and 3.707× in table order). Bulk heap varchar alone spent
+1.983× C on append and 0.972× on application. Its median WAL insert
+volume was 7,536,979 bytes versus 74,136 for C. Target the work of
+preparing and publishing the first heap image together. A change
+confined to reuse publication cannot close any median in this profile.
+
+Median wall time was 4.150× C and median Lisp allocation was 11.548 MB.
+All 96 RSS growth pairs met 2×. Maximum absolute peak and growth in
+KiB were 274,760 and 114,636 for Lisp, 144,572 and 130,244 for C.
+Run `python3 report.py verify` in
+`../pg-ha-artifacts/pg-cleanup-bound.SnIlR8`. Suite v1 is unchanged.
+
 ### Compact replay from retained pruned images
 
 At `d04ff48c5c3`, test whether keeping first-pass image deferral

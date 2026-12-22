@@ -115,6 +115,11 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   reduced process write volume 19–30% on indexed layouts but raised allocation 4.61%
   and slowed both bulk integers. Leave the WAL format alone. Revisit
   only with a way to avoid staging another full local image.
+  The [paired CPU breakdown](BENCHMARKING-diagnostics.md#how-much-can-the-second-heap-pass-save)
+  leaves every median above 3× even after subtracting reuse publication.
+  Removing the entire second pass in the estimate still leaves all
+  three varchar layouts over target. Address first-pass preparation
+  and publication together across indexed and heap-only layouts.
   [Packed transaction status hits](BENCHMARKING-diagnostics.md#p03-packed-transaction-status-hits)
   cut scan and ANALYZE CPU 7.77% across single-row loads. All 24
   passed 2×. The complete comparison reached 297/396 CPU pairs at
