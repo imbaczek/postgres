@@ -667,6 +667,39 @@
                               (smgr-shared-slot *smgr-shared-reads* first))))
         (rove:ok (published 1)))))
 
+(rove:deftest shared-clean-victims-get-one-second-chance
+    (let ((*smgr-clean-limit-pages* 3)
+          (*smgr-clean-pages* (make-hash-table :test #'equal))
+          (*smgr-clean-slots* #())
+          (*smgr-clean-next-slot* 0)
+          (*smgr-clean-repeat-hits* #*)
+          (*smgr-shared-reads* nil)
+          (borrowed (make-hash-table :test #'eq))
+          (lock (sb-thread:make-mutex)))
+      (smgr-clear-clean-pages-locked 3)
+      (dotimes (slot 3)
+        (smgr-store-clean-page-locked slot slot (make-page)))
+      (dotimes (slot 3) (smgr-publish-clean-hit slot slot))
+      (dotimes (slot 2) (smgr-publish-clean-hit slot slot))
+      (flet ((victim () (smgr-clean-victim-locked lock borrowed))
+             (pin (slot) (setf (gethash (cdr (svref *smgr-clean-slots* slot)) borrowed) t)))
+        (pin 0)
+        ;; A private page with one hit can still donate its buffer.
+        (rove:ok (eql 2 (victim)))
+        (rove:ok (eql 1 (victim)))
+        (smgr-publish-clean-hit 1 1)
+        (smgr-publish-clean-hit 2 2)
+        ;; Both eligible pages now have a second chance. A complete
+        ;; sweep must spend both and return the first eligible slot.
+        (rove:ok (equal #*111 *smgr-clean-repeat-hits*))
+        (rove:ok (eql 1 (victim)))
+        (rove:ok (equal #*100 *smgr-clean-repeat-hits*))
+        (pin 1)
+        (rove:ok (eql 2 (victim)))
+        (pin 2)
+        (rove:ok (null (victim)))
+        (rove:ok (= 1 (sbit *smgr-clean-repeat-hits* 0))))))
+
 (rove:deftest shared-clean-hits-follow-slot-replacement
     (let ((*smgr-clean-limit-pages* 1)
           (*smgr-clean-pages* (make-hash-table :test #'equal))

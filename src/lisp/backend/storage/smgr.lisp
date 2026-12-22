@@ -374,14 +374,26 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
         unless (aref *smgr-clean-slots* slot) return slot))
 
 (defun smgr-clean-victim-locked (borrow-lock borrowed-pages)
+  "Give a marked, published page one extra sweep. Only a locked hit
+at capacity can set the bit again. Lock-free reads leave it alone.
+Unlike a private victim, it cannot donate its vector to the next read.
+Remember the first unpinned candidate so one lap suffices even when
+every eligible entry gets a second chance."
   (let ((capacity (length *smgr-clean-slots*)))
     (if (< (hash-table-count *smgr-clean-pages*) capacity)
         (smgr-clean-free-slot-locked capacity)
         (sb-thread:with-mutex (borrow-lock)
-          (loop for offset below capacity
+          (loop with fallback = nil
+                for offset below capacity
                 for slot = (mod (+ *smgr-clean-next-slot* offset) capacity)
                 for entry = (aref *smgr-clean-slots* slot)
-                unless (gethash (cdr entry) borrowed-pages) return slot)))))
+                unless (gethash (cdr entry) borrowed-pages)
+                  do (if (and (= 1 (sbit *smgr-clean-repeat-hits* slot))
+                              (smgr-published-entry-p entry))
+                         (progn (setf (sbit *smgr-clean-repeat-hits* slot) 0)
+                                (unless fallback (setf fallback slot)))
+                         (return slot))
+                finally (return fallback))))))
 
 (defvar *smgr-clean-read-spare* nil
   "Private buffer retained after a short clean read, protected by *SMGR-LOCK*.")

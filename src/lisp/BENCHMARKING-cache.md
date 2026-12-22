@@ -123,6 +123,89 @@ portal snapshots, 2,639 unit tests and 1,178 legacy checks passed.
 Local archive `../pg-ha-artifacts/pg-wide-cache.mR0wbN` includes
 the commands, raw measurements, boundary checks and report script.
 
+### Second chance for published pages
+
+At `19694c1ad44`, repeat the three million-row fixtures above. While
+the cache is full, [the sweep](backend/storage/smgr.lisp#L376) can
+spend the repeat-hit bit on a published page to pass it over once.
+Only a locked hit at capacity can set the bit again. Prefer an
+unmarked or private page since a private victim can donate its vector.
+Skip borrowed pages without touching the bit. Remember the first
+eligible slot so even a fully marked cache takes at most one lap.
+Compare [StrategyGetBuffer](../backend/storage/buffer/freelist.c#L255),
+which decrements usage counts while skipping pins.
+
+On CPU 6 alternate the old and new victim functions for six pairs,
+resetting the directory and warming before each arm. Verify 20,000
+reads before timing each batch. Run four more pairs with a second
+hit and miss batch before each reset. Collect before each timing.
+Across the 28 varchar comparisons the new sweep won 21, with median
+CPU down 5.73%, elapsed down 4.17% and allocation down 10.83%.
+The first six hit pairs saved 12.69% allocation, the six misses 8.98%.
+On the second cycle the savings were 14.78% and 8.04%.
+
+Bigint on CPU 12 won 0/6 hits and 2/6 misses (+2.39% and +0.96%
+CPU, allocation flat). It fit in cache. A separate instrumented
+candidate on CPU 1 saw 10,743 free-slot selections and zero full
+sweeps from loading through the last miss batch.
+
+Fresh builds include the original runs on CPU 9 for bigint and serial
+varchar and CPU 6 for pipelined varchar. Each cell gives hits / misses.
+Use process CPU ticks for threshold comparisons. Subtracting floating
+point seconds had put three exact 2× baseline ties just over the line.
+
+| Key and depth | Parent CPU vs C | New CPU vs C | New elapsed vs C | New bytes/read | New GC ms |
+|---|---:|---:|---:|---:|---:|
+| bigint, 32 | 2.000 / 2.125 | 1.333 / 3.300 | 0.995 / 2.188 | 1,828 / 1,750 | 1 / 2 |
+| varchar, 32 | 1.720 / 1.800 | 1.667 / 1.857 | 1.339 / 1.361 | 3,090 / 1,874 | 7 / 1 |
+| varchar, 1 | 1.962 / 2.345 | 1.512 / 2.132 | 0.972 / 1.261 | 3,090 / 1,874 | 6 / 2 |
+
+CPU pairs at 3× fell from 30 to 27/30 and at 2× rose from 17 to 21.
+The three misses were bigint misses. Query backend scheduler CPU
+rose from 247 to 624–660 ms across that series with 8,214–8,221
+minor faults per sample. GC took at most 4 ms and C CPU fell from
+240 to 100 ms. The cause of that variation remains unresolved.
+
+All 30 growth pairs on each build met 3× and none met 2×. Maximum
+peak / growth in KiB was 596,712 / 436,392 for the parent and
+588,416 / 428,696 for the candidate. C reached 165,512 / 150,856
+and 165,448 / 150,916 respectively. In separate parent traces,
+bigint peaked at 189,444 KiB after setup, 298,844 after warmup and
+379,560 after the first forced full collection. Varchar went from
+403,948 to 578,740 during warmup and stayed at that peak.
+
+Repeat the 50,000-row four-client controls in both startup orders
+with the same CPU placement as above. The candidate won 44/100 CPU
+pairs, median CPU rose 1.12%, elapsed rose 1.64% and allocation was
+flat. CPU passes fell from 93 to 72/100 at 3× and held at six at
+2×. Passing CPU medians fell from ten to seven. Bigint hits and
+misses reached 3.029× and 3.182× and UUID misses 3.002×. All 100
+candidate growth pairs passed 2×. Peak / growth reached 197,772 /
+37,152 KiB for the parent, 197,560 / 37,164 for the candidate and
+48,864 / 34,352 for C using per-backend maxima.
+
+In a separate four-client trace, load each type, warm and check one
+hit batch and one miss batch. Across all five types, `count4.log`
+records 2,760 free-slot choices and zero full sweeps. Retain the
+change for the repeated savings under pressure. The smaller controls
+provide no evidence of an eviction cost and their CPU gaps remain open.
+
+Keep compilation caches separate from integration tests. Two earlier
+50-pair blocks overlapped live code reloads in shutdown and physical
+replay, raising some candidate ready readings from about 160,000 KiB
+to 237,172–243,056. Those blocks passed 41 and 46 CPU pairs at 3×
+and 30 and 40 growth pairs at 2×. Archive them separately. Replay
+initially stopped during compilation at the retired control check.
+It passed in a fresh workspace. Shutdown, strict compilation, portal
+snapshots, 2,646 unit tests and 1,178 legacy checks also passed.
+
+In `../pg-ha-artifacts/pg-wide-cpu.Lxb7Op`, run `python3 summary.py`,
+`python3 report.py bigint wide serial cbigint cwide cserial`,
+`python3 paired.py trialv.jsonl triali.jsonl`, `python3 repeats.py steady.jsonl`,
+`python3 stages.py` and `python3 controls.py isolated.jsonl reverse4.jsonl`.
+The comparison scripts use `small` for the original sweep. Both arms
+have the same capacity. Keep these diagnostics separate from Suite v1.
+
 ## Clean pages for demand reads
 
 This trial raised the [storage manager](backend/storage/smgr.lisp) limit

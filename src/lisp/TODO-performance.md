@@ -242,6 +242,13 @@ medians met 3×.
   across two same-server experiments. Monitor misses and bigint
   separately. At 50,000 rows, four-client 3× CPU passes slipped
   from 81 to 78/100. Bigint misses still exceeded 3× on median.
+  [Second chance for published pages](BENCHMARKING-cache.md#second-chance-for-published-pages)
+  cut million-row varchar CPU 5.73% and allocation 10.83% across 28
+  comparisons. Fresh CPU passes at 3× fell from 30/30 to 27/30, with
+  all three losses on bigint misses. Four-client controls dropped
+  from 93/100 to 72/100. Separate
+  traces never entered the full-cache sweep on bigint or the smaller
+  tables. Investigate four-client bigint and UUID variation separately.
 - [x] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
   Isolating admission while retaining shared transaction state and query text
   publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).
