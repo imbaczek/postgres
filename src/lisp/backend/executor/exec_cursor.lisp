@@ -3400,20 +3400,17 @@ The ordered scan may stop as soon as the preserved input runs out."
                  t))))))
 
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch source raw-projection-p
-                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node window-p resident-index-consumer)
+                                                memory-limit sorted-item-consumer resident-run-consumer distinct-node sort-node window-p indexed-window-p)
   "Prepare the sort on the first pull and return one sorted row per call.
 SOURCE can replace INPUT for a blocking sort. It calls the sort consumer
 synchronously for each row and owns its scan resources.
 WINDOW-P set to :BORROW permits reuse of the decorated row until the next pull.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
-RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
-when a full sort fits in memory. Keep the keys and list structure intact
-and advance the second cursor only after the primary reader passes each row
-or closes. Closing the reader leaves the heap-resident list with the consumer.
-RESIDENT-INDEX-CONSUMER receives the sorted permutation and backing data for a
-single resident compact run. Its ordinal space precedes filtering.
-For an already ordered buffered window it takes the entire list of replay
-entries instead, leaving the sequential reader empty.
+RESIDENT-RUN-CONSUMER receives a full resident sort's list of items or
+compact index before the first pull. Keep its keys and list structure
+intact. A second cursor can consume rows after the primary reader passes
+them or closes. INDEXED-WINDOW-P also permits a list of already ordered
+replay entries, leaving the sequential reader empty.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
 The reader retains its runs until close. If there is no enclosing temporary
 owner, the iterator creates one and closes it after the reader and input."
@@ -3445,15 +3442,13 @@ owner, the iterator creates one and closes it after the reader and input."
                                              (unless (or distinct-node sorted-item-consumer)
                                                (cond ((eq window-p :borrow) :borrow-window)
                                                      (window-p :window)
-                                                     ((and projected-only-p (not (or resident-items-consumer resident-index-consumer)))
+                                                     ((and projected-only-p (not resident-run-consumer))
                                                       :projection)
                                                      (t t)))
-                                             source resident-index-consumer)))
+                                             source (and resident-run-consumer indexed-window-p))))
                    (setf reader sorted)
-                   (when (and index resident-index-consumer)
-                     (funcall resident-index-consumer index))
-                   (when (and items resident-items-consumer (eq method :in-memory))
-                     (funcall resident-items-consumer items))
+                   (when (and resident-run-consumer (eq method :in-memory) (or index items))
+                     (funcall resident-run-consumer (or index items)))
                    (when metadata
                      (pushnew method (plan-node-metadata-sort-methods metadata)))
                    (close-sql-iterator (or hash-input input))))))

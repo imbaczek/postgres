@@ -1886,6 +1886,55 @@
                  do (setf (getf stage :frame) frame)
                  always (null (terminal-window-result-indices node t)))))))
 
+(cl-spec:defproperty compact-window-peer-boundaries
+    ((size (range integer 4 120)) (duplicate boolean) (descending boolean))
+  (:about compact-window-singletons-p)
+  (:trials (:normal 48))
+  ;; The first key repeats. Only the full key can distinguish all rows.
+  ;; A duplicate at the far end of the input must meet its peer after sorting.
+  (let* ((a (make-array size :element-type '(signed-byte 32)))
+         (b (make-array size :element-type '(signed-byte 32)))
+         (run (make-compact-sort-run :leading a :trailing b :count size))
+         (order (list (cons '(:sort-output 1) descending)
+                      (cons '(:sort-output 2) (not descending)))))
+    (dotimes (i size)
+      (let ((value (if (and duplicate (= i (1- size))) 0 i)))
+        (setf (aref a i) (- (mod value 3) 1)
+              (aref b i) (- value))))
+    (let ((index (make-compact-sort-index run (compact-sort-run-permutation run order))))
+      (and (not (compact-window-singletons-p index 0))
+           (not (compact-window-singletons-p index 1))
+           (eq (not duplicate) (compact-window-singletons-p index 2))
+           (eq (not duplicate) (compact-window-singletons-p index nil))))))
+
+(rove:deftest packed-window-whole-partition-counts
+    (dolist (duplicate '(nil t))
+      (let ((*backend* nil)
+            (*datum-origin-capture* nil)
+            (*query-temp-directory* (uiop:temporary-directory))
+            (*query-work-memory-bytes* 65536)
+            (left 512))
+        (with-query-temp-files
+          (let* ((stage '(:partition ((:col 1 :type :int4)) :frame (:rows :unbounded-following)
+                          :width 2 :functions ((:kind :count :slot 1 :type :int8))))
+                 (input (make-sql-iterator
+                         (lambda ()
+                           (when (plusp left)
+                             (let ((key (decf left)))
+                               (values (vector (if (and duplicate (= key 511)) 0 key)) t))))))
+                 (iterator (make-window-plan-iterator input stage)))
+            (unwind-protect
+                 (progn
+                   (rove:ok (loop for i below 512
+                                  for key = (if duplicate (max 0 (1- i)) i)
+                                  for count = (if (and duplicate (zerop key)) 2 1)
+                                  always (equalp (sql-iterator-next iterator) (vector key count))))
+                   (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
+              (close-sql-iterator iterator)))))))
+
+(rove:deftest compact-window-peer-boundaries-check
+    (unit-check-property 'compact-window-peer-boundaries))
+
 (rove:deftest sorted-range-prefix-targets-check
     (unit-check-property 'sorted-range-prefix-targets))
 

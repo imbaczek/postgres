@@ -2,6 +2,55 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P06 singletons in packed window sorts
+
+PostgreSQL's [WindowAgg](../backend/executor/nodeWindowAgg.c#L1860)
+compares peers as it finds frame boundaries. When one packed integer
+sort fits in memory, pg-lisp already has the keys and sorted permutation.
+Check adjacent entries before unpacking rows. If every RANGE peer group
+has one row, stream each result without lookahead or replay storage.
+Whole partitions require uniqueness of the partition prefix alone.
+With no partition columns the entire input stays together. A single
+duplicate retains the group reader for the whole run.
+
+Against `d57099d51cb`, repeat the [packed sort controls](#p06-accounting-for-packed-integer-sorts).
+Tracing the decision separately identified seven eligible queries at
+64 KiB, covering integer frames, partitioned rank, reverse order,
+NULLS FIRST, opposite partition orders, LIMIT and singleton partitions.
+None qualified at 4 MiB. In eight alternating comparisons per query
+on two warm builds, the eligible group won 46/56 with median CPU down
+13.01%, allocation down 14.26% and elapsed time down 2.48%.
+
+| Alternating builds | CPU wins | Median CPU change | Median allocation change |
+|---|---:|---:|---:|
+| All twelve at 64 KiB | 68/96 | −7.19% | −7.37% |
+| All twelve at 4 MiB | 45/96 | +0.52% | <0.01% |
+| Six additional spill controls | 34/48 | −3.33% | <0.01% |
+
+Three fresh samples per setting against C gave 29 → 30/30 CPU medians
+and 87 → 85/90 pairs at 3×. At 2×, CPU medians rose from 19 to 21
+and pairs from 53 to 60. All 90 RSS growth pairs met 2× on both builds.
+Candidate peak / growth reached 163,896 / 3,864 KiB for Lisp and
+20,360 / 5,976 KiB for C. Total Lisp allocation fell from 225.33 to
+213.36 MB. Both engines used more CPU across these fresh runs, from
+451 to 649 ms for Lisp and 225 to 351 ms for C.
+
+NULLS FIRST at 64 KiB moved from 3.776× to 2.867×, with GC on every
+sample and one remaining miss at 4.436×. Use the paired 9.86% CPU
+and 12.36% allocation reductions for attribution. Peers, 4 MiB LIMIT,
+frame and varchar each missed once without GC. All four had lower
+median CPU in alternating measurements. Track 64 KiB LAG separately,
+up 10.02% in alternating builds with no singleton shortcut. An isolated
+24-pair follow-up won 9/24 with CPU up 2.93%, elapsed down 0.64%
+and allocation unchanged. Keep this possible slowdown visible.
+
+The [window tests](t/interop/windows.py) passed 367 C comparisons plus
+resume, spill, cancellation and recovery checks. A separate 54-case
+comparison covered late duplicates, NULLs and whole partitions.
+Run `python3 affected.py`, `python3 summary.py` and the three
+`*dual-report.py` scripts in `../pg-ha-artifacts/pg-window-peer.a2T21W`.
+The supplemental comparisons leave Suite v1 unchanged.
+
 ## P06 accounting for packed integer sorts
 
 PostgreSQL's [tuplesort_puttuple_common](../backend/utils/sort/tuplesort.c#L1076)

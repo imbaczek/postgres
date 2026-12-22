@@ -1153,7 +1153,7 @@ so the ordinary compact window sort and peer comparisons can use them."
                            (unwind-protect (close-sql-iterator reader)
                              (close-sql-iterator input)))))))
 
-(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index borrow-p scalar-range-p)
+(defun make-window-stage-source (input stage &optional resident-run-consumer sorted-index borrow-p scalar-range-p)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
          (keys (mapcar #'car order))
@@ -1195,24 +1195,22 @@ so the ordinary compact window sort and peer comparisons can use them."
               (make-window-incremental-sort decorated sort-order prefix)
               (make-select-sort-iterator
                decorated sort-order
-               :resident-index-consumer (when sorted-index
-                                          (lambda (index) (setf (car sorted-index) index)))
-               :resident-items-consumer (or resident-items-consumer
-                                            (when sorted-index
-                                              (lambda (items) (setf (car sorted-index) items))))
-               ;; A list consumer only takes ordinary resident runs.
-               ;; Packed runs still return private rows unless borrowing is explicit.
+               :indexed-window-p (not (null sorted-index))
+               :resident-run-consumer (or resident-run-consumer
+                                          (when sorted-index
+                                            (lambda (run) (setf (car sorted-index) run))))
                :window-p (if borrow-p :borrow t))))
         decorated)))
 
 (defun make-window-group-reader (store)
-  "Consume a sealed peer or partition buffer exactly once.
+  "Seal a peer or partition buffer and consume it exactly once.
 The ordinary replay reader copies resident rows for independent scans.
 Here the sole reader takes the private rows so projection can fill their
 aggregate slots. Keep the general reader for spill and origin decoding."
   (let ((spool (query-replay-store-spool store)))
-    (unless (and (query-row-spool-sealed-p spool)
-                 (null (query-replay-store-readers store))
+    (query-row-spool-seal spool)
+    (setf (query-replay-store-eof-p store) t)
+    (unless (and (null (query-replay-store-readers store))
                  (null (query-row-spool-pathname spool))
                  (replay-presence-pair-p store))
       (return-from make-window-group-reader (make-query-replay-reader store)))
@@ -1248,6 +1246,36 @@ allowance. Presence can change on the next pull."
         (setf (cdr item) (copy-query-sort-value presence))
         item))))
 
+(defun compact-window-singletons-p (index prefix)
+  "Check adjacent integer keys before unpacking rows. NIL compares the
+complete sort key for RANGE peers. Whole partitions use only their PREFIX
+columns, with zero meaning one group for the entire input."
+  (let* ((indices (compact-sort-index-indices index))
+         (run (compact-sort-index-run index))
+         (leading (compact-sort-run-leading run))
+         (trailing (and (or (null prefix) (= prefix 2)) (compact-sort-run-trailing run))))
+    (declare (type (simple-array (unsigned-byte 32) (*)) indices)
+             (type (simple-array (signed-byte 32) (*)) leading)
+             (type (or null (simple-array (signed-byte 32) (*))) trailing)
+             (optimize (speed 3)))
+    (when (eql prefix 0) (return-from compact-window-singletons-p nil))
+    (loop for i from 1 below (length indices)
+          for left = (aref indices (1- i))
+          for right = (aref indices i)
+          when (zerop (mod i +radix-sort-chunk-positions+)) do (check-for-interrupts)
+            never (and (= (aref leading left) (aref leading right))
+                       (or (null trailing) (= (aref trailing left) (aref trailing right)))))))
+
+(defun make-window-group-source (input stage invalid-null-treatment consume-run)
+  "Delay unsupported NULL treatment errors until the stage produces a row."
+  (let ((source (make-window-stage-source input stage consume-run)))
+    (if invalid-null-treatment
+        (make-mapping-sql-iterator
+         source (lambda (item)
+                  (declare (ignore item))
+                  (reject-window-null-treatment invalid-null-treatment)))
+        source)))
+
 (defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
@@ -1256,7 +1284,7 @@ allowance. Presence can change on the next pull."
          (resident nil) (remaining 0)
          (rankings (remove-if #'window-aggregate-descriptor-p functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
-         (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
+         (buffered-p (or whole-p (and aggregates (eq (first (getf stage :frame)) :range))))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
                           (first (getf stage :frame))))
          ;; ROW_NUMBER uses only position. The group reader already
@@ -1265,16 +1293,16 @@ allowance. Presence can change on the next pull."
                           (some (lambda (f) (member (getf f :kind) '(:rank :dense-rank))) rankings)))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
          (single nil) (buffer nil) (reader nil) (results nil)
-         (source (make-window-stage-source input stage
-                                           (when (and (or whole-p peers-p) (not *datum-origin-capture*))
-                                             (lambda (items) (setf resident items))))))
+         (source (make-window-group-source
+                  input stage invalid-null-treatment
+                  (when (and buffered-p (not *datum-origin-capture*))
+                    (lambda (run)
+                      (if (compact-sort-index-p run)
+                          (when (compact-window-singletons-p run (when whole-p (length partition)))
+                            (setf buffered-p nil))
+                          (setf resident run)))))))
     (setf (window-transition-read-inputs transition) (bind-window-aggregate-inputs aggregates))
     (bind-scalar-window-group transition aggregates)
-    (when invalid-null-treatment
-      (setf source (make-mapping-sql-iterator
-                    source (lambda (item)
-                             (declare (ignore item))
-                             (reject-window-null-treatment invalid-null-treatment)))))
     (labels
         ((close-buffer ()
            (when reader (close-sql-iterator reader) (setf reader nil))
@@ -1334,7 +1362,7 @@ allowance. Presence can change on the next pull."
            (multiple-value-bind (first present origins toast presence) (take-item)
              (declare (ignore toast))
              (unless present (return (values nil nil)))
-             (unless (or whole-p peers-p)
+             (unless buffered-p
                (multiple-value-bind (position rank dense) (advance first origins presence)
                  (return (values (window-project-row (cdr first) functions
                                                      (window-group-results transition aggregates)
@@ -1352,10 +1380,7 @@ allowance. Presence can change on the next pull."
                      (setf pending (list item item-origins item-presence))
                      (return))
                    (advance-group-row item item-origins item-presence t))))
-             (when buffer
-               (query-row-spool-seal (query-replay-store-spool buffer))
-               (setf (query-replay-store-eof-p buffer) t
-                     reader (make-window-group-reader buffer)))
+             (when buffer (setf reader (make-window-group-reader buffer)))
              (setf results (window-group-results transition aggregates)
                    results-origins (let ((origins (window-transition-origins transition)))
                                      (and origins (copy-seq origins)))))))

@@ -1417,6 +1417,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   from 49 to 57/90 and at 3× fell from 87 to 85/90. Watch LIMIT at
   4 MiB and singleton partitions at 64 KiB. NULLS FIRST still took
   3.893× C with GC. Profile row reconstruction across stacked sorts.
+  [Packed singleton groups](BENCHMARKING-joins.md#p06-singletons-in-packed-window-sorts)
+  cut CPU 13.01% and allocation 14.26% across seven eligible queries.
+  All 30 fresh CPU medians passed 3×, including NULLS FIRST at 2.867×.
+  CPU pairs at 2× rose from 53 to 60/90 and at 3× fell from 87 to 85/90.
+  Keep LAG and duplicate-heavy keys as controls.
   Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
