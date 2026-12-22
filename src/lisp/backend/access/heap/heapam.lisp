@@ -999,10 +999,11 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                (page-u16 bytes (+ start +heap-tuple-ctid-offnum-off+))
                physical-compressed)))))
 
-(defun heapam-deform-page-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots my-xid)
+(defun heapam-deform-page-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots my-xid raw-filter)
   "Deform a live line pointer, optionally taking inline sizes for selected slots.
 MY-XID is the active full transaction ID. Its rolled-back rows are rejected by
-the invalid xmin bit before checking transaction status."
+the invalid xmin bit before checking transaction status. RAW-FILTER uses the
+HEAPAM-SCAN convention after ruling out abandoned tuple layouts."
   (when (< len +size-of-heap-tuple-header+)
     (ereport "XX001" "invalid heap tuple bounds"))
   (when (logtest +heap-xmin-invalid+ (page-u16 page (+ off +heap-tuple-infomask-off+)))
@@ -1015,6 +1016,10 @@ the invalid xmin bit before checking transaction status."
                 (and (> xmin +frozen-xid+)
                      (not (eql xmin my-xid))
                      (= (clog-get-for-visibility xmin) +clog-aborted+)))
+      (when (and raw-filter
+                 (not (funcall raw-filter page off (+ off len)
+                               (page-u16 page (+ off +heap-tuple-infomask-off+)))))
+        (return-from heapam-deform-page-item nil))
       (multiple-value-bind (values raw-xmin xmax cid infomask
                             ctid-block ctid-offnum physical-compressed)
           (deform-heap-tuple page columns :start off :limit (+ off len)

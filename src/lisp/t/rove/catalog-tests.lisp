@@ -1882,6 +1882,41 @@
           (rove:ok (equalp singleton expected))
           (rove:ok (equalp singleton (subseq composite 0 (length singleton))))))))
 
+(cl-spec:defproperty partial-index-prefix-agrees-with-row-test
+    ((value (range integer -32768 32767)))
+  (:about index-build-raw-filter index-tuple-qualifies-p)
+  (:trials (:normal 40))
+  (loop for type in '(:int2 :int4 :int8)
+        always
+        (let* ((columns (vector (make-pg-column :name "id" :type :int2 :attnum 1)
+                                (make-pg-column :name "k" :type type :attnum 2)
+                                (make-pg-column :name "label" :type :text :attnum 3)))
+               (table (make-pg-class :oid 101 :name "events" :columns columns))
+               (ast (first (parse-statements "CREATE INDEX idx ON events (label) WHERE k < 0")))
+               (idx (make-analyzed-index-object 102 "idx" table ast))
+               (filter (index-build-raw-filter idx columns))
+               (row (vector 1 value "abc"))
+               (bytes (form-heap-tuple row columns 3 0 0 0 0)))
+          (eql (not (null (index-tuple-qualifies-p idx row)))
+               (funcall filter bytes 0 (length bytes) (page-u16 bytes +heap-tuple-infomask-off+))))))
+
+(rove:deftest partial-index-prefix-defers-uncertain-layouts
+    (unit-check-property 'partial-index-prefix-agrees-with-row-test)
+  (let* ((columns (vector (make-pg-column :name "id" :type :int2 :attnum 1)
+                          (make-pg-column :name "k" :type :int8 :attnum 2)
+                          (make-pg-column :name "label" :type :text :attnum 3)))
+         (table (make-pg-class :oid 101 :name "events" :columns columns))
+         (ast (first (parse-statements "CREATE INDEX idx ON events (label) WHERE k < 0")))
+         (idx (make-analyzed-index-object 102 "idx" table ast))
+         (filter (index-build-raw-filter idx columns)))
+    (flet ((probe (row)
+             (let ((bytes (form-heap-tuple row columns 3 0 0 0 0)))
+               (funcall filter bytes 0 (length bytes) (page-u16 bytes +heap-tuple-infomask-off+)))))
+      (rove:ok (not (probe #(1 0 "abc"))))
+      (rove:ok (probe (vector 1 1 +null+)))
+      (let ((old (form-heap-tuple #(1 1) (subseq columns 0 2) 3 0 0 0 0)))
+        (rove:ok (funcall filter old 0 (length old) (page-u16 old +heap-tuple-infomask-off+)))))))
+
 (rove:deftest test-expression-index-catalog-roundtrip
     (let* ((table (make-pg-class :oid 101 :name "events"
                                  :columns (vector

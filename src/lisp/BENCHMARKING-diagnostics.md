@@ -2,6 +2,48 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P04 partial index builds on variable rows
+
+PostgreSQL checks the predicate before forming index values in
+[heapam_handler.c](../backend/access/heap/heapam_handler.c).
+pg-lisp already deferred external fetches, but still decoded all 1,000
+heap tuples for ten qualifying rows in each external build. The initial
+scan can now test a fixed integer prefix using the scan executor's
+adaptive page predicate. The ordinary path rules out aborted layouts
+first. Concurrent creation checks snapshot visibility first and keeps
+its validation scan unchanged. Survivors and uncertain layouts still
+go through the full predicate and key checks.
+
+On CPU 9, alternating the two scan functions on one server gave these
+paired median changes over 12 builds per arm after one warm pair.
+Both arms used the same heap decoder. Each build checked a present
+and an absent key. Allocation fell in all 24 comparisons.
+
+| External build | CPU wins | CPU change | Allocation change | Fresh median vs C, previous → current |
+|---|---:|---:|---:|---:|
+| Ordinary | 12/12 | −30.39% | −34.32% | 2.888× → 1.869× |
+| Concurrent | 10/12 | −25.27% | −28.81% | 2.294× → 1.681× |
+
+Eleven pairs per mode recorded zero GC in both arms. Their CPU changes
+were −28.59% and −24.00% respectively. The table includes every pair.
+
+On CPU 8, the separate 38-phase index comparison held all 38 medians
+within 3× and moved from 112 to 114 of 114 pairs. At 2×, CPU medians
+rose from 31 to 34 and pairs from 88 to 94. External builds accounted
+for five additional 2× pairs. The 10% partial lookup also moved from
+2.691× to 1.883× without a lookup change. All 114 RSS growth pairs
+met 2×. Absolute peak Lisp / C RSS was 172,708 / 31,412 KiB and
+maximum growth above ready was 12,640 / 17,088 KiB.
+
+Archive `../pg-ha-artifacts/pg-build-filter.a1fDRg` contains the paired
+and fresh records, scripts and comparison against `pg-state-suite.OOPmOt`.
+Six unique build checks across int2, int4 and int8 matched C for
+excluded duplicates, NULLs and conflicts. The expression differential,
+concurrent DDL, crash and cancellation, physical replay and logical
+replication passed. Strict compilation, 2,628 unit test heads and
+1,178 legacy checks passed. These supplemental results leave the
+frozen Suite v1 score unchanged.
+
 ## P08 tracked prepared reads
 
 With statement statistics installed, Bind used to analyze, fingerprint

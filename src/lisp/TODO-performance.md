@@ -677,6 +677,9 @@ The timed scan still came close to the limit at 2.998× worst.
   [Integer expression scans](BENCHMARKING-diagnostics.md#p04-integer-expression-scans)
   cut paired ABS CPU by 16.3% across three widths. Sequential lookup
   medians now span 1.84–2.42×. All 38 P04 CPU medians passed 3×.
+  [Partial builds on variable rows](BENCHMARKING-diagnostics.md#p04-partial-index-builds-on-variable-rows)
+  brought ordinary and concurrent external builds to 1.869× and 1.681×.
+  All 114 P04 CPU pairs passed 3× and all 114 growth pairs passed 2×.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

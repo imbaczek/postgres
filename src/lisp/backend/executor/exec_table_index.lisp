@@ -178,13 +178,14 @@ newly visible versions can need a missing entry."
        (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
          (when key (funcall function tuple key values))))
      :decode-through last-slot
-     :raw-filter (when built-snapshot
-                   (lambda (page start limit infomask)
-                     (declare (ignore infomask))
-                     (check-for-interrupts)
-                     (when (< (- limit start) +size-of-heap-tuple-header+)
-                       (ereport "XX001" "invalid heap tuple bounds"))
-                     (not (heap-page-item-visible-p page start built-snapshot)))))))
+     :raw-filter (if built-snapshot
+                     (lambda (page start limit infomask)
+                       (declare (ignore infomask))
+                       (check-for-interrupts)
+                       (when (< (- limit start) +size-of-heap-tuple-header+)
+                         (ereport "XX001" "invalid heap tuple bounds"))
+                       (not (heap-page-item-visible-p page start built-snapshot)))
+                     (index-build-raw-filter index (pg-class-columns table))))))
 
 (defun build-concurrent-index (index table snapshot)
   "Build from one MVCC horizon while table writers still ignore this index."
@@ -344,6 +345,20 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
                   (fixed-index-build-reader layout my-xid filter accept
                                             :attribute attribute :type type :evaluate evaluate)))))))))
 
+(defun index-build-raw-filter (index columns)
+  "Skip decoding rows rejected by an exact partial index comparison.
+The complete key reader needs a fixed layout. Even with a variable tail
+or a unique build, the scan predicate can test a fixed integer prefix.
+Keep survivors and uncertain layouts for normal predicate evaluation."
+  (when (and (pg-index-predicate index) (notany #'pg-column-dropped-p columns))
+    (multiple-value-bind (slot accept) (bind-index-build-predicate (pg-index-predicate index))
+      (let ((reject (and accept (make-integer-column-page-predicate columns slot accept t))))
+        (when reject
+          (lambda (page start limit infomask)
+            (if (nth-value 1 (funcall reject page start limit infomask))
+                (progn (check-for-interrupts) nil)
+                t)))))))
+
 (defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values."
   (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
@@ -353,6 +368,7 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
          (handle (make-buf-page-handle))
          (scratch (when (current-relation-replacement heap :main) (make-page)))
          (reader (and keys-only (make-index-build-key-reader idx columns my-xid)))
+         (filter (unless reader (index-build-raw-filter idx columns)))
          (predicate-columns (index-build-predicate-columns idx)))
     (dotimes (block (buf-nblocks heap))
       (check-for-interrupts)
@@ -362,7 +378,7 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
             (let ((key (and reader (funcall reader page off len))))
               (if key
                   (unless (eq key :excluded) (funcall function block offnum key nil nil))
-                  (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid)))
+                  (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
                     (when (and tuple
                                (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
                                    (not (tuple-prunable-p (htup-xmin tuple)
