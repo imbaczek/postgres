@@ -917,6 +917,16 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 
 ## Performance and coverage follow-ups
 
+- [ ] Measure and reduce autovacuum interference with foreground queries.
+  In [P03 bounded range probes](BENCHMARKING-diagnostics.md#p03-autovacuum-overlap-on-the-broad-bounded-range),
+  six insert-triggered vacuum overlaps reached 4.99–11.01× C CPU.
+  Immediate repeats took 1.47–1.69×. The sampler counts all Lisp threads
+  but only the C session backend, so the relative impact on query latency
+  remains unknown. Compare the same queries before, during and after
+  confirmed autovacuum on both engines. Track client p95/p99 latency,
+  throughput, backend CPU, worker CPU and total server CPU separately.
+  Test vacuum pacing under sustained inserts and updates. Verify that
+  maintenance keeps up and freeze deadlines hold. Keep Suite v1 unchanged.
 - [x] Reach 3× CPU for the P01 indexed UPDATE diagnostic. [Reusing retired pages](BENCHMARKING-writes.md#reusing-retired-pages-during-indexed-updates)
   cut allocation by 76% in the P01 diagnostic. [Preparing the visibility
   path](BENCHMARKING-writes.md#preparing-the-visibility-fork-path-for-dml)
