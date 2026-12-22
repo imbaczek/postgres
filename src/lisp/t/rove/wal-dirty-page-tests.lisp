@@ -642,6 +642,31 @@
                                               (search "TOAST index is missing" (pg-error-message c)))))))
            (smgr-close-all))))))
 
+(rove:deftest shared-directory-keeps-distinct-resident-blocks
+    (let* ((*smgr-clean-slots* (make-array 3000 :initial-element nil))
+           (*smgr-clean-pages* (make-hash-table :test #'eql))
+           (*smgr-shared-reads* nil)
+           (first (smgr-clean-tag 7316 :main 1))
+           (second (smgr-clean-tag 7316 :main 2049))
+           (collision (smgr-clean-tag 7316 :main 4097)))
+      (loop for key in (list first second collision)
+            for slot from 0
+            do (setf (svref *smgr-clean-slots* slot) (cons key (make-page))
+                     (gethash key *smgr-clean-pages*) slot)
+               (smgr-publish-clean-hit slot key))
+      (rove:ok (= 4096 (length *smgr-shared-reads*)))
+      (flet ((published (slot)
+               (smgr-published-entry-p (svref *smgr-clean-slots* slot))))
+        (rove:ok (published 0))
+        (rove:ok (published 1))
+        (rove:ok (not (published 2)))
+        (smgr-remove-clean-page-locked collision)
+        (rove:ok (published 0))
+        (smgr-remove-clean-page-locked first)
+        (rove:ok (null (svref *smgr-shared-reads*
+                              (smgr-shared-slot *smgr-shared-reads* first))))
+        (rove:ok (published 1)))))
+
 (rove:deftest shared-clean-reads-survive-retirement
     (call-with-wal-scan-test-files
      nil 0

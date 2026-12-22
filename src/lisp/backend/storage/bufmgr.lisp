@@ -285,7 +285,7 @@ interval on both sides of lookup so a concurrent write forces a normal read."
       (let* ((key (smgr-clean-tag node fork block))
              (entry (and (integerp key)
                          (sb-thread:barrier (:read)
-                           (svref directory (smgr-shared-slot key))))))
+                           (svref directory (smgr-shared-slot directory key))))))
         (when (and entry (eql key (car entry))
                    (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
                    (eq *relation-streams* *smgr-clean-streams*)

@@ -2,6 +2,72 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 shared directory sizing
+
+On `064c5b225ef`, a fresh 50,000-row prepared varchar(127) fixture
+had only 1,791 clean pages after warming hits. Yet 2,252 of 6,813
+page probes hit a slot occupied by another tag. All 2,252 found
+the requested page under the storage lock. Misses had 926 such
+collisions in 3,754 probes. Relation IDs affect which runs of heap
+and index blocks overlap in the low bits of the tag.
+
+[PostgreSQL](../backend/storage/buffer/buf_table.c) resolves full
+buffer tags through a shared hash table. Lisp already has the full
+table under lock. Size its optional direct lookup directory from
+the resident slot count, rounded up to a power of two. At 14,336
+pages this changes pointer storage from 16 to 128 KiB on demand.
+The page budget stays at 112 MiB. A reader masks against the
+directory it captured and rechecks its identity and the WAL token.
+Collisions still take the locked path so published pages stay
+immutable through eviction. More published pages can mean fewer
+recyclable vectors under eviction pressure. Repeating the fresh
+probe found zero collisions on both hits and misses.
+
+Run the four-client comparison in both server startup orders.
+Reverse the order of the key types and keep probe order fixed
+within each fixture. Each client checks 3,000 prepared reads
+at depth 32 per sample. Keep five samples after warmup per outcome
+and order. Verify constraints and prepared index access separately.
+These are supplemental measurements outside Suite v1.
+
+| Key | CPU wins / 20 | Paired hit / miss CPU change | Median hit / miss CPU vs C after |
+|---|---:|---:|---:|
+| varchar(127) | 20 | −15.72% / −8.69% | 2.038 / 2.161 |
+| UUID | 17 | −6.56% / −7.10% | 2.785 / 2.754 |
+| text | 10 | +3.44% / +3.03% | 2.360 / 2.475 |
+| int4 | 4 | +8.63% / +2.14% | 2.526 / 2.367 |
+| int8 | 4 | +9.51% / +7.63% | 2.697 / 2.828 |
+
+Across 100 pairs, 3× CPU passes rose from 87 to 95 and 2× from
+10 to 13. All ten candidate medians met 3×. Median paired CPU
+fell 1.64% and elapsed time fell 2.50%. Allocation changed by
+−0.01%. The median of all CPU ratios to C rose from 2.384 to
+2.469. All 100 candidate growth pairs met 2×. Maximum absolute
+peak RSS was 48,684 / 198,020 / 197,900 KiB for C / parent / new,
+with maximum growth of 34,360 / 37,308 / 37,176 KiB. For C use
+the maximum per backend, measuring growth from each backend's
+own ready reading.
+
+To isolate directory width, alternate both sizes on one candidate
+server per type for six pairs. Clear the clean cache under lock with
+clients idle before each arm, then warm each outcome twice. Varchar
+won 9/12 with CPU down 10.85% on hits and 6.10% on misses. The
+other types split 23/48. Int4 split 6/12. Int8 hits improved 5.68%
+but misses still cost 6.00% more. Text hits cost 5.67% more.
+The UUID gain in separate builds largely disappeared. Across all
+60 pairs CPU fell 1.62% and elapsed changed by +0.04%. Retain the
+varchar improvement and track the two control losses separately.
+
+The separate million-row varchar setup failed on the parent while
+writing WAL segment E0 with ENOSPC. It supplied no read measurements
+or evidence about eviction pressure at that scale.
+
+Strict compilation, portal snapshots, 2,638 unit tests and 1,178
+legacy checks passed. The [directory test](t/rove/wal-dirty-page-tests.lisp)
+checks rounding, distinct blocks, real collisions and removal.
+Drivers, logs and samples are in
+`../pg-ha-artifacts/pg-point-scopes.qLjHUt`.
+
 ## P05 equality probe experiments
 
 At `7be05c7fb6a`, profile the existing parameterized and LATERAL

@@ -206,6 +206,10 @@ medians met 3×.
   in-place DDL changes. Shortening the XID wrap gate alone saved only
   1.35% with settlement intact and was discarded.
   Monitor mixed transactions and single-session varchar separately.
+  [Sizing the shared directory](BENCHMARKING-probes.md#p08-shared-directory-sizing)
+  cleared the measured varchar collisions and raised four-client
+  3× CPU passes from 87 to 95/100. All ten medians passed. Watch
+  int8 misses and text hits, slower in both comparisons.
 - [x] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
   Isolating admission while retaining shared transaction state and query text
   publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).

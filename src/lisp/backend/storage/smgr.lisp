@@ -272,25 +272,30 @@ a reader can still be using the vector without a registered borrow.")
 
 (declaim (inline smgr-shared-slot))
 
-(defconstant +smgr-shared-slots+ 2048)
+(defun smgr-make-shared-directory ()
+  "Round the resident page budget up to a power of two for masked lookup.
+A smaller fixed directory aliases entire runs of heap and index blocks,
+forcing repeat readers through the WAL and storage locks."
+  (make-array (ash 1 (integer-length (1- (length *smgr-clean-slots*))))
+              :initial-element nil))
 
-(defun smgr-shared-slot (key)
+(defun smgr-shared-slot (directory key)
   ;; SMGR-CLEAN-TAG already mixes the relation into the low block bits.
-  (logand key (1- +smgr-shared-slots+)))
+  (logand key (1- (length (the simple-vector directory)))))
 
 (defun smgr-published-entry-p (entry)
   (and *smgr-shared-reads* (integerp (car entry))
-       (eq entry (svref *smgr-shared-reads* (smgr-shared-slot (car entry))))))
+       (eq entry (svref *smgr-shared-reads* (smgr-shared-slot *smgr-shared-reads* (car entry))))))
 
 (defun smgr-publish-clean-hit (slot key)
   "Expose only validated repeat reads. Leave collisions to the locked path
 so an entry stays marked immutable for its whole remaining cache lifetime."
   (when (integerp key)
-    (let ((index (smgr-shared-slot key)))
-      (unless *smgr-shared-reads*
-        (let ((directory (make-array +smgr-shared-slots+ :initial-element nil)))
-          (sb-thread:barrier (:write))
-          (setf *smgr-shared-reads* directory)))
+    (unless *smgr-shared-reads*
+      (let ((directory (smgr-make-shared-directory)))
+        (sb-thread:barrier (:write))
+        (setf *smgr-shared-reads* directory)))
+    (let ((index (smgr-shared-slot *smgr-shared-reads* key)))
       (unless (svref *smgr-shared-reads* index)
         (let ((entry (svref *smgr-clean-slots* slot)))
           (sb-thread:barrier (:write))
@@ -345,7 +350,7 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
   (when slot
     (sb-sys:without-interrupts
       (when (smgr-published-entry-p (svref *smgr-clean-slots* slot))
-        (setf (svref *smgr-shared-reads* (smgr-shared-slot key)) nil))
+        (setf (svref *smgr-shared-reads* (smgr-shared-slot *smgr-shared-reads* key)) nil))
       (remhash key *smgr-clean-pages*)
       (setf (aref *smgr-clean-slots* slot) nil))))
 
