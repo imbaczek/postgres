@@ -6170,6 +6170,18 @@ the projected vector and evaluated keys survive the next scan pull."
                    (values projected t origins))))
               buffer))))))
 
+(defun make-window-projection-input (child relations)
+  "Borrow only the scan vector. WINDOW-INPUT-WITH-ORIGINS copies its
+slots into a private padded row before the next pull. Restrict borrowing
+to plain columns so no expression can retain the scan environment."
+  (let ((input (third child)))
+    (if (and (eq (first input) :seq-scan)
+             (not (or *query-plan-instrumentation-p* *datum-origin-capture*))
+             (every (lambda (expr) (eq (first expr) :col)) (second child)))
+        (make-sequential-select-scan-iterator input relations (physical-scan-relation input relations)
+                                              :reuse-row-p t)
+        (make-physical-plan-iterator input relations))))
+
 (defun %make-physical-plan-iterator (node relations &optional sorted-item-consumer distinct-node)
   (case (first node)
     (:result
@@ -6205,7 +6217,7 @@ the projected vector and evaluated keys survive the next scan pull."
             (values projected t origins))))))
     (:window-input
      (make-mapping-sql-iterator
-      (make-physical-plan-iterator (third node) relations)
+      (make-window-projection-input node relations)
       (lambda (row)
         (multiple-value-bind (values origins)
             (window-input-with-origins row (second node) *query-row-origins* (fourth node))
@@ -6217,7 +6229,7 @@ the projected vector and evaluated keys survive the next scan pull."
        (if (and (eq (first child) :window-input) (second child)
                 (getf stage :private-input-p) (eql (fourth child) (getf stage :width))
                 (not (or *query-plan-instrumentation-p* *datum-origin-capture*)))
-           (make-window-plan-iterator (make-physical-plan-iterator (third child) relations)
+           (make-window-plan-iterator (make-window-projection-input child relations)
                                       (list* :input-projection (second child) stage))
            (make-window-plan-iterator (make-physical-plan-iterator child relations) stage))))
     (:project-set

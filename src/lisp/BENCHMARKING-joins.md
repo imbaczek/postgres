@@ -2,6 +2,38 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P06 aggregate peer output and scan row reuse
+
+The 64 KiB computed-key query repeated a GC pause in all three samples
+on `c7fbdbc08fb`. The control REPL counted 1,000 replay appends and
+1,000 padded projections for ten peer groups. As in PostgreSQL's
+[WindowAgg](../backend/executor/nodeWindowAgg.c#L3260), equal ordering
+keys share the end of a RANGE frame. For direct wire output of only
+aggregate slots through CURRENT ROW, count peers and emit their common
+results that many times. Keep normal replay for consumers needing the
+input environment. A plain column window projection can also borrow
+the sequential scan vector because it copies its slots before advancing.
+
+The peer change alone reduced median paired CPU by 17.36% on the 64 KiB
+computed key but still measured a median of 3.522× C with GC. With both changes the
+same three samples went from 3.951–4.481× to 2.053–2.175×, with no GC
+during those samples. The varchar(127) LAG control went from 2.449–3.113×
+to 2.432–2.732×. Eight alternating pairs showed only a 1.06% median CPU
+saving on varchar, so the passing tail has limited evidence of repeatability.
+
+| Three samples per setting | CPU medians ≤3× | CPU pairs ≤3× | RSS growth pairs ≤3× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|
+| Parent | 29/30 | 85/90 | 90/90 | 162912 / 3532 | 20380 / 5932 |
+| Combined | 30/30 | 90/90 | 90/90 | 160544 / 1808 | 20404 / 5968 |
+
+Across all 240 alternating comparisons the combined build won 141 on
+CPU. Median paired changes were −1.94% CPU, −1.28% wall time and −5.34%
+allocation. Total GC CPU was 45.57 and 45.09 ms. The computed key at
+64 KiB saved 15.73% CPU and 20.61% allocation. Run `python3 targets.py`,
+`python3 summary.py` and `python3 paired.py` in
+`../pg-ha-artifacts/pg-window-check.bZ2vN1`. These checks supplement
+the frozen Suite v1 denominator.
+
 ## P06 streaming singletons from resident window sorts
 
 For a sorted list in memory, the next key tells us whether the current

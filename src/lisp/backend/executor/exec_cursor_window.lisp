@@ -1291,7 +1291,16 @@ RANGE peers unless a frame restart or ranking also needs the peer key."
   (or (eq restart-frame :range)
       (some (lambda (f) (member (getf f :kind) '(:rank :dense-rank))) rankings)))
 
-(defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment)
+(defun close-window-group-transition (transition)
+  (close-aggregate-transition-states (window-transition-states transition))
+  (setf (window-transition-states transition) nil
+        (window-transition-scalar-results transition) nil
+        (window-transition-partition-key transition) nil
+        (window-transition-peer-key transition) nil
+        (window-transition-origins transition) nil
+        (window-transition-read-inputs transition) nil))
+
+(defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment &optional terminal-project)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
   ;; PENDING holds the first row of the next group across iterator calls.
@@ -1308,7 +1317,7 @@ RANGE peers unless a frame restart or ranking also needs the peer key."
          (single nil) (buffer nil) (reader nil) (results nil)
          (source (make-window-group-source
                   input stage invalid-null-treatment
-                  (when (and buffered-p (not *datum-origin-capture*))
+                  (when (and buffered-p (not terminal-project) (not *datum-origin-capture*))
                     (lambda (run)
                       (if (compact-sort-index-p run)
                           (when (compact-window-singletons-p run prefix)
@@ -1347,7 +1356,7 @@ RANGE peers unless a frame restart or ranking also needs the peer key."
              (let ((row (cdr item)))
                (when rankings (window-project-row row rankings nil position rank dense))
                (cond
-                 (resident (incf remaining))
+                 ((or resident terminal-project) (incf remaining))
                  ((and (not same-group-p) (setf single (window-singleton-row row presence))))
                  (t
                   (unless buffer
@@ -1366,6 +1375,9 @@ RANGE peers unless a frame restart or ranking also needs the peer key."
        (lambda ()
          (loop
            (when results
+             (when (and terminal-project (plusp remaining))
+               (decf remaining)
+               (return (funcall terminal-project results nil)))
              (multiple-value-bind (row present origins toast presence) (next-output)
                (declare (ignore toast))
                (when present (return (values (window-project-row row aggregates results nil nil nil) t
@@ -1402,15 +1414,9 @@ RANGE peers unless a frame restart or ranking also needs the peer key."
                                      (and origins (copy-seq origins)))))))
        (lambda ()
          (close-buffer)
-         (close-aggregate-transition-states (window-transition-states transition))
+         (close-window-group-transition transition)
          (close-sql-iterator source)
-         (setf (window-transition-states transition) nil
-               (window-transition-scalar-results transition) nil
-               (window-transition-partition-key transition) nil
-               (window-transition-peer-key transition) nil
-               (window-transition-origins transition) nil
-               (window-transition-read-inputs transition) nil
-               resident nil pending nil))))))
+         (setf resident nil pending nil))))))
 
 (defun terminal-window-result-indices (node &optional sorted-p)
   "Map bare targets to results. Negative indices identify one-based scan
@@ -1426,7 +1432,10 @@ the original rows and their presence metadata."
            (width (when (and sorted-p functions)
                     (reduce #'min functions :key (lambda (fn) (getf fn :slot)))))
            (frame (getf stage :frame))
-           (mode (cond ((eq (first frame) :range-offset)
+           (mode (cond ((and (not sorted-p) (getf stage :order) (equal frame '(:range :current))
+                             (every #'window-aggregate-descriptor-p functions))
+                        :peer-aggregate)
+                       ((eq (first frame) :range-offset)
                         (when (every #'window-aggregate-descriptor-p functions) :range))
                        ((and (getf stage :order)
                              (every (lambda (fn) (member (getf fn :kind) '(:lead :lag))) functions)
@@ -1651,18 +1660,23 @@ The receiver borrows the result and never needs the source environment."
                           (bind-terminal-window-values functions indices)))))
       (when mode
         (let* ((values (make-array (length indices)))
-               (output (if values-only-p values (cons values nil))))
+               (output (if values-only-p values (cons values nil)))
+               (project (lambda (results row)
+                          (declare (ignore row))
+                          (loop for index in indices for slot from 0
+                                do (setf (svref values slot) (aref results index)))
+                          (values output t))))
+          ;; Every peer has the same targets. Keep the count in place of
+          ;; replaying padded input rows for the synchronous receiver.
+          (when (eq mode :peer-aggregate)
+            (return-from make-terminal-window-iterator
+              (make-window-group-iterator (make-physical-plan-iterator (third window) relations)
+                                          stage functions functions nil project)))
           (multiple-value-bind (input stage) (terminal-window-input (third window) stage)
             (let ((source (make-physical-plan-iterator input relations)))
               (return-from make-terminal-window-iterator
                 (or (and (eq mode :relative) (try-forward-window-iterator source stage values output))
-                    (make-buffered-window-stage
-                     source stage (when (eq mode :range) (getf stage :functions))
-                     (lambda (results row)
-                       (declare (ignore row))
-                       (loop for index in indices for slot from 0
-                             do (setf (svref values slot) (aref results index)))
-                       (values output t)))))))))
+                    (make-buffered-window-stage source stage (when (eq mode :range) (getf stage :functions)) project)))))))
       (when reducer
         (let* ((input (make-physical-plan-iterator (third window) relations))
                (remaining nil)

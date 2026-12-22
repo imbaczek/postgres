@@ -1865,6 +1865,43 @@
                   (not (nth-value 1 (sql-iterator-next reader))))
           (close-sql-iterator reader))))))
 
+(cl-spec:defproperty terminal-peer-aggregate-counts
+    ((peers (range integer 2 32)) (partitions (range integer 1 4)))
+  (:about make-window-group-iterator)
+  (:trials (:normal 24))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-plan-instrumentation-p* nil)
+         (*query-sort-project* nil)
+         (*query-work-memory-bytes* 65536)
+         (functions '((:kind :count :slot 2 :type :int8)))
+         (stage (list :partition '((:col 1 :type :int4)) :order '(((:col 2 :type :int4)))
+                      :frame '(:range :current) :width 3 :functions functions))
+         (node (list :project '((:expr (:col 3)) (:expr (:col 3))) (list :window stage)))
+         (size (* partitions (1+ peers)))
+         (left size)
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (plusp left)
+                     (multiple-value-bind (part i) (floor (decf left) (1+ peers))
+                       (values (vector part (if (zerop i) +null+ 1)) t))))))
+         (reader (make-window-group-iterator input stage functions functions nil
+                                             (lambda (results row)
+                                               (declare (ignore row))
+                                               (values (aref results 0) t)))))
+    (unwind-protect
+         (multiple-value-bind (indices mode) (terminal-window-result-indices node)
+           (and (eq mode :peer-aggregate) (equal indices '(0 0))
+                (not (terminal-window-result-indices node t))
+                (loop for i below size
+                      always (eql (sql-iterator-next reader)
+                                  (if (= (mod i (1+ peers)) peers) (1+ peers) peers)))
+                (not (nth-value 1 (sql-iterator-next reader)))))
+      (close-sql-iterator reader))))
+
+(rove:deftest terminal-peer-aggregate-counts-check
+    (unit-check-property 'terminal-peer-aggregate-counts))
+
 (rove:deftest terminal-relative-window-slots-check
     (unit-check-property 'ordered-window-prefix-preserves-rows)
   (unit-check-property 'terminal-relative-window-slots)

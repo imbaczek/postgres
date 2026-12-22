@@ -1486,6 +1486,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   1.91% more CPU while the live comparison saved 0.98%. Fresh CPU
   medians held at 29/30 and pairs at 86/90 within 3×. The duplicate-heavy
   computed key at 64 KiB missed with GC at 3.657× C.
+  [Aggregate peer output and scan row reuse](BENCHMARKING-joins.md#p06-aggregate-peer-output-and-scan-row-reuse)
+  brought all 90 window CPU and RSS growth pairs within 3×. Watch the
+  varchar(127) LAG tail on future runs.
   Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
