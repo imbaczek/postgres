@@ -3558,6 +3558,64 @@ four final reports (`python3 summary.py`), earlier driver runs, allocation
 profiles (`python3 sample-report.py`), trial (`python3 abreport.py ab`)
 and report validation (`check.log`).
 
+## P01 commit policy on the same connections
+
+At `fdaff816069`, run [mixed-reference.py](t/mixed-reference.py)
+with synchronous setup and 192 transactions per observation. Compare
+all Lisp server threads with the C session backend. First use three
+fresh pairs per mode and policy on each of CPUs 6 and 11, reversing
+policy order between CPUs. Both policies passed 16/18 CPU pairs at
+3×. Default passed one at 2× and async two. All 36 RSS growth pairs
+met 2×. Maximum absolute peak and growth in KiB were 160,728 and
+472 for Lisp, 19,692 and 5,176 for C. No timed sample recorded GC.
+
+| Wire mode | Default median CPU/C | Async median CPU/C | Default → async Lisp CPU ms | Default → async Lisp allocation MB |
+|---|---:|---:|---:|---:|
+| Serial | 2.281× | 2.305× | 71.63 → 75.96 | 3.17 → 3.42 |
+| Pipeline | 2.522× | 2.938× | 54.78 → 69.44 | 3.17 → 3.42 |
+| Batch | 2.592× | 2.879× | 44.80 → 52.48 | 3.01 → 3.30 |
+
+Fresh and same-session wire timings end at the last reply. The
+subsequent table check can settle pending Lisp WAL outside that interval.
+All 30 default crash probes verified the recovered table, indexed
+plan and row. Shutdown passed. Async checked final rows only.
+Four interleaved Repeatable Read sessions on CPU 14 passed all six
+CPU and growth pairs at 2×, including the final Lisp queue drain.
+Bulk UPDATE and serial controls passed 6/6 at 3× CPU and 2× growth.
+
+Then keep one pair of sessions per mode and CPU, recreating the table
+before every measurement. Alternate engine order and pair adjacent
+policy observations in three on/off/off/on blocks on CPU 9 and three
+off/on/on/off blocks on CPU 16. Changes below are paired medians.
+
+| Mode | Async CPU change Lisp / C | Async wall change Lisp / C | Async Lisp allocation change | Default → async CPU pairs ≤3× |
+|---|---:|---:|---:|---:|
+| Serial | +8.51% / +0.18% | +9.14% / +1.52% | +8.15% | 12 → 12/12 |
+| Pipeline | +6.59% / −4.13% | +4.86% / +1.62% | +10.22% | 12 → 10/12 |
+| Batch | +7.93% / −6.40% | +2.26% / −2.95% | +10.26% | 11 → 7/12 |
+
+Async batch used more Lisp CPU in 12/12 pairs. Its five misses totaled
+18.38 ms above 3×. C can hand off [async WAL flushes](../backend/access/transam/xact.c#L1575)
+to a background process outside its measured backend. Lisp still
+[settles pending writes](#p01-asynchronous-flushes-at-snapshot-boundaries)
+on the next snapshot. Growth from each session's initial ready reading
+passed 72/72 at 2×. Maximum absolute peak and growth in KiB were
+165,228 and 5,500 Lisp, 28,520 and 14,020 C.
+
+In six separate instrumented batch blocks on CPU 9, median process
+CPU rose from 46.65 to 50.63 ms. Async spent 2.22 ms checking writer
+availability, 0.65 ms projecting pressure and 0.27 ms rechecking it.
+Timers include instrumentation. Median WAL flush calls were 191 async.
+Reusing just the PID pathname while retaining both live filesystem
+checks saved 2.09% CPU in 22/30 async wins at 192 transactions and
+1.34% in 16/24 wins at 768. These alternating runs included a final
+drain. Discard the extra state. Keep the ownership checks intact.
+
+Local archive `../pg-ha-artifacts/pg-mixed-commit.q23FEv` contains
+the drivers and observations. Run `python3 report.py`, `python3 gap.py`,
+`python3 stage-report.py`, `python3 pid-summary.py` and
+`python3 long-summary.py`. Suite v1 is unchanged.
+
 ## P01 asynchronous flushes at snapshot boundaries
 
 At `3cfc217038a`, run [mixed-reference.py](t/mixed-reference.py) on

@@ -1071,6 +1071,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Keep the [four-session Repeatable Read control](BENCHMARKING-diagnostics.md#p01-interleaved-repeatable-read)
   for changes to queued publication. All 12 CPU pairs met 3× and
   eight met 2×. Retaining additional map pairs gave no consistent win.
+  [Same-session commit policy comparisons](BENCHMARKING-diagnostics.md#p01-commit-policy-on-the-same-connections)
+  put async batch CPU 7.93% above default on Lisp and 6.40% below
+  default on C. Async passed 7/12 batch pairs at 3×. Reusing the PID
+  pathname saved only 1.34% in longer runs. Keep authority checks live.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)
