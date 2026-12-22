@@ -2650,6 +2650,71 @@ KiB were 274,760 and 114,636 for Lisp, 144,572 and 130,244 for C.
 Run `python3 report.py verify` in
 `../pg-ha-artifacts/pg-cleanup-bound.SnIlR8`. Suite v1 is unchanged.
 
+### Reusing maintenance record capacity across VACUUMs
+
+At `9e7bba6fede`, test the [variable-length buffer proposal](#foreground-cleanup-costs-after-reader-changes)
+on the existing four cleanup groups. Keep up to eight retired vectors
+and 8 MiB total under the primary WAL lock. For a single resident
+record, round capacity up to 128 KiB units within the spool budget.
+Give the spool a view of exactly the encoded length. Validate, append
+and recheck the CRC against that length. Charge the backing capacity
+to storage when it retains a pruned image and exclude it from recycling.
+Keep small pressure batches on their scan-local pool. WAL bytes and
+the [order of heap and index cleanup](../backend/access/heap/vacuumlazy.c#L2657)
+retain their original formats and semantics.
+
+On one server per group, switch seven functions in old/new/new/old
+order three times per case for post-delete VACUUM. Use the same bulk
+and holdout layouts at stride 10 and at strides 10, 7, 13, 9, 11 and 8
+in successive pairs. Verify counts after every phase and final frozen
+coverage. Varying density previously defeated exact-size reuse.
+
+| Comparison | CPU wins | Paired CPU | Wall | Allocation |
+|---|---:|---:|---:|---:|
+| Same server, fixed | 28/36 | −8.16% | −8.12% | −35.53% |
+| Same server, varying | 24/36 | −8.47% | −8.54% | −35.87% |
+| Separate builds, varying | 21/36 | −4.69% | −4.90% | −35.80% |
+| Separate builds with C, cleanup | 50/96 | −0.61% | −1.42% | −37.63% |
+| Same run, other phases | 120/300 | +3.38% | +3.46% | 0.00% |
+
+Same-server varying bulk int4 rose 24.68% while the separate builds
+fell 7.34%. Both shuffled integers rose over 4% in the latter.
+In the full comparison, alternate parent/C/candidate and the reverse
+on cores 9, 16, 6 and 8 for bulk, holdout, single and adjacent. CPU
+medians held at 28/38 within 3× and 27/38 within 2×. Pairs went from
+299 to 298/396 at 3× and 291 to 284 at 2×. Cleanup held at 5/96
+within 3×. Two new initial heap varchar misses recorded 3.89 and
+5.49 ms GC. Summed cleanup CPU rose from 1,090.13 to 1,137.54 ms.
+Total timed CPU rose from 1,288.91 to 1,354.41 ms and GC from
+43.61 to 86.52 ms. All 396 growth pairs met 2× for both builds.
+Maximum peak / growth in KiB was 273,724 / 114,124 for the parent,
+299,808 / 140,284 for the candidate and 144,740 / 130,480 for C.
+
+Earlier builds also lost pairs. Independent C runs went from 296 to
+294/396 at 3×. Before the small-batch guard, the alternating comparison
+went from 300 to 296. Growth passed 388/396 at 2× and 392/396 at 3×.
+All eight misses came from two consecutive samples on one server with
+289,760 KiB ready and a 334,908 KiB peak before the first timed VACUUM.
+
+Check whether GC merely moved into other statements. In both startup
+orders on fresh servers repeat six complete lifecycles per bulk and
+holdout case, alternating engines. Include population, DELETE, checks
+and DROP. Post-delete allocation fell 34.92%, but CPU won only 36/72
+(−0.36%). The complete lifecycle won 31/72 (+0.78% CPU, +0.30% wall,
+−4.78% allocation). GC totaled 401.75 → 418.29 ms. Discard the patch.
+Pooling removes allocation without removing image preparation or the
+copy into the record. Suite v1 is unchanged.
+
+The trial passed strict compilation, 2,635 unit and 1,178 legacy tests,
+the unchanged pressure check and physical replay of 20,000 indexed
+varchar rows through two deletion densities and a standby restart.
+The build before the small-batch guard also passed concurrent update,
+physical replay, crash recovery and shutdown. Local archive
+`../pg-ha-artifacts/pg-cleanup-capacity.A3UYCb` contains the final
+`proto.patch`, earlier patches and raw samples. Use `abreport.py`,
+`varreport.py`, `lifereport.py`, and in `matched/` use `summary.py`
+and `costs.py`. Top-level `compare.py` and `summary.py` cover earlier builds.
+
 ### Compact replay from retained pruned images
 
 At `d04ff48c5c3`, test whether keeping first-pass image deferral

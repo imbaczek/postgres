@@ -120,6 +120,9 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   Removing the entire second pass in the estimate still leaves all
   three varchar layouts over target. Address first-pass preparation
   and publication together across indexed and heap-only layouts.
+  [Reusing maintenance record capacity](BENCHMARKING-diagnostics.md#reusing-maintenance-record-capacity-across-vacuums)
+  cut cleanup allocation 37.63% but left all nine CPU medians above
+  3× and raised total measured CPU. Skip further pool sizing trials.
   [Packed transaction status hits](BENCHMARKING-diagnostics.md#p03-packed-transaction-status-hits)
   cut scan and ANALYZE CPU 7.77% across single-row loads. All 24
   passed 2×. The complete comparison reached 297/396 CPU pairs at
