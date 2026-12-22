@@ -703,6 +703,11 @@ The timed scan still came close to the limit at 2.998× worst.
   [Partial builds on variable rows](BENCHMARKING-diagnostics.md#p04-partial-index-builds-on-variable-rows)
   brought ordinary and concurrent external builds to 1.869× and 1.681×.
   All 114 P04 CPU pairs passed 3× and all 114 growth pairs passed 2×.
+  [Concurrent fixed-width builds](BENCHMARKING-diagnostics.md#p04-concurrent-fixed-width-index-builds)
+  reduced CPU in 53/56 comparisons. Unique and four-group creation
+  reached 1.973× and 1.609× C. All 38 CPU medians passed 3×, with
+  111/114 pairs passing after three partial expression misses.
+  All 114 growth pairs passed 2×.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

@@ -100,7 +100,7 @@ read lease to protect the index lookup."
          (when (and candidate (htup-visible-p candidate snapshot))
            (ereport "23505" "could not create unique index \"~a\"" name)))))))
 
-(defun call-with-index-build-inserter (index table snapshot unique name scan)
+(defun call-with-index-build-inserter (index table snapshot unique name scan &key snapshot-filtered-p)
   "Batch physical keys while this build is the only index writer.
 Ordinary builds hold the table gate. Concurrent builds finish this scan
 before publishing readiness. For a unique index, only an increasing
@@ -111,6 +111,8 @@ a larger next batch. Cap it at 4096 rows to bound the writer lock
 and charge the larger vector against work memory. Plain keys need
 short batches because splits invalidate their precomputed routes.
 The first plain batch after a packed run restores the small capacity.
+SNAPSHOT-FILTERED-P means the scan has already checked every candidate against
+SNAPSHOT, so even an out-of-order key needs no tuple for that check.
 Neither expression evaluation nor heap access runs under the batch lock."
   (let* ((node (pg-index-relfilenode index))
          (keys (make-array 256))
@@ -157,7 +159,7 @@ Neither expression evaluation nor heap access runs under the batch lock."
                  (flush-run)
                  (when unique (setf batching-p nil)))
                (when (and (index-key-requires-uniqueness-check-p index values unique)
-                          (htup-visible-p tuple snapshot))
+                          (or snapshot-filtered-p (htup-visible-p tuple snapshot)))
                  (check-index-build-uniqueness index table snapshot key name))
                (btree-insert node key block offset)))
       (funcall scan #'add-key)
@@ -187,16 +189,45 @@ newly visible versions can need a missing entry."
                        (not (heap-page-item-visible-p page start built-snapshot)))
                      (index-build-raw-filter index (pg-class-columns table))))))
 
+(defun try-concurrent-column-scan (index table snapshot insert)
+  "Read one fixed-width key and its TID without allocating a heap tuple.
+The ordinary column reader handles short tuples and NULLs. A fixed-width
+key has no compressed or external representation to preserve. INSERT
+consumes the one-element value list before the next row is read."
+  (let* ((keys (index-key-specifications index))
+         (columns (pg-class-columns table))
+         (slot (and (integerp (first keys)) (1- (first keys)))))
+    (when (and slot (null (rest keys)) (null (pg-index-predicate index))
+               (notany #'pg-column-dropped-p columns)
+               (column-fixed-size (aref columns slot)))
+      (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot)
+        (when reader
+          (let ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+                (values (list nil)))
+            (heapam-scan
+             (pg-class-relfilenode table) columns snapshot
+             (lambda (block offnum)
+               (funcall insert block offnum (index-storage-key index table values) nil values))
+             :tid-only-p t
+             :raw-filter (lambda (page start limit infomask)
+                           (check-for-interrupts)
+                           (setf (car values)
+                                 (read-visible-scalar-value reader fallback page start limit infomask))
+                           t))
+            t))))))
+
 (defun build-concurrent-index (index table snapshot)
   "Build from one MVCC horizon while table writers still ignore this index."
   (with-wal-write-scratch
     (call-with-index-build-inserter
      index table snapshot (pg-index-unique-p index) (pg-index-name index)
      (lambda (insert)
-       (map-concurrent-index-keys
-        index table snapshot
-        (lambda (tuple key values)
-          (funcall insert (htup-block tuple) (htup-offnum tuple) key tuple values)))))))
+       (unless (try-concurrent-column-scan index table snapshot insert)
+         (map-concurrent-index-keys
+          index table snapshot
+          (lambda (tuple key values)
+            (funcall insert (htup-block tuple) (htup-offnum tuple) key tuple values)))))
+     :snapshot-filtered-p t)))
 
 (defun concurrent-index-validation-conflict (table tuple cursor)
   "Return the live conflict or XID wait that can still affect TUPLE's key."

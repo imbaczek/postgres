@@ -873,6 +873,39 @@
            (smgr-close-all)
            (btree-forget node))))))
 
+(rove:deftest concurrent-column-scan-keeps-visible-false-and-null-keys
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (columns (vector (make-pg-column :attnum 1 :type :text)
+                               (make-pg-column :attnum 2 :type :bool)))
+              (table (make-pg-class :relfilenode 8822 :columns columns))
+              (index (make-pg-index :columns '(2)))
+              (snapshot (make-snapshot-struct :xmin 3 :xmax 50 :xip nil :curcid 1))
+              (page (page-init (make-page)))
+              (seen nil))
+         (unwind-protect
+              (progn
+                (smgr-create 8822)
+                (loop for value in (list nil t +null+ t)
+                      for slot from 1
+                      for xid = (if (= slot 2) 100 +frozen-xid+)
+                      do (page-add-item page (form-heap-tuple (vector "prefix" value) columns xid 0 0 0 slot)))
+                (smgr-extend 8822 (wal-stamp-page page 99 8822 0))
+                (rove:ok (try-concurrent-column-scan
+                          index table snapshot
+                          (lambda (block slot key tuple values)
+                            (declare (ignore tuple))
+                            (push (list block slot key (first values)) seen))))
+                (rove:ok (equalp (reverse seen)
+                                 (loop for slot in '(1 3 4)
+                                       for value in (list nil +null+ t)
+                                       collect (list 0 slot (encode-index-key (list value) '(:bool)) value)))))
+           (smgr-close-all))))))
+
 (rove:deftest posting-build-adapts-to-budget-and-key-distribution
     (call-with-wal-scan-test-files
      nil 0

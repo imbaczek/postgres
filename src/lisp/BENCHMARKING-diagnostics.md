@@ -63,6 +63,63 @@ initial measurements at the top level. For the corrected build run
 `bash report.sh`, `python3 check.py` and `python3 controlstats.py controls.jsonl`
 in its `checked` directory. The report counts each group separately.
 
+## P04 concurrent fixed-width index builds
+
+The initial MVCC scan can pass a single fixed-width key and its heap
+location to the batch inserter. The scalar reader handles canonical
+rows directly and deforms irregular rows through the requested slot.
+It preserves false and SQL NULL as separate values. The inserter
+can rely on the scan's snapshot check for the incoming key. It still
+checks conflicting entries when keys arrive out of order. Partial,
+expression and multicolumn indexes retain the tuple path. As in
+[heapam_index_build_range_scan](../backend/access/heap/heapam_handler.c#L1135)
+and [validate_index](../backend/catalog/index.c#L3473), the initial scan
+and validation of concurrent changes remain separate.
+
+On CPU 9, alternate the original functions from `764d9c4de68` and the
+compiled candidate in four ABBA blocks per case on one server per
+fixture group. Each build starts with a 4,000-row heap. The partial
+control indexes 400 rows. Each case checks a lookup before dropping
+the index. The first two cases use the P04 integer and
+varchar(100) layout. The remaining cases use bigint, a payload and
+a trailing integer. Changes are medians of paired ratios.
+
+| Key and layout | CPU wins | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Integer unique | 8/8 | −19.71% | −30.19% |
+| Integer four groups | 8/8 | −18.15% | −30.88% |
+| Bigint unique | 8/8 | −20.01% | −25.63% |
+| Bigint four groups | 6/8 | −20.00% | −30.17% |
+| Bigint with integer payload | 8/8 | −19.83% | −25.98% |
+| Bigint with 500-byte payload | 8/8 | −19.24% | −25.82% |
+| Trailing integer after text | 7/8 | −8.34% | −25.98% |
+| Partial expression control | 5/8 | −4.38% | −0.34% |
+
+Across the seven affected cases, CPU fell 17.79% with 53/56 wins,
+allocation fell 26.92% with 56/56 wins and elapsed time fell 15.62%.
+
+The supplemental P04 run on CPU 8 moved the two concurrent creation
+medians from 2.431× to 1.973× C and 2.107× to 1.609× C. All six
+creation pairs passed 3×. Across P04 all 38 CPU medians passed 3×,
+while pairs fell from 112 to 111 of 114 at 3× and from 98 to 85 at 2×.
+The three misses were outside concurrent creation. At 10% selectivity
+one lookup took 2.626 ms against 0.773 ms in C. At 90% the third build
+and lookup took 6.001 and 4.997 ms in Lisp. None recorded GC. Across
+96 expression samples matched by phase and sample number, median CPU
+fell 3.2% in Lisp and 5.8% in C between runs. These are separate runs,
+so use the alternating comparisons above to estimate the change.
+All 114 RSS growth pairs passed 2×. Maximum absolute RSS was 172,744
+KiB in Lisp and 31,524 KiB in C. Maximum growth above ready was 12,988
+and 17,216 KiB respectively.
+
+Strict compilation, 2,632 unit tests, 1,178 legacy checks, portal
+snapshots, expression DDL, concurrent writes, cancellation, crash
+recovery and physical and logical replay passed. Twelve comparisons
+with C covered out-of-order duplicate and distinct keys and both NULL
+uniqueness rules at three integer widths. Archive
+`../pg-ha-artifacts/pg-concurrent-keys.AoA5DR` contains the harnesses,
+raw measurements and checks. Suite v1 is unchanged.
+
 ## P04 partial index builds on variable rows
 
 PostgreSQL checks the predicate before forming index values in
