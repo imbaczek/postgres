@@ -1838,6 +1838,57 @@ varchar needed 60.0% off 7.491× and made no plain survivor copies.
 Run `python3 leaf.py`, `python3 aggregate.py vary*.jsonl` and
 `python3 ceiling.py` in the archive. Suite v1 is unchanged.
 
+### P03 foreground writes and checksum traffic
+
+At `b12a90ee1e1`, trace the four existing `--deletion-cost` groups in
+`../pg-ha-artifacts/pg-cleanup-samples.9o0h09`. Count bytes passed to
+the wide CRC32C kernel by the query backend, including repeated passes
+over the same bytes. Short slices using other kernels are excluded.
+Each Lisp cell is the median of three instrumented observations with
+row count and final freeze checks. For context, use the 96 original C
+cleanup observations from `pg-leaf-cleanup.Zsmu6h` with matching workload
+settings. Run `python3 summary.py` in the new archive. All sizes are
+decimal MB. These are traffic measurements outside Suite v1.
+
+| Group and table | DELETE CRC | VACUUM CRC | VACUUM WAL advance C / Lisp | VACUUM Lisp wchar |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 18.172 | 40.843 | 0.132 / 9.531 | 14.305 |
+| Bulk int8 | 18.172 | 44.627 | 0.132 / 9.154 | 15.922 |
+| Bulk varchar heap | 71.233 | 40.065 | 0.074 / 7.471 | 15.861 |
+| Shuffled int4 | 7.28 | 15.427 | 0.054 / 3.375 | 5.883 |
+| Shuffled int8 | 7.28 | 16.637 | 0.054 / 3.667 | 6.896 |
+| Indexed varchar | 16.78 | 29.912 | 0.062 / 8.81 | 9.858 |
+| Single int4 | 0.975 | 2.082 | 0.007 / 0.43 | 0.743 |
+| Adjacent shuffled int8 | 0.983 | 2.117 | 0.008 / 0.467 | 0.895 |
+| Adjacent varchar heap | 4.258 | 4.043 | 0.008 / 0.754 | 1.608 |
+
+The C session backend recorded zero `wchar` in all 96 cleanup observations.
+[C lazy vacuum](../backend/access/heap/vacuumlazy.c) marks buffers dirty
+and logs pruning. Other processes and later checkpoints can still write
+those pages. Lisp counters cover the whole server. WAL position changes
+include alignment and segment boundaries. Neither counter measures
+physical disk traffic.
+
+In a separate bulk varchar DELETE trace (`nestedbulk.jsonl`), dirty
+scratch accounted for just 32 KiB. Crossing the 8 MiB transaction spool
+limit cost three passes of 8,399,056 bytes each. The [spool](backend/replication/logical-spool.lisp)
+checksums the retained prefix and overflow when spilling and verifies
+both on seal and apply. These passes accounted for 35.4% of wide CRC
+bytes alongside the page and WAL record checks. Both smaller varchar
+DELETE cases still miss without crossing this limit.
+
+Separate wall-clock sampling of the query backend at 250 µs over 12
+repetitions per bulk and holdout case found 121/539 non-poll self samples
+in wide CRC on bulk varchar DELETE. On the following VACUUM, `__write`
+and `pread64` took 138/450 samples combined and wide CRC took
+42/450. Both denominators include samples grouped under `elsewhere`
+(46 and 89 respectively). Run `python3 report.py` for the breakdown. These samples include
+waits and measurement overhead. They cannot establish CPU savings.
+Prioritize reducing foreground page movement across the cleanup stages
+while preserving durable dead pointers, index removal and slot reuse
+in that order. Keep the integrity checks and measure checkpoint work
+separately.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze
