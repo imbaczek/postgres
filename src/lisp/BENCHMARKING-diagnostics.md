@@ -1929,6 +1929,24 @@ while preserving durable dead pointers, index removal and slot reuse
 in that order. Keep the integrity checks and measure checkpoint work
 separately.
 
+### P03 wider checksum experiment
+
+At `3380629df78`, test four independent 256-bit folds per 128 bytes
+in the [wide CRC32C kernel](backend/storage/wal-crc32c.hot.lisp).
+The trial matched the existing kernel on 48,393 seeded slices in
+the REPL, covering every size from 256 through 16,384 bytes plus
+64 KiB and 1 MiB. Keep all integrity checks and the 256-byte cutoff.
+
+On one Lisp server per [deletion group](#p03-vacuum-cleanup-reference),
+alternate parent, trial, trial, parent three times per case with
+fresh data. Across nine cases DELETE won 34/54 CPU pairs (−3.29%)
+and VACUUM won 32/54 (−3.20%). Combined CPU won 34/54 (−3.46%),
+with allocation down 0.08%. Bulk int8 changed −0.27% and shuffled
+int4 rose 5.36%, including three trial GC samples against zero.
+Maximum shared peak and growth reached 345,196 and 184,176 KiB.
+Discarded the trial. Run `python3 aggregate.py *.jsonl` in
+`../pg-ha-artifacts/pg-wide-fold.KNWwvW`. No C or Suite v1 change.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze
