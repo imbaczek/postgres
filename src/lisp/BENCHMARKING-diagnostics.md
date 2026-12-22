@@ -2280,6 +2280,54 @@ the discarded prototype, paired drivers, reports, and raw records.
 Run `python3 floors.py` and `python3 costs.py` there to reproduce
 the CPU breakdown.
 
+### LZ4 during post-delete VACUUM
+
+At `3dccd0b31c2`, test whether the existing [maintenance compression
+mode](backend/storage/wal-transaction-publication.lisp) can reduce
+foreground costs. Unlike PostgreSQL's [pruning records](../backend/access/heap/pruneheap.c),
+LZ4 still constructs full images before compression. In addition the
+primary decodes the compressed bytes during local publication.
+Compression also disables the resident preflight and record buffer
+reuse available to eligible uncompressed batches. The comparison
+includes those costs.
+
+Use the bulk and holdout layouts of [vacuum-reference.py](t/vacuum-reference.py)
+on CPUs 9 and 16. Use one Lisp and one C server per group, six fresh
+tables per arm per layout. Alternate default/C/LZ4 and the reverse.
+Change the Lisp mode to `:all` only during the measured VACUUM after
+deleting every tenth row. Check counts after each phase, final ID sums
+and all-frozen coverage. This diagnostic leaves Suite v1 unchanged.
+
+| Layout | Median CPU/C default → LZ4 | Median paired WAL change | Decoder calls | CPU ratio after subtracting decoder time |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 4.028 → 16.935 | −65.19% | 3,480 | 1.532 |
+| Bulk int8 | 4.951 → 20.473 | −58.57% | 3,807 | 1.826 |
+| Heap varchar | 6.599 → 11.192 | −90.86% | 3,072 | 1.243 |
+| Shuffled int4 | 3.593 → 15.878 | −56.10% | 1,449 | 1.446 |
+| Shuffled int8 | 3.773 → 17.832 | −56.69% | 1,713 | 1.664 |
+| Indexed varchar | 7.283 → 15.682 | −92.44% | 2,562 | 1.832 |
+
+Neither mode met 3× CPU in any of 36 pairs. Compression lost all
+36 comparisons against default. Median paired WAL volume fell 63.44%
+while CPU rose 287.63%, wall time 283.88% and allocation 110.60%.
+GC accounted for 21.92 of 396.39 ms default and 40.98 of 1,399.90 ms
+compressed. Both arms passed 36/36 at 3× RSS growth. Default passed
+33/36 at 2× and LZ4 passed 30/36. Both arms share process high-water
+marks. Maximum absolute peak / growth in KiB was 342,692 / 182,448
+for Lisp and 144,980 / 130,464 for C.
+
+The last two columns use a separate four-pair trace per layout.
+Time [page restoration](backend/storage/wal-page-image.lisp) with the
+process CPU clock. Subtract the accumulated interval from compressed
+statement CPU and divide by default CPU within each pair. The table
+gives medians. Even that estimate lost 24/24 comparisons. Timer overhead
+and cache effects limit the estimate. Keep compression off by default.
+A faster decoder alone offers little prospect of closing this gap.
+
+Run `python3 summary.py` and `python3 costreport.py` in
+`../pg-ha-artifacts/pg-cleanup-profile.rVkeov`. The exploratory
+sampling pass produced only 173 samples and is excluded from timings.
+
 ### Smaller maintenance records during cleanup
 
 At `5880da2881b`, test whether smaller records improve locality and

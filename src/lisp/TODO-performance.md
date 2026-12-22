@@ -164,6 +164,9 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   [Smaller maintenance records](BENCHMARKING-diagnostics.md#smaller-maintenance-records-during-cleanup)
   improved buffer reuse but left median CPU flat over 12 deletion
   samples and slowed forced freeze by 7.87%. Leave record sizing alone.
+  [LZ4 maintenance compression](BENCHMARKING-diagnostics.md#lz4-during-post-delete-vacuum)
+  reduced WAL 63.44% but lost 36/36 CPU pairs. Even subtracting
+  decoder time left all 24 traced pairs slower than default.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
