@@ -2280,6 +2280,45 @@ the discarded prototype, paired drivers, reports, and raw records.
 Run `python3 floors.py` and `python3 costs.py` there to reproduce
 the CPU breakdown.
 
+### Smaller maintenance records during cleanup
+
+At `5880da2881b`, test whether smaller records improve locality and
+allow reuse across pressure flushes within one VACUUM. PostgreSQL
+[logs prune actions](../backend/access/heap/pruneheap.c#L2619). This
+experiment kept pg-lisp's page images, checksums and commit boundaries.
+On disposable servers, reduce the maintenance limit from 512 to 64
+images per record, splitting the maximum across the eight available
+resident preflight slots. Keep transaction records unchanged.
+
+On CPUs 9 and 16 run the bulk and holdout groups of
+[vacuum-reference.py](t/vacuum-reference.py) in four ABBA blocks per
+layout. Repopulate before every observation and switch only for the
+post-delete VACUUM. Across 48 comparisons the trial won 28, with
+median CPU down 3.66%, wall down 3.39% and allocation up 0.70%.
+Heap varchar won 8/8 (−19.47% CPU, −31.13% allocation), but shuffled
+int4 won 3/8 (+25.65% CPU, +8.46% after subtracting GC). Total
+holdout CPU rose from 190.06 to 195.14 ms. Maximum shared peak
+and growth were 332,780 and 172,104 KiB.
+
+Restrict splitting to scans with a recycling pool and no deferred
+heap owner. Use the same 50,000-row heap varchar layout in six BAAB
+blocks, B first. For deletion, cycle through strides 10, 7, 13, 9,
+11 and 8 twice. For the independent control, freeze directly after
+loading. Verify counts and final all-frozen coverage in both.
+
+| Phase | CPU wins | CPU | Wall | Allocation | Total GC CPU before → after |
+|---|---:|---:|---:|---:|---:|
+| Varying deletion | 6/12 | −0.17% | −0.98% | −23.21% | 7.01 → 6.94 ms |
+| Forced freeze | 6/12 | +7.87% | +7.93% | −16.24% | 14.95 → 34.77 ms |
+
+Maximum shared peak and growth were 322,868 and 162,676 KiB.
+Separate probes counted 9–10 exact-size reuses in 18 requests per
+deletion cleanup versus 0–1 in three requests. Freeze reused 4.74 MB
+versus 3.16 MB. Combined CPU across the two timed groups rose from
+265.24 to 277.99 ms. Discard both variants. These are Lisp comparisons
+outside Suite v1. Run `python3 report.py`, `python3 guardreport.py`
+and `python3 validate.py` in `../pg-ha-artifacts/pg-cleanup-chunks.qgUeki`.
+
 ### Repeated pruning of frozen pages
 
 After an earlier cleanup, a frozen insert or a reusable slot sent
