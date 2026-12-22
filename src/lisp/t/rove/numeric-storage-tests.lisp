@@ -82,11 +82,38 @@
       (rove:ok (equal "22012" (handler-case (evaluate sql)
                                 (pg-error (condition) (pg-error-sqlstate condition))))))))
 
+(cl-spec:defproperty packed-numeric-preserves-zero-groups-and-scale
+    ((high (range integer -9999 9999)) (gap (range integer 0 64))
+                                       (low (range integer 0 9999)) (scale (range integer 0 160)))
+  (:about sql-numeric-to-packed-octets sql-numeric-to-varlena-payload)
+  (:trials (:normal 300))
+  (let* ((coefficient (* (+ (* high (expt 10000 (1+ gap))) low) 10000))
+         (value (make-sql-decimal coefficient scale))
+         (packed (sql-numeric-to-packed-octets value))
+         (payload (sql-numeric-to-varlena-payload value))
+         (decoded (sql-numeric-from-packed-octets packed)))
+    (and (= coefficient (sql-decimal-coefficient decoded))
+         (= scale (sql-decimal-scale decoded))
+         (equalp payload (subseq packed 4))
+         (or (zerop coefficient)
+             (plusp (page-u16 packed (- (length packed) 2)))))))
+
+(rove:deftest packed-numeric-weight-boundaries
+    (unit-check-property 'packed-numeric-preserves-zero-groups-and-scale)
+  (dolist (weight '(63 64 32767))
+    (let* ((value (expt 10000 weight))
+           (packed (sql-numeric-to-packed-octets value)))
+      (rove:ok (= (if (= weight 63) 8 10) (length packed)))
+      (rove:ok (= value (sql-decimal-coefficient (sql-numeric-from-packed-octets packed))))))
+  (rove:ok (handler-case (progn (sql-numeric-to-packed-octets (expt 10000 32768)) nil)
+             (error () t))))
+
 (rove:deftest test-packed-numeric-known-values
     (dolist (case '(("0" (24 0 0 0 0 128))
                     ("1.23" (40 0 0 0 0 129 1 0 252 8))
                     ("-0.001" (32 0 0 0 255 161 10 0))
                     ("10000" (32 0 0 0 1 128 1 0))
+                    ("10000000000000001" (64 0 0 0 4 128 1 0 0 0 0 0 0 0 1 0))
                     ("0.00" (24 0 0 0 0 129))
                     ("1e256" (40 0 0 0 0 0 64 0 1 0))
                     ("0.0000000000000000000000000000000000000000000000000000000000000001"

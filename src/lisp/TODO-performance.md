@@ -399,6 +399,10 @@ The timed scan still came close to the limit at 2.998× worst.
   cut SUM and AVG allocation by 48%. CPU pairs within 3× rose from 229
   to 233/244 and those within 2× from 45 to 63. Five SUM batches still
   missed 3× without GC in the reverse run.
+  [Direct numeric packing](BENCHMARKING-diagnostics.md#p02-packed-numeric-storage)
+  reduced full-load allocation by 13.44% for varying scales and 5.29%
+  for mixed rows. All 64 SUM and AVG pairs passed 3× on both builds.
+  Watch mixed INSERT batches, with two GC misses in 32 statements.
   The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
   passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
   scans each missed once without GC. CPU pairs at 2× fell from 32 to

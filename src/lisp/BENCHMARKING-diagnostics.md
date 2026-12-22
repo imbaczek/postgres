@@ -455,6 +455,54 @@ and three P05 joins missed once each. All 249 RSS growth pairs passed
 staggered NULLs, Unicode, both header widths and external text extrema
 after three variable-width columns. Suite v1 remains unchanged.
 
+## P02 packed numeric storage
+
+Following [int64_to_numericvar and make_result_safe](../backend/utils/adt/numeric.c),
+write base-10,000 digits from the coefficient, trim trailing zero groups
+and preserve weight and display scale. This removes a decimal text
+round trip and the temporary list of groups. Heap formation requests
+the payload directly. JSONB and binary output retain the complete
+datum. Packing and decoding share the existing decimal power table.
+
+Compare against `43f12598669` using the [numeric aggregate fixtures](#p02-numeric-totals-and-scalar-extrema).
+Time the setup separately, with 16 statements of 512 rows per table
+in each of two opposite launch and measurement orders. Compare all
+rows as multisets with C. The first attempt compared unordered rows
+by position and stopped. Both Lisp builds returned the same rows in
+a different order from C. The table uses two complete corrected runs.
+
+| INSERT input | CPU wins | Paired CPU | Allocation | Median CPU / C before → after | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|
+| Varying scales | 27/32 | −5.98% | −8.25% | 2.048 → 1.946 | 31 → 32 | 10 → 22 |
+| Mixed columns | 24/32 | −3.62% | −4.52% | 1.472 → 1.437 | 32 → 30 | 28 → 29 |
+
+CPU pairs at 3× fell from 63 to 62 of 64. Both candidate misses
+occurred on the fifteenth mixed statement with 2.639 and 2.826 ms
+of measured GC. Keep them in the totals. At 2×, CPU pairs rose from
+38 to 51. Across all statements summed CPU fell from 131.59 to
+128.21 ms and allocation from 50.21 to 47.29 MB. All growth pairs
+met 2×. Maximum absolute RSS was 162,124 / 162,172 / 19,152 KiB
+for parent / candidate / C, with growth of 2,088 / 2,556 / 4,848 KiB.
+
+Separately, switch the codec functions on one server and time full
+8,192-row loads in alternating order after one warm pair. Numeric CPU
+fell 7.22% (7/8 wins) and mixed CPU fell 6.42% (5/8). Allocation fell
+13.44% and 5.29% respectively, winning 16/16 comparisons. Peak RSS
+reached 169,240 KiB with growth of 9,056 KiB on the shared server.
+
+The original aggregate queries on these two fixtures held 154/160
+CPU pairs within 3×. All 32 SUM and 32 AVG pairs passed on both
+builds. Overall paired CPU changed −0.70%, with 37 → 36 pairs at
+2×. All growth pairs met 2×. Maximum peak RSS was 163,496 / 163,708 /
+19,200 KiB, growth 3,816 / 4,208 / 4,760 KiB. These controls exclude
+the separate timed integer and prefix runs in the earlier report.
+
+Text and binary output matched C for 253 values including specials,
+maximum weight and maximum display scale. Numeric and JSONB values
+survived an immediate stop and replay. JSONB B-tree checks and clean
+shutdown passed. Archive `../pg-ha-artifacts/pg-numeric-pack.YiH02G`
+contains the drivers, reports and original attempts. Suite v1 is unchanged.
+
 ## P02 numeric totals and scalar extrema
 
 Following PostgreSQL's `do_numeric_accum`, SUM and AVG retain a private

@@ -1,48 +1,57 @@
 ;;;; PostgreSQL packed finite Numeric representation (numeric.c:make_result).
 (in-package #:pg)
 
-(defun sql-numeric-to-packed-octets (value)
-  "Encode a finite SQL numeric as a complete little-endian packed datum.
-Use PostgreSQL's four-byte varlena header; special numeric values are rejected."
+(defun write-packed-numeric-digits (bytes end magnitude groups)
+  "Fill GROUPS base-10000 digits ending at END, including interior zeroes.
+Split large coefficients in half to avoid dividing an entire bignum
+once per digit. Four groups fit in a positive 64-bit Lisp fixnum."
+  (if (<= groups 4)
+      (let ((value magnitude))
+        (declare (type (integer 0 9999999999999999) value))
+        (loop for offset downfrom (- end 2) by 2 repeat groups
+              do (multiple-value-bind (quotient digit) (truncate value 10000)
+                   (page-set-u16 bytes offset digit)
+                   (setf value quotient))))
+      (let ((low (floor groups 2)))
+        (multiple-value-bind (high-part low-part)
+            (truncate magnitude (sql-numeric-power-of-ten (* 4 low)))
+          (write-packed-numeric-digits bytes (- end (* 2 low)) high-part (- groups low))
+          (write-packed-numeric-digits bytes end low-part low)))))
+
+(defun sql-numeric-to-packed-octets (value &key (varlena-header-p t))
+  "Encode finite Numeric as little-endian base-10000 digits.
+Heap tuple formation supplies its own varlena header. JSONB and binary
+output use the complete datum. Keep the display scale when stripping
+low zero groups, as in numeric.c's make_result_safe."
   (unless (or (integerp value) (sql-decimal-p value))
     (error "Packed numeric requires a finite value"))
-  (unless (typep (sql-numeric-scale value) '(integer 0 16383))
-    (error "Invalid packed numeric scale"))
   (let* ((scale (sql-numeric-scale value))
-         (coefficient (sql-numeric-coefficient value))
-         (number (* (abs coefficient) (expt 10 (mod (- scale) 4))))
-         (fraction-groups (ceiling scale 4))
-         (digits nil))
-    (when (plusp number)
-      (let* ((text (write-to-string number :base 10 :radix nil))
-             (first-width (or (and (plusp (mod (length text) 4))
-                                   (mod (length text) 4))
-                              4)))
-        (push (parse-integer text :end first-width) digits)
-        (loop for start from first-width below (length text) by 4
-              do (push (parse-integer text :start start :end (+ start 4)) digits))
-        (setf digits (nreverse digits))))
-    (let ((weight (if digits (- (length digits) fraction-groups 1) 0)))
-      (setf digits (nreverse (member-if-not #'zerop (nreverse digits))))
+         (coefficient (sql-numeric-coefficient value)))
+    (unless (typep scale '(integer 0 16383))
+      (error "Invalid packed numeric scale"))
+    (let* ((magnitude (* (abs coefficient) (sql-numeric-power-of-ten (mod (- scale) 4))))
+           (groups (if (zerop magnitude) 0 (ceiling (sql-numeric-digit-count magnitude) 4)))
+           (weight (if (zerop groups) 0 (- groups (ceiling scale 4) 1)))
+           (short (and (<= scale 63) (<= -64 weight 63)))
+           (start (if varlena-header-p 4 0))
+           (digits-start (+ start (if short 2 4)))
+           (size (+ digits-start (* 2 groups))))
       (unless (<= -32768 weight 32767)
         (error "Packed numeric weight out of range"))
-      (let* ((short (and (<= scale 63) (<= -64 weight 63)))
-             (header-size (if short 6 8))
-             (size (+ header-size (* 2 (length digits))))
-             (bytes (make-array size :element-type '(unsigned-byte 8)
-                                     :initial-element 0))
-             (negative (and digits (minusp coefficient))))
-        (page-set-u32 bytes 0 (ash size 2))
+      (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
         (if short
-            (page-set-u16 bytes 4
-                          (logior #x8000 (if negative #x2000 0)
+            (page-set-u16 bytes start
+                          (logior #x8000 (if (minusp coefficient) #x2000 0)
                                   (ash scale 7) (logand weight #x7f)))
             (progn
-              (page-set-u16 bytes 4 (logior (if negative #x4000 0) scale))
-              (page-set-u16 bytes 6 (logand weight #xffff))))
-        (loop for digit in digits for offset from header-size by 2
-              do (page-set-u16 bytes offset digit))
-        bytes))))
+              (page-set-u16 bytes start (logior (if (minusp coefficient) #x4000 0) scale))
+              (page-set-u16 bytes (+ start 2) (logand weight #xffff))))
+        (write-packed-numeric-digits bytes size magnitude groups)
+        (let ((end size))
+          (loop while (and (> end digits-start) (zerop (page-u16 bytes (- end 2))))
+                do (decf end 2))
+          (when varlena-header-p (page-set-u32 bytes 0 (ash end 2)))
+          (if (= end size) bytes (subseq bytes 0 end)))))))
 
 (defun sql-numeric-from-packed-payload (bytes start end)
   "Decode a finite packed Numeric payload bounded by START and END."
@@ -73,10 +82,10 @@ Use PostgreSQL's four-byte varlena header; special numeric values are rejected."
                (coefficient
                  (if (minusp decimal-exponent)
                      (multiple-value-bind (q remainder)
-                         (floor accumulator (expt 10 (- decimal-exponent)))
+                         (floor accumulator (sql-numeric-power-of-ten (- decimal-exponent)))
                        (unless (zerop remainder) (bad))
                        q)
-                     (* accumulator (expt 10 decimal-exponent)))))
+                     (* accumulator (sql-numeric-power-of-ten decimal-exponent)))))
           (make-sql-decimal (if negative (- coefficient) coefficient) scale))))))
 
 (defun sql-numeric-from-packed-octets (bytes)
@@ -98,7 +107,7 @@ Noncanonical zero digits and weights are accepted."
         (let ((bytes (make-array 2 :element-type '(unsigned-byte 8))))
           (page-set-u16 bytes 0 special)
           bytes)
-        (subseq (sql-numeric-to-packed-octets value) 4))))
+        (sql-numeric-to-packed-octets value :varlena-header-p nil))))
 
 (defun short-numeric-payload-may-match-p (key page start end)
   "Compare canonical short Numeric payloads with the same display scale.
