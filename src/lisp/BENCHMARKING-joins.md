@@ -1279,6 +1279,55 @@ Exclude `collided.jsonl` and use the separate complete replacement
 files `parent.jsonl` and `p06parent.jsonl`. All results here are
 supplemental to Suite v1.
 
+## P02 and P06 window key projection
+
+The first window stage now projects its private input and reads the
+sort keys in one iterator callback. As in PostgreSQL's
+[window plan](../backend/optimizer/plan/createplan.c) and
+[WindowAgg](../backend/executor/nodeWindowAgg.c), shared expressions
+are evaluated once and later stages read their slots. One or two
+column keys can be read directly. Instrumentation and origin capture
+retain the separate input node. A trial checking sort direction alone
+won only 67/128 and 30/64 CPU pairs and was discarded.
+
+Against `d1e415d91e7`, alternate the original and new iterator functions
+eight times per query and memory setting on the same server. Each
+observation checks five executions against C on 1,000 rows at 4 MiB
+or 64 KiB. Median paired changes follow.
+
+| Workload | CPU wins | CPU | Wall | Allocation |
+|---|---:|---:|---:|---:|
+| Eight window controls | 95/128 | −5.00% | −1.91% | <0.01% |
+| Four partition stacks | 49/64 | −6.97% | −4.47% | <0.01% |
+
+All twelve queries improved across both settings combined. LAG saved
+11.65% CPU and the partition LIMIT saved 8.73%. Integer and prefix
+controls at 4 MiB each split 4/8 with CPU up less than 1%.
+All 24 EXPLAIN comparisons were unchanged between builds.
+
+Three fresh samples per setting against C included six additional
+64 KiB spill controls. Peak columns give the candidate run's maximum
+absolute RSS and maximum growth above ready in KiB.
+
+| Workload | CPU ≤3× before → after | CPU ≤2× | RSS growth ≤2× | C peak / growth | Lisp peak / growth |
+|---|---:|---:|---:|---:|---:|
+| Window controls | 45 → 45/48 | 19 → 24/48 | 48/48 | 17652 / 3204 | 163336 / 3844 |
+| Partition stacks | 22 → 23/24 | 10 → 12/24 | 24/24 | 17624 / 3176 | 161560 / 1576 |
+| Spill controls | 15 → 17/18 | 7 → 13/18 | 18/18 | 20084 / 5716 | 160868 / 696 |
+
+CPU medians within 3× rose from 27 to 29 of 30. The remaining
+64 KiB NULLS FIRST median moved from 4.226× to 3.975× with 4.2–4.9 ms
+of GC CPU in each candidate sample. Singleton partitions (2.710×)
+and the spill frame (2.126×) missed once each without GC. Spill
+varchar(127) moved from 1.987× to 2.280× despite lower Lisp CPU.
+These are supplemental results. Suite v1 is unchanged.
+
+The window differential tests passed, including cursor resume,
+forced spill, cancellation and recovery. A property checks that the
+projected slots and keys survive reuse of the source row. Drivers,
+plans, results and test logs are in
+`../pg-ha-artifacts/pg-sort-direction.eUkSZQ`.
+
 ## P02 and P06 scalar window state reuse
 
 Reuse scalar transition and result vectors across frame resets, following

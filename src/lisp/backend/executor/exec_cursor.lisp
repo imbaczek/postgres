@@ -6164,7 +6164,15 @@ the sort because sampled correlation cannot prove monotonicity."
             (window-input-with-origins row (second node) *query-row-origins* (fourth node))
           (values values t origins)))))
     (:window
-     (make-window-plan-iterator (make-physical-plan-iterator (third node) relations) (second node)))
+     (let ((child (third node)) (stage (second node)))
+       ;; Project the shared slots inside the first stage's row mapping.
+       ;; Keep a separate child when its execution needs instrumentation.
+       (if (and (eq (first child) :window-input) (second child)
+                (getf stage :private-input-p) (eql (fourth child) (getf stage :width))
+                (not (or *query-plan-instrumentation-p* *datum-origin-capture*)))
+           (make-window-plan-iterator (make-physical-plan-iterator (third child) relations)
+                                      (list* :input-projection (second child) stage))
+           (make-window-plan-iterator (make-physical-plan-iterator child relations) stage))))
     (:project-set
      (let ((input (make-physical-plan-iterator (third node) relations)))
        (if (and *query-project-set* (eq node (car *query-project-set*)))

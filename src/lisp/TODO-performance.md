@@ -1363,7 +1363,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   3.366× to 2.608× at 64 KiB. All 24 fresh partition pairs met 3×.
   Earlier controls passed 45/48 pairs, with GC moving to 64 KiB
   NULLS FIRST at 3.876×. Watch low-memory LIMIT (+12.44% paired
-  CPU, 2.427× fresh). Window costs still need correlated offsets,
+  CPU, 2.427× fresh).
+  [Window key projection](BENCHMARKING-joins.md#p02-and-p06-window-key-projection)
+  subsequently saved 8.73% CPU on LIMIT across both settings and
+  brought 64 KiB LIMIT to 2.331×. Fresh controls passed 29/30 CPU
+  medians and 85/90 pairs at 3×. The 64 KiB NULLS FIRST median
+  remains at 3.975× with GC in all three samples.
+  Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and

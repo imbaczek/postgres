@@ -739,6 +739,39 @@
             (close-sql-iterator iterator)))
         (rove:ok (= visited 1) "a prefix/ranking consumer stops its source"))))
 
+(cl-spec:defproperty window-projection-owns-sort-keys
+    ((seed (range integer 0 65535)) (two-keys boolean))
+  (:about make-window-stage-source)
+  (:trials (:normal 40))
+  ;; The input overwrites its row on each pull. Read both outputs before
+  ;; checking either one, with projection slots in reverse key order.
+  (let* ((row (vector nil nil))
+         (index 0)
+         (key (if (oddp seed) +null+ seed))
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (< index 2)
+                     (setf (svref row 0) (if (zerop index) key 42)
+                           (svref row 1) (incf index))
+                     (values row t)))))
+         (stage (list :private-input-p t :width 5 :sort-required nil
+                      :input-projection '((:col 2 :type :int4) (:col 1 :type :int4))
+                      :partition (when two-keys '((:col 4 :type :int4)))
+                      :order '(((:col 3 :type :int4)))))
+         (reader (make-window-stage-source input stage)))
+    (unwind-protect
+         (let* ((first (sql-iterator-next reader))
+                (second (sql-iterator-next reader)))
+           (and (equalp (car first) (if two-keys (vector key 1) #(1)))
+                (equalp (cdr first) (vector key 1 1 key +null+))
+                (equalp (car second) (if two-keys #(42 2) #(2)))
+                (equalp (cdr second) (vector 42 2 2 42 +null+))
+                (null (sql-iterator-next reader))))
+      (close-sql-iterator reader))))
+
+(rove:deftest window-projection-owns-sort-keys-check
+    (unit-check-property 'window-projection-owns-sort-keys))
+
 (rove:deftest window-stages-transfer-private-rows
     (let* ((*backend* nil)
            (*datum-origin-capture* t)

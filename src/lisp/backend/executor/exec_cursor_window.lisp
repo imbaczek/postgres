@@ -1164,17 +1164,27 @@ so the ordinary compact window sort and peer comparisons can use them."
                           (= (length keys) 1) (eq (caar keys) :col)
                           (member (expr-type (car keys)) '(:int2 :int4 :int8))
                           (car keys)))
+         (width (getf stage :width))
+         (projection (getf stage :input-projection))
+         ;; Most stages sort by one or two precomputed column slots.
+         (slot1 (and keys (eq (caar keys) :col) (1- (second (car keys)))))
+         (slot2 (and (cdr keys) (eq (caadr keys) :col) (1- (second (cadr keys)))))
          (decorated (make-mapping-sql-iterator
                      input
                      (lambda (row)
-                       (let ((padded (if private-p row
-                                         (make-array (getf stage :width) :initial-element +null+))))
-                         (unless private-p (replace padded row))
-                         (values (cons (cond (scalar-key (eval-expr scalar-key row))
-                                             (keys (map 'vector (lambda (key) (eval-expr key row)) keys))
-                                             (t #())) padded) t
-                                 (if private-p *query-row-origins*
-                                     (window-pad-origins *query-row-origins* (length padded)))))))))
+                       (let ((origins *query-row-origins*))
+                         (cond (projection
+                                (multiple-value-setq (row origins)
+                                  (window-input-with-origins row projection origins width)))
+                               ((not private-p)
+                                (setf origins (window-pad-origins origins width))))
+                         (let ((padded (if private-p row
+                                           (replace (make-array width :initial-element +null+) row))))
+                           (values (cons (cond (scalar-key (eval-expr scalar-key row))
+                                               ((and slot1 (null (cdr keys))) (vector (aref row slot1)))
+                                               ((and slot1 slot2 (null (cddr keys))) (vector (aref row slot1) (aref row slot2)))
+                                               (keys (map 'vector (lambda (key) (eval-expr key row)) keys))
+                                               (t #())) padded) t origins)))))))
     (if (and keys (window-stage-needs-sort-p stage t))
         (let ((sort-order (loop for entry in order for position from 1
                                 collect (cons (list :sort-output position) (cdr entry))))
