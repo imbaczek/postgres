@@ -2866,6 +2866,43 @@ Avoid a separate copy for proving visibility. A redesign would need
 to reuse the image already held for publication. Run `python3 report.py`
 in `../pg-ha-artifacts/pg-prune-proof.SF8xDX` for the paired results.
 
+### Clean page verification during DELETE
+
+At `d8df37d05f6`, trace the four existing [DELETE groups](t/vacuum-reference.py).
+Like [heap_delete](../backend/access/heap/heapam.c#L2776), the writer
+must recheck the tuple it claims. Measure the separate cost of checking
+the page layout and checksum when the writer takes a clean buffer.
+Across five runs of each of nine layouts, all 14,095 calls to
+[validate-heap-page-claims](backend/access/heap/heapam.lisp#L1471)
+verified the exact stamped vector detached from the clean cache for
+that relation and block. This establishes buffer identity during the
+claim only. It does not establish that the earlier scan saw that version.
+
+Time 64 extra calls to [buf-verify-page](backend/storage/bufmgr.lisp#L168)
+on each such vector before the normal check. Divide process CPU by 64
+and take the median per DELETE. For scale, compare with separate
+uninstrumented median CPU from `898d75a69c5` in the preceding diagnostic.
+
+| Varchar layout | Pages per DELETE | Repeated check µs per DELETE | Prior Lisp µs | Prior C µs |
+|---|---:|---:|---:|---:|
+| Bulk heap | 1,021 | 236.6 | 14,404 | 2,587 |
+| Indexed | 409 | 91.9 | 5,391 | 1,167 |
+| Single-row heap | 103 | 22.9 | 1,265 | 334 |
+
+Repeated checks on warm data cost 1.64–1.81% of prior Lisp CPU for
+varchar and 0.68–1.27% for integers. The first check may have different
+cache behavior. This is a cost estimate, with no measured speedup.
+Keep all checks. In a separate three-run trace, the wide CRC kernel
+processed 14,247 bytes per deleted row on bulk varchar versus 1,817
+on both bulk integers. Of the 71.23 MB on bulk varchar, 58.70 MB came
+from WAL append, seal and apply combined.
+
+Run `python3 verify.py`, `python3 claims-report.py` and `python3 report.py` in
+`../pg-ha-artifacts/pg-wide-delete.KLCW2B`. Both traces checked row
+counts and final freeze coverage. Exclude the exploratory profiles in
+`mixed/` and `isolated/` due to setup samples and low sample counts
+respectively. Suite v1 is unchanged.
+
 ### VACUUM page validation after DELETE
 
 At `9196fa58d8f`, trace three post-delete VACUUMs per layout in the
