@@ -2792,6 +2792,32 @@ Discard the prototype before recovery qualification. The comparison
 measures primary execution only. Suite v1 is unchanged. Run
 `python3 report.py verify` in `../pg-ha-artifacts/pg-pruned-replay.AIVBx6`.
 
+### VACUUM page validation after DELETE
+
+At `9196fa58d8f`, trace three post-delete VACUUMs per layout in the
+[four cleanup groups](#p03-vacuum-cleanup-reference). Repopulate before
+each sequence, check counts after each phase and verify final frozen
+coverage. Count acquisitions using the heap source and comparison handles
+and check the result of [buf-clean-source-current-p](backend/storage/bufmgr.lisp#L361).
+The maintenance and publication locks allow validation of a scratch
+read using storage identity, page generation and WAL visibility.
+
+| Group | Home page requests | Deferred images | Successful checks | Comparison reads |
+|---|---:|---:|---:|---:|
+| Bulk | 5,721 | 2,658 | 8,379 | 0 |
+| Holdout | 2,289 | 2,289 | 4,578 | 0 |
+| Single | 69 | 69 | 138 | 0 |
+| Adjacent | 378 | 69 | 447 | 0 |
+
+All 13,542 acquisitions used scratch. Home page requests can share
+a read-ahead system call. The 5,085 deferred images came from the
+[durable pruning stage](#p03-publication-after-pruning). No extra
+heap read occurred to validate a proposal in these runs. Keep the
+comparison fallback for racing writers. Peak Lisp RSS was 253,772 KiB
+and maximum growth was 93,704 KiB. Run `python3 report.py` in
+`../pg-ha-artifacts/pg-cleanup-validation.6U1v2O` to check the counters.
+This instrumented diagnostic leaves the paired CPU results unchanged.
+
 ### Retired pages across VACUUM statements
 
 At `7e35e2c5cb0`, profile the deletion cleanup phase of the existing

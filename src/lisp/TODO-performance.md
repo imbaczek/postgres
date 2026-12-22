@@ -145,6 +145,9 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   [Retaining retired pages across scans](BENCHMARKING-diagnostics.md#retired-pages-across-vacuum-statements)
   cut allocation 26.80% but won only 27/48 cleanup CPU pairs and
   slowed heap varchar 7.63%. Keep recycling local to the scan.
+  [Heap validation after DELETE](BENCHMARKING-diagnostics.md#vacuum-page-validation-after-delete)
+  needed zero comparison reads in 13,542 checks across all nine layouts.
+  Preserve the fallback for concurrent modifications.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
