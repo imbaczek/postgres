@@ -2,6 +2,47 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 terminal sort projections
+
+PostgreSQL's [tuplesort_puttupleslot](../backend/utils/sort/tuplesortvariants.c#L748)
+copies a minimal tuple and extracts its leading key before the scan advances.
+For a terminal sequential scan with bare projected columns and column or
+output keys, pg-lisp keeps a fresh output vector and evaluated keys. It binds
+column positions once and reuses the scan vector and the pair linking it to
+the projection. Hidden keys still read the source row. Keep separate scan
+and projection instrumentation. Deferred expressions, window junk, origin
+capture, DISTINCT and consumers of sort items retain their existing paths.
+
+Against `9bf3d0b7876`, run five ABBA cycles on CPU 9 with two warm builds.
+Each observation sorts 2,048 rows 48 times by descending hidden group and
+ascending ID. Changes are medians of paired differences relative to baseline.
+
+| Mode | CPU wins | CPU | Allocated | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 7/10 | −7.98% | −19.18% | −1.49% |
+| Rows | 7/10 | −7.63% | −19.15% | −6.36% |
+| Counters | 9/10 | −7.80% | −18.82% | −3.15% |
+| Timing | 9/10 | −7.26% | −18.83% | −5.85% |
+
+The same-server prototype won 39/40. Separate fresh runs with 12 executions
+per sample improved from 3 to 9 of 12 pairs within 2× C. All met 3× CPU
+and 2× RSS growth. Median CPU ratios in table order moved from
+1.761/2.306/2.405/2.649× to 1.843/1.875/1.967/1.828×. Both servers varied.
+Lisp CPU medians moved from 17.19/12.30/12.92/16.11 ms to
+17.02/14.29/14.56/16.93 ms, so use alternating measurements for attribution.
+Candidate maximum growth was 424/3,912 KiB and absolute peaks were
+160,588/18,364 KiB (Lisp/C).
+
+The independent serial `workload-reference.py` run on CPU 11 passed 30/30
+CPU medians and 89/90 pairs at 3×. Indexed INSERT peaked at 3.025× with a
+2.339× median. P02 sort medians were 1.507/2.282/2.064/2.448×. All 90 RSS
+pairs met 2× with maximum growth of 5,200/15,360 KiB and absolute peaks of
+165,180/29,756 KiB (Lisp/C). The 16 wire results matched C and 48 EXPLAIN
+pairs passed instrumentation checks. With 64 KiB of work memory both engines
+reported external merge and returned the same 4,096 rows with duplicate
+outputs and a hidden leading key. The scripts and measurements are in
+`../pg-ha-artifacts/pg-sort-projection.essMip`. Suite v1 is unchanged.
+
 ## P02 shared visibility readers
 
 Move the [ANALYZE loop](BENCHMARKING-storage.md#analyze-visibility-loop)

@@ -6065,6 +6065,28 @@ the sort because sampled correlation cannot prove monotonicity."
        (lambda ()
          (unwind-protect (close-sql-iterator external) (close-sql-iterator input)))))))
 
+(defun make-slot-sort-input (project relations order)
+  "Lend the scan row to a terminal sort until it has extracted its keys.
+A normal Project retains the environment alongside every output. Here only
+the projected vector and evaluated keys survive the next scan pull."
+  (when (and (eq (first project) :project) (not (fourth project))
+             (eq (first (third project)) :seq-scan)
+             (every (lambda (target) (eq (first (getf target :expr)) :col)) (second project))
+             (every (lambda (entry) (member (caar entry) '(:col :sort-output))) order))
+    (let* ((scan (third project))
+           (relation (physical-scan-relation scan relations))
+           (project-row (bind-slot-projection (second project)))
+           (pair (cons nil nil)))
+      (instrument-physical-plan-iterator
+       project
+       (make-mapping-sql-iterator
+        (instrument-physical-plan-iterator
+         scan (make-sequential-select-scan-iterator scan relations relation :reuse-row-p t))
+        (lambda (row)
+          (setf (car pair) (funcall project-row row nil)
+                (cdr pair) row)
+          (values pair t nil)))))))
+
 (defun make-physical-sort-iterator (node relations sorted-item-consumer distinct-node)
   "Select the input and projection strategy before building the blocking sort."
   (let ((child (physical-buffered-node-child node))
@@ -6100,16 +6122,17 @@ the sort because sampled correlation cannot prove monotonicity."
                                   (eq (or distinct-node node) *select-terminal-sort-node*)
                                   (null deferred)
                                   (not *datum-origin-capture*))))
-      (multiple-value-bind (input scratch source window-order)
+      (multiple-value-bind (input scratch source remapped-order)
           (if bounded-p
               (make-top-n-input-iterator child relations (second node) projected-only-p)
-              (multiple-value-bind (window-input order)
+              (multiple-value-bind (borrowed order)
                   (when (and projected-only-p (not distinct-node) (not sorted-item-consumer))
-                    (make-sorted-window-input child relations (second node)))
-                (if window-input (values window-input nil nil order)
+                    (or (make-slot-sort-input child relations (second node))
+                        (make-sorted-window-input child relations (second node))))
+                (if borrowed (values borrowed nil nil order)
                     (make-physical-plan-iterator child relations))))
         (let ((buffer (make-select-sort-iterator
-                       input (or window-order (second node)) :scratch scratch :source source
+                       input (or remapped-order (second node)) :scratch scratch :source source
                        :limit (and bounded-p (third node))
                        :metadata metadata :sorted-item-consumer sorted-item-consumer
                        :distinct-node distinct-node :sort-node node

@@ -2395,6 +2395,44 @@
         (rove:ok (not (expression-contains-column-p opaque)))
         (rove:ok (not (analyzed-expression-volatile-p opaque))))))
 
+(rove:deftest test-sort-retains-slot-projections-and-hidden-keys
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
+              (*datum-origin-capture* nil)
+              (*query-temp-file-limit-bytes* 1048576)
+              (columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
+                               (make-pg-column :name "val" :type :text :attnum 2)))
+              (table (make-pg-class :oid 42 :name "sorted" :relfilenode 7310 :columns columns))
+              (relations (list (list :table table)))
+              (project '(:project ((:expr (:col 2 :type :text)) (:expr (:col 2 :type :text)))
+                         (:seq-scan 0 42)))
+              (order '(((:col 1 :type :int4)) ((:sort-output 1 :type :text))))
+              (page (page-init)))
+         (dolist (row '(#(2 "b") #(1 "c") #(1 "a")))
+           (page-add-item page (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)))
+         (smgr-write 7310 0 page)
+         (let ((input (make-slot-sort-input project relations order)))
+           (unwind-protect
+                (let* ((first (sql-iterator-next input))
+                       (source (cdr first))
+                       (output (car first))
+                       (second (sql-iterator-next input)))
+                  (rove:ok (eq source (cdr second)))
+                  (rove:ok (equalp output #("b" "b")))
+                  (rove:ok (equalp (car second) #("c" "c"))))
+             (close-sql-iterator input)))
+         (with-query-temp-files
+           (dolist (budget '(1 1048576))
+             (let* ((input (make-slot-sort-input project relations order))
+                    (iterator (make-select-sort-iterator input order :projected-only-p t
+                                                                     :memory-limit budget)))
+               (unwind-protect
+                    (rove:ok (equalp (loop for row = (sql-iterator-next iterator)
+                                           while row collect (car row))
+                                     '(#("a" "a") #("c" "c") #("b" "b"))))
+                 (close-sql-iterator iterator)))))))))
+
 (rove:deftest test-resumable-sort-defers-volatile-projection
     (let* ((*query-temp-directory* (uiop:temporary-directory))
            (*query-work-memory-bytes* 1)

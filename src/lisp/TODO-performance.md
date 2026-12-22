@@ -481,6 +481,10 @@ The timed scan still came close to the limit at 2.998× worst.
   brought instrumented scan medians to 2.96–3.56× C.
   [P02 sort input decoding](BENCHMARKING-diagnostics.md#p02-sort-input-decoding)
   reduced CPU by 12–14% with instrumented medians still at 3.01–3.15× C.
+  [Terminal sort projections](BENCHMARKING-diagnostics.md#p02-terminal-sort-projections)
+  cut CPU by 7–8% and allocation by 19% across all four modes. The independent
+  run passed all 12 sort pairs at 3×. Instrumented medians still ranged
+  from 2.06× to 2.45× C against the stretch goal.
   [P02 count-only hash joins](BENCHMARKING-diagnostics.md#p02-count-only-hash-joins)
   passed all 12 CPU pairs at 2.30–2.68× C.
   [Projected integer hash counts](BENCHMARKING-diagnostics.md#p02-projected-integer-hash-counts)
