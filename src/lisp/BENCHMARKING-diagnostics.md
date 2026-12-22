@@ -1796,6 +1796,24 @@ Local archive `../pg-ha-artifacts/pg-reap-proof.9dqjmX` contains the
 drivers, trial and raw samples. Run `python3 report.py meter*.jsonl`,
 `python3 report.py deep*.jsonl` and `python3 aggregate.py verify*.jsonl`.
 
+At `5f589c95fb8`, test the potential savings from carrying forward
+the first pass's survivor classification. In disposable single-writer
+servers, copy the compacted page, clear the listed dead slots and
+assume all survivors are frozen. Before and after timing each case,
+compare the entire proposal and all return values with the ordinary
+path. All 3,390 comparisons matched. Concurrent changes could invalidate
+that assumption, so the trial omits costs a production version would
+incur to prove the predecessor is current and eligible.
+
+Run all nine deletion cases with three ABBA blocks per case on one
+server per group. Indexed VACUUM won 33/42 CPU comparisons (−6.39%,
+−5.02% after subtracting measured GC CPU, −0.01% allocation). The two untouched heap
+controls won 5/12 (+4.43% CPU). Across all 54 pairs, DELETE and
+VACUUM together saved 2.60% median CPU with allocation up 0.10%.
+Maximum shared peak / growth through cleanup was 339,900 / 179,404 KiB. Discarded
+the shortcut. No C comparison or Suite v1 change. Run `python3 verify.py`
+and `python3 aggregate.py *.jsonl` in `../pg-ha-artifacts/pg-reap-copy.e34UWv`.
+
 ### P03 dead tuple lookup during index cleanup
 
 At `a51a5cfc82c`, compare block lookup in the existing dead tuple store
