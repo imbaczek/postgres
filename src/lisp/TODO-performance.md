@@ -857,7 +857,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed all six manifest serial pairs, six bulk UPDATE pairs and
   six serial message pairs at 3× CPU and 2× RSS growth.
 - [ ] Improve P01 batch headroom while retaining the serial, pipeline
-  and bulk controls. [Repeated indexed updates](BENCHMARKING-diagnostics.md#p01-repeated-indexed-updates)
+  and bulk controls. The [fresh repeated UPDATE check](BENCHMARKING-diagnostics.md#p01-repeated-updates-on-fresh-servers)
+  passed 54/54 CPU pairs at 3× and zero at 2×. Batch had the least
+  headroom at 2.783× on repeat passes. All RSS growth pairs met 2×.
+  [Repeated indexed updates](BENCHMARKING-diagnostics.md#p01-repeated-indexed-updates)
   saved 6.40% CPU and 13.72% allocation in matched comparisons with C.
   Repeat pipeline reached 2.93× on CPU 8. Batch and serial remained at
   3.81× and 3.33×. The original single-pass recovery run passed 16/18,

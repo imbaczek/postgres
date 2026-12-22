@@ -896,6 +896,28 @@ passed in each mode on both cores. Serial and UPDATE controls passed
 Local archive `pg-bind-profile.kC44Fe` includes the excluded logs,
 scripts, raw observations and summary checks.
 
+## P01 repeated updates on fresh servers
+
+At `b58874f1d33`, rerun the [repeated indexed updates](#p01-repeated-indexed-updates)
+driver unchanged on CPU 8. Three fresh server pairs each ran batch,
+pipeline and serial in that order. Each mode started with a new table
+and visited the same 192 keys six times. Both engines used `items_id`
+for the `id=0` SELECT probe. Every transaction response and all 2,048 rows
+after each pass matched. This supplemental run leaves Suite v1 unchanged.
+
+| Mode | First pass median CPU / C | Passes 2–6 median CPU / C | Repeat Lisp bytes allocated per transaction |
+|---|---:|---:|---:|
+| Batch | 2.484× | 2.783× | 14,928 |
+| Pipeline | 2.546× | 2.497× | 15,645 |
+| Serial | 2.232× | 2.195× | 15,604 |
+
+All 54 CPU pairs met 3× (worst 2.902×). None met 2×. Batch had
+7.58 ms of measured GC across repeats. All 54 peak growth pairs met
+2× relative to each server's ready RSS. Maximum absolute peak and
+maximum growth were 164,960 and 4,908 KiB for Lisp, 23,456 and
+8,948 KiB for C. Local archive `../pg-ha-artifacts/pg-repeat-current.xjpLAA`
+contains the driver, server measurements and report.
+
 ## P01 point reads after updates
 
 At `e774965fd4b`, a second physical index entry made an immediate
