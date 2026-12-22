@@ -1907,6 +1907,38 @@
            (eq (not duplicate) (compact-window-singletons-p index 2))
            (eq (not duplicate) (compact-window-singletons-p index nil))))))
 
+(rove:deftest packed-window-range-ranks-reset-across-partitions
+    (dolist (duplicate '(nil t))
+      (let ((*backend* nil)
+            (*datum-origin-capture* nil)
+            (*query-temp-directory* (uiop:temporary-directory))
+            (*query-work-memory-bytes* 65536)
+            (left 512))
+        (with-query-temp-files
+          (let* ((stage '(:partition ((:col 1 :type :int4)) :order (((:col 2 :type :int4)))
+                          :frame (:range :current) :width 5
+                          :functions ((:kind :rank :slot 2 :type :int8)
+                                      (:kind :dense-rank :slot 3 :type :int8)
+                                      (:kind :count :slot 4 :type :int8))))
+                 (input (make-sql-iterator
+                         (lambda ()
+                           (when (plusp left)
+                             (let ((i (decf left)))
+                               ;; One late tie in the first partition leaves the second unique.
+                               (values (vector (mod i 2) (if (and duplicate (= i 2)) 0 (floor i 2))) t))))))
+                 (iterator (make-window-plan-iterator input stage)))
+            (unwind-protect
+                 (progn
+                   (rove:ok
+                    (loop for i below 512
+                          for position = (1+ (mod i 256))
+                          for expected = (cond ((and duplicate (< i 2)) #(0 0 1 1 2))
+                                               ((and duplicate (< i 256)) (vector 0 i position i position))
+                                               (t (vector (floor i 256) (1- position) position position position)))
+                          always (equalp expected (sql-iterator-next iterator))))
+                   (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
+              (close-sql-iterator iterator)))))))
+
 (rove:deftest packed-window-whole-partition-counts
     (dolist (duplicate '(nil t))
       (let ((*backend* nil)
