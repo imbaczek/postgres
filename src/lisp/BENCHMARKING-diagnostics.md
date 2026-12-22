@@ -1706,6 +1706,48 @@ Local archive `../pg-ha-artifacts/pg-reap-proof.9dqjmX` contains the
 drivers, trial and raw samples. Run `python3 report.py meter*.jsonl`,
 `python3 report.py deep*.jsonl` and `python3 aggregate.py verify*.jsonl`.
 
+### P03 dead tuple lookup during index cleanup
+
+At `a51a5cfc82c`, compare block lookup in the existing dead tuple store
+with a vector spanning the remaining heap batch, capped at 8,192
+entries. PostgreSQL also groups [offsets by heap block](../backend/access/heap/vacuumlazy.c#L3544).
+Keep the sparse representation for arbitrary lists and the same inline
+offsets and bitmaps in both builds. Preserve index deletion before slot
+reuse. The trial is archived in `../pg-ha-artifacts/pg-leaf-cleanup.Zsmu6h`.
+
+Five instrumented cleanups per case measured exclusive process CPU in
+[leaf survivor copying](backend/access/btree/btree.lisp). The first
+percentage is the median share of the entire parent VACUUM. The last
+column uses separate builds without instrumentation and measures the
+whole VACUUM, paired by sample on fresh data.
+
+| Indexed case | Copy share | Copy µs before → trial | VACUUM CPU change |
+|---|---:|---:|---:|
+| Bulk int4 | 6.4% | 1,349 → 1,398 | −5.16% |
+| Bulk int8 | 6.1% | 1,396 → 1,378 | −0.17% |
+| Shuffled int4 | 10.1% | 884 → 588 | +0.78% |
+| Shuffled int8 | 10.8% | 962 → 647 | +0.84% |
+
+Alternating the store constructor on one trial server per group at six
+deletion densities gave 43/72 VACUUM wins and −2.79% median CPU.
+Shuffled int4 and int8 improved 6.18% and 4.24% there. Even the
+unindexed varchar control moved +10.91%, with GC in four of twelve
+samples versus three.
+Combined DELETE and VACUUM CPU changed −1.26%.
+
+Across all four groups of the separate-build deletion diagnostic,
+the trial won 52/96 cleanup pairs (−0.73% CPU, −0.28% allocation).
+Only 1/96 met 3× C on each build. All nine cleanup medians missed.
+DELETE passed 65 → 64/96 CPU pairs at 3×. All 192 RSS growth pairs
+met 2× on both builds. Peak / growth in KiB was 274,340 / 114,780 →
+273,544 / 113,568 for Lisp and 144,784 / 130,408 for C.
+
+Discarded the trial. Shuffled int8 needed 30.8% off its parent median
+of 4.338×, well beyond even the entire measured copy share. Indexed
+varchar needed 60.0% off 7.491× and made no plain survivor copies.
+Run `python3 leaf.py`, `python3 aggregate.py vary*.jsonl` and
+`python3 ceiling.py` in the archive. Suite v1 is unchanged.
+
 ### Separating publication CPU from vacuum page work
 
 At `a62fc085b5d`, a prototype moved the post-compaction freeze
