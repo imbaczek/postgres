@@ -39,11 +39,12 @@ Ordinary replay must copy the entire payload for writable consumers. Here
 the CAR of each output item is read-only. The store owns these readers
 and their borrowed keys until partition close. Lookups also need source
 presence and detached mutable values for expression evaluation.
-On packed integer runs, keys and lookup rows expire on this reader's
+On packed runs and scalar RANGE entries, keys and lookup rows expire on this reader's
 next pull. Only output rows may escape or be modified."
   (let* ((spool (query-replay-store-spool store))
          (sealed-p (query-row-spool-sealed-p spool))
-         (index 0))
+         (index 0)
+         (scalar-item nil))
     (unless (and sealed-p (query-replay-store-memory-rows store) (zerop (query-replay-store-first-index store)) (replay-presence-pair-p store))
       (return-from make-window-partition-reader
         (make-query-replay-reader store :bookmark-p bookmark-p
@@ -64,6 +65,11 @@ next pull. Only output rows may escape or be modified."
                    (let* ((entry (aref rows index))
                           (item (car entry)))
                      (incf index)
+                     ;; Only ordered terminal RANGE entries omit the one-column
+                     ;; key vector. Mutable storage is private to this reader.
+                     (unless (vectorp (car item))
+                       (setf item (expand-window-scalar-key item (unless (eq mode :output) scalar-item))
+                             scalar-item item))
                      (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry))))
                             (:lookup (values (window-lookup-item item) t nil nil (cdr entry)))
                             (:keys (values item t))))))))))
@@ -359,7 +365,7 @@ relative lookups can slide the store and reuse its readers."
   (labels ((row (item) (if (consp item) (car item) (query-sort-item-row item)))
            (take-partition ()
              (let* ((items (car cursor))
-                    (key (subseq (car (row (first items))) 0 key-count))
+                    (key (if (zerop key-count) #() (subseq (car (row (first items))) 0 key-count)))
                     (count (1+ (loop for item in (rest items)
                                      while (or (zerop key-count)
                                                (window-key-prefix-equal-p key (car (row item)) key-count))
@@ -1143,18 +1149,26 @@ so the ordinary compact window sort and peer comparisons can use them."
                            (unwind-protect (close-sql-iterator reader)
                              (close-sql-iterator input)))))))
 
-(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index borrow-p)
+(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index borrow-p scalar-range-p)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
          (keys (mapcar #'car order))
          (private-p (getf stage :private-input-p))
+         ;; A terminal RANGE reader only borrows its key until the next pull.
+         (scalar-key (and scalar-range-p sorted-index private-p (null (getf stage :partition))
+                          (window-stage-needs-sort-p stage t) (null (getf stage :presorted-prefix))
+                          (= (length keys) 1) (eq (caar keys) :col)
+                          (member (expr-type (car keys)) '(:int2 :int4 :int8))
+                          (car keys)))
          (decorated (make-mapping-sql-iterator
                      input
                      (lambda (row)
                        (let ((padded (if private-p row
                                          (make-array (getf stage :width) :initial-element +null+))))
                          (unless private-p (replace padded row))
-                         (values (cons (if keys (map 'vector (lambda (key) (eval-expr key row)) keys) #()) padded) t
+                         (values (cons (cond (scalar-key (eval-expr scalar-key row))
+                                             (keys (map 'vector (lambda (key) (eval-expr key row)) keys))
+                                             (t #())) padded) t
                                  (if private-p *query-row-origins*
                                      (window-pad-origins *query-row-origins* (length padded)))))))))
     (if (and keys (window-stage-needs-sort-p stage t))
@@ -1413,7 +1427,9 @@ directly. The ordinary group iterator also needs padded rows for replay."
 (defun make-buffered-window-stage (input stage aggregates &optional terminal-project)
   "Route resident sorts to partition readers unless datum origins need replay."
   (let* ((index (unless *datum-origin-capture* (cons nil 0)))
-         (source (make-window-stage-source input stage nil index)))
+         (source (make-window-stage-source input stage nil index nil
+                                           (and terminal-project aggregates
+                                                (eq (first (getf stage :frame)) :range-offset)))))
     (make-window-buffered-frame-iterator source stage aggregates index terminal-project)))
 
 (defun terminal-window-input (input stage &optional final-order)

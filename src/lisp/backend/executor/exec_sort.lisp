@@ -1141,6 +1141,14 @@ that would need another pass must first write the remaining rows."
   "True when every key can be read from the projected vector alone."
   (every (lambda (entry) (eq (caar entry) :sort-output)) order))
 
+(defun expand-window-scalar-key (item scratch)
+  "Present a scalar RANGE key as an ordinary window item until the next pull.
+Only the ordered collector and read-only partition readers can reuse storage."
+  (let ((pair (or scratch (cons (vector nil) nil))))
+    (setf (svref (car pair) 0) (car item)
+          (cdr pair) (cdr item))
+    pair))
+
 (defun collect-ordered-window-rows (input order memory-limit consume)
   "Recognize a complete ordered window run before building sort records.
 Keep replay entries with their source presence. As in OFFER-INTEGER-SORT-ITEM,
@@ -1150,19 +1158,27 @@ avoid raising ordering errors ahead of later input expressions.
 On fallback, transfer the prefix in arrival order without reevaluating it."
   (let ((entries nil)
         (budget (floor memory-limit 8))
+        (scalar-row nil)
         (item (make-query-sort-item-with-metadata 0 nil nil nil nil)))
     (flet ((offer (row)
-             (setf (query-sort-item-row item) row
-                   (query-sort-item-with-metadata-presence item) *query-row-presence*)
-             (when (or (minusp (decf budget (projected-sort-item-charge item)))
-                       (not (every (lambda (k) (or (integerp k) (eq k +null+))) (car row)))
-                       (and entries (row-less-p row (caar entries) order)))
-               (loop for (saved . presence) in (nreverse entries)
-                     do (check-for-interrupts)
-                        (let ((*query-row-presence* presence))
-                          (funcall consume saved)))
-               (funcall consume row)
-               (return-from offer :stop))
+             (let* ((key (car row))
+                    (scalar-p (not (vectorp key))))
+               ;; Charge the ordinary layout so fallback retains its headroom.
+               (when scalar-p
+                 (setf scalar-row (expand-window-scalar-key row scalar-row)))
+               (setf (query-sort-item-row item) (if scalar-p scalar-row row)
+                     (query-sort-item-with-metadata-presence item) *query-row-presence*)
+               (when (or (minusp (decf budget (projected-sort-item-charge item)))
+                         (if scalar-p
+                             (and entries (minusp (order-key-compare key (caaar entries) (cdar order))))
+                             (or (not (every (lambda (k) (or (integerp k) (eq k +null+))) key))
+                                 (and entries (row-less-p row (caar entries) order)))))
+                 (loop for (saved . presence) in (nreverse entries)
+                       do (check-for-interrupts)
+                          (let ((*query-row-presence* presence))
+                            (funcall consume saved)))
+                 (funcall consume row)
+                 (return-from offer :stop)))
              (push (cons row *query-row-presence*) entries)
              nil))
       (unless (eq :stop (map-sql-iterator input #'offer))
@@ -1293,6 +1309,9 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                       (and *datum-origin-capture* (datum-origins-for-spill *query-row-origins*))
                       *query-row-presence*))))
              (consume (row)
+               ;; Materialize a scalar window key before ordinary sorting or spill.
+               (when (and window-p (not (vectorp (car row))))
+                 (setf (car row) (vector (car row))))
                (if top-n
                    (progn
                      (offer-select-top-n-row top-n row scratch)

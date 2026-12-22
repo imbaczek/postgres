@@ -1884,6 +1884,49 @@
     (rove:ok (null (terminal-window-result-indices node t)))
     (rove:ok (eq input (terminal-window-input input stage order)))))
 
+(cl-spec:defproperty scalar-range-partition-readers
+    ((size (range integer 8 34)))
+  (:about make-window-stage-source)
+  (:trials (:normal 12))
+  (loop for inverted in '(nil t)
+        always
+        (let* ((*backend* nil)
+               (*datum-origin-capture* nil)
+               (*query-work-memory-bytes* 4194304)
+               (ordinal 0)
+               (input (make-sql-iterator
+                       (lambda ()
+                         (when (< ordinal size)
+                           (let ((i (if inverted (- size 1 ordinal) ordinal)))
+                             (incf ordinal)
+                             (values (vector i (if (zerop i) +null+ i)) t nil nil (vector i)))))))
+               (stage '(:private-input-p t :order (((:col 2 :type :int8) . :asc-nulls-first))))
+               (cursor (cons nil 0))
+               (source (make-window-stage-source input stage nil cursor nil t))
+               (next (make-window-partition-store-reader source 0 :sorted-index cursor)))
+          (unwind-protect
+               (let ((store (funcall next)))
+                 (unwind-protect
+                      (let* ((a (make-window-partition-reader store))
+                             (b (make-window-partition-reader store :mode :lookup))
+                             (first (sql-iterator-next a)))
+                        (and (= ordinal size)
+                             (or inverted (eq +null+ (caar (svref (query-replay-store-memory-rows store) 0))))
+                             (loop for i below size
+                                   always (multiple-value-bind (item present origins toast presence)
+                                              (sql-iterator-next b)
+                                            (declare (ignore origins toast))
+                                            (and present (equalp presence (vector i))
+                                                 (equalp (car item) (vector (if (zerop i) +null+ i)))
+                                                 (= (svref (cdr item) 0) i))))
+                             (eq +null+ (svref (car first) 0))
+                             (equalp #(1) (car (sql-iterator-next a)))))
+                   (close-query-replay-store store)))
+            (close-sql-iterator source)))))
+
+(rove:deftest scalar-range-ordered-and-fallback
+    (unit-check-property 'scalar-range-partition-readers))
+
 (rove:deftest terminal-range-restores-column-slots
     (let* ((column '(:col 1 :type :int4))
            (slot (list :col 2 :type :int4 :window-input-expression column))

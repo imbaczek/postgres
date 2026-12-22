@@ -1204,6 +1204,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced sustained allocation by 7.91% and GC CPU from 27.96 to
   23.12 ms. All 45 fresh pairs met 2× CPU and RSS growth. Keep the
   low-memory cases in the checks as three paired samples still missed 3×.
+  [Scalar RANGE keys](BENCHMARKING-joins.md#scalar-keys-for-ordered-range-windows)
+  reduced sustained allocation by 14.59% and CPU by 4.55% in 12/12
+  wins. Fresh GC moved to int4 AVG, leaving 42/45 CPU pairs at 3×.
 - [x] Profile the independent ordered numeric divisions from the same
   comparison. [Typed arithmetic](BENCHMARKING-joins.md#typed-arithmetic-in-ordered-projections)
   reduced median paired CPU by 16.92%. All four CPU medians met 3×,

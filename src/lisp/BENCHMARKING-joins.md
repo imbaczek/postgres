@@ -610,6 +610,50 @@ scaled case met 3× at the median in either arm. Large inputs reached
 3.392× and 3.494×. The holdouts remain open. See supplemental archive
 `pg-window-entries.iGnKgV`. Suite v1 is unchanged.
 
+## Scalar keys for ordered RANGE windows
+
+On `cf8b49199a9`, window row decoration and ordered collection together
+accounted for 2,991 of 7,291 allocation samples across the 15 moving
+RANGE queries. For a terminal aggregate with a single integer ordering
+column and no partition key, keep that value directly with the private
+input row. Each [reader](backend/executor/exec_cursor_window.lisp) can
+present it in a reusable one-element vector. As in PostgreSQL's
+[WindowAgg](../backend/executor/nodeWindowAgg.c), frame boundaries
+advance independently. The [collector](backend/executor/exec_sort.lisp)
+still charges the ordinary representation. An inversion or budget
+overflow restores key vectors before sorting or spilling.
+
+Use the [moving average sequence](#decimal-division-in-moving-averages)
+in `../pg-ha-artifacts/pg-range-alloc.PP6A6F`. Alternate the parent and
+candidate functions around C six times per query, three executions per
+observation. Compare all 1,000 rows. Changes include GC.
+
+| Memory and CPU | CPU wins | Paired CPU | Allocation | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|
+| 4 MiB, CPU 10 | 55/90 | −3.43% | −11.79% | 90 → 90 | 85 → 89 |
+| 64 KiB, CPU 14 | 48/90 | −0.94% | +0.04% | 87 → 88 | 70 → 70 |
+
+All 30 CPU medians met 3× on both builds. At 4 MiB all 90 batches
+allocated less. In 12 alternating pairs of ten complete sequences
+on CPU 8, CPU fell in every pair (median −4.55%). Allocation fell
+14.59% and total GC CPU fell from 25.095 to 21.879 ms. Both arms
+passed 12/12 at 2×.
+
+Three fresh server pairs per build ran the queries in reverse order.
+Median allocation per sequence fell from 11.60 to 10.13 MB, but GC
+CPU rose from 4.708 to 8.495 ms. One bigint AVG miss became three
+int4 AVG misses (3.218× median), leaving 42/45 within 3× and 39/45
+within 2×. Median summed fresh CPU rose from 45.34 to 48.23 ms for
+Lisp and 82.32 to 87.27 ms for C. The sustained gain did not carry
+over to fresh runs. All 45 growth pairs met 2×. Maximum peak / growth in KiB
+was 161,024 / 1,360 → 161,824 / 1,772 for Lisp and 17,732 / 3,400 →
+17,660 / 3,216 for C. The nine 5,000-row extrema cases retained 27/27
+CPU pairs at 3× and 27/27 growth pairs at 2×, though their median
+CPU ratio rose from 1.495× to 1.616×. All 72 integer ordering,
+NULL and fallback comparisons matched C across both memory settings.
+Run `final-report.py`, `final-long.py` and `control-report.py` with
+Python 3 in the archive. Suite v1 is unchanged.
+
 ## Already ordered window inputs
 
 On `4ca4466dbf4`, sort records accounted for 1,087 of 5,631 allocation
