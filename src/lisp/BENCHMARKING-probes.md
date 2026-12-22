@@ -54,6 +54,39 @@ results for 1,680 reads per engine across five cycles of DROP INDEX,
 UPDATE, CREATE INDEX, TRUNCATE and reload of table data by another
 session. These supplemental comparisons leave Suite v1 unchanged.
 
+### Frozen P08 jobs after descriptor reuse
+
+Compare `a7f64d7ab6b` and `7796f48c4b5` on all 22 P08 jobs. This
+supplemental run used four concurrent shards on CPUs 6, 10, 12 and 16.
+Run both builds on the same core per job, alternate which goes first
+and start C afresh for each. Verify the v1 manifest and all Python
+file hashes. Leave the serial Suite v1 scoreboard unchanged.
+
+Both builds passed all 123 pairs at 3× CPU and 2× RSS growth. CPU
+medians within 2× rose from 36 to 39 of 41, complete phases from
+32 to 38, and pairs from 105 to 116. Only UUID pipeline hits and
+misses remained above 2× at 2.463× and 2.349× median. Peak / growth
+in KiB was 208,540 / 48,552 → 208,852 / 48,900 for Lisp and
+50,660 / 36,072 → 50,868 / 36,220 for C.
+
+The change in pass counts overstates the Lisp improvement. Pairing
+by job, outcome and sample, Lisp CPU rose 2.16% in the median and
+C CPU rose 3.18%. All 30 pipelined comparisons together improved
+from 13 to 23 pairs within 2× while Lisp CPU fell only 0.63% and C
+CPU rose 11.28%. The 30 simple-query samples showed 4.86% higher
+Lisp CPU. A separate control alternated the two Lisp builds in ABBA
+order three times per type and outcome on five disjoint cores. The
+increase did not reproduce. Lisp CPU fell 2.61% with 42/60 wins,
+elapsed fell 0.74% and median allocation was unchanged. Varchar
+won 6/12 with CPU up 0.85%. Peak / growth was 196,796 / 37,328
+before and 197,376 / 37,272 KiB after.
+
+Run `python3 -B check.py` and `python3 -B serial-report.py` in
+`../pg-ha-artifacts/pg-bind-check.1PZPP0`. Both builds passed their
+own portal snapshot checks. The archived portal test expected a
+streaming fallback on multiple physical versions, superseded by
+`4889f555ac9`. It failed on both builds before the measurements.
+
 ## P08 transaction cleanup without an assigned XID
 
 At `ec8f37089ac` use the [four-client placement](#p08-scheduling-across-identical-servers)
