@@ -1145,11 +1145,11 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                     (if cost (values rows startup (+ total cost)) rows)))
                  (:window
                   (let* ((stage (second node))
-                         ;; Reused order leaves the original projected slots intact.
-                         (source (loop for child = node then (third child)
-                                       while (and (eq (first child) :window)
-                                                  (getf (second child) :presorted))
-                                       finally (return (third child))))
+                         ;; Each WindowAgg preserves the underlying columns and shared
+                         ;; key slots, even when it needs another blocking sort.
+                         (source (loop for child = (third node) then (third child)
+                                       while (eq (first child) :window)
+                                       finally (return child)))
                          (table (when total
                                   (explain-sort-input-table
                                    source (getf (query-plan-prepared plan) :relations)))))

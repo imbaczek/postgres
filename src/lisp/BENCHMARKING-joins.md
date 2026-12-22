@@ -1098,6 +1098,53 @@ Archive `../pg-ha-artifacts/pg-window-order.EwHCtJ` includes
 precede extraction of the shared sort predicate. The final source
 passed 362 C differential cases. These probes are outside Suite v1.
 
+## P06 costs across stacked window sorts
+
+The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) used to
+lose the table and projected key expressions at the first incompatible
+window ordering. Follow the shared inputs through every adjacent
+WindowAgg. Each stage still starts with its immediate child's estimates
+and charges its own sort when needed. This mirrors the shared projection
+in [create_one_window_path](../backend/optimizer/plan/planner.c#L4946).
+Execution and path selection are unchanged.
+
+Local archive `../pg-ha-artifacts/pg-window-costs.0KPZL3` compares
+`82218afec5c` and the revised estimator on the same analyzed 1,000-row
+fixture. The original 26 window-key cases all have costs on both
+builds, including the previously repaired shared ordering. Both builds
+match C on 26 totals and 24 startup costs. The native ROWS prefix emits
+immediately, giving 69.08 versus C's 69.11 with lookahead. For repeated
+partition and order keys, native startup estimates count shared
+columns once when sizing peer groups.
+All 100 rows in each partition are peers for `PARTITION BY k ORDER BY k`.
+C estimates ten peers by estimating distinct order keys again within
+each partition. Four separate checks of overlapping keys matched C on
+total cost and differed on startup on both builds.
+
+Ten further stacks previously lacked both costs. Now all ten have
+estimates. Nine totals and two startup costs match C to printed
+precision. For example, opposite orderings of `k+1` give 138.91 startup
+and 157.16 total on both engines. Startup depends on which window runs
+last, its peer count and ROWS lookahead. For opposite orders within
+the same partition, C uses an incremental sort on the presorted
+partition key (see `plans.txt` in the archive). Lisp prices its
+full sort at 134.68 startup and 154.66 total versus 70.25 and 148.25.
+Sort I/O still approximates width from the heap.
+
+On CPU 10 alternate the estimators in both orders for eight pairs of
+16 requests per case. The 24 newly priced EXPLAIN JSON pairs cost
+4.05% more median CPU and 4.06% more allocation. On 72 computed-key
+and 16 plain controls, EXPLAIN CPU changed +1.28% and −0.69%.
+Corresponding LIMIT 1 CPU changed +0.87% and +3.48% with allocation
+within 0.01%. No execution speedup is claimed.
+
+On CPU 6 both builds passed all 24 P06 CPU pairs at 3× and all 24 RSS
+growth pairs at 2×. CPU pairs at 2× fell from 24 to 23, with one range
+residual at 2.342×. Peak / growth in KiB was 165,964 / 5,928 →
+165,848 / 5,892 for Lisp and 28,620 / 13,896 → 28,672 / 13,908 for C.
+Run `cost-report.py`, `paired.py` and `p06summary.py parent candidate`
+in the archive. These checks are separate from Suite v1.
+
 ## P02 and P06 computed window keys
 
 The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) prices

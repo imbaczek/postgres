@@ -674,6 +674,8 @@ def check_window_costs(peers):
         "sum(v) OVER (ORDER BY win_add(1))",
         "sum(v) OVER (ORDER BY win_add(k))",
         "sum(v) OVER (ORDER BY k+1), max(v) OVER (ORDER BY k+1)",
+        "sum(v) OVER (ORDER BY k+1), max(v) OVER (ORDER BY k+1 DESC)",
+        "sum(v) OVER (ORDER BY v), max(v) OVER (ORDER BY v DESC), count(*) OVER ()",
         "count(*) OVER (ORDER BY k)",
         "last_value(v) OVER ()",
         "first_value(v) OVER (ORDER BY k), lag(v) OVER (ORDER BY k)",
@@ -720,6 +722,18 @@ def check_window_costs(peers):
     reference, native = [costs(peer, stacked) for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
     assert native[0] == costs(peers[1], "sum(v) OVER (ORDER BY k+1)")[0], native
+    # A new blocking sort consumes the whole lower stage. PostgreSQL may
+    # schedule the stages in reverse, so check native first-peer demand
+    # separately. The two sorts have identical CPU costs on this fixture.
+    for lower, upper, extra_target in (("k", "v", 0), ("v", "k", 0), ("k+1", "v+1", 1000 * 0.0025)):
+        expression = f"sum(v) OVER (ORDER BY {lower}), max(v) OVER (ORDER BY {upper})"
+        reference, native = [costs(peer, expression) for peer in peers]
+        assert abs(reference[1] - native[1]) <= 0.02, (expression, reference, native)
+        alone = costs(peers[1], f"max(v) OVER (ORDER BY {upper})")
+        # Computed keys are projected together below the stack and their
+        # target costs are charged again after startup at each level.
+        assert abs((native[1] - native[0]) - (alone[1] - alone[0]) - extra_target) <= 0.02, (
+            expression, native, alone)
     # Native distribution functions read the partition before emitting a row.
     # C estimates startup from the normalized ROWS frame alone.
     reference, native = [costs(peer, "cume_dist() OVER (PARTITION BY k ORDER BY v)") for peer in peers]

@@ -1263,8 +1263,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   15/16 medians and 40 to 43/48 pairs. GC moved to 64 KiB LAG,
   which missed all three pairs at 3.544× median despite winning
   seven of eight alternating CPU comparisons.
-  Window costs still need correlated offsets, joint NULL densities,
-  incompatible stacked sorts, computed key widths, remaining casts, subplans,
+  [Stacked sort estimates](BENCHMARKING-joins.md#p06-costs-across-stacked-window-sorts)
+  now cover all ten previously unpriced cases. Nine totals match C.
+  The shared partition prefix still uses a full sort where C can use
+  an incremental sort. Window costs still need correlated offsets,
+  joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
