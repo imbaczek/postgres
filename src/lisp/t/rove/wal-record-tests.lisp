@@ -2,6 +2,14 @@
 
 (in-package #:pg)
 
+(rove:deftest wal-record-length-boundaries
+    (let ((last (1- +wal-segment-size+)))
+      (rove:ok (= last (wal-record-start-after last 1)))
+      (rove:ok (= +wal-segment-size+ (wal-record-start-after last 2)))
+      (rove:ok (= +wal-segment-size+ (wal-record-start-after last +wal-segment-size+)))
+      (dolist (invalid (list nil 0 -1 3/2 (1+ +wal-segment-size+)))
+        (rove:ok (rove:signals (wal-record-start-after last invalid) 'error)))))
+
 (rove:deftest durable-control-reuse-tracks-in-place-changes
     (call-with-queued-clog-test
      (lambda ()

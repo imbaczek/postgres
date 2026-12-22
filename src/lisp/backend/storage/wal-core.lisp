@@ -1536,7 +1536,7 @@ short check alone cannot do so."
 (defun wal-record-start-after (cursor length)
   "Plan native rotation without changing insertion state."
   (unless (and (typep cursor '(unsigned-byte 64))
-               (typep length (list 'integer 1 +wal-segment-size+)))
+               (integerp length) (<= 1 length +wal-segment-size+))
     (error "invalid native WAL record position or length"))
   (multiple-value-bind (segment offset) (wal-segment-and-offset cursor)
     (if (> (+ offset length) +wal-segment-size+)

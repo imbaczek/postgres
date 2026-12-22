@@ -2501,6 +2501,64 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 allocation during WAL admission
+
+The [temporary quota](backend/executor/exec_spill.lisp) used to create
+two tables even when a transaction's entire WAL spool stayed in memory.
+Allocate them before opening the first file. Fileless pressure accounting
+and stream lookup can inspect the empty state directly. Keep separate
+identity and pathname comparisons and the existing owner and cleanup
+rules. The [WAL record planner](backend/storage/wal-core.lisp) checks
+integer lengths against the same inclusive segment bounds without
+constructing a type descriptor for each check.
+
+Local archive `../pg-ha-artifacts/pg-mixed-lifetime.DN5NDa` compares
+`39e2a5b5601` with these changes. On CPU 9, sample allocations on the
+backend thread for four sets of 768 transactions per policy, excluding
+setup. SB-SPROF samples allocation regions. These counts do not measure
+object counts or precise byte totals.
+
+| Policy | Total samples | Hash table allocator | WAL record position check |
+|---|---:|---:|---:|
+| Default | 1,494 → 1,434 | 68 → 4 | 35 → 0 |
+| Async | 1,743 → 1,734 | 55 → 10 | 35 → 0 |
+
+Alternate eager private quota construction and the old record check
+against the new functions in both orders. These runs precede the
+read-only stream lookup change. Include the final drain and verify
+all 2,048 rows. Each length covers eight pairs per wire mode and policy.
+
+| Transactions | Core | CPU wins | Median CPU | Allocation wins | Median allocation |
+|---|---:|---:|---:|---:|---:|
+| 192 | 9 | 26/48 | −1.59% | 35/48 | −3.47% |
+| 768 | 8 | 26/48 | −2.45% | 37/48 | −3.91% |
+
+Fresh C comparisons ran three pairs per mode and policy on each of
+CPUs 6 and 11. All 12 Lisp allocation medians fell (2.85–4.64%).
+No measured transaction batch incurred GC. CPU medians within 3×
+rose from 10 to 12/12. Default CPU pairs rose from 15 to 17/18,
+async from 14 to 15/18. All 36 RSS growth pairs met 2× on both builds.
+Maximum peak / growth in KiB was 160,672 / 472 → 160,576 / 472 for
+Lisp and 19,692 / 5,180 for C on both builds. These ratios moved with
+server load. Absolute median Lisp CPU rose in nine cells, including
+39.24% on async serial on CPU 11 where C also rose 35.44%.
+
+Compilation on other cores overlapped the initial paired runs.
+Async serial CPU rose 7.87% at 192 and 5.75% at 768 transactions.
+With compilation finished, repeat serial on the final build on CPU 8
+for 12 alternating pairs per policy at 768 transactions. Default and
+async CPU changed −0.45% and +0.16%. Allocation fell 4.32% and 4.10%
+with 22 wins in 24 pairs. Treat this as an allocation improvement.
+
+The separate serial and bulk UPDATE controls on CPU 9 passed 6/6 at
+3× CPU and 2× growth. Maximum peak / growth in KiB was 160,432 / 412
+for Lisp and 19,600 / 5,152 for C. Each build passed 30 default
+recovery checks including standalone COMMIT. The final build also
+recovered all three complete tails after WAL sync before control
+replacement. Run `summary.py`, `fresh.py`, `absolute.py` and
+`serial-summary.py` with Python 3 in the archive. Run `python3 ../hot.py`
+from each trace directory for allocation samples. Suite v1 is unchanged.
+
 ## P01 short transaction setup
 
 Archive `pg-mixed-settlement.mI4n6K` compares `e502ceceff4` with

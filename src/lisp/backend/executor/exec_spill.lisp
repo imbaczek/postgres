@@ -45,8 +45,20 @@
   limit
   (used-bytes 0)
   private-owner
-  (file-sizes (make-hash-table :test #'equal))
-  (stream-paths (make-hash-table :test #'eq)))
+  file-size-map
+  stream-path-map)
+
+(defun query-temp-quota-file-sizes (quota)
+  "Keep fileless spools free of tracking tables. Publish one map per shared quota."
+  (or (query-temp-quota-file-size-map quota)
+      (let ((new (make-hash-table :test #'equal)))
+        (or (sb-ext:compare-and-swap (query-temp-quota-file-size-map quota) nil new) new))))
+
+(defun query-temp-quota-stream-paths (quota)
+  "Track stream identity separately from pathname equality."
+  (or (query-temp-quota-stream-path-map quota)
+      (let ((new (make-hash-table :test #'eq)))
+        (or (sb-ext:compare-and-swap (query-temp-quota-stream-path-map quota) nil new) new))))
 
 (defun effective-query-temp-file-limit (backend)
   "Use the backend override in KiB, falling back to the server byte limit."
@@ -214,8 +226,9 @@ quota charges until cleanup discharges them. Fileless owners need no path set."
         (when (query-temp-cleanup-owner-directory owner) (incf directories))
         (let ((quota (query-temp-cleanup-owner-quota owner)))
           (incf bytes (query-temp-quota-used-bytes quota))
-          (maphash (lambda (path size) (declare (ignore size)) (record-path path))
-                   (query-temp-quota-file-sizes quota)))
+          (when (query-temp-quota-file-size-map quota)
+            (maphash (lambda (path size) (declare (ignore size)) (record-path path))
+                     (query-temp-quota-file-size-map quota))))
         (dolist (entry (query-temp-cleanup-owner-entries owner))
           (incf entries)
           (when (query-temp-entry-open-p entry) (incf streams))
@@ -1049,6 +1062,10 @@ CREATES-P transfers ownership of the new pathname as well as the stream.
 OPENER owns partial acquisition until it returns a stream."
   (declare (dynamic-extent opener))
   (ensure-query-temp-acquisition-ready)
+  ;; Allocate tracking tables before OPENER can create a file or return a stream.
+  (when *query-temp-quota*
+    (query-temp-quota-file-sizes *query-temp-quota*)
+    (query-temp-quota-stream-paths *query-temp-quota*))
   (let ((entry (make-query-temp-stream-entry :pathname pathname))
         (registered-p nil))
     (push entry (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))
@@ -1110,14 +1127,18 @@ OPENER owns partial acquisition until it returns a stream."
          (open path :direction :input :external-format :utf-8
                     :element-type (if bivalent-p :default 'character))))))
 
+(defun query-temp-path-for-stream (stream)
+  "Looking up an unrelated stream must not allocate a quota table."
+  (let ((paths (and *query-temp-quota* (query-temp-quota-stream-path-map *query-temp-quota*))))
+    (when paths (gethash stream paths))))
+
 (defun query-temp-owned-stream-pathname (stream)
   "Find STREAM's path in explicit ownership or the quota lookup."
   (or (when *query-temp-cleanup-owner*
         (let ((entry (find stream (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*)
                            :key #'query-temp-stream-entry-stream :test #'eq)))
           (when entry (query-temp-stream-entry-pathname entry))))
-      (when *query-temp-quota*
-        (gethash stream (query-temp-quota-stream-paths *query-temp-quota*)))))
+      (query-temp-path-for-stream stream)))
 
 (defun finish-query-temp-stream (stream normal-p)
   "Close normally on success, or make guarded abort cleanup on abnormal exit.
@@ -1437,10 +1458,6 @@ Adopt a simple compact address and normalize an adjustable general address."
     (set-dispatch-macro-character #\# #\U
                                   #'read-query-spill-byte-vector readtable)
     readtable))
-
-(defun query-temp-path-for-stream (stream)
-  (and *query-temp-quota*
-       (gethash stream (query-temp-quota-stream-paths *query-temp-quota*))))
 
 (defun query-temp-character-utf8-size (character)
   (let ((code (char-code character)))

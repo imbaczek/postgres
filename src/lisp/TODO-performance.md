@@ -905,7 +905,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Short transaction setup](BENCHMARKING-diagnostics.md#p01-short-transaction-setup)
   reduced CPU in 81/96 same-server pairs. Fresh default runs passed
   17/18 at 3×. Async stayed at 12/18 with higher absolute Lisp CPU in
-  all six medians. Batch and pipeline still need work.
+  all six medians. [Deferring temporary quota tables](BENCHMARKING-diagnostics.md#p01-allocation-during-wal-admission)
+  and simplifying record length checks reduced allocations in all
+  12 fresh medians. CPU passed 17/18 default and 15/18 async pairs
+  with all medians under 3×. Absolute CPU rose in nine cells, and a
+  separate serial comparison was flat. Batch and pipeline still need work.
 - [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)
