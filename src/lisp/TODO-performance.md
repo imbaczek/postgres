@@ -1207,6 +1207,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Scalar RANGE keys](BENCHMARKING-joins.md#scalar-keys-for-ordered-range-windows)
   reduced sustained allocation by 14.59% and CPU by 4.55% in 12/12
   wins. Fresh GC moved to int4 AVG, leaving 42/45 CPU pairs at 3×.
+  [Reusing RANGE boundary positions](BENCHMARKING-joins.md#reusing-range-boundary-positions)
+  reduced sustained allocation 7.76% and GC CPU from 23.75 to
+  18.39 ms. All 45 fresh CPU pairs passed 3×. Two of 90 alternating
+  64 KiB pairs still missed with GC.
 - [x] Profile the independent ordered numeric divisions from the same
   comparison. [Typed arithmetic](BENCHMARKING-joins.md#typed-arithmetic-in-ordered-projections)
   reduced median paired CPU by 16.92%. All four CPU medians met 3×,

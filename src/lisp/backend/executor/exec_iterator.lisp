@@ -419,6 +419,12 @@ value to transfer the complete payload. Metadata remains borrowed."
                             (query-replay-store-capture-presence-p store)))))
       (error "Borrowing replay rows requires a sealed spool without metadata"))))
 
+(defun capture-replay-bookmark (index offset scratch)
+  "Use reader-local storage only when the caller consumes each position before the next capture."
+  (if scratch
+      (progn (setf (car scratch) index (cdr scratch) offset) scratch)
+      (cons index offset)))
+
 (defun make-query-replay-reader (store &key candidate-p rewind-p borrow-memory-p bookmark-p values-only-p
                                          wire-text-slots row-mode copy-resident-row)
   "By default return owned rows. BORROW-MEMORY-P requires a sealed spool.
@@ -438,11 +444,13 @@ matches across replays. :COUNT-MATCH returns an empty vector without copying the
 With REWIND-P, return a second function that rewinds a sealed replay.
 A spilled reader reuses its stream and buffer but discards buffered offsets.
 With BOOKMARK-P, the second value captures or restores positions shared by its readers.
+With BOOKMARK-P :BORROW the position is read-only and expires on this reader's next capture.
 Unsealed stores require an index so bookmarks remain valid after spill."
   ;; Each reader owns its stream. Closing the store closes every live reader.
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
          (block-reader nil) (stream-index nil)
+         (position-cell (when (eq bookmark-p :borrow) (cons nil nil)))
          (scratch (when (and (eq row-mode :read-only) (query-replay-store-fetch-entry store)) (list nil)))
          (direct-p (and (eq row-mode :read-only) (not candidate-p) (not values-only-p)
                         (replay-presence-pair-p store))))
@@ -525,7 +533,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                            (setf index (car bookmark)
                                  offset (unless indexed-p (or (cdr bookmark) first-offset)))
                            (when (and input offset) (file-position input offset)))
-                         (cons index (unless indexed-p offset))))))
+                         (capture-replay-bookmark index (unless indexed-p offset) position-cell)))))
           (rewind-p
            (values reader
                    (lambda ()

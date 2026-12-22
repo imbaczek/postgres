@@ -610,6 +610,41 @@ scaled case met 3× at the median in either arm. Large inputs reached
 3.392× and 3.494×. The holdouts remain open. See supplemental archive
 `pg-window-entries.iGnKgV`. Suite v1 is unchanged.
 
+## Reusing RANGE boundary positions
+
+[PostgreSQL](../backend/executor/nodeWindowAgg.c) advances separate head
+and tail positions within the partition. Each [RANGE seeker](backend/executor/exec_cursor_window.lisp)
+now keeps its current row index and spill offset in one reader-owned
+bookmark. Frame consumers copy the ordinal or reposition their reader
+before the next seek. Other [replay readers](backend/executor/exec_iterator.lisp)
+still return independent bookmarks by default.
+
+Compare `3ffed5f447b` with the change in `../pg-ha-artifacts/pg-range-position.0pU0xI`.
+Use the [same 15 queries](#scalar-keys-for-ordered-range-windows) and six
+alternating pairs per query with C between arms. All 30 CPU medians
+remained within 3×. Paired CPU changes were small and mixed.
+
+| Memory and CPU | Allocation wins | Allocation | Median CPU change | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|
+| 4 MiB, CPU 10 | 82/90 | −5.95% | +0.63% | 89 → 90 | 88 → 90 |
+| 64 KiB, CPU 14 | 81/90 | −3.50% | −0.05% | 89 → 88 | 63 → 63 |
+
+Both candidate 64 KiB misses included GC. At 4 MiB on CPU 8, run ten complete
+sequences per observation. All 12 pairs allocated less (median −7.76%).
+GC CPU fell from 23.746 to 18.394 ms. CPU fell in 9/12 pairs (median
+−2.34%). Both arms passed all 12 at 2×.
+
+On three fresh server pairs per build, reverse the query order. Measured
+GC CPU fell from 8.132 ms to zero. Int4 AVG accounted for both original
+misses. CPU pairs at 3× rose from 43 to 45 of 45 and at 2× from 41 to 44.
+Median summed CPU was 46.37 → 46.73 ms for Lisp and 85.74 → 88.02 ms
+for C. Maximum peak / growth in KiB was 161,844 / 1,796 → 160,672 / 476
+for Lisp and 17,892 / 3,408 → 17,612 / 3,412 for C. All 45 growth
+pairs met 2×. The nine extrema controls retained 27/27 CPU pairs at 3×
+and 27/27 growth pairs at 2×. Run `range-report.py`, `sequence-report.py`,
+`fresh-total.py` and `control-report.py` with Python 3 in the archive.
+These supplemental results leave Suite v1 unchanged.
+
 ## Scalar keys for ordered RANGE windows
 
 On `cf8b49199a9`, window row decoration and ordered collection together

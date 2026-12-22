@@ -1924,6 +1924,47 @@
                    (close-query-replay-store store)))
             (close-sql-iterator source)))))
 
+(cl-spec:defproperty independent-range-boundary-positions
+    ((groups (range integer 3 12)) (peers (range integer 1 5)))
+  (:about make-window-range-bound-seeker)
+  (:trials (:normal 12))
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (*datum-origin-capture* nil))
+    (with-query-temp-files ()
+                           (loop for mode in '(:resident :spill :indexed)
+                                 always
+                                 (let* ((store (make-query-replay-store nil (if (eq mode :resident) 65536 1)
+                                                                        nil t (eq mode :indexed))))
+                                   (unwind-protect
+                                        (progn
+                                          (dotimes (i (* groups peers))
+                                            (append-query-replay-row store (cons (vector (floor i peers)) (vector i)) nil nil))
+                                          (seal-query-replay-store store)
+                                          (let ((head (make-window-range-bound-seeker store nil 0 nil t))
+                                                (tail (make-window-range-bound-seeker store nil 0 nil nil)))
+                                            (multiple-value-bind (reader restore) (make-window-partition-reader store :bookmark-p t)
+                                              (let ((first (funcall restore))
+                                                    (start (funcall head 0))
+                                                    (end (funcall tail 0)))
+                                                (and (eq (eq mode :resident)
+                                                         (null (query-row-spool-pathname (query-replay-store-spool store))))
+                                                     (not (eq start end))
+                                                     (loop for group below groups
+                                                           always (and (eq start (funcall head group))
+                                                                       (eq end (funcall tail group))
+                                                                       (= (car start) (* group peers))
+                                                                       (= (car end) (* (1+ group) peers))
+                                                                       (progn (funcall restore start)
+                                                                              (= (svref (cdr (sql-iterator-next reader)) 0)
+                                                                                 (* group peers)))))
+                                                     (not (eq first (funcall restore)))
+                                                     (progn (funcall restore first)
+                                                            (equalp #(0) (cdr (sql-iterator-next reader)))))))))
+                                     (close-query-replay-store store)))))))
+
+(rove:deftest range-boundary-position-lifetime
+    (unit-check-property 'independent-range-boundary-positions))
+
 (rove:deftest scalar-range-ordered-and-fallback
     (unit-check-property 'scalar-range-partition-readers))
 

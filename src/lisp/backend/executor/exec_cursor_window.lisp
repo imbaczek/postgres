@@ -40,7 +40,8 @@ the CAR of each output item is read-only. The store owns these readers
 and their borrowed keys until partition close. Lookups also need source
 presence and detached mutable values for expression evaluation.
 On packed runs and scalar RANGE entries, keys and lookup rows expire on this reader's
-next pull. Only output rows may escape or be modified."
+next pull. Only output rows may escape or be modified. As with ordinary
+replay, BOOKMARK-P :BORROW permits reusing the last captured position."
   (let* ((spool (query-replay-store-spool store))
          (sealed-p (query-row-spool-sealed-p spool))
          (index 0)
@@ -54,7 +55,8 @@ next pull. Only output rows may escape or be modified."
                                                         ((eq mode :lookup) :copy-slots))
                                         :values-only-p (eq mode :keys)
                                         :borrow-memory-p (and sealed-p (eq mode :keys)))))
-    (let ((reader
+    (let ((position-cell (when (eq bookmark-p :borrow) (cons nil nil)))
+          (reader
             (make-sql-iterator
              (lambda ()
                (when (query-replay-store-closed-p store)
@@ -77,11 +79,13 @@ next pull. Only output rows may escape or be modified."
       (values reader
               (when bookmark-p
                 (lambda (&optional (bookmark nil restore-p))
-                  (if restore-p (setf index (car bookmark)) (cons index nil))))))))
+                  (if restore-p (setf index (car bookmark)) (capture-replay-bookmark index nil position-cell))))))))
 
 (defun make-window-range-bound-seeker (store bound key-slot direction start-p)
-  "Advance a frame boundary in sorted order, returning a replay bookmark."
-  (multiple-value-bind (reader position) (make-window-partition-reader store :bookmark-p t)
+  "Advance one RANGE boundary. Its bookmark expires on the next seek.
+Callers use the ordinal or restore another reader before advancing this
+boundary again. Head and tail have independent readers."
+  (multiple-value-bind (reader position) (make-window-partition-reader store :bookmark-p :borrow)
     (let ((bookmark nil) (key nil) (present nil))
       (labels ((advance ()
                  (setf bookmark (funcall position))
