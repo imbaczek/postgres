@@ -36,6 +36,70 @@ Archive `../pg-ha-artifacts/pg-join-probes.fRu5mB` holds the profiles,
 original fixture source, trial functions and raw timings. These
 same-server comparisons have no C denominator. Suite v1 is unchanged.
 
+## Scattered index and heap probes under a read lease
+
+PostgreSQL [rescans the inner plan](../backend/executor/nodeNestloop.c#L142)
+and separates [tree descent](../backend/access/nbtree/nbtsearch.c) from
+[heap fetching](../backend/access/heap/heapam_indexscan.c). Reuse the
+existing multilevel pin directory when shallow probes switch leaves
+before the predictor settles. After two consecutive heap block changes,
+one reader can claim another 32 slots under the same lease and shared
+borrow limit. Each hit takes an independent consumer borrow. Every TID
+still undergoes visibility checks. Clustered probes retain the private
+image path. Unconditional shallow pinning won only 36/80 CPU comparisons
+and a singleton cursor shortcut saved just 1.04% across six probe cases.
+Discarded both.
+
+Compared with `b3d614b9619` on the existing 72 supplemental joins.
+Within each fixture server, swapped both functions in four old/new/new/old
+blocks of 24 checked queries per sample. Counted acquisitions separately
+on one execution per case. The 29 cases with heap hits cut acquisitions
+from 11,523 to 5,820 and won 143/232 CPU pairs (median −3.36%, wall
+−2.85%, allocation +0.98%). The other 43 won 173/344 (−0.09% CPU).
+
+| Case | Acquisitions before → after | CPU wins | Paired CPU change |
+|---|---:|---:|---:|
+| jbase/bigint_scatter | 1,435 → 55 | 8/8 | −22.79% |
+| jbase/varchar_scatter | 1,217 → 1,033 | 8/8 | −9.03% |
+| twarm/varchar_unique | 891 → 60 | 7/8 | −8.93% |
+| twarm/varchar_start | 173 → 59 | 3/8 | +12.30% |
+| twarm/varchar_middle | 173 → 59 | 3/8 | +5.73% |
+| wide/varchar_variable | 323 → 250 | 2/8 | +5.76% |
+
+Fresh builds ran three samples in each engine order with identical SQL
+and unchanged plans. Four shards overlapped other checks on separate
+cores. CPU medians stayed 72/72 at 3× and rose from 31 to 40 at 2×.
+Pairs fell from 424 to 419/432 at 3× and rose from 194 to 217 at 2×.
+Median paired CPU changed −2.45%, wall −2.78% and separately measured
+allocation +0.02%. Bigint scatter went from 2.242× to 1.573× C.
+Varchar middle and variable also cost more CPU in fresh builds (+15.04%
+and +3.18%). Varchar start reversed direction (−11.79%).
+
+Cases with pin hits fell from 174 to 168/174 at 3×. Three misses were
+twarm/varchar_wide in C-first order (3.12–5.28×). Lisp used 1.34–2.27 ms
+there and 0.93–0.98 ms in reverse order. Same-server CPU fell 9.09%
+with 5/8 wins. The remaining misses were varchar_unique, uuid_shuffle
+and wide/varchar_alpha. Controls went from 250 to 251/258. Keep these
+varchar cases in follow-up comparisons. All 432 growth pairs met 2×
+in both builds. Maximum timed peak and growth in KiB changed from
+29,608/15,348 to 29,404/15,028 for C and from 175,884/15,864 to
+175,356/15,736 for Lisp.
+
+The frozen P05 join subset passed 15/15 CPU medians and 45/45 pairs
+at 3×, 11/15 and 31/45 at 2×. Parameterized and lateral index joins
+measured 2.372× and 1.573×. All growth pairs passed 2×. Maximum peak
+and growth were 28,144/13,488 KiB for C and 164,568/4,996 for Lisp.
+Suite v1 qualification remains unchanged.
+
+Strict build, 2,634 unit and 1,178 legacy checks, join differential,
+index scan and portal lifecycle passed. Parking passed after resolving
+the workspace symlink and extending the external control client timeout
+from 30 to 180 seconds for reload. Six cases at borrow limits 0, 1, 2,
+8, 64 and 512 left no borrowed pages. Cancellation during fourth heap
+pin admission also released all pins and a fresh reader queried and
+dropped the index. Archive `../pg-ha-artifacts/pg-join-direct.nWeOod`
+includes the trial functions, drivers, timings and test logs.
+
 ## P08 four-client consistency after index builds
 
 Compare `d8646b9cd17` with `83ea6ad5f52`, 42 commits later, using

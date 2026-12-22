@@ -1009,8 +1009,39 @@ pull or close the next scan. Detached and buffered probes retire on close."
            (funcall release)
            (setf idle-p t)))))))
 
+(defun claim-index-heap-rescan-pins (lease)
+  "Extend an active index pin directory once for one heap reader.
+Only the claiming closure may look up heap blocks. Another scan sharing
+the lease can have a different snapshot or command ID. The lease owns
+all handles through detachment or release, even if the reader drops its
+directory after a snapshot change."
+  (let ((pins (btree-read-lease-pins lease)))
+    (when (and pins (= (length pins) +btree-rescan-index-pins+))
+      (setf (btree-read-lease-pins lease)
+            (replace (make-array (+ +btree-rescan-index-pins+ +btree-rescan-leaf-pins+)
+                                 :initial-element nil)
+                     pins)))))
+
+(defun acquire-index-heap-rescan-page (directory handle node block)
+  "Give HANDLE its own borrow so a suspended scan survives lease release.
+A private buffer from a spill or admission failure cannot supply a pin.
+As for index leaves, collisions and rejected slots use ordinary reads."
+  (let* ((slot (+ +btree-rescan-index-pins+ (mod block +btree-rescan-leaf-pins+)))
+         (pin (svref directory slot)))
+    (cond
+      ((null pin)
+       (setf pin (make-btree-rescan-pin) (svref directory slot) pin)
+       (let ((page (buf-acquire-read-page handle node block)))
+         (when (and page (buf-borrow-retainable-p handle) (buf-borrow-page pin page))
+           (setf (btree-rescan-pin-block pin) block))
+         page))
+      ((and (eql block (btree-rescan-pin-block pin))
+            (eq *buf-borrowed-pages* (buf-page-handle-borrow-registry pin)))
+       (buf-borrow-page handle (buf-page-handle-page pin)))
+      (t (buf-acquire-read-page handle node block)))))
+
 (defun make-index-heap-rescan-reader (state node snapshot)
-  "Keep one private heap image across repeated probes of a registered
+  "Reuse a private image or bounded pins across probes of a registered
 primary snapshot. As in heapam_index_heap_fetch, every TID still goes
 through the line pointer and visibility checks. The index lease fixes the
 TID stream. MVCC protects visible heap versions from pruning and excludes
@@ -1019,7 +1050,7 @@ later foreign writes. Own writes and private replacements must read afresh."
                (eq snapshot (statement-protection-snapshot nil))
                (not (recovery-in-progress-p)))
     (return-from make-index-heap-rescan-reader nil))
-  (let ((owner nil) (previous nil) (candidate nil) (cached nil) (image nil)
+  (let ((owner nil) (previous nil) (candidate nil) (cached nil) (image nil) (directory nil)
                     (backend *backend*) (cid (snapshot-curcid snapshot)))
     (lambda (handle block)
       (let* ((scan (select-index-tid-state-scan state))
@@ -1036,15 +1067,20 @@ later foreign writes. Own writes and private replacements must read afresh."
                (not (eql cid (snapshot-curcid snapshot)))
                (not (eq backend *backend*)) (backend-xid backend)
                (transaction-has-relation-replacements-p backend))
-           (setf owner nil cached nil candidate nil previous nil)
+           (setf owner nil cached nil candidate nil previous nil directory nil)
            (buf-acquire-read-page handle node block))
           ((and (eq owner lease) (eql cached block))
            (assert (null (buf-page-handle-page handle)))
            (setf (buf-page-handle-page handle) image))
           (t
            (unless (eq owner lease)
-             (setf owner lease cached nil candidate nil previous nil))
-           (let ((page (buf-acquire-read-page handle node block)))
+             (setf owner lease cached nil candidate nil previous nil directory nil))
+           (when (and (null directory) previous (not (eql previous candidate)) (not (eql candidate block)))
+             ;; Two block changes without a repeat suggest scattered probes.
+             (setf directory (claim-index-heap-rescan-pins lease)))
+           (let ((page (if directory
+                           (acquire-index-heap-rescan-page directory handle node block)
+                           (buf-acquire-read-page handle node block))))
              ;; Three matching misses avoid copying on isolated pairs.
              ;; Publish only a complete image, even on cancellation.
              (when (and page (eql block (shiftf previous candidate block))

@@ -21,6 +21,12 @@ groups passed 121/121 CPU medians and 358/363 pairs at 3×. Keep
 serial mixed transactions, bounded ranges and concurrent builds in
 the controls. The separate post-delete VACUUM gap remains open.
 
+[Scattered equality probes](BENCHMARKING-probes.md#scattered-index-and-heap-probes-under-a-read-lease)
+kept all 72 supplemental join CPU medians within 3× and raised 2×
+medians from 31 to 40. Track the six misses on cases with pin reuse
+and the repeated varchar costs. The frozen P05 subset passed 45/45
+at 3× with parameterized index joins still above stretch at 2.372×.
+
 The [window state qualification](BENCHMARKING.md#suite-v1-after-window-state-reuse)
 at `203c6166e1a` held 167/167 CPU medians and 166/167 complete phases
 at 3×. Two P11 int4 view samples missed, leaving 1,283/1,285 pairs.

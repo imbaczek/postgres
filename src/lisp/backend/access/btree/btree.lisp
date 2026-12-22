@@ -1443,6 +1443,8 @@ Slot one contributes only its downlink because its key may be stale."
 
 (defconstant +btree-rescan-branch-pins+ 4)
 
+(defconstant +btree-rescan-index-pins+ (+ +btree-rescan-leaf-pins+ +btree-rescan-branch-pins+))
+
 (defun btree-note-rescan-leaf (cache block page pinned-p)
   "Predict slots after consecutive misses on one leaf. A lease pin is
 already stable. For short reads copy into private scratch before release."
@@ -1465,7 +1467,7 @@ The lease owns every handle before acquisition, including on cancellation."
   (let* ((node (btree-equal-cursor-relfilenode cursor))
          (pins (or (btree-read-lease-pins lease)
                    (setf (btree-read-lease-pins lease)
-                         (make-array (+ +btree-rescan-leaf-pins+ +btree-rescan-branch-pins+)
+                         (make-array +btree-rescan-index-pins+
                                      :initial-element nil))))
          (slot (if (zerop level)
                    (mod block +btree-rescan-leaf-pins+)
@@ -1564,7 +1566,7 @@ account for private batches, rollback or publication after the writer exits."
         t))))
 
 (defun btree-equal-cursor-load-node (cursor level block)
-  "Use the predicted leaf first, then lease pins on multilevel descents."
+  "Use the predicted leaf first, then lease pins for deep trees or scattered probes."
   (let* ((lease (btree-equal-cursor-lease cursor))
          (rescan (and lease (btree-read-lease-rescan lease)))
          (cache (and (zerop level) rescan))
@@ -1574,7 +1576,12 @@ account for private batches, rollback or publication after the writer exits."
             (btree-visit-cached-branch cursor level block node)))
       ((and cache (eql block (btree-rescan-block cache)))
        (btree-load-equal-leaf cursor (btree-rescan-leaf cache) cache))
-      ((and rescan (> (btree-rescan-level rescan) 1)
+      ((and rescan
+            (or (> (btree-rescan-level rescan) 1)
+                (btree-read-lease-pins lease)
+                ;; A second leaf arrived before the first became the cached prediction.
+                (let ((last (btree-rescan-candidate rescan)))
+                  (and last (not (eql last block)) (not (eql last (btree-rescan-block rescan))))))
             (btree-visit-rescan-page cursor lease level block)))
       (t
        (with-buf-read-page (page node block)

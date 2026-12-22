@@ -494,6 +494,55 @@
               (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease))
                               '(30 . 1))))))))))
 
+(rove:deftest scattered-rescan-pins-survive-only-through-lease-release
+    (call-with-two-leaf-index
+     (lambda (node left right)
+       (let* ((*buf-borrow-limit-pages* 16)
+              (*backend* (make-backend))
+              (*physical-recovery-state* nil)
+              (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+              (registration (make-snapshot-registration))
+              (*statement-snapshot-registrations* (list registration))
+              (heap (1+ node))
+              (high (encode-index-key '(30) '(:int4)))
+              (collision (+ 2 +btree-rescan-leaf-pins+)))
+         (setf (snapshot-registration-snapshot registration) *current-snapshot*
+               (snapshot-registration-active-p registration) t)
+         (smgr-write node 3 (btree-page-build (list (list right 20 1) (list high 30 1)) nil))
+         (smgr-create heap)
+         (dolist (block (list 0 1 2 collision))
+           (let ((page (page-init)))
+             (page-set-u32 page 24 block)
+             (smgr-write heap block page)))
+         (with-buf-page-handle (consumer)
+           (call-with-btree-relation-read-lease
+            node
+            (lambda (lease)
+              ;; Establish a two-level rescan and switch leaves before
+              ;; the second lookup on the first leaf can train prediction.
+              (dotimes (i 2)
+                (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease)) '(10 . 1))))
+              (let* ((cursor (open-btree-equal-rescan node high lease))
+                     (scan (make-select-index-scan :cursor cursor :lease lease :borrowed-lease-p t))
+                     (state (make-select-index-tid-state :scan scan))
+                     (read-page (make-index-heap-rescan-reader state heap *current-snapshot*)))
+                (rove:ok (equal (btree-cursor-next-tid cursor) '(30 . 1)))
+                (rove:ok (= +btree-rescan-index-pins+ (length (btree-read-lease-pins lease))))
+                (dolist (block (list 0 1 2 collision))
+                  (with-buf-page-handle (handle)
+                    (rove:ok (= block (page-u32 (funcall read-page handle block) 24)))))
+                (let* ((pins (btree-read-lease-pins lease))
+                       (pin (svref pins (+ +btree-rescan-index-pins+ 2))))
+                  (rove:ok (null (claim-index-heap-rescan-pins lease)))
+                  (rove:ok (eql 2 (btree-rescan-pin-block pin)))
+                  (let ((page (funcall read-page consumer 2)))
+                    (rove:ok (eq page (buf-page-handle-page pin)))
+                    (rove:ok (eql 2 (gethash page *buf-borrowed-pages*))))))))
+           (let ((page (buf-page-handle-page consumer)))
+             (rove:ok (eql 1 (gethash page *buf-borrowed-pages*)))
+             (rove:ok (= 2 (page-u32 page 24)))))
+         (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))))))
+
 (rove:deftest multilevel-equality-pins-follow-the-lease
     (call-with-two-leaf-index
      (lambda (node left right)
