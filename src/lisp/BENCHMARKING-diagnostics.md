@@ -2,6 +2,67 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 shared visibility readers
+
+Move the [ANALYZE loop](BENCHMARKING-storage.md#analyze-visibility-loop)
+inline declarations to [heap-page-item-visibility](backend/access/heap/heapam.lisp).
+Scalar reductions, fixed-key batches and cursors can now inline the same
+checked XID and infomask loads. Like PostgreSQL's [page_collect_tuples](../backend/access/heap/heapam.c#L595),
+this gives the compiler visibility into the tuple loop. Keep the existing
+snapshot checks, status caches, bounds checks and portable fallbacks.
+The offset is the 15-bit field from [the line pointer](backend/storage/bufpage.lisp#L195).
+Its type alone cannot prove that a page contains the requested bytes.
+The all-visible DELETE shortcut uses a separate reader and is unchanged.
+
+Against `7cf8aaac233`, alternate the order of two warm Lisp servers
+around a C measurement. Each batch runs 16 queries over 8,192 rows.
+Run mixed, isolated, types and scales on CPU 9 and float, sums, prefix
+and wide on CPU 12. Count each query within its own fixture, even when
+two fixtures use the same label. Isolated numeric and varying scales
+repeat the same three queries with 16 and eight samples respectively.
+The first five groups below retain
+the [integer transition comparison](#p02-direct-integer-transitions)
+control set. The supplemental runs leave Suite v1 unchanged.
+
+| Group | CPU wins | Median paired CPU | CPU ≤3× before → after | CPU ≤2× before → after |
+|---|---:|---:|---:|---:|
+| Mixed extrema | 28/32 | −9.55% | 31 → 31 | 6 → 8 |
+| Isolated numeric | 34/48 | −1.24% | 48 → 48 | 13 → 14 |
+| Timed integer | 25/36 | −2.29% | 36 → 36 | 2 → 5 |
+| Varying scales | 19/24 | −2.83% | 23 → 24 | 7 → 7 |
+| Float extrema and sums | 47/48 | −9.49% | 47 → 47 | 22 → 41 |
+| Nullable float sums | 44/48 | −7.41% | 48 → 48 | 3 → 18 |
+| Integer prefix | 44/48 | −5.51% | 48 → 48 | 16 → 24 |
+| Wide columns | 48/48 | −7.47% | 48 → 48 | 15 → 41 |
+| Total | 289/332 | −5.75% | 329 → 330 | 84 → 158 |
+
+All 28 group-specific CPU medians met 3× on both builds, with six → eleven at 2×.
+The two remaining misses recorded about 4 ms of GC each. Median paired
+allocation changed by less than 0.01%. All 332 RSS growth pairs met 2×
+on both builds. Maximum peak / growth in KiB was 163,756 / 4,144 →
+164,416 / 4,460 for Lisp and 19,160 / 4,828 for C.
+
+All six timed plans matched the parent after excluding times. The
+initial build without the offset declaration won 293/332 but failed
+test compilation when SBCL inferred an invalid index in the fallback
+load. Timed bigint extrema rose 9.68% there and fell 4.40% in a
+reverse-order check. On the corrected build this case changed −0.06%.
+Strict compilation, 2,631 unit tests, 1,178 legacy checks, portal
+snapshots, 135 seeded ANALYZE comparisons, crash replay of numeric and
+JSONB values, JSONB index checks and shutdown passed.
+
+Fresh P01–P03, P04 and P05.join controls passed 90/90, 113/114
+and 45/45 CPU pairs at 3×. At 2× they passed 55, 105 and 37 pairs
+respectively. All 83 CPU medians met 3×. The 1% partial expression
+lookup reached 3.267× once without measured GC, with a 1.550× median.
+All 249 RSS growth pairs met 2×. Maximum peak / growth in KiB was
+172,508 / 12,600 for Lisp and 31,588 / 17,092 for C.
+
+Archive `../pg-ha-artifacts/pg-visibility-readers.u0WrCb` keeps the
+initial measurements at the top level. For the corrected build run
+`bash report.sh`, `python3 check.py` and `python3 controlstats.py controls.jsonl`
+in its `checked` directory. The report counts each group separately.
+
 ## P04 partial index builds on variable rows
 
 PostgreSQL checks the predicate before forming index values in

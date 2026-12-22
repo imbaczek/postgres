@@ -159,7 +159,6 @@ statuses can be reused across pages, and the cache lasts for this scan."
     ;; NEXT can skip past the relation by an arbitrary number of rows.
     (declare (type double-float weight)
              #+64-bit (type fixnum row-count tuple-bytes)
-             (inline heap-page-xid-fields page-u16)
              (optimize (speed 3)))
     (dotimes (block nblocks)
       (check-for-interrupts)

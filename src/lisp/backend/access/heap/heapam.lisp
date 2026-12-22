@@ -1430,7 +1430,9 @@ reading tuples from each replacement page."
   "Return visibility, the tuple's infomask and the XID reference used for this check.
 Only reuse a visible insert by another transaction with no deleter.
 Our own inserts require a command ID check even when xmin repeats."
-  (declare (type heap-page-visibility state))
+  (declare (type heap-page-visibility state)
+           (type (unsigned-byte 15) offset)
+           (inline heap-page-xid-fields page-u16))
   (with-slots (committed-xid-cache cached-xmin cached-reference) state
     (multiple-value-bind (raw-xmin raw-xmax)
         (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
