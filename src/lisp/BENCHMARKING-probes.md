@@ -2,6 +2,70 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 four-client consistency after index builds
+
+Compare `d8646b9cd17` with `83ea6ad5f52`, 42 commits later, using
+the [four-client reference](#p08-four-client-reference). Both revisions
+already cache terminal transaction status. Each observation checks
+12,000 prepared responses at depth 32. Use five batches per outcome
+and type in each of two opposite startup and type orders. For each
+type in a block, both builds share one fresh C reference server.
+
+| Key | Hit CPU / C prior → current | Miss CPU / C prior → current | Paired CPU | Pairs ≤3× |
+|---|---:|---:|---:|---:|
+| UUID | 2.343 → 2.243 | 2.474 → 2.518 | −2.15% | 19 → 20 |
+| int8 | 2.595 → 2.643 | 2.704 → 2.593 | +0.58% | 18 → 17 |
+| text | 2.617 → 2.456 | 2.737 → 2.386 | −10.61% | 19 → 20 |
+| int4 | 2.348 → 2.283 | 2.650 → 2.468 | −6.86% | 20 → 20 |
+| varchar(127) | 2.666 → 2.451 | 2.427 → 2.321 | −9.03% | 20 → 20 |
+
+Both builds passed all ten four-core CPU medians at 3×. The current
+build won 73/100 comparisons with median paired CPU down 4.69%, elapsed
+down 2.20% and allocation up 0.01%. CPU pairs at 3× rose from 96 to
+97, with zero and two at 2×. The [earlier run](#p08-terminal-transaction-status-reuse)
+recorded 99/100 for the prior revision. This comparison spans multiple
+changes and cannot identify the effect of an individual commit.
+
+The three current misses were int8 in the second block. Both revisions
+missed the same hit and one of the same absent-key batches. The extra
+miss took 3.057× C with zero measured GC. Between blocks, current
+median miss CPU rose from 175.53 to 189.56 ms while prior CPU fell
+from 185.71 to 180.03 ms and C fell from 70.76 to 62.17 ms.
+
+On one server core the original control passed 50/50 pairs at 3×
+on each build. CPU pairs at 2× rose from 39 to 44. Current int8 lost
+10/10 paired CPU comparisons (+8.91%), so repeat the full control
+once with reversed startup and type order. That follow-up passed
+50/50 at 3× on both builds and 47 → 50 at 2×. Int8 lost 7/10 (+1.15%).
+Across both controls int8 used 2.51% more CPU, int4 used 2.25% less
+and overall CPU fell 0.59%. Four-core P01 mixed held 12/12 CPU pairs
+at 3× and three at 2×. Median CPU / C was 2.100 → 2.051 with paired
+CPU down 1.34% and allocation down 10.59%.
+
+All RSS growth pairs met 2×. Maximum absolute peak and growth above
+ready are independent maxima in KiB, using the largest C backend.
+
+| Run | Peak prior / current / C | Growth prior / current / C |
+|---|---:|---:|
+| Four cores | 197,548 / 197,644 / 48,736 | 36,896 / 37,144 / 34,172 |
+| One core | 196,784 / 197,524 / 49,068 | 36,896 / 37,088 / 34,560 |
+| One core reversed | 197,040 / 196,876 / 49,068 | 36,704 / 36,848 / 34,564 |
+| Mixed | 161,088 / 161,160 / 19,712 | 508 / 508 / 5,140 |
+
+Separate counters across 288,000 prepared reads recorded 49,153
+brief mutex waits. The write mutex accounted for 27,763, XID wraparound
+20,967, WAL 391, relation locks 18 and CLOG 14. In another run,
+sample every hundredth wait starting with the first, up to 16 per
+mutex, type and outcome for text, int8 and UUID. Of 96 write mutex
+samples, 58 came from transaction startup and 38 from prepared scan
+revalidation. All 96 wraparound samples came from statement snapshots.
+These counts measure frequency. The [startup-only probe](#reader-contention-after-dependency-reuse)
+and [wrap gate probe](#p08-session-branch-reuse) previously saved little
+CPU. Keep catalog invalidation, post-registration validation and
+snapshot safety intact. Archive `../pg-ha-artifacts/pg-reader-repeat.D0Aurl`
+contains the drivers, raw rows, traces and independent audits. This
+supplemental comparison leaves Suite v1 unchanged.
+
 ## P08 terminal transaction status reuse
 
 On `89f71fd9cc0`, four clients doing 48,000 prepared hits per type

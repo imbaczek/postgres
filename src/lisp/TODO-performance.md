@@ -214,6 +214,11 @@ medians met 3×.
   and 100/100 RSS growth pairs at 2×. One varchar hit remained at
   3.030×. Check consistency at the next broad qualification and track
   one-core int4 (+7.40% CPU). Avoid tuning a single outlier.
+  The [four-client repeat](BENCHMARKING-probes.md#p08-four-client-consistency-after-index-builds)
+  at `83ea6ad5f52` held all ten CPU medians and 97/100 pairs within
+  3×, including 20/20 for text. All growth pairs passed 2×. Keep
+  int8 in both startup orders. It missed three four-core samples in
+  the second block and cost 2.51% more CPU across both one-core controls.
 
 The [join and VALUES qualification](BENCHMARKING.md#suite-v1-after-join-and-values-changes)
 at `d495a3a06fc` passed 167/167 CPU medians, 162/167 complete phases,
