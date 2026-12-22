@@ -2562,6 +2562,42 @@ instrumentation. Heap-only varchar encoded 7.47 MB in bulk and
 and maximum growth was 93,528 KiB. Run `python3 report.py` in
 `../pg-ha-artifacts/pg-cleanup-copies.RgzSqG` to reproduce the trace.
 
+### Retired pages across VACUUM statements
+
+At `7e35e2c5cb0`, profile the deletion cleanup phase of the existing
+bulk and holdout groups. In four runs per layout, SB-SPROF reported
+`SB-KERNEL:VECTOR-SUBSEQ` on 2,001 of 3,202 allocation samples for
+indexed tables and 508 of 654 for heap varchar. These are sample
+counts, not byte shares. Separate CPU profiles over twelve runs per
+layout were sparse. Of 146 indexed CPU samples, 27 were unattributed.
+Of the remaining 119, six landed directly in `vacuum-build-reaped-page`
+and six more in its callees. Rebuilding survivors alone looks unlikely
+to close the gap.
+
+Test keeping one bounded pool of retired page vectors between scans
+so the first heap pass can draw on the previous scan's buffers.
+Use one unprofiled server per group and four repetitions of parent,
+trial, trial, parent per layout. Repopulate for each statement sequence,
+check row counts after each phase and require full frozen coverage at
+the end. Pair neighboring runs and include GC in statement CPU.
+
+| Cleanup layout | CPU wins | Median CPU change | Median allocation change |
+|---|---:|---:|---:|
+| Bulk int4 | 5/8 | −10.19% | −23.75% |
+| Bulk int8 | 4/8 | +0.06% | −22.85% |
+| Heap varchar | 3/8 | +7.63% | −27.17% |
+| Shuffled int4 | 4/8 | +0.88% | −26.71% |
+| Shuffled int8 | 4/8 | −14.48% | −28.20% |
+| Indexed varchar | 7/8 | −11.23% | −28.23% |
+
+Discard the prototype. Across 48 pairs median allocation fell 26.80%
+but median CPU fell only 1.85%. GC accounted for 56.48 ms of the
+72.07 ms aggregate CPU saving. The shared servers peaked at 351,048
+KiB absolute and 190,384 KiB above ready. Both modes shared the same
+process, so these peaks cannot isolate retention. Scripts, profiles,
+trial source and paired results are in
+`../pg-ha-artifacts/pg-cleanup-cpu.XoYG21`. Suite v1 is unchanged.
+
 ## P03 packed transaction status hits
 
 Like [TransactionIdGetStatus](../backend/access/transam/clog.c#L738),

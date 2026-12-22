@@ -110,6 +110,9 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   passed 2×. The complete comparison reached 297/396 CPU pairs at
   3× and 396/396 growth pairs at 2×. Watch initial bulk VACUUM.
   Cleanup still missed all nine medians and 94/96 CPU pairs.
+  [Retaining retired pages across scans](BENCHMARKING-diagnostics.md#retired-pages-across-vacuum-statements)
+  cut allocation 26.80% but won only 27/48 cleanup CPU pairs and
+  slowed heap varchar 7.63%. Keep recycling local to the scan.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,
