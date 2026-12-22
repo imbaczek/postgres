@@ -2601,6 +2601,42 @@ instrumentation. Heap-only varchar encoded 7.47 MB in bulk and
 and maximum growth was 93,528 KiB. Run `python3 report.py` in
 `../pg-ha-artifacts/pg-cleanup-copies.RgzSqG` to reproduce the trace.
 
+### Compact replay from retained pruned images
+
+At `d04ff48c5c3`, test whether keeping first-pass image deferral
+changes the [compact replay result](#compact-replay-during-indexed-cleanup).
+In a disposable server, record the WAL addresses of pruned images
+accepted by storage. After index cleanup, restore the retained span
+and compare every byte with the current source. Require frozen
+survivors without deleters and only requested dead slots. Emit
+ordered slot releases using the existing vacuum action format.
+Keep the source recheck under the write lock and the dirty reference
+and address checks at publication. The primary still
+[stages full local images](backend/storage/wal-transaction-publication.lisp#L203).
+
+Use the bulk and holdout groups on CPUs 9 and 16, one server each.
+Alternate parent, trial, trial, parent four times per layout. Check
+row counts after each phase and final frozen coverage. Compare
+post-delete VACUUM in adjacent pairs, including GC. Write volume is
+process `wchar`, which includes WAL and relation writes.
+
+| Layout | Compact pages per trial | CPU wins | Median CPU | Allocation | Write volume |
+|---|---:|---:|---:|---:|---:|
+| Bulk int4 | 443 | 4/8 | +7.45% | +4.78% | −22.78% |
+| Bulk int8 | 443 | 2/8 | +5.66% | +4.13% | −20.47% |
+| Shuffled int4 | 177 | 6/8 | −4.46% | +5.12% | −22.16% |
+| Shuffled int8 | 177 | 5/8 | −1.41% | +4.04% | −18.90% |
+| Indexed varchar | 409 | 6/8 | −3.65% | +5.16% | −29.98% |
+| Heap varchar | 0 | 4/8 | −1.49% | +0.30% | 0.00% |
+
+Across 40 indexed pairs, the trial logged compact actions for 13,192
+pages and won 23 CPU comparisons. Median CPU fell 1.11% and allocation
+rose 4.61%. Both bulk integer cases slowed even after subtracting
+measured GC. Shared peak / growth reached 343,556 / 180,880 KiB.
+Discard the prototype before recovery qualification. The comparison
+measures primary execution only. Suite v1 is unchanged. Run
+`python3 report.py verify` in `../pg-ha-artifacts/pg-pruned-replay.AIVBx6`.
+
 ### Retired pages across VACUUM statements
 
 At `7e35e2c5cb0`, profile the deletion cleanup phase of the existing

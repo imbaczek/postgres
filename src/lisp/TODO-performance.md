@@ -105,6 +105,10 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   The [publication trace](BENCHMARKING-diagnostics.md#p03-publication-after-pruning)
   found all 5,085 indexed first-pass images already deferred.
   Slot reuse still publishes a second image after index cleanup.
+  [Compact replay from retained images](BENCHMARKING-diagnostics.md#compact-replay-from-retained-pruned-images)
+  reduced process write volume 19–30% on indexed layouts but raised allocation 4.61%
+  and slowed both bulk integers. Leave the WAL format alone. Revisit
+  only with a way to avoid staging another full local image.
   [Packed transaction status hits](BENCHMARKING-diagnostics.md#p03-packed-transaction-status-hits)
   cut scan and ANALYZE CPU 7.77% across single-row loads. All 24
   passed 2×. The complete comparison reached 297/396 CPU pairs at
