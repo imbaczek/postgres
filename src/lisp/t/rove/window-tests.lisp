@@ -581,6 +581,46 @@
       (rove:ok (eq (getf data :status) :passed) (format nil "~s" data)))
   (unit-check-property 'window-ranking-peer-sequence))
 
+(cl-spec:defproperty scalar-window-partition-reset
+    ((size (range integer 4 25)) (rows-p boolean))
+  (:about make-window-group-iterator reset-window-aggregates)
+  (:trials (:normal 32))
+  (let ((sql (format nil "SELECT i, count(*) OVER w, count(x) OVER w, min(x) OVER w, max(x) OVER w,
+                         (sum(x::bigint) OVER w)::bigint, (avg(x) OVER w)::int
+                    FROM (SELECT i, CASE WHEN (i-1)/2%2=0 THEN i ELSE NULL END AS x
+                            FROM generate_series(1,~d) s(i)) q
+                  WINDOW w AS (~a)
+                   ORDER BY i"
+                     size (if rows-p
+                              "PARTITION BY (i-1)/2 ORDER BY i ROWS UNBOUNDED PRECEDING"
+                              "ORDER BY (i-1)/2 RANGE BETWEEN CURRENT ROW AND CURRENT ROW"))))
+    (equal (subquery-test-rows sql)
+           (loop for i from 1 to size
+                 for group = (floor (1- i) 2)
+                 for first = (1+ (* 2 group))
+                 for last = (if rows-p i (min size (1+ first)))
+                 for count = (1+ (- last first))
+                 collect (if (evenp group)
+                             (list i count count first last (if (= count 1) first (+ first last)) last)
+                             (list i count 0 +null+ +null+ +null+ +null+))))))
+
+(rove:deftest scalar-window-partition-reset-check
+    (unit-check-property 'scalar-window-partition-reset)
+  (let* ((*datum-origin-capture* nil)
+         (*statement-statistics-store* nil)
+         (transition (make-window-transition))
+         (descriptors '((:kind :min :type :text)))
+         (value (make-string 8192 :initial-element #\x)))
+    (bind-scalar-window-group transition descriptors)
+    (let ((states (window-transition-states transition)))
+      (step-scalar-aggregate-states states (window-transition-scalar-kinds transition) (vector value))
+      (let ((snapshot (window-group-results transition descriptors)))
+        (rove:ok (eq value (aref snapshot 0)))
+        (reset-window-aggregates transition descriptors)
+        (rove:ok (eq states (window-transition-states transition)))
+        (rove:ok (eq +null+ (aref states 0)))
+        (rove:ok (null (aref snapshot 0)))))))
+
 (rove:deftest window-ranking-and-frames
     (dolist (case
                 '(("SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()" ((1 1 1)))

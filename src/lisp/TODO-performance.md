@@ -1268,8 +1268,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Incremental sorting under LIMIT](BENCHMARKING-joins.md#p06-incremental-window-sorting-under-limit)
   brought first-row CPU from 3.770× to 2.200× at 4 MiB and 4.979×
   to 2.285× at 64 KiB. Unrestricted stacks still use a full sort
-  where C can use an incremental sort. Singleton partitions took
-  3.457× at 4 MiB. Window costs still need correlated offsets,
+  where C can use an incremental sort.
+  [Scalar window state reuse](BENCHMARKING-joins.md#p02-and-p06-scalar-window-state-reuse)
+  brought singleton partitions from 3.558× to 2.208× at 4 MiB and
+  3.366× to 2.608× at 64 KiB. All 24 fresh partition pairs met 3×.
+  Earlier controls passed 45/48 pairs, with GC moving to 64 KiB
+  NULLS FIRST at 3.876×. Watch low-memory LIMIT (+12.44% paired
+  CPU, 2.427× fresh). Window costs still need correlated offsets,
   joint NULL densities, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and

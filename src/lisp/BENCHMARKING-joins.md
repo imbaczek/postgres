@@ -1200,6 +1200,53 @@ Exclude `collided.jsonl` and use the separate complete replacement
 files `parent.jsonl` and `p06parent.jsonl`. All results here are
 supplemental to Suite v1.
 
+## P02 and P06 scalar window state reuse
+
+Reuse scalar transition and result vectors across frame resets, following
+[initialize_windowaggregate](../backend/executor/nodeWindowAgg.c#L249).
+The group iterator copies each result into the output before reusing
+the vector. Clear snapshots on buffered group retirement, reset and
+close so an old extremum cannot retain a large value. Ordered and
+filtered aggregates, interval accumulators, floating averages, origin
+capture and statement statistics keep the general path.
+
+Local archive `../pg-ha-artifacts/pg-window-state.PKRMrI` compares
+`1d044c6f74d` with this change. Alternate the old and new group
+iterator constructors on CPU 10 for eight pairs of five executions
+at each memory setting. The same-server arms share the new transition
+structure and fallback checks. Separate builds use three fresh server
+pairs per setting on CPU 8. Run `python3 greport.py` for the four
+incremental sort cases and `python3 report.py` for the eight earlier
+window controls. Keep both sets separate from Suite v1.
+
+| Workload | Paired CPU wins | Median CPU change | Median allocation change | Fresh CPU within 3× | Within 2× |
+|---|---:|---:|---:|---:|---:|
+| Four partition cases | 44/64 | −4.52% | −15.71% | 18 → 24/24 | 4 → 12/24 |
+| Eight controls | 99/128 | −5.59% | −17.67% | 43 → 45/48 | 9 → 21/48 |
+
+Singleton partitions won 14/16 pairs, with CPU down 12.87% and
+allocation down 25.16%. Fresh medians fell from 3.558× to 2.208× at
+4 MiB and from 3.366× to 2.608× at 64 KiB. LIMIT 1 cost 5.17% more
+paired CPU overall, including +12.44% at 64 KiB. Fresh LIMIT medians
+were 1.966× and 2.427× respectively. The initial prototype in `first/`
+showed +10.07% CPU for partitioned ranking. With 15 executions per
+sample that case moved −1.89%, then −3.67% on the final five-execution
+comparison after fixing snapshot retention.
+
+GC moved from 64 KiB LAG to 64 KiB NULLS FIRST on all three servers.
+Their medians went from 3.541× to 1.593× and 2.697× to 3.876×,
+respectively. NULLS FIRST still won seven of eight low-memory paired
+comparisons. All RSS growth pairs passed 2× on both builds. Peak /
+growth in KiB for the four cases was 161,604 / 1,596 → 161,876 /
+1,888 for Lisp and 17,588 / 3,200 → 17,652 / 3,208 for C. On the
+eight controls it was 163,328 / 3,416 → 163,784 / 3,760 for Lisp and
+17,536 / 3,276 → 17,724 / 3,216 for C.
+
+On CPU 6 both builds passed all 24 P06 CPU and RSS growth pairs at
+2× (`python3 p06summary.py p06parent p06candidate`). Peak / growth
+in KiB was 165,652 / 6,024 → 165,864 / 5,856 for Lisp and 28,356 /
+13,896 → 28,344 / 13,836 for C.
+
 ## P02 and P06 computed window keys
 
 The [EXPLAIN estimator](backend/executor/exec_plan_cost.lisp) prices

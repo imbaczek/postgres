@@ -1236,6 +1236,7 @@ allowance. Presence can change on the next pull."
                                            (when (and (or whole-p peers-p) (not *datum-origin-capture*))
                                              (lambda (items) (setf resident items))))))
     (setf (window-transition-read-inputs transition) (bind-window-aggregate-inputs aggregates))
+    (bind-scalar-window-group transition aggregates)
     (when invalid-null-treatment
       (setf source (make-mapping-sql-iterator
                     source (lambda (item)
@@ -1245,6 +1246,8 @@ allowance. Presence can change on the next pull."
         ((close-buffer ()
            (when reader (close-sql-iterator reader) (setf reader nil))
            (when buffer (close-query-replay-store buffer) (setf buffer nil))
+           (when (and results (window-transition-scalar-results transition))
+             (fill results nil))
            (setf results nil results-origins nil single nil))
          (take-item ()
            (if pending
@@ -1301,7 +1304,7 @@ allowance. Presence can change on the next pull."
              (unless (or whole-p peers-p)
                (multiple-value-bind (position rank dense) (advance first origins presence)
                  (return (values (window-project-row (cdr first) functions
-                                                     (aggregate-transition-results (window-transition-states transition) aggregates nil)
+                                                     (window-group-results transition aggregates)
                                                      position rank dense) t
                                  (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
                                  nil presence))))
@@ -1320,7 +1323,7 @@ allowance. Presence can change on the next pull."
                (query-row-spool-seal (query-replay-store-spool buffer))
                (setf (query-replay-store-eof-p buffer) t
                      reader (make-window-group-reader buffer)))
-             (setf results (aggregate-transition-results (window-transition-states transition) aggregates nil)
+             (setf results (window-group-results transition aggregates)
                    results-origins (let ((origins (window-transition-origins transition)))
                                      (and origins (copy-seq origins)))))))
        (lambda ()
@@ -1328,6 +1331,7 @@ allowance. Presence can change on the next pull."
          (close-aggregate-transition-states (window-transition-states transition))
          (close-sql-iterator source)
          (setf (window-transition-states transition) nil
+               (window-transition-scalar-results transition) nil
                (window-transition-partition-key transition) nil
                (window-transition-peer-key transition) nil
                (window-transition-origins transition) nil

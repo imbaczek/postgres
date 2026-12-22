@@ -204,7 +204,8 @@ Aggregate values can still be shared across peers and need their own copy."
     (values values result-origins)))
 
 (defstruct window-transition
-  states origins read-inputs partition-key peer-key (position 0) (rank 1) (dense 1))
+  states origins read-inputs scalar-kinds scalar-results
+  partition-key peer-key (position 0) (rank 1) (dense 1))
 
 (defun bind-window-aggregate-inputs (aggregates)
   "Reuse the argument vector until the transition step consumes it.
@@ -232,9 +233,38 @@ ordinary evaluation and a private copy if retained by the transition."
                 do (setf (svref inputs slot) (funcall reader row)))
           inputs)))))
 
+(defun bind-scalar-window-group (transition aggregates)
+  "Prepare reusable scalar state and result vectors for one group iterator.
+Interval totals and floating averages have separate accumulators. Keep
+the general reset and result paths for those and for captured origins."
+  (when (and aggregates (not *datum-origin-capture*) (not *statement-statistics-store*)
+             (every (lambda (descriptor)
+                      (and (plain-scalar-aggregate-p descriptor)
+                           (case (getf descriptor :kind)
+                             (:avg (not (member (getf descriptor :type) '(:interval :float8))))
+                             (:sum (not (eq (getf descriptor :type) :interval)))
+                             (t t))))
+                    aggregates))
+    (setf (window-transition-scalar-kinds transition)
+          (map 'vector (lambda (descriptor) (getf descriptor :kind)) aggregates)
+          (window-transition-states transition) (make-aggregate-transition-states aggregates)
+          (window-transition-scalar-results transition) (make-array (length aggregates)))))
+
+(defun window-group-results (transition aggregates)
+  "Return results until the next group. Projection copies values into private rows."
+  (let ((results (window-transition-scalar-results transition))
+        (states (window-transition-states transition)))
+    (if results
+        (map-into results #'scalar-aggregate-transition-result states)
+        (aggregate-transition-results states aggregates nil))))
+
 (defun step-window-aggregates (transition aggregates environment)
   (let ((states (window-transition-states transition))
         (read-inputs (window-transition-read-inputs transition)))
+    (when (window-transition-scalar-kinds transition)
+      (return-from step-window-aggregates
+        (step-scalar-aggregate-states states (window-transition-scalar-kinds transition)
+                                      (funcall read-inputs environment))))
     (multiple-value-bind (inputs input-origins)
         (if (and read-inputs (not *datum-origin-capture*) (not *statement-statistics-store*))
             (funcall read-inputs environment)
@@ -243,8 +273,27 @@ ordinary evaluation and a private copy if retained by the transition."
                                          (window-transition-origins transition) 0)
       (step-aggregate-transition-states states aggregates inputs 0))))
 
+(defun reset-scalar-window-states (transition)
+  "Restart private states without closing and reopening a group per frame.
+Only plain scalar aggregates with no owned buffers use this path."
+  ;; A previous MIN/MAX may own a large datum. Drop the snapshot before
+  ;; evaluating any inputs of the next frame, including a streaming ROWS frame.
+  (fill (window-transition-scalar-results transition) nil)
+  (let ((states (window-transition-states transition)))
+    (loop for kind across (window-transition-scalar-kinds transition)
+          for index from 0
+          do (ecase kind
+               ((:count :count-expr) (setf (svref states index) 0))
+               ((:min :max) (setf (svref states index) +null+))
+               (:sum (setf (sum-transition-value (svref states index)) +null+))
+               (:avg (let ((state (svref states index)))
+                       (setf (average-transition-count state) 0
+                             (average-transition-sum state) 0)))))))
+
 (defun reset-window-aggregates (transition aggregates)
   "Restart frame state without rebuilding the argument readers."
+  (when (window-transition-scalar-kinds transition)
+    (return-from reset-window-aggregates (reset-scalar-window-states transition)))
   (close-aggregate-transition-states (window-transition-states transition))
   (setf (window-transition-states transition) (make-aggregate-transition-states aggregates)
         (window-transition-origins transition)
