@@ -154,6 +154,9 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   rebuilding 32.08 MB of survivor tuples. Preserve the visibility checks
   and durable index boundary. Varchar accounts for 98.8% of excess CPU
   in the separate DELETE diagnostic.
+  [Retaining a packed copy](BENCHMARKING-diagnostics.md#retaining-packed-pages-for-slot-reuse)
+  skipped the survivor walk on 13,152 proposals but won only 18/40 indexed
+  CPU pairs. Avoid adding another page copy to prove visibility.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

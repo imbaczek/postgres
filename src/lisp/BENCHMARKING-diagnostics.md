@@ -2844,6 +2844,28 @@ already gave little CPU benefit. Heap-only varchar has no second pass.
 Run `python3 report.py` and `python3 movement.py` in
 `../pg-ha-artifacts/pg-cleanup-current.AWPhVb` to reproduce the summaries.
 
+### Retaining packed pages for slot reuse
+
+At `e5f485eff17`, save the first pass's packed, frozen page and dead
+offsets in a 512-page workspace. After durable index cleanup, require
+matching offsets and compare every byte except the stamped LSN and
+checksum. On a match, copy the source and release the dead slots,
+skipping the survivor walk. Keep the usual publication check.
+
+Alternate baseline, prototype, prototype, baseline four times per
+layout on one Lisp server per group (bulk CPU 9, holdout CPU 16).
+Both arms share the preallocated 4 MiB workspace. Enable the prototype
+only during post-delete VACUUM. All 96 samples passed row counts and
+final freeze checks. The shortcut ran on 13,152 indexed page proposals.
+
+Discarded. Indexed CPU improved in 18/40 pairs, with median CPU up
+0.21% including GC and 0.33% excluding GC. Indexed varchar won 2/8
+and heap varchar, the control, won 3/8. Shared peak / growth reached
+341,876 / 181,720 KiB for bulk and 324,484 / 163,948 KiB for holdout.
+Avoid a separate copy for proving visibility. A redesign would need
+to reuse the image already held for publication. Run `python3 report.py`
+in `../pg-ha-artifacts/pg-prune-proof.SF8xDX` for the paired results.
+
 ### VACUUM page validation after DELETE
 
 At `9196fa58d8f`, trace three post-delete VACUUMs per layout in the
