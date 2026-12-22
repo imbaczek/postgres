@@ -524,6 +524,10 @@ The timed scan still came close to the limit at 2.998× worst.
   cut CPU by 7–8% and allocation by 19% across all four modes. The independent
   run passed all 12 sort pairs at 3×. Instrumented medians still ranged
   from 2.06× to 2.45× C against the stretch goal.
+  [Shared sort key extraction](BENCHMARKING-diagnostics.md#p02-shared-sort-key-extraction)
+  won 32/40 comparisons (−7.00% CPU). Fresh sort pairs at 2× rose
+  from 4 to 7/12. Counters and timing still exceeded stretch at
+  2.031× and 2.149×. All 45 P03 range medians passed 2×.
   [P02 count-only hash joins](BENCHMARKING-diagnostics.md#p02-count-only-hash-joins)
   passed all 12 CPU pairs at 2.30–2.68× C.
   [Projected integer hash counts](BENCHMARKING-diagnostics.md#p02-projected-integer-hash-counts)

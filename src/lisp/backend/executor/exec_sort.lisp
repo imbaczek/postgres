@@ -1285,6 +1285,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
   (check-query-sort-collations order)
   (let* ((sequence 0)
          (window-item nil)
+         (key-count (length order))
          (window-p (member reuse-envelope-p '(:window :borrow-window)))
          (single-order-key (and (null (cdr order)) (caar order)))
          ;; Both row layouts retain the projection through merge and spill.
@@ -1314,9 +1315,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
     (labels ((make-item (row)
                (let ((sequence-number sequence)
                      (keys (unless projected-keys-p
-                             (if single-order-key
-                                 (vector (select-order-value single-order-key row))
-                                 (map 'vector (lambda (entry) (select-order-value (car entry) row)) order)))))
+                             (fill-sort-keys (make-array key-count) order row))))
                  (incf sequence)
                  (if projected-only-p
                      (make-query-sort-item sequence-number keys (if (consp row) (car row) row))

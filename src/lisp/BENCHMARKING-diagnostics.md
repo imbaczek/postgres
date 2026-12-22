@@ -2,6 +2,58 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P02 shared sort key extraction
+
+PostgreSQL [extracts the leading key from the input slot](../backend/utils/sort/tuplesortvariants.c#L748)
+before advancing. On `c90ca2aff48`, sampling the rows-only sort put
+19 of 272 samples in or below SBCL's generic vector mapping routine.
+Full sorts now size the key vector once per plan invocation and use
+the [bounded sort loop](backend/executor/exec_order.lisp) to fill each
+row's vector. Output keys read the projection. Bare columns read the
+source directly when present. Computed expressions and missing sources
+still use the evaluator. Bounded sorts keep their reusable candidate.
+
+A prototype with a separate expression vector won 38/40 same-server
+comparisons. The shared loop avoids keeping a second representation of
+the order list. Compare separate warm builds on CPU 9 with five ABBA
+blocks per mode, 48 executions of the 2,048-row sort per observation.
+Changes are medians of paired differences. The last column uses separate
+fresh C comparisons with 12 executions per observation.
+
+| Mode | CPU wins | CPU | Wall | Median CPU/C before → after |
+|---|---:|---:|---:|---:|
+| Plain | 7/10 | −4.60% | +0.52% | 1.737× → 1.681× |
+| Rows | 7/10 | −11.97% | −9.15% | 2.152× → 1.950× |
+| Counters | 10/10 | −9.95% | −7.89% | 2.103× → 2.031× |
+| Timing | 8/10 | −6.00% | −4.37% | 2.375× → 2.149× |
+
+Across 40 comparisons CPU fell 7.00%, wall 4.61% and allocation was
+flat. Fresh runs passed 12/12 CPU pairs at 3× and 4 → 7 at 2×.
+All RSS growth pairs met 2×. Candidate and C maximum absolute peaks
+were 160,488 and 18,416 KiB, with growth of 428 and 3,904 KiB.
+All 16 wire results matched C. The 48 EXPLAIN pairs checked row counts,
+timing and child instrumentation. External merge under 64 KiB returned
+the same 4,096 rows on both engines.
+
+The full P03 range matrix checked ordered rows and plan shape. CPU
+pairs at 3× rose from 133 to 135/135 and at 2× from 124 to 127.
+All 45 medians met 2× after the change, up from 42. Every RSS growth
+pair met 2×. Maximum absolute peaks were 275,484 and 99,884 KiB for
+Lisp and C, with growth of 115,344 and 85,492 KiB. Among the 90
+sorted pairs, Lisp CPU rose 2.27% and C rose 1.05% between runs.
+Alternating the same two builds on CPU 16 for two ABBA blocks per
+case reversed the sign. Sorted ranges won 84/120 (−1.80% CPU)
+and the ordered index control won 34/60 (−1.53%). The small shifts
+give no clear evidence of a change in LIMIT cost.
+
+The independent serial `workload-reference.py` run passed 90/90 CPU
+pairs at 3× and 66/90 at 2×. P02 sort medians were 1.730/1.946/
+2.112/2.144× in table order. RSS growth passed 90/90 at 2×. Maximum
+absolute peaks were 165,396 and 29,792 KiB with growth of 5,360 and
+15,352 KiB for Lisp and C. Run `bash check.sh` in the local archive
+`../pg-ha-artifacts/pg-sort-p02.ST1Bsg` to reproduce the reports.
+These diagnostics leave the frozen Suite v1 score unchanged.
+
 ## P02 terminal sort projections
 
 PostgreSQL's [tuplesort_puttupleslot](../backend/utils/sort/tuplesortvariants.c#L748)

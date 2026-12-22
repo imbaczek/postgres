@@ -362,6 +362,19 @@
                                                     states)))
                                (close-aggregate-transition-states states)))))
 
+(rove:deftest sort-keys-read-projection-and-source-before-reuse
+    (let* ((order '(((:col 2)) ((:sort-output 2)) ((:const 37))))
+           (source (vector 5 7))
+           (output (vector 11 +null+))
+           (row (cons output source))
+           (first (fill-sort-keys (make-array 3) order row))
+           (candidate (make-array 3)))
+      (setf (svref source 1) +null+ (svref output 1) 23)
+      (rove:ok (eq candidate (fill-sort-keys candidate order row)))
+      (rove:ok (equalp candidate (vector +null+ 23 37)))
+      (rove:ok (equalp first (vector 7 +null+ 37)))
+      (rove:ok (equalp (fill-sort-keys candidate order output) #(23 23 37)))))
+
 (rove:deftest scalar-sort-item-charge-omits-singleton-marker
     (let ((row (make-query-sort-item 0 nil #(17)))
           (scalar (make-query-sort-item 0 t 17)))

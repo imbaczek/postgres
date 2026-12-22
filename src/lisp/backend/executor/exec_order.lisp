@@ -50,11 +50,16 @@
   "Read a projected slot from a bare vector or a projection paired with its source."
   (aref (if (consp row) (car row) row) (1- (second expression))))
 
+(declaim (inline select-order-value fill-sort-keys))
+
 (defun select-order-value (expression row)
   ;; Reuse selected projection slots across ordinary, top-N and external sorts.
   (if (eq (first expression) :sort-output)
       (sort-output-value expression row)
-      (eval-expr expression (if (consp row) (cdr row) row))))
+      (let ((source (if (consp row) (cdr row) row)))
+        (if (and source (eq (first expression) :col))
+            (aref source (1- (second expression)))
+            (eval-expr expression source)))))
 
 (defun row-less-p (a b order)
   (loop for (expr . direction) in order
@@ -218,6 +223,15 @@
               heap less-p item (select-top-n-collector-last-replacement-at-leaf-p collector)))))
     evicted))
 
+(defun fill-sort-keys (keys order row)
+  "Evaluate keys once in SQL order into a fresh or reusable candidate vector."
+  (declare (simple-vector keys))
+  (if (and order (null (cdr order)))
+      (setf (svref keys 0) (select-order-value (caar order) row))
+      (loop for entry in order for position from 0
+            do (setf (svref keys position) (select-order-value (car entry) row))))
+  keys)
+
 (defun offer-select-top-n-row (collector row &optional scratch)
   "Reuse the candidate outside the sort heap so only admitted items retain rows."
   (let* ((order (select-top-n-collector-order collector))
@@ -228,10 +242,7 @@
          (item (select-top-n-collector-candidate collector))
          (keys (select-top-n-item-keys item)))
     (declare (simple-vector keys))
-    (if (and order (null (cdr order)))
-        (setf (svref keys 0) (select-order-value (caar order) row))
-        (loop for entry in order for position from 0
-              do (setf (svref keys position) (select-order-value (car entry) row))))
+    (fill-sort-keys keys order row)
     (setf (select-top-n-item-sequence item)
           (select-top-n-collector-next-sequence collector))
     (incf (select-top-n-collector-next-sequence collector))
