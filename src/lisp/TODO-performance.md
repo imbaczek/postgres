@@ -167,6 +167,10 @@ allocation control. Combined DELETE and VACUUM CPU fell 4.92%.
   [LZ4 maintenance compression](BENCHMARKING-diagnostics.md#lz4-during-post-delete-vacuum)
   reduced WAL 63.44% but lost 36/36 CPU pairs. Even subtracting
   decoder time left all 24 traced pairs slower than default.
+  [Sharing a DELETE image across both pruning passes](BENCHMARKING-diagnostics.md#pruning-and-slot-reuse-from-the-same-delete-image)
+  cut combined WAL by 50.19% but saved only 1.05% median CPU with
+  11.76% more allocation. Combined CPU rose on both heap-only
+  controls in a separate run. Keep receipt collection off DELETE.
 
 The [local reader qualification](BENCHMARKING.md#suite-v1-after-local-reader-admission)
 at `becb504dacd` passed 167/167 CPU medians, 165/167 complete phases,

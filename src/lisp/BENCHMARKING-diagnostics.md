@@ -2280,6 +2280,106 @@ the discarded prototype, paired drivers, reports, and raw records.
 Run `python3 floors.py` and `python3 costs.py` there to reproduce
 the CPU breakdown.
 
+### Pruning and slot reuse from the same DELETE image
+
+At `d729d40e66b`, investigate whether both heap passes can use the
+[existing vacuum actions](backend/storage/wal-page-image.lisp)
+without recursive replay. As in [lazy_vacuum](../backend/access/heap/vacuumlazy.c),
+the first pass leaves dead slots in indexed heaps. The second pass
+can release them only after durable index cleanup. These disposable
+single-writer experiments preserve that order. They do not establish
+safe publication during concurrency, interruption, spill or recovery.
+
+**Slot reuse alone.** Track the accepted dirty reference, the retained
+first-pass event and span, and the dead offsets. On a match, apply slot
+releases directly. The first prototype assumed that compacted pages
+had frozen survivors. A general compaction does not prove that condition,
+so exclude it from performance conclusions. The next prototype required
+both visibility bits from the survivor classification. It staged
+consecutive compact results in a private buffer and wrote the run
+after flushing the terminal. It kept the ordinary source check before
+publication and checked the stamped bytes again before writing.
+
+On the bulk and holdout groups, CPU 9 and 16, alternate default,
+trial, trial, default four times per layout. With every tenth row
+deleted, the trial won 28/40 indexed pairs (median CPU −6.08%,
+allocation +3.80%, process write volume −22.16%). Bulk int4 slowed
+2.12%. The heap-only control won 4/8. Shared peak / growth reached
+352,120 / 189,300 KiB. No C comparison in this run.
+
+For each following comparison, use one C and one Lisp server per
+group. Alternate default/C/trial and the reverse, repopulating each
+table for each arm. Delete IDs divisible by 10, 7, 13, 9, 11 and 8
+in successive comparisons. Check counts, surviving ID sums and final
+frozen coverage. On the 30 indexed pairs, slot reuse alone won 20,
+with median CPU down 6.67%, allocation up 3.87% and WAL down 38.65%.
+Across all six layouts, CPU passes at 3× fell from 3 to 2/36.
+Summed CPU rose from 399.90 to 429.26 ms, including 22.33 and
+73.30 ms of GC. Both arms met 2× growth in 36/36. Shared Lisp peak / growth reached
+344,596 / 181,832 KiB versus 144,992 / 130,532 for C.
+
+**First pass.** Capture the preceding transaction's full-image WAL
+addresses and page CRCs during DELETE. Collect freeze and removal
+actions as the packer moves tuples. With direct home writes after
+pruning, indexed VACUUM lost 21/30 CPU pairs (+8.99%). Heap-only
+varchar won 6/6 (−28.17%). That comparison excluded the cost of
+recording DELETE receipts. Timing both statements separately on
+fresh servers gave +8.00% for their combined indexed CPU and
+−4.06% for heap-only varchar. Peak / growth in KiB was 346,076 /
+181,308 for Lisp and 144,612 / 130,084 for C in the first run,
+then 346,940 / 183,012 and 144,716 / 130,452 respectively.
+
+**Both passes.** Retain eligible stamped first-pass buffers in the
+deferred storage owner. For slot reuse change the dead-slot actions
+to unused-slot actions against the original DELETE image, keeping
+the freeze actions. This avoids using another compact edit as the
+base. In a separate validation at strides 10 and 7, reconstruct the
+8,638 results from saved source pages, stamp each at its destination
+LSN and check every byte against the private output. Comparing before
+stamping initially failed because the two inputs carried different
+LSNs and checksums. These were in-process comparisons only.
+
+| Layout | VACUUM CPU/C default → trial | Paired DELETE CPU | Paired VACUUM CPU | Paired combined CPU |
+|---|---:|---:|---:|---:|
+| Bulk int4 | 4.161 → 4.217 | +1.84% | +0.64% | +0.69% |
+| Bulk int8 | 4.702 → 4.854 | +4.12% | −2.00% | −0.30% |
+| Heap varchar | 6.342 → 4.295 | +7.17% | −33.26% | −10.04% |
+| Shuffled int4 | 3.837 → 3.198 | +6.04% | −18.84% | −14.18% |
+| Shuffled int8 | 3.423 → 3.982 | +4.75% | +14.21% | +11.59% |
+| Indexed varchar | 6.984 → 6.107 | +5.61% | −10.40% | −2.91% |
+
+All changes are medians of paired ratios. Combined CPU won 19/36
+(−1.05%) with allocation up 11.76% and WAL down 50.19%. Summed CPU
+fell from 706.44 to 653.61 ms, including 91.67 and 39.85 ms of GC.
+At 3× CPU, DELETE held 25/36 and VACUUM went from 2 to 3/36.
+Both arms passed 72/72 at 3× RSS growth. At 2× the count fell
+from 66 to 64/72. Absolute peak / growth reached 328,888 / 164,576
+KiB for Lisp and 145,040 / 130,528 for C.
+
+**Heap-only check.** Repeat the first-pass comparison for varchar
+on CPU 9 with 50,000 bulk rows and CPU 8 with 5,000 single inserts,
+three cycles of the six strides. The larger gain did not hold.
+VACUUM won 22/36 (−5.03%), while DELETE won 5/36 (+9.30%).
+Combined CPU rose 4.76% for bulk and 5.42% after single inserts.
+After subtracting GC the changes were −1.65% and +3.52%.
+Neither arm passed any of the 36 VACUUM CPU pairs at 3×. Both
+passed 72/72 growth pairs at 2×. Peak / growth reached 343,472 /
+179,480 KiB for Lisp and 154,980 / 140,512 for C.
+
+Discard the prototypes. The direct buffer bypasses normal spool
+accounting and relies on scan-local lifetime. Even with that
+advantage, the cost of retaining DELETE receipts erased most CPU
+savings. Keep the existing publication path. Suite v1 is unchanged.
+
+Local archive `../pg-ha-artifacts/pg-cleanup-identity.sCWdcW`
+contains the disposable variants and raw results. Run `python3 check.py`,
+`python3 all.py span`, `python3 report.py span`, `python3 varying.py`,
+`python3 firstreport.py`,
+`python3 combined.py both`, `python3 combined.py fused` and
+`python3 heapreport.py heap`. Exclude the setup failure (a probe
+returned an extra value), the initial unstamped comparison and the
+first slot-only draft from timing conclusions.
+
 ### LZ4 during post-delete VACUUM
 
 At `3dccd0b31c2`, test whether the existing [maintenance compression
