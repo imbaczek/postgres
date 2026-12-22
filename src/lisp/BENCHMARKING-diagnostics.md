@@ -5703,6 +5703,37 @@ publication and account separately for replay and base retention.
 The scripts, captures and results are in
 `../pg-ha-artifacts/pg-commit-io.pfOUUO`. No Suite v1 scores changed.
 
+### Retaining raw images for local DELETE publication
+
+At `661e7222709`, test the idea above on all nine DELETE layouts.
+Like [PostgreSQL WAL assembly](../backend/access/transam/xloginsert.c#L815),
+compress the logged page images and keep the stamped pages available
+locally. A disposable Lisp process used the existing LZ4 codec during
+DELETE alone. The transaction spool retained the ordinary full images
+for validation and home writes. In a separate check, decoding all 181
+compressed records across the nine layouts matched the full images,
+including page identity, bytes and contributor metadata. This checks
+the codec only. No crash recovery claim follows from it.
+
+Use one fresh server per layout, repopulate for each observation and
+alternate ABBA then BAAB, with A the default. Check row counts after
+each phase and final frozen coverage. Changes are medians of adjacent
+paired changes including GC. The last column sums CPU for DELETE and
+the following VACUUM before comparing. WAL measures insert position.
+
+| Layouts | DELETE CPU wins | CPU | Allocation | WAL | Combined CPU |
+|---|---:|---:|---:|---:|---:|
+| Six integer | 2/24 | +26.10% | +22.08% | −59.02% | +8.77% |
+| Three varchar | 7/12 | −3.17% | +17.93% | −90.54% | −1.91% |
+| All | 9/36 | +20.91% | +22.08% | −61.34% | +2.71% |
+
+Discarded. Even among varchar layouts, bulk heap CPU fell 11.54%
+while the smaller single-row heap rose 13.43%. Shared Lisp peak /
+growth reached 238,132 / 77,764 KiB. Run `python3 report.py` in
+`../pg-ha-artifacts/pg-delete-local.HM5bz9`. Exclude `partial/`, where
+all four concurrent group runs lost their connections. The completed
+comparison used at most two concurrent servers. No C or Suite v1 change.
+
 ### P01 commit stages and P01–P03 verification
 
 On `bceefd2c550` five instrumented batches of 192 serial transactions
