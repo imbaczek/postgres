@@ -69,9 +69,40 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after window peer and projection changes
+
+The [current phase table](performance-v1-current.csv) covers `92a95349b14`
+on CPU 6. All 167 phases and all 1,285 observations met both 3× limits.
+The highest CPU ratio was 2.439× on the direct P11 primary varchar(127)
+query. All 29 diagnostics passed. This qualification includes the changes
+since `8a0f98ab596`. The [window comparisons](BENCHMARKING-joins.md#p06-aggregate-peer-output-and-scan-row-reuse)
+isolate the latest change.
+
+| Selection | Lisp peak KiB | Lisp growth KiB | C peak KiB | C growth KiB |
+|---|---:|---:|---:|---:|
+| Suite v1 | 249892 | 91228 | 111856 | 97288 |
+| Independent groups | 274268 | 115324 | 99668 | 85304 |
+
+Each column shows its own maximum. Growth uses each server's ready RSS.
+The four independent groups passed 121/121 CPU medians, 118/121 complete
+CPU phases, 360/363 CPU pairs and 363/363 RSS growth pairs. Three P03
+bounded ranges each missed once, without measured GC.
+
+| Range | Median CPU | Worst CPU |
+|---|---:|---:|
+| bp1_limit10 | 2.435× | 3.858× |
+| bp100_limit10000 | 2.013× | 5.498× |
+| bp1000_limit10000 | 1.869× | 3.256× |
+
+The archive in `../pg-ha-artifacts/pg-window-check.bZ2vN1/suite` includes
+the frozen harness revision, raw logs, independent reports and checksums.
+The manifest matched the previous run. Regenerating the report from raw
+logs reproduced both JSON and CSV byte for byte. All 132 scored job
+checksums matched before and after the diagnostics.
+
 ## Suite v1 after shared page admission changes
 
-The [current phase table](performance-v1-current.csv) covers `8a0f98ab596`
+The [phase table](performance-v1-shared-pages.csv) covers `8a0f98ab596`
 on CPU 6. Changes since the [visibility run](#suite-v1-after-shared-heap-visibility-reads)
 include fixed-width index build keys, transaction status reads,
 scattered equality probes, window projections, integer output and

@@ -11,6 +11,12 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [window peer and projection qualification](BENCHMARKING.md#suite-v1-after-window-peer-and-projection-changes)
+at `92a95349b14` passed 167/167 phases and 1,285/1,285 pairs for both
+CPU and RSS growth within 3×, plus 29/29 diagnostics. Independent checks
+passed 121/121 CPU medians, 360/363 CPU pairs and 363/363 RSS growth
+pairs. Three P03 bounded ranges each had one CPU miss.
+
 The [shared page admission qualification](BENCHMARKING.md#suite-v1-after-shared-page-admission-changes)
 at `8a0f98ab596` passed 167/167 CPU medians, 161/167 complete phases
 and 1,278/1,285 pairs at 3×. All seven misses were in P11, where
