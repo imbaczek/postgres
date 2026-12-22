@@ -11,12 +11,26 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [shared page admission qualification](BENCHMARKING.md#suite-v1-after-shared-page-admission-changes)
+at `8a0f98ab596` passed 167/167 CPU medians, 161/167 complete phases
+and 1,278/1,285 pairs at 3×. All seven misses were in P11, where
+all 28 medians passed 2×. [Alternating P11 checks](BENCHMARKING.md#alternating-p11-checks-after-shared-page-admission-changes)
+gained 43 pairs at 2× across 1,736 comparisons. Watch primary UUID
+(140 → 131/186). Every Suite v1 growth pair met 2× and all 29
+diagnostics passed. At 2× CPU passed 159 medians, 125 phases and
+1,133 pairs. All eight median misses were point reads. Only the
+two text127 medians exceeded 2× in both recent qualifications.
+The four independent groups passed 121/121 CPU medians and 359/363
+pairs at 3×. P02 sorts in rows, counters and timing modes remain
+above 2× across both runs. Keep P01 indexed insertion and short
+bounded ranges as controls.
+
 The [shared heap visibility qualification](BENCHMARKING.md#suite-v1-after-shared-heap-visibility-reads)
 at `4e312ddad4b` passed 167/167 CPU phases and 1,285/1,285 pairs
 at 3×. Every RSS growth pair met 2× and all 29 diagnostics passed.
 At 2× CPU passed 158 medians, 143 phases and 1,240 pairs. Only the
-parameterized index join exceeded 2× on median in each of the last
-three qualifications (2.004×, 2.067× and 2.042×). The independent
+parameterized index join exceeded 2× on median in each of the three
+qualifications ending there (2.004×, 2.067× and 2.042×). The independent
 groups passed 121/121 CPU medians and 358/363 pairs at 3×. Keep
 serial mixed transactions, bounded ranges and concurrent builds in
 the controls. The separate post-delete VACUUM gap remains open.
