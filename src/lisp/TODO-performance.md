@@ -210,6 +210,12 @@ medians met 3×.
   cleared the measured varchar collisions and raised four-client
   3× CPU passes from 87 to 95/100. All ten medians passed. Watch
   int8 misses and text hits, slower in both comparisons.
+  At one million rows the larger directory reduced vector reuse.
+  [Delaying publication at capacity](BENCHMARKING-cache.md#publication-under-eviction-pressure)
+  cut varchar hit allocation 42% and won 11/12 hit CPU comparisons
+  across two same-server experiments. Monitor misses and bigint
+  separately. At 50,000 rows, four-client 3× CPU passes slipped
+  from 81 to 78/100. Bigint misses still exceeded 3× on median.
 - [x] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
   Isolating admission while retaining shared transaction state and query text
   publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).

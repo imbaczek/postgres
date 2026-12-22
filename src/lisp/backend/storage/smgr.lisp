@@ -272,6 +272,18 @@ a reader can still be using the vector without a registered borrow.")
 
 (declaim (inline smgr-shared-slot))
 
+(defvar *smgr-clean-repeat-hits* #*
+  "One bit per resident slot, reset at admission and accessed under *SMGR-LOCK*.")
+
+(defun smgr-ready-to-publish-p (slot)
+  "Require a second locked hit when the clean cache is full.
+The first hit at capacity records the bit and returns NIL.
+A published page cannot donate its vector to its replacement. Filter out
+infrequent hits under eviction pressure while sharing hot pages promptly."
+  (or (< (hash-table-count *smgr-clean-pages*) (length *smgr-clean-slots*))
+      (= 1 (sbit *smgr-clean-repeat-hits* slot))
+      (progn (setf (sbit *smgr-clean-repeat-hits* slot) 1) nil)))
+
 (defun smgr-make-shared-directory ()
   "Round the resident page budget up to a power of two for masked lookup.
 A smaller fixed directory aliases entire runs of heap and index blocks,
@@ -290,7 +302,7 @@ forcing repeat readers through the WAL and storage locks."
 (defun smgr-publish-clean-hit (slot key)
   "Expose only validated repeat reads. Leave collisions to the locked path
 so an entry stays marked immutable for its whole remaining cache lifetime."
-  (when (integerp key)
+  (when (and (integerp key) (smgr-ready-to-publish-p slot))
     (unless *smgr-shared-reads*
       (let ((directory (smgr-make-shared-directory)))
         (sb-thread:barrier (:write))
@@ -331,11 +343,13 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
               (smgr-read-locked (smgr-read-stream-locked relfilenode fork) relfilenode block scratch))))))
 
 (defun smgr-clear-clean-pages-locked (capacity)
-  (let ((slots (make-array capacity :initial-element nil)))
+  (let ((slots (make-array capacity :initial-element nil))
+        (hits (make-array capacity :element-type 'bit :initial-element 0)))
     (sb-sys:without-interrupts
       (clrhash *smgr-clean-pages*)
       (setf *smgr-shared-reads* nil
             *smgr-clean-slots* slots
+            *smgr-clean-repeat-hits* hits
             *smgr-clean-next-slot* 0))))
 
 ;; A live code reload may redefine page identity or validation. Drop
@@ -389,6 +403,7 @@ replace it. A short read returns NIL and leaves SCRATCH unspecified."
     (sb-sys:without-interrupts
       (setf (gethash key *smgr-clean-pages*) slot
             (aref *smgr-clean-slots* slot) entry
+            (sbit *smgr-clean-repeat-hits* slot) 0
             *smgr-clean-next-slot* (mod (1+ slot) *smgr-clean-limit-pages*)))))
 
 (defun smgr-bulk-page-limit ()

@@ -128,13 +128,15 @@ def verify_prepared_index(connection, server, key):
                        "*point-probe-original*)")
 
 
-def seed(connection, args, *, keys=None, batch=500):
+def seed(connection, args, *, keys=None, batch=500, checkpoint_batches=0):
     connection.query(f"CREATE TABLE idempotency_keys (k {args.key_type} PRIMARY KEY, payload integer NOT NULL)")
-    for start in range(0, args.rows, batch):
+    for batch_number, start in enumerate(range(0, args.rows, batch), 1):
         stop = min(args.rows, start + batch)
         values = ",".join(f"('{keys[row] if keys is not None else key_for(row, args)}',{row})"
                           for row in range(start, stop))
         connection.query("INSERT INTO idempotency_keys VALUES " + values)
+        if checkpoint_batches and stop < args.rows and batch_number % checkpoint_batches == 0:
+            connection.query("CHECKPOINT")
     connection.query("ANALYZE idempotency_keys")
     assert connection.query("SELECT count(*) FROM idempotency_keys") == [[str(args.rows)]]
 
@@ -163,8 +165,9 @@ def benchmark(connection, args, server=None):
     else:
         pid = server.process.pid
     _, ready_rss_kib = rss_status(pid)
-    print(json.dumps(dict(engine=engine, stage="seed", rows=args.rows)), flush=True)
-    seed(connection, args)
+    print(json.dumps(dict(engine=engine, stage="seed", rows=args.rows,
+                          checkpoint_batches=args.checkpoint_batches)), flush=True)
+    seed(connection, args, checkpoint_batches=args.checkpoint_batches)
     key = key_for(0, args)
     verify_constraints(connection, key, args.key_type)
     plan = connection.query("EXPLAIN " + SELECT + f"'{key}'")
@@ -198,6 +201,7 @@ def benchmark(connection, args, server=None):
                                   ready_rss_kib=ready_rss_kib, peak_after_kib=peak_kib,
                                   peak_growth_kib=peak_kib - ready_rss_kib,
                                   rows=args.rows, reads=args.reads, sample=sample, pipeline_depth=args.pipeline_depth,
+                                  checkpoint_batches=args.checkpoint_batches,
                                   lengths=([args.min_length, args.max_length]
                                            if args.key_type in ("varchar(127)", "text") else None),
                                   multibyte=args.multibyte, literal_plan=plan, **result)),
@@ -215,6 +219,8 @@ def main():
     parser.add_argument("--engine-root", type=Path, default=HERE.parents[2])
     parser.add_argument("--key-type", choices=PARAMETER_OIDS, default="varchar(127)")
     parser.add_argument("--rows", type=int, default=1_000_000)
+    parser.add_argument("--checkpoint-batches", type=int, default=0,
+                        help="checkpoint between groups of this many 500-row seed batches (0 disables)")
     parser.add_argument("--reads", type=int, default=20_000)
     parser.add_argument("--pipeline-depth", type=int, default=1,
                         help="lookups sent before draining replies, each with its own transaction (default 1)")
@@ -229,6 +235,8 @@ def main():
                         help="include two-, three- and four-byte UTF-8 characters in each string key")
     parser.add_argument("--prepared", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
+    if args.checkpoint_batches < 0:
+        parser.error("checkpoint batch interval must be nonnegative")
     if min(args.rows, args.reads, args.samples) <= 0:
         parser.error("row, read, and sample counts must be positive")
     # Bound outstanding bytes since this blocking client sends the whole batch before reading.

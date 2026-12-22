@@ -2,6 +2,127 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 million-row checkpointed fixtures
+
+The [directory comparison](BENCHMARKING-probes.md#p08-shared-directory-sizing)
+could not finish the million-row load. Run
+`python3 -B t/varchar-point-read.py --reference-bin "$PG_C_BINDIR" --checkpoint-batches 100 --pipeline-depth 32`
+from this directory. This requests a checkpoint on both engines
+after every 50,000 rows except at the end, 19 times in all.
+[PostgreSQL](../backend/access/transam/xlog.c) and
+[pg-lisp](backend/storage/wal-core.lisp) can then recycle WAL
+before the next group. Leave the interval at zero for the original
+setup. Keep the two fixtures separate. Loading affects peak RSS
+but falls outside the timed read batches.
+
+At `456dab649f1`, pin the server and client together on CPU 6
+for varchar at depth 32. Use CPU 9 for bigint at depth 32 and
+serial varchar, starting fresh for each. Check literal and prepared
+index access, rows and completion tags. Run five 20,000-probe samples
+per outcome. Use process CPU seconds for both engines, including GC
+within the measured call. Table entries give hits / misses, with
+median paired ratios for CPU and elapsed time. These supplemental
+measurements leave Suite v1 unchanged.
+
+| Key and depth | CPU vs C | Elapsed vs C | Lisp bytes/read | GC ms/batch |
+|---|---:|---:|---:|---:|
+| varchar(127), 32 | 1.920 / 1.529 | 1.450 / 1.244 | 6,458 / 1,881 | 39 / 1 |
+| int8, 32 | 2.000 / 2.200 | 1.316 / 1.326 | 1,828 / 1,750 | 1 / 1 |
+| varchar(127), 1 | 1.766 / 2.085 | 1.154 / 1.539 | 6,459 / 1,881 | 38 / 2 |
+
+| Key and depth | Ready KiB C / Lisp | Peak KiB C / Lisp | Growth KiB C / Lisp |
+|---|---:|---:|---:|
+| varchar(127), 32 | 14,652 / 159,724 | 165,560 / 592,772 | 150,908 / 433,048 |
+| int8, 32 | 14,716 / 159,708 | 91,580 / 379,516 | 76,864 / 219,808 |
+| varchar(127), 1 | 14,512 / 159,760 | 165,420 / 602,580 | 150,908 / 442,820 |
+
+For varchar at depth 32, alternate the old 2,048 and current 16,384
+directory sizes on one server for six pairs. Reset clean pages
+under lock while idle, warm the random sequence and each outcome,
+then measure scheduler CPU and allocation without forced collection.
+All 14,336 resident slots filled. The larger directory exposed 3,995
+pages after hits versus 1,585. Published vectors stay immutable on
+eviction, so hit allocation grew from 3,927 to 6,451 bytes/read.
+Median GC CPU rose from 19 to 142 ms. Hits lost 6/6 CPU pairs
+(+29.19%), misses lost 4/6 (+3.37%). This regression escaped the
+50,000-row controls where the working set fit in cache.
+
+### Publication under eviction pressure
+
+[PostgreSQL's replacement strategy](../backend/storage/buffer/freelist.c)
+uses a page's usage count to protect frequently reused buffers.
+Here the cost comes from losing the ability to reuse a vector
+on eviction. Leave replacement order alone. When the cache is full,
+record the first locked hit in a bit per resident slot and publish
+on the second. With room left, continue sharing on the first hit.
+Reset the bit whenever a page enters a slot. The default bit vector
+uses 1,792 bytes of payload. Reader validation, pinning and the
+lifetime of published pages stay unchanged.
+
+Repeat the six alternating comparisons with the large directory in
+both arms, switching only the admission rule on a live server.
+Hits won 6/6, reducing CPU 13.86%, elapsed 8.69% and allocation
+42.38% (6,453 to 3,718 bytes/read). Misses split 3/6, with CPU
+down 0.11% and allocation down 5.42%. The count of published pages
+after hits fell from 3,995 to 1,218.
+
+On the compiled candidate, alternate the production check with
+unconditional admission. Force GC outside each measurement as in
+the fresh driver. At depth 32, varchar hits won 5/6 (CPU −5.47%,
+elapsed −3.43%, allocation −42.37%, GC CPU 43.0 → 23.6 ms).
+Misses won 2/6 (+3.25%, +3.23%, −5.46% respectively). Bigint
+split 3/6 on hits (+0.51% CPU) and 3/6 on misses (−3.09% CPU).
+It held 9,224 pages after each batch, below the pressure threshold.
+
+Repeat the fresh measurements with the admission change. These
+runs include host variation. In particular bigint hit CPU jumped
+from 0.32 to 0.56 seconds between the second and third samples
+with unchanged bytes per read. Keep all samples.
+
+| Key and depth | CPU vs C | Elapsed vs C | Lisp bytes/read | GC ms/batch |
+|---|---:|---:|---:|---:|
+| varchar(127), 32 | 2.400 / 1.947 | 1.788 / 1.425 | 3,802 / 1,879 | 24 / 2 |
+| int8, 32 | 3.333 / 2.400 | 2.002 / 1.395 | 1,828 / 1,750 | 2 / 2 |
+| varchar(127), 1 | 1.047 / 1.099 | 0.847 / 0.945 | 3,802 / 1,879 | 23 / 1 |
+
+| Key and depth | Ready KiB C / Lisp | Peak KiB C / Lisp | Growth KiB C / Lisp |
+|---|---:|---:|---:|
+| varchar(127), 32 | 14,776 / 159,720 | 165,644 / 590,876 | 150,868 / 431,156 |
+| int8, 32 | 14,520 / 160,376 | 91,524 / 380,688 | 77,004 / 220,312 |
+| varchar(127), 1 | 14,700 / 159,640 | 165,804 / 568,672 | 151,104 / 409,032 |
+
+Across the three fresh fixtures, CPU passes at 3× went from 30 to
+27/30 pairs and six to five of six medians. At 2× they went from
+19 to 17 pairs and four to three medians. Both runs passed 30/30
+growth pairs at 3× and none at 2×. Keep the allocation saving and
+the repeated same-server hit win. Neither the serial speedup nor
+the pipelined slowdown against C measures the policy in isolation.
+At depth 32, median Lisp CPU per varchar batch rose from 0.48 to
+0.59 seconds for hits and 0.26 to 0.36 for misses. Serial hits
+changed from 1.36 to 1.35 seconds while C rose from 0.76 to 1.28.
+Serial misses fell from 1.71 to 1.01 seconds on Lisp and rose
+from 0.66 to 0.92 on C.
+
+Repeat the [four-client controls](BENCHMARKING-probes.md#p08-shared-directory-sizing)
+at 50,000 rows on CPUs 5, 7, 10 and 12 in both startup orders.
+The candidate won 45/100 with paired CPU up 1.18%, elapsed up
+2.67% and allocation flat. CPU passes changed from 81 to 78 at
+3× and zero to six at 2×. Both builds passed nine of ten medians
+at 3×. Bigint misses went from 3.121 to 3.369×. Varchar split
+10/20 and passed all 20 at 3×. All candidate RSS growth pairs
+met 2×. Maximum absolute peaks for C / parent / candidate were
+48,668 / 197,648 / 197,680 KiB, with maximum growth of
+34,348 / 37,144 / 37,224 KiB, using per-backend maxima for C.
+
+The [retirement test](t/rove/wal-dirty-page-tests.lisp) initially
+expected the publishing reader to skip the borrow after a rewrite.
+It now checks that this reader still borrows, then the next reader
+uses the immutable entry without borrowing. Strict compilation,
+portal snapshots, 2,639 unit tests and 1,178 legacy checks passed.
+
+Local archive `../pg-ha-artifacts/pg-wide-cache.mR0wbN` includes
+the commands, raw measurements, boundary checks and report script.
+
 ## Clean pages for demand reads
 
 This trial raised the [storage manager](backend/storage/smgr.lisp) limit

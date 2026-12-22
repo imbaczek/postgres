@@ -667,6 +667,27 @@
                               (smgr-shared-slot *smgr-shared-reads* first))))
         (rove:ok (published 1)))))
 
+(rove:deftest shared-clean-hits-follow-slot-replacement
+    (let ((*smgr-clean-limit-pages* 1)
+          (*smgr-clean-pages* (make-hash-table :test #'equal))
+          (*smgr-clean-slots* #())
+          (*smgr-clean-next-slot* 0)
+          (*smgr-clean-repeat-hits* #*)
+          (*smgr-shared-reads* nil))
+      (smgr-clear-clean-pages-locked 1)
+      (dolist (key '(1 2))
+        (smgr-store-clean-page-locked key 0 (make-page))
+        (smgr-publish-clean-hit 0 key)
+        (rove:ok (not (smgr-published-entry-p (svref *smgr-clean-slots* 0))))
+        (smgr-publish-clean-hit 0 key)
+        (rove:ok (smgr-published-entry-p (svref *smgr-clean-slots* 0)))
+        (smgr-remove-clean-page-locked key))
+      (setf *smgr-clean-limit-pages* 2)
+      (smgr-clear-clean-pages-locked *smgr-clean-limit-pages*)
+      (smgr-store-clean-page-locked 3 0 (make-page))
+      (smgr-publish-clean-hit 0 3)
+      (rove:ok (smgr-published-entry-p (svref *smgr-clean-slots* 0)))))
+
 (rove:deftest shared-clean-reads-survive-retirement
     (call-with-wal-scan-test-files
      nil 0
@@ -690,7 +711,7 @@
               (one (btree-page-build (list (list key 11 1)) nil))
               (two (btree-page-build (list (list key 22 2)) nil)))
          (flet ((warm ()
-                  (dotimes (i 2)
+                  (dotimes (i 3)
                     (with-buf-read-page (page node 1)
                       (rove:ok (equalp page one))))))
            (unwind-protect
@@ -716,7 +737,11 @@
                       (rove:ok (equalp new two)))
                     (rove:ok (equalp held one)))
                   (with-buf-read-page (page node 1)
-                    (rove:ok (equalp page two)))
+                    (rove:ok (equalp page two))
+                    (rove:ok (null (buf-shared-clean-hit node 1 :main))))
+                  (with-buf-read-page (page node 1)
+                    (rove:ok (buf-page-borrowed-p page))
+                    (rove:ok (eq page (buf-shared-clean-hit node 1 :main))))
                   (with-buf-read-page (held node 1)
                     (rove:ok (eq held (buf-shared-clean-hit node 1 :main)))
                     (rove:ok (not (buf-page-borrowed-p held)))
@@ -1643,6 +1668,7 @@
   (let* ((*smgr-clean-limit-pages* 5)
          (*smgr-clean-pages* (make-hash-table :test #'equal))
          (*smgr-clean-slots* (make-array 5 :initial-element nil))
+         (*smgr-clean-repeat-hits* (make-array 5 :element-type 'bit :initial-element 0))
          (*smgr-clean-next-slot* 0)
          (tags (list (smgr-clean-tag node :main block)
                      (smgr-clean-tag node :main (logxor block 1))
