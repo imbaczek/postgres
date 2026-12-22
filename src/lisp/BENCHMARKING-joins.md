@@ -1572,13 +1572,50 @@ passed 35/36 with one mixed sample at 3.73× and a 2.00× median.
 All 81 met 2× RSS growth. Local archive `pg-window-sort.3twfxe`
 contains the drivers, storage traces and raw results. Suite v1 is unchanged.
 
+## Moving extrema with wide peer groups
+
+The [executor](backend/executor/exec_cursor_window.lisp) now checks the
+number of candidates retained by each MIN/MAX queue after discarding
+values displaced by the incoming row. NULLs and filtered rows take
+no slots. Ties remain in arrival order. If a queue would overflow,
+close both inverse readers and restart all aggregates from the current
+frame head, as in [eval_windowaggregates](../backend/executor/nodeWindowAgg.c#L914).
+Only replayable inputs qualify. The memory budget and the planner's
+conservative admission estimate are unchanged.
+
+On the existing 5,000-row [spill test](t/interop/windows.py) at 64 KiB,
+the 4,200-row peer group now stays in two queues of 4,080 slots each.
+Replacing the nullable input with constant 4 forced a genuine overflow
+and one restart. Both results matched C. Each timed observation executes
+the original query three times. On CPU 10 alternate the order of the
+two implementations around C for six triples per case.
+
+| Case | CPU wins | Paired CPU | Elapsed | Allocation | CPU pairs within 3× C |
+|---|---:|---:|---:|---:|---:|
+| Wide peer group | 6/6 | −17.02% | −7.92% | −12.49% | 6 → 6 |
+| Eight bounded queue controls | 25/48 | −0.73% | −1.70% | 0.00% | 45 → 47 |
+
+Across three fresh server pairs per build on CPU 6, wide-peer CPU
+fell from 2.663× to 2.295× C. Both builds passed 27/27 CPU pairs at
+3×, 18/27 at 2× and 27/27 RSS growth pairs at 2×. Maximum peak /
+growth in MiB was 162.08 / 5.88 → 161.30 / 5.44 for Lisp and
+18.41 / 4.24 → 18.34 / 4.23 for C.
+
+The separate 15-query sequence on CPU 8 passed 45 → 44 of 45 CPU
+pairs at 3× and 44 → 42 at 2×. All growth pairs passed 2×. Bigint AVG
+uses no extrema queue. Its three samples incurred 7.735 ms of GC CPU
+in total versus zero before. Median CPU rose from 1.593× to 2.851× C
+with one 3.004× miss. Keep this sequence as a GC control.
+Run `python3 results.py` in `../pg-ha-artifacts/pg-extrema-live.GaKzib`
+for comparisons against `ef494e08351`. Suite v1 is unchanged.
+
 ## Bounded queues for moving extrema
 
 The [executor](backend/executor/exec_cursor_window.lisp) divides spare
 partition memory among circular MIN/MAX queues. The planner still
 requires room for the entire estimated input to price inverse
-transitions. At execution, the actual frame width determines whether
-the queues can advance. Before the first oversized frame, close both
+transitions. In this earlier version, the actual frame width determined
+whether the queues could advance. Before the first oversized frame, close both
 inverse readers and restart aggregation from that frame's head as in
 [eval_windowaggregates](../backend/executor/nodeWindowAgg.c). Replay
 continues until partition end. A 4,200-row peer group triggered exactly

@@ -162,9 +162,9 @@ lazy stores whose retained rows can still grow."
     (and capacity (or (zerop capacity) (= capacity size)))))
 
 (defun make-moving-window-extremum (kind size)
-  "Keep a monotone circular queue for frames of at most SIZE rows.
-Retain ties in arrival order. COUNT is the non-NULL frame count after
-this step, reset on disjoint frames."
+  "Keep up to SIZE candidates, including ties in arrival order.
+Signal overflow to the bounded aggregator only after removing dominated
+values. COUNT is the non-NULL frame count, reset on disjoint frames."
   (let ((queue (make-array size :element-type '(signed-byte 64)))
         (minimum-p (eq kind :min))
         (head 0) (used 0))
@@ -178,7 +178,7 @@ this step, reset on disjoint frames."
                                 (let ((last (aref queue (slot (1- used)))))
                                   (if minimum-p (< value last) (> value last))))
                      do (decf used))
-               (assert (< used size))
+               (when (= used size) (throw 'window-extrema-full nil))
                (setf (aref queue (slot used)) value)
                (incf used))
               ((= value (aref queue head))
@@ -274,8 +274,10 @@ The caller consumes the borrowed result vector before advancing either reader."
        (lambda () (close-aggregate-transition-states (window-transition-states transition)))))))
 
 (defun make-bounded-window-aggregator (store aggregates readers capacity)
-  "Switch permanently to replay before advancing the first oversized frame.
-Use actual row bounds because RANGE peers can widen a frame arbitrarily.
+  "Replay from the current head only if a candidate queue fills.
+Wide frames can have few candidates after FILTER, NULLs and domination.
+Only replayable inputs reach this path, so a partially advanced frame
+can be discarded and evaluated again without duplicating side effects.
 The partition store owns the inverse readers. Close them early on a switch
 to release spill streams and buffers before opening the replay reader."
   (multiple-value-bind (step entering leaving)
@@ -285,11 +287,14 @@ to release spill streams and buffers before opening the replay reader."
         (let ((close nil))
           (values
            (lambda (head tail)
-             (when (and (null close) (> (- tail (car head)) capacity))
-               (setf step nil)
-               (unwind-protect (close-sql-iterator entering) (close-sql-iterator leaving))
-               (multiple-value-setq (step close) (make-replaying-window-aggregator store aggregates)))
-             (funcall step head tail))
+             (block advance
+               (unless close
+                 (catch 'window-extrema-full
+                   (return-from advance (funcall step head tail)))
+                 (setf step nil)
+                 (unwind-protect (close-sql-iterator entering) (close-sql-iterator leaving))
+                 (multiple-value-setq (step close) (make-replaying-window-aggregator store aggregates)))
+               (funcall step head tail)))
            (lambda () (when close (funcall close))))))))
 
 (defun make-window-frame-aggregator (store aggregates moving-head-p)

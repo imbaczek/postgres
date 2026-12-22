@@ -128,8 +128,8 @@
       (rove:ng (moving-window-extrema-capacity aggregates 5000 spool)))))
 
 (rove:deftest moving-extrema-retire-inverse-readers-before-replay
-    (let* ((entries (map 'simple-vector (lambda (v) (cons (cons #() (vector v)) nil)) '(4 3 2 1)))
-           (store (make-indexed-replay-view 4 entries))
+    (let* ((entries (map 'simple-vector (lambda (v) (cons (cons #() (vector v)) nil)) '(3 4 2 2 5 1)))
+           (store (make-indexed-replay-view 6 entries))
            (aggregates '((:kind :min :input (:col 1 :type :int4) :type :int4)))
            (readers (map 'simple-vector #'bind-moving-aggregate-input aggregates)))
       (unwind-protect
@@ -139,8 +139,13 @@
                     (rove:ok (equalp #(3) (funcall step '(0) 2)))
                     (rove:ok (and (= 2 (length inverse)) (every #'sql-iterator-next-function inverse)))
                     (rove:ok (equalp #(2) (funcall step '(0) 3)))
+                    ;; A third row displaced both earlier candidates. Ties still
+                    ;; consume separate slots until the matching rows leave.
+                    (rove:ok (equalp #(2) (funcall step '(0) 4)))
+                    (rove:ok (every #'sql-iterator-next-function inverse))
+                    (rove:ok (equalp #(2) (funcall step '(1) 5)))
                     (rove:ok (notany #'sql-iterator-next-function inverse))
-                    (rove:ok (equalp #(1) (funcall step '(2) 4))))
+                    (rove:ok (equalp #(1) (funcall step '(2) 6))))
                (funcall close)))
         (close-query-replay-store store))))
 

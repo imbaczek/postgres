@@ -1182,6 +1182,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The P06 controls passed 24/24 at 3× CPU and 2× RSS growth.
 - [x] Maintain [moving integer MIN/MAX](BENCHMARKING-joins.md#moving-integer-minima-and-maxima)
   within the partition budget. All 15 fresh extrema pairs passed 2× CPU and RSS growth.
+  [Tracking retained candidates](BENCHMARKING-joins.md#moving-extrema-with-wide-peer-groups)
+  kept a 4,200-row peer group within two 4,080-slot queues. Wide-peer
+  CPU fell 17.02% and allocation 12.49%. All 27 fresh CPU pairs met 3×.
 - [x] Investigate conditional SUM after moving extrema in the fresh window
   sequence. [Direct RANGE projection](BENCHMARKING-joins.md#direct-projection-of-range-aggregates)
   reduced allocation in all 180 pairs. Conditional SUM fell from 3.980×
