@@ -2,6 +2,64 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P03 bounded range tail checks
+
+The [window qualification](BENCHMARKING.md#suite-v1-after-window-peer-and-projection-changes)
+at `92a95349b14` had three individual P03 misses. All three phases
+passed every sample in six subsequent full [million-row matrices](t/range-reference.py)
+on the same engine and harness. Each matrix used three fresh server pairs,
+checked the ordered rows, and retained all 45 phases. Plan shapes matched
+the qualification after removing costs and row estimates.
+
+| Bounded range | Original worst CPU | Follow-up median CPU | Follow-up worst CPU | CPU ≤3× |
+|---|---:|---:|---:|---:|
+| 1 bp, LIMIT 10 | 3.858× | 1.562× | 1.982× | 18/18 |
+| 100 bp, LIMIT 10000 | 5.498× | 1.696× | 1.929× | 18/18 |
+| 1000 bp, LIMIT 10000 | 3.256× | 1.667× | 2.027× | 18/18 |
+
+With P03 pinned to CPU 9 the standalone matrix passed 135/135 CPU
+pairs. The previous qualification ran the index reference on CPU 8,
+which shares a core with CPU 9 in the guest topology. Running that job
+on CPUs 8, 12, 12 and 8 in turn yielded 270/270 P03 CPU passes at each
+placement. Sharing a core alone did not reproduce the original misses.
+
+The sixth matrix ran alongside all three other reference groups on
+distinct cores. It passed 134/135 CPU pairs. The 5000 bp LIMIT 10000
+case missed once at 8.901× with zero measured GC. Across the six
+matrices CPU passed 809/810 pairs and RSS growth passed 810/810.
+Independent maxima in MiB were 156.45 ready, 269.23 peak and 112.89
+growth for Lisp and 14.16 ready, 109.13 peak and 95.03 growth for C.
+
+The four-group confirmation passed 121/121 CPU medians, 361/363 CPU
+pairs and 363/363 RSS growth pairs. The other CPU miss was P01 serial
+mixed at 4.373×. C failed to start partway through the index group.
+The archive retains its partial log and the full replacement index run.
+These results leave the frozen Suite v1 score unchanged.
+
+For a separate diagnostic, keep each of three fresh server pairs after
+the normal range matrix. Repeat the 15 bounded queries ten times with
+the same EXPLAIN, warmup and row checks. Retain the thread contributions
+from the existing CPU snapshots. The middle run overlapped other reference
+jobs for part of its duration.
+
+| Diagnostic | Three target phases ≤3× CPU | All bounded pairs ≤3× CPU |
+|---|---:|---:|
+| Standalone before | 90/90 | 449/450 |
+| Overlapping | 85/90 | 425/450 |
+| Standalone after | 90/90 | 446/450 |
+
+No miss recorded GC. The backend thread alone exceeded the limit in
+22 of the 25 misses in the overlapping run. The same run showed slow
+periods spanning multiple query shapes. The measurements do not identify
+an executor bottleneck or establish the cause of the original spikes.
+For a standalone check, keep other reference jobs off the host until
+the range run finishes. Keep any concurrent observations in the report.
+
+In `../pg-ha-artifacts/pg-range-tails.EjyMoa`, run `python3 verify.py`,
+`python3 aggregate.py` and `python3 diagnostic.py threads loaded after`.
+The original records are in `prior.jsonl`. The placement sequence and
+four-group commands are in `crossover.sh` and `confirm.sh`.
+
 ## P02 shared sort key extraction
 
 PostgreSQL [extracts the leading key from the input slot](../backend/utils/sort/tuplesortvariants.c#L748)

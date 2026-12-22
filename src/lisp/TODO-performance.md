@@ -16,6 +16,11 @@ at `92a95349b14` passed 167/167 phases and 1,285/1,285 pairs for both
 CPU and RSS growth within 3×, plus 29/29 diagnostics. Independent checks
 passed 121/121 CPU medians, 360/363 CPU pairs and 363/363 RSS growth
 pairs. Three P03 bounded ranges each had one CPU miss.
+The [P03 follow-up](BENCHMARKING-diagnostics.md#p03-bounded-range-tail-checks)
+on the same engine passed 54/54 CPU pairs for those three phases and
+809/810 across six full range matrices. Repeated probes still showed
+occasional misses under concurrent load. Run the standalone range check
+separately when diagnosing these tails.
 
 The [shared page admission qualification](BENCHMARKING.md#suite-v1-after-shared-page-admission-changes)
 at `8a0f98ab596` passed 167/167 CPU medians, 161/167 complete phases
