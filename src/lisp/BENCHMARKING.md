@@ -69,9 +69,69 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after shared heap visibility reads
+
+The [current phase table](performance-v1-current.csv) covers `4e312ddad4b`
+on CPU 6. Changes since the [window state run](#suite-v1-after-window-state-reuse)
+include partial index filtering, numeric storage, moving extrema,
+RANGE positioning, ANALYZE sampling and shared heap visibility reads.
+Every scored pair met both 3× limits. All RSS growth pairs met 2×,
+so joint counts equal CPU counts.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 167/167 | 1,285/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 158/167 | 143/167 | 1,240/1,285 | 167/167 | 1,285/1,285 |
+
+The highest CPU ratio was 2.496× on P11 nested UUID, sample 13.
+The highest growth ratio was 1.344× on a P08 full-width miss.
+Maximum absolute peak RSS was 247,584 KiB for Lisp and 111,904 KiB
+for C. Maximum growth above each server's ready RSS was 87,948 and
+97,388 KiB respectively.
+
+At 2× CPU the suite gained seven medians, 17 complete phases and
+59 pairs. P11 gained 36 pairs, P08 gained 18, P10 gained three and
+P05 gained two. The remaining nine medians above 2× were six point
+reads and three joins. The highest was P08 text127 hits at 2.223×.
+Separate qualifications include changes in both engines' measured
+CPU. For example, P08 full-width hits went from 2.099× to 1.911×
+while Lisp rose from 150.20 to 164.04 ms and C rose from 70.65 to
+85.92 ms. See the [paired scan results](BENCHMARKING-diagnostics.md#p02-shared-visibility-readers)
+for the isolated effect of inlining visibility reads.
+
+The four independent groups passed 121/121 CPU medians and 358/363
+pairs at 3×, up three pairs. All RSS growth pairs met 2×. Peak and
+growth are independent maxima in KiB.
+
+| Supplemental run | CPU core | CPU pairs ≤3× | CPU pairs ≤2× | Peak Lisp / C | Growth Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Workload | 11 | 89/90 | 56/90 | 165,176 / 29,812 | 5,160 / 15,564 |
+| Range | 9 | 133/135 | 128/135 | 275,032 / 100,044 | 114,884 / 85,664 |
+| Index | 8 | 112/114 | 98/114 | 172,824 / 31,376 | 12,816 / 17,060 |
+| Planner | 14 | 24/24 | 24/24 | 165,620 / 28,628 | 6,088 / 13,908 |
+
+Each miss occurred once without measured GC. P01 tracking-off serial
+mixed reached 3.047× (median 2.437×). P03 bounded 1% LIMIT 10000 and
+10% LIMIT 100 reached 3.034× and 3.949× (medians 1.840× and 1.730×).
+P04 concurrent distinct unique and four equal key groups reached
+3.163× and 3.123× on their first samples (medians 2.431× and 2.107×).
+Lisp allocated 1,876,832 and 1,924,288 bytes respectively in every
+sample of those builds.
+
+Archive `../pg-ha-artifacts/pg-visibility-suite.dT7CvT` retains the
+single run. The manifest and 232 frozen Python hashes matched. All
+13 report tests and all 161 jobs including 29 diagnostics passed
+without retries. Hashes of the 132 scored jobs held through diagnostics.
+Regeneration reproduced the report JSON and phase CSV byte for byte.
+All 45 P05 Lisp plans, 118 P06 reference records, nine P06 execution
+node sequences and 48 supplemental planner node sequences matched.
+C retained the P05 mixed sequential scan with a new row estimate.
+P01 point reads held at 3,715 bytes per query without tracking and
+6,083 with tracking, with no measured GC.
+
 ## Suite v1 after window state reuse
 
-The [current phase table](performance-v1-current.csv) covers `203c6166e1a`
+The earlier qualification covered `203c6166e1a`
 on CPU 6. The 12 commits since the [packed sort run](#suite-v1-after-packed-window-sorts)
 include aggregate transitions, stacked windows, incremental sorting
 under LIMIT and P01 allocation changes. All RSS growth pairs met 2×,

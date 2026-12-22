@@ -11,6 +11,16 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [shared heap visibility qualification](BENCHMARKING.md#suite-v1-after-shared-heap-visibility-reads)
+at `4e312ddad4b` passed 167/167 CPU phases and 1,285/1,285 pairs
+at 3×. Every RSS growth pair met 2× and all 29 diagnostics passed.
+At 2× CPU passed 158 medians, 143 phases and 1,240 pairs. Only the
+parameterized index join exceeded 2× on median in each of the last
+three qualifications (2.004×, 2.067× and 2.042×). The independent
+groups passed 121/121 CPU medians and 358/363 pairs at 3×. Keep
+serial mixed transactions, bounded ranges and concurrent builds in
+the controls. The separate post-delete VACUUM gap remains open.
+
 The [window state qualification](BENCHMARKING.md#suite-v1-after-window-state-reuse)
 at `203c6166e1a` held 167/167 CPU medians and 166/167 complete phases
 at 3×. Two P11 int4 view samples missed, leaving 1,283/1,285 pairs.
