@@ -617,7 +617,8 @@
 
 (cl-spec:defproperty vacuum-visible-pack-matches-general-pruning
     ((width (range integer 1 144)) (stride (range integer 1 6))
-                                   (indexed (member nil t)) (cutoff (member 9 15)))
+                                   (indexed (member nil t)) (cutoff (member 9 15))
+                                   (previously-pruned (member nil t)))
   (:about vacuum-pack-visible-survivors)
   (:trials (:normal 64))
   (let* ((*next-xid* 100)
@@ -634,7 +635,10 @@
     (loop for slot from 1 to 16
           for row = (vector (make-string (+ width slot) :initial-element #\x))
           for xmax = (if (zerop (mod slot stride)) 20 0)
-          do (page-add-item source (form-heap-tuple row columns 10 xmax 0 1 slot)))
+          for xmin = (if (and previously-pruned (oddp slot)) +frozen-xid+ 10)
+          do (page-add-item source (form-heap-tuple row columns xmin xmax 0 1 slot)))
+    ;; Leave a hole between surviving slots, as after an earlier index pass.
+    (when previously-pruned (page-mark-unused source 7))
     (let ((expected (copy-seq source))
           (original (copy-seq source)))
       (multiple-value-bind (removed offsets live)
@@ -642,7 +646,8 @@
         (multiple-value-bind (pending retained reclaimed status survivors dead-count write-p compacted-p)
             (vacuum-scan-page-proposal expected 30 cutoff nil (not indexed) t)
           (and write-p compacted-p (= status 3) (zerop retained)
-               (= removed (+ reclaimed dead-count) (floor 16 stride))
+               (= removed (+ reclaimed dead-count)
+                  (- (floor 16 stride) (if (and previously-pruned (zerop (mod 7 stride))) 1 0)))
                (equalp offsets pending) (= live survivors)
                (equalp original source) (equalp proposal expected)))))))
 

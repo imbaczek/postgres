@@ -2228,6 +2228,59 @@ the discarded prototype, paired drivers, reports, and raw records.
 Run `python3 floors.py` and `python3 costs.py` there to reproduce
 the CPU breakdown.
 
+### Repeated pruning of frozen pages
+
+After an earlier cleanup, a frozen insert or a reusable slot sent
+[the one-pass packer](backend/access/vacuum/vacuumlazy.lisp) back to
+the general scan. Accept frozen survivors with no deleter and leave
+unused slots clear at their original positions. Existing dead slots
+still require the general path. Newly removed indexed tuples retain
+dead pointers until index cleanup. The generated test compares the
+entire result with general pruning and checks the source is unchanged.
+
+This diagnostic is outside Suite v1. For each of the six bulk and
+holdout layouts in [vacuum-reference.py](t/vacuum-reference.py), load
+once and vacuum, then delete surviving IDs divisible by 10, 7, 13,
+9, 11 and 8 in turn. Time only the VACUUM after each DELETE. Check
+count and ID sum after every pass and all-frozen coverage after a
+final VACUUM (FREEZE). Repeat from a fresh table for each sequence.
+
+Against `e17e3da305d`, three ABBA blocks per layout on a shared server
+won 139/180 later cleanups (median paired CPU −13.43%, wall −13.01%).
+First cleanups won 16/36 (+2.44% CPU). Separate builds with C reversed
+execution order between samples, four sequences per layout per engine.
+
+| Cleanup | CPU wins | CPU change | Wall change | Median CPU/C before → after |
+|---|---:|---:|---:|---:|
+| First | 13/24 | −1.04% | −1.64% | 4.554× → 4.543× |
+| Later | 107/120 | −13.46% | −13.08% | 5.011× → 4.104× |
+| All | 120/144 | −11.66% | −11.11% | 4.939× → 4.165× |
+
+Later CPU fell on all six layout medians. Indexed varchar had the
+smallest gain (−4.50%) and flat total CPU (189.1 → 189.2 ms).
+Across all passes CPU totaled 1,821.4 → 1,602.6 ms, including
+109.9 → 106.4 ms GC. Allocation stayed near 1,240 MB. CPU passes
+at 3× rose from 1 to 9/144, with 0/36 case-by-stride medians passing.
+RSS growth passed 144/144 at 3× in both builds and 118 → 115 at 2×.
+Maximum absolute peak and growth above ready in KiB were 253,944
+and 94,160 before, 254,080 and 94,460 after, and 57,848 and 43,336
+for C.
+
+The unchanged four cleanup groups won 178/396 CPU comparisons
+(+1.26% paired median CPU, +1.53% wall, flat allocation). Both builds
+passed 295/396 CPU pairs and 28/38 medians at 3×. At 2× CPU pairs
+rose from 289 to 291 and medians from 27 to 28. All 396 RSS growth
+pairs passed 2× in both builds. Maximum peak and growth in KiB were
+273,188 and 113,656 before, 272,672 and 113,020 after, and 144,660
+and 130,256 for C. The 96 ordinary post-delete passes won 45 pairs
+(+0.42% CPU, median CPU/C 4.313× → 4.454×). Neither build passed
+any of those 96 at 3×. The speedup applies to repeated cleanup.
+
+In `../pg-ha-artifacts/pg-prune-repeat.Nt9MMw`, run `python3 verify.py`
+for sequence coverage and ratios, `python3 report.py bulk.jsonl holdout.jsonl`
+for shared-server pairs, `python3 report.py repeatbulk.jsonl repeatholdout.jsonl`
+for separate builds and `python3 pairs.py` for the unchanged controls.
+
 ### Packing visible survivors during the heap scan
 
 After a page yields removable tuples or pending index offsets,

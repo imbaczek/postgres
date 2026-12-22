@@ -337,7 +337,7 @@ Compact redo actions cannot describe these additional changes."
        (xid-committed-p xmin)))
 
 (defun vacuum-pack-visible-survivors (source page oldest-xmin indexed)
-  "Pack a page of normal tuples with old committed inserts and deletes.
+  "Pack old committed rows, preserving reusable slots from earlier pruning.
 Return the number removed, indexed offsets and live count. NIL requires
 the general scan. Unlike PAGE-COMPACT, classify and freeze each survivor
 as it moves, without first copying the source or making a second pass."
@@ -350,25 +350,26 @@ as it moves, without first copying the source or making a second pass."
     (initialize-compacted-page-header source page (page-lp-count source))
     (do-page-items (source slot off flags len)
       (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
-      (unless (= flags +lp-normal+) (return-from vacuum-pack-visible-survivors nil))
-      (multiple-value-bind (raw-xmin xmin raw-xmax xmax) (vacuum-tuple-xids source off len)
-        (cond
-          ((zerop raw-xmax)
-           (unless (or (eql xmin xmin-cache)
-                       (and (>= raw-xmin +first-normal-xid+) (< xmin oldest-xmin)
-                            (xid-committed-p xmin) (setf xmin-cache xmin)))
-             (return-from vacuum-pack-visible-survivors nil))
-           (incf live)
-           (setf upper (copy-normal-page-item source page slot off len upper))
-           (page-set-u32 page (+ upper +heap-tuple-xmin-off+) +frozen-xid+))
-          ((or (eql xmax xmax-cache)
-               (and (< xmax oldest-xmin) (xid-committed-p xmax) (setf xmax-cache xmax)))
-           (incf removed)
-           (if indexed
-               (progn (page-set-lp page slot 0 +lp-dead+ 0)
-                      (setf offsets (btree-vacuum-add-block-offset offsets slot)))
-               (page-set-lp page slot 0 +lp-unused+ 0)))
-          (t (return-from vacuum-pack-visible-survivors nil)))))
+      ;; As in PAGE-COMPACT, the cleared line pointer already encodes LP_UNUSED.
+      (unless (= flags +lp-unused+)
+        (unless (= flags +lp-normal+) (return-from vacuum-pack-visible-survivors nil))
+        (multiple-value-bind (raw-xmin xmin raw-xmax xmax) (vacuum-tuple-xids source off len)
+          (cond
+            ((zerop raw-xmax)
+             (unless (or (= raw-xmin +frozen-xid+) (eql xmin xmin-cache)
+                         (and (>= raw-xmin +first-normal-xid+) (< xmin oldest-xmin)
+                              (xid-committed-p xmin) (setf xmin-cache xmin)))
+               (return-from vacuum-pack-visible-survivors nil))
+             (incf live)
+             (setf upper (copy-normal-page-item source page slot off len upper))
+             (page-set-u32 page (+ upper +heap-tuple-xmin-off+) +frozen-xid+))
+            ((or (eql xmax xmax-cache)
+                 (and (< xmax oldest-xmin) (xid-committed-p xmax) (setf xmax-cache xmax)))
+             (incf removed)
+             (when indexed
+               (page-set-lp page slot 0 +lp-dead+ 0)
+               (setf offsets (btree-vacuum-add-block-offset offsets slot))))
+            (t (return-from vacuum-pack-visible-survivors nil))))))
     (when (plusp removed)
       (setf (page-upper page) upper)
       (values removed offsets live))))
