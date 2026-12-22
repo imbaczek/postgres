@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 scheduling across identical servers
+
+After the [four-client threshold losses](BENCHMARKING-cache.md#second-chance-for-published-pages),
+compare two instances A and B of `8b2318aa174` against the same C
+observations. Keep the 50,000-row fixtures, all five key types, hits
+and misses, depth 32, four clients checking 3,000 reads each and five
+samples after warmup. Reverse startup and type order in the second
+block. Verify prepared index use after timing.
+
+The earlier comparison used server CPUs 5, 7, 10 and 12 with clients
+on 14, 16, 18 and 4. CPUs 4 and 5 share a physical core here. Alternate
+the fourth client between CPU 4 and CPU 2 in the same sessions.
+Separately, repeat the first block with the original client placement,
+alternating the shared four-core server mask with one fixed core per
+query backend. Apply each change to both engines before timing.
+
+| Placement | CPU pairs ≤3× A / B | CPU pairs ≤2× A / B | Median absolute A/B difference |
+|---|---:|---:|---:|
+| Original | 76 / 73 of 100 | 2 / 3 | 11.42% |
+| Separate client core | 77 / 69 of 100 | 2 / 2 | 11.88% |
+| Shared mask, separate run | 48 / 47 of 50 | 2 / 1 | 6.13% |
+| Fixed backend cores | 50 / 48 of 50 | 1 / 1 | 6.71% |
+
+Divide absolute differences by the slower server's CPU. In the
+original placement B lost all 20 int4 pairs to A. The faster instance
+used fewer backend scheduler time slices in 82/100 pairs, allocated
+less in 48 and spent less CPU in GC in 41. Median allocation was
+1,849 / 1,854 bytes per read and GC took 1.16 / 1.17 ms per batch.
+Socket waits can affect time-slice counts. The counts alone cannot
+identify a specific lock.
+
+Moving the client won 87/200 Lisp comparisons (+0.97% median CPU,
++0.63% elapsed) and 45/100 C comparisons (+0.74% CPU). Fixed backend
+cores won 57/100 Lisp comparisons (−1.00% CPU, +0.22% elapsed) and
+28/50 C comparisons (−0.43% CPU). Keep the original placement. Within
+each experiment both placements share process peaks. Every RSS growth
+pair met 2×. Maximum peak / growth in KiB was 198,116 / 37,532 for
+Lisp and 48,836 / 34,324 for C in the client comparison, 198,160 /
+37,544 and 48,584 / 34,180 in the backend comparison.
+
+In `../pg-ha-artifacts/pg-read-scheduling.cp6cFC` run
+`python3 report.py first.jsonl second.jsonl`, `python3 report.py pin.jsonl`
+and `python3 verify.py`. The two Lisp instances share a C denominator.
+Keep both experiments separate from Suite v1.
+
 ## P08 shared directory sizing
 
 On `064c5b225ef`, a fresh 50,000-row prepared varchar(127) fixture

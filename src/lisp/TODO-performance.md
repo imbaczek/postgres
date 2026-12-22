@@ -249,6 +249,10 @@ medians met 3×.
   from 93/100 to 72/100. Separate
   traces never entered the full-cache sweep on bigint or the smaller
   tables. Investigate four-client bigint and UUID variation separately.
+  [Identical servers](BENCHMARKING-probes.md#p08-scheduling-across-identical-servers)
+  differed by 11.42% on median CPU relative to the slower instance.
+  Moving a client off a sibling core and fixing backend placement
+  did little. Separate socket and lock waits before changing scheduling.
 - [x] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
   Isolating admission while retaining shared transaction state and query text
   publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).
