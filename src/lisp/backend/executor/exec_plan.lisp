@@ -795,10 +795,11 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                                   key))))
         (setf input (list :window-input keys input))))
     (dolist (stage (window-plan-stages prepared))
-      ;; The key projection allocates a private vector per row. Reserve the
-      ;; output slots there so its immediate consumer can fill them in place.
+      ;; The projection reserves every result slot. Nonterminal WindowAgg
+      ;; stages also return private, full-width rows, even after replay.
       (when (eq (first input) :window-input)
-        (nconc input (list (getf stage :width)))
+        (nconc input (list (getf stage :width))))
+      (when (member (first input) '(:window-input :window))
         (setf (getf stage :private-input-p) t))
       (setf input (list :window stage input)))
     ;; Record the pre-ProjectSet width, including window slots. The resumable

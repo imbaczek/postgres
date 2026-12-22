@@ -27,6 +27,14 @@ CASES = [
     "IGNORE NULLS OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY g,id",
     "SELECT lead(v,2,-id) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
+    "SELECT g,v,row_number() OVER w,sum(v) OVER w FROM win_input "
+    "WINDOW w AS (PARTITION BY g ORDER BY v RANGE BETWEEN CURRENT ROW AND CURRENT ROW) "
+    "ORDER BY g,v,3",
+    "SELECT id,row_number() OVER w,sum(v) OVER w FROM win_input "
+    "WINDOW w AS (PARTITION BY g ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+    "SELECT g,v,rank() OVER w,dense_rank() OVER w,count(*) OVER w FROM win_input "
+    "WINDOW w AS (PARTITION BY g ORDER BY v DESC NULLS LAST RANGE UNBOUNDED PRECEDING) ORDER BY g,v",
+    "SELECT id,rank() OVER (),dense_rank() OVER () FROM win_input ORDER BY id",
     "SELECT id, rank() OVER (ORDER BY v DESC NULLS LAST, id), "
     "sum(id) OVER (ORDER BY v DESC NULLS LAST) FROM win_input ORDER BY id",
     "SELECT id, rank() OVER (ORDER BY v NULLS LAST), "
@@ -432,10 +440,15 @@ def check_moving_extrema_spill(peers, base, socket):
                "sum(v) OVER (PARTITION BY i%10 ORDER BY i DESC), "
                "lag(v) OVER (PARTITION BY i%10 ORDER BY i DESC ROWS UNBOUNDED PRECEDING) "
                "FROM win_extrema ORDER BY i%10, i DESC")
+    # Keep the buffered LEAD result intact while a second stage reorders
+    # and fills another slot in the same row.
+    reordered = ("SELECT i, v, lead(v, 7) OVER (ORDER BY i), "
+                 "sum(i) OVER (ORDER BY i DESC ROWS UNBOUNDED PRECEDING) "
+                 "FROM win_extrema ORDER BY i")
     for memory in ("64kB", "4MB"):
         for peer in peers:
             peer.query(f"SET LOCAL work_mem = '{memory}'")
-        for statement in (sql, endpoints, mixed, stacked):
+        for statement in (sql, endpoints, mixed, stacked, reordered):
             expected, actual = [peer.query(statement) for peer in peers]
             assert len(expected) == 5000 and expected == actual, statement
     for peer in peers:

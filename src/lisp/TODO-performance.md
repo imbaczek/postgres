@@ -1258,6 +1258,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   from 26 to 40 of 48. Integer frames now cost 2.621× C. Reverse order
   and NULLS FIRST still require two sorts at 64 KiB (3.051× and 3.263×).
   The shorter prefix at 4 MiB remains at 3.344×.
+  [Peer tracking and private rows](BENCHMARKING-joins.md#p02-and-p06-peer-tracking-and-private-window-rows)
+  brought all three medians within 3×, raising passes from 13 to
+  15/16 medians and 40 to 43/48 pairs. GC moved to 64 KiB LAG,
+  which missed all three pairs at 3.544× median despite winning
+  seven of eight alternating CPU comparisons.
   Window costs still need correlated offsets, joint NULL densities,
   incompatible stacked sorts, computed key widths, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.

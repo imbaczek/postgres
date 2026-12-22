@@ -1178,6 +1178,10 @@ allowance. Presence can change on the next pull."
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
                           (first (getf stage :frame))))
+         ;; ROW_NUMBER uses only position. The group reader already
+         ;; identifies the end of each RANGE peer group for projection.
+         (track-peers (or (eq restart-frame :range)
+                          (some (lambda (f) (member (getf f :kind) '(:rank :dense-rank))) rankings)))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
          (single nil) (buffer nil) (reader nil) (results nil)
          (source (make-window-stage-source input stage
@@ -1199,8 +1203,10 @@ allowance. Presence can change on the next pull."
                (let ((saved (prog1 pending (setf pending nil))))
                  (values (first saved) t (second saved) nil (third saved)))
                (sql-iterator-next source)))
-         (row-partition (item) (subseq (car item) 0 (length partition)))
-         (row-peer (item) (subseq (car item) (length partition)))
+         (row-partition (item) (if partition (subseq (car item) 0 (length partition)) #()))
+         (row-peer (item)
+           (when track-peers
+             (if partition (subseq (car item) (length partition)) (car item))))
          (advance (item origins presence &optional same-group-p)
            (let ((*query-row-origins* origins)
                  (*query-row-presence* presence))

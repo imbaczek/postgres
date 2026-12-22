@@ -241,11 +241,13 @@ ordinary evaluation and a private copy if retained by the transition."
 
 (defun advance-window-transition (transition aggregates environment partition-key peer-key
                                   &optional restart-frame)
-  "Advance ranking state and reset aggregate state when a new frame begins."
+  "Advance ranking state and reset aggregate state when a new frame begins.
+A NIL peer key omits rank tracking for the whole stage. An empty vector
+still denotes a single peer group for RANK and DENSE_RANK."
   (let* ((position (window-transition-position transition))
          (same-partition (and (plusp position)
                               (window-key-equal-p partition-key (window-transition-partition-key transition))))
-         (same-peer (and same-partition
+         (same-peer (and peer-key same-partition
                          (window-key-equal-p peer-key (window-transition-peer-key transition)))))
     (when (or (not same-partition)
               (eq restart-frame :rows)
@@ -257,13 +259,14 @@ ordinary evaluation and a private copy if retained by the transition."
             (window-transition-dense transition) 1
             (window-transition-partition-key transition) (copy-query-sort-value partition-key)))
     (let ((position (incf (window-transition-position transition))))
-      (when (> position 1)
+      (when (and peer-key (> position 1))
         (destructuring-bind (rank dense)
             (window-rank-step position (window-transition-rank transition)
                               (window-transition-dense transition) same-peer)
           (setf (window-transition-rank transition) rank
                 (window-transition-dense transition) dense))))
-    (setf (window-transition-peer-key transition) (copy-query-sort-value peer-key))
+    (when peer-key
+      (setf (window-transition-peer-key transition) (copy-query-sort-value peer-key)))
     (when aggregates (step-window-aggregates transition aggregates environment))
     (values (window-transition-position transition)
             (window-transition-rank transition) (window-transition-dense transition))))

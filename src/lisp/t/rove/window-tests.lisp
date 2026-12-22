@@ -694,7 +694,7 @@
             (close-sql-iterator iterator)))
         (rove:ok (= visited 1) "a prefix/ranking consumer stops its source"))))
 
-(rove:deftest first-window-stage-owns-the-key-projection
+(rove:deftest window-stages-transfer-private-rows
     (let* ((*backend* nil)
            (*datum-origin-capture* t)
            (sql "SELECT rank() OVER(ORDER BY i), rank() OVER(ORDER BY i DESC)
@@ -705,7 +705,7 @@
            (keys (third inner)))
       (rove:ok (eq :window-input (first keys)))
       (rove:ok (getf (second inner) :private-input-p))
-      (rove:ok (not (getf (second outer) :private-input-p)))
+      (rove:ok (getf (second outer) :private-input-p))
       (let ((source (vector 42))
             (origins (vector :source)))
         (multiple-value-bind (row metadata)
@@ -714,10 +714,12 @@
           (rove:ok (equalp row (vector 42 42 +null+ +null+)))
           (rove:ok (equalp metadata #(:source :source nil nil)))
           ;; Observe decoration before any sort can detach the payload.
-          (dolist (node (list inner outer))
-            (let* ((stage (copy-list (second node)))
+          (dolist (node (list inner outer nil))
+            (let* ((stage (copy-list (second (or node inner))))
                    (input (make-sql-iterator (lambda () (values row t metadata))))
-                   (private-p (eq node inner)))
+                   (private-p (not (null node))))
+              ;; A direct scan still supplies borrowed rows.
+              (unless node (setf (getf stage :private-input-p) nil))
               (setf (getf stage :sort-required) nil)
               (let ((iterator (make-window-stage-source input stage)))
                 (unwind-protect

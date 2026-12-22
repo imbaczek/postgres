@@ -894,6 +894,55 @@ planning stayed at 17.50 MB. Candidate peak and maximum growth were
 Other jobs ran on separate cores. The supplemental archive is
 `../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
 
+## P02 and P06 peer tracking and private window rows
+
+Like [window_row_number](../backend/utils/adt/windowfuncs.c#L80),
+ROW_NUMBER only needs the position in the partition. Grouped stages
+now retain peer keys for RANK, DENSE_RANK and RANGE frames that reset
+at the current peer group. The reader still finds the end of each
+group before emitting shared aggregate results. Consecutive stages
+transfer writable rows because each reserves the full output width
+and replay provides private output rows. Borrowed scan rows still need
+padding. Terminal projections have a separate path.
+
+Repeat the [packed sort experiment](#p02-and-p06-packed-sorts-for-window-groups)
+against `6112fc26968`. Skipping unnecessary peer tracking alone won
+89/128 paired CPU comparisons and saved 16.54% median allocation.
+Fresh CPU passes fell from 40 to 39/48 at 3×. All six shorter-prefix
+samples included GC. With row transfer as well, the same-server test
+alternated the planner and both transition functions on CPU 10. The
+combined change won 101/128, saving 8.76% median CPU, 2.90% elapsed and
+23.01% allocation. Each row below combines both memory settings for
+the paired comparison. The last columns use fresh servers on CPU 8.
+
+| Query | CPU wins | Paired CPU | CPU/C at 4 MiB | CPU/C at 64 KiB |
+|---|---|---|---|---|
+| Computed peers | 13/16 | −9.41% | 2.067 → 2.174 | 2.229 → 2.359 |
+| Integer frames | 15/16 | −13.64% | 2.149 → 2.132 | 2.799 → 2.405 |
+| Partition | 8/16 | +0.04% | 1.795 → 1.994 | 2.024 → 2.180 |
+| Shorter prefix | 14/16 | −9.13% | 3.033 → 1.988 | 2.066 → 2.259 |
+| LAG | 12/16 | −5.79% | 1.950 → 1.734 | 2.061 → 3.544 |
+| Reverse order | 14/16 | −12.55% | 2.619 → 2.299 | 3.152 → 2.792 |
+| NULLS FIRST | 16/16 | −11.25% | 2.605 → 2.450 | 3.166 → 2.885 |
+| Single window | 9/16 | −1.06% | 1.961 → 2.077 | 2.404 → 2.342 |
+
+Fresh CPU medians at 3× rose from 13 to 15/16 and pairs from 40 to
+43/48. Both builds passed 12/48 at 2× and all 48 RSS growth pairs at
+2×. Allocation over the full sequence fell from 198.38 to 156.07 MB.
+GC moved from the 4 MiB shorter prefix to all three 64 KiB LAG
+samples, rising from 7.30 to 11.30 ms total. Subtracting measured GC
+for diagnosis gives 2.175× median on LAG. All scores include GC.
+Peak / growth in KiB was 162,368 / 2,860 → 163,008 / 3,508 for Lisp
+and 17,464 / 3,104 → 17,660 / 3,212 for C.
+
+The six independent controls held 18/18 CPU pairs at 3× and 18/18
+RSS growth pairs at 2×. CPU pairs at 2× fell from 12 to 11. Peak /
+growth was 160,652 / 696 → 160,236 / 696 KiB for Lisp and
+20,288 / 5,780 → 20,404 / 5,968 KiB for C. Fourteen additional
+three-stage checks matched C. Archive `../pg-ha-artifacts/pg-window-rank.lkyswO`
+contains the initial and combined runs, `report-owned.py`, `six-owned.py`
+and `verify.py`. These diagnostics are separate from Suite v1.
+
 ## P02 and P06 packed sorts for window groups
 
 The [group reader](backend/executor/exec_cursor_window.lisp) can take
