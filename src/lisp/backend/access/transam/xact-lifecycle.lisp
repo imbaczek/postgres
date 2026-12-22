@@ -196,6 +196,27 @@ Portal initialization can retain the current command ID by disabling advance."
         (release-backend-transaction-schema-lease backend))))
   (values))
 
+(defun wal-logical-info-finish-backend (backend preserve-failed)
+  "Like AtEOXact_LogicalCtl, avoid a shared update when nothing is pending.
+Call outside the XID lock with interrupts masked, as reset may need the lock.
+Only the owner can assign its real XID. A concurrent publisher replaces
+immutable reporting state for an XID-free owner, so an exact match needs
+no stores and cannot overwrite a newer publication. A mismatch or any
+retained ownership requires a fresh check and transition under the lock."
+  (let ((info *wal-logical-info*)
+        (cache (backend-logical-info-cache backend)))
+    ;; These pointers need not be sampled atomically. An old matching
+    ;; pair can precede publication, and a mismatch takes the locked path.
+    (sb-thread:barrier (:read))
+    (unless (and (eq (backend-thread backend) sb-thread:*current-thread*)
+                 (null (backend-xid backend))
+                 (wal-logical-info-current-storage-p info)
+                 (wal-logical-info-cache-valid-p cache)
+                 (wal-logical-info-cache-current-p cache info))
+      (sb-thread:with-mutex (*xid-lock*)
+        (wal-logical-info-finish-backend-under-xid-lock backend preserve-failed))))
+  (values))
+
 (defun reset-backend-transaction (b)
   "Release transaction resources and return B to idle.
 Detach the WAL obligation without modifying it, so a lexical owner can retain it.
@@ -224,9 +245,7 @@ so no interrupt can discard the owner of a virtual ID or its relation locks."
     (release-backend-transaction-snapshot b)
     (when (backend-virtual-reader-xid b)
       (release-xid (backend-virtual-reader-xid b) b))
-    (sb-thread:with-mutex (*xid-lock*)
-      (wal-logical-info-finish-backend-under-xid-lock
-       b (eq b *preserve-failed-logical-info-backend*)))
+    (wal-logical-info-finish-backend b (eq b *preserve-failed-logical-info-backend*))
     (setf (backend-explicit b) nil
           (backend-implicit-query-block b) nil
           (backend-isolation-level b) :read-committed

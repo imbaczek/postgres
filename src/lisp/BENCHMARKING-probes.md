@@ -2,6 +2,88 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P08 transaction cleanup without an assigned XID
+
+At `ec8f37089ac` use the [four-client placement](#p08-scheduling-across-identical-servers)
+on CPUs 5, 7, 10 and 12. Alternate sampling each backend's Linux
+wait channel with uninstrumented batches. Stop sampling at the first
+client completion to exclude idle backends waiting for the slowest
+client. Across two Lisp instances, 59,687 of 191,192 samples landed in
+poll and 5,607 in a futex wait. C spent 39,820 of 65,732 in epoll.
+Sampling added 2.10% Lisp and 4.51% C CPU on median. Without sampling,
+the four backends made 768 voluntary switches per Lisp batch versus 376
+for C, which matches four clients sending 94 batches each.
+
+Long waits are more likely to appear in samples. In a separate Lisp
+run, count voluntary switches around each dispatch using thread
+resource counters. Of 37,237 switches, Bind accounted for 9,390,
+Execute 2,396 and Sync 6,596. This cost 9.91% CPU. A more intrusive
+run (+44.81%) found 4,955 switches inside transaction reset and
+eight inside ReadyForQuery across 600,000 reads. The nested counts
+overlap. They identify where to experiment, without attributing
+every switch to a particular lock.
+
+[PostgreSQL](../backend/replication/logical/logicalctl.c#L290)
+applies pending logical decoding updates at transaction end.
+[Backend cleanup](backend/access/transam/xact-lifecycle.lisp#L199)
+now skips the XID mutex only on the owning thread when it has no
+real or retained XID, no pending change and a valid cache matching
+the current reporting generation, bit and storage identity. The
+reader never writes on a match. Both policy publication and CLOG
+rebinding publish initialized immutable objects. A mismatch still
+requires the original locked transition.
+
+Alternate the original and trial resets six times per outcome and
+type in one server per type. The prototype won 46/60 CPU pairs.
+On the compiled candidate, alternate the locked helper and the
+owner-checked helper. CPU fell 4.38% (37/60 wins), elapsed fell
+1.47%, voluntary switches fell 16.55% and allocation was flat.
+Bigint CPU rose 0.18%. The first UUID server compiled during startup
+and reached 330,644 KiB ready and 361,296 KiB peak. Keep all samples.
+Across the five servers maximum growth was 35,808 KiB. Fresh builds
+below used separate warm caches and the usual reference comparisons.
+
+Compare fresh servers against C in both startup orders. Keep the
+50,000 rows, 3,000 probes per client, all five key types, depth 32,
+both outcomes and five samples after warmup. Check each response and
+the prepared index plan. On four cores all ten candidate CPU medians
+met 3×, up from nine. Bigint misses improved from 3.024× to 2.460×.
+UUID misses rose 6.07% in paired CPU, reaching 2.808×. All three
+remaining 3× misses were UUID samples. Median allocation per read
+was 1,856 → 1,855 bytes and GC CPU was 1.22 → 1.14 ms per batch.
+
+| Placement | CPU wins | Median CPU | Elapsed | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|
+| Four cores | 62/100 | −4.95% | −3.98% | 84 → 97 | 9 → 11 |
+| One core | 58/100 | −0.47% | +1.22% | 100 → 100 | 87 → 86 |
+
+Both builds passed all 200 read comparisons at 2× RSS growth. On
+four cores the maximum absolute peak / growth in KiB was 197,652 /
+37,064 for the parent, 197,528 / 37,168 for the candidate and
+48,944 / 34,368 for C. On one core these were 197,660 / 37,232,
+197,592 / 37,180 and 48,704 / 34,456, using backend maxima for C.
+
+On 12 fresh P01 mixed runs, the candidate won four. Paired CPU rose
+2.33%, elapsed rose 4.14% and allocation rose 0.21%. Median CPU
+went from 2.082× to 2.089× C. Both builds passed 12/12 at 3× CPU
+and 2× growth. CPU passes at 2× fell from three to two. Maximum
+peak / growth in KiB was 161,140 / 504, 161,112 / 504 and 19,792 /
+5,216 for parent, candidate and C respectively.
+
+Strict compilation, 2,647 unit tests, 1,178 legacy checks, portal
+snapshots, physical replay and shutdown passed. In a separate
+process four owner threads completed two million cleanup calls while
+a publisher toggled the logical status 50,000 times including 50
+storage rebases. All 62,500 intermediate cache checks under the XID
+lock and the final checks matched the published state.
+
+In `../pg-ha-artifacts/pg-read-waits.kHAmtQ` run `python3 report.py
+waits.jsonl cs.jsonl probe.jsonl`, `python3 paired.py reset.jsonl
+compiled.jsonl`, `python3 controls.py guardadapt.jsonl reverse4.jsonl`,
+`python3 controls.py finalshared.jsonl reverse1.jsonl`, `python3
+mixedreport.py` and `python3 audit.py`. These supplemental comparisons
+leave Suite v1 unchanged.
+
 ## P08 scheduling across identical servers
 
 After the [four-client threshold losses](BENCHMARKING-cache.md#second-chance-for-published-pages),

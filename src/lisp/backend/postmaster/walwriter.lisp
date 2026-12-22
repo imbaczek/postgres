@@ -236,6 +236,8 @@ fail-stops rather than rolling those effects back."
     (validate-primary-wal-writer-clog-reset-plan-under-state-lock plan)
     (sb-thread:with-mutex (*xid-lock*)
       (sb-sys:without-interrupts
+        ;; Pair with the read barrier in WAL-LOGICAL-INFO-FINISH-BACKEND.
+        (sb-thread:barrier (:write))
         (setf (clog-reset-epoch-plan-consumed-p plan) t
               *wal-storage-incarnation* (clog-reset-epoch-plan-new-incarnation plan)
               *wal-fpw-state* (clog-reset-epoch-plan-fpw-replacement plan)

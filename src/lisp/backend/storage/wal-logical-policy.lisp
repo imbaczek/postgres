@@ -61,6 +61,13 @@ HELD-XID retains logical ownership in a failed block after resource cleanup."
     (error "invalid logical info cache transition"))
   (values))
 
+(defun wal-logical-info-cache-current-p (cache info)
+  "Compare already validated reporting state for a backend without a real XID."
+  (and cache (not (wal-logical-info-cache-pending cache))
+       (not (wal-logical-info-cache-held-xid cache))
+       (= (wal-logical-info-cache-generation cache) (wal-logical-info-generation info))
+       (eq (wal-logical-info-cache-enabled cache) (wal-logical-info-enabled info))))
+
 (defun wal-logical-info-deliver-cache (cache info xid)
   "Acknowledge INFO now, retaining the cached bit while a real XID is held."
   (wal-logical-info-check-cache-input cache info xid)
@@ -74,9 +81,7 @@ HELD-XID retains logical ownership in a failed block after resource cleanup."
             cache
             (%make-wal-logical-info-cache
              generation (wal-logical-info-cache-enabled cache) t held))
-        (if (and cache (= generation (wal-logical-info-cache-generation cache))
-                 (not (wal-logical-info-cache-pending cache))
-                 (eq (wal-logical-info-cache-enabled cache) (wal-logical-info-enabled info)))
+        (if (wal-logical-info-cache-current-p cache info)
             cache
             (%make-wal-logical-info-cache generation (wal-logical-info-enabled info) nil nil)))))
 
@@ -103,13 +108,16 @@ HELD-XID retains logical ownership in a failed block after resource cleanup."
          (notinline backend-p backend-xid backend-logical-info-cache
                     (setf backend-xid) (setf backend-logical-info-cache)))
 
+(defun wal-logical-info-current-storage-p (info)
+  (and (wal-logical-info-valid-p info)
+       (eq *wal-storage-incarnation* (wal-logical-info-incarnation info))
+       (<= (wal-logical-info-generation info) *wal-logical-info-generation*)))
+
 (defun wal-logical-info-current-under-xid-lock (&optional allow-uninitialized)
   (assert (sb-thread:holding-mutex-p *xid-lock*))
   (when (and allow-uninitialized (null *wal-logical-info*))
     (return-from wal-logical-info-current-under-xid-lock nil))
-  (unless (and (wal-logical-info-valid-p *wal-logical-info*)
-               (eq *wal-storage-incarnation* (wal-logical-info-incarnation *wal-logical-info*))
-               (<= (wal-logical-info-generation *wal-logical-info*) *wal-logical-info-generation*))
+  (unless (wal-logical-info-current-storage-p *wal-logical-info*)
     (error "logical info does not belong to current WAL storage"))
   *wal-logical-info*)
 
@@ -198,6 +206,8 @@ A full storage replacement requires all real XIDs and activation arms to drain."
               (when incarnation
                 (setf *wal-storage-incarnation* incarnation
                       *wal-logical-info-disable-pending* nil))
+              ;; Publish fully initialized objects to XID-free cleanup.
+              (sb-thread:barrier (:write))
               (setf *wal-logical-info* info
                     *wal-logical-info-generation* generation)
               (dolist (entry updates)

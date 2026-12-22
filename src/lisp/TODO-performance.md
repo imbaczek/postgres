@@ -253,6 +253,13 @@ medians met 3×.
   differed by 11.42% on median CPU relative to the slower instance.
   Moving a client off a sibling core and fixing backend placement
   did little. Separate socket and lock waits before changing scheduling.
+  [Transaction cleanup](BENCHMARKING-probes.md#p08-transaction-cleanup-without-an-assigned-xid)
+  reduced voluntary switches 16.55% in the compiled comparison. Skipping
+  redundant logical status updates brought four-core CPU passes from
+  84 to 97/100 at 3×. All ten medians passed. UUID misses rose 6.07%
+  to 2.808×. All 100 one-core CPU pairs passed 3× and all 200 read
+  comparisons passed 2× growth. Profile Bind and snapshot acquisition
+  together if four-core misses persist.
 - [x] Prototype [backend-local frame admission](BENCHMARKING-probes.md#four-client-admission-contention).
   Isolating admission while retaining shared transaction state and query text
   publication saved 10.81% CPU in a read-only diagnostic (58/60 wins).

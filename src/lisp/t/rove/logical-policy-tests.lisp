@@ -109,7 +109,7 @@
          (*wal-end-lsn* 0) (*wal-durable-lsn* 0)
          (*wal-pending-page-publication* nil) (*wal-pending-page-publication-tail* nil)
          (*clog-pending-commits* (make-hash-table :test #'eql))
-         (*active-xids* nil) (*next-xid* 42)
+         (*active-xids* nil) (*active-xid-backends* (make-hash-table :test #'eql)) (*next-xid* 42)
          (*logical-capture-xid-modes* (make-hash-table :test #'eql))
          (*logical-capture-arming* (make-hash-table :test #'eq))
          (*logical-capture-live-slots* 0) (*logical-capture-force* enabled)
@@ -173,6 +173,44 @@
        (rove:ok (not (wal-logical-info-backend-enabled first)))
        (rove:ok (null (wal-logical-info-cache-held-xid (backend-logical-info-cache first)))))
      :enabled t))
+
+(cl-spec:defproperty logical-info-cleanup-match-preserves-cache
+    ((enabled (member nil t)) (cached (member nil t)) (pending (member nil t))
+                              (held (member nil 42)) (generation (member 1 2)))
+  (:about wal-logical-info-cache-current-p)
+  (:trials (:normal 100))
+  (let* ((info (%make-wal-logical-info (gensym) 2 enabled))
+         (cache (%make-wal-logical-info-cache generation cached pending held)))
+    (eq (wal-logical-info-cache-current-p cache info)
+        (equalp cache (%make-wal-logical-info-cache 2 enabled nil nil)))))
+
+(rove:deftest logical-info-cleanup-requires-an-exact-unowned-match
+    (unit-check-property 'logical-info-cleanup-match-preserves-cache)
+  (call-with-logical-info-barrier-test
+   (lambda (first second)
+     (declare (ignore second))
+     (setf (backend-thread first) sb-thread:*current-thread*)
+     (let ((old (backend-logical-info-cache first)))
+       ;; A current reader must not try to take this nonrecursive lock.
+       (sb-thread:with-mutex (*xid-lock*)
+         (wal-logical-info-finish-backend first nil))
+       (sb-thread:with-mutex (*wal-lock*) (wal-logical-info-publish-under-lock t))
+       (setf (backend-logical-info-cache first) old)
+       (wal-logical-info-finish-backend first nil)
+       (rove:ok (wal-logical-info-backend-enabled first)))
+     (sb-thread:with-mutex (*xid-lock*)
+       (xid-allocate-under-lock first)
+       (setf *active-xids* nil))
+     (wal-logical-info-finish-backend first t)
+     (rove:ok (null (backend-xid first)))
+     (rove:ok (= 42 (wal-logical-info-cache-held-xid (backend-logical-info-cache first))))
+     (sb-thread:with-mutex (*wal-lock*) (wal-logical-info-publish-under-lock nil))
+     (rove:ok (wal-logical-info-backend-enabled first))
+     (wal-logical-info-finish-backend first nil)
+     (rove:ok (not (wal-logical-info-backend-enabled first)))
+     (rove:ok (null (wal-logical-info-cache-held-xid (backend-logical-info-cache first))))
+     (let ((*wal-storage-incarnation* (gensym)))
+       (rove:ok (rove:signals (wal-logical-info-finish-backend first nil) 'error))))))
 
 (rove:deftest logical-info-arming-does-not-infer-a-process-cache
     (call-with-logical-info-barrier-test

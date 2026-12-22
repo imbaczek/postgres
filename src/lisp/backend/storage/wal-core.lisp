@@ -407,7 +407,9 @@ incarnation and is reconstructed from checkpoint and WAL, not a control extensio
   "WAL-owned logical status evidence; NIL is unknown, :UNRECOVERED awaits redo.")
 
 (defvar *wal-logical-info* nil
-  "Current incarnation-owned logical info, protected by the XID lock.")
+  "Immutable logical info for the current storage incarnation.
+Writers hold the XID lock. Owner cleanup may sample the published
+object to recognize a transaction end that needs no cache update.")
 
 (defvar *wal-logical-info-generation* 0
   "Monotone generation under XID lock; CLOG rebind retains the same generation.")
