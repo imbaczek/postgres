@@ -1083,6 +1083,24 @@ direct projection."
                                             (plpgsql-variable-collation-oid variable)))))
           call))))
 
+(defun plpgsql-analysis-context-matches-p
+    (old-database old-routines old-native old-path old-collation
+     database routines native path)
+  "Return T when the current PL/pgSQL routine analysis context matches a cached snapshot."
+  (and (eq database old-database)
+       (eq routines old-routines)
+       (eq native old-native)
+       (equal path old-path)
+       (eql *sql-routine-input-collation* old-collation)))
+
+(defmacro with-shared-plpgsql-analysis-context ((database routines native path) &body body)
+  "Hold *WRITE-LOCK* and run BODY when a shared PL/pgSQL routine analysis context exists."
+  `(with-write-lock
+     (multiple-value-bind (,database ,routines ,native ,path)
+         (shared-plpgsql-routine-analysis-context)
+       (when ,database
+         ,@body))))
+
 (defun cached-plpgsql-return-query-call (query)
   "Analyze a static CALL in a SELECT slice and reuse an eligible plan there."
   (when (and *select-plpgsql-return-query-call*
@@ -1091,34 +1109,32 @@ direct projection."
              *plpgsql-argument-values*
              (not (or *prepared-routine-bindings* *persistent-expression-context*
                       *validating-sql-routine* *select-analysis-only-p*)))
-    (with-write-lock
-      (multiple-value-bind (database routines native path)
-          (shared-plpgsql-routine-analysis-context)
-        (when database
-          (when (consp *select-plpgsql-return-query-call*)
-            (destructuring-bind (old-query old-database old-routines old-native old-path old-collation
-                                 plan layout)
-                *select-plpgsql-return-query-call*
-              (when (and (eq query old-query) (eq database old-database)
-                         (eq routines old-routines) (eq native old-native) (equal path old-path)
-                         (eql *sql-routine-input-collation* old-collation)
-                         ;; Admission proved that every constant is a bare NULL for an OUT slot.
-                         (loop for syntax in (getf query :arguments)
-                               always (or (eq (first syntax) :const)
-                                          (destructuring-bind (&optional slot type collation) (pop layout)
-                                            (let ((variable (plpgsql-direct-variable-source syntax)))
-                                              (and variable (eql slot (plpgsql-variable-argument-slot variable))
-                                                   (eq type (plpgsql-variable-type variable))
-                                                   (= -1 (plpgsql-variable-typmod variable))
-                                                   (eql collation (plpgsql-variable-collation-oid variable))))))
-                               finally (return (null layout))))
-                (return-from cached-plpgsql-return-query-call plan))))
-          (multiple-value-bind (call cached) (prepare-plpgsql-return-query-call query)
-            (when cached
-              (setf *select-plpgsql-return-query-call*
-                    (list* query database routines native (copy-seq path) *sql-routine-input-collation*
-                           cached)))
-            call))))))
+    (with-shared-plpgsql-analysis-context (database routines native path)
+      (when (consp *select-plpgsql-return-query-call*)
+        (destructuring-bind (old-query old-database old-routines old-native old-path old-collation
+                             plan layout)
+            *select-plpgsql-return-query-call*
+          (when (and (eq query old-query)
+                     (plpgsql-analysis-context-matches-p
+                      old-database old-routines old-native old-path old-collation
+                      database routines native path)
+                     ;; Admission proved that every constant is a bare NULL for an OUT slot.
+                     (loop for syntax in (getf query :arguments)
+                           always (or (eq (first syntax) :const)
+                                      (destructuring-bind (&optional slot type collation) (pop layout)
+                                        (let ((variable (plpgsql-direct-variable-source syntax)))
+                                          (and variable (eql slot (plpgsql-variable-argument-slot variable))
+                                               (eq type (plpgsql-variable-type variable))
+                                               (= -1 (plpgsql-variable-typmod variable))
+                                               (eql collation (plpgsql-variable-collation-oid variable))))))
+                           finally (return (null layout))))
+            (return-from cached-plpgsql-return-query-call plan))))
+      (multiple-value-bind (call cached) (prepare-plpgsql-return-query-call query)
+        (when cached
+          (setf *select-plpgsql-return-query-call*
+                (list* query database routines native (copy-seq path) *sql-routine-input-collation*
+                       cached)))
+        call))))
 
 (defun plpgsql-loop-call-literal-p (syntax)
   "Recognize explicit built-in casts of literal integer or text CALL inputs."
@@ -1199,28 +1215,26 @@ direct projection."
                              (and variable (or (eq (first syntax) :cast)
                                                (null (plpgsql-variable-argument-slot variable)))))))
                      arguments))
-      (with-write-lock
-        (multiple-value-bind (database routines native path)
-            (shared-plpgsql-routine-analysis-context)
-          (when database
-            (let* ((entry (assoc query (plpgsql-loop-expression-cache-expressions cache) :test #'eq))
-                   (cached (cdr entry)))
-              (destructuring-bind (&optional old-database old-routines old-native old-path collation plan)
-                  cached
-                (when (and plan (eq database old-database) (eq routines old-routines)
-                           (eq native old-native) (equal path old-path)
-                           (eql collation *sql-routine-input-collation*))
-                  (destructuring-bind (call variables input-values) plan
-                    (map-into input-values #'plpgsql-variable-value variables)
-                    (return-from cached-plpgsql-loop-return-query-call (values call input-values)))))
-              (multiple-value-bind (call plan) (prepare-plpgsql-loop-return-query-call query)
-                (when plan
-                  (let ((snapshot (list database routines native (copy-seq path)
-                                        *sql-routine-input-collation* plan)))
-                    (if entry
-                        (setf (cdr entry) snapshot)
-                        (push (cons query snapshot) (plpgsql-loop-expression-cache-expressions cache)))))
-                call))))))))
+      (with-shared-plpgsql-analysis-context (database routines native path)
+        (let* ((entry (assoc query (plpgsql-loop-expression-cache-expressions cache) :test #'eq))
+               (cached (cdr entry)))
+          (destructuring-bind (&optional old-database old-routines old-native old-path collation plan)
+              cached
+            (when (and plan
+                       (plpgsql-analysis-context-matches-p
+                        old-database old-routines old-native old-path collation
+                        database routines native path))
+              (destructuring-bind (call variables input-values) plan
+                (map-into input-values #'plpgsql-variable-value variables)
+                (return-from cached-plpgsql-loop-return-query-call (values call input-values)))))
+          (multiple-value-bind (call plan) (prepare-plpgsql-loop-return-query-call query)
+            (when plan
+              (let ((snapshot (list database routines native (copy-seq path)
+                                    *sql-routine-input-collation* plan)))
+                (if entry
+                    (setf (cdr entry) snapshot)
+                    (push (cons query snapshot) (plpgsql-loop-expression-cache-expressions cache)))))
+            call))))))
 
 (defun dynamic-plpgsql-call-parameter-plan-p (query call routine)
   "Check that the analyzed inputs read only their original typed USING slots."
@@ -1243,29 +1257,28 @@ direct projection."
              (not (or *prepared-routine-bindings* *prepared-coercions*
                       *persistent-expression-context* *validating-sql-routine*
                       *select-analysis-only-p*)))
-    (with-write-lock
-      (multiple-value-bind (database routines native path)
-          (shared-plpgsql-routine-analysis-context)
-        (when database
-          (let ((plan (plpgsql-execute-cache-entry-return-query-call-plan entry))
-                (types *query-parameter-types*))
-            (destructuring-bind (&optional old-database old-routines old-native old-path
-                                   old-types old-collation call)
-                plan
-              (when (and call (eq database old-database) (eq routines old-routines)
-                         (eq native old-native) (equal path old-path) (equalp types old-types)
-                         (eql *sql-routine-input-collation* old-collation))
-                (return-from cached-dynamic-plpgsql-return-query-call call)))
-            (let* ((original-types (copy-seq types))
-                   (*plpgsql-call-destinations* nil))
-              (multiple-value-bind (call output-variables routine) (analyze-call-statement query)
-                (declare (ignore output-variables))
-                (when (and (equalp original-types types)
-                           (dynamic-plpgsql-call-parameter-plan-p query call routine))
-                  (setf (plpgsql-execute-cache-entry-return-query-call-plan entry)
-                        (list database routines native (copy-seq path) original-types
-                              *sql-routine-input-collation* call)))
-                call))))))))
+    (with-shared-plpgsql-analysis-context (database routines native path)
+      (let ((plan (plpgsql-execute-cache-entry-return-query-call-plan entry))
+            (types *query-parameter-types*))
+        (destructuring-bind (&optional old-database old-routines old-native old-path
+                               old-types old-collation call)
+            plan
+          (when (and call
+                     (plpgsql-analysis-context-matches-p
+                      old-database old-routines old-native old-path old-collation
+                      database routines native path)
+                     (equalp types old-types))
+            (return-from cached-dynamic-plpgsql-return-query-call call)))
+        (let* ((original-types (copy-seq types))
+               (*plpgsql-call-destinations* nil))
+          (multiple-value-bind (call output-variables routine) (analyze-call-statement query)
+            (declare (ignore output-variables))
+            (when (and (equalp original-types types)
+                       (dynamic-plpgsql-call-parameter-plan-p query call routine))
+              (setf (plpgsql-execute-cache-entry-return-query-call-plan entry)
+                    (list database routines native (copy-seq path) original-types
+                          *sql-routine-input-collation* call)))
+            call))))))
 
 (defun append-plpgsql-return-query-rows (query &optional static-p dynamic-entry)
   "Append a checked query's rows and return the number appended.

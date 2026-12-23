@@ -525,3 +525,12 @@ scopes to clean up."
   (when (some #'btree-read-lease-active-p *btree-read-leases*)
     (error "index detachment left a held B-tree read lease"))
   (values))
+
+(defmacro with-detached-select-index-scope (&body body)
+  "Detach active SELECT index scans and clear all three index lease/scan specials."
+  `(progn
+     (detach-select-index-scans)
+     (let ((*select-index-scans* nil)
+           (*select-index-lease-domain* nil)
+           (*select-index-lease-groups* nil))
+       ,@body)))

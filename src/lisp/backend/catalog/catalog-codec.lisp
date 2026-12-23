@@ -73,6 +73,32 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                  ,@(loop for (nil accessor) in fields
                          collect `(setf (,accessor ,object) (,accessor ,saved))))))))))
 
+(defmacro define-versioned-catalog-codec (name constructor version version-error &body fields)
+  "Define a catalog codec that tags encoded plists with :VERSION and validates it on decode.
+Both encoder and decoder return NIL for NIL input."
+  (let* ((to-sexp (intern (format nil "~a-TO-SEXP" name) *package*))
+         (from-sexp (intern (format nil "~a-FROM-SEXP" name) *package*))
+         (object (gensym "OBJECT"))
+         (encoded (gensym "ENCODED")))
+    `(progn
+       (defun ,to-sexp (,object)
+         (when ,object
+           (list :version ,version
+                 ,@(loop for (key accessor nil . options) in fields
+                         for raw = `(,accessor ,object)
+                         for encode = (getf options :encode)
+                         append (list key (if encode `(funcall ,encode ,raw) raw))))))
+       (defun ,from-sexp (,encoded)
+         (when ,encoded
+           (unless (eql (getf ,encoded :version) ,version)
+             (error ,version-error (getf ,encoded :version)))
+           (,constructor
+            ,@(loop for (key nil constructor-key . options) in fields
+                    for decode = (getf options :decode)
+                    for default = (getf options :default)
+                    for value = `(getf ,encoded ,key ,default)
+                    append (list constructor-key (if decode `(funcall ,decode ,value) value)))))))))
+
 (declaim (notinline sql-array-p sql-array-element-type-id sql-array-elements sql-array-dimensions sql-array-lower-bounds make-sql-array))
 
 (declaim (notinline sql-oidvector-p))
@@ -264,29 +290,16 @@ Typed leaves use the same encoding as catalog persistence."
   (:vacuum-page-estimate pg-toast-vacuum-page-estimate :vacuum-page-estimate :omit-default t
                                                                              :snapshot-copy #'copy-list))
 
-(defun view-definition-to-sexp (definition)
-  (when definition
-    (list :version 1
-          :query (catalog-expression-to-sexp (pg-view-definition-query definition))
-          :source (pg-view-definition-source definition)
-          :owner (pg-view-definition-owner definition)
-          :dependencies (pg-view-definition-dependencies definition)
-          :attribute-dependencies (pg-view-definition-attribute-dependencies definition)
-          :routine-dependencies (pg-view-definition-routine-dependencies definition)
-          :sequence-dependencies (pg-view-definition-sequence-dependencies definition))))
-
-(defun view-definition-from-sexp (encoded)
-  (when encoded
-    (unless (eql (getf encoded :version) 1)
-      (error "Unsupported view definition version ~S" (getf encoded :version)))
-    (make-pg-view-definition
-     :query (catalog-expression-from-sexp (getf encoded :query))
-     :source (getf encoded :source)
-     :owner (getf encoded :owner "postgres")
-     :dependencies (getf encoded :dependencies)
-     :attribute-dependencies (getf encoded :attribute-dependencies)
-     :routine-dependencies (getf encoded :routine-dependencies)
-     :sequence-dependencies (getf encoded :sequence-dependencies))))
+(define-versioned-catalog-codec view-definition make-pg-view-definition
+    1 "Unsupported view definition version ~S"
+  (:query pg-view-definition-query :query
+          :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+  (:source pg-view-definition-source :source)
+  (:owner pg-view-definition-owner :owner :default "postgres")
+  (:dependencies pg-view-definition-dependencies :dependencies)
+  (:attribute-dependencies pg-view-definition-attribute-dependencies :attribute-dependencies)
+  (:routine-dependencies pg-view-definition-routine-dependencies :routine-dependencies)
+  (:sequence-dependencies pg-view-definition-sequence-dependencies :sequence-dependencies))
 
 (define-catalog-codec (class copy-pg-class) make-pg-class
   (:oid pg-class-oid :oid)
@@ -385,24 +398,18 @@ Typed leaves use the same encoding as catalog persistence."
   (:procedure pg-routine-procedure-p :procedure-p :omit-default t)
   (:parameter-modes pg-routine-parameter-modes :parameter-modes :omit-default t))
 
-(defun sql-routine-body-to-sexp (body)
-  (list :version 1
-        :syntax (catalog-expression-to-sexp (pg-sql-routine-body-syntax body))
-        :relation-dependencies (copy-tree (pg-sql-routine-body-relation-dependencies body))
-        :attribute-dependencies (copy-tree (pg-sql-routine-body-attribute-dependencies body))
-        :routine-dependencies (copy-tree (pg-sql-routine-body-routine-dependencies body))
-        :sequence-dependencies (copy-tree (pg-sql-routine-body-sequence-dependencies body))))
-
-(defun sql-routine-body-from-sexp (encoded)
-  (when encoded
-    (unless (eql (getf encoded :version) 1)
-      (error "Unsupported SQL routine body version ~S" (getf encoded :version)))
-    (make-pg-sql-routine-body
-     :syntax (catalog-expression-from-sexp (getf encoded :syntax))
-     :relation-dependencies (copy-tree (getf encoded :relation-dependencies))
-     :attribute-dependencies (copy-tree (getf encoded :attribute-dependencies))
-     :routine-dependencies (copy-tree (getf encoded :routine-dependencies))
-     :sequence-dependencies (copy-tree (getf encoded :sequence-dependencies)))))
+(define-versioned-catalog-codec sql-routine-body make-pg-sql-routine-body
+    1 "Unsupported SQL routine body version ~S"
+  (:syntax pg-sql-routine-body-syntax :syntax
+           :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+  (:relation-dependencies pg-sql-routine-body-relation-dependencies :relation-dependencies
+                          :encode #'copy-tree :decode #'copy-tree)
+  (:attribute-dependencies pg-sql-routine-body-attribute-dependencies :attribute-dependencies
+                           :encode #'copy-tree :decode #'copy-tree)
+  (:routine-dependencies pg-sql-routine-body-routine-dependencies :routine-dependencies
+                         :encode #'copy-tree :decode #'copy-tree)
+  (:sequence-dependencies pg-sql-routine-body-sequence-dependencies :sequence-dependencies
+                          :encode #'copy-tree :decode #'copy-tree))
 
 (defun pg-routine-signature (routine)
   "Return the catalog key for a routine overload."
@@ -424,66 +431,63 @@ Typed leaves use the same encoding as catalog persistence."
          collect (make-sql-aclitem :grantee grantee :grantor grantor
                                    :privileges privileges :grant-options grant-options))))
 
+(defun catalog-hash-values-to-sexp (table encoder)
+  (loop for value being the hash-values of table collect (funcall encoder value)))
+
+(defun catalog-hash-alist-to-sexp (table &optional value-encoder)
+  (loop for key being the hash-keys of table using (hash-value value)
+        collect (cons key (if value-encoder (funcall value-encoder value) value))))
+
+(defun catalog-load-hash-table (table entries decoder key-fn)
+  (dolist (encoded entries)
+    (let ((item (funcall decoder encoded)))
+      (setf (gethash (funcall key-fn item) table) item))))
+
 (defun database-to-sexp (db)
   `(:name ,(database-name db)
     :oid ,(database-oid db)
-    :tables ,(loop for c being the hash-values of (database-tables db)
-                   collect (class-to-sexp c))
-    :indexes ,(loop for i being the hash-values of (database-indexes db)
-                    collect (index-to-sexp i))
-    :sequences ,(loop for s being the hash-values of (database-sequences db)
-                      collect (sequence-to-sexp s))
-    :publications ,(loop for p being the hash-values of (database-publications db)
-                         collect (publication-to-sexp p))
+    :tables ,(catalog-hash-values-to-sexp (database-tables db) #'class-to-sexp)
+    :indexes ,(catalog-hash-values-to-sexp (database-indexes db) #'index-to-sexp)
+    :sequences ,(catalog-hash-values-to-sexp (database-sequences db) #'sequence-to-sexp)
+    :publications ,(catalog-hash-values-to-sexp (database-publications db) #'publication-to-sexp)
     ,@(when (plusp (hash-table-count (database-routines db)))
-        (list :routines (loop for routine being the hash-values of (database-routines db)
-                              collect (routine-to-sexp routine))))
+        (list :routines (catalog-hash-values-to-sexp (database-routines db) #'routine-to-sexp)))
     ,@(when (plusp (hash-table-count (database-language-acls db)))
         (list :language-acls
-              (loop for oid being the hash-keys of (database-language-acls db)
-                      using (hash-value acl)
-                    collect (cons oid (catalog-acl-to-sexp acl)))))
+              (catalog-hash-alist-to-sexp (database-language-acls db) #'catalog-acl-to-sexp)))
     ,@(when (plusp (hash-table-count (database-native-routine-namespaces db)))
         (list :native-routine-namespaces
-              (loop for oid being the hash-keys of (database-native-routine-namespaces db)
-                      using (hash-value namespace)
-                    collect (cons oid namespace))))
+              (catalog-hash-alist-to-sexp (database-native-routine-namespaces db))))
     :applied-logical-event-ids
-    ,(loop for key being the hash-keys of
-                                       (database-applied-logical-event-ids db)
-             using (hash-value lsn)
-           collect (cons key lsn))))
+    ,(catalog-hash-alist-to-sexp (database-applied-logical-event-ids db))))
 
 (defun database-from-sexp (s)
   (let ((db (make-database :name (getf s :name) :oid (getf s :oid))))
-    (dolist (cs (getf s :tables))
-      (let ((c (class-from-sexp cs)))
-        (setf (gethash (pg-class-name c) (database-tables db)) c)))
-    (dolist (is (getf s :indexes))
-      (let ((i (index-from-sexp is)))
-        (setf (gethash (pg-index-name i) (database-indexes db)) i)))
-    (dolist (ss (getf s :sequences))
-      (let ((sequence (sequence-from-sexp ss)))
-        ;; Catalogs written before sequence limits were stored only increment
-        ;; and start. Match sequence.c:init_params()' direction-sensitive
-        ;; int8 defaults when such a catalog is loaded.
-        (unless (pg-sequence-min-value sequence)
-          (setf (pg-sequence-min-value sequence)
-                (if (minusp (pg-sequence-increment sequence))
-                    +int8-min+ 1)))
-        (unless (pg-sequence-max-value sequence)
-          (setf (pg-sequence-max-value sequence)
-                (if (minusp (pg-sequence-increment sequence))
-                    -1 +int8-max+)))
-        (setf (gethash (pg-sequence-name sequence)
-                       (database-sequences db)) sequence)))
-    (dolist (ps (getf s :publications))
-      (let ((publication (publication-from-sexp ps)))
-        (setf (gethash (pg-publication-name publication)
-                       (database-publications db)) publication)))
-    (dolist (encoded (getf s :routines))
-      (let ((routine (routine-from-sexp encoded)))
-        (setf (gethash (pg-routine-signature routine) (database-routines db)) routine)))
+    (catalog-load-hash-table (database-tables db) (getf s :tables)
+                             #'class-from-sexp #'pg-class-name)
+    (catalog-load-hash-table (database-indexes db) (getf s :indexes)
+                             #'index-from-sexp #'pg-index-name)
+    (catalog-load-hash-table
+     (database-sequences db) (getf s :sequences)
+     (lambda (ss)
+       (let ((sequence (sequence-from-sexp ss)))
+         ;; Catalogs written before sequence limits were stored only increment
+         ;; and start. Match sequence.c:init_params()' direction-sensitive
+         ;; int8 defaults when such a catalog is loaded.
+         (unless (pg-sequence-min-value sequence)
+           (setf (pg-sequence-min-value sequence)
+                 (if (minusp (pg-sequence-increment sequence))
+                     +int8-min+ 1)))
+         (unless (pg-sequence-max-value sequence)
+           (setf (pg-sequence-max-value sequence)
+                 (if (minusp (pg-sequence-increment sequence))
+                     -1 +int8-max+)))
+         sequence))
+     #'pg-sequence-name)
+    (catalog-load-hash-table (database-publications db) (getf s :publications)
+                             #'publication-from-sexp #'pg-publication-name)
+    (catalog-load-hash-table (database-routines db) (getf s :routines)
+                             #'routine-from-sexp #'pg-routine-signature)
     (index-database-routines db)
     (dolist (entry (getf s :language-acls))
       (setf (gethash (car entry) (database-language-acls db))

@@ -56,14 +56,10 @@
   version type xid start end payload crc)
 
 (defun wal-u16 (bytes offset)
-  (logior (aref bytes offset)
-          (ash (aref bytes (+ offset 1)) 8)))
+  (page-u16 bytes offset))
 
 (defun wal-u32 (bytes offset)
-  (logior (aref bytes offset)
-          (ash (aref bytes (+ offset 1)) 8)
-          (ash (aref bytes (+ offset 2)) 16)
-          (ash (aref bytes (+ offset 3)) 24)))
+  (page-u32 bytes offset))
 
 (defun wal-u64 (bytes offset)
   "WAL and page words share the same little-endian layout, even at unaligned offsets."
@@ -74,16 +70,10 @@
     (if (logbitp 63 raw) (- raw #x10000000000000000) raw)))
 
 (defun wal-set-u16 (bytes offset value)
-  (setf (aref bytes offset) (logand value #xFF)
-        (aref bytes (+ offset 1)) (logand (ash value -8) #xFF))
-  value)
+  (page-set-u16 bytes offset value))
 
 (defun wal-set-u32 (bytes offset value)
-  (setf (aref bytes offset) (logand value #xFF)
-        (aref bytes (+ offset 1)) (logand (ash value -8) #xFF)
-        (aref bytes (+ offset 2)) (logand (ash value -16) #xFF)
-        (aref bytes (+ offset 3)) (logand (ash value -24) #xFF))
-  value)
+  (page-set-u32 bytes offset value))
 
 (defun wal-set-u64 (bytes offset value)
   (page-set-u64 bytes offset value))

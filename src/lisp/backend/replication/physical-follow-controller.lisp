@@ -433,7 +433,7 @@ uses strict candidate proof; protect the store and retained root."
 (defun physical-follow-operation-check (operation)
   "Require the current uncancelled operation and its captured policy.
 A policy replacement cancels the operation before it can publish or launch."
-  (sb-thread:with-mutex (*physical-follow-lock*)
+  (with-physical-follow-lock
     (physical-follow-operation-check-owner operation))
   (let ((context (physical-follow-operation-context operation)))
     (when (and (getf context :policy-captured-p)
@@ -486,7 +486,7 @@ object remains the operation's authority until completion or cancellation."
 
 (defun physical-follow-operation-register-client (operation client)
   "Publish the child early so cancellation can stop it, checking for late cancellation."
-  (sb-thread:with-mutex (*physical-follow-lock*)
+  (with-physical-follow-lock
     (physical-follow-require-generation (getf (physical-follow-operation-context operation) :generation))
     (when (getf (physical-follow-operation-context operation) :configured-p)
       (physical-follow-check-desired-active (getf (physical-follow-operation-context operation) :generation)))
@@ -541,7 +541,7 @@ object remains the operation's authority until completion or cancellation."
            client)
       (unless accepted
         (physical-client-close client)
-        (sb-thread:with-mutex (*physical-follow-lock*)
+        (with-physical-follow-lock
           (when (eq client (physical-follow-operation-client operation))
             (setf (physical-follow-operation-client operation) nil)))))))
 
@@ -777,7 +777,7 @@ recovery for restart reconciliation."
   (or (typep condition 'physical-follow-generation-changed)
       (typep condition 'physical-follow-controller-cancelled)
       (and (typep condition 'physical-client-stopped)
-           (sb-thread:with-mutex (*physical-follow-lock*)
+           (with-physical-follow-lock
              (or (physical-follow-operation-cancelled-p operation)
                  (not (physical-follow-generation-current-p
                        (getf (physical-follow-operation-context operation) :generation))))))))
@@ -794,7 +794,7 @@ and operation still own it."
     (physical-follow-quiesce-receiver)
     (call-with-physical-follow-generation-fence
      (lambda ()
-       (sb-thread:with-mutex (*physical-follow-lock*)
+       (with-physical-follow-lock
          (when (and (eq runtime *physical-follow-runtime*)
                     (physical-follow-generation-current-p generation)
                     (or (null operation) (physical-follow-operation-owner-current-p operation)))
@@ -903,7 +903,7 @@ cannot replace the current operation's result or automatic error state."
              (physical-follow-controller-record-error :transition condition operation)
              (call-with-physical-follow-generation-fence
               (lambda ()
-                (sb-thread:with-mutex (*physical-follow-lock*)
+                (with-physical-follow-lock
                   (when (physical-follow-operation-owner-current-p operation)
                     (sb-sys:without-interrupts
                       (unless (or (getf (physical-follow-operation-context operation) :configured-p)
@@ -917,7 +917,7 @@ cannot replace the current operation's result or automatic error state."
                       (setf *physical-follow-auto-retry-after*
                             (+ (get-internal-real-time) internal-time-units-per-second)))))))))
       (physical-client-close client)
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (setf (physical-follow-operation-client operation) nil)
         (when (eq operation *physical-follow-operation*)
           (setf *physical-follow-operation* nil))))))
@@ -983,7 +983,7 @@ work. No join occurs under the publication lock."
   "Cancel the operation socket and join its thread outside command, reload and
 live-operation admission locks. A failed join fences recovery."
   (let ((operation nil) (client nil))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (setf operation *physical-follow-operation*)
       (when operation
         (setf (physical-follow-operation-cancelled-p operation) t
@@ -1005,7 +1005,7 @@ The caller must not hold command, reload or live-operation admission locks."
   (physical-follow-call-with-desired-paused
    (lambda ()
      (let ((nested nil))
-       (sb-thread:with-mutex (*physical-follow-lock*)
+       (with-physical-follow-lock
          (cond ((eq *physical-follow-controller-block-owner* sb-thread:*current-thread*)
                 (setf nested t))
                (*physical-follow-controller-blocked-p* (error "native follow lifecycle operation is already active"))
@@ -1014,7 +1014,7 @@ The caller must not hold command, reload or live-operation admission locks."
        (if nested (funcall function)
            (unwind-protect
                 (progn (physical-follow-controller-cancel-join) (funcall function))
-             (sb-thread:with-mutex (*physical-follow-lock*)
+             (with-physical-follow-lock
                (unless *physical-follow-controller-stopping-p*
                  (setf *physical-follow-controller-blocked-p* nil
                        *physical-follow-controller-block-owner* nil))))))) ))
@@ -1073,7 +1073,7 @@ recovery cannot yet be enabled. A failed first connection leaves replay running.
       (check-physical-recovery-worker-start)
       (unless (recovery-in-progress-p)
         (error "follow initialization requires a verified recovery base"))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (when (or *physical-follow-operation* *physical-follow-controller-blocked-p*
                   *physical-follow-controller-stopping-p*)
           (error "native follow controller is busy or stopping")))
@@ -1152,13 +1152,13 @@ binding and restart reconciliation; the old slot may not be restored."
 (defun physical-follow-controller-record-error (key condition &optional operation)
   "When OPERATION is supplied, record its error only while it still owns the controller."
   (let ((message (princ-to-string condition)))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (when (or (null operation) (physical-follow-operation-owner-current-p operation))
         (setf (gethash key *physical-follow-controller-errors*) message))))
   nil)
 
 (defun physical-follow-cleanup-register-client (client)
-  (sb-thread:with-mutex (*physical-follow-lock*)
+  (with-physical-follow-lock
     (when *physical-follow-controller-stopping-p*
       (error 'physical-follow-controller-cancelled :format-control "follow cleanup is stopping"))
     (setf *physical-follow-cleanup-client* client))
@@ -1192,7 +1192,7 @@ binding and restart reconciliation; the old slot may not be restored."
            client)
       (unless accepted
         (physical-client-close client)
-        (sb-thread:with-mutex (*physical-follow-lock*)
+        (with-physical-follow-lock
           (when (eq client *physical-follow-cleanup-client*)
             (setf *physical-follow-cleanup-client* nil)))))))
 
@@ -1222,7 +1222,7 @@ old credential leaves the entry queued for a later retry."
                          (setf (getf state :cleanup) (remove entry (getf state :cleanup) :test #'equal))
                          (physical-follow-controller-save-config
                           (physical-follow-with-controller config state)))))))
-               (sb-thread:with-mutex (*physical-follow-lock*)
+               (with-physical-follow-lock
                  (remhash entry *physical-follow-controller-errors*))
                (remhash entry *physical-follow-cleanup-retry-after*))
            ((or error sb-ext:timeout) (condition)
@@ -1230,7 +1230,7 @@ old credential leaves the entry queued for a later retry."
              (setf (gethash entry *physical-follow-cleanup-retry-after*)
                    (+ (get-internal-real-time) (* 5 internal-time-units-per-second)))))
       (physical-client-close client)
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (when (eq client *physical-follow-cleanup-client*)
           (setf *physical-follow-cleanup-client* nil))))))
 
@@ -1264,7 +1264,7 @@ old credential leaves the entry queued for a later retry."
                  (>= (length (physical-follow-read-config)) 5)))
     (when (shutdown-in-progress-p)
       (error 'physical-recovery-worker-shutdown :format-control "follow controller cannot start during shutdown"))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (unless (and *physical-follow-controller-worker*
                    (sb-thread:thread-alive-p *physical-follow-controller-worker*))
         (setf *physical-follow-controller-stopping-p* nil
@@ -1277,7 +1277,7 @@ old credential leaves the entry queued for a later retry."
 Call outside command, reload and live-operation admission locks."
   (physical-follow-desired-stop-worker)
   (let ((worker nil) (client nil))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (setf *physical-follow-controller-stopping-p* t
             *physical-follow-controller-blocked-p* t
             *physical-follow-controller-block-owner* sb-thread:*current-thread*
@@ -1289,7 +1289,7 @@ Call outside command, reload and live-operation admission locks."
     (when worker
       (sb-thread:join-thread worker :timeout 15 :default :timeout)
       (when (sb-thread:thread-alive-p worker) (error "native follow controller has not stopped"))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (when (eq worker *physical-follow-controller-worker*)
           (setf *physical-follow-controller-worker* nil)))))
   :stopped)
@@ -1297,7 +1297,7 @@ Call outside command, reload and live-operation admission locks."
 (defun physical-follow-controller-status ()
   (let* ((config (when (probe-file (physical-follow-config-path)) (physical-follow-read-config)))
          (state (and config (physical-follow-controller-state config))))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (list :phase (cond ((null config) :none)
                          ((physical-follow-cleanup-only-p config) :cleanup)
                          ((getf state :preparing) :preparing)
@@ -1317,7 +1317,7 @@ Call outside command, reload and live-operation admission locks."
   (sb-thread:with-mutex (*physical-follow-command-lock*)
     ;; Manual reservations use command -> follow ordering too. Keep the
     ;; reservation check and the receiver stop on the same side of that gate.
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (when *physical-follow-manual-reservation*
         (return-from physical-follow-controller-fence-receipt nil)))
     (unless (and (eq runtime *physical-follow-runtime*)
@@ -1333,7 +1333,7 @@ An empty cleanup-only configuration stops the worker but remains on disk."
                   (check-recovery-available)
                   (when (probe-file (physical-follow-config-path)) (physical-follow-read-config))))
         (runtime nil) (busy nil) (blocked nil) (manual nil) (auto-error nil) (decision nil))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (setf runtime *physical-follow-runtime* busy *physical-follow-operation*
             blocked (or *physical-follow-controller-blocked-p* *physical-follow-controller-stopping-p*)
             auto-error *physical-follow-auto-error*

@@ -553,35 +553,50 @@ such as regex programs and Top-N cutoffs require ASCII."
                           (funcall compare page first end second finish)
                           (funcall compare page second finish first end)))))))))))))
 
-(defun make-top-n-text-rejector (columns cutoff)
+(defmacro define-top-n-byte-rejector
+    (name lambda-list doc
+     &key guard-form column-type-check predicate-builder
+       cutoff-value-predicate key-expr compare-form)
+  "Define a specialized (OPTIMIZE (SPEED 3)) Top-N byte-span rejector.
+Anaphoric bindings visible inside the options: COLUMNS and CUTOFF (from LAMBDA-LIST),
+SLOT (in COLUMN-TYPE-CHECK), PAGE/START/END and KEY (in COMPARE-FORM)."
+  `(defun ,name ,lambda-list
+     ,doc
+     (when ,guard-form
+       (let ((slot (top-n-key-cutoff-slot cutoff))
+             (descending-p (top-n-key-cutoff-descending-p cutoff)))
+         (when (and (< slot (length columns))
+                    ,column-type-check)
+           (let ((predicate
+                   (,predicate-builder
+                    slot
+                    (lambda (page start end)
+                      (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                               (type fixnum start end)
+                               (ignorable end)
+                               (optimize (speed 3)))
+                      (let* ((key ,key-expr)
+                             (comparison ,compare-form))
+                        (if descending-p (<= comparison 0) (>= comparison 0)))))))
+             (when predicate
+               (lambda (page start limit infomask)
+                 (and (,cutoff-value-predicate (top-n-key-cutoff-value cutoff))
+                      (funcall predicate page start limit infomask))))))))))
+
+(define-top-n-byte-rejector make-top-n-text-rejector (columns cutoff)
   "Reject canonical ASCII rows whose single sort key cannot enter the full heap."
-  (when cutoff
-    (let ((slot (top-n-key-cutoff-slot cutoff))
-          (descending-p (top-n-key-cutoff-descending-p cutoff)))
-      (when (and (< slot (length columns))
-                 (member (pg-column-type (aref columns slot)) '(:text :varchar)))
-        (let ((predicate
-                (make-inline-varlena-page-predicate
-                 columns slot
-                 (lambda (page start end)
-                   (declare (type (simple-array (unsigned-byte 8) (*)) page)
-                            (type fixnum start end)
-                            (optimize (speed 3)))
-                   (let* ((key (the simple-base-string (top-n-key-cutoff-value cutoff)))
-                          (width (the fixnum (- end start)))
-                          (key-width (length key))
-                          (comparison
-                            (loop for i of-type fixnum below (min width key-width)
-                                  for difference = (- (aref page (the fixnum (+ start i)))
-                                                      (char-code (schar key i)))
-                                  unless (zerop difference) return difference
-                                    finally (return (- width key-width)))))
-                     ;; An equal key would lose the arrival-order tie breaker.
-                     (if descending-p (<= comparison 0) (>= comparison 0)))))))
-          (when predicate
-            (lambda (page start limit infomask)
-              (and (typep (top-n-key-cutoff-value cutoff) 'simple-base-string)
-                   (funcall predicate page start limit infomask)))))))))
+  :guard-form cutoff
+  :column-type-check (member (pg-column-type (aref columns slot)) '(:text :varchar))
+  :predicate-builder (lambda (s cmp) (make-inline-varlena-page-predicate columns s cmp))
+  :cutoff-value-predicate (lambda (v) (typep v 'simple-base-string))
+  :key-expr (the simple-base-string (top-n-key-cutoff-value cutoff))
+  :compare-form (let ((width (the fixnum (- end start)))
+                      (key-width (length key)))
+                  (loop for i of-type fixnum below (min width key-width)
+                        for difference = (- (aref page (the fixnum (+ start i)))
+                                            (char-code (schar key i)))
+                        unless (zerop difference) return difference
+                          finally (return (- width key-width)))))
 
 (defun decode-inline-select-row (page columns start limit)
   (let ((row (deform-heap-tuple page columns :start start :limit limit :metadata :none)))
@@ -612,33 +627,19 @@ the decision to the collector, including after a switch to external sort."
             (let ((value (funcall reader page (+ start offset))))
               (values (if descending-p (<= value key) (>= value key)) t))))))))
 
-(defun make-top-n-uuid-rejector (columns fixed-layout cutoff)
+(define-top-n-byte-rejector make-top-n-uuid-rejector (columns fixed-layout cutoff)
   "Reject canonical UUID rows whose key cannot enter the full heap.
 A later row with an equal key loses the arrival-order tie breaker."
-  (when (and cutoff fixed-layout)
-    (let ((slot (top-n-key-cutoff-slot cutoff))
-          (descending-p (top-n-key-cutoff-descending-p cutoff)))
-      (when (and (< slot (length columns))
-                 (eq (pg-column-type (aref columns slot)) :uuid))
-        (let ((predicate
-                (make-fixed-uuid-page-predicate
-                 fixed-layout slot
-                 (lambda (page start end)
-                   (declare (ignore end)
-                            (type (simple-array (unsigned-byte 8) (*)) page)
-                            (type fixnum start)
-                            (optimize (speed 3)))
-                   (let* ((key (sql-uuid-bytes (top-n-key-cutoff-value cutoff)))
-                          (comparison
-                            (loop for i of-type fixnum below +sql-uuid-size+
-                                  for difference = (- (aref page (the fixnum (+ start i)))
-                                                      (aref key i))
-                                  unless (zerop difference) return difference
-                                    finally (return 0))))
-                     (if descending-p (<= comparison 0) (>= comparison 0)))))))
-          (lambda (page start limit infomask)
-            (and (sql-uuid-p (top-n-key-cutoff-value cutoff))
-                 (funcall predicate page start limit infomask))))))))
+  :guard-form (and cutoff fixed-layout)
+  :column-type-check (eq (pg-column-type (aref columns slot)) :uuid)
+  :predicate-builder (lambda (s cmp) (make-fixed-uuid-page-predicate fixed-layout s cmp))
+  :cutoff-value-predicate sql-uuid-p
+  :key-expr (sql-uuid-bytes (top-n-key-cutoff-value cutoff))
+  :compare-form (loop for i of-type fixnum below +sql-uuid-size+
+                      for difference = (- (aref page (the fixnum (+ start i)))
+                                          (aref key i))
+                      unless (zerop difference) return difference
+                        finally (return 0)))
 
 (declaim (inline make-adaptive-page-rejector))
 

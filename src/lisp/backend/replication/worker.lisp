@@ -304,19 +304,17 @@ unchanged for standard-conforming strings."
 (defun logical-read-source-identity (options)
   (when (eq (logical-subscription-options-mode options) :standard)
     (return-from logical-read-source-identity (logical-standard-source-identity options)))
-  (let ((source (logical-startup-source-client options)))
-    (unwind-protect
-         (let* ((rows (pg-client-query
-                       source
-                       "SELECT pg_catalog.pg_lisp_cluster_identity(), pg_catalog.pg_lisp_transactional_ddl_supported()"))
-                (row (first rows)))
-           (unless (and row (stringp (aref row 0)) (plusp (length (aref row 0))))
-             (error "publisher returned no durable cluster identity"))
-           ;; Discover an unsupported publisher before reseeding can drop its slot.
-           (unless (and (= (length row) 2) (equal (aref row 1) "t"))
-             (error "publisher does not support transactional DDL"))
-           (aref row 0))
-      (pg-client-close source))))
+  (with-pg-client (source (logical-startup-source-client options))
+    (let* ((rows (pg-client-query
+                  source
+                  "SELECT pg_catalog.pg_lisp_cluster_identity(), pg_catalog.pg_lisp_transactional_ddl_supported()"))
+           (row (first rows)))
+      (unless (and row (stringp (aref row 0)) (plusp (length (aref row 0))))
+        (error "publisher returned no durable cluster identity"))
+      ;; Discover an unsupported publisher before reseeding can drop its slot.
+      (unless (and (= (length row) 2) (equal (aref row 1) "t"))
+        (error "publisher does not support transactional DDL"))
+      (aref row 0))))
 
 (defun logical-startup-target-client (options)
   (pg-client-connect
@@ -328,16 +326,14 @@ unchanged for standard-conforming strings."
                          " -c synchronous_commit=local")))
 
 (defun logical-drop-source-slot-if-present (options)
-  (let ((client (logical-startup-replication-client options)))
-    (unwind-protect
-         (handler-case
-             (pg-client-query
-              client (format nil "DROP_REPLICATION_SLOT ~a"
-                             (logical-subscription-options-slot-name options)))
-           (pg-client-error (condition)
-             (unless (string= (pg-client-error-sqlstate condition) "42704")
-               (error condition))))
-      (pg-client-close client))))
+  (with-pg-client (client (logical-startup-replication-client options))
+    (handler-case
+        (pg-client-query
+         client (format nil "DROP_REPLICATION_SLOT ~a"
+                        (logical-subscription-options-slot-name options)))
+      (pg-client-error (condition)
+        (unless (string= (pg-client-error-sqlstate condition) "42704")
+          (error condition))))))
 
 (defun logical-require-transactional-ddl (target)
   "Check the target before replacing a source slot or starting its stream."
@@ -347,21 +343,19 @@ unchanged for standard-conforming strings."
 
 (defun logical-create-source-slot (options)
   (logical-drop-source-slot-if-present options)
-  (let ((client (logical-startup-replication-client options))
-        (slot (logical-subscription-options-slot-name options)))
-    (unwind-protect
-         (let* ((snapshot (if (logical-subscription-binary-profile-p options)
-                              "(snapshot 'export', binary_bytea 'true')"
-                              "EXPORT_SNAPSHOT"))
-                (command (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL pg_lisp_transactional ~a"
-                                 slot snapshot))
-                (row (first (pg-client-query client command))))
-           (unless (and row (= (length row) 4)
-                        (equal (aref row 3) "pg_lisp_transactional")
-                        (equal (aref row 0) slot))
-             (error "source returned an invalid replication slot result"))
-           (values (aref row 1) (aref row 2)))
-      (pg-client-close client))))
+  (let ((slot (logical-subscription-options-slot-name options)))
+    (with-pg-client (client (logical-startup-replication-client options))
+      (let* ((snapshot (if (logical-subscription-binary-profile-p options)
+                           "(snapshot 'export', binary_bytea 'true')"
+                           "EXPORT_SNAPSHOT"))
+             (command (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL pg_lisp_transactional ~a"
+                              slot snapshot))
+             (row (first (pg-client-query client command))))
+        (unless (and row (= (length row) 4)
+                     (equal (aref row 3) "pg_lisp_transactional")
+                     (equal (aref row 0) slot))
+          (error "source returned an invalid replication slot result"))
+        (values (aref row 1) (aref row 2))))))
 
 (defun logical-copy-delay-seconds ()
   (let ((milliseconds (sb-ext:posix-getenv "PG_LISP_SUBSCRIBE_COPY_DELAY_MS")))
@@ -1652,86 +1646,78 @@ Invalid scalars fall back to the encoder and retain its error behavior."
 
 (defun logical-read-native-slot-plugin (options)
   "Select START capabilities from the publisher's durable slot identity."
-  (let ((source (logical-startup-source-client options)))
-    (unwind-protect
-         (let* ((rows (pg-client-query
-                       source (format nil "SELECT plugin FROM pg_catalog.pg_replication_slots WHERE slot_name = ~a"
-                                      (logical-sql-literal (logical-subscription-options-slot-name options)))))
-                (plugin (and (= (length rows) 1) (aref (first rows) 0))))
-           (unless (wal-native-slot-plugin-p plugin)
-             (error "publisher has no matching native logical slot"))
-           plugin)
-      (pg-client-close source))))
+  (with-pg-client (source (logical-startup-source-client options))
+    (let* ((rows (pg-client-query
+                  source (format nil "SELECT plugin FROM pg_catalog.pg_replication_slots WHERE slot_name = ~a"
+                                 (logical-sql-literal (logical-subscription-options-slot-name options)))))
+           (plugin (and (= (length rows) 1) (aref (first rows) 0))))
+      (unless (wal-native-slot-plugin-p plugin)
+        (error "publisher has no matching native logical slot"))
+      plugin)))
 
 (defun logical-run-stream (options target marker)
-  (let* ((source (logical-startup-replication-client options))
-         (runtime
-           (make-logical-subscription-runtime
-            :options options :target target :current-lsn marker)))
-    (unwind-protect
-         (progn
-           (setf (logical-subscription-runtime-source-client runtime) source)
-           (when (eq (logical-subscription-options-mode options) :standard)
-             (logical-standard-validate-resume-slot options marker))
-           (if (eq (logical-subscription-options-mode options) :standard)
-               (pg-client-start-replication source (logical-standard-start-command options marker))
-               (let ((transactional-ddl-p
-                       (wal-transactional-ddl-slot-plugin-p (logical-read-native-slot-plugin options))))
-                 (when transactional-ddl-p (logical-require-transactional-ddl target))
-                 (pg-client-start-replication
-                  source
-                  (format nil "START_REPLICATION SLOT ~a LOGICAL ~a (proto_version '2'~a~a)"
-                          (logical-subscription-options-slot-name options)
-                          (wal-format-lsn marker)
-                          (if (logical-subscription-options-binary-bytea-p options)
-                              ", binary_bytea 'true'" "")
-                          (if transactional-ddl-p ", transactional_ddl 'true'" "")))
-                 (setf (logical-subscription-runtime-transactional-ddl-p runtime) transactional-ddl-p)))
-           ;; The first feedback is the copy boundary or the target's durable
-           ;; restart marker; walsender.c validates it before entering its loop.
-           (pg-client-send-standby-status source marker)
-           (format *error-output* "pg-lisp-subscribe: streaming from ~a~%"
-                   (wal-format-lsn marker))
-           (finish-output *error-output*)
-           (loop
-             (logical-read-stream-operation runtime source))
-           (values))
-      (pg-client-close source))))
+  (with-pg-client (source (logical-startup-replication-client options))
+    (let ((runtime
+            (make-logical-subscription-runtime
+             :options options :target target :current-lsn marker)))
+      (setf (logical-subscription-runtime-source-client runtime) source)
+      (when (eq (logical-subscription-options-mode options) :standard)
+        (logical-standard-validate-resume-slot options marker))
+      (if (eq (logical-subscription-options-mode options) :standard)
+          (pg-client-start-replication source (logical-standard-start-command options marker))
+          (let ((transactional-ddl-p
+                  (wal-transactional-ddl-slot-plugin-p (logical-read-native-slot-plugin options))))
+            (when transactional-ddl-p (logical-require-transactional-ddl target))
+            (pg-client-start-replication
+             source
+             (format nil "START_REPLICATION SLOT ~a LOGICAL ~a (proto_version '2'~a~a)"
+                     (logical-subscription-options-slot-name options)
+                     (wal-format-lsn marker)
+                     (if (logical-subscription-options-binary-bytea-p options)
+                         ", binary_bytea 'true'" "")
+                     (if transactional-ddl-p ", transactional_ddl 'true'" "")))
+            (setf (logical-subscription-runtime-transactional-ddl-p runtime) transactional-ddl-p)))
+      ;; The first feedback is the copy boundary or the target's durable
+      ;; restart marker; walsender.c validates it before entering its loop.
+      (pg-client-send-standby-status source marker)
+      (format *error-output* "pg-lisp-subscribe: streaming from ~a~%"
+              (wal-format-lsn marker))
+      (finish-output *error-output*)
+      (loop
+        (logical-read-stream-operation runtime source))
+      (values))))
 
 (defun logical-subscription-run (options)
   (when (eq (logical-subscription-options-mode options) :standard)
     (return-from logical-subscription-run (logical-standard-subscription-run options)))
-  (let ((target (logical-startup-target-client options)))
-    (unwind-protect
-         (progn
-           (logical-ensure-progress-table target)
-           (let* ((slot (logical-subscription-options-slot-name options))
-                  (progress (logical-read-progress target slot))
-                  (config (logical-read-subscription-config target slot)))
-             ;; Reject endpoint and allowlist changes before opening a publisher
-             ;; connection; then pin resumes to the publisher incarnation too.
-             (logical-validate-resume-config options progress config nil)
-             (setf (logical-subscription-options-source-identity options)
-                   (logical-read-source-identity options))
-             (logical-validate-resume-config options progress config)
-             (cond
-               ((null progress)
-                (logical-create-copy-state options target))
-               ((string= (or (getf progress :state) "") "copying")
-                (logical-copy-or-reseed options target progress))
-               ((string= (or (getf progress :state) "") "ready") nil)
-               (t (error "unknown subscriber progress state ~s"
-                         (getf progress :state))))
-             (let* ((refreshed
-                      (logical-read-progress
-                       target (logical-subscription-options-slot-name options)))
-                    (marker-text (getf refreshed :lsn)))
-               (unless (and marker-text
-                            (string= (getf refreshed :state) "ready"))
-                 (error "subscriber initial copy did not reach ready state"))
-               (logical-run-stream
-                options target (parse-replication-lsn marker-text)))))
-      (pg-client-close target))))
+  (with-pg-client (target (logical-startup-target-client options))
+    (logical-ensure-progress-table target)
+    (let* ((slot (logical-subscription-options-slot-name options))
+           (progress (logical-read-progress target slot))
+           (config (logical-read-subscription-config target slot)))
+      ;; Reject endpoint and allowlist changes before opening a publisher
+      ;; connection; then pin resumes to the publisher incarnation too.
+      (logical-validate-resume-config options progress config nil)
+      (setf (logical-subscription-options-source-identity options)
+            (logical-read-source-identity options))
+      (logical-validate-resume-config options progress config)
+      (cond
+        ((null progress)
+         (logical-create-copy-state options target))
+        ((string= (or (getf progress :state) "") "copying")
+         (logical-copy-or-reseed options target progress))
+        ((string= (or (getf progress :state) "") "ready") nil)
+        (t (error "unknown subscriber progress state ~s"
+                  (getf progress :state))))
+      (let* ((refreshed
+               (logical-read-progress
+                target (logical-subscription-options-slot-name options)))
+             (marker-text (getf refreshed :lsn)))
+        (unless (and marker-text
+                     (string= (getf refreshed :state) "ready"))
+          (error "subscriber initial copy did not reach ready state"))
+        (logical-run-stream
+         options target (parse-replication-lsn marker-text))))))
 
 (defun logical-subscription-main ()
   (handler-case

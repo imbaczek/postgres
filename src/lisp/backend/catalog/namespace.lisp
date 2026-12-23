@@ -1442,21 +1442,38 @@ Grant options occupy the high word of the rights field."
       (ereport "42501" "permission denied for language ~a"
                (third (assoc language +sql-language-catalog+))))))
 
+(defmacro with-privilege-role ((oid superuser-p role &optional public-p) &body body)
+  "Bind OID and SUPERUSER-P from ROLE if provided, or from the current session role.
+When PUBLIC-P is true, accept the PUBLIC pseudo-role."
+  (let ((role-var (gensym "ROLE")))
+    `(let ((,role-var ,role))
+       (multiple-value-bind (,oid ,superuser-p)
+           (if ,role-var
+               (sql-privilege-role-identity ,role-var ,public-p)
+               (sql-current-role-identity))
+         ,@body))))
+
+(defun map-sql-privilege-clauses (privileges handler)
+  "Invoke HANDLER on each privilege string; reject unrecognized values with 22023."
+  (map-sql-privileges
+   privileges
+   (lambda (privilege)
+     (unless (funcall handler privilege)
+       (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+
 (defun sql-has-language-privilege (identity privileges &optional role)
   "Check C's language ACL for a subject or the current user."
-  (multiple-value-bind (oid superuser-p)
-      (if role (sql-privilege-role-identity role t) (sql-current-role-identity))
+  (with-privilege-role (oid superuser-p role t)
     (let ((language (sql-language-entry identity))
           (usage-p nil)
           (grant-option-p nil))
       (when (and (null language) (stringp identity))
         (ereport "42704" "language \"~a\" does not exist" identity))
-      (map-sql-privileges
+      (map-sql-privilege-clauses
        privileges
        (lambda (privilege)
-         (cond ((string-equal privilege "USAGE") (setf usage-p t))
-               ((string-equal privilege "USAGE WITH GRANT OPTION") (setf grant-option-p t))
-               (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+         (cond ((string-equal privilege "USAGE") (setf usage-p t) t)
+               ((string-equal privilege "USAGE WITH GRANT OPTION") (setf grant-option-p t) t))))
       (if (or language superuser-p)
           (and (or usage-p grant-option-p)
                (or superuser-p (sql-language-privilege-p (second language) oid usage-p grant-option-p)))
@@ -1464,24 +1481,22 @@ Grant options occupy the high word of the rights field."
 
 (defun sql-has-database-privilege (identity privileges &optional role)
   "Check PostgreSQL's implicit database ACL for a subject or the current user."
-  (multiple-value-bind (oid superuser-p)
-      (if role (sql-privilege-role-identity role t) (sql-current-role-identity))
+  (with-privilege-role (oid superuser-p role t)
     (let ((database (with-write-lock (sql-find-database identity)))
           (all-p (or superuser-p (eql oid +bootstrap-role-oid+)))
           (granted-p nil))
       (when (and (null database) (stringp identity))
         (ereport "3D000" "database \"~a\" does not exist" identity))
-      (map-sql-privileges
+      (map-sql-privilege-clauses
        privileges
        (lambda (privilege)
          (cond
            ((member privilege '("CONNECT" "TEMP" "TEMPORARY") :test #'string-equal)
-            (setf granted-p t))
+            (setf granted-p t) t)
            ((member privilege '("CREATE" "CREATE WITH GRANT OPTION"
                                 "CONNECT WITH GRANT OPTION" "TEMP WITH GRANT OPTION"
                                 "TEMPORARY WITH GRANT OPTION") :test #'string-equal)
-            (when all-p (setf granted-p t)))
-           (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+            (when all-p (setf granted-p t)) t))))
       ;; The superuser bypass in PostgreSQL precedes the OID existence check.
       (if (or database superuser-p) granted-p +null+))))
 
@@ -1493,11 +1508,10 @@ Grant options occupy the high word of the rights field."
 
 (defun sql-has-role (identity privileges &optional role)
   "Check role privileges for a subject or the current user."
-  (multiple-value-bind (oid superuser-p)
-      (if role (sql-privilege-role-identity role) (sql-current-role-identity))
+  (with-privilege-role (oid superuser-p role)
     (let ((target (if (stringp identity) (sql-privilege-role-identity identity) identity))
           (granted-p nil))
-      (map-sql-privileges
+      (map-sql-privilege-clauses
        privileges
        (lambda (privilege)
          (cond
@@ -1506,15 +1520,16 @@ Grant options occupy the high word of the rights field."
                               ((string-equal privilege "SET") :set)
                               (t :member))))
               (when (or superuser-p (eql oid target) (sql-role-membership-p oid target mode))
-                (setf granted-p t))))
+                (setf granted-p t)))
+            t)
            ((member privilege '("USAGE WITH GRANT OPTION" "USAGE WITH ADMIN OPTION"
                                 "MEMBER WITH GRANT OPTION" "MEMBER WITH ADMIN OPTION"
                                 "SET WITH GRANT OPTION" "SET WITH ADMIN OPTION")
                     :test #'string-equal)
             (when (or superuser-p (and (not (eql oid target))
                                        (sql-role-membership-p oid target :admin)))
-              (setf granted-p t)))
-           (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+              (setf granted-p t))
+            t))))
       granted-p)))
 
 (defun sql-role-has-role (subject target privileges)
@@ -1817,15 +1832,12 @@ The read-only rule OID is the view OID within this catalog."
 
 (defun sql-get-view-definition (identity &optional pretty-or-width)
   "Return a view definition by OID or SQL relation name in the current catalog."
-  (flet ((lookup ()
-           (let* ((relation (etypecase identity
-                              (integer (find-table-by-oid identity))
-                              (string (sql-relation-or-error (parse-view-reference-text identity)))))
-                  (definition (and relation (pg-class-view-definition relation))))
-             (or (and definition (view-definition-display-sql relation (or pretty-or-width :ordinary-view))) +null+))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (lookup)
-        (with-write-lock (lookup)))))
+  (with-write-lock-if-needed
+    (let* ((relation (etypecase identity
+                       (integer (find-table-by-oid identity))
+                       (string (sql-relation-or-error (parse-view-reference-text identity)))))
+           (definition (and relation (pg-class-view-definition relation))))
+      (or (and definition (view-definition-display-sql relation (or pretty-or-width :ordinary-view))) +null+))))
 
 (defun regclass-definition-version (relation)
   "Snapshot the catalog fields whose publication can invalidate a regclass constant."
@@ -1996,9 +2008,8 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
 
 (defun observe-numeric-regclass-oid (oid)
   "Observe the definition of a numeric regclass constant without changing its value."
-  (if (sb-thread:holding-mutex-p *write-lock*)
-      (call-with-no-lock-relation-cache oid)
-      (with-write-lock (call-with-no-lock-relation-cache oid))))
+  (with-write-lock-if-needed
+    (call-with-no-lock-relation-cache oid)))
 
 (defun cached-public-relation-oid (name observe-definition-p)
   (call-with-no-lock-relation-cache name observe-definition-p))
@@ -2018,21 +2029,19 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
             (schemas (if (sql-relation-name-p reference)
                          (list (sql-relation-name-schema reference))
                          (effective-sql-search-path))))
-       (flet ((lookup ()
-                (dolist (schema schemas)
-                  (multiple-value-bind (oid version)
-                      (cond ((string= schema "public")
-                             (cached-public-relation-oid name observe-definition-p))
-                            ((string= schema "pg_catalog")
-                             (let ((entry (sql-system-relation-definition name)))
-                               (when entry (sql-system-relation-descriptor-oid entry)))))
-                    (when oid
-                      (return-from lookup
-                        (values oid version (when (string= schema "public") name))))))
-                (when error-p (ereport "42P01" "relation ~s does not exist" text))))
-         (if (sb-thread:holding-mutex-p *write-lock*)
-             (lookup)
-             (with-write-lock (lookup))))))))
+       (with-write-lock-if-needed
+         (block lookup
+           (dolist (schema schemas)
+             (multiple-value-bind (oid version)
+                 (cond ((string= schema "public")
+                        (cached-public-relation-oid name observe-definition-p))
+                       ((string= schema "pg_catalog")
+                        (let ((entry (sql-system-relation-definition name)))
+                          (when entry (sql-system-relation-descriptor-oid entry)))))
+               (when oid
+                 (return-from lookup
+                   (values oid version (when (string= schema "public") name))))))
+           (when error-p (ereport "42P01" "relation ~s does not exist" text))))))))
 
 (defun sql-regclass-input (text)
   (resolve-sql-regclass-input text))
@@ -2050,32 +2059,29 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
 (defun sql-regclass-output (oid &optional qualify-all-p use-session-cache-p)
   "Render a safely quoted name, optionally qualifying it independently of search path."
   (when (zerop oid) (return-from sql-regclass-output "-"))
-  (flet ((render ()
-           (let* ((database (current-database))
-                  (catalog (sql-system-relation-definition oid))
-                  (path (effective-sql-search-path))
-                  (name (if catalog
-                            (sql-system-relation-descriptor-name catalog)
-                            (if use-session-cache-p
-                                (call-with-no-lock-relation-cache (cons :output oid))
-                                (sql-public-relation-name-by-oid oid database)))))
-             (if name
-                 (let ((qualify-p
-                         (or qualify-all-p
-                             (if catalog
-                                 (and (string= (first path) "public")
-                                      (if use-session-cache-p
-                                          (cached-public-relation-oid name nil)
-                                          (sql-public-relation-oid name database)))
-                                 (not (sql-public-relation-visible-p name path))))))
-                   (format nil "~a~a" (if qualify-p (if catalog "pg_catalog." "public.") "")
-                           (if use-session-cache-p
-                               (catalog-display-identifier name)
-                               (catalog-sql-quote-ident name))))
-                 (format nil "~d" oid)))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (render)
-        (with-write-lock (render)))))
+  (with-write-lock-if-needed
+    (let* ((database (current-database))
+           (catalog (sql-system-relation-definition oid))
+           (path (effective-sql-search-path))
+           (name (if catalog
+                     (sql-system-relation-descriptor-name catalog)
+                     (if use-session-cache-p
+                         (call-with-no-lock-relation-cache (cons :output oid))
+                         (sql-public-relation-name-by-oid oid database)))))
+      (if name
+          (let ((qualify-p
+                  (or qualify-all-p
+                      (if catalog
+                          (and (string= (first path) "public")
+                               (if use-session-cache-p
+                                   (cached-public-relation-oid name nil)
+                                   (sql-public-relation-oid name database)))
+                          (not (sql-public-relation-visible-p name path))))))
+            (format nil "~a~a" (if qualify-p (if catalog "pg_catalog." "public.") "")
+                    (if use-session-cache-p
+                        (catalog-display-identifier name)
+                        (catalog-sql-quote-ident name))))
+          (format nil "~d" oid)))))
 
 (defun make-partition-ancestors-iterator (oid)
   "Return an empty ancestor set for every relation kind currently supported.
@@ -2784,9 +2790,8 @@ and synthesized array coercions without a pg_cast row are omitted.")
 (defun call-with-type-catalog-read-lock (function)
   "Read type metadata both during locked analysis and during execution."
   (declare (dynamic-extent function))
-  (if (sb-thread:holding-mutex-p *write-lock*)
-      (funcall function)
-      (with-write-lock (funcall function))))
+  (with-write-lock-if-needed
+    (funcall function)))
 
 (defun sql-composite-row-type-by-oid (oid &optional include-arrays-p)
   "Find the visible relation for OID and return a second value for array types."

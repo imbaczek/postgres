@@ -738,6 +738,19 @@ Sync DIRECTORY after rename to make the new name durable."
           (when owned (ignore-errors (delete-file temporary-path)))))))
   (values))
 
+(defmacro with-posix-fds (bindings &body body)
+  "Bind POSIX file descriptors and close each non-NIL descriptor in reverse order.
+Each binding is (VAR &optional INIT-FORM)."
+  (labels ((expand (remaining)
+             (if (null remaining)
+                 `(progn ,@body)
+                 (destructuring-bind (var &optional init) (car remaining)
+                   `(let ((,var ,init))
+                      (unwind-protect
+                           ,(expand (cdr remaining))
+                        (when ,var (sb-posix:close ,var))))))))
+    (expand bindings)))
+
 (defmacro with-atomic-output ((stream target-path temporary-path directory
                                &rest options)
                               &body body)

@@ -505,6 +505,16 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
                    :message "extended query protocol is not supported by this server"))
   (send-ready-for-query stream (transaction-status-char)))
 
+(defun clear-backend-extended-portals (&key discard-observations-p)
+  "Clear extended portals for *BACKEND*, preserving failed ones when aborted."
+  (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
+    (extended-clear-portals-for-backend *backend* :discard-observations-p discard-observations-p)))
+
+(defun abort-and-restore-session (backend stream)
+  "Abort any non-idle transaction on BACKEND and restore session settings."
+  (unless (eq (backend-state backend) :idle) (abort-transaction))
+  (restore-session-settings stream))
+
 (defun handle-extended-query-frame (stream type-byte length-bytes payload)
   ;; Keep the deadline across suspended and empty Executes. Sync and
   ;; completed nonempty Executes end it. Errors discard execution state.
@@ -552,11 +562,9 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
               (return-from handle-extended-query-frame :terminate))
             (setf (extended-query-state-statement-deadline state) nil
                   (extended-query-state-executed-in-cycle-p state) nil)
-            (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-              (extended-clear-portals-for-backend *backend* :discard-observations-p t))
+            (clear-backend-extended-portals :discard-observations-p t)
             (when implicit
-              (unless (eq (backend-state *backend*) :idle) (abort-transaction))
-              (restore-session-settings stream))
+              (abort-and-restore-session *backend* stream))
             (setf (extended-query-state-implicit-p state) nil
                   (extended-query-state-ignore-until-sync state) t)
             (send-error-response stream condition)
@@ -616,26 +624,19 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
                     (when (fatal-error-p condition) (error condition))
                     (setf completed nil)
                     (unless (backend-explicit backend)
-                      (unless (eq (backend-state backend) :idle) (abort-transaction))
-                      (restore-session-settings stream))
-                    (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-                      (extended-clear-portals-for-backend *backend*))
+                      (abort-and-restore-session backend stream))
+                    (clear-backend-extended-portals)
                     (setf (extended-query-state-implicit-p state) nil cleaned t)
-                    (send-error-response stream
-                                         (if (typep condition 'pg-error) condition
-                                             (make-condition 'pg-error :sqlstate "XX000"
-                                                                       :message (princ-to-string condition)))))))))
+                    (send-error-response stream condition))))))
           (unless (or completed cleaned)
             (unless (backend-explicit backend)
-              (unless (eq (backend-state backend) :idle) (abort-transaction))
-              (restore-session-settings stream)))
+              (abort-and-restore-session backend stream)))
           (when (or (not completed) (eq (backend-state backend) :idle)
                     (backend-explicit backend))
             (setf (extended-query-state-implicit-p state) nil
                   (extended-query-state-executed-in-cycle-p state) nil)
             (when (or (not completed) (eq (backend-state backend) :idle))
-              (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-                (extended-clear-portals-for-backend *backend*))))
+              (clear-backend-extended-portals)))
           (send-ready-for-query stream (transaction-status-char))))))
   :continue)
 
@@ -672,8 +673,7 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
          (when (eq (backend-state *backend*) :in-progress) (commit-transaction))
          (setf (extended-query-state-implicit-p *extended-query-state*) nil
                (extended-query-state-executed-in-cycle-p *extended-query-state*) nil)
-         (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-           (extended-clear-portals-for-backend *backend*))))
+         (clear-backend-extended-portals)))
      (if (and *extended-query-state* (extended-query-state-implicit-p *extended-query-state*))
          (handle-extended-implicit-simple-query stream type-byte length-bytes payload)
          (prog1 (handle-simple-query-frame stream type-byte length-bytes payload)
@@ -683,8 +683,7 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
                       (member (backend-state *backend*) '(:idle :aborted)))
              (when (eq (backend-state *backend*) :idle)
                (setf (extended-query-state-implicit-p *extended-query-state*) nil))
-             (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-               (extended-clear-portals-for-backend *backend*))))))
+             (clear-backend-extended-portals)))))
     ;; COPY messages already queued by a client may outlive a failed COPY.
     ((find (code-char type-byte) "dcf")
      (with-live-operation

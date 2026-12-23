@@ -391,19 +391,16 @@ Within one schema prefer a fixed call over a variadic expansion of the same sign
 
 (defun sql-stored-routine-by-oid (oid)
   "Find a routine in the caller's catalog, including transaction-local changes."
-  (flet ((lookup ()
-           (let* ((database (current-database))
-                  (transaction (and *backend* (backend-catalog-transaction *backend*)))
-                  (index (database-routine-oid-index database)))
-             (cond ((and transaction (eq database (catalog-transaction-database transaction)))
-                    (catalog-transaction-find-by-oid transaction :routine oid))
-                   (index (gethash oid index))
-                   ;; Detached or newly constructed databases may have no derived index yet.
-                   (t (loop for routine being the hash-values of (database-routines database)
-                            when (= oid (pg-routine-oid routine)) return routine))))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (lookup)
-        (with-write-lock (lookup)))))
+  (with-write-lock-if-needed
+    (let* ((database (current-database))
+           (transaction (and *backend* (backend-catalog-transaction *backend*)))
+           (index (database-routine-oid-index database)))
+      (cond ((and transaction (eq database (catalog-transaction-database transaction)))
+             (catalog-transaction-find-by-oid transaction :routine oid))
+            (index (gethash oid index))
+            ;; Detached or newly constructed databases may have no derived index yet.
+            (t (loop for routine being the hash-values of (database-routines database)
+                     when (= oid (pg-routine-oid routine)) return routine))))))
 
 (defun sql-routine-argument-declaration (name type)
   (let ((type-name (sql-format-type-name type +null+)))
@@ -526,16 +523,13 @@ routine DDL can apply the full-signature catalog scan rules."
                  (parse-regprocedure-reference text)
                  (parse-regproc-reference text))
            (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
-             (flet ((lookup ()
-                      (let ((matches (if procedure-p
-                                         (sql-regproc-candidates name schemas types)
-                                         (sql-regproc-candidates name schemas))))
-                        (cond ((null matches) (ereport "42883" "function ~s does not exist" text))
-                              ((rest matches) (ereport "42725" "more than one function named ~s" text))
-                              (t (first matches))))))
-               (if (sb-thread:holding-mutex-p *write-lock*)
-                   (lookup)
-                   (with-write-lock (lookup)))))))))
+             (with-write-lock-if-needed
+               (let ((matches (if procedure-p
+                                  (sql-regproc-candidates name schemas types)
+                                  (sql-regproc-candidates name schemas))))
+                 (cond ((null matches) (ereport "42883" "function ~s does not exist" text))
+                       ((rest matches) (ereport "42725" "more than one function named ~s" text))
+                       (t (first matches))))))))))
 
 (defun call-with-soft-identity-input (input &rest arguments)
   "Use normal identity input with PostgreSQL's soft lookup errors."
@@ -587,24 +581,21 @@ A stored descriptor includes the transaction-visible signature and generation."
 (defun sql-regproc-output (oid &optional procedure-p)
   "Render a routine OID, including its exact input signature for regprocedure."
   (when (zerop oid) (return-from sql-regproc-output "-"))
-  (flet ((render ()
-           (multiple-value-bind (name types schema) (sql-routine-identity-by-oid oid)
-             (unless name (return-from sql-regproc-output (format nil "~d" oid)))
-             (let* ((path (effective-sql-search-path))
-                    (matches (if procedure-p
-                                 (sql-regproc-candidates name path types)
-                                 (sql-regproc-candidates name path)))
-                    (identifier (catalog-display-identifier name))
-                    (qualified (if (equal matches (list oid))
-                                   identifier
-                                   (format nil "~a.~a" (catalog-display-identifier schema) identifier))))
-               (if procedure-p
-                   (format nil "~a(~{~a~^,~})" qualified
-                           (mapcar (lambda (type) (sql-format-type-name type +null+)) types))
-                   qualified)))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (render)
-        (with-write-lock (render)))))
+  (with-write-lock-if-needed
+    (multiple-value-bind (name types schema) (sql-routine-identity-by-oid oid)
+      (unless name (return-from sql-regproc-output (format nil "~d" oid)))
+      (let* ((path (effective-sql-search-path))
+             (matches (if procedure-p
+                          (sql-regproc-candidates name path types)
+                          (sql-regproc-candidates name path)))
+             (identifier (catalog-display-identifier name))
+             (qualified (if (equal matches (list oid))
+                            identifier
+                            (format nil "~a.~a" (catalog-display-identifier schema) identifier))))
+        (if procedure-p
+            (format nil "~a(~{~a~^,~})" qualified
+                    (mapcar (lambda (type) (sql-format-type-name type +null+)) types))
+            qualified)))))
 
 (defun sql-routine-default-display (raw type)
   "Render an argument default in catalog SQL without executing its expression."

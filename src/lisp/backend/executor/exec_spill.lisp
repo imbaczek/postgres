@@ -1083,40 +1083,32 @@ OPENER owns partial acquisition until it returns a stream."
           (abort-query-temp-stream (query-temp-stream-entry-stream entry) pathname)
           (prune-query-temp-stream-entries))))))
 
-(defun open-query-temp-output (&optional bivalent-p hash-spill-p)
+(defun open-unique-query-temp-file (opener)
   (unless *query-temp-file-scope-active-p*
     (error "Query spill files must be created inside WITH-QUERY-TEMP-FILES"))
   (loop repeat 100
         for pathname = (query-temp-file-pathname)
-        for stream = (open-and-register-query-temp-file
-                      pathname
-                      (lambda (path)
-                        (if hash-spill-p
-                            (open-hash-spill-stream path :output)
-                            (open path :direction :output :if-exists nil
-                                       :if-does-not-exist :create :external-format :utf-8
-                                       :element-type (if bivalent-p :default 'character))))
-                      :creates-p t)
+        for stream = (open-and-register-query-temp-file pathname opener :creates-p t)
         when stream
-          do (return-from open-query-temp-output (values pathname stream)))
+          do (return-from open-unique-query-temp-file (values pathname stream)))
   (error "Could not create a unique query spill file"))
 
+(defun open-query-temp-output (&optional bivalent-p hash-spill-p)
+  (open-unique-query-temp-file
+   (lambda (path)
+     (if hash-spill-p
+         (open-hash-spill-stream path :output)
+         (open path :direction :output :if-exists nil
+                    :if-does-not-exist :create :external-format :utf-8
+                    :element-type (if bivalent-p :default 'character))))))
+
 (defun open-query-temp-io (&optional hash-spill-p)
-  (unless *query-temp-file-scope-active-p*
-    (error "Query spill files must be created inside WITH-QUERY-TEMP-FILES"))
-  (loop repeat 100
-        for pathname = (query-temp-file-pathname)
-        for stream = (open-and-register-query-temp-file
-                      pathname
-                      (lambda (path)
-                        (if hash-spill-p
-                            (open-hash-spill-stream path :io)
-                            (open path :direction :io :element-type '(unsigned-byte 8)
-                                       :if-exists nil :if-does-not-exist :create)))
-                      :creates-p t)
-        when stream
-          do (return-from open-query-temp-io (values pathname stream)))
-  (error "Could not create a unique query spill file"))
+  (open-unique-query-temp-file
+   (lambda (path)
+     (if hash-spill-p
+         (open-hash-spill-stream path :io)
+         (open path :direction :io :element-type '(unsigned-byte 8)
+                    :if-exists nil :if-does-not-exist :create)))))
 
 (defun open-query-temp-input (pathname &optional bivalent-p hash-spill-p)
   (open-and-register-query-temp-file

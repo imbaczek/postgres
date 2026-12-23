@@ -727,9 +727,8 @@ the full 64-bit ID as a signed value."
 (defun sql-currval (name &optional expected-oid)
   (unless (stringp name) (ereport "42883" "currval expects one sequence name string"))
   (if expected-oid
-      (if (sb-thread:holding-mutex-p *write-lock*)
-          (sequence-currval name expected-oid)
-          (with-write-lock (sequence-currval name expected-oid)))
+      (with-write-lock-if-needed
+        (sequence-currval name expected-oid))
       (sequence-currval (check-sequence-function-relation name t))))
 
 (defun sql-setval (name value &optional (is-called t) expected-oid)
@@ -753,19 +752,16 @@ the full 64-bit ID as a signed value."
   "Return the name and admitted OID used by the sequence primitives."
   (unless (integerp argument)
     (return-from sequence-call-target (values argument (view-call-sequence-oid call))))
-  (flet ((resolve ()
-           (let* ((system (sql-system-relation-definition argument))
-                  (name (or (and system (sql-system-relation-descriptor-name system))
-                            (sql-public-relation-name-by-oid argument (current-database))))
-                  (sequence (and name (not system) (lookup-sequence name))))
-             (unless name
-               (ereport "XX000" "could not open relation with OID ~d" argument))
-             (unless (and sequence (= (pg-sequence-oid sequence) argument))
-               (ereport "42809" "\"~a\" is not a sequence" name))
-             (values name argument))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (resolve)
-        (with-write-lock (resolve)))))
+  (with-write-lock-if-needed
+    (let* ((system (sql-system-relation-definition argument))
+           (name (or (and system (sql-system-relation-descriptor-name system))
+                     (sql-public-relation-name-by-oid argument (current-database))))
+           (sequence (and name (not system) (lookup-sequence name))))
+      (unless name
+        (ereport "XX000" "could not open relation with OID ~d" argument))
+      (unless (and sequence (= (pg-sequence-oid sequence) argument))
+        (ereport "42809" "\"~a\" is not a sequence" name))
+      (values name argument))))
 
 (defun eval-sql-nextval (call arguments)
   (multiple-value-bind (name oid) (sequence-call-target call (first arguments))
@@ -845,9 +841,8 @@ the full 64-bit ID as a signed value."
                    (select-stored-routine-cache-signature cache) signature
                    (select-stored-routine-cache-routine cache) routine)
              routine)))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (resolve)
-        (with-write-lock (resolve)))))
+    (with-write-lock-if-needed
+      (resolve))))
 
 (defun lookup-stored-routine-for-call (call &optional (signature (getf (cdddr call) :routine-signature)))
   "Resolve the admitted signature without accepting a drop/recreate under the same name."

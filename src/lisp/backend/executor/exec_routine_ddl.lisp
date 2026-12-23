@@ -1087,22 +1087,19 @@ always evaluated directly in the caller's snapshot."
                            (check-for-interrupts)
                            (funcall evaluator inputs))))
               (funcall evaluator inputs))))))
-  (detach-select-index-scans)
-  (let* ((*plpgsql-execution-p* nil)
-         (*select-index-scans* nil)
-         (*select-index-lease-domain* nil)
-         (*select-index-lease-groups* nil)
-         (*sql-routine-call-depth* (1+ *sql-routine-call-depth*))
-         (*sql-routine-parse-context* routine)
-         (*sql-routine-input-collation* input-collation)
-         (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
-         (*query-parameter-values* (coerce arguments 'vector))
-         (*subquery-execution-active-p* nil)
-         (statements (parsed-stored-routine-body routine)))
-    (loop for (statement . rest) on statements
-          for result-type = (unless (or rest (pg-routine-procedure-p routine)) (pg-routine-result-type routine))
-          for value = (execute-sql-routine-statement routine statement result-type)
-          unless rest return value)))
+  (with-detached-select-index-scope
+    (let* ((*plpgsql-execution-p* nil)
+           (*sql-routine-call-depth* (1+ *sql-routine-call-depth*))
+           (*sql-routine-parse-context* routine)
+           (*sql-routine-input-collation* input-collation)
+           (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
+           (*query-parameter-values* (coerce arguments 'vector))
+           (*subquery-execution-active-p* nil)
+           (statements (parsed-stored-routine-body routine)))
+      (loop for (statement . rest) on statements
+            for result-type = (unless (or rest (pg-routine-procedure-p routine)) (pg-routine-result-type routine))
+            for value = (execute-sql-routine-statement routine statement result-type)
+            unless rest return value))))
 
 (defun observe-stored-routine-invocation (routine)
   "Schedule catalog acceptance after an invocation first compiles a stale descriptor.
@@ -1124,15 +1121,12 @@ Weak keys allow replaced descriptors to be collected."
 
 (defun run-stored-plpgsql-routine (routine arguments input-collation &optional receive expected-record-fields borrow-result-rows-p result-wire-text-slots)
   (check-sql-routine-call-depth)
-  (detach-select-index-scans)
-  (let ((*nonatomic-plpgsql-p* (and *nonatomic-plpgsql-p* (pg-routine-procedure-p routine)))
-        (*select-index-scans* nil)
-        (*select-index-lease-domain* nil)
-        (*select-index-lease-groups* nil)
-        (*sql-routine-call-depth* (1+ *sql-routine-call-depth*)))
-    (run-plpgsql-block nil (select-plpgsql-routine-body routine)
-                       routine arguments input-collation receive expected-record-fields borrow-result-rows-p
-                       result-wire-text-slots)))
+  (with-detached-select-index-scope
+    (let ((*nonatomic-plpgsql-p* (and *nonatomic-plpgsql-p* (pg-routine-procedure-p routine)))
+          (*sql-routine-call-depth* (1+ *sql-routine-call-depth*)))
+      (run-plpgsql-block nil (select-plpgsql-routine-body routine)
+                         routine arguments input-collation receive expected-record-fields borrow-result-rows-p
+                         result-wire-text-slots))))
 
 (defun evaluate-scalar-sql-record-routine (routine arguments input-collation expected-record-fields)
   "Use SQL's result projector, consuming just the first row of a scalar call."
@@ -1957,6 +1951,15 @@ The second value is true when a FROM scan receives fixed row vectors."
                                        (pg-routine-signature routine) replacement))))))
   (send-command-complete stream "COMMENT"))
 
+(defmacro do-visible-catalog-relations ((var database kind) &body body)
+  "Iterate over visible catalog relations of KIND in DATABASE, binding each item to VAR."
+  (let ((key (gensym "KEY")))
+    `(catalog-map-visible-relations
+      (lambda (,key ,var)
+        (declare (ignore ,key))
+        ,@body)
+      ,database ,kind)))
+
 (defun routine-dependents (transaction roots)
   "Find routines outside ROOTS that transitively depend on their callees."
   (when roots
@@ -1964,12 +1967,9 @@ The second value is true when a FROM scan receives fixed row vectors."
           (seen (make-hash-table :test #'eql))
           (pending (copy-list roots))
           (result nil))
-      (catalog-map-visible-relations
-       (lambda (signature routine)
-         (declare (ignore signature))
-         (map-routine-dependency-oids
-          (lambda (oid) (pushnew routine (gethash oid edges))) routine))
-       (catalog-transaction-database transaction) :routine)
+      (do-visible-catalog-relations (routine (catalog-transaction-database transaction) :routine)
+        (map-routine-dependency-oids
+         (lambda (oid) (pushnew routine (gethash oid edges))) routine))
       (dolist (root roots) (setf (gethash (pg-routine-oid root) seen) t))
       (loop for routine = (pop pending)
             while routine
@@ -1996,12 +1996,9 @@ The second value is true when a FROM scan receives fixed row vectors."
 (defun collect-table-expression-dependencies (database matches &optional sequence-names)
   "Collect matching defaults and checks with their observed descriptor vectors."
   (let ((dependencies nil))
-    (catalog-map-visible-relations
-     (lambda (name table)
-       (declare (ignore name))
-       (let ((dependency (table-expression-dependency table matches sequence-names)))
-         (when dependency (push dependency dependencies))))
-     database :table)
+    (do-visible-catalog-relations (table database :table)
+      (let ((dependency (table-expression-dependency table matches sequence-names)))
+        (when dependency (push dependency dependencies))))
     dependencies))
 
 (defun dropped-relation-row-types (roots)
@@ -2020,16 +2017,13 @@ The second value is true when a FROM scan receives fixed row vectors."
                           (pg-index (pg-index-oid root))))
                       roots)))
     (flet ((matches-oid (oid) (member oid oids :test #'eql)))
-      (catalog-map-visible-relations
-       (lambda (key routine)
-         (declare (ignore key))
-         (when (or (member (pg-routine-result-row-type-oid routine) row-types)
-                   (catalog-sql-routine-body-relation-matches-p routine #'matches-oid))
-           (ereport "2BP01" "function ~s depends on the relation" (pg-routine-name routine)))
-         (when (catalog-routine-relation-matches-p routine #'matches-oid)
-           (ereport "2BP01" "an argument default of function ~s depends on the relation"
-                    (pg-routine-name routine))))
-       database :routine)
+      (do-visible-catalog-relations (routine database :routine)
+        (when (or (member (pg-routine-result-row-type-oid routine) row-types)
+                  (catalog-sql-routine-body-relation-matches-p routine #'matches-oid))
+          (ereport "2BP01" "function ~s depends on the relation" (pg-routine-name routine)))
+        (when (catalog-routine-relation-matches-p routine #'matches-oid)
+          (ereport "2BP01" "an argument default of function ~s depends on the relation"
+                   (pg-routine-name routine))))
       (let ((dependency
               (find-if-not (lambda (entry) (member (first entry) roots))
                            (collect-table-expression-dependencies
@@ -2079,15 +2073,12 @@ The second value is true when a FROM scan receives fixed row vectors."
   (let ((oids (mapcar #'pg-routine-oid routines))
         (views nil))
     (when oids
-      (catalog-map-visible-relations
-       (lambda (key table)
-         (declare (ignore key))
-         (let ((definition (pg-class-view-definition table)))
-           (when (and definition
-                      (intersection oids (pg-view-definition-routine-dependencies definition)
-                                    :test #'eql))
-             (push table views))))
-       (catalog-transaction-database transaction) :table))
+      (do-visible-catalog-relations (table (catalog-transaction-database transaction) :table)
+        (let ((definition (pg-class-view-definition table)))
+          (when (and definition
+                     (intersection oids (pg-view-definition-routine-dependencies definition)
+                                   :test #'eql))
+            (push table views)))))
     views))
 
 (defun stage-cascade-view-roots (transaction views)
@@ -2163,14 +2154,11 @@ The second value is true when a FROM scan receives fixed row vectors."
             (unless (member (pg-class-oid view) oids)
               (push (pg-class-oid view) oids)
               (push view views))))
-        (catalog-map-visible-relations
-         (lambda (key routine)
-           (declare (ignore key))
-           (when (or (member (pg-routine-result-row-type-oid routine) row-types)
-                     (catalog-sql-routine-body-relation-matches-p routine (lambda (oid) (member oid oids)))
-                     (catalog-routine-relation-matches-p routine (lambda (oid) (member oid oids))))
-             (pushnew routine routines)))
-         database :routine)
+        (do-visible-catalog-relations (routine database :routine)
+          (when (or (member (pg-routine-result-row-type-oid routine) row-types)
+                    (catalog-sql-routine-body-relation-matches-p routine (lambda (oid) (member oid oids)))
+                    (catalog-routine-relation-matches-p routine (lambda (oid) (member oid oids))))
+            (pushnew routine routines)))
         (dolist (routine (routine-dependents transaction routines))
           (pushnew routine routines))
         (dolist (view (routine-dependent-views transaction routines))
@@ -2199,6 +2187,15 @@ The second value is true when a FROM scan receives fixed row vectors."
                 sequence-names))
               (remove-if (lambda (index) (member (pg-index-table-oid index) oids)) indexes)))))
 
+(defun stage-cascade-dependent-drops (transaction routines views expressions indexes)
+  "Stage view, index, table expression, and routine drops for a cascade."
+  (stage-cascade-view-roots transaction views)
+  (stage-routine-dependent-index-drops transaction indexes)
+  (dolist (dependency expressions)
+    (stage-dependent-table-expression-drop transaction dependency))
+  (dolist (routine routines)
+    (catalog-transaction-stage transaction :routine (pg-routine-signature routine) nil)))
+
 (defun stage-stored-regclass-cascade (transaction routines views expressions &optional indexes)
   "Publish the planned dependent drops with the relation's catalog transaction."
   (when (or routines expressions indexes)
@@ -2206,26 +2203,18 @@ The second value is true when a FROM scan receives fixed row vectors."
       (ereport "0A000" "stored expression cascade is unsupported during logical capture"))
     (ensure-current-cascade-routines routines)
     (dolist (view views) (ensure-current-table view))
-    (stage-cascade-view-roots transaction views)
-    (stage-routine-dependent-index-drops transaction indexes)
-    (dolist (dependency expressions)
-      (stage-dependent-table-expression-drop transaction dependency))
-    (dolist (routine routines)
-      (catalog-transaction-stage transaction :routine (pg-routine-signature routine) nil))))
+    (stage-cascade-dependent-drops transaction routines views expressions indexes)))
 
 (defun routines-dependent-on-column (database oid attnum)
   "Find visible routines with a bound reference to one attribute."
   (let ((routines nil))
-    (catalog-map-visible-relations
-     (lambda (key routine)
-       (declare (ignore key))
-       (let ((body (pg-routine-sql-body routine)))
-         (when (and body
-                    (some (lambda (attribute)
-                            (and (eql oid (first attribute)) (eql attnum (second attribute))))
-                          (pg-sql-routine-body-attribute-dependencies body)))
-           (push routine routines))))
-     database :routine)
+    (do-visible-catalog-relations (routine database :routine)
+      (let ((body (pg-routine-sql-body routine)))
+        (when (and body
+                   (some (lambda (attribute)
+                           (and (eql oid (first attribute)) (eql attnum (second attribute))))
+                         (pg-sql-routine-body-attribute-dependencies body)))
+          (push routine routines))))
     routines))
 
 (defun plan-bound-column-cascade (transaction table attnum routine-roots indexes)
@@ -2321,12 +2310,7 @@ The second value is true when a FROM scan receives fixed row vectors."
                 (when dependents
                   (ereport "2BP01" "view ~s depends on the function" (pg-class-name (first dependents))))))
           (admit-staged-routine-ddl transaction)
-          (stage-cascade-view-roots transaction views)
-          (stage-routine-dependent-index-drops transaction indexes)
-          (dolist (dependency dependencies)
-            (stage-dependent-table-expression-drop transaction dependency))
-          (dolist (routine routines)
-            (catalog-transaction-stage transaction :routine (pg-routine-signature routine) nil))))))
+          (stage-cascade-dependent-drops transaction routines views dependencies indexes)))))
   (send-command-complete stream (cond ((getf ast :routine-p) "DROP ROUTINE")
                                       ((getf ast :procedure-p) "DROP PROCEDURE")
                                       (t "DROP FUNCTION"))))
@@ -2338,23 +2322,17 @@ The second value is true when a FROM scan receives fixed row vectors."
         (oids (mapcar #'pg-sequence-oid sequences))
         (routines nil)
         (views nil))
-    (catalog-map-visible-relations
-     (lambda (key routine)
-       (declare (ignore key))
-       (when (or (some (lambda (oid) (catalog-sql-routine-body-uses-sequence-p routine oid)) oids)
-                 (intersection names (catalog-routine-default-sequence-names routine) :test #'string=))
-         (push routine routines)))
-     database :routine)
-    (catalog-map-visible-relations
-     (lambda (key table)
-       (declare (ignore key))
-       (let ((definition (pg-class-view-definition table)))
-         (when (and definition
-                    (some (lambda (oid)
-                            (rassoc oid (pg-view-definition-sequence-dependencies definition) :test #'eql))
-                          oids))
-           (push table views))))
-     database :table)
+    (do-visible-catalog-relations (routine database :routine)
+      (when (or (some (lambda (oid) (catalog-sql-routine-body-uses-sequence-p routine oid)) oids)
+                (intersection names (catalog-routine-default-sequence-names routine) :test #'string=))
+        (push routine routines)))
+    (do-visible-catalog-relations (table database :table)
+      (let ((definition (pg-class-view-definition table)))
+        (when (and definition
+                   (some (lambda (oid)
+                           (rassoc oid (pg-view-definition-sequence-dependencies definition) :test #'eql))
+                         oids))
+          (push table views))))
     (values routines views)))
 
 (defun exec-stage-drop-sequence (stream ast)
@@ -2392,12 +2370,7 @@ The second value is true when a FROM scan receives fixed row vectors."
         (admit-staged-catalog-change transaction)
         (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
           (ereport "0A000" "DROP SEQUENCE CASCADE is unsupported during logical capture"))
-        (stage-cascade-view-roots transaction views)
-        (stage-routine-dependent-index-drops transaction indexes)
-        (dolist (dependency expressions)
-          (stage-dependent-table-expression-drop transaction dependency))
-        (dolist (routine routines)
-          (catalog-transaction-stage transaction :routine (pg-routine-signature routine) nil))
+        (stage-cascade-dependent-drops transaction routines views expressions indexes)
         (catalog-transaction-remove-publication-sequences transaction (mapcar #'pg-sequence-name sequences))
         (dolist (sequence sequences)
           (catalog-transaction-stage transaction :sequence (pg-sequence-name sequence) nil))))

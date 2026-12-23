@@ -353,6 +353,10 @@ These bounds do not prove ancestry or application at a recovery seed."
           :resource-lsn (getf metadata :resource-lsn)
           :resource-timeline (getf metadata :resource-timeline))))
 
+(defun parse-metadata-integer (text &key (radix 10))
+  "Parse a metadata integer field, returning NIL on malformed input without swallowing interrupts."
+  (handler-case-noninterrupt (parse-integer text :radix radix) (condition nil)))
+
 (defun wal-decode-control-metadata (fields)
   "Decode lifecycle metadata and optional retained and resource extensions.
 The resource extension uses tag R, encoded tuple, LSN and timeline. Store the
@@ -360,16 +364,16 @@ five integers as a list so EQUAL compares metadata without case-folding strings.
   (when (member (length fields) '(11 15 17 21))
     (let ((metadata
             (make-wal-control-metadata
-             (handler-case-noninterrupt (parse-integer (eighth fields)) (condition nil))
-             (handler-case-noninterrupt (parse-integer (ninth fields)) (condition nil))
-             (handler-case-noninterrupt (parse-integer (tenth fields)) (condition nil)))))
+             (parse-metadata-integer (eighth fields))
+             (parse-metadata-integer (ninth fields))
+             (parse-metadata-integer (tenth fields)))))
       (when (member (length fields) '(17 21))
         (setf metadata
               (append metadata
                       (list :retained-reference
                             (loop for key in *wal-retained-reference-keys*
                                   for field in (subseq fields 10 16)
-                                  append (list key (handler-case-noninterrupt (parse-integer field) (condition nil))))))))
+                                  append (list key (parse-metadata-integer field)))))))
       (when (member (length fields) '(15 21))
         (let ((offset (if (= 21 (length fields)) 16 10)))
           (unless (equal "R" (nth offset fields))
@@ -377,8 +381,8 @@ five integers as a list so EQUAL compares metadata without case-folding strings.
           (setf metadata
                 (append metadata
                         (list :resource-parameters (resource-parameters-values (wal-resource-parameters-from-hex (nth (1+ offset) fields)))
-                              :resource-lsn (handler-case-noninterrupt (parse-integer (nth (+ offset 2) fields)) (condition nil))
-                              :resource-timeline (handler-case-noninterrupt (parse-integer (nth (+ offset 3) fields)) (condition nil)))))))
+                              :resource-lsn (parse-metadata-integer (nth (+ offset 2) fields))
+                              :resource-timeline (parse-metadata-integer (nth (+ offset 3) fields)))))))
       (unless (wal-control-metadata-valid-p metadata)
         (error "invalid primary control metadata"))
       metadata)))
@@ -528,13 +532,13 @@ The control CRC does not verify relation pages. Resource facts may be absent."
          (metadata-fields (if logical-evidence-p
                               (append (butlast base-fields 3) (last base-fields))
                               base-fields))
-         (checkpoint (handler-case-noninterrupt (parse-integer (second fields)) (condition nil)))
-         (durable (handler-case-noninterrupt (parse-integer (third fields)) (condition nil)))
-         (timeline (handler-case-noninterrupt (parse-integer (fourth fields)) (condition nil)))
-         (checkpoint-timeline (handler-case-noninterrupt (parse-integer (fifth fields)) (condition nil)))
+         (checkpoint (parse-metadata-integer (second fields)))
+         (durable (parse-metadata-integer (third fields)))
+         (timeline (parse-metadata-integer (fourth fields)))
+         (checkpoint-timeline (parse-metadata-integer (fifth fields)))
          (namespace (cond ((equal (sixth fields) "legacy") :legacy)
                           ((equal (sixth fields) "timeline") :timeline)))
-         (crc (handler-case-noninterrupt (parse-integer (car (last fields)) :radix 16) (condition nil))))
+         (crc (parse-metadata-integer (car (last fields)) :radix 16)))
     (unless (and (equal "PGWAL6" (first fields))
                  (member (length metadata-fields) '(8 11 15 17 21))
                  (or (not checksum-p) (equal "C1" (first (last shape-fields 2))))
@@ -558,8 +562,7 @@ The control CRC does not verify relation pages. Resource facts may be absent."
           (setf metadata
                 (append metadata
                         (list :logical-slot-evidence-digest
-                              (handler-case-noninterrupt (parse-integer (first (last base-fields 2)))
-                                                         (condition nil))))))
+                              (parse-metadata-integer (first (last base-fields 2)))))))
         (when extent-p
           (unless metadata (error "transaction status extent requires primary control metadata"))
           (setf metadata (append metadata

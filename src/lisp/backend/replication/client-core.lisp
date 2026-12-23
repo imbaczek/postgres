@@ -397,6 +397,23 @@ OCTET-CONSUMER, when supplied, receives each bounded input block."
     (ignore-errors (sb-bsd-sockets:socket-close (pg-client-socket client))))
   (values))
 
+(defmacro with-pg-clients (bindings &body body)
+  "Bind PG client connections and close each non-NIL client in reverse order.
+Each binding is (VAR &optional INIT-FORM)."
+  (labels ((expand (remaining)
+             (if (null remaining)
+                 `(progn ,@body)
+                 (destructuring-bind (var &optional init) (car remaining)
+                   `(let ((,var ,init))
+                      (unwind-protect
+                           ,(expand (cdr remaining))
+                        (when ,var (pg-client-close ,var))))))))
+    (expand bindings)))
+
+(defmacro with-pg-client ((var open-form) &body body)
+  "Bind VAR to OPEN-FORM and close it on exit."
+  `(with-pg-clients ((,var ,open-form)) ,@body))
+
 (defstruct pg-client-query-plan writer)
 
 (defstruct pg-client-bound-query sql parameters)

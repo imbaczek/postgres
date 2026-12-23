@@ -1677,20 +1677,28 @@ An unknown literal is converted in place by C; compare its typed value."
     ((:lead :lag :first-value :last-value :nth-value) input)
     (otherwise (list input))))
 
+(defmacro with-select-frame-property ((frame key value) &body body)
+  "Temporarily set (GETF FRAME KEY) to VALUE when FRAME is non-nil."
+  (let ((saved (gensym "SAVED"))
+        (f (gensym "FRAME"))
+        (k (gensym "KEY")))
+    `(let* ((,f ,frame)
+            (,k ,key)
+            (,saved (and ,f (getf ,f ,k))))
+       (unwind-protect
+            (progn
+              (when ,f (setf (getf ,f ,k) ,value))
+              ,@body)
+         (when ,f (setf (getf ,f ,k) ,saved))))))
+
 (defun analyze-aggregate-filter (raw scope)
   "Analyze a Boolean FILTER at the aggregate call's syntactic query level."
   (let ((predicate (getf (cdddr raw) :call-filter))
         (frame *select-analysis-frame*)
         (*select-set-functions-allowed-p* nil))
     (when predicate
-      (if frame
-          (let ((kind (getf frame :kind)))
-            (unwind-protect
-                 (progn
-                   (setf (getf frame :kind) :filter)
-                   (analyze-boolean-operand predicate scope "FILTER"))
-              (setf (getf frame :kind) kind)))
-          (analyze-boolean-operand predicate scope "FILTER")))))
+      (with-select-frame-property (frame :kind :filter)
+        (analyze-boolean-operand predicate scope "FILTER")))))
 
 (defun local-window-reference-p (expression)
   "Recognize a window operand owned by this query level."
@@ -1779,27 +1787,23 @@ An unknown literal is converted in place by C; compare its typed value."
              (ereport "0A000" "set-returning functions are not allowed in this expression")))
          argument)))
     (multiple-value-bind (input type sort)
-        (let ((old (and frame (getf frame :inside-input))))
-          (unwind-protect
-               (progn
-                 (when frame (setf (getf frame :inside-input) t))
-                 (multiple-value-bind (argument result-type originals)
-                     (if ordered-set-kind
-                         (let ((input (first analyzed-arguments)))
-                           (values input (ordered-set-result-type kind input direct-args) analyzed-arguments))
-                         (analyze-aggregate-input
-                          raw scope kind analyzed-arguments unresolved nil
-                          (when (and (null filter) (getf (cdddr raw) :call-filter))
-                            (lambda ()
-                              (let ((*inside-aggregate-input-p* inside-input-p))
-                                (when frame (setf (getf frame :inside-input) old))
-                                (unwind-protect (setf filter (analyze-aggregate-filter raw scope))
-                                  (when frame (setf (getf frame :inside-input) t))))))
-                          selected))
-                   (values argument result-type
-                           (when (or ordered-set-kind (getf (cdddr raw) :call-order) (getf (cdddr raw) :call-distinct))
-                             (analyze-aggregate-sort raw scope kind argument originals)))))
-            (when frame (setf (getf frame :inside-input) old))))
+        (let ((old-inside-input (and frame (getf frame :inside-input))))
+          (with-select-frame-property (frame :inside-input t)
+            (multiple-value-bind (argument result-type originals)
+                (if ordered-set-kind
+                    (let ((input (first analyzed-arguments)))
+                      (values input (ordered-set-result-type kind input direct-args) analyzed-arguments))
+                    (analyze-aggregate-input
+                     raw scope kind analyzed-arguments unresolved nil
+                     (when (and (null filter) (getf (cdddr raw) :call-filter))
+                       (lambda ()
+                         (let ((*inside-aggregate-input-p* inside-input-p))
+                           (with-select-frame-property (frame :inside-input old-inside-input)
+                             (setf filter (analyze-aggregate-filter raw scope))))))
+                     selected))
+              (values argument result-type
+                      (when (or ordered-set-kind (getf (cdddr raw) :call-order) (getf (cdddr raw) :call-distinct))
+                        (analyze-aggregate-sort raw scope kind argument originals))))))
       (multiple-value-bind (depth nested-depth variable cte-depth cte-name)
           (aggregate-input-owner-depth
            (if (or filter sort)

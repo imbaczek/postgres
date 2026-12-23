@@ -96,54 +96,54 @@ requested relations and an ownership callback, published atomically with gates."
     (node indexes oldest-xmin cutoff after-page-function after-batch-function
      &key count-live-p relfrozenxid)
   "Vacuum NODE and reconcile maintenance counters, preserving survey progress on interruption."
-  (let* ((entry (sb-thread:with-mutex (*maintenance-counters-lock*)
-                  (or (gethash node *maintenance-counters*)
-                      (setf (gethash node *maintenance-counters*) (make-maintenance-counters)))))
-         (initial (sb-thread:with-mutex (*maintenance-counters-lock*)
-                    (copy-maintenance-counters entry)))
-         ;; Every committed death in INITIAL must precede the accounting horizon.
-         (accounting-xmin (next-full-xid))
-         (survey-next (maintenance-counters-survey-next-block initial))
-         (recovered-dead 0)
-         (completed-p nil))
-    (unwind-protect
-         (multiple-value-bind (retained reclaimed pages frozen-pages visible-pages scanned live scanned-new)
-             (heap-vacuum-relation-locked
-              node indexes oldest-xmin cutoff
-              :survey-range-function
-              (when (integerp survey-next)
-                (let ((floor (maintenance-recovery-xid-floor)))
-                  (lambda (start end status source-page)
-                    (when (and (<= start survey-next) (< survey-next end))
-                      ;; The heap scan proves every page of a skipped range visible.
-                      (let ((dead (if (logtest +vm-all-visible-bit+ status)
-                                      0
-                                      (heap-page-dead-tuple-estimate source-page floor))))
-                        (sb-sys:without-interrupts
-                          (incf recovered-dead dead)
-                          (setf survey-next end)))))))
-              :after-page-function after-page-function :after-batch-function after-batch-function
-              :count-live-p count-live-p :relfrozenxid relfrozenxid
-              :accounting-xmin (when (> accounting-xmin oldest-xmin) accounting-xmin))
-           (declare (ignore reclaimed))
-           (sb-thread:with-mutex (*maintenance-counters-lock*)
-             (sb-sys:without-interrupts
-               (incf (maintenance-counters-vacuum-revision entry))
-               (setf (maintenance-counters-survey-next-block entry) :complete
-                     (maintenance-counters-dead entry)
-                     (+ retained (max 0 (- (maintenance-counters-dead entry)
-                                           (maintenance-counters-dead initial)))))
-               (decf (maintenance-counters-inserted entry)
-                     (min (maintenance-counters-inserted initial)
-                          (maintenance-counters-inserted entry)))
-               (setf completed-p t)))
-           (values (if (plusp pages) (/ (- pages frozen-pages) pages) 1) frozen-pages visible-pages pages
-                   scanned live scanned-new))
-      (when (and (not completed-p) (integerp survey-next))
-        (sb-thread:with-mutex (*maintenance-counters-lock*)
-          (sb-sys:without-interrupts
-            (incf (maintenance-counters-dead entry) recovered-dead)
-            (setf (maintenance-counters-survey-next-block entry) survey-next)))))))
+  (multiple-value-bind (entry initial)
+      (sb-thread:with-mutex (*maintenance-counters-lock*)
+        (let ((entry (or (gethash node *maintenance-counters*)
+                         (setf (gethash node *maintenance-counters*) (make-maintenance-counters)))))
+          (values entry (copy-maintenance-counters entry))))
+    (let (;; Every committed death in INITIAL must precede the accounting horizon.
+          (accounting-xmin (next-full-xid))
+          (survey-next (maintenance-counters-survey-next-block initial))
+          (recovered-dead 0)
+          (completed-p nil))
+      (unwind-protect
+           (multiple-value-bind (retained reclaimed pages frozen-pages visible-pages scanned live scanned-new)
+               (heap-vacuum-relation-locked
+                node indexes oldest-xmin cutoff
+                :survey-range-function
+                (when (integerp survey-next)
+                  (let ((floor (maintenance-recovery-xid-floor)))
+                    (lambda (start end status source-page)
+                      (when (and (<= start survey-next) (< survey-next end))
+                        ;; The heap scan proves every page of a skipped range visible.
+                        (let ((dead (if (logtest +vm-all-visible-bit+ status)
+                                        0
+                                        (heap-page-dead-tuple-estimate source-page floor))))
+                          (sb-sys:without-interrupts
+                            (incf recovered-dead dead)
+                            (setf survey-next end)))))))
+                :after-page-function after-page-function :after-batch-function after-batch-function
+                :count-live-p count-live-p :relfrozenxid relfrozenxid
+                :accounting-xmin (when (> accounting-xmin oldest-xmin) accounting-xmin))
+             (declare (ignore reclaimed))
+             (sb-thread:with-mutex (*maintenance-counters-lock*)
+               (sb-sys:without-interrupts
+                 (incf (maintenance-counters-vacuum-revision entry))
+                 (setf (maintenance-counters-survey-next-block entry) :complete
+                       (maintenance-counters-dead entry)
+                       (+ retained (max 0 (- (maintenance-counters-dead entry)
+                                             (maintenance-counters-dead initial)))))
+                 (decf (maintenance-counters-inserted entry)
+                       (min (maintenance-counters-inserted initial)
+                            (maintenance-counters-inserted entry)))
+                 (setf completed-p t)))
+             (values (if (plusp pages) (/ (- pages frozen-pages) pages) 1) frozen-pages visible-pages pages
+                     scanned live scanned-new))
+        (when (and (not completed-p) (integerp survey-next))
+          (sb-thread:with-mutex (*maintenance-counters-lock*)
+            (sb-sys:without-interrupts
+              (incf (maintenance-counters-dead entry) recovered-dead)
+              (setf (maintenance-counters-survey-next-block entry) survey-next))))))))
 
 (defun vacuum-catalog-relation
     (table index-provider verify-function

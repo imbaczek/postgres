@@ -422,21 +422,18 @@ An omitted column list uses the primary key's order."
                     :where predicate
                     :sets sets)))
     (advance-used-backend-command-id)
-    (detach-select-index-scans)
-    (let ((*select-index-lease-domain* nil)
-          (*select-index-lease-groups* nil)
-          (*select-index-scans* nil)
-          (*select-suppress-description* nil)
-          (*select-expected-result-columns* nil)
-          (crosscheck (when (backend-transaction-snapshot *backend*)
-                        (copy-snapshot (backend-transaction-snapshot *backend*)))))
-      (when crosscheck
-        (setf (snapshot-curcid crosscheck) (backend-command-id *backend*)))
-      (with-fresh-foreign-key-snapshot (snapshot (backend-command-id *backend*))
-        (note-backend-command-id-used)
-        (if delete-p
-            (exec-delete-subqueries (make-broadcast-stream) ast t crosscheck)
-            (exec-update-subqueries (make-broadcast-stream) ast crosscheck))))))
+    (with-detached-select-index-scope
+      (let ((*select-suppress-description* nil)
+            (*select-expected-result-columns* nil)
+            (crosscheck (when (backend-transaction-snapshot *backend*)
+                          (copy-snapshot (backend-transaction-snapshot *backend*)))))
+        (when crosscheck
+          (setf (snapshot-curcid crosscheck) (backend-command-id *backend*)))
+        (with-fresh-foreign-key-snapshot (snapshot (backend-command-id *backend*))
+          (note-backend-command-id-used)
+          (if delete-p
+              (exec-delete-subqueries (make-broadcast-stream) ast t crosscheck)
+              (exec-update-subqueries (make-broadcast-stream) ast crosscheck)))))))
 
 (defun reject-referenced-key-change (parent child constraint)
   (ereport "23503" "update or delete on table ~s violates foreign key constraint ~s on table ~s"

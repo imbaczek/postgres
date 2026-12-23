@@ -201,10 +201,16 @@
       (aref +sql-encoding-names+ encoding)
       ""))
 
+(defun check-window-range-offset (offset-value)
+  (when (minusp offset-value)
+    (ereport "22013" "invalid preceding or following size in window function")))
+
+(defun window-range-comparison-p (comparison less-p)
+  (if less-p (<= comparison 0) (>= comparison 0)))
+
 (defun sql-integer-in-range (value base offset subtract-p less-p)
   "Compare against the mathematical frame bound, even outside the integer type."
-  (when (minusp offset)
-    (ereport "22013" "invalid preceding or following size in window function"))
+  (check-window-range-offset offset)
   (let ((bound (if subtract-p (- base offset) (+ base offset))))
     (if less-p (<= value bound) (>= value bound))))
 
@@ -215,29 +221,28 @@
 (defun sql-timetz-in-range (value base offset subtract-p less-p)
   "Compare a non-wrapping local bound with the base's original zone."
   (let ((microseconds (sql-interval-microseconds offset)))
-    (when (minusp microseconds)
-      (ereport "22013" "invalid preceding or following size in window function"))
+    (check-window-range-offset microseconds)
     (let ((bound (+ (sql-timetz-microseconds base) (if subtract-p (- microseconds) microseconds))))
       (if (> bound +int8-max+)
           less-p
-          (let ((comparison (sql-timetz-compare-wrapping
-                             value (make-sql-timetz bound (sql-timetz-zone-west base)))))
-            (if less-p (<= comparison 0) (>= comparison 0)))))))
+          (window-range-comparison-p
+           (sql-timetz-compare-wrapping
+            value (make-sql-timetz bound (sql-timetz-zone-west base)))
+           less-p)))))
 
 (defun sql-interval-in-range (value base offset subtract-p less-p)
   "Compare an interval against a RANGE bound using the ordinary interval arithmetic."
-  (when (minusp (sql-interval-comparison-value offset))
-    (ereport "22013" "invalid preceding or following size in window function"))
+  (check-window-range-offset (sql-interval-comparison-value offset))
   ;; C includes every value when opposite infinities make the bound indeterminate.
   (or (and (eql (sql-interval-infinity-sign offset) 1)
            (eql (sql-interval-infinity-sign base) (if subtract-p 1 -1)))
-      (let ((comparison (compare-3way value (sql-interval-add base offset subtract-p))))
-        (if less-p (<= comparison 0) (>= comparison 0)))))
+      (window-range-comparison-p
+       (compare-3way value (sql-interval-add base offset subtract-p))
+       less-p)))
 
 (defun sql-timestamp-in-range (value base offset subtract-p less-p &optional zoned-p)
   "Apply a datetime RANGE offset using the ordinary timestamp interval arithmetic."
-  (when (minusp (sql-interval-comparison-value offset))
-    (ereport "22013" "invalid preceding or following size in window function"))
+  (check-window-range-offset (sql-interval-comparison-value offset))
   (or (and (eql (sql-interval-infinity-sign offset) 1)
            (= base (if subtract-p +int8-max+ +int8-min+)))
       (let ((bound (if zoned-p
@@ -368,6 +373,31 @@
           (sql-overlaps-linear first-start (endpoint first-start first-end first-end-node)
                                second-start (endpoint second-start second-end second-end-node)))))))
 
+(defmacro scalar-builtin-list (&body entries)
+  "Build a list of scalar-builtin descriptors from compact entries.
+Each entry is either:
+  (NAME ARG-TYPES RESULT-TYPE EVALUATOR &rest KEYWORD-OPTIONS)
+or any other form (such as a helper call like MAKE-NUMERIC-BUILTIN) passed through.
+KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
+  `(list ,@(loop for entry in entries
+                 collect (if (and (consp entry) (stringp (first entry)))
+                             (destructuring-bind (name argument-types result-type evaluator . options)
+                                 entry
+                               (let ((volatility (getf options :volatility :immutable))
+                                     (strict-p (getf options :strict-p t))
+                                     (rest (copy-list options)))
+                                 (remf rest :volatility)
+                                 (remf rest :strict-p)
+                                 `(make-scalar-builtin
+                                   :name ,name
+                                   ,@(when argument-types `(:argument-types ,argument-types))
+                                   :result-type ,result-type
+                                   :volatility ,volatility
+                                   :strict-p ,strict-p
+                                   :evaluator ,evaluator
+                                   ,@rest)))
+                             entry))))
+
 (defparameter *scalar-builtin-descriptors*
   (let ((registry (make-hash-table :test #'equal)))
     (loop for (type) in +sql-overlaps-duration-signatures+
@@ -387,1054 +417,446 @@
                                             :implicit-arguments-p t :evaluator evaluator)))
           (push builtin (gethash "overlaps" registry)))))
     (dolist (builtin
-             (list (make-scalar-builtin :name "int2_sum" :argument-types '(:int8 :int2)
-                                        :result-type :int8 :volatility :immutable :strict-p nil
-                                        :implicit-arguments-p t :evaluator 'sum-small-integer-transition)
-                   (make-scalar-builtin :name "int4_sum" :argument-types '(:int8 :int4)
-                                        :result-type :int8 :volatility :immutable :strict-p nil
-                                        :implicit-arguments-p t :evaluator 'sum-small-integer-transition)
-                   (make-scalar-builtin :name "pg_backend_pid" :result-type :int4
-                                        :volatility :stable :strict-p t :evaluator 'sql-backend-pid)
-                   (make-scalar-builtin :name "pg_current_xact_id" :result-type :xid8
-                                        :volatility :stable :strict-p t :evaluator 'sql-current-xact-id)
-                   (make-scalar-builtin :name "pg_current_xact_id_if_assigned" :result-type :xid8
-                                        :volatility :stable :strict-p t
-                                        :evaluator 'sql-current-xact-id-if-assigned)
-                   (make-scalar-builtin :name "txid_current" :result-type :int8
-                                        :volatility :stable :strict-p t :evaluator 'sql-txid-current)
-                   (make-scalar-builtin :name "pg_is_in_recovery" :result-type :bool
-                                        :volatility :volatile :strict-p t :evaluator 'recovery-in-progress-p)
-                   (make-scalar-builtin :name "pg_last_wal_receive_lsn" :result-type :pg-lsn
-                                        :volatility :volatile :strict-p t :evaluator 'sql-last-wal-receive-lsn)
-                   (make-scalar-builtin :name "pg_last_wal_replay_lsn" :result-type :pg-lsn
-                                        :volatility :volatile :strict-p t :evaluator 'sql-last-wal-replay-lsn)
-                   (make-scalar-builtin :name "pg_current_wal_lsn" :result-type :pg-lsn
-                                        :volatility :volatile :strict-p t :evaluator 'sql-current-wal-lsn)
-                   (make-scalar-builtin :name "pg_current_wal_insert_lsn" :result-type :pg-lsn
-                                        :volatility :volatile :strict-p t :evaluator 'sql-current-wal-insert-lsn)
-                   (make-scalar-builtin :name "pg_current_wal_flush_lsn" :result-type :pg-lsn
-                                        :volatility :volatile :strict-p t :evaluator 'sql-current-wal-flush-lsn)
-                   (make-scalar-builtin :name "pg_last_xact_replay_timestamp" :result-type :timestamptz
-                                        :volatility :volatile :strict-p t :evaluator 'sql-last-xact-replay-timestamp)
-                   (make-scalar-builtin :name "pg_get_ruledef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-rule-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_ruledef" :argument-types '(:oid :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-rule-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_viewdef" :argument-types '(:text)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-view-definition)
-                   (make-scalar-builtin :name "pg_get_viewdef" :argument-types '(:text :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-view-definition)
-                   (make-scalar-builtin :name "pg_get_viewdef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-view-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_viewdef" :argument-types '(:oid :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-view-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_viewdef" :argument-types '(:oid :int4)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-view-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_postmaster_start_time" :result-type :timestamptz
-                                        :volatility :stable :strict-p t :evaluator 'postmaster-start-timestamp)
-                   (make-replay-control-builtin "pg_wal_replay_pause" :void)
-                   (make-replay-control-builtin "pg_wal_replay_resume" :void)
-                   (make-replay-control-builtin "pg_is_wal_replay_paused" :bool)
-                   (make-replay-control-builtin "pg_get_wal_replay_pause_state" :text)
-                   (make-numeric-builtin "pg_lsn" '(:numeric) :pg-lsn 'sql-numeric-to-pg-lsn)
-                   (make-scalar-builtin :name "pg_lsn_mi" :argument-types '(:pg-lsn :pg-lsn)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator 'sql-wal-lsn-diff)
-                   (make-scalar-builtin :name "pg_lsn_pli" :argument-types '(:pg-lsn :numeric)
-                                        :result-type :pg-lsn :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (lsn amount) (sql-pg-lsn-offset "+" lsn amount)))
-                   (make-scalar-builtin :name "numeric_pl_pg_lsn" :argument-types '(:numeric :pg-lsn)
-                                        :result-type :pg-lsn :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (amount lsn) (sql-pg-lsn-offset "+" lsn amount)))
-                   (make-scalar-builtin :name "pg_lsn_mii" :argument-types '(:pg-lsn :numeric)
-                                        :result-type :pg-lsn :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (lsn amount) (sql-pg-lsn-offset "-" lsn amount)))
-                   (make-scalar-builtin :name "pg_wal_lsn_diff" :argument-types '(:pg-lsn :pg-lsn)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator 'sql-wal-lsn-diff :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "pg_walfile_name" :argument-types '(:pg-lsn)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-wal-filename :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "length" :argument-types '(:text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "length" :argument-types '(:bytea)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-varlena-octet-length)
-                   (make-scalar-builtin :name "length" :argument-types '(:bit)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "btequalimage" :argument-types '(:oid)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :evaluator 'sql-btree-equal-image-p :implicit-arguments-p t)
-                   (make-scalar-builtin :name "bit_count" :argument-types '(:bit)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (count #\1 value))
-                                        :implicit-arguments-p t)
-                   (make-scalar-builtin :name "bit_count" :argument-types '(:bytea)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value)
-                                                     (declare (type (vector (unsigned-byte 8)) value))
-                                                     (loop for octet across value sum (logcount octet))))
-                   (make-scalar-builtin :name "bit_length" :argument-types '(:bit)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "bit_length" :argument-types '(:bytea)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value)
-                                                     (sql-cast-value (* 8 (length value)) :int4 :int4 -1)))
-                   (make-scalar-builtin :name "bit_length" :argument-types '(:text)
-                                        :result-type :int4 :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value)
-                                                     (sql-cast-value (* 8 (sql-text-octet-length value))
-                                                                     :int4 :int4 -1)))
-                   (make-scalar-builtin :name "uuid_hash" :argument-types '(:uuid)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-uuid-hash)
-                   (make-scalar-builtin :name "uuid_hash_extended" :argument-types '(:uuid :int8)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-uuid-hash-extended :implicit-arguments-p t)
-                   (make-scalar-builtin :name "octet_length" :argument-types '(:text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-varlena-octet-length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "octet_length" :argument-types '(:bytea)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-varlena-octet-length)
-                   (make-scalar-builtin :name "octet_length" :argument-types '(:bit)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (ceiling (length value) 8))
-                                        :implicit-arguments-p t)
-                   (make-scalar-builtin :name "char_length" :argument-types '(:text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "character_length" :argument-types '(:text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'length :implicit-arguments-p t)
-                   (make-scalar-builtin :name "similar_to_escape" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-similar-regex-pattern :implicit-arguments-p t)
-                   (make-scalar-builtin :name "similar_to_escape" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-similar-regex-pattern :implicit-arguments-p t)
-                   (make-scalar-builtin :name "like_escape" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-like-escape :implicit-arguments-p t)
-                   (make-scalar-builtin :name "like_escape" :argument-types '(:bytea :bytea)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-like-escape :implicit-arguments-p t)
-                   (make-scalar-builtin :name "lower" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-lower) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "upper" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-upper) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "initcap" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-initcap) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "current_setting" :argument-types '(:text)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-setting-value :implicit-arguments-p t)
-                   (make-scalar-builtin :name "current_setting" :argument-types '(:text :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-setting-value :implicit-arguments-p t)
-                   (make-scalar-builtin :name "set_config" :argument-types '(:text :text :bool)
-                                        :result-type :text :volatility :volatile
-                                        :evaluator 'set-config-value :implicit-arguments-p t)
-                   (make-scalar-builtin :name "nextval" :argument-types '(:text)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-nextval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "nextval" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-nextval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "currval" :argument-types '(:text)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-currval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "currval" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-currval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "setval" :argument-types '(:text :int8)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-setval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "setval" :argument-types '(:regclass :int8)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-setval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "setval" :argument-types '(:text :int8 :bool)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-setval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "setval" :argument-types '(:regclass :int8 :bool)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator '(:call eval-sql-setval) :implicit-arguments-p :sequence)
-                   (make-scalar-builtin :name "pg_cancel_backend" :argument-types '(:int4)
-                                        :result-type :bool :volatility :volatile :strict-p t
-                                        :evaluator 'sql-cancel-backend :implicit-arguments-p :admin)
-                   (make-scalar-builtin :name "pg_terminate_backend" :argument-types '(:int4 :int8)
-                                        :result-type :bool :volatility :volatile :strict-p t
-                                        :evaluator 'sql-terminate-backend :implicit-arguments-p :admin)
-                   (make-named-volatile-builtin
-                    "pg_create_physical_replication_slot"
-                    '(("slot_name" :name :required) ("immediately_reserve" :bool nil) ("temporary" :bool nil))
-                    '(:record . +physical-slot-create-result-fields+) 'sql-create-physical-slot)
-                   (make-named-volatile-builtin
-                    "pg_create_logical_replication_slot"
-                    '(("slot_name" :name :required) ("plugin" :name :required)
-                      ("temporary" :bool nil) ("twophase" :bool nil) ("failover" :bool nil))
-                    '(:record . +physical-slot-create-result-fields+) 'sql-create-logical-slot)
-                   (make-named-volatile-builtin
-                    "pg_replication_slot_advance"
-                    '(("slot_name" :name :required) ("upto_lsn" :pg-lsn :required))
-                    '(:record . +physical-slot-advance-result-fields+) 'sql-advance-replication-slot)
-                   (make-named-volatile-builtin
-                    "pg_drop_replication_slot" '((nil :name :required)) :void 'sql-drop-replication-slot)
-                   (make-scalar-builtin :name "pg_lisp_acquire_subscription" :argument-types '(:text)
-                                        :result-type :bool :volatility :volatile :implicit-arguments-p :identity
-                                        :evaluator 'logical-acquire-subscription-owner)
-                   (make-scalar-builtin :name "pg_lisp_replica_identity_columns" :argument-types '(:any)
-                                        :result-type :varchar :implicit-arguments-p :identity
-                                        :evaluator 'sql-logical-replica-identity-columns)
-                   (make-scalar-builtin :name "pg_lisp_publication_definition" :argument-types '(:any)
-                                        :result-type :varchar :implicit-arguments-p :identity
-                                        :evaluator 'sql-logical-publication-definition)
-                   (make-scalar-builtin :name "pg_lisp_table_definition" :argument-types '(:any)
-                                        :result-type :varchar :implicit-arguments-p :identity
-                                        :evaluator 'sql-logical-table-definition)
-                   (make-scalar-builtin :name "pg_lisp_sequence_state" :argument-types '(:any)
-                                        :result-type :varchar :implicit-arguments-p :identity
-                                        :evaluator 'sql-logical-sequence-state)
-                   (make-scalar-builtin :name "pg_lisp_replication_bootstrap" :result-type :varchar
-                                        :evaluator 'sql-logical-replication-bootstrap)
-                   ;; The rewind evaluators check grants before honoring SQL NULL.
-                   (make-scalar-builtin :name "pg_read_binary_file" :argument-types '(:text)
-                                        :rewind-file-grant :read-binary-file
-                                        :result-type :bytea :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil :evaluator 'sql-rewind-read-binary-file)
-                   (make-scalar-builtin :name "pg_read_binary_file" :argument-types '(:text :int8 :int8 :bool)
-                                        :rewind-file-grant :read-binary-file-range
-                                        :result-type :bytea :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil :evaluator 'sql-rewind-read-binary-file)
-                   (make-scalar-builtin :name "pg_read_binary_file" :argument-types '(:text :bool)
-                                        :rewind-file-grant :read-binary-file-all-missing
-                                        :result-type :bytea :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil :evaluator 'sql-rewind-read-binary-file-all-missing)
-                   (make-scalar-builtin :name "pg_read_binary_file" :argument-types '(:text :int8 :int8)
-                                        :rewind-file-grant :read-binary-file-off-len
-                                        :result-type :bytea :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil :evaluator 'sql-rewind-read-binary-file-off-len)
-                   (make-scalar-builtin :name "pg_stat_file" :argument-types '(:text :bool)
-                                        :rewind-file-grant :stat-file
-                                        :result-type '(:record . +rewind-stat-file-result-fields+)
-                                        :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil :evaluator 'sql-rewind-stat-file)
-                   (make-scalar-builtin :name "pg_ls_dir" :argument-types '(:text :bool :bool)
-                                        :rewind-file-grant :ls-dir
-                                        :result-type :text :volatility :volatile :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil
-                                        :evaluator '(:iterator make-rewind-directory-result-iterator))
-                   (make-scalar-builtin :name "pg_get_replication_slots" :result-type '(:record . +replication-slot-result-fields+)
-                                        :volatility :stable :implicit-arguments-p :catalog-nullary
-                                        :evaluator '(:iterator make-replication-slot-result-iterator))
-                   (make-scalar-builtin :name "pg_get_publication_tables" :argument-types '(:text-array)
-                                        :catalog-variadic-element-type :text
-                                        :result-type '(:record . +publication-table-result-fields+) :volatility :stable :strict-p t
-                                        :evaluator '(:iterator make-publication-table-result-iterator analyze-publication-table-call))
-                   (make-scalar-builtin :name "pg_get_publication_tables" :argument-types '(:text-array :oid)
-                                        :implicit-arguments-p t
-                                        :result-type '(:record . +publication-table-result-fields+) :volatility :stable :strict-p t
-                                        :evaluator '(:iterator make-publication-table-result-iterator))
-                   (make-scalar-builtin :name "pg_stat_get_wal_senders" :result-type '(:record . +wal-sender-result-fields+)
-                                        :volatility :stable :evaluator '(:iterator make-wal-sender-result-iterator))
-                   (make-scalar-builtin :name "hash_aclitem" :argument-types '(:aclitem)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-aclitem-hash)
-                   (make-scalar-builtin :name "hash_aclitem_extended" :argument-types '(:aclitem :int8)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-aclitem-hash-extended)
-                   (make-scalar-builtin :name "aclinsert" :argument-types '(:aclitem-array :aclitem)
-                                        :result-type :aclitem-array :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-acl-insert)
-                   (make-scalar-builtin :name "aclremove" :argument-types '(:aclitem-array :aclitem)
-                                        :result-type :aclitem-array :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-acl-remove)
-                   (make-scalar-builtin :name "aclcontains" :argument-types '(:aclitem-array :aclitem)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-acl-contains-p)
-                   (make-scalar-builtin :name "aclitemeq" :argument-types '(:aclitem :aclitem)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-aclitem-equal-p)
-                   (make-scalar-builtin :name "makeaclitem" :argument-types '(:oid :oid :text :bool)
-                                        :result-type :aclitem :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-makeaclitem)
-                   (make-scalar-builtin :name "acldefault" :argument-types '(:char :oid)
-                                        :result-type :aclitem-array :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-acldefault)
-                   (make-scalar-builtin :name "aclexplode" :argument-types '(:aclitem-array)
-                                        :result-type '(:record . +aclexplode-result-fields+)
-                                        :volatility :stable :strict-p t :implicit-arguments-p t
-                                        :evaluator '(:iterator make-aclexplode-iterator))
-                   (make-scalar-builtin :name "pg_stat_get_activity" :argument-types '(:int4) :result-type '(:record . +activity-result-fields+)
-                                        :volatility :stable :implicit-arguments-p t
-                                        :evaluator '(:iterator make-activity-result-iterator))
-                   (make-scalar-builtin :name "pg_stat_statements" :argument-types '(:bool)
-                                        :result-type '(:record . +statement-statistics-result-fields+)
-                                        :volatility :volatile :strict-p t
-                                        :evaluator '(:iterator make-statement-statistics-result-iterator))
-                   (make-scalar-builtin :name "pg_stat_statements_info"
-                                        :result-type '(:record . +statement-statistics-info-fields+)
-                                        :volatility :volatile
-                                        :evaluator '(:iterator make-statement-statistics-info-iterator))
-                   (make-named-volatile-builtin
-                    "pg_stat_statements_reset"
-                    '(("userid" :oid 0) ("dbid" :oid 0) ("queryid" :int8 0) ("minmax_only" :bool nil))
-                    :timestamptz 'sql-statement-statistics-reset)
-                   (make-scalar-builtin :name "pg_stat_get_wal_receiver" :result-type '(:record . +wal-receiver-result-fields+)
-                                        :volatility :stable :evaluator 'wal-receiver-result)
-                   (make-scalar-builtin :name "pg_control_checkpoint" :result-type '(:record . +control-checkpoint-result-fields+)
-                                        :volatility :volatile :strict-p t
-                                        :evaluator 'native-control-checkpoint-result)
-                   (make-named-volatile-builtin
-                    "pg_promote" '(("wait" :bool t) ("wait_seconds" :int4 60)) :bool 'pg-promote)
-                   (make-scalar-builtin :name "pg_reload_conf" :result-type :bool
-                                        :volatility :volatile :strict-p t :evaluator 'admin-request-reload)
-                   (make-scalar-builtin :name "pg_reload_code" :result-type :bool
-                                        :volatility :volatile :strict-p t :evaluator 'admin-request-reload)
-                   (make-scalar-builtin :name "pg_get_replica_identity_index" :argument-types '(:regclass)
-                                        :result-type :regclass :volatility :stable :strict-p t
-                                        :evaluator 'sql-replica-identity-index :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "pg_get_expr" :argument-types '(:pg-node-tree :oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-catalog-expression :implicit-arguments-p t
-                                        :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "version" :result-type :text
-                                        :volatility :stable :strict-p t :evaluator 'sql-version)
-                   (make-scalar-builtin :name "pg_collation_for" :argument-types '(:any)
-                                        :result-type :text :volatility :stable
-                                        :evaluator '(:call eval-sql-pg-collation-for)
-                                        :implicit-arguments-p :identity)
-                   (make-scalar-builtin :name "pg_typeof" :argument-types '(:any)
-                                        :result-type :regtype :volatility :stable
-                                        :evaluator '(:call eval-sql-pg-typeof) :implicit-arguments-p :identity)
-                   (make-scalar-builtin :name "pg_lisp_runtime" :result-type :text
-                                        :volatility :stable :strict-p t :evaluator 'sql-lisp-runtime)
-                   (make-scalar-builtin :name "pg_lisp_transactional_ddl_supported" :result-type :bool
-                                        :volatility :stable :strict-p t
-                                        :evaluator 'sql-logical-transactional-ddl-supported)
-                   ;; Keep the native cluster identity's planner classification open.
-                   (make-scalar-builtin :name "pg_lisp_cluster_identity" :result-type :varchar
-                                        :strict-p t :evaluator 'sql-cluster-identity)
-                   (make-scalar-builtin :name "pg_export_snapshot" :result-type :text
-                                        :volatility :volatile :strict-p t :evaluator 'export-transaction-snapshot)
-                   (make-scalar-builtin :name "current_database" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'sql-current-database)
-                   (make-scalar-builtin :name "current_catalog" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'sql-current-database)
-                   (make-scalar-builtin :name "current_schema" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'current-schema-name)
-                   (make-scalar-builtin :name "current_schemas" :argument-types '(:bool)
-                                        :result-type :name-array :volatility :stable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-current-schemas)
-                   (make-scalar-builtin :name "current_role" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'current-user-name)
-                   (make-scalar-builtin :name "current_user" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'current-user-name)
-                   (make-scalar-builtin :name "system_user" :result-type :text
-                                        :volatility :stable :strict-p t :evaluator 'sql-system-user)
-                   (make-scalar-builtin :name "session_user" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'current-user-name)
-                   (make-scalar-builtin :name "user" :result-type :name
-                                        :volatility :stable :strict-p t :evaluator 'current-user-name)
-                   (make-scalar-builtin :name "chr" :argument-types '(:int4) :result-type :text
-                                        :volatility :immutable :strict-p t :evaluator 'sql-chr
-                                        :implicit-arguments-p t)
-                   (make-scalar-builtin :name "left" :argument-types '(:text :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-text-left :implicit-arguments-p t)
-                   (make-scalar-builtin :name "right" :argument-types '(:text :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-text-right :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substr" :argument-types '(:text :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substr" :argument-types '(:text :int4 :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substr" :argument-types '(:bytea :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substr" :argument-types '(:bytea :int4 :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-regex-substring) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:text :text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-similar-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:text :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:text :int4 :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:bytea :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:bytea :int4 :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:bit :int4)
-                                        :result-type :bit :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "substring" :argument-types '(:bit :int4 :int4)
-                                        :result-type :bit :volatility :immutable :strict-p t
-                                        :evaluator 'sql-substring :implicit-arguments-p t)
-                   (make-scalar-builtin :name "ltrim" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-leading :implicit-arguments-p t)
-                   (make-scalar-builtin :name "ltrim" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-leading :implicit-arguments-p t)
-                   (make-scalar-builtin :name "ltrim" :argument-types '(:bytea :bytea)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-leading :implicit-arguments-p t)
-                   (make-scalar-builtin :name "rtrim" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-trailing :implicit-arguments-p t)
-                   (make-scalar-builtin :name "rtrim" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-trailing :implicit-arguments-p t)
-                   (make-scalar-builtin :name "rtrim" :argument-types '(:bytea :bytea)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-trailing :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:text :timestamp)
-                                        :result-type :timestamptz :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:interval :timestamp)
-                                        :result-type :timestamptz :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:text :timestamptz)
-                                        :result-type :timestamp :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:interval :timestamptz)
-                                        :result-type :timestamp :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:text :timetz)
-                                        :result-type :timetz :strict-p t :volatility :stable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:interval :timetz)
-                                        :result-type :timetz :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:timestamp)
-                                        :result-type :timestamptz :strict-p t :volatility :stable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:timestamptz)
-                                        :result-type :timestamp :strict-p t :volatility :stable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "timezone" :argument-types '(:timetz)
-                                        :result-type :timetz :strict-p t :volatility :stable
-                                        :evaluator '(:call eval-sql-timezone) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :time)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :timetz)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :timestamp)
-                                        :result-type :numeric :strict-p t :volatility :immutable
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :timestamptz)
-                                        :result-type :numeric :strict-p t :volatility :stable
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :interval)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "extract" :argument-types '(:text :date)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-extract) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "normalize" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-unicode-normalize :implicit-arguments-p t)
-                   (make-scalar-builtin :name "is_normalized" :argument-types '(:text :text)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :evaluator 'sql-unicode-normalized-p :implicit-arguments-p t)
-                   (make-scalar-builtin :name "btrim" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-both :implicit-arguments-p t)
-                   (make-scalar-builtin :name "btrim" :argument-types '(:text :text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-both :implicit-arguments-p t)
-                   (make-scalar-builtin :name "btrim" :argument-types '(:bytea :bytea)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-trim-both :implicit-arguments-p t)
-                   (make-scalar-builtin :name "position" :argument-types '(:text :text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-text-position) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "strpos" :argument-types '(:text :text)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-text-position) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "regexp_like" :argument-types '(:text :text)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-regexp-like) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "regexp_like" :argument-types '(:text :text :text)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-regexp-like) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "starts_with" :argument-types '(:text :text)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :evaluator '(:call eval-sql-starts-with) :implicit-arguments-p t)
-                   (make-scalar-builtin :name "position" :argument-types '(:bytea :bytea)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-position :implicit-arguments-p t)
-                   (make-scalar-builtin :name "position" :argument-types '(:bit :bit)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-bit-position :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:text :text :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-overlay :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:text :text :int4 :int4)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-overlay :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:bytea :bytea :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-overlay :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:bytea :bytea :int4 :int4)
-                                        :result-type :bytea :volatility :immutable :strict-p t
-                                        :evaluator 'sql-overlay :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:bit :bit :int4)
-                                        :result-type :bit :volatility :immutable :strict-p t
-                                        :evaluator 'sql-bit-overlay :implicit-arguments-p t)
-                   (make-scalar-builtin :name "overlay" :argument-types '(:bit :bit :int4 :int4)
-                                        :result-type :bit :volatility :immutable :strict-p t
-                                        :evaluator 'sql-bit-overlay :implicit-arguments-p t)
-                   (make-numeric-builtin "dsqrt" '(:float8) :float8 'sql-float-sqrt)
-                   (make-numeric-builtin "dexp" '(:float8) :float8 'sql-float-exp)
-                   (make-numeric-builtin "dlog1" '(:float8) :float8 'sql-float-ln)
-                   (make-numeric-builtin "dlog10" '(:float8) :float8 'sql-float-log10)
-                   (make-numeric-builtin "float4abs" '(:float4) :float4
-                                         (lambda (value) (sql-float-basic-function "abs" value)))
-                   (make-numeric-builtin "float8abs" '(:float8) :float8
-                                         (lambda (value) (sql-float-basic-function "abs" value)))
-                   (make-numeric-builtin "dround" '(:float8) :float8
-                                         (lambda (value) (sql-float-basic-function "round" value)))
-                   (make-numeric-builtin "dtrunc" '(:float8) :float8
-                                         (lambda (value) (sql-float-basic-function "trunc" value)))
-                   (make-numeric-builtin "dpow" '(:float8 :float8) :float8 'sql-float-power)
-                   (make-numeric-builtin "numeric_abs" '(:numeric) :numeric
-                                         (lambda (value) (sql-numeric-basic-function "abs" value)))
-                   (make-numeric-builtin "numeric_sqrt" '(:numeric) :numeric 'sql-numeric-sqrt)
-                   (make-numeric-builtin "numeric_exp" '(:numeric) :numeric 'sql-numeric-exp)
-                   (make-numeric-builtin "numeric_ln" '(:numeric) :numeric 'sql-numeric-ln)
-                   (make-numeric-builtin "numeric_log" '(:numeric :numeric) :numeric 'sql-numeric-log)
-                   (make-numeric-builtin "width_bucket" '(:anycompatible :anycompatiblearray)
-                                         :int4 'sql-width-bucket-array)
-                   (make-numeric-builtin "width_bucket" '(:float8 :float8 :float8 :int4)
-                                         :int4 'sql-width-bucket-range)
-                   (make-numeric-builtin "width_bucket" '(:numeric :numeric :numeric :int4)
-                                         :int4 'sql-width-bucket-range)
-                   (make-numeric-builtin "numeric_power" '(:numeric :numeric) :numeric 'sql-numeric-power)
-                   (make-numeric-builtin "pi" nil :float8 (lambda () pi))
-                   (make-float-trig-builtin "cbrt")
-                   (make-float-trig-builtin "dcbrt")
-                   (make-float-trig-builtin "degrees")
-                   (make-float-trig-builtin "radians")
-                   (make-float-trig-builtin "sin")
-                   (make-float-trig-builtin "cos")
-                   (make-float-trig-builtin "tan")
-                   (make-float-trig-builtin "cot")
-                   (make-float-trig-builtin "asin")
-                   (make-float-trig-builtin "acos")
-                   (make-float-trig-builtin "atan")
-                   (make-float-trig-builtin "atan2" 2)
-                   (make-float-trig-builtin "sind")
-                   (make-float-trig-builtin "cosd")
-                   (make-float-trig-builtin "tand")
-                   (make-float-trig-builtin "cotd")
-                   (make-float-trig-builtin "asind")
-                   (make-float-trig-builtin "acosd")
-                   (make-float-trig-builtin "atand")
-                   (make-float-trig-builtin "atan2d" 2)
-                   (make-float-trig-builtin "sinh")
-                   (make-float-trig-builtin "cosh")
-                   (make-float-trig-builtin "tanh")
-                   (make-float-trig-builtin "asinh")
-                   (make-float-trig-builtin "acosh")
-                   (make-float-trig-builtin "atanh")
-                   (make-numeric-builtin "numeric_smaller" '(:numeric :numeric) :numeric 'sql-numeric-smaller)
-                   (make-numeric-builtin "numeric_larger" '(:numeric :numeric) :numeric 'sql-numeric-larger)
-                   (make-numeric-builtin "numeric_inc" '(:numeric) :numeric 'sql-numeric-increment)
-                   (make-numeric-builtin "numeric_uminus" '(:numeric) :numeric 'sql-numeric-negate)
-                   (make-numeric-builtin "numeric_uplus" '(:numeric) :numeric 'identity)
-                   (make-numeric-arithmetic-builtin "numeric_add" "+")
-                   (make-numeric-arithmetic-builtin "numeric_sub" "-")
-                   (make-numeric-arithmetic-builtin "numeric_mul" "*")
-                   (make-numeric-arithmetic-builtin "numeric_div" "/")
-                   (make-numeric-arithmetic-builtin "numeric_mod" "%")
-                   (make-numeric-arithmetic-builtin "mod" "%")
-                   (make-numeric-builtin "div" '(:numeric :numeric) :numeric 'sql-numeric-div-trunc)
-                   (make-numeric-builtin "numeric_div_trunc" '(:numeric :numeric) :numeric 'sql-numeric-div-trunc)
-                   (make-numeric-builtin "mod" '(:int2 :int2) :int2 'sql-integer-mod)
-                   (make-numeric-builtin "mod" '(:int4 :int4) :int4 'sql-integer-mod)
-                   (make-numeric-builtin "mod" '(:int8 :int8) :int8 'sql-integer-mod)
-                   (make-gcd-lcm-builtin "gcd" :int4 nil)
-                   (make-gcd-lcm-builtin "gcd" :int8 nil)
-                   (make-gcd-lcm-builtin "gcd" :numeric nil)
-                   (make-gcd-lcm-builtin "lcm" :int4 t)
-                   (make-gcd-lcm-builtin "lcm" :int8 t)
-                   (make-gcd-lcm-builtin "lcm" :numeric t)
-                   (make-numeric-builtin "scale" '(:numeric) :int4 'sql-finite-numeric-scale)
-                   (make-numeric-builtin "min_scale" '(:numeric) :int4 'sql-finite-numeric-min-scale)
-                   (make-numeric-builtin "trim_scale" '(:numeric) :numeric 'sql-numeric-trim-scale)
-                   (make-numeric-builtin "factorial" '(:int8) :numeric 'sql-factorial)
-                   (make-scalar-builtin :name "random" :result-type :float8
-                                        :volatility :volatile :strict-p t :evaluator 'sql-random-float :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:int4 :int4)
-                                        :result-type :int4 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-integer :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:int8 :int8)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-integer :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:numeric :numeric)
-                                        :result-type :numeric :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-numeric :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:date :date)
-                                        :result-type :date :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-date :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:timestamp :timestamp)
-                                        :result-type :timestamp :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-timestamp :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "random" :argument-types '(:timestamptz :timestamptz)
-                                        :result-type :timestamptz :volatility :volatile :strict-p t
-                                        :evaluator 'sql-random-timestamp :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "setseed" :argument-types '(:float8)
-                                        :result-type :void :volatility :volatile :strict-p t
-                                        :evaluator 'sql-setseed :implicit-arguments-p :random)
-                   (make-scalar-builtin :name "array_position" :argument-types '(:anycompatiblearray :anycompatible)
-                                        :result-type :int4 :volatility :immutable
-                                        :evaluator '(:call eval-sql-array-search) :implicit-arguments-p :array-search)
-                   (make-scalar-builtin :name "array_position" :argument-types '(:anycompatiblearray :anycompatible :int4)
-                                        :result-type :int4 :volatility :immutable
-                                        :evaluator '(:call eval-sql-array-search) :implicit-arguments-p :array-search)
-                   (make-scalar-builtin :name "array_positions" :argument-types '(:anycompatiblearray :anycompatible)
-                                        :result-type :int4-array :volatility :immutable
-                                        :evaluator '(:call eval-sql-array-search) :implicit-arguments-p :array-search)
-                   (make-scalar-builtin :name "array_remove" :argument-types '(:anycompatiblearray :anycompatible)
-                                        :result-type :anycompatiblearray :volatility :immutable
-                                        :evaluator '(:call eval-sql-array-edit) :implicit-arguments-p :array-search)
-                   (make-scalar-builtin :name "array_replace" :argument-types '(:anycompatiblearray :anycompatible :anycompatible)
-                                        :result-type :anycompatiblearray :volatility :immutable
-                                        :evaluator '(:call eval-sql-array-edit) :implicit-arguments-p :array-search)
-                   (make-scalar-builtin :name "array_dims" :argument-types '(:anyarray)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-dims :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "array_ndims" :argument-types '(:anyarray)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-ndims :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "cardinality" :argument-types '(:anyarray)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-cardinality :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "array_length" :argument-types '(:anyarray :int4)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-length :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "array_lower" :argument-types '(:anyarray :int4)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-lower :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "array_upper" :argument-types '(:anyarray :int4)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-array-upper :implicit-arguments-p :array-shape)
-                   (make-scalar-builtin :name "pg_get_expr" :argument-types '(:pg-node-tree :oid :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-catalog-expression :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_statisticsobjdef_columns" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-statistics-object-columns)
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:int4 :int4)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-integer-series-iterator))
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:int4 :int4 :int4)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-integer-series-iterator))
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:int8 :int8)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-integer-series-iterator))
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:int8 :int8 :int8)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-integer-series-iterator))
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:numeric :numeric)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-numeric-series-iterator))
-                   (make-scalar-builtin :name "generate_series" :argument-types '(:numeric :numeric :numeric)
-                                        :result-type :numeric :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-numeric-series-iterator))
-                   (make-scalar-builtin :name "pg_relation_is_publishable" :argument-types '(:regclass)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-relation-is-publishable)
-                   (make-scalar-builtin :name "pg_partition_root" :argument-types '(:regclass)
-                                        :result-type :regclass :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-partition-root)
-                   (make-scalar-builtin :name "pg_partition_ancestors" :argument-types '(:regclass)
-                                        :result-type :regclass :volatility :volatile :strict-p t
-                                        :catalog-output-fields '(("relid" :regclass))
-                                        :implicit-arguments-p t
-                                        :evaluator '(:iterator make-partition-ancestors-iterator))
-                   (make-scalar-builtin :name "pg_get_triggerdef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-trigger-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_triggerdef" :argument-types '(:oid :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-trigger-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_constraintdef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-constraint-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_constraintdef" :argument-types '(:oid :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-constraint-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_indexdef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-index-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_indexdef" :argument-types '(:oid :int4 :bool)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-index-definition :implicit-arguments-p t)
-                   (make-scalar-builtin :name "format_type" :argument-types '(:oid :int4)
-                                        :result-type :text :volatility :stable
-                                        :evaluator 'sql-format-type :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regclass" :argument-types '(:text)
-                                        :result-type :regclass :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regclass :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regproc" :argument-types '(:text)
-                                        :result-type :regproc :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regproc :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regprocedure" :argument-types '(:text)
-                                        :result-type :regprocedure :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regprocedure :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regtype" :argument-types '(:text)
-                                        :result-type :regtype :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regtype :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regoperator" :argument-types '(:text)
-                                        :result-type :regoperator :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regoperator :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regnamespace" :argument-types '(:text)
-                                        :result-type :regnamespace :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regnamespace :implicit-arguments-p t)
-                   (make-scalar-builtin :name "to_regcollation" :argument-types '(:text)
-                                        :result-type :regcollation :volatility :stable :strict-p t
-                                        :evaluator 'sql-to-regcollation :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_table_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-table-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_type_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-type-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_operator_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-operator-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_opclass_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-opclass-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_opfamily_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-opfamily-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_function_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-function-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_functiondef" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-functiondef :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_function_arg_default" :argument-types '(:oid :int4)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-function-arg-default :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_function_sqlbody" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-function-sqlbody :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_function_result" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-function-result :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_function_identity_arguments" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-function-identity-arguments :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_function_arguments" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-get-function-arguments :implicit-arguments-p t)
-                   (make-scalar-builtin :name "col_description" :argument-types '(:oid :int4)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-column-description)
-                   (make-scalar-builtin :name "obj_description" :argument-types '(:oid :name)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-object-description :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_filenode_relation" :argument-types '(:oid :oid)
-                                        :result-type :regclass :volatility :stable :strict-p t
-                                        :evaluator 'sql-filenode-relation :implicit-arguments-p t)
-                   (make-scalar-builtin :name "quote_ident" :argument-types '(:text)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'catalog-display-identifier :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_relation_filepath" :argument-types '(:regclass)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-relation-filepath :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_relation_filenode" :argument-types '(:regclass)
-                                        :result-type :oid :volatility :stable :strict-p t
-                                        :evaluator 'sql-relation-filenode :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_relation_size" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-relation-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_relation_size" :argument-types '(:regclass :text)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-relation-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_table_size" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-table-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_indexes_size" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-indexes-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_total_relation_size" :argument-types '(:regclass)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-total-relation-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_get_userbyid" :argument-types '(:oid)
-                                        :result-type :name :volatility :stable :strict-p t
-                                        :evaluator 'sql-user-name-by-oid :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_char_to_encoding" :argument-types '(:name)
-                                        :result-type :int4 :volatility :stable :strict-p t
-                                        :evaluator 'sql-encoding-id :implicit-arguments-p t)
-                   (make-scalar-builtin :name "getdatabaseencoding"
-                                        :result-type :name :volatility :stable :strict-p t
-                                        :evaluator 'sql-database-encoding-name)
-                   (make-scalar-builtin :name "pg_collation_is_visible" :argument-types '(:oid)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-collation-is-visible :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_encoding_to_char" :argument-types '(:int4)
-                                        :result-type :name :volatility :stable :strict-p t
-                                        :evaluator 'sql-encoding-name :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_has_role" :argument-types '(:name :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-role :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_has_role" :argument-types '(:oid :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-role :implicit-arguments-p t)
-                   (make-scalar-builtin :name "shobj_description" :argument-types '(:oid :name)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-shared-object-description :implicit-arguments-p t)
-                   (make-scalar-builtin :name "has_database_privilege" :argument-types '(:text :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-database-privilege :implicit-arguments-p t)
-                   (make-scalar-builtin :name "has_database_privilege" :argument-types '(:oid :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-database-privilege :implicit-arguments-p t)
-                   (make-scalar-builtin :name "has_language_privilege" :argument-types '(:text :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-language-privilege :implicit-arguments-p t)
-                   (make-scalar-builtin :name "has_language_privilege" :argument-types '(:oid :text)
-                                        :result-type :bool :volatility :stable :strict-p t
-                                        :evaluator 'sql-has-language-privilege :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_tablespace_location" :argument-types '(:oid)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-tablespace-location :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_tablespace_size" :argument-types '(:oid)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-tablespace-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_tablespace_size" :argument-types '(:name)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-tablespace-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_database_size" :argument-types '(:name)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-database-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_database_size" :argument-types '(:oid)
-                                        :result-type :int8 :volatility :volatile :strict-p t
-                                        :evaluator 'sql-database-size :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_size_pretty" :argument-types '(:int8)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-size-pretty :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_size_pretty" :argument-types '(:numeric)
-                                        :result-type :text :volatility :immutable :strict-p t
-                                        :evaluator 'sql-size-pretty :implicit-arguments-p t)
-                   (make-scalar-builtin :name "pg_size_bytes" :argument-types '(:text)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :evaluator 'sql-size-bytes :implicit-arguments-p t)
-                   (make-scalar-builtin :name "unnest" :argument-types '(:anyarray)
-                                        :result-type :anyelement :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator '(:iterator make-array-unnest-iterator))
-                   (make-scalar-builtin :name "array_to_string" :argument-types '(:anyarray :text)
-                                        :result-type :text :volatility :stable :strict-p t
-                                        :evaluator 'sql-array-to-string :implicit-arguments-p t)
-                   (make-scalar-builtin :name "array_to_string" :argument-types '(:anyarray :text :text)
-                                        :result-type :text :volatility :stable
-                                        :evaluator 'sql-array-to-string :implicit-arguments-p t)
-                   (make-scalar-builtin :name "string_to_array" :argument-types '(:text :text)
-                                        :result-type :text-array :volatility :immutable
-                                        :evaluator 'sql-string-to-array :implicit-arguments-p t)
-                   (make-scalar-builtin :name "string_to_array" :argument-types '(:text :text :text)
-                                        :result-type :text-array :volatility :immutable
-                                        :evaluator 'sql-string-to-array :implicit-arguments-p t)
-                   (make-minmax-builtin "greatest" #'plusp)
-                   (make-minmax-builtin "least" #'minusp)
-                   (make-scalar-builtin :name "format" :argument-types '(:text)
-                                        :result-type :text :volatility :stable :implicit-arguments-p :format
-                                        :evaluator '(:call eval-sql-format analyze-format-call))
-                   (make-scalar-builtin :name "format" :argument-types '(:text :variadic-any)
-                                        :result-type :text :volatility :stable :implicit-arguments-p :format
-                                        :evaluator '(:call eval-sql-format analyze-format-call))
-                   (make-scalar-builtin :name "concat" :argument-types '(:variadic-any)
-                                        :result-type :text :volatility :stable
-                                        :evaluator '(:call eval-sql-concat analyze-concat-call))
-                   (make-scalar-builtin :name "concat_ws" :argument-types '(:text :variadic-any)
-                                        :result-type :text :volatility :stable :implicit-arguments-p :format
-                                        :evaluator '(:call eval-sql-concat-ws analyze-format-call))
-                   (make-json-constructor-builtin "json_build_array" nil :json)
-                   (make-json-constructor-builtin "json_build_array" '(:variadic-any) :json)
-                   (make-json-constructor-builtin "json_build_object" nil :json)
-                   (make-json-constructor-builtin "json_build_object" '(:variadic-any) :json)
-                   (make-json-constructor-builtin "jsonb_build_array" nil :jsonb)
-                   (make-json-constructor-builtin "jsonb_build_array" '(:variadic-any) :jsonb)
-                   (make-json-constructor-builtin "jsonb_build_object" nil :jsonb)
-                   (make-json-constructor-builtin "jsonb_build_object" '(:variadic-any) :jsonb)
-                   (make-json-conversion-builtin "to_json" '(:anyelement) :json 'sql-typed-to-json)
-                   (make-json-conversion-builtin "to_jsonb" '(:anyelement) :jsonb 'sql-typed-to-jsonb)
-                   (make-json-conversion-builtin "row_to_json" '(:record) :json 'sql-typed-to-json)
-                   (make-json-conversion-builtin "row_to_json" '(:record :bool) :json 'sql-typed-to-json)
-                   (make-json-conversion-builtin "array_to_json" '(:anyarray) :json 'sql-typed-to-json)
-                   (make-json-conversion-builtin "array_to_json" '(:anyarray :bool) :json 'sql-typed-to-json)
-                   (make-scalar-builtin :name "json_typeof" :argument-types '(:json) :result-type :text
-                                        :volatility :immutable :strict-p t :evaluator 'sql-json-source-kind)
-                   (make-scalar-builtin :name "jsonb_set"
-                                        :argument-types '(:jsonb :text-array :jsonb :bool)
-                                        :result-type :jsonb :volatility :immutable :strict-p t
-                                        :evaluator 'sql-jsonb-set-call :implicit-arguments-p t)
-                   (make-scalar-builtin :name "jsonb_insert"
-                                        :argument-types '(:jsonb :text-array :jsonb :bool)
-                                        :result-type :jsonb :volatility :immutable :strict-p t
-                                        :evaluator 'sql-jsonb-insert-call :implicit-arguments-p t)
-                   (make-scalar-builtin :name "jsonb_typeof" :argument-types '(:jsonb) :result-type :text
-                                        :volatility :immutable :strict-p t :evaluator 'sql-jsonb-kind)
-                   (make-scalar-builtin :name "json_array_length" :argument-types '(:json) :result-type :int4
-                                        :volatility :immutable :strict-p t :evaluator 'sql-json-source-array-length)
-                   (make-scalar-builtin :name "jsonb_array_length" :argument-types '(:jsonb) :result-type :int4
-                                        :volatility :immutable :strict-p t :evaluator 'sql-jsonb-array-length)
-                   (make-scalar-builtin :name "text" :argument-types '(:inet) :result-type :text
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :inet :text -1)))
-                   (make-scalar-builtin :name "bool" :argument-types '(:int4) :result-type :bool
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :int4 :bool -1)))
-                   (make-scalar-builtin :name "bool" :argument-types '(:jsonb) :result-type :bool
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :bool -1)))
-                   (make-scalar-builtin :name "int4" :argument-types '(:bool) :result-type :int4
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :bool :int4 -1)))
-                   (make-scalar-builtin :name "text" :argument-types '(:bool) :result-type :text
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :bool :text -1)))
-                   (make-scalar-builtin :name "numeric" :argument-types '(:jsonb) :result-type :numeric
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :numeric -1)))
-                   (make-scalar-builtin :name "int2" :argument-types '(:jsonb) :result-type :int2
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :int2 -1)))
-                   (make-scalar-builtin :name "int4" :argument-types '(:jsonb) :result-type :int4
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :int4 -1)))
-                   (make-scalar-builtin :name "int8" :argument-types '(:jsonb) :result-type :int8
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :int8 -1)))
-                   (make-scalar-builtin :name "float4" :argument-types '(:jsonb) :result-type :float4
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :float4 -1)))
-                   (make-scalar-builtin :name "float8" :argument-types '(:jsonb) :result-type :float8
-                                        :volatility :immutable :strict-p t
-                                        :evaluator (lambda (value) (sql-cast-value value :jsonb :float8 -1)))
-                   (make-scalar-builtin :name "host" :argument-types '(:inet) :result-type :text
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value)
-                                                     (authentication-peer-text (sql-inet-parts value))))
-                   (make-scalar-builtin :name "inet_in" :argument-types '(:cstring) :result-type :inet
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator 'pg.sql-runtime::sql-inet-input)
-                   (make-scalar-builtin :name "inet_out" :argument-types '(:inet) :result-type :cstring
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (value->text value :inet)))
-                   (make-scalar-builtin :name "inet_send" :argument-types '(:inet) :result-type :bytea
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator 'sql-inet-send)
-                   (make-scalar-builtin :name "abbrev" :argument-types '(:inet) :result-type :text
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (value->text value :inet)))
-                   (make-scalar-builtin :name "set_masklen" :argument-types '(:inet :int4)
-                                        :result-type :inet :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t :evaluator 'sql-inet-set-masklen)
-                   (make-scalar-builtin :name "inet_same_family" :argument-types '(:inet :inet)
-                                        :result-type :bool :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (left right)
-                                                     (= (length (sql-inet-parts left))
-                                                        (length (sql-inet-parts right)))))
-                   (make-scalar-builtin :name "network_larger" :argument-types '(:inet :inet)
-                                        :result-type :inet :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (left right)
-                                                     (if (plusp (compare-sql-inet left right))
-                                                         left right)))
-                   (make-scalar-builtin :name "network_smaller" :argument-types '(:inet :inet)
-                                        :result-type :inet :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (left right)
-                                                     (if (minusp (compare-sql-inet left right))
-                                                         left right)))
-                   (make-scalar-builtin :name "hashinet" :argument-types '(:inet)
-                                        :result-type :int4 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (value)
-                                                     (postgres-hash-octets (sql-inet-hash-bytes value))))
-                   (make-scalar-builtin :name "hashinetextended" :argument-types '(:inet :int8)
-                                        :result-type :int8 :volatility :immutable :strict-p t
-                                        :implicit-arguments-p t
-                                        :evaluator (lambda (value seed)
-                                                     (postgres-hash-octets-extended
-                                                      (sql-inet-hash-bytes value) seed)))
-                   (make-scalar-builtin :name "netmask" :argument-types '(:inet) :result-type :inet
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (sql-inet-mask value :netmask)))
-                   (make-scalar-builtin :name "hostmask" :argument-types '(:inet) :result-type :inet
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (sql-inet-mask value :hostmask)))
-                   (make-scalar-builtin :name "broadcast" :argument-types '(:inet) :result-type :inet
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (sql-inet-mask value :broadcast)))
-                   (make-scalar-builtin :name "masklen" :argument-types '(:inet) :result-type :int4
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value) (nth-value 1 (sql-inet-parts value))))
-                   (make-scalar-builtin :name "family" :argument-types '(:inet) :result-type :int4
-                                        :volatility :immutable :strict-p t :implicit-arguments-p t
-                                        :evaluator (lambda (value)
-                                                     (if (= (length (sql-inet-parts value)) 4) 4 6)))
-                   (make-scalar-builtin :name "get_byte" :argument-types '(:bytea :int4) :result-type :int4
-                                        :volatility :immutable :strict-p t :evaluator 'sql-get-byte
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "set_byte" :argument-types '(:bytea :int4 :int4) :result-type :bytea
-                                        :volatility :immutable :strict-p t :evaluator 'sql-set-byte
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "get_bit" :argument-types '(:bytea :int8) :result-type :int4
-                                        :volatility :immutable :strict-p t :evaluator 'sql-bytea-get-bit
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "get_bit" :argument-types '(:bit :int4) :result-type :int4
-                                        :volatility :immutable :strict-p t :evaluator 'sql-bit-get-bit
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "set_bit" :argument-types '(:bytea :int8 :int4) :result-type :bytea
-                                        :volatility :immutable :strict-p t :evaluator 'sql-bytea-set-bit
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)
-                   (make-scalar-builtin :name "set_bit" :argument-types '(:bit :int4 :int4) :result-type :bit
-                                        :volatility :immutable :strict-p t :evaluator 'sql-bit-set-bit
-                                        :implicit-arguments-p t :defer-decorated-coercion-p nil)))
+             (scalar-builtin-list
+               ("int2_sum" '(:int8 :int2) :int8 'sum-small-integer-transition :strict-p nil :implicit-arguments-p t)
+               ("int4_sum" '(:int8 :int4) :int8 'sum-small-integer-transition :strict-p nil :implicit-arguments-p t)
+               ("pg_backend_pid" nil :int4 'sql-backend-pid :volatility :stable)
+               ("pg_current_xact_id" nil :xid8 'sql-current-xact-id :volatility :stable)
+               ("pg_current_xact_id_if_assigned" nil :xid8 'sql-current-xact-id-if-assigned :volatility :stable)
+               ("txid_current" nil :int8 'sql-txid-current :volatility :stable)
+               ("pg_is_in_recovery" nil :bool 'recovery-in-progress-p :volatility :volatile)
+               ("pg_last_wal_receive_lsn" nil :pg-lsn 'sql-last-wal-receive-lsn :volatility :volatile)
+               ("pg_last_wal_replay_lsn" nil :pg-lsn 'sql-last-wal-replay-lsn :volatility :volatile)
+               ("pg_current_wal_lsn" nil :pg-lsn 'sql-current-wal-lsn :volatility :volatile)
+               ("pg_current_wal_insert_lsn" nil :pg-lsn 'sql-current-wal-insert-lsn :volatility :volatile)
+               ("pg_current_wal_flush_lsn" nil :pg-lsn 'sql-current-wal-flush-lsn :volatility :volatile)
+               ("pg_last_xact_replay_timestamp" nil :timestamptz 'sql-last-xact-replay-timestamp :volatility :volatile)
+               ("pg_get_ruledef" '(:oid) :text 'sql-get-rule-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_ruledef" '(:oid :bool) :text 'sql-get-rule-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_viewdef" '(:text) :text 'sql-get-view-definition :volatility :stable)
+               ("pg_get_viewdef" '(:text :bool) :text 'sql-get-view-definition :volatility :stable)
+               ("pg_get_viewdef" '(:oid) :text 'sql-get-view-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_viewdef" '(:oid :bool) :text 'sql-get-view-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_viewdef" '(:oid :int4) :text 'sql-get-view-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_postmaster_start_time" nil :timestamptz 'postmaster-start-timestamp :volatility :stable)
+               (make-replay-control-builtin "pg_wal_replay_pause" :void)
+               (make-replay-control-builtin "pg_wal_replay_resume" :void)
+               (make-replay-control-builtin "pg_is_wal_replay_paused" :bool)
+               (make-replay-control-builtin "pg_get_wal_replay_pause_state" :text)
+               (make-numeric-builtin "pg_lsn" '(:numeric) :pg-lsn 'sql-numeric-to-pg-lsn)
+               ("pg_lsn_mi" '(:pg-lsn :pg-lsn) :numeric 'sql-wal-lsn-diff)
+               ("pg_lsn_pli" '(:pg-lsn :numeric) :pg-lsn (lambda (lsn amount) (sql-pg-lsn-offset "+" lsn amount)) :implicit-arguments-p t)
+               ("numeric_pl_pg_lsn" '(:numeric :pg-lsn) :pg-lsn (lambda (amount lsn) (sql-pg-lsn-offset "+" lsn amount)) :implicit-arguments-p t)
+               ("pg_lsn_mii" '(:pg-lsn :numeric) :pg-lsn (lambda (lsn amount) (sql-pg-lsn-offset "-" lsn amount)) :implicit-arguments-p t)
+               ("pg_wal_lsn_diff" '(:pg-lsn :pg-lsn) :numeric 'sql-wal-lsn-diff :defer-decorated-coercion-p nil)
+               ("pg_walfile_name" '(:pg-lsn) :text 'sql-wal-filename :defer-decorated-coercion-p nil)
+               ("length" '(:text) :int4 'length :implicit-arguments-p t)
+               ("length" '(:bytea) :int4 'sql-varlena-octet-length)
+               ("length" '(:bit) :int4 'length :implicit-arguments-p t)
+               ("btequalimage" '(:oid) :bool 'sql-btree-equal-image-p :implicit-arguments-p t)
+               ("bit_count" '(:bit) :int8 (lambda (value) (count #\1 value)) :implicit-arguments-p t)
+               ("bit_count" '(:bytea) :int8 (lambda (value)
+                                              (declare (type (vector (unsigned-byte 8)) value))
+                                              (loop for octet across value sum (logcount octet))))
+               ("bit_length" '(:bit) :int4 'length :implicit-arguments-p t)
+               ("bit_length" '(:bytea) :int4 (lambda (value)
+                                               (sql-cast-value (* 8 (length value)) :int4 :int4 -1)))
+               ("bit_length" '(:text) :int4 (lambda (value)
+                                              (sql-cast-value (* 8 (sql-text-octet-length value))
+                                                              :int4 :int4 -1)) :implicit-arguments-p t)
+               ("uuid_hash" '(:uuid) :int4 'sql-uuid-hash)
+               ("uuid_hash_extended" '(:uuid :int8) :int8 'sql-uuid-hash-extended :implicit-arguments-p t)
+               ("octet_length" '(:text) :int4 'sql-varlena-octet-length :implicit-arguments-p t)
+               ("octet_length" '(:bytea) :int4 'sql-varlena-octet-length)
+               ("octet_length" '(:bit) :int4 (lambda (value) (ceiling (length value) 8)) :implicit-arguments-p t)
+               ("char_length" '(:text) :int4 'length :implicit-arguments-p t)
+               ("character_length" '(:text) :int4 'length :implicit-arguments-p t)
+               ("similar_to_escape" '(:text) :text 'sql-similar-regex-pattern :implicit-arguments-p t)
+               ("similar_to_escape" '(:text :text) :text 'sql-similar-regex-pattern :implicit-arguments-p t)
+               ("like_escape" '(:text :text) :text 'sql-like-escape :implicit-arguments-p t)
+               ("like_escape" '(:bytea :bytea) :bytea 'sql-like-escape :implicit-arguments-p t)
+               ("lower" '(:text) :text '(:call eval-sql-lower) :implicit-arguments-p t)
+               ("upper" '(:text) :text '(:call eval-sql-upper) :implicit-arguments-p t)
+               ("initcap" '(:text) :text '(:call eval-sql-initcap) :implicit-arguments-p t)
+               ("current_setting" '(:text) :text 'sql-setting-value :volatility :stable :implicit-arguments-p t)
+               ("current_setting" '(:text :bool) :text 'sql-setting-value :volatility :stable :implicit-arguments-p t)
+               ("set_config" '(:text :text :bool) :text 'set-config-value :volatility :volatile :strict-p nil :implicit-arguments-p t)
+               ("nextval" '(:text) :int8 '(:call eval-sql-nextval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("nextval" '(:regclass) :int8 '(:call eval-sql-nextval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("currval" '(:text) :int8 '(:call eval-sql-currval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("currval" '(:regclass) :int8 '(:call eval-sql-currval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("setval" '(:text :int8) :int8 '(:call eval-sql-setval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("setval" '(:regclass :int8) :int8 '(:call eval-sql-setval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("setval" '(:text :int8 :bool) :int8 '(:call eval-sql-setval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("setval" '(:regclass :int8 :bool) :int8 '(:call eval-sql-setval) :volatility :volatile :implicit-arguments-p :sequence)
+               ("pg_cancel_backend" '(:int4) :bool 'sql-cancel-backend :volatility :volatile :implicit-arguments-p :admin)
+               ("pg_terminate_backend" '(:int4 :int8) :bool 'sql-terminate-backend :volatility :volatile :implicit-arguments-p :admin)
+               (make-named-volatile-builtin
+                "pg_create_physical_replication_slot"
+                '(("slot_name" :name :required) ("immediately_reserve" :bool nil) ("temporary" :bool nil))
+                '(:record . +physical-slot-create-result-fields+) 'sql-create-physical-slot)
+               (make-named-volatile-builtin
+                "pg_create_logical_replication_slot"
+                '(("slot_name" :name :required) ("plugin" :name :required)
+                  ("temporary" :bool nil) ("twophase" :bool nil) ("failover" :bool nil))
+                '(:record . +physical-slot-create-result-fields+) 'sql-create-logical-slot)
+               (make-named-volatile-builtin
+                "pg_replication_slot_advance"
+                '(("slot_name" :name :required) ("upto_lsn" :pg-lsn :required))
+                '(:record . +physical-slot-advance-result-fields+) 'sql-advance-replication-slot)
+               (make-named-volatile-builtin
+                "pg_drop_replication_slot" '((nil :name :required)) :void 'sql-drop-replication-slot)
+               ("pg_lisp_acquire_subscription" '(:text) :bool 'logical-acquire-subscription-owner :volatility :volatile :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_replica_identity_columns" '(:any) :varchar 'sql-logical-replica-identity-columns :volatility nil :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_publication_definition" '(:any) :varchar 'sql-logical-publication-definition :volatility nil :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_table_definition" '(:any) :varchar 'sql-logical-table-definition :volatility nil :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_sequence_state" '(:any) :varchar 'sql-logical-sequence-state :volatility nil :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_replication_bootstrap" nil :varchar 'sql-logical-replication-bootstrap :volatility nil :strict-p nil)
+               ("pg_read_binary_file" '(:text) :bytea 'sql-rewind-read-binary-file :volatility :volatile :strict-p nil :rewind-file-grant :read-binary-file :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_read_binary_file" '(:text :int8 :int8 :bool) :bytea 'sql-rewind-read-binary-file :volatility :volatile :strict-p nil :rewind-file-grant :read-binary-file-range :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_read_binary_file" '(:text :bool) :bytea 'sql-rewind-read-binary-file-all-missing :volatility :volatile :strict-p nil :rewind-file-grant :read-binary-file-all-missing :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_read_binary_file" '(:text :int8 :int8) :bytea 'sql-rewind-read-binary-file-off-len :volatility :volatile :strict-p nil :rewind-file-grant :read-binary-file-off-len :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_stat_file" '(:text :bool) '(:record . +rewind-stat-file-result-fields+) 'sql-rewind-stat-file :volatility :volatile :strict-p nil :rewind-file-grant :stat-file :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_ls_dir" '(:text :bool :bool) :text '(:iterator make-rewind-directory-result-iterator) :volatility :volatile :strict-p nil :rewind-file-grant :ls-dir :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_get_replication_slots" nil '(:record . +replication-slot-result-fields+) '(:iterator make-replication-slot-result-iterator) :volatility :stable :strict-p nil :implicit-arguments-p :catalog-nullary)
+               ("pg_get_publication_tables" '(:text-array) '(:record . +publication-table-result-fields+) '(:iterator make-publication-table-result-iterator analyze-publication-table-call) :volatility :stable :catalog-variadic-element-type :text)
+               ("pg_get_publication_tables" '(:text-array :oid) '(:record . +publication-table-result-fields+) '(:iterator make-publication-table-result-iterator) :volatility :stable :implicit-arguments-p t)
+               ("pg_stat_get_wal_senders" nil '(:record . +wal-sender-result-fields+) '(:iterator make-wal-sender-result-iterator) :volatility :stable :strict-p nil)
+               ("hash_aclitem" '(:aclitem) :int4 'sql-aclitem-hash :implicit-arguments-p t)
+               ("hash_aclitem_extended" '(:aclitem :int8) :int8 'sql-aclitem-hash-extended :implicit-arguments-p t)
+               ("aclinsert" '(:aclitem-array :aclitem) :aclitem-array 'sql-acl-insert :implicit-arguments-p t)
+               ("aclremove" '(:aclitem-array :aclitem) :aclitem-array 'sql-acl-remove :implicit-arguments-p t)
+               ("aclcontains" '(:aclitem-array :aclitem) :bool 'sql-acl-contains-p :implicit-arguments-p t)
+               ("aclitemeq" '(:aclitem :aclitem) :bool 'sql-aclitem-equal-p :implicit-arguments-p t)
+               ("makeaclitem" '(:oid :oid :text :bool) :aclitem 'sql-makeaclitem :implicit-arguments-p t)
+               ("acldefault" '(:char :oid) :aclitem-array 'sql-acldefault :implicit-arguments-p t)
+               ("aclexplode" '(:aclitem-array) '(:record . +aclexplode-result-fields+) '(:iterator make-aclexplode-iterator) :volatility :stable :implicit-arguments-p t)
+               ("pg_stat_get_activity" '(:int4) '(:record . +activity-result-fields+) '(:iterator make-activity-result-iterator) :volatility :stable :strict-p nil :implicit-arguments-p t)
+               ("pg_stat_statements" '(:bool) '(:record . +statement-statistics-result-fields+) '(:iterator make-statement-statistics-result-iterator) :volatility :volatile)
+               ("pg_stat_statements_info" nil '(:record . +statement-statistics-info-fields+) '(:iterator make-statement-statistics-info-iterator) :volatility :volatile :strict-p nil)
+               (make-named-volatile-builtin
+                "pg_stat_statements_reset"
+                '(("userid" :oid 0) ("dbid" :oid 0) ("queryid" :int8 0) ("minmax_only" :bool nil))
+                :timestamptz 'sql-statement-statistics-reset)
+               ("pg_stat_get_wal_receiver" nil '(:record . +wal-receiver-result-fields+) 'wal-receiver-result :volatility :stable :strict-p nil)
+               ("pg_control_checkpoint" nil '(:record . +control-checkpoint-result-fields+) 'native-control-checkpoint-result :volatility :volatile)
+               (make-named-volatile-builtin
+                "pg_promote" '(("wait" :bool t) ("wait_seconds" :int4 60)) :bool 'pg-promote)
+               ("pg_reload_conf" nil :bool 'admin-request-reload :volatility :volatile)
+               ("pg_reload_code" nil :bool 'admin-request-reload :volatility :volatile)
+               ("pg_get_replica_identity_index" '(:regclass) :regclass 'sql-replica-identity-index :volatility :stable :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("pg_get_expr" '(:pg-node-tree :oid) :text 'sql-get-catalog-expression :volatility :stable :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("version" nil :text 'sql-version :volatility :stable)
+               ("pg_collation_for" '(:any) :text '(:call eval-sql-pg-collation-for) :volatility :stable :strict-p nil :implicit-arguments-p :identity)
+               ("pg_typeof" '(:any) :regtype '(:call eval-sql-pg-typeof) :volatility :stable :strict-p nil :implicit-arguments-p :identity)
+               ("pg_lisp_runtime" nil :text 'sql-lisp-runtime :volatility :stable)
+               ("pg_lisp_transactional_ddl_supported" nil :bool 'sql-logical-transactional-ddl-supported :volatility :stable)
+               ("pg_lisp_cluster_identity" nil :varchar 'sql-cluster-identity :volatility nil)
+               ("pg_export_snapshot" nil :text 'export-transaction-snapshot :volatility :volatile)
+               ("current_database" nil :name 'sql-current-database :volatility :stable)
+               ("current_catalog" nil :name 'sql-current-database :volatility :stable)
+               ("current_schema" nil :name 'current-schema-name :volatility :stable)
+               ("current_schemas" '(:bool) :name-array 'sql-current-schemas :volatility :stable :implicit-arguments-p t)
+               ("current_role" nil :name 'current-user-name :volatility :stable)
+               ("current_user" nil :name 'current-user-name :volatility :stable)
+               ("system_user" nil :text 'sql-system-user :volatility :stable)
+               ("session_user" nil :name 'current-user-name :volatility :stable)
+               ("user" nil :name 'current-user-name :volatility :stable)
+               ("chr" '(:int4) :text 'sql-chr :implicit-arguments-p t)
+               ("left" '(:text :int4) :text 'sql-text-left :implicit-arguments-p t)
+               ("right" '(:text :int4) :text 'sql-text-right :implicit-arguments-p t)
+               ("substr" '(:text :int4) :text 'sql-substring :implicit-arguments-p t)
+               ("substr" '(:text :int4 :int4) :text 'sql-substring :implicit-arguments-p t)
+               ("substr" '(:bytea :int4) :bytea 'sql-substring :implicit-arguments-p t)
+               ("substr" '(:bytea :int4 :int4) :bytea 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:text :text) :text '(:call eval-sql-regex-substring) :implicit-arguments-p t)
+               ("substring" '(:text :text :text) :text 'sql-similar-substring :implicit-arguments-p t)
+               ("substring" '(:text :int4) :text 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:text :int4 :int4) :text 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:bytea :int4) :bytea 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:bytea :int4 :int4) :bytea 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:bit :int4) :bit 'sql-substring :implicit-arguments-p t)
+               ("substring" '(:bit :int4 :int4) :bit 'sql-substring :implicit-arguments-p t)
+               ("ltrim" '(:text) :text 'sql-trim-leading :implicit-arguments-p t)
+               ("ltrim" '(:text :text) :text 'sql-trim-leading :implicit-arguments-p t)
+               ("ltrim" '(:bytea :bytea) :bytea 'sql-trim-leading :implicit-arguments-p t)
+               ("rtrim" '(:text) :text 'sql-trim-trailing :implicit-arguments-p t)
+               ("rtrim" '(:text :text) :text 'sql-trim-trailing :implicit-arguments-p t)
+               ("rtrim" '(:bytea :bytea) :bytea 'sql-trim-trailing :implicit-arguments-p t)
+               ("timezone" '(:text :timestamp) :timestamptz '(:call eval-sql-timezone) :implicit-arguments-p t)
+               ("timezone" '(:interval :timestamp) :timestamptz '(:call eval-sql-timezone) :implicit-arguments-p t)
+               ("timezone" '(:text :timestamptz) :timestamp '(:call eval-sql-timezone) :implicit-arguments-p t)
+               ("timezone" '(:interval :timestamptz) :timestamp '(:call eval-sql-timezone) :implicit-arguments-p t)
+               ("timezone" '(:text :timetz) :timetz '(:call eval-sql-timezone) :volatility :stable :implicit-arguments-p t)
+               ("timezone" '(:interval :timetz) :timetz '(:call eval-sql-timezone) :implicit-arguments-p t)
+               ("timezone" '(:timestamp) :timestamptz '(:call eval-sql-timezone) :volatility :stable :implicit-arguments-p t)
+               ("timezone" '(:timestamptz) :timestamp '(:call eval-sql-timezone) :volatility :stable :implicit-arguments-p t)
+               ("timezone" '(:timetz) :timetz '(:call eval-sql-timezone) :volatility :stable :implicit-arguments-p t)
+               ("extract" '(:text :time) :numeric '(:call eval-sql-extract) :implicit-arguments-p t)
+               ("extract" '(:text :timetz) :numeric '(:call eval-sql-extract) :implicit-arguments-p t)
+               ("extract" '(:text :timestamp) :numeric '(:call eval-sql-extract) :implicit-arguments-p t)
+               ("extract" '(:text :timestamptz) :numeric '(:call eval-sql-extract) :volatility :stable :implicit-arguments-p t)
+               ("extract" '(:text :interval) :numeric '(:call eval-sql-extract) :implicit-arguments-p t)
+               ("extract" '(:text :date) :numeric '(:call eval-sql-extract) :implicit-arguments-p t)
+               ("normalize" '(:text :text) :text 'sql-unicode-normalize :implicit-arguments-p t)
+               ("is_normalized" '(:text :text) :bool 'sql-unicode-normalized-p :implicit-arguments-p t)
+               ("btrim" '(:text) :text 'sql-trim-both :implicit-arguments-p t)
+               ("btrim" '(:text :text) :text 'sql-trim-both :implicit-arguments-p t)
+               ("btrim" '(:bytea :bytea) :bytea 'sql-trim-both :implicit-arguments-p t)
+               ("position" '(:text :text) :int4 '(:call eval-sql-text-position) :implicit-arguments-p t)
+               ("strpos" '(:text :text) :int4 '(:call eval-sql-text-position) :implicit-arguments-p t)
+               ("regexp_like" '(:text :text) :bool '(:call eval-sql-regexp-like) :implicit-arguments-p t)
+               ("regexp_like" '(:text :text :text) :bool '(:call eval-sql-regexp-like) :implicit-arguments-p t)
+               ("starts_with" '(:text :text) :bool '(:call eval-sql-starts-with) :implicit-arguments-p t)
+               ("position" '(:bytea :bytea) :int4 'sql-position :implicit-arguments-p t)
+               ("position" '(:bit :bit) :int4 'sql-bit-position :implicit-arguments-p t)
+               ("overlay" '(:text :text :int4) :text 'sql-overlay :implicit-arguments-p t)
+               ("overlay" '(:text :text :int4 :int4) :text 'sql-overlay :implicit-arguments-p t)
+               ("overlay" '(:bytea :bytea :int4) :bytea 'sql-overlay :implicit-arguments-p t)
+               ("overlay" '(:bytea :bytea :int4 :int4) :bytea 'sql-overlay :implicit-arguments-p t)
+               ("overlay" '(:bit :bit :int4) :bit 'sql-bit-overlay :implicit-arguments-p t)
+               ("overlay" '(:bit :bit :int4 :int4) :bit 'sql-bit-overlay :implicit-arguments-p t)
+               (make-numeric-builtin "dsqrt" '(:float8) :float8 'sql-float-sqrt)
+               (make-numeric-builtin "dexp" '(:float8) :float8 'sql-float-exp)
+               (make-numeric-builtin "dlog1" '(:float8) :float8 'sql-float-ln)
+               (make-numeric-builtin "dlog10" '(:float8) :float8 'sql-float-log10)
+               (make-numeric-builtin "float4abs" '(:float4) :float4
+                                     (lambda (value) (sql-float-basic-function "abs" value)))
+               (make-numeric-builtin "float8abs" '(:float8) :float8
+                                     (lambda (value) (sql-float-basic-function "abs" value)))
+               (make-numeric-builtin "dround" '(:float8) :float8
+                                     (lambda (value) (sql-float-basic-function "round" value)))
+               (make-numeric-builtin "dtrunc" '(:float8) :float8
+                                     (lambda (value) (sql-float-basic-function "trunc" value)))
+               (make-numeric-builtin "dpow" '(:float8 :float8) :float8 'sql-float-power)
+               (make-numeric-builtin "numeric_abs" '(:numeric) :numeric
+                                     (lambda (value) (sql-numeric-basic-function "abs" value)))
+               (make-numeric-builtin "numeric_sqrt" '(:numeric) :numeric 'sql-numeric-sqrt)
+               (make-numeric-builtin "numeric_exp" '(:numeric) :numeric 'sql-numeric-exp)
+               (make-numeric-builtin "numeric_ln" '(:numeric) :numeric 'sql-numeric-ln)
+               (make-numeric-builtin "numeric_log" '(:numeric :numeric) :numeric 'sql-numeric-log)
+               (make-numeric-builtin "width_bucket" '(:anycompatible :anycompatiblearray)
+                                     :int4 'sql-width-bucket-array)
+               (make-numeric-builtin "width_bucket" '(:float8 :float8 :float8 :int4)
+                                     :int4 'sql-width-bucket-range)
+               (make-numeric-builtin "width_bucket" '(:numeric :numeric :numeric :int4)
+                                     :int4 'sql-width-bucket-range)
+               (make-numeric-builtin "numeric_power" '(:numeric :numeric) :numeric 'sql-numeric-power)
+               (make-numeric-builtin "pi" nil :float8 (lambda () pi))
+               (make-float-trig-builtin "cbrt")
+               (make-float-trig-builtin "dcbrt")
+               (make-float-trig-builtin "degrees")
+               (make-float-trig-builtin "radians")
+               (make-float-trig-builtin "sin")
+               (make-float-trig-builtin "cos")
+               (make-float-trig-builtin "tan")
+               (make-float-trig-builtin "cot")
+               (make-float-trig-builtin "asin")
+               (make-float-trig-builtin "acos")
+               (make-float-trig-builtin "atan")
+               (make-float-trig-builtin "atan2" 2)
+               (make-float-trig-builtin "sind")
+               (make-float-trig-builtin "cosd")
+               (make-float-trig-builtin "tand")
+               (make-float-trig-builtin "cotd")
+               (make-float-trig-builtin "asind")
+               (make-float-trig-builtin "acosd")
+               (make-float-trig-builtin "atand")
+               (make-float-trig-builtin "atan2d" 2)
+               (make-float-trig-builtin "sinh")
+               (make-float-trig-builtin "cosh")
+               (make-float-trig-builtin "tanh")
+               (make-float-trig-builtin "asinh")
+               (make-float-trig-builtin "acosh")
+               (make-float-trig-builtin "atanh")
+               (make-numeric-builtin "numeric_smaller" '(:numeric :numeric) :numeric 'sql-numeric-smaller)
+               (make-numeric-builtin "numeric_larger" '(:numeric :numeric) :numeric 'sql-numeric-larger)
+               (make-numeric-builtin "numeric_inc" '(:numeric) :numeric 'sql-numeric-increment)
+               (make-numeric-builtin "numeric_uminus" '(:numeric) :numeric 'sql-numeric-negate)
+               (make-numeric-builtin "numeric_uplus" '(:numeric) :numeric 'identity)
+               (make-numeric-arithmetic-builtin "numeric_add" "+")
+               (make-numeric-arithmetic-builtin "numeric_sub" "-")
+               (make-numeric-arithmetic-builtin "numeric_mul" "*")
+               (make-numeric-arithmetic-builtin "numeric_div" "/")
+               (make-numeric-arithmetic-builtin "numeric_mod" "%")
+               (make-numeric-arithmetic-builtin "mod" "%")
+               (make-numeric-builtin "div" '(:numeric :numeric) :numeric 'sql-numeric-div-trunc)
+               (make-numeric-builtin "numeric_div_trunc" '(:numeric :numeric) :numeric 'sql-numeric-div-trunc)
+               (make-numeric-builtin "mod" '(:int2 :int2) :int2 'sql-integer-mod)
+               (make-numeric-builtin "mod" '(:int4 :int4) :int4 'sql-integer-mod)
+               (make-numeric-builtin "mod" '(:int8 :int8) :int8 'sql-integer-mod)
+               (make-gcd-lcm-builtin "gcd" :int4 nil)
+               (make-gcd-lcm-builtin "gcd" :int8 nil)
+               (make-gcd-lcm-builtin "gcd" :numeric nil)
+               (make-gcd-lcm-builtin "lcm" :int4 t)
+               (make-gcd-lcm-builtin "lcm" :int8 t)
+               (make-gcd-lcm-builtin "lcm" :numeric t)
+               (make-numeric-builtin "scale" '(:numeric) :int4 'sql-finite-numeric-scale)
+               (make-numeric-builtin "min_scale" '(:numeric) :int4 'sql-finite-numeric-min-scale)
+               (make-numeric-builtin "trim_scale" '(:numeric) :numeric 'sql-numeric-trim-scale)
+               (make-numeric-builtin "factorial" '(:int8) :numeric 'sql-factorial)
+               ("random" nil :float8 'sql-random-float :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:int4 :int4) :int4 'sql-random-integer :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:int8 :int8) :int8 'sql-random-integer :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:numeric :numeric) :numeric 'sql-random-numeric :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:date :date) :date 'sql-random-date :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:timestamp :timestamp) :timestamp 'sql-random-timestamp :volatility :volatile :implicit-arguments-p :random)
+               ("random" '(:timestamptz :timestamptz) :timestamptz 'sql-random-timestamp :volatility :volatile :implicit-arguments-p :random)
+               ("setseed" '(:float8) :void 'sql-setseed :volatility :volatile :implicit-arguments-p :random)
+               ("array_position" '(:anycompatiblearray :anycompatible) :int4 '(:call eval-sql-array-search) :strict-p nil :implicit-arguments-p :array-search)
+               ("array_position" '(:anycompatiblearray :anycompatible :int4) :int4 '(:call eval-sql-array-search) :strict-p nil :implicit-arguments-p :array-search)
+               ("array_positions" '(:anycompatiblearray :anycompatible) :int4-array '(:call eval-sql-array-search) :strict-p nil :implicit-arguments-p :array-search)
+               ("array_remove" '(:anycompatiblearray :anycompatible) :anycompatiblearray '(:call eval-sql-array-edit) :strict-p nil :implicit-arguments-p :array-search)
+               ("array_replace" '(:anycompatiblearray :anycompatible :anycompatible) :anycompatiblearray '(:call eval-sql-array-edit) :strict-p nil :implicit-arguments-p :array-search)
+               ("array_dims" '(:anyarray) :text 'sql-array-dims :implicit-arguments-p :array-shape)
+               ("array_ndims" '(:anyarray) :int4 'sql-array-ndims :implicit-arguments-p :array-shape)
+               ("cardinality" '(:anyarray) :int4 'sql-array-cardinality :implicit-arguments-p :array-shape)
+               ("array_length" '(:anyarray :int4) :int4 'sql-array-length :implicit-arguments-p :array-shape)
+               ("array_lower" '(:anyarray :int4) :int4 'sql-array-lower :implicit-arguments-p :array-shape)
+               ("array_upper" '(:anyarray :int4) :int4 'sql-array-upper :implicit-arguments-p :array-shape)
+               ("pg_get_expr" '(:pg-node-tree :oid :bool) :text 'sql-get-catalog-expression :volatility :stable :implicit-arguments-p t)
+               ("pg_get_statisticsobjdef_columns" '(:oid) :text 'sql-statistics-object-columns :volatility :stable :implicit-arguments-p t)
+               ("generate_series" '(:int4 :int4) :int4 '(:iterator make-integer-series-iterator) :implicit-arguments-p t)
+               ("generate_series" '(:int4 :int4 :int4) :int4 '(:iterator make-integer-series-iterator) :implicit-arguments-p t)
+               ("generate_series" '(:int8 :int8) :int8 '(:iterator make-integer-series-iterator) :implicit-arguments-p t)
+               ("generate_series" '(:int8 :int8 :int8) :int8 '(:iterator make-integer-series-iterator) :implicit-arguments-p t)
+               ("generate_series" '(:numeric :numeric) :numeric '(:iterator make-numeric-series-iterator) :implicit-arguments-p t)
+               ("generate_series" '(:numeric :numeric :numeric) :numeric '(:iterator make-numeric-series-iterator) :implicit-arguments-p t)
+               ("pg_relation_is_publishable" '(:regclass) :bool 'sql-relation-is-publishable :volatility :stable :implicit-arguments-p t)
+               ("pg_partition_root" '(:regclass) :regclass 'sql-partition-root :implicit-arguments-p t)
+               ("pg_partition_ancestors" '(:regclass) :regclass '(:iterator make-partition-ancestors-iterator) :volatility :volatile :catalog-output-fields '(("relid" :regclass)) :implicit-arguments-p t)
+               ("pg_get_triggerdef" '(:oid) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_triggerdef" '(:oid :bool) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_constraintdef" '(:oid) :text 'sql-get-constraint-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_constraintdef" '(:oid :bool) :text 'sql-get-constraint-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_indexdef" '(:oid) :text 'sql-get-index-definition :volatility :stable :implicit-arguments-p t)
+               ("pg_get_indexdef" '(:oid :int4 :bool) :text 'sql-get-index-definition :volatility :stable :implicit-arguments-p t)
+               ("format_type" '(:oid :int4) :text 'sql-format-type :volatility :stable :strict-p nil :implicit-arguments-p t)
+               ("to_regclass" '(:text) :regclass 'sql-to-regclass :volatility :stable :implicit-arguments-p t)
+               ("to_regproc" '(:text) :regproc 'sql-to-regproc :volatility :stable :implicit-arguments-p t)
+               ("to_regprocedure" '(:text) :regprocedure 'sql-to-regprocedure :volatility :stable :implicit-arguments-p t)
+               ("to_regtype" '(:text) :regtype 'sql-to-regtype :volatility :stable :implicit-arguments-p t)
+               ("to_regoperator" '(:text) :regoperator 'sql-to-regoperator :volatility :stable :implicit-arguments-p t)
+               ("to_regnamespace" '(:text) :regnamespace 'sql-to-regnamespace :volatility :stable :implicit-arguments-p t)
+               ("to_regcollation" '(:text) :regcollation 'sql-to-regcollation :volatility :stable :implicit-arguments-p t)
+               ("pg_table_is_visible" '(:oid) :bool 'sql-table-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_type_is_visible" '(:oid) :bool 'sql-type-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_operator_is_visible" '(:oid) :bool 'sql-operator-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_opclass_is_visible" '(:oid) :bool 'sql-opclass-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_opfamily_is_visible" '(:oid) :bool 'sql-opfamily-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_function_is_visible" '(:oid) :bool 'sql-function-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_get_functiondef" '(:oid) :text 'sql-get-functiondef :volatility :stable :implicit-arguments-p t)
+               ("pg_get_function_arg_default" '(:oid :int4) :text 'sql-get-function-arg-default :volatility :stable :implicit-arguments-p t)
+               ("pg_get_function_sqlbody" '(:oid) :text 'sql-get-function-sqlbody :volatility :stable :implicit-arguments-p t)
+               ("pg_get_function_result" '(:oid) :text 'sql-get-function-result :volatility :stable :implicit-arguments-p t)
+               ("pg_get_function_identity_arguments" '(:oid) :text 'sql-get-function-identity-arguments :volatility :stable :implicit-arguments-p t)
+               ("pg_get_function_arguments" '(:oid) :text 'sql-get-function-arguments :volatility :stable :implicit-arguments-p t)
+               ("col_description" '(:oid :int4) :text 'sql-column-description :volatility :stable :implicit-arguments-p t)
+               ("obj_description" '(:oid :name) :text 'sql-object-description :volatility :stable :implicit-arguments-p t)
+               ("pg_filenode_relation" '(:oid :oid) :regclass 'sql-filenode-relation :volatility :stable :implicit-arguments-p t)
+               ("quote_ident" '(:text) :text 'catalog-display-identifier :implicit-arguments-p t)
+               ("pg_relation_filepath" '(:regclass) :text 'sql-relation-filepath :volatility :stable :implicit-arguments-p t)
+               ("pg_relation_filenode" '(:regclass) :oid 'sql-relation-filenode :volatility :stable :implicit-arguments-p t)
+               ("pg_relation_size" '(:regclass) :int8 'sql-relation-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_relation_size" '(:regclass :text) :int8 'sql-relation-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_table_size" '(:regclass) :int8 'sql-table-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_indexes_size" '(:regclass) :int8 'sql-indexes-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_total_relation_size" '(:regclass) :int8 'sql-total-relation-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_get_userbyid" '(:oid) :name 'sql-user-name-by-oid :volatility :stable :implicit-arguments-p t)
+               ("pg_char_to_encoding" '(:name) :int4 'sql-encoding-id :volatility :stable :implicit-arguments-p t)
+               ("getdatabaseencoding" nil :name 'sql-database-encoding-name :volatility :stable)
+               ("pg_collation_is_visible" '(:oid) :bool 'sql-collation-is-visible :volatility :stable :implicit-arguments-p t)
+               ("pg_encoding_to_char" '(:int4) :name 'sql-encoding-name :volatility :stable :implicit-arguments-p t)
+               ("pg_has_role" '(:name :text) :bool 'sql-has-role :volatility :stable :implicit-arguments-p t)
+               ("pg_has_role" '(:oid :text) :bool 'sql-has-role :volatility :stable :implicit-arguments-p t)
+               ("shobj_description" '(:oid :name) :text 'sql-shared-object-description :volatility :stable :implicit-arguments-p t)
+               ("has_database_privilege" '(:text :text) :bool 'sql-has-database-privilege :volatility :stable :implicit-arguments-p t)
+               ("has_database_privilege" '(:oid :text) :bool 'sql-has-database-privilege :volatility :stable :implicit-arguments-p t)
+               ("has_language_privilege" '(:text :text) :bool 'sql-has-language-privilege :volatility :stable :implicit-arguments-p t)
+               ("has_language_privilege" '(:oid :text) :bool 'sql-has-language-privilege :volatility :stable :implicit-arguments-p t)
+               ("pg_tablespace_location" '(:oid) :text 'sql-tablespace-location :volatility :stable :implicit-arguments-p t)
+               ("pg_tablespace_size" '(:oid) :int8 'sql-tablespace-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_tablespace_size" '(:name) :int8 'sql-tablespace-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_database_size" '(:name) :int8 'sql-database-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_database_size" '(:oid) :int8 'sql-database-size :volatility :volatile :implicit-arguments-p t)
+               ("pg_size_pretty" '(:int8) :text 'sql-size-pretty :implicit-arguments-p t)
+               ("pg_size_pretty" '(:numeric) :text 'sql-size-pretty :implicit-arguments-p t)
+               ("pg_size_bytes" '(:text) :int8 'sql-size-bytes :implicit-arguments-p t)
+               ("unnest" '(:anyarray) :anyelement '(:iterator make-array-unnest-iterator) :implicit-arguments-p t)
+               ("array_to_string" '(:anyarray :text) :text 'sql-array-to-string :volatility :stable :implicit-arguments-p t)
+               ("array_to_string" '(:anyarray :text :text) :text 'sql-array-to-string :volatility :stable :strict-p nil :implicit-arguments-p t)
+               ("string_to_array" '(:text :text) :text-array 'sql-string-to-array :strict-p nil :implicit-arguments-p t)
+               ("string_to_array" '(:text :text :text) :text-array 'sql-string-to-array :strict-p nil :implicit-arguments-p t)
+               (make-minmax-builtin "greatest" #'plusp)
+               (make-minmax-builtin "least" #'minusp)
+               ("format" '(:text) :text '(:call eval-sql-format analyze-format-call) :volatility :stable :strict-p nil :implicit-arguments-p :format)
+               ("format" '(:text :variadic-any) :text '(:call eval-sql-format analyze-format-call) :volatility :stable :strict-p nil :implicit-arguments-p :format)
+               ("concat" '(:variadic-any) :text '(:call eval-sql-concat analyze-concat-call) :volatility :stable :strict-p nil)
+               ("concat_ws" '(:text :variadic-any) :text '(:call eval-sql-concat-ws analyze-format-call) :volatility :stable :strict-p nil :implicit-arguments-p :format)
+               (make-json-constructor-builtin "json_build_array" nil :json)
+               (make-json-constructor-builtin "json_build_array" '(:variadic-any) :json)
+               (make-json-constructor-builtin "json_build_object" nil :json)
+               (make-json-constructor-builtin "json_build_object" '(:variadic-any) :json)
+               (make-json-constructor-builtin "jsonb_build_array" nil :jsonb)
+               (make-json-constructor-builtin "jsonb_build_array" '(:variadic-any) :jsonb)
+               (make-json-constructor-builtin "jsonb_build_object" nil :jsonb)
+               (make-json-constructor-builtin "jsonb_build_object" '(:variadic-any) :jsonb)
+               (make-json-conversion-builtin "to_json" '(:anyelement) :json 'sql-typed-to-json)
+               (make-json-conversion-builtin "to_jsonb" '(:anyelement) :jsonb 'sql-typed-to-jsonb)
+               (make-json-conversion-builtin "row_to_json" '(:record) :json 'sql-typed-to-json)
+               (make-json-conversion-builtin "row_to_json" '(:record :bool) :json 'sql-typed-to-json)
+               (make-json-conversion-builtin "array_to_json" '(:anyarray) :json 'sql-typed-to-json)
+               (make-json-conversion-builtin "array_to_json" '(:anyarray :bool) :json 'sql-typed-to-json)
+               ("json_typeof" '(:json) :text 'sql-json-source-kind)
+               ("jsonb_set" '(:jsonb :text-array :jsonb :bool) :jsonb 'sql-jsonb-set-call :implicit-arguments-p t)
+               ("jsonb_insert" '(:jsonb :text-array :jsonb :bool) :jsonb 'sql-jsonb-insert-call :implicit-arguments-p t)
+               ("jsonb_typeof" '(:jsonb) :text 'sql-jsonb-kind)
+               ("json_array_length" '(:json) :int4 'sql-json-source-array-length)
+               ("jsonb_array_length" '(:jsonb) :int4 'sql-jsonb-array-length)
+               ("text" '(:inet) :text (lambda (value) (sql-cast-value value :inet :text -1)) :implicit-arguments-p t)
+               ("bool" '(:int4) :bool (lambda (value) (sql-cast-value value :int4 :bool -1)))
+               ("bool" '(:jsonb) :bool (lambda (value) (sql-cast-value value :jsonb :bool -1)))
+               ("int4" '(:bool) :int4 (lambda (value) (sql-cast-value value :bool :int4 -1)))
+               ("text" '(:bool) :text (lambda (value) (sql-cast-value value :bool :text -1)))
+               ("numeric" '(:jsonb) :numeric (lambda (value) (sql-cast-value value :jsonb :numeric -1)))
+               ("int2" '(:jsonb) :int2 (lambda (value) (sql-cast-value value :jsonb :int2 -1)))
+               ("int4" '(:jsonb) :int4 (lambda (value) (sql-cast-value value :jsonb :int4 -1)))
+               ("int8" '(:jsonb) :int8 (lambda (value) (sql-cast-value value :jsonb :int8 -1)))
+               ("float4" '(:jsonb) :float4 (lambda (value) (sql-cast-value value :jsonb :float4 -1)))
+               ("float8" '(:jsonb) :float8 (lambda (value) (sql-cast-value value :jsonb :float8 -1)))
+               ("host" '(:inet) :text (lambda (value)
+                                        (authentication-peer-text (sql-inet-parts value))) :implicit-arguments-p t)
+               ("inet_in" '(:cstring) :inet 'pg.sql-runtime::sql-inet-input :implicit-arguments-p t)
+               ("inet_out" '(:inet) :cstring (lambda (value) (value->text value :inet)) :implicit-arguments-p t)
+               ("inet_send" '(:inet) :bytea 'sql-inet-send :implicit-arguments-p t)
+               ("abbrev" '(:inet) :text (lambda (value) (value->text value :inet)) :implicit-arguments-p t)
+               ("set_masklen" '(:inet :int4) :inet 'sql-inet-set-masklen :implicit-arguments-p t)
+               ("inet_same_family" '(:inet :inet) :bool (lambda (left right)
+                                                          (= (length (sql-inet-parts left))
+                                                             (length (sql-inet-parts right)))) :implicit-arguments-p t)
+               ("network_larger" '(:inet :inet) :inet (lambda (left right)
+                                                        (if (plusp (compare-sql-inet left right))
+                                                            left right)) :implicit-arguments-p t)
+               ("network_smaller" '(:inet :inet) :inet (lambda (left right)
+                                                         (if (minusp (compare-sql-inet left right))
+                                                             left right)) :implicit-arguments-p t)
+               ("hashinet" '(:inet) :int4 (lambda (value)
+                                            (postgres-hash-octets (sql-inet-hash-bytes value))) :implicit-arguments-p t)
+               ("hashinetextended" '(:inet :int8) :int8 (lambda (value seed)
+                                                          (postgres-hash-octets-extended
+                                                           (sql-inet-hash-bytes value) seed)) :implicit-arguments-p t)
+               ("netmask" '(:inet) :inet (lambda (value) (sql-inet-mask value :netmask)) :implicit-arguments-p t)
+               ("hostmask" '(:inet) :inet (lambda (value) (sql-inet-mask value :hostmask)) :implicit-arguments-p t)
+               ("broadcast" '(:inet) :inet (lambda (value) (sql-inet-mask value :broadcast)) :implicit-arguments-p t)
+               ("masklen" '(:inet) :int4 (lambda (value) (nth-value 1 (sql-inet-parts value))) :implicit-arguments-p t)
+               ("family" '(:inet) :int4 (lambda (value)
+                                          (if (= (length (sql-inet-parts value)) 4) 4 6)) :implicit-arguments-p t)
+               ("get_byte" '(:bytea :int4) :int4 'sql-get-byte :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("set_byte" '(:bytea :int4 :int4) :bytea 'sql-set-byte :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("get_bit" '(:bytea :int8) :int4 'sql-bytea-get-bit :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("get_bit" '(:bit :int4) :int4 'sql-bit-get-bit :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("set_bit" '(:bytea :int8 :int4) :bytea 'sql-bytea-set-bit :implicit-arguments-p t :defer-decorated-coercion-p nil)
+               ("set_bit" '(:bit :int4 :int4) :bit 'sql-bit-set-bit :implicit-arguments-p t :defer-decorated-coercion-p nil)))
       (push builtin (gethash (scalar-builtin-name builtin) registry)))
     (dolist (builtin (append (integer-catalog-builtins) (overloaded-math-builtins)))
       (push builtin (gethash (scalar-builtin-name builtin) registry)))

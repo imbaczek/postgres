@@ -481,20 +481,25 @@ underflow signal SQLSTATE 22003, and invalid power arguments signal 2201F."
       (when (zerop result) (ereport "22003" "value out of range: underflow"))
       (if negative-odd (- result) result))))
 
+(defmacro with-float-log-domain ((value) &body body)
+  "Apply SQL float8 logarithm domain checks and mask float traps around BODY."
+  (let ((v (gensym "VALUE")))
+    `(let ((,v ,value))
+       (cond
+         ((sb-ext:float-nan-p ,v) ,v)
+         ((zerop ,v) (ereport "2201E" "cannot take logarithm of zero"))
+         ((minusp ,v) (ereport "2201E" "cannot take logarithm of a negative number"))
+         (t (sb-int:with-float-traps-masked (:inexact :underflow :overflow)
+              ,@body))))))
+
 (defun sql-float-ln (value)
   "Evaluate the float8 natural logarithm with SQL domain errors."
-  (when (sb-ext:float-nan-p value) (return-from sql-float-ln value))
-  (when (zerop value) (ereport "2201E" "cannot take logarithm of zero"))
-  (when (minusp value) (ereport "2201E" "cannot take logarithm of a negative number"))
-  (sb-int:with-float-traps-masked (:inexact :underflow :overflow)
+  (with-float-log-domain (value)
     (log value)))
 
 (defun sql-float-log10 (value)
   "Evaluate the float8 base-ten logarithm with SQL domain errors."
-  (when (sb-ext:float-nan-p value) (return-from sql-float-log10 value))
-  (when (zerop value) (ereport "2201E" "cannot take logarithm of zero"))
-  (when (minusp value) (ereport "2201E" "cannot take logarithm of a negative number"))
-  (sb-int:with-float-traps-masked (:inexact :underflow :overflow)
+  (with-float-log-domain (value)
     (sb-kernel:%log10 value)))
 
 (defun sql-float-basic-function (name value)

@@ -47,6 +47,15 @@ Only use for operations that cannot edit shared descriptors."
        (sb-thread:barrier (:write)))
      ,@body))
 
+(defmacro with-write-lock-if-needed (&body body)
+  "Execute BODY holding *WRITE-LOCK*, acquiring it only if not already held."
+  (let ((thunk (gensym "THUNK")))
+    `(flet ((,thunk () ,@body))
+       (declare (dynamic-extent #',thunk))
+       (if (sb-thread:holding-mutex-p *write-lock*)
+           (,thunk)
+           (with-write-lock (,thunk))))))
+
 (defmacro with-catalog-lock (&body body)
   `(sb-thread:with-mutex (*catalog-lock*) ,@body))
 

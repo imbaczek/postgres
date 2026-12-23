@@ -38,6 +38,11 @@ workers; RECEIVER-STOPPED-P stops receipt alone."
 
 (defvar *physical-follow-command-lock* (sb-thread:make-mutex :name "native physical follow commands"))
 
+(defmacro with-physical-follow-lock (&body body)
+  "Execute BODY holding *PHYSICAL-FOLLOW-LOCK*."
+  `(sb-thread:with-mutex (*physical-follow-lock*)
+     ,@body))
+
 (defvar *physical-follow-generation-lock*
   (sb-thread:make-mutex :name "native physical follow generation"))
 
@@ -177,7 +182,7 @@ joins outside this fence; use it for native publication and source rotation."
   "Publish C's connecting state with stale sender details cleared."
   (with-physical-follow-generation-operation
     (let ((now (postgres-current-timestamp)))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (physical-follow-require-runtime-generation runtime)
         (setf *physical-follow-statistics*
               (list :runtime runtime :pid (sb-thread:thread-os-tid sb-thread:*current-thread*)
@@ -191,7 +196,7 @@ joins outside this fence; use it for native publication and source rotation."
 (defun physical-follow-monitor-connected (runtime)
   "Publish sender details only after native streaming is established."
   (with-physical-follow-generation-operation
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (physical-follow-require-runtime-generation runtime)
       (when (eq runtime (getf *physical-follow-statistics* :runtime))
         (let* ((client (physical-follow-runtime-client runtime))
@@ -210,7 +215,7 @@ joins outside this fence; use it for native publication and source rotation."
   "Match ProcessWalSndrMessage without using source end as local progress."
   (with-physical-follow-generation-operation
     (let ((now (postgres-current-timestamp)))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (physical-follow-require-runtime-generation runtime)
         (when (eq runtime (getf *physical-follow-statistics* :runtime))
           (when (< (getf *physical-follow-statistics* :latest-end-lsn) end)
@@ -223,7 +228,7 @@ joins outside this fence; use it for native publication and source rotation."
 (defun physical-follow-monitor-stop (runtime)
   (call-with-physical-follow-generation-fence
    (lambda ()
-     (sb-thread:with-mutex (*physical-follow-lock*)
+     (with-physical-follow-lock
        (setf (physical-follow-runtime-connected-p runtime) nil)
        (when (eq runtime (getf *physical-follow-statistics* :runtime))
          (setf *physical-follow-statistics* nil))))))
@@ -234,7 +239,7 @@ joins outside this fence; use it for native publication and source rotation."
     (when store
       ;; Do not wait for a store mutex while holding the lifecycle lock.
       (sb-thread:with-mutex ((physical-store-mutex store))
-        (sb-thread:with-mutex (*physical-follow-lock*)
+        (with-physical-follow-lock
           (let* ((runtime *physical-follow-runtime*)
                  (statistics *physical-follow-statistics*))
             (when (and runtime (eq runtime (getf statistics :runtime)))
@@ -1435,7 +1440,7 @@ The public slot is a separate persistent source slot, not the proof pin."
 A superseded generation still flushes its own accepted writes; a non-owner does
 nothing. A storage failure closes recovery instead of reporting a clean exit."
   (with-physical-follow-generation-operation
-    (unless (sb-thread:with-mutex (*physical-follow-lock*)
+    (unless (with-physical-follow-lock
               (eq runtime *physical-follow-runtime*))
       (return-from physical-follow-flush-on-exit :superseded))
     (when *physical-recovery-failed-p*
@@ -1472,7 +1477,7 @@ nothing. A storage failure closes recovery instead of reporting a clean exit."
     (error 'physical-follow-receiver-stopped))
   (call-with-physical-follow-generation-fence
    (lambda ()
-     (sb-thread:with-mutex (*physical-follow-lock*)
+     (with-physical-follow-lock
        (physical-follow-require-runtime-generation runtime)
        (unless (eq runtime *physical-follow-runtime*)
          (setf (physical-follow-runtime-stopped-p runtime) t)
@@ -1521,7 +1526,7 @@ is not authentication or proof of source identity."
       (unwind-protect
            (physical-follow-flush-on-exit runtime)
         (physical-follow-monitor-stop runtime)
-        (sb-thread:with-mutex (*physical-follow-lock*)
+        (with-physical-follow-lock
           (when (eq client (physical-follow-runtime-client runtime))
             (setf (physical-follow-runtime-client runtime) nil)))
         (physical-client-close client)))))
@@ -1714,7 +1719,7 @@ Receipt ends there; replay remains free to reach its own policy fence."
 (defun physical-follow-publish-transition (runtime transition)
   "Publish a transition only for the current runtime and generation."
   (with-physical-follow-generation-operation
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (when (and (physical-follow-generation-current-p (physical-follow-runtime-generation runtime))
                  (eq runtime *physical-follow-runtime*)
                  (not (physical-follow-receiver-stopped-p runtime)))
@@ -2263,7 +2268,7 @@ fence and admission. A failed join or exit flush signals an error."
                (physical-follow-check-receiver-stop-admission)
                (let ((client (call-with-physical-follow-generation-fence
                               (lambda ()
-                                (sb-thread:with-mutex (*physical-follow-lock*)
+                                (with-physical-follow-lock
                                   (setf (physical-follow-runtime-receiver-stopped-p runtime) t
                                         (physical-follow-runtime-transition runtime) nil)
                                   (physical-follow-runtime-client runtime))))))
@@ -2298,7 +2303,7 @@ replay and restartpoint work can need that lock."
         (physical-follow-check-receiver-stop-admission))
       (call-with-physical-follow-generation-fence
        (lambda ()
-         (sb-thread:with-mutex (*physical-follow-lock*)
+         (with-physical-follow-lock
            (setf (physical-follow-runtime-stopped-p runtime) t))))
       (physical-follow-quiesce-receiver)
       (let ((thread (physical-follow-runtime-replay-thread runtime)))
@@ -2308,7 +2313,7 @@ replay and restartpoint work can need that lock."
             (error "native physical replay worker has not stopped"))))
       (call-with-physical-follow-generation-fence
        (lambda ()
-         (sb-thread:with-mutex (*physical-follow-lock*)
+         (with-physical-follow-lock
            (setf *physical-follow-runtime* nil))))))
   :stopped)
 

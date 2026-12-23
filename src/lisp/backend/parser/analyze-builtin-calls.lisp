@@ -1477,17 +1477,14 @@ so a nested argument error keeps its own diagnostics."
 
 Unknown literals name any relation, like regclassin.  Check the sequence kind
 only when a non-NULL call executes; explicit text arguments arrive here then."
-  (flet ((check-relation ()
-           (let ((sequence (lookup-sequence name))
-                 (relation (or (lookup-table name) (lookup-index name))))
-             (unless (or sequence relation)
-               (ereport "42P01" "relation \"~a\" does not exist" name))
-             (when (and require-sequence-p (not sequence))
-               (ereport "42809" "\"~a\" is not a sequence" name))
-             (values name sequence relation))))
-    (if (sb-thread:holding-mutex-p *write-lock*)
-        (check-relation)
-        (with-write-lock (check-relation)))))
+  (with-write-lock-if-needed
+    (let ((sequence (lookup-sequence name))
+          (relation (or (lookup-table name) (lookup-index name))))
+      (unless (or sequence relation)
+        (ereport "42P01" "relation \"~a\" does not exist" name))
+      (when (and require-sequence-p (not sequence))
+        (ereport "42809" "\"~a\" is not a sequence" name))
+      (values name sequence relation))))
 
 (defun sql-array-argument-element-type (type)
   "Return the element type of arrays and the catalog's array-shaped vector types."

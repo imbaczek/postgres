@@ -113,21 +113,18 @@
 (defun logical-standard-retire-attempt (options)
   ;; A durable creating/copying intent plus an unguessable name is our ownership
   ;; evidence. PostgreSQL has no slot-owner tag against deliberate replacement.
-  (let ((source (logical-startup-source-client options))
-        (replication nil))
-    (unwind-protect
-         (let ((row (logical-standard-remote-slot source options)))
-           (when row
-             (unless (and (equal "pgoutput" (aref row 0)) (equal "logical" (aref row 1))
-                          (equal "t" (aref row 2)) (equal "f" (aref row 3))
-                          (equal "f" (aref row 4)) (equal "f" (aref row 8))
-                          (equal "f" (aref row 9)))
-               (error "recorded standard attempt slot is active or incompatible"))
-             (setf replication (logical-startup-replication-client options))
-             (pg-client-query replication
-                              (format nil "DROP_REPLICATION_SLOT ~a" (logical-subscription-options-actual-slot options)))))
-      (when replication (pg-client-close replication))
-      (pg-client-close source))))
+  (with-pg-clients ((source (logical-startup-source-client options))
+                    (replication))
+    (let ((row (logical-standard-remote-slot source options)))
+      (when row
+        (unless (and (equal "pgoutput" (aref row 0)) (equal "logical" (aref row 1))
+                     (equal "t" (aref row 2)) (equal "f" (aref row 3))
+                     (equal "f" (aref row 4)) (equal "f" (aref row 8))
+                     (equal "f" (aref row 9)))
+          (error "recorded standard attempt slot is active or incompatible"))
+        (setf replication (logical-startup-replication-client options))
+        (pg-client-query replication
+                         (format nil "DROP_REPLICATION_SLOT ~a" (logical-subscription-options-actual-slot options)))))))
 
 (defun logical-standard-legacy-progress-p (target slot)
   (handler-case (not (null (logical-read-progress target slot)))
@@ -135,52 +132,46 @@
       (if (string= "42P01" (pg-client-error-sqlstate condition)) nil (error condition)))))
 
 (defun logical-standard-subscription-run (options)
-  (let ((target (logical-startup-target-client options)))
-    (unwind-protect
-         (progn
-           (pg-client-query target
-                            (format nil "SELECT pg_lisp_acquire_subscription(~a)"
-                                    (logical-sql-literal (logical-subscription-options-slot-name options))))
-           (logical-standard-ensure-state-table target)
-           (let ((state (logical-standard-read-state target options)))
-             (when (and (null state)
-                        (logical-standard-legacy-progress-p
-                         target (logical-subscription-options-slot-name options)))
-               (error "legacy subscription progress exists; standard mode cannot reset it"))
-             (logical-standard-validate-state options state nil)
-             (setf (logical-subscription-options-source-identity options)
-                   (logical-standard-source-identity options))
-             (logical-standard-validate-state options state)
-             (when state
-               (setf (logical-subscription-options-actual-slot options) (getf state :actual-slot)))
-             (cond ((null state) (logical-standard-create-copy-state options target))
-                   ((member (getf state :state) '("creating" "copying") :test #'equal)
-                    (logical-standard-resume-copy options target state))
-                   ((equal "ready" (getf state :state)) nil)
-                   (t (error "unknown standard subscription state")))
-             (let ((ready (logical-standard-read-state target options)))
-               (unless (and (equal "ready" (getf ready :state)) (getf ready :lsn))
-                 (error "standard initial copy did not reach READY"))
-               (setf (logical-subscription-options-actual-slot options) (getf ready :actual-slot))
-               (logical-run-stream options target (parse-replication-lsn (getf ready :lsn))))))
-      (pg-client-close target))))
+  (with-pg-client (target (logical-startup-target-client options))
+    (pg-client-query target
+                     (format nil "SELECT pg_lisp_acquire_subscription(~a)"
+                             (logical-sql-literal (logical-subscription-options-slot-name options))))
+    (logical-standard-ensure-state-table target)
+    (let ((state (logical-standard-read-state target options)))
+      (when (and (null state)
+                 (logical-standard-legacy-progress-p
+                  target (logical-subscription-options-slot-name options)))
+        (error "legacy subscription progress exists; standard mode cannot reset it"))
+      (logical-standard-validate-state options state nil)
+      (setf (logical-subscription-options-source-identity options)
+            (logical-standard-source-identity options))
+      (logical-standard-validate-state options state)
+      (when state
+        (setf (logical-subscription-options-actual-slot options) (getf state :actual-slot)))
+      (cond ((null state) (logical-standard-create-copy-state options target))
+            ((member (getf state :state) '("creating" "copying") :test #'equal)
+             (logical-standard-resume-copy options target state))
+            ((equal "ready" (getf state :state)) nil)
+            (t (error "unknown standard subscription state")))
+      (let ((ready (logical-standard-read-state target options)))
+        (unless (and (equal "ready" (getf ready :state)) (getf ready :lsn))
+          (error "standard initial copy did not reach READY"))
+        (setf (logical-subscription-options-actual-slot options) (getf ready :actual-slot))
+        (logical-run-stream options target (parse-replication-lsn (getf ready :lsn)))))))
 
 (defun logical-standard-source-identity (options)
   "Bind standard progress to the publisher cluster, database OID, and publication."
-  (let ((replication (logical-startup-replication-client options))
-        (source nil))
-    (unwind-protect
-         (let ((identity (first (pg-client-query replication "IDENTIFY_SYSTEM"))))
-           (unless (and identity (= (length identity) 4) (aref identity 0))
-             (error "invalid IDENTIFY_SYSTEM result"))
-           (setf source (logical-startup-source-client options))
-           (let ((database (first (pg-client-query source
-                                                   "SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()"))))
-             (unless database (error "source database has no durable OID"))
-             (format nil "standard|~a|~a|~a" (aref identity 0) (aref database 0)
-                     (logical-subscription-options-publication options))))
-      (when source (pg-client-close source))
-      (pg-client-close replication))))
+  (with-pg-clients ((replication (logical-startup-replication-client options))
+                    (source))
+    (let ((identity (first (pg-client-query replication "IDENTIFY_SYSTEM"))))
+      (unless (and identity (= (length identity) 4) (aref identity 0))
+        (error "invalid IDENTIFY_SYSTEM result"))
+      (setf source (logical-startup-source-client options))
+      (let ((database (first (pg-client-query source
+                                              "SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()"))))
+        (unless database (error "source database has no durable OID"))
+        (format nil "standard|~a|~a|~a" (aref identity 0) (aref database 0)
+                (logical-subscription-options-publication options))))))
 
 (defun logical-standard-key-attnums (text count)
   "Use only indnkeyatts entries; indkey's trailing INCLUDE attributes are not keys."
@@ -279,14 +270,11 @@
 (defun logical-standard-validate-resume-slot (options marker)
   ;; logical.c starts at max(requested, confirmed_flush). Never let a replaced
   ;; or advanced source slot move past target durability.
-  (let ((source (logical-startup-source-client options)))
-    (unwind-protect
-         (progn
-           (logical-standard-validate-publication source options)
-           (unless (logical-standard-resume-slot-safe-p
-                    (logical-standard-remote-slot source options) marker)
-             (error "standard source slot cannot safely resume the durable target marker")))
-      (pg-client-close source))))
+  (with-pg-client (source (logical-startup-source-client options))
+    (logical-standard-validate-publication source options)
+    (unless (logical-standard-resume-slot-safe-p
+             (logical-standard-remote-slot source options) marker)
+      (error "standard source slot cannot safely resume the durable target marker"))))
 
 (defun logical-standard-start-command (options marker)
   (format nil "START_REPLICATION SLOT ~a LOGICAL ~a (proto_version '1', publication_names ~a, binary 'false', streaming 'off', messages 'false', origin 'any')"

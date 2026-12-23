@@ -224,53 +224,43 @@ Discard the cursor after a read error; the stream may have advanced."
 
 (declaim (notinline logical-fragment-batch-validate-only))
 
-(defmacro define-logical-type-codes (&rest entries)
-  "Generate inverse codecs from one declaration of persistent schema type codes."
-  (let ((types (mapcar #'first entries))
+(defmacro define-logical-code-map (to-code-name from-code-name label
+                                   invalid-item-format invalid-code-format
+                                   &rest entries)
+  "Generate inverse octet codecs from one declaration of unique keyword/code pairs."
+  (let ((names (mapcar #'first entries))
         (codes (mapcar #'second entries)))
-    (unless (and (every #'keywordp types)
+    (unless (and (every #'keywordp names)
                  (every (lambda (code) (typep code '(integer 1 255))) codes)
-                 (= (length entries) (length (remove-duplicates types)) (length (remove-duplicates codes))))
-      (error "logical column type codes must have unique names and nonzero octets")))
+                 (= (length entries) (length (remove-duplicates names)) (length (remove-duplicates codes))))
+      (error "~a codes must have unique names and nonzero octets" label)))
   `(progn
-     (defun logical-type-code (type)
-       (case type
+     (defun ,to-code-name (item)
+       (case item
          ,@entries
-         (otherwise (error "logical replication does not support type ~a" type))))
-     (defun logical-type-from-code (code)
+         (otherwise (error ,invalid-item-format item))))
+     (defun ,from-code-name (code)
        (case code
-         ,@(loop for (type code) in entries collect `(,code ,type))
-         (otherwise (error "invalid logical column type code ~a" code))))))
+         ,@(loop for (name code) in entries collect `(,code ,name))
+         (otherwise (error ,invalid-code-format code))))))
 
-(define-logical-type-codes
-    (:int4 1) (:int8 2) (:varchar 3) (:numeric 4) (:int2 5)
+(define-logical-code-map logical-type-code logical-type-from-code
+  "logical column type"
+  "logical replication does not support type ~a"
+  "invalid logical column type code ~a"
+  (:int4 1) (:int8 2) (:varchar 3) (:numeric 4) (:int2 5)
   (:float4 6) (:float8 7) (:date 8) (:time 9) (:timestamp 10)
   (:timestamptz 11) (:interval 12) (:timetz 13) (:text 14) (:bytea 15)
   (:json 16) (:jsonb 17) (:bytea-array 18) (:json-array 19) (:jsonb-array 20)
   (:bool 21) (:uuid 22) (:bool-array 23) (:int2-array 24) (:int4-array 25)
   (:int8-array 26) (:text-array 27) (:varchar-array 28) (:uuid-array 29))
 
-(defun logical-kind-code (kind)
-  (case kind
-    (:insert 1)
-    (:update 2)
-    (:delete 3)
-    (:truncate 4)
-    (:ddl 5)
-    (:sequence-state 6)
-    (:transaction-ddl 7)
-    (otherwise (error "invalid logical row change kind ~a" kind))))
-
-(defun logical-kind-from-code (code)
-  (case code
-    (1 :insert)
-    (2 :update)
-    (3 :delete)
-    (4 :truncate)
-    (5 :ddl)
-    (6 :sequence-state)
-    (7 :transaction-ddl)
-    (otherwise (error "invalid logical row change code ~a" code))))
+(define-logical-code-map logical-kind-code logical-kind-from-code
+  "logical row change"
+  "invalid logical row change kind ~a"
+  "invalid logical row change code ~a"
+  (:insert 1) (:update 2) (:delete 3) (:truncate 4)
+  (:ddl 5) (:sequence-state 6) (:transaction-ddl 7))
 
 (defun logical-write-u8 (buffer value)
   (unless (and (integerp value) (<= 0 value #xFF))
@@ -279,23 +269,19 @@ Discard the cursor after a read error; the stream may have advanced."
       (funcall buffer value)
       (vector-push-extend value buffer)))
 
-(defun logical-write-u16 (buffer value)
-  (unless (and (integerp value) (<= 0 value #xFFFF))
-    (error "logical WAL 16-bit value is out of range: ~a" value))
-  (dotimes (shift 2)
-    (logical-write-u8 buffer (logand (ash value (* -8 shift)) #xFF))))
+(defmacro define-logical-int-writer (name bytes)
+  (let* ((bits (* bytes 8))
+         (max-value (1- (ash 1 bits)))
+         (error-message (format nil "logical WAL ~d-bit value is out of range: ~~a" bits)))
+    `(defun ,name (buffer value)
+       (unless (and (integerp value) (<= 0 value ,max-value))
+         (error ,error-message value))
+       (dotimes (shift ,bytes)
+         (logical-write-u8 buffer (logand (ash value (* -8 shift)) #xFF))))))
 
-(defun logical-write-u32 (buffer value)
-  (unless (and (integerp value) (<= 0 value #xFFFFFFFF))
-    (error "logical WAL 32-bit value is out of range: ~a" value))
-  (dotimes (shift 4)
-    (logical-write-u8 buffer (logand (ash value (* -8 shift)) #xFF))))
-
-(defun logical-write-u64 (buffer value)
-  (unless (and (integerp value) (<= 0 value #xFFFFFFFFFFFFFFFF))
-    (error "logical WAL 64-bit value is out of range: ~a" value))
-  (dotimes (shift 8)
-    (logical-write-u8 buffer (logand (ash value (* -8 shift)) #xFF))))
+(define-logical-int-writer logical-write-u16 2)
+(define-logical-int-writer logical-write-u32 4)
+(define-logical-int-writer logical-write-u64 8)
 
 (defun logical-write-octets (buffer octets)
   (if (functionp buffer)
@@ -678,26 +664,17 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
     (incf (logical-cursor-offset cursor))
     byte))
 
-(defun logical-read-u16 (cursor)
-  (logical-cursor-require cursor 2)
-  (if (logical-cursor-stream cursor)
-      (loop for shift below 2 sum (ash (logical-read-u8 cursor) (* 8 shift)))
-      (prog1 (wal-u16 (logical-cursor-bytes cursor) (logical-cursor-offset cursor))
-        (incf (logical-cursor-offset cursor) 2))))
+(defmacro define-logical-int-reader (name bytes vector-reader)
+  `(defun ,name (cursor)
+     (logical-cursor-require cursor ,bytes)
+     (if (logical-cursor-stream cursor)
+         (loop for shift below ,bytes sum (ash (logical-read-u8 cursor) (* 8 shift)))
+         (prog1 (,vector-reader (logical-cursor-bytes cursor) (logical-cursor-offset cursor))
+           (incf (logical-cursor-offset cursor) ,bytes)))))
 
-(defun logical-read-u32 (cursor)
-  (logical-cursor-require cursor 4)
-  (if (logical-cursor-stream cursor)
-      (loop for shift below 4 sum (ash (logical-read-u8 cursor) (* 8 shift)))
-      (prog1 (wal-u32 (logical-cursor-bytes cursor) (logical-cursor-offset cursor))
-        (incf (logical-cursor-offset cursor) 4))))
-
-(defun logical-read-u64 (cursor)
-  (logical-cursor-require cursor 8)
-  (if (logical-cursor-stream cursor)
-      (loop for shift below 8 sum (ash (logical-read-u8 cursor) (* 8 shift)))
-      (prog1 (wal-u64 (logical-cursor-bytes cursor) (logical-cursor-offset cursor))
-        (incf (logical-cursor-offset cursor) 8))))
+(define-logical-int-reader logical-read-u16 2 wal-u16)
+(define-logical-int-reader logical-read-u32 4 wal-u32)
+(define-logical-int-reader logical-read-u64 8 wal-u64)
 
 (defun logical-read-octets (cursor count)
   (logical-cursor-require cursor count)
