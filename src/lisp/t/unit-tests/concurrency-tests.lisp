@@ -835,54 +835,69 @@
          (original-query-string (symbol-function 'query-string))
          (original-exec-simple-query (symbol-function 'exec-simple-query))
          (original-send-ready (symbol-function 'send-ready-for-query)))
-    (unwind-protect
-         (progn
-           (set-backend-state backend :in-progress)
-           (setf (symbol-function 'query-string)
-                 (lambda (message)
-                   (declare (ignore message))
-                   query)
-                 (symbol-function 'exec-simple-query)
-                 (lambda (stream query &rest options)
-                   (declare (ignore stream query))
-                   (push (list :exec options *live-operation-current-lane*) events)
-                   (if (getf options :prepare-only-p)
-                       (values statements t)
-                       (values :ok t)))
-                 (symbol-function 'send-ready-for-query)
-                 (lambda (stream status)
-                   (declare (ignore stream status))
-                   (push (list :ready *live-operation-current-lane*) events)))
-           (let ((*backend* backend)
-                 (*live-operation-admission-open* nil)
-                 (*live-operation-drain-open* t)
-                 (*live-operation-drain-backends* (list backend))
-                 (*live-operation-count* 0)
-                 (*live-operation-backend-counts* (make-hash-table :test #'eq)))
-             (test-dispatch-query-frame nil query))
-           (check (equal (nreverse events)
-                         '((:exec (:prepare-only-p t :start-execution-p nil
-                                   :finish-execution-p nil) :drain)
-                           (:exec (:statements ((:type :commit))
-                                   :start-execution-p nil
-                                   :finish-execution-p nil) :drain)
-                           (:ready :drain)))
-                  "a standalone transaction end executes in drain admission")
-           (setf events '()
-                 query "COMMIT; CHECKPOINT"
-                 statements '((:type :commit) (:type :checkpoint)))
-           (set-backend-state backend :idle)
-           (let ((*backend* backend))
-             (test-dispatch-query-frame nil query))
-           (check (equal (nreverse events)
-                         '((:exec (:start-execution-p nil
-                                   :finish-execution-p nil) :normal)
-                           (:ready :normal)))
-                  "an idle COMMIT cannot admit unrelated SQL to the drain lane"))
-      (setf (symbol-function 'query-string) original-query-string
-            (symbol-function 'exec-simple-query) original-exec-simple-query
-            (symbol-function 'send-ready-for-query) original-send-ready)
-      (set-backend-state backend old-state))))
+    (flet ((canonical-event (event)
+             (if (eq (first event) :exec)
+                 (let ((options (second event)))
+                   (list :exec
+                         (loop for (key value) on options by #'cddr
+                               collect (cons key value) into pairs
+                               finally (return (sort pairs #'string<
+                                                     :key (lambda (pair)
+                                                            (symbol-name (car pair))))))
+                         (third event)))
+                 event)))
+      (unwind-protect
+           (progn
+             (set-backend-state backend :in-progress)
+             (setf (symbol-function 'query-string)
+                   (lambda (message)
+                     (declare (ignore message))
+                     query)
+                   (symbol-function 'exec-simple-query)
+                   (lambda (stream query &rest options)
+                     (declare (ignore stream query))
+                     (push (list :exec options *live-operation-current-lane*) events)
+                     (if (getf options :prepare-only-p)
+                         (values statements t)
+                         (values :ok t)))
+                   (symbol-function 'send-ready-for-query)
+                   (lambda (stream status)
+                     (declare (ignore stream status))
+                     (push (list :ready *live-operation-current-lane*) events)))
+             (let ((*backend* backend)
+                   (*live-operation-admission-open* nil)
+                   (*live-operation-drain-open* t)
+                   (*live-operation-drain-backends* (list backend))
+                   (*live-operation-count* 0)
+                   (*live-operation-backend-counts* (make-hash-table :test #'eq)))
+               (test-dispatch-query-frame nil query))
+             ;; Compare keyword arguments independent of call-site order;
+             ;; SBCL's specialized-XEP can reconstruct &rest plists in lambda-list order.
+             (check (equal (mapcar #'canonical-event (nreverse events))
+                           (mapcar #'canonical-event
+                                   '((:exec (:prepare-only-p t :start-execution-p nil
+                                             :finish-execution-p nil) :drain)
+                                     (:exec (:statements ((:type :commit))
+                                             :start-execution-p nil
+                                             :finish-execution-p nil) :drain)
+                                     (:ready :drain))))
+                    "a standalone transaction end executes in drain admission")
+             (setf events '()
+                   query "COMMIT; CHECKPOINT"
+                   statements '((:type :commit) (:type :checkpoint)))
+             (set-backend-state backend :idle)
+             (let ((*backend* backend))
+               (test-dispatch-query-frame nil query))
+             (check (equal (mapcar #'canonical-event (nreverse events))
+                           (mapcar #'canonical-event
+                                   '((:exec (:start-execution-p nil
+                                             :finish-execution-p nil) :normal)
+                                     (:ready :normal))))
+                    "an idle COMMIT cannot admit unrelated SQL to the drain lane"))
+        (setf (symbol-function 'query-string) original-query-string
+              (symbol-function 'exec-simple-query) original-exec-simple-query
+              (symbol-function 'send-ready-for-query) original-send-ready)
+        (set-backend-state backend old-state)))))
 
 (defun test-cancel-query-waiting-for-live-operation-admission ()
   (let* ((backend (make-backend))
