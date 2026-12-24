@@ -1593,8 +1593,12 @@ def verify_spill_lz4_standby_promotion(fixture):
                 target.control(f'(physical-follow-start "127.0.0.1" {source.port} "spill_lz4_promotion")')
                 writer.query("DELETE FROM vacuum_probe WHERE id % 2 = 0")
                 writer.query("CHECKPOINT")
-                # Exercise receipts even when VACUUM publishes at the dirty-page watermark.
-                source.control("(setf pg::*wal-dirty-resident-limit-pages* 1024)")
+                # Exercise receipts even when VACUUM publishes at the dirty-page watermark
+                # (capped below one 512-page maintenance record, under the 4 MiB default).
+                source.control(
+                    "(setf pg::*wal-dirty-resident-limit-pages* 1024"
+                    " pg::*logical-capture-memory-bytes* (* 2 1024 1024))"
+                )
                 writer.query("VACUUM (FREEZE) vacuum_probe")
                 result = source.control("""(let ((compressed 0))
                   (wal-scan (lambda (record)
