@@ -2994,3 +2994,192 @@
   (rove:ok (equal "always" (startup-normalize-setting "archive_mode" "always")))
   (rove:ok (equal "replica" (startup-setting-text "wal_level" "replica")))
   (rove:ok (equal "on" (startup-setting-text "archive_mode" "on"))))
+
+(rove:deftest builtins-and-eval-expression-coverage
+    ;; Encoding name/ID mapping.
+    (rove:ok (= 6 (sql-encoding-id "UTF8")))
+  (rove:ok (= 6 (sql-encoding-id "utf-8")))
+  (rove:ok (= 6 (sql-encoding-id "UNICODE")))
+  (rove:ok (= 8 (sql-encoding-id "LATIN1")))
+  (rove:ok (= 19 (sql-encoding-id "win1258")))
+  (rove:ok (= -1 (sql-encoding-id "no-such-encoding")))
+  (rove:ok (equal "UTF8" (sql-database-encoding-name)))
+  (rove:ok (equal "UTF8" (sql-encoding-name 6)))
+  (rove:ok (equal "" (sql-encoding-name -1)))
+
+  ;; INET hash bytes, set_masklen, netmask, hostmask, broadcast.
+  (let ((v4 (make-sql-inet :address #(192 168 1 42) :prefix 24))
+        (v6 (make-sql-inet :address #(32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1) :prefix 64)))
+    (rove:ok (equalp #(2 24 192 168 1 42) (sql-inet-hash-bytes v4)))
+    (let ((b (sql-inet-hash-bytes v6)))
+      (rove:ok (= 18 (length b)))
+      (rove:ok (= 3 (aref b 0)))
+      (rove:ok (= 64 (aref b 1))))
+    (rove:ok (equalp (make-sql-inet :address #(192 168 1 42) :prefix 16)
+                     (sql-inet-set-masklen v4 16)))
+    (rove:ok (equalp (make-sql-inet :address #(192 168 1 42) :prefix 32)
+                     (sql-inet-set-masklen v4 -1)))
+    (rove:ok (signals-sqlstate-p "22023" (sql-inet-set-masklen v4 33)))
+    (rove:ok (equalp (make-sql-inet :address #(255 255 255 0) :prefix 32)
+                     (sql-inet-mask v4 :netmask)))
+    (rove:ok (equalp (make-sql-inet :address #(0 0 0 255) :prefix 32)
+                     (sql-inet-mask v4 :hostmask)))
+    (rove:ok (equalp (make-sql-inet :address #(192 168 1 255) :prefix 24)
+                     (sql-inet-mask v4 :broadcast))))
+
+  ;; OVERLAPS endpoint semantics including reversed endpoints and NULLs.
+  (rove:ok (eq t (sql-overlaps-linear 1 5 3 7)))
+  (rove:ok (eq t (sql-overlaps-linear 5 1 7 3)))
+  (rove:ok (eq nil (sql-overlaps-linear 1 3 3 5)))
+  (rove:ok (eq t (sql-overlaps-linear 2 2 1 3)))
+  (rove:ok (eq +null+ (sql-overlaps-linear +null+ +null+ 1 2)))
+  (rove:ok (eq +null+ (sql-overlaps-linear 1 +null+ 2 3)))
+  (rove:ok (eq +null+ (sql-overlaps-linear 1 +null+ 2 2)))
+  (rove:ok (eq +null+ (sql-overlaps-linear 1 2 3 +null+)))
+  (rove:ok (eq t (sql-overlaps-linear 1 5 3 +null+)))
+
+  ;; Window RANGE in-range helpers for timetz, interval, and timestamp.
+  (let ((tz1 (make-sql-timetz 3600000000 0))
+        (tz2 (make-sql-timetz 7200000000 0))
+        (tz9 (make-sql-timetz 18000000000 0))
+        (off (make-sql-interval 0 0 3600000000))
+        (neg (make-sql-interval 0 0 -1000)))
+    (rove:ok (eq t (sql-timetz-in-range tz1 tz2 off t nil)))
+    (rove:ok (eq t (sql-timetz-in-range tz2 tz1 off nil t)))
+    (rove:ok (eq nil (sql-timetz-in-range tz9 tz1 off nil t)))
+    (rove:ok (signals-sqlstate-p "22013" (sql-timetz-in-range tz1 tz2 neg nil t))))
+  (let ((iv1 (make-sql-interval 0 1 0))
+        (iv2 (make-sql-interval 0 2 0))
+        (iv4 (make-sql-interval 0 4 0))
+        (iv-off (make-sql-interval 0 1 0)))
+    (rove:ok (eq t (sql-interval-in-range iv1 iv2 iv-off t nil)))
+    (rove:ok (eq t (sql-interval-in-range iv1 iv2 iv-off nil t)))
+    (rove:ok (eq nil (sql-interval-in-range iv4 iv2 iv-off nil t))))
+  (let ((ts-off (make-sql-interval 0 0 1000))
+        (ts-neg (make-sql-interval 0 0 -1)))
+    (rove:ok (eq t (sql-timestamp-in-range 500 1000 ts-off t nil)))
+    (rove:ok (eq t (sql-timestamp-in-range 1500 1000 ts-off nil t)))
+    (rove:ok (eq nil (sql-timestamp-in-range 2500 1000 ts-off nil t)))
+    (rove:ok (signals-sqlstate-p "22013" (sql-timestamp-in-range 500 1000 ts-neg nil t))))
+
+  ;; sql-array-dims and sql-array-lower.
+  (let ((a2d (make-sql-array :element-type-id :int4 :elements #(1 2 3 4)
+                             :dimensions '(2 2) :lower-bounds '(3 5)))
+        (empty (make-sql-array :element-type-id :int4 :elements #()
+                               :dimensions nil :lower-bounds nil)))
+    (rove:ok (equal "[3:4][5:6]" (sql-array-dims a2d)))
+    (rove:ok (eq +null+ (sql-array-dims empty)))
+    (rove:ok (equal "[0:1]" (sql-array-dims #(10 20))))
+    (rove:ok (= 3 (sql-array-lower a2d 1)))
+    (rove:ok (= 5 (sql-array-lower a2d 2)))
+    (rove:ok (eq +null+ (sql-array-lower a2d 3)))
+    (rove:ok (= 0 (sql-array-lower #(10 20) 1)))
+    (rove:ok (eq +null+ (sql-array-lower #(10 20) 2))))
+
+  ;; sql-random-numeric and sql-random-integer with isolated PRNG state.
+  (let ((*sql-prng-state* nil))
+    (sql-setseed 0.25d0)
+    (rove:ok (equalp (make-sql-decimal 500 2)
+                     (sql-random-numeric (make-sql-decimal 500 2) (make-sql-decimal 500 2))))
+    (let ((r (sql-random-numeric (make-sql-decimal 10 1) (make-sql-decimal 20 1))))
+      (rove:ok (= 1 (sql-numeric-scale r)))
+      (rove:ok (<= 1 (sql-numeric-rational r) 2)))
+    (rove:ok (signals-sqlstate-p "22023"
+                                 (sql-random-numeric :numeric-nan (make-sql-decimal 1 0))))
+    (rove:ok (signals-sqlstate-p "22023"
+                                 (sql-random-numeric (make-sql-decimal 1 0) :numeric-positive-infinity)))
+    (rove:ok (signals-sqlstate-p "22023"
+                                 (sql-random-numeric (make-sql-decimal 5 0) (make-sql-decimal 1 0))))
+    (let ((ri (sql-random-integer 10 20)))
+      (rove:ok (<= 10 ri 20)))
+    (rove:ok (signals-sqlstate-p "22023" (sql-random-integer 20 10)))
+    (rove:ok (signals-sqlstate-p "22023" (sql-random-integer +int4-min+ 0 +int4-min+))))
+
+  ;; sql-byte-bit-operation for both bytea and bit strings (copy-on-write + bounds errors).
+  (let* ((orig (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(#x0f #x00)))
+         (updated-byte (sql-set-byte orig 1 #xab))
+         (updated-bit (sql-bytea-set-bit orig 8 1)))
+    (rove:ok (= #x0f (sql-get-byte orig 0)))
+    (rove:ok (= #x00 (sql-get-byte orig 1)))
+    (rove:ok (= #xab (sql-get-byte updated-byte 1)))
+    (rove:ok (= 1 (sql-bytea-get-bit updated-bit 8)))
+    (rove:ok (= 0 (sql-bytea-get-bit orig 8)))
+    (rove:ok (signals-sqlstate-p "2202E" (sql-get-byte orig 2)))
+    (rove:ok (signals-sqlstate-p "22023" (sql-bytea-set-bit orig 0 2))))
+  (let* ((bits "1010")
+         (flipped (sql-bit-set-bit bits 1 1)))
+    (rove:ok (= 1 (sql-bit-get-bit bits 0)))
+    (rove:ok (= 0 (sql-bit-get-bit bits 1)))
+    (rove:ok (equal "1110" flipped))
+    (rove:ok (equal "1010" bits))
+    (rove:ok (signals-sqlstate-p "2202E" (sql-bit-get-bit bits 4)))))
+
+(rove:deftest stored-routine-dml-deparser-coverage
+    (with-test-catalog (db :database "postgres" :oid 1)
+      (let* ((pk (make-pg-index :oid 50010 :name "items_pkey" :table-oid 50001 :relfilenode 50010
+                                :columns '(1) :unique-p t :primary-p t :constraint-p t :constraint-oid 50011
+                                :ready-p t :valid-p t :live-p t))
+             (table (make-pg-class
+                     :name "items" :oid 50001
+                     :indexes '(50010)
+                     :columns (vector (make-pg-column :name "id" :attnum 1 :type :int4 :typmod -1)
+                                      (make-pg-column :name "label" :attnum 2 :type :text :typmod -1)
+                                      (make-pg-column :name "qty" :attnum 3 :type :int4 :typmod -1))))
+             (src-table (make-pg-class
+                         :name "src_items" :oid 50002
+                         :columns (vector (make-pg-column :name "id" :attnum 1 :type :int4 :typmod -1)
+                                          (make-pg-column :name "label" :attnum 2 :type :text :typmod -1)
+                                          (make-pg-column :name "qty" :attnum 3 :type :int4 :typmod -1))))
+             (stmts (append
+                     (parse-statements "INSERT INTO public.items (id, label, qty) VALUES ($1, $2, $3) RETURNING id")
+                     (parse-statements "INSERT INTO public.items (id, label, qty) SELECT id, label, qty FROM public.src_items")
+                     (parse-statements "INSERT INTO public.items (id, label, qty) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET qty = items.qty + EXCLUDED.qty")
+                     (parse-statements "INSERT INTO public.items (id, label, qty) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING")
+                     (parse-statements "UPDATE public.items SET qty = qty + $3, label = $2 WHERE id = $1 RETURNING qty")
+                     (parse-statements "DELETE FROM public.items WHERE id = $1 RETURNING label")
+                     (parse-statements "MERGE INTO public.items AS t USING public.src_items AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET qty = s.qty WHEN NOT MATCHED THEN INSERT (id, label, qty) VALUES (s.id, s.label, s.qty)")))
+             (body (make-pg-sql-routine-body :syntax (list :atomic stmts)))
+             (routine (make-pg-routine :oid 60001 :schema "public" :name "f_items"
+                                       :argument-types '(:int4 :text :int4)
+                                       :argument-names '("p_id" "p_label" "p_qty")
+                                       :result-type :void :language :sql
+                                       :sql-body body)))
+        (setf (gethash "items" (database-tables db)) table
+              (gethash "items_pkey" (database-indexes db)) pk
+              (gethash "src_items" (database-tables db)) src-table)
+        (let ((rendered (render-stored-sql-routine-body routine)))
+          (rove:ok (and (stringp rendered) (search "BEGIN ATOMIC" rendered)))
+          ;; Parameter names must be resolved, with no raw positional placeholders left.
+          (dolist (expected '("f_items.p_id" "f_items.p_label" "f_items.p_qty"
+                              "RETURNING items.id" "RETURNING items.qty" "RETURNING items.label"
+                              "SELECT r0_1.\"id\" AS \"id\"" "FROM public.\"src_items\""
+                              "ON CONFLICT" "DO UPDATE SET qty = (items.qty + excluded.qty)"
+                              "DO NOTHING"
+                              "UPDATE items SET label = f_items.p_label, qty = (items.qty + f_items.p_qty)" "DELETE FROM items"
+                              "MERGE INTO items" "AS dml_source"
+                              "WHEN MATCHED" "WHEN NOT MATCHED" "END"))
+            (rove:ok (search expected rendered) (format nil "missing ~s" expected)))
+          (dolist (placeholder '("$1" "$2" "$3"))
+            (rove:ok (null (search placeholder rendered))
+                     (format nil "unexpected placeholder ~s" placeholder))))
+
+        ;; :return single-expression routine body and simple SELECT parameter body.
+        (let* ((ret-body (make-pg-sql-routine-body
+                          :syntax (list :return (list (list :type :return
+                                                            :query (first (parse-statements "SELECT $1 + 1")))))))
+               (ret-routine (make-pg-routine :oid 60002 :schema "public" :name "f_inc"
+                                             :argument-types '(:int4)
+                                             :argument-names '("x")
+                                             :result-type :int4 :language :sql
+                                             :sql-body ret-body))
+               (ret-sql (render-stored-sql-routine-body ret-routine)))
+          (rove:ok (equal "RETURN (x + 1)" ret-sql)))
+        (let* ((sel-body (make-pg-sql-routine-body
+                          :syntax (list :atomic (parse-statements "SELECT $1"))))
+               (sel-routine (make-pg-routine :oid 60003 :schema "public" :name "f_id"
+                                             :argument-types '(:int4)
+                                             :argument-names '("x")
+                                             :result-type :int4 :language :sql
+                                             :sql-body sel-body))
+               (sel-sql (render-stored-sql-routine-body sel-routine)))
+          (rove:ok (and (stringp sel-sql) (search "SELECT x;" sel-sql)))))))

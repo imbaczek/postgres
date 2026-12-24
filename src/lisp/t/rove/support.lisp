@@ -117,3 +117,14 @@ reported trial count equals EXPECTED-TRIALS."
             (,db-var (make-database :name ,name-var :oid ,oid)))
        (setf (gethash ,name-var (catalog-databases *catalog*)) ,db-var)
        ,@body)))
+
+(defmacro with-test-temp-dir ((dir-var &optional (prefix "pg-test-")) &body body)
+  "Create a private temporary directory with mkdtemp and delete it on exit."
+  (let ((template-var (gensym "TEMPLATE-")))
+    `(let* ((,template-var (namestring (merge-pathnames (concatenate 'string ,prefix "XXXXXX")
+                                                        (uiop:temporary-directory))))
+            (,dir-var (uiop:ensure-directory-pathname (sb-posix:mkdtemp ,template-var))))
+       (unwind-protect
+            (progn ,@body)
+         (ignore-errors
+          (uiop:delete-directory-tree ,dir-var :validate t :if-does-not-exist :ignore))))))
