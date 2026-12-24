@@ -1611,6 +1611,36 @@ def verify_spill_lz4_standby_promotion(fixture):
                   (assert (plusp compressed))
                   (format t "~&COMPRESSED=~d~%" compressed))""")
                 assert re.search(r"^COMPRESSED=[1-9][0-9]*$", result, re.MULTILINE), result
+                # Subcase: unwatermarked VACUUM FULL at the default 4 MiB threshold must emit
+                # >= 2 compressed page records in one maintenance commit, exercising
+                # compression-buffer reuse and multi-receipt LZ4 iteration.
+                multi_start = source.control(
+                    "(setf pg::*logical-capture-memory-bytes* (* 4 1024 1024))"
+                    " (format t \"~&START_LSN=~d~%\" pg::*wal-durable-lsn*)"
+                )
+                multi_match = re.search(r"^START_LSN=([0-9]+)$", multi_start, re.MULTILINE)
+                assert multi_match, multi_start
+                start_lsn = multi_match.group(1)
+                writer.query("VACUUM FULL vacuum_probe")
+                multi_result = source.control(f"""(let ((batch 0) (max-batch 0))
+                  (wal-scan (lambda (record)
+                    (let ((kind (wal-record-type record)))
+                      (cond
+                        ((= kind +wal-record-pages+)
+                         (let ((payload (wal-record-payload record)))
+                           (when (and (>= (length payload) 12) (plusp (wal-u32 payload 0))
+                                      (logtest +wal-page-image-lz4-flag+ (wal-u32 payload 8)))
+                             (incf batch))))
+                        ((= kind +wal-record-maintenance+)
+                         (setf max-batch (max max-batch batch)
+                               batch 0))
+                        (t
+                         (setf batch 0)))))
+                    {start_lsn} :end-lsn *wal-durable-lsn*)
+                  (assert (>= max-batch 2))
+                  (format t "~&MAX_BATCH=~d~%" max-batch))""")
+                max_batch_match = re.search(r"^MAX_BATCH=([0-9]+)$", multi_result, re.MULTILINE)
+                assert max_batch_match and int(max_batch_match.group(1)) >= 2, multi_result
                 [[position]] = writer.query("SELECT pg_current_wal_flush_lsn()")
             replayed = f"SELECT pg_last_wal_replay_lsn() >= '{position}'::pg_lsn"
             with contextlib.closing(fixture["Connection"](target.port)) as reader:
