@@ -13,10 +13,7 @@
       (rove:ok (equalp (second case) (subquery-test-rows (first case))) (first case))))
 
 (rove:deftest having-implicit-singleton-and-empty-input
-    (let* ((*catalog* (make-catalog))
-           (*backend* (make-backend :database "postgres"))
-           (database (make-database :name "postgres" :oid 1)))
-      (setf (gethash "postgres" (catalog-databases *catalog*)) database)
+    (with-test-catalog (database)
       (setf (gethash "having_unused_seq" (database-sequences database))
             (make-pg-sequence :name "having_unused_seq" :oid 9903 :last-value 37))
       (dolist (case

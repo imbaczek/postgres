@@ -107,3 +107,13 @@ reported trial count equals EXPECTED-TRIALS."
          (*wal-page-cache-xids* (make-hash-table :test #'equal))
          (*backend* (make-backend :xid ,xid)))
      ,@body))
+
+(defmacro with-test-catalog ((db-var &key (database "postgres") (oid 1) xid) &body body)
+  "Run BODY with a fresh *CATALOG*, *BACKEND*, and registered database bound to DB-VAR."
+  (let ((name-var (gensym "DB-NAME-")))
+    `(let* ((,name-var ,database)
+            (*catalog* (make-catalog))
+            (*backend* (make-backend :database ,name-var :xid ,xid))
+            (,db-var (make-database :name ,name-var :oid ,oid)))
+       (setf (gethash ,name-var (catalog-databases *catalog*)) ,db-var)
+       ,@body)))

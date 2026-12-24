@@ -2771,10 +2771,226 @@
                   (1 ,+null+ 3 1))
                  ("SELECT array_length(ARRAY[1,2,3], 1), cardinality(ARRAY[1,2,3]), array_to_string(ARRAY[1,2], ',')"
                   (3 3 "1,2"))
-                 ("SELECT pg_typeof(1), pg_typeof('a'::text)" (23 25))))
+                 ("SELECT pg_typeof(1), pg_typeof('a'::text)" (23 25))
+                 ("SELECT (1 + 2) * (3 - 1) / 2, 10 % 3, -5, +5" (3 1 -5 5))
+                 ("SELECT 1 = 1, 1 <> 2, 1 < 2, 1 <= 1, 2 > 1, 2 >= 2" (t t t t t t))
+                 ("SELECT true AND false, true OR false, NOT false, true IS TRUE, false IS FALSE, NULL IS UNKNOWN"
+                  (nil t t t t t))
+                 ("SELECT 1 IS NOT DISTINCT FROM 1, 1 IS DISTINCT FROM 2, NULL IS NOT DISTINCT FROM NULL" (t t t))
+                 ("SELECT 1 IN (1, 2, 3), 4 NOT IN (1, 2, 3), 2 BETWEEN 1 AND 3, 4 NOT BETWEEN 1 AND 3" (t t t t))
+                 ("SELECT 'abc' || 'def', 'abc' LIKE 'a%c', 'abc' NOT LIKE 'z%', 'ABC' ILIKE 'a%'"
+                  ("abcdef" t t t))
+                 ("SELECT 'abc' SIMILAR TO 'a(b|d)c', 'abc' NOT SIMILAR TO 'z%'" (t t))
+                 ("SELECT CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END" ("b"))
+                 ("SELECT CASE WHEN 1 > 2 THEN 'x' WHEN 2 > 1 THEN 'y' ELSE 'z' END" ("y"))
+                 ("SELECT 1::int8, 1.5::float8, '123'::int4, 123::text, 't'::bool" (1 1.5d0 123 "123" t))
+                 ("SELECT (ROW(1, 'a')).f1, (ROW(1, 'a')).f2" (1 "a"))
+                 ("SELECT 1 << 2, 8 >> 1, 5 & 3, 5 | 2, 5 # 3, ~0" (4 4 1 7 6 -1))
+                 ("SELECT trim(both 'x' from 'xxabxx'), trim(leading 'x' from 'xxab'), trim(trailing 'x' from 'abxx')"
+                  ("ab" "ab" "ab"))
+                 ("SELECT extract(year from date '2024-02-29'), extract(month from date '2024-02-29'), extract(day from date '2024-02-29')"
+                  (,(make-sql-decimal 2024 0) ,(make-sql-decimal 2 0) ,(make-sql-decimal 29 0)))))
       (destructuring-bind (sql expected) c
         (let* ((stmt (first (parse-statements sql)))
                (actual (mapcar (lambda (tg)
                                  (eval-expr (analyze-expr (getf tg :expr) nil) nil))
                                (getf stmt :targets))))
           (rove:ok (equalp expected actual) sql)))))
+
+(rove:deftest view-definition-deparser-roundtrip-coverage
+    (dolist (sql '("SELECT 1 AS a, 2 AS b"
+                   "SELECT CASE WHEN 1 = 1 THEN 10 ELSE 20 END AS c"
+                   "SELECT COALESCE(NULL, 1, 2) AS x, NULLIF(1, 1) AS y"
+                   "SELECT v.a, v.b FROM (VALUES (1, 'x'), (2, 'y')) AS v(a, b)"
+                   "WITH c AS (SELECT 1 AS x UNION ALL SELECT 2 AS x) SELECT x FROM c ORDER BY x DESC NULLS LAST LIMIT 1 OFFSET 1"
+                   "SELECT DISTINCT ON (x) x, y FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(x, y) ORDER BY x, y DESC"
+                   "SELECT x, row_number() OVER (ORDER BY x), sum(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2)) AS t(x)"
+                   "SELECT count(*) FILTER (WHERE x > 1) FROM (VALUES (1), (2), (3)) AS t(x)"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) INTERSECT SELECT x FROM (VALUES (2), (3)) AS u(x)"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) EXCEPT SELECT x FROM (VALUES (2)) AS u(x)"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE EXISTS (SELECT 1 WHERE t.x = 2)"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x IN (1, 3)"
+                   "SELECT ARRAY[1, 2, 3]::int4[] AS arr"
+                   "SELECT a, b FROM (VALUES (1, 2)) AS t(a, b) GROUP BY a, b HAVING count(*) > 0"
+                   "SELECT * FROM (VALUES (1, 'a')) AS l(id, v) LEFT JOIN (VALUES (1, 'b')) AS r(id, w) ON l.id = r.id"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) UNION SELECT x FROM (VALUES (2), (3)) AS u(x)"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) INTERSECT ALL SELECT x FROM (VALUES (2), (2)) AS u(x)"
+                   "SELECT x FROM (VALUES (1), (2), (2)) AS t(x) EXCEPT ALL SELECT x FROM (VALUES (2)) AS u(x)"
+                   "SELECT l.id, r.id FROM (VALUES (1), (2)) AS l(id) RIGHT JOIN (VALUES (2), (3)) AS r(id) ON l.id = r.id"
+                   "SELECT l.id, r.id FROM (VALUES (1), (2)) AS l(id) FULL OUTER JOIN (VALUES (2), (3)) AS r(id) ON l.id = r.id"
+                   "SELECT l.id, r.id FROM (VALUES (1)) AS l(id) CROSS JOIN (VALUES (2)) AS r(id)"
+                   "SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x BETWEEN 1 AND 2 AND x IS NOT NULL"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x IS DISTINCT FROM NULL"
+                   "SELECT s FROM (VALUES ('abc'), ('def')) AS t(s) WHERE s LIKE 'a%' OR s ILIKE 'D%'"
+                   "SELECT x, sum(x) OVER (PARTITION BY x ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2)) AS t(x)"
+                   "SELECT (SELECT max(y) FROM (VALUES (1), (2)) AS u(y) WHERE u.y <= t.x) FROM (VALUES (1), (2)) AS t(x)"
+                   "SELECT x, string_agg(y, ',' ORDER BY y) FROM (VALUES (1, 'b'), (1, 'a')) AS t(x, y) GROUP BY x"
+                   "SELECT x, array_agg(DISTINCT y ORDER BY y DESC) FROM (VALUES (1, 2), (1, 1), (1, 2)) AS t(x, y) GROUP BY x"
+                   "SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x = ANY (ARRAY[1, 3])"
+                   "SELECT ROW(1, 'a'), NOT (1 = 2), 1 + 2 * 3, abs(-4), lower('AB')"
+                   "SELECT x FROM (VALUES (1, 2), (3, 4)) AS t(x, y) ORDER BY x + y DESC LIMIT 1"
+                   "SELECT s.x FROM (SELECT 1 AS x UNION ALL SELECT 2 AS x) AS s(x) WHERE s.x > 0"))
+      (let* ((ast (first (parse-statements sql)))
+             (def (make-pg-view-definition :source sql :query ast))
+             (prep (prepare-select-internal ast))
+             (cols (map 'vector
+                        (lambda (tg i)
+                          (make-pg-column :name (or (getf tg :name) (format nil "col~d" i))
+                                          :attnum i :type :text :typmod -1))
+                        (getf prep :targets)
+                        (loop for i from 1 to (length (getf prep :targets)) collect i)))
+             (view (make-pg-class :name "v" :oid 99999 :columns cols :view-definition def)))
+        (dolist (mode '(nil t :ordinary-view))
+          (let ((rendered (render-bound-view-definition view def mode)))
+            (rove:ok (and (stringp rendered) (plusp (length rendered)))
+                     (format nil "mode=~s ~a" mode sql))
+            (rove:ok (eq :select (getf (first (parse-statements rendered)) :type))
+                     (format nil "reparse mode=~s ~a" mode sql)))))))
+
+(rove:deftest sql-grammar-statement-dispatch-coverage
+    (dolist (c '(("CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL DEFAULT '', CHECK (id > 0))" :create-table)
+                 ("ALTER TABLE t ADD COLUMN extra int, DROP COLUMN name, RENAME COLUMN id TO tid" :alter-table)
+                 ("DROP TABLE IF EXISTS t, t2 CASCADE" :drop-table)
+                 ("CREATE UNIQUE INDEX idx ON t (id)" :create-index)
+                 ("DROP INDEX IF EXISTS idx" :drop-index)
+                 ("CREATE OR REPLACE VIEW v AS SELECT 1 AS a" :create-view)
+                 ("DROP VIEW IF EXISTS v CASCADE" :drop-view)
+                 ("ALTER SEQUENCE s RESTART WITH 20" :alter-sequence)
+                 ("DROP SEQUENCE IF EXISTS s" :drop-sequence)
+                 ("CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'" :create-function)
+                 ("DROP FUNCTION IF EXISTS f(int)" :drop-function)
+                 ("CREATE PUBLICATION p1 FOR TABLE t" :create-publication)
+                 ("ALTER PUBLICATION p1 ADD TABLE t2" :alter-publication)
+                 ("DROP PUBLICATION IF EXISTS p1" :drop-publication)
+                 ("VACUUM (FULL, ANALYZE, FREEZE) t" :vacuum)
+                 ("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1" :explain)
+                 ("TRUNCATE TABLE t" :truncate)
+                 ("DEALLOCATE ALL" :deallocate)
+                 ("SAVEPOINT sp1" :savepoint)
+                 ("ROLLBACK TO SAVEPOINT sp1" :rollback-to-savepoint)
+                 ("RELEASE SAVEPOINT sp1" :release-savepoint)
+                 ("SET work_mem = '16MB'" :set)
+                 ("SHOW work_mem" :show)
+                 ("RESET ALL" :reset)
+                 ("COMMIT" :commit)
+                 ("DO 'BEGIN NULL; END'" :do)))
+      (destructuring-bind (sql expected-type) c
+        (rove:ok (eq expected-type (getf (first (parse-statements sql)) :type)) sql))))
+
+(rove:deftest sql-datetime-arithmetic-and-output-coverage
+    (let* ((utc (sql-load-timezone "UTC"))
+           (ts (sql-timestamp-input "2024-02-29 12:34:56.5" -1 nil utc))
+           (tstz (sql-timestamp-input "2024-02-29 12:34:56.5+00" -1 t utc))
+           (d (sql-date-input "2024-02-29"))
+           (iv1 (sql-interval-input "1 year 2 mons 3 days 04:05:06"))
+           (iv2 (sql-interval-input "2 mons 1 day 01:00:00")))
+      (rove:ok (equal "2024-02-29 12:34:56.5" (sql-timestamp-output ts nil utc :iso :mdy)))
+      (rove:ok (equal "2024-02-29 12:34:56.5+00" (sql-timestamp-output tstz t utc :iso :mdy)))
+      (rove:ok (equal "infinity" (sql-timestamp-output #x7fffffffffffffff nil utc :iso :mdy)))
+      (rove:ok (equal "-infinity" (sql-timestamp-output (- #x8000000000000000) nil utc :iso :mdy)))
+      (rove:ok (eql d (sql-timestamp-to-date (sql-date-to-timestamp d))))
+      (rove:ok (equal "1 year 4 mons 4 days 05:05:06" (sql-interval-output (sql-interval-add iv1 iv2 nil))))
+      (rove:ok (equal "1 year 2 days 03:05:06" (sql-interval-output (sql-interval-add iv1 iv2 t))))
+      (rove:ok (equal "infinity" (sql-interval-output (sql-interval-add (sql-interval-infinity 1) iv1 nil))))
+      (rove:ok (equal "2 years 4 mons 6 days 08:10:12" (sql-interval-output (sql-interval-scale iv1 2.0d0 nil))))
+      (rove:ok (equal "00:30:00" (sql-interval-output (sql-interval-scale (sql-interval-input "1 hour") 2.0d0 t))))
+      (rove:ok (signals-sqlstate-p "22012" (sql-interval-scale iv1 0.0d0 t)))
+      (rove:ok (equal "2024-03-01 13:34:56.5"
+                      (sql-timestamp-output (sql-timestamp-add-interval ts (sql-interval-input "1 day 1 hour") nil)
+                                            nil utc :iso :mdy)))
+      (rove:ok (equal "2024-02-28 11:34:56.5+00"
+                      (sql-timestamp-output (sql-timestamptz-add-interval tstz (sql-interval-input "1 day 1 hour") t utc)
+                                            t utc :iso :mdy)))
+      (rove:ok (equal "2024-03-01 12:34:56.5"
+                      (sql-timestamp-output (sql-temporal-arithmetic "+" ts (sql-interval-input "1 day") :timestamp :interval utc)
+                                            nil utc :iso :mdy)))))
+
+(rove:deftest plpgsql-control-flow-coverage
+    (let ((*backend* (make-backend)))
+      (rove:ok
+       (progn
+         (run-plpgsql-block
+          nil
+          (compile-do-source
+           "DECLARE
+          acc integer := 0;
+          i integer;
+        BEGIN
+          FOR i IN 1..5 LOOP
+            IF i = 2 THEN CONTINUE; END IF;
+            IF i = 5 THEN EXIT; END IF;
+            acc := acc + i;
+          END LOOP;
+          IF acc <> 8 THEN RAISE 'bad forward loop: %', acc; END IF;
+          IF acc = 0 THEN
+            acc := -1;
+          ELSIF acc = 8 THEN
+            acc := acc + 10;
+          ELSE
+            acc := -2;
+          END IF;
+          IF acc <> 18 THEN RAISE 'bad case: %', acc; END IF;
+          FOR i IN REVERSE 3..1 LOOP
+            acc := acc + i;
+          END LOOP;
+          IF acc <> 24 THEN RAISE 'bad reverse loop: %', acc; END IF;
+          BEGIN
+            acc := 1 / 0;
+          EXCEPTION WHEN division_by_zero THEN
+            acc := 99;
+          END;
+          IF acc <> 99 THEN RAISE 'bad exception handler: %', acc; END IF;
+          RAISE NOTICE 'ok=%', acc;
+        END"))
+         t))))
+
+(rove:deftest explain-text-and-json-coverage
+    (let ((*explain-estimates-p* t)
+          (*query-plan-instrumentation-p* :timing))
+      (dolist (sql '("SELECT x, y FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y) ORDER BY x DESC LIMIT 1"
+                     "SELECT count(*), sum(x) FROM (VALUES (1), (2), (3)) AS t(x)"
+                     "SELECT l.id, r.v FROM (VALUES (1), (2)) AS l(id) LEFT JOIN (VALUES (1, 'a')) AS r(id, v) ON l.id = r.id"
+                     "SELECT x, row_number() OVER (ORDER BY x) FROM (VALUES (1), (2)) AS t(x)"
+                     "WITH c AS (SELECT 1 AS x UNION ALL SELECT 2 AS x) SELECT x FROM c"
+                     "SELECT x FROM (VALUES (1), (2)) AS t(x) GROUP BY x HAVING count(*) > 0"))
+        (let* ((plan (plan-select-query (first (parse-statements sql))))
+               (rels (getf (query-plan-prepared plan) :relations)))
+          (map-query-plan-rows plan rels (lambda (row) (declare (ignore row))))
+          (let ((txt (format-query-plan plan rels t 0.1d0))
+                (jsn (format-query-plan-json plan rels t t 0.1d0 0.05d0)))
+            (rove:ok (and (stringp txt) (search "actual" txt) (search "rows=" txt))
+                     sql)
+            (rove:ok (and (stringp jsn) (search "\"Plan\":" jsn) (search "\"Node Type\":" jsn)
+                          (search "\"Actual Rows\":" jsn) (search "\"Execution Time\":" jsn))
+                     sql))))))
+
+(rove:deftest startup-config-parsing-coverage
+    (dolist (c '(("on" t) ("off" nil) ("true" t) ("false" nil) ("yes" t)
+                 ("no" nil) ("1" t) ("0" nil) ("t" t) ("f" nil)))
+      (destructuring-bind (input expected) c
+        (rove:ok (eq expected (startup-parse-boolean-setting input)) input)))
+  (rove:ok (handler-case (progn (startup-parse-boolean-setting " on ") nil) (error () t)))
+  (rove:ok (= 16384 (startup-parse-integer-setting "work_mem" "16MB" 64 1000000 :kilobytes)))
+  (rove:ok (= 1024 (startup-parse-integer-setting "work_mem" "1024kB" 64 1000000 :kilobytes)))
+  (rove:ok (= 5000 (startup-parse-integer-setting "statement_timeout" "5s" 0 1000000 :milliseconds)))
+  (rove:ok (= 120000 (startup-parse-integer-setting "statement_timeout" "2min" 0 1000000 :milliseconds)))
+  (rove:ok (= 3600 (startup-parse-integer-setting "archive_timeout" "1h" 0 100000 :seconds)))
+  (rove:ok (= 1024 (startup-parse-integer-setting "max_wal_size" "1GB" 2 1000000 :megabytes)))
+  (rove:ok (= 128 (startup-parse-integer-setting "x" "1MB" 0 10000 :xblocks)))
+  (rove:ok (handler-case (progn (startup-parse-integer-setting "work_mem" "1" 64 1000 :kilobytes) nil) (error () t)))
+  (rove:ok (handler-case (progn (startup-parse-integer-setting "work_mem" "1yz" 0 1000 :kilobytes) nil) (error () t)))
+  (dolist (input '("minimal" "replica" "logical"))
+    (rove:ok (equal input (startup-parse-wal-level input)) input))
+  (rove:ok (eq :latest (startup-parse-recovery-timeline "latest")))
+  (rove:ok (eq :current (startup-parse-recovery-timeline "current")))
+  (rove:ok (= 3 (startup-parse-recovery-timeline "3")))
+  (rove:ok (startup-config-name-p "work_mem"))
+  (rove:ok (startup-config-name-p "custom.opt"))
+  (rove:ng (startup-config-name-p "1bad"))
+  (rove:ok (equal "ok\\x7fbad"
+                  (guc-clean-ascii-octets (string->bytes (format nil "ok~cbad" (code-char 127))))))
+  (rove:ok (equal "logical" (startup-normalize-setting "wal_level" "logical")))
+  (rove:ok (equal "on" (startup-normalize-setting "synchronous_commit" "on")))
+  (rove:ok (equal "always" (startup-normalize-setting "archive_mode" "always")))
+  (rove:ok (equal "replica" (startup-setting-text "wal_level" "replica")))
+  (rove:ok (equal "on" (startup-setting-text "archive_mode" "on"))))

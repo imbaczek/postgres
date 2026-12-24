@@ -67,10 +67,7 @@
   (rove:ok (signals-sqlstate-p "42601" (parse-statements "VALUES (1),(1,2)"))))
 
 (rove:deftest values-ordering-evaluates-seed-once
-    (let* ((*catalog* (make-catalog))
-           (*backend* (make-backend :database "postgres"))
-           (database (make-database :name "postgres" :oid 1)))
-      (setf (gethash "postgres" (catalog-databases *catalog*)) database)
+    (with-test-catalog (database)
       (setf (gethash "values_seed_once" (database-sequences database))
             (make-pg-sequence :name "values_seed_once" :oid 9904))
       (let ((original (symbol-function 'sequence-nextval))
