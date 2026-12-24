@@ -43,11 +43,8 @@
                             (pg-foreign-key-delete-action key)
                             (pg-foreign-key-validated-p key))
                       '(103 "child_x_y_fkey" (1 2) (2 1) 101 102 :cascade nil)))
-      (rove:ok (equal "42830"
-                      (handler-case
-                          (cook-foreign-key child parent '(:columns ("x") :referenced-columns ("b" "a"))
-                                            104 (list index))
-                        (pg-error (error) (pg-error-sqlstate error)))))))
+      (rove:ok (signals-sqlstate-p "42830" (cook-foreign-key child parent '(:columns ("x") :referenced-columns ("b" "a"))
+                                                             104 (list index))))))
 
 (rove:deftest foreign-key-child-key-matches-parent-encoding
     (let* ((parent (make-pg-class :columns
@@ -315,6 +312,4 @@
               (getf (first (parse-statements "FETCH 2147483647 FROM c")) :count)))
   (dolist (sql '("FETCH 2147483648 FROM c" "FETCH -2147483648 FROM c"
                  "FETCH FORWARD 1.5 FROM c" "DECLARE c SCROLL NO SCROLL CURSOR FOR 42"))
-    (rove:ok (equal "42601"
-                    (handler-case (progn (parse-statements sql) nil)
-                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+    (rove:ok (signals-sqlstate-p "42601" (parse-statements sql)))))

@@ -73,9 +73,7 @@
        (clog-set (+ next 48) +clog-committed+)
        (rove:ok (= +clog-committed+ (clog-get-for-visibility (+ next 48))))
        (sb-posix:ftruncate (sb-sys:fd-stream-fd *clog-stream*) 11)
-       (rove:ok (equal "XX001"
-                       (handler-case (clog-get-for-visibility 48)
-                         (pg-error (e) (pg-error-sqlstate e)))))
+       (rove:ok (signals-sqlstate-p "XX001" (clog-get-for-visibility 48)))
        (let ((*clog-stream* nil))
          (rove:ok (null (clog-window-status (make-clog-visibility-window) 48))))))))
 

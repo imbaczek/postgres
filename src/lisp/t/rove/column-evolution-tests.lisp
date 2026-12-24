@@ -78,11 +78,8 @@
                  (rove:ok (equalp values (deform-heap-tuple bytes columns :start start :metadata :none))
                           (format nil "Omitted column ~d" omitted))
                  (when (= omitted (1- (length row)))
-                   (rove:ok (equal "XX001"
-                                   (handler-case
-                                       (deform-heap-tuple bytes columns :start start
-                                         :limit (1- (length bytes)) :metadata :none)
-                                     (pg-error (condition) (pg-error-sqlstate condition))))))))))
+                   (rove:ok (signals-sqlstate-p "XX001" (deform-heap-tuple bytes columns :start start
+                                                                                         :limit (1- (length bytes)) :metadata :none))))))))
 
 (rove:deftest heap-deformation-reports-possible-external-values
     (let* ((columns (vector (make-pg-column :type :text)
@@ -140,8 +137,7 @@
       (rove:ok (null (read-slot (form-heap-tuple (vector 2 +null+) columns 1 0 0 0 1))))
       (rove:ok (equalp destination #(:old :unread)))
       (let ((tuple (form-heap-tuple #(3 "skip") columns 1 0 0 0 1)))
-        (rove:ok (handler-case (progn (read-slot tuple (+ 7 (aref tuple +heap-tuple-hoff-off+))) nil)
-                   (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))
+        (rove:ok (signals-sqlstate-p "XX001" (read-slot tuple (+ 7 (aref tuple +heap-tuple-hoff-off+)))))
         (rove:ok (eq destination (read-slot tuple)))
         (rove:ok (equalp destination #(3 :unread)))))
     (rove:ok (null (make-fixed-slot-reader columns 1)))
@@ -195,8 +191,7 @@
           (replace page tuple :start1 start)
           (rove:ok (eq row (funcall reader page start end mask row)))
           (rove:ok (equalp row (deform-heap-tuple page columns :start start :limit end :metadata :none)))
-          (rove:ok (handler-case (progn (funcall reader page start (1- end) mask row) nil)
-                     (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))
+          (rove:ok (signals-sqlstate-p "XX001" (funcall reader page start (1- end) mask row)))
           (fill page 0)
           (rove:ok (equalp row values))))
       (let ((tuple (form-heap-tuple (vector 42 "a" +null+ 5 6) columns 1 0 0 0 1)))
@@ -276,10 +271,7 @@
                       (handler-case
                           (decode-fixed-heap-row page start (+ start +size-of-heap-tuple-header+) 0 layout)
                         (pg-error (condition) (pg-error-message condition)))))
-      (rove:ok (equal "XX001"
-                      (handler-case
-                          (progn (decode-fixed-heap-row page start (1- limit) 0 layout) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "XX001" (decode-fixed-heap-row page start (1- limit) 0 layout)))))
 
 (rove:deftest catalog-preserves-typed-missing-column-values
     (let* ((column (make-pg-column :name "flag" :type :bool :attnum 9

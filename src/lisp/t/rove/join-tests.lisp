@@ -710,8 +710,7 @@
           (rove:ok (null (funcall probe (vector wide)))))))))
 
 (rove:deftest join-memo-owns-shared-text-prefix
-    (let ((data (cl-spec:result-data (cl-spec:run-property 'join-memo-shared-key-equality :seed 541))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'join-memo-shared-key-equality :seed 541)
   ;; The packed key and its row fit with 16 bytes left. A shared
   ;; sample chosen before seeing the row would prevent this hit.
   (let* ((*backend* nil) (*query-work-memory-bytes* 65536)
@@ -1249,8 +1248,7 @@
                                                          (plusp (plan-node-metadata-filtered-row-count metadata)))
                                                 (ereport "57014" "cancel during inner replay"))
                                               (funcall original)))
-                                      (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
-                                                 (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+                                      (rove:ok (signals-sqlstate-p "57014" (sql-iterator-next iterator)))
                                       (rove:ok (= 1 (plan-node-metadata-filtered-row-count metadata))))
                                  (setf (symbol-function 'check-for-interrupts) original)
                                  (close-sql-iterator iterator))))))
@@ -1337,8 +1335,7 @@
                         (:const 0 :type :int4) :type :bool) :type :bool) :type :bool))
          (test (bind-integer-row-comparison (normalize-join-negations qual))))
     (rove:ng (funcall test (vector 1 2 +int4-max+)))
-    (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
-               (pg-error (condition) (equal (pg-error-sqlstate condition) "22003")))))
+    (rove:ok (signals-sqlstate-p "22003" (funcall test (vector +null+ 2 +int4-max+)))))
   ;; Failure on the second operand must discard the first rewrite.
   (let ((qual '(:not (:or (:binop "=" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool)
                       (:binop "@>" (:col 3 :type :aclitem-array) (:col 4 :type :aclitem) :type :bool)
@@ -1353,8 +1350,7 @@
       (rove:ok (funcall test (vector 1 2 +int4-max+)))
       (rove:ok (funcall test (vector +null+ 2 0)))
       (rove:ok (null (funcall test (vector +null+ 2 -1))))
-      (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
-                 (pg-error (condition) (equal (pg-error-sqlstate condition) "22003"))))))
+      (rove:ok (signals-sqlstate-p "22003" (funcall test (vector +null+ 2 +int4-max+))))))
 
 (rove:deftest join-comparisons-preserve-unknown-and-short-circuit
     (unit-check-property 'comparison-cost-follows-reordered-inputs)
@@ -1365,8 +1361,7 @@
     (rove:ok (funcall test #(1 2 2)))
     (rove:ok (null (funcall test (vector 3 2 +int4-max+))))
     (rove:ok (null (funcall test (vector +null+ 2 2))))
-    (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
-               (pg-error (condition) (equal (pg-error-sqlstate condition) "22003"))))))
+    (rove:ok (signals-sqlstate-p "22003" (funcall test (vector +null+ 2 +int4-max+))))))
 
 (rove:deftest bound-join-comparison-reads-current-parameters
     (let ((qualify (bind-select-join-pair
@@ -1379,8 +1374,7 @@
         (rove:ok (equalp #(7 10) (match 2)))
         (rove:ok (null (match 3)))
         (rove:ok (null (match +null+)))
-        (rove:ok (handler-case (progn (match +int4-max+) nil)
-                   (pg-error (condition) (string= "22003" (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "22003" (match +int4-max+))))))
 
 (rove:deftest integer-column-filter-rejects-null-operands
     (let ((accept (make-scalar-column-comparison-filter

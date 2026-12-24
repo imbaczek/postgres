@@ -371,8 +371,7 @@
                           (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
               (delete-query-temp-file run))
             (decf (query-temp-quota-limit *query-temp-quota*))
-            (rove:ok (equal "53400" (handler-case (write-run)
-                                      (pg-error (condition) (pg-error-sqlstate condition)))))
+            (rove:ok (signals-sqlstate-p "53400" (write-run)))
             (rove:ok (= bytes (query-temp-quota-used-bytes *query-temp-quota*))))))))
 
 (rove:deftest sort-spill-compact-frame-at-offset
@@ -610,8 +609,7 @@
     (let ((reader (make-select-index-tid-chunk-reader))
           (chunk (make-array 9 :element-type '(unsigned-byte 8) :initial-element 0)))
       (flet ((invalid-p (thunk)
-               (handler-case (progn (funcall thunk) nil)
-                 (pg-error (condition) (string= "XX001" (pg-error-sqlstate condition))))))
+               (signals-sqlstate-p "XX001" (funcall thunk))))
         (rove:ok (invalid-p (lambda () (reset-select-index-tid-chunk-reader reader chunk))))
         (setf (aref chunk 0) +select-index-tid-run-marker+)
         (dolist (extent '((0 1) (1 0) (65535 2) (1 257)))
@@ -1385,9 +1383,7 @@
           (setf (query-temp-quota-limit *query-temp-quota*) record-bytes)
           (unwind-protect
                (progn
-                 (rove:ok (equal "53400"
-                                 (handler-case (append-query-replay-row indexed row nil nil)
-                                   (pg-error (condition) (pg-error-sqlstate condition)))))
+                 (rove:ok (signals-sqlstate-p "53400" (append-query-replay-row indexed row nil nil)))
                  (setf data-path (query-row-spool-pathname spool)
                        index-path (query-row-spool-index-pathname spool))
                  (rove:ok (and (probe-file data-path) (probe-file index-path)))
@@ -1410,9 +1406,7 @@
                  ;; The next frame fits, but its offset is one byte over quota.
                  (setf (query-temp-quota-limit *query-temp-quota*)
                        (1- (* 2 (query-temp-quota-used-bytes *query-temp-quota*))))
-                 (rove:ok (equal "53400"
-                                 (handler-case (append-query-replay-row store #(43) nil nil)
-                                   (pg-error (condition) (pg-error-sqlstate condition)))))
+                 (rove:ok (signals-sqlstate-p "53400" (append-query-replay-row store #(43) nil nil)))
                  (rove:ok (= 1 (query-row-spool-count spool)))
                  (rove:ok (equalp #(42) (sql-iterator-next (make-query-replay-reader store)))))
             (close-query-replay-store store))))))
@@ -1430,10 +1424,7 @@
                  ;; Admit just the first retained frame and its index entry.
                  (setf (query-temp-quota-limit *query-temp-quota*)
                        (+ 8 (encode-query-sort-spill-item (cons #(0) nil) (make-query-sort-spill-buffer))))
-                 (rove:ok (equal "53400"
-                                 (handler-case
-                                     (append-query-replay-row store (vector (make-string 2100 :initial-element #\x)))
-                                   (pg-error (condition) (pg-error-sqlstate condition)))))
+                 (rove:ok (signals-sqlstate-p "53400" (append-query-replay-row store (vector (make-string 2100 :initial-element #\x)))))
                  (rove:ok (equalp #(0) (sql-iterator-next reader)))
                  (funcall position (cons 2 nil))
                  (rove:ok (rove:signals (sql-iterator-next reader) 'error)))
@@ -1545,8 +1536,7 @@
                            (values x nil)))))
     (unwind-protect
          (progn
-           (rove:ok (handler-case (progn (sql-iterator-next mapped) nil)
-                      (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+           (rove:ok (signals-sqlstate-p "57014" (sql-iterator-next mapped)))
            (rove:ok (= 1 pulls)))
       (close-sql-iterator mapped))))
 
@@ -1640,8 +1630,7 @@
         (rove:ok (eq (eval-expr expression (vector +null+)) +null+)))
       (let ((*query-row-presence* nil))
         (rove:ok
-         (handler-case (progn (eval-expr expression (vector +null+)) nil)
-           (pg-error (condition) (equal (pg-error-sqlstate condition) "XX000"))))))
+         (signals-sqlstate-p "XX000" (eval-expr expression (vector +null+))))))
   (let ((*query-row-presence* #(38)))
     (rove:ok (sql-record-p
               (eval-expr '(:whole-row 38 nil :type :record :typmod -1 :fields nil)
@@ -1898,19 +1887,15 @@
           (*json-aggregate-output-max-bytes* 4)
           (visited 0))
       (rove:ok
-       (handler-case
-           (progn
-             (let* ((input (make-sql-iterator
-                            (lambda ()
-                              (unless (= 1 (incf visited))
-                                (error "later input must not be evaluated"))
-                              (values #("oversized") t))))
-                    (iterator (make-sorted-aggregate-iterator
-                               input nil '((:kind :json-agg :input (:col 1 :type :text) :type :json)))))
-               (unwind-protect (sql-iterator-next iterator)
-                 (close-sql-iterator iterator)))
-             nil)
-         (pg-error (condition) (equal (pg-error-sqlstate condition) "54000"))))
+       (signals-sqlstate-p "54000" (let* ((input (make-sql-iterator
+                                                  (lambda ()
+                                                    (unless (= 1 (incf visited))
+                                                      (error "later input must not be evaluated"))
+                                                    (values #("oversized") t))))
+                                          (iterator (make-sorted-aggregate-iterator
+                                                     input nil '((:kind :json-agg :input (:col 1 :type :text) :type :json)))))
+                                     (unwind-protect (sql-iterator-next iterator)
+                                       (close-sql-iterator iterator)))))
       (rove:ok (= visited 1))))
 
 (rove:deftest json-aggregate-freezes-session-formatting-at-transition
@@ -1997,21 +1982,13 @@
                (rove:ok (= count 1)))
              (rove:ok (null (uiop:directory-files directory)))
              (rove:ok
-              (handler-case
-                  (progn
-                    (map-rove-sorted-aggregate input '((:col 1 :type :int4)) descriptors
-                                               (lambda (row) (declare (ignore row)) (ereport "57014" "cancelled")))
-                    nil)
-                (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+              (signals-sqlstate-p "57014" (map-rove-sorted-aggregate input '((:col 1 :type :int4)) descriptors
+                                                                     (lambda (row) (declare (ignore row)) (ereport "57014" "cancelled")))))
              (rove:ok (null (uiop:directory-files directory)))
              (let ((*json-aggregate-output-max-bytes* 8))
                (rove:ok
-                (handler-case
-                    (progn
-                      (map-rove-sorted-aggregate input '((:col 1 :type :int4)) descriptors
-                                                 (lambda (row) (declare (ignore row)) nil))
-                      nil)
-                  (pg-error (condition) (equal (pg-error-sqlstate condition) "54000")))))
+                (signals-sqlstate-p "54000" (map-rove-sorted-aggregate input '((:col 1 :type :int4)) descriptors
+                                                                       (lambda (row) (declare (ignore row)) nil)))))
              (rove:ok (null (uiop:directory-files directory))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 

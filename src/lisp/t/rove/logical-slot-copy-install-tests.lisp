@@ -15,10 +15,7 @@
                  #'logical-slot-copy-install-consume-handoff))))
 
 (rove:deftest installation-handoffs-generated-registry-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-handoffs-reject-unregistered-objects
-                                       :seed 7529 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'installation-handoffs-reject-unregistered-objects :seed 7529 :profile :normal))
 
 (rove:deftest installation-handoff-reentry-is-rejected-before-locks
     (let ((*logical-slot-copy-install-operations* (list :occupied)) (called nil))
@@ -51,11 +48,7 @@
                image (logical-slot-copy-install-stage-node-image nodes))))))
 
 (rove:deftest staged-node-images-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'staged-node-images-do-not-alias-node-metadata
-                                       :seed 7527 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'staged-node-images-do-not-alias-node-metadata :seed 7527 :profile :normal :expected-trials 200))
 
 (rove:deftest staged-files-reject-unowned-operations-and-invalid-read-bounds
     (let ((*logical-slot-copy-install-file-scope* nil) (called nil))
@@ -93,11 +86,7 @@
         (and (not valid) (search "prefix" (princ-to-string condition)))))))
 
 (rove:deftest installation-layout-prefix-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-layout-requires-a-contiguous-prefix
-                                       :seed 7530 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 400 (getf data :trials)))))
+    (unit-check-property 'installation-layout-requires-a-contiguous-prefix :seed 7530 :profile :normal :expected-trials 400))
 
 (rove:deftest installation-layout-prefix-rejects-ambiguous-inventories
     (dolist (pair '((("a" "b") ("a")) (("a") nil) (("a" "b" "foreign") nil)
@@ -124,11 +113,7 @@
            (error (condition) (search "registered" (princ-to-string condition)))))))
 
 (rove:deftest installation-input-registration-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-inputs-reject-unregistered-proofs
-                                       :seed 7531 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-inputs-reject-unregistered-proofs :seed 7531 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-input-reentry-is-rejected-before-lifecycle-locks
     (let ((*logical-slot-copy-install-inputs* (list :occupied)) (called nil))
@@ -156,11 +141,7 @@
          (equalp before (physical-slot-encode disk)))))
 
 (rove:deftest installation-physical-registry-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-physical-registry-keeps-the-live-object
-                                       :seed 7532 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-physical-registry-keeps-the-live-object :seed 7532 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-physical-registry-rejects-cold-temporaries-and-grafts
     (let* ((disk (make-wal-replication-slot
@@ -213,10 +194,7 @@
       (error (condition) (search "registered publisher" (princ-to-string condition))))))
 
 (rove:deftest installation-publisher-registration-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-publishers-reject-unregistered-handles :seed 7533 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-publishers-reject-unregistered-handles :seed 7533 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-publication-rejects-unregistered-inputs-before-io
     (rove:ok (handler-case
@@ -232,10 +210,7 @@
       (error (condition) (search "registered publisher" (princ-to-string condition))))))
 
 (rove:deftest installation-row-writer-registration-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-row-writers-reject-unregistered-handles :seed 7534 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-row-writers-reject-unregistered-handles :seed 7534 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-row-writer-rejects-unowned-and-wrong-roles-before-io
     (rove:ok (handler-case (progn (logical-slot-copy-install-rows nil nil (%make-logical-slot-copy-install-input)) nil)
@@ -254,10 +229,7 @@
     (eq (= index 7) (not (null (logical-slot-copy-install-exchange-facts-p before after))))))
 
 (rove:deftest installation-exchange-ctime-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-exchange-allows-only-ctime-change :seed 7535 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-exchange-allows-only-ctime-change :seed 7535 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-exchange-rejects-unowned-receipts-and-wrong-roles
     (rove:ok (handler-case
@@ -305,11 +277,7 @@
          (not (eq (getf value :certificate) (getf decoded :certificate))))))
 
 (rove:deftest slot-installation-journal-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'slot-installation-journal-preserves-identities
-                                       :seed 7523 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'slot-installation-journal-preserves-identities :seed 7523 :profile :normal :expected-trials 200))
 
 (cl-spec:defproperty installation-journal-decodes-detached-certificate-pair
     ((word (range integer 0 18446744073709551615))
@@ -334,11 +302,7 @@
                     (equalp paired (logical-slot-copy-install-active-image pending)))))))))
 
 (rove:deftest installation-journal-certificate-pair-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'installation-journal-decodes-detached-certificate-pair
-                                       :seed 7529 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'installation-journal-decodes-detached-certificate-pair :seed 7529 :profile :normal :expected-trials 200))
 
 (rove:deftest slot-installation-active-certificate-changes-only-phase
     (let* ((value (unit-logical-slot-install-value 18446744073709551615 42))

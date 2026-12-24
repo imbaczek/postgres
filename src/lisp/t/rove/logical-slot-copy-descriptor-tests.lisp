@@ -65,11 +65,7 @@
                       (logical-slot-copy-committed-proof-observations proof))))))
 
 (rove:deftest committed-source-detached-proof-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'committed-source-proof-detaches-all-input-images
-                                       :seed 7526 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'committed-source-proof-detaches-all-input-images :seed 7526 :profile :normal :expected-trials 200))
 
 (rove:deftest installation-preparation-rejects-unregistered-attempts-before-writes
     (let* ((owner (%make-logical-slot-copy-install-prepare-owner))

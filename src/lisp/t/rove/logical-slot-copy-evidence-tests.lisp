@@ -18,11 +18,7 @@
                 (not (logical-slot-copy-committed-image-equal-p image value))))))
 
 (rove:deftest committed-input-exact-images-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'committed-input-images-preserve-exact-values
-                                       :seed 7522 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'committed-input-images-preserve-exact-values :seed 7522 :profile :normal :expected-trials 200))
 
 (rove:deftest committed-input-images-distinguish-types-case-and-shape
     (dolist (pair (list (list "Root" "root") (list 1 1d0) (list #\A #\a)
@@ -84,11 +80,7 @@
          (not (eq (getf value :manifest) (getf decoded :manifest))))))
 
 (rove:deftest logical-import-evidence-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-import-evidence-keeps-exact-bytes
-                                       :seed 7516 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'logical-import-evidence-keeps-exact-bytes :seed 7516 :profile :normal :expected-trials 200))
 
 (rove:deftest logical-import-evidence-covers-policy-and-rotation-geometries
     (dolist (offset '(0 1 31 55 56 57 119 120 121 191 192 193))
@@ -258,10 +250,7 @@
          (equal before config))))
 
 (rove:deftest imported-primary-follow-policy-generated-inertness
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'imported-primary-follow-policy-keeps-metadata-inert
-                                       :seed 418 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status))))
+    (unit-check-property 'imported-primary-follow-policy-keeps-metadata-inert :seed 418 :profile :normal)
   (rove:ok (not (logical-slot-imported-startup-inert-follow-p
                  '(1 "endpoint" "slot" nil))))
   (rove:ok (not (logical-slot-imported-startup-inert-follow-p
@@ -287,11 +276,7 @@
          (equalp before (list facts fields)))))
 
 (rove:deftest imported-startup-child-binding-generated-identity-and-floor
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property
-                  'imported-startup-child-binding-keeps-identity-and-floor
-                  :seed 417 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)))))
+    (unit-check-property 'imported-startup-child-binding-keeps-identity-and-floor :seed 417 :profile :normal))
 
 (rove:deftest imported-startup-child-binding-preserves-descendant-origin
     (let* ((original (timeline-encode-history 2 1 200 "binding test" nil))
@@ -598,11 +583,7 @@
              (equal fact fact-before) (equal control before))))))
 
 (rove:deftest resolved-import-fact-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'resolved-import-fact-preserves-frozen-evidence
-                                       :seed 7523 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (let ((*print-length* nil) (*print-level* nil)) (format nil "~s" data)))
-      (rove:ok (= 150 (getf data :trials)))))
+    (unit-check-property 'resolved-import-fact-preserves-frozen-evidence :seed 7523 :profile :normal :expected-trials 150))
 
 (rove:deftest resolved-import-fact-rejects-unproved-boundaries-and-policy
     (let* ((history (timeline-parse-history 1 ""))
@@ -669,11 +650,7 @@
              (list :rejected nil))))
 
 (rove:deftest permanent-source-cursor-rotation-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'permanent-source-cursor-requires-necessary-rotation
-                                         :seed 7522 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'permanent-source-cursor-requires-necessary-rotation :seed 7522 :profile :normal :expected-trials 200))
 
 (rove:deftest permanent-source-cursor-rejects-inexact-f-and-impossible-gaps
     (let* ((boundary +wal-segment-size+)
@@ -777,12 +754,7 @@
                 (loop for key in value by #'cddr collect key)))))
 
 (rove:deftest source-proof-envelope-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'source-proof-envelope-preserves-bounded-sections
-                                       :seed 7524 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status))
-               (let ((*print-length* nil) (*print-level* nil)) (format nil "~s" data)))
-      (rove:ok (= 150 (getf data :trials)))))
+    (unit-check-property 'source-proof-envelope-preserves-bounded-sections :seed 7524 :profile :normal :expected-trials 150))
 
 (rove:deftest source-proof-envelope-rejects-corruption-and-length-forgeries
     (let* ((value (unit-source-proof-envelope 7 4))
@@ -827,12 +799,7 @@
          (equalp image (logical-slot-copy-source-receipt-image decoded)))))
 
 (rove:deftest source-receipt-generated-contract-and-schema-rejections
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'source-receipt-preserves-historical-observations
-                                       :seed 7525 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status))
-               (let ((*print-length* nil) (*print-level* nil)) (format nil "~s" data)))
-      (rove:ok (= 150 (getf data :trials))))
+    (unit-check-property 'source-receipt-preserves-historical-observations :seed 7525 :profile :normal :expected-trials 150)
   (dolist (change '((:metadata nil) (:catalog-size 0) (:catalog-size 1024)
                     (:generation-size 1073741825) (:catalog-digest -1)
                     (:next-oid 1.0) (:local-floor 2) (:local-floor 18446744073709551617)

@@ -58,9 +58,7 @@
             (= before (length (directory-entry-names "/proc/self/fd/" :follow-symlinks t))))))))
 
 (rove:deftest cold-wal-ledger-generated-staging-and-retry
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'cold-wal-ledger-witnesses-staging-and-history-retry :seed 61913))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'cold-wal-ledger-witnesses-staging-and-history-retry :seed 61913))
 
 (rove:deftest cold-wal-ledger-preserves-a-later-torn-frame-until-its-write
     (call-with-cold-ledger-test

@@ -61,9 +61,7 @@
       (rove:ok (equal state before))))
 
 (rove:deftest suffix-scan-stage-generated-private-state-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'scan-stage-keeps-its-caller-private :seed 269))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))))
+    (unit-check-property 'scan-stage-keeps-its-caller-private :seed 269))
 
 (rove:deftest suffix-scan-seeds-never-use-a-future-checkpoint-or-observed-counter
     (let* ((checkpoint (unit-scan-stage-checkpoint))

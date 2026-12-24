@@ -30,22 +30,16 @@
                                     :initial-contents '(255 2 97 15 1 255 255))))
         (rove:ok (equalp (pglz-decompress extended 274 :start 1 :end 6)
                          (make-array 274 :element-type '(unsigned-byte 8) :initial-element 97)))
-        (rove:ok (equal "XX001"
-                        (handler-case (progn (pglz-decompress extended 274 :start 1 :end 5) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "XX001" (pglz-decompress extended 274 :start 1 :end 5))))
       ;; Prefix/suffix cannot complete a truncated tag or hide trailing bytes.
       (dolist (end '(2 3 4 5 7))
-        (rove:ok (equal "XX001"
-                        (handler-case (progn (pglz-decompress buffer 6 :start 2 :end end) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "XX001" (pglz-decompress buffer 6 :start 2 :end end))))
       (dolist (bounds '((-1 2) (3 2) (0 9)))
         (rove:ok (handler-case
                      (progn (pglz-decompress buffer 0 :start (first bounds) :end (second bounds)) nil)
                    (error () t))))
       ;; An empty range cannot satisfy a nonempty output, regardless of padding.
-      (rove:ok (equal "XX001"
-                      (handler-case (progn (pglz-decompress buffer 1 :start 4 :end 4) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "XX001" (pglz-decompress buffer 1 :start 4 :end 4)))))
 
 (rove:deftest test-pglz-validation-without-output
     (let ((buffer (make-array 7 :element-type '(unsigned-byte 8)
@@ -72,9 +66,7 @@
       (rove:ok (pglz-validate span 6 :start 1 :end 5))
       (rove:ok (equalp (pglz-decompress span 6 :start 1 :end 5) #(97 97 97 97 97 97)))
       (dolist (function (list #'pglz-validate #'pglz-decompress))
-        (rove:ok (equal "XX001"
-                        (handler-case (progn (funcall function span 6 :start 1 :end 4) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "XX001" (funcall function span 6 :start 1 :end 4))))))
 
 (rove:deftest test-pglz-match-expansion-at-copy-boundaries
     (dolist (offset '(1 4 5 31 32 63 128 255 256 4095))
@@ -148,9 +140,7 @@
                           4098 4095 3 (1- end)
                           (lambda (consume)
                             (loop for i from 1 below end do (funcall consume (aref stream i)))))))
-        (rove:ok (equal "XX001"
-                        (handler-case (progn (pglz-decompress stream 4098 :start 1 :end (1- end)) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "XX001" (pglz-decompress stream 4098 :start 1 :end (1- end)))))))
 
 (rove:deftest test-pglz-c-codec-golden-streams
     ;; PostgreSQL src/common/pg_lzcompress.c, PGLZ_strategy_default.
@@ -235,16 +225,11 @@
           (let ((truncated (subseq stream 0 (1- (length stream))))
                 (trailing (concatenate '(vector (unsigned-byte 8)) stream #(0))))
             (dolist (bad (list truncated trailing))
-              (rove:ok (equal "XX001"
-                              (handler-case (progn (decode bad (length data) 0 1) nil)
-                                (pg-error (condition) (pg-error-sqlstate condition)))))))))
+              (rove:ok (signals-sqlstate-p "XX001" (decode bad (length data) 0 1)))))))
       (let ((overlap #(2 97 15 1 255)))
         (rove:ok (equalp (make-array 10 :element-type '(unsigned-byte 8) :initial-element 97)
                          (decode overlap 274 260 10)))
-        (rove:ok (equal "XX001"
-                        (handler-case
-                            (progn (decode #(2 97 15 1) 274 0 1) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "XX001" (decode #(2 97 15 1) 274 0 1))))))
 
 (rove:deftest test-pglz-default-threshold
     ;; The stream is exactly floor(33 * 0.75) bytes, which is rejected.

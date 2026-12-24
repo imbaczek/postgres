@@ -119,7 +119,4 @@
                 (rove:ok (zerop (getf source :oldest-commit-ts-xid))))))))))
 
 (rove:deftest checkpoint-commit-ts-generated-historical-reporting
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'historical-commit-ts-reporting-ignores-installed-policy
-                                         :seed 247))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))))
+    (unit-check-property 'historical-commit-ts-reporting-ignores-installed-policy :seed 247))

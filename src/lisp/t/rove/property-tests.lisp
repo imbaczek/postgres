@@ -361,12 +361,6 @@
                      do (setf (top-n-key-cutoff-value cutoff) inactive)
                      never (rejected bound))))))
 
-(defun unit-check-property (name)
-  "Run a registered property and retain its seed/counterexample in failure output."
-  (let* ((data (cl-spec:result-data (cl-spec:run-property name :seed 42)))
-         (passed (eq :passed (getf data :status))))
-    (rove:ok passed (if passed (format nil "~s passed" name) (format nil "~s" data)))))
-
 (rove:deftest generated-unit-key-comparison
     (let* ((data (cl-spec:result-data (cl-spec:check-function 'key-compare :trials 200 :seed 42)))
            (passed (eq :passed (getf data :status))))

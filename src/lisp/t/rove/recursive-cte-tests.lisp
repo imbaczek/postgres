@@ -64,9 +64,7 @@
                    (subquery-test-rows "WITH c(n) AS (VALUES (4), (8)) VALUES ((SELECT min(n) FROM c)), ((SELECT max(n) FROM c)), (1)")))
   (rove:ok (equalp (list (list +null+) (list +null+) (list 2147483648))
                    (subquery-test-rows "VALUES (NULL), (NULL), (2147483648::bigint)")))
-  (rove:ok (equal "42601"
-                  (handler-case (progn (parse-statements "VALUES (1),(1,2)") nil)
-                    (pg-error (condition) (pg-error-sqlstate condition))))))
+  (rove:ok (signals-sqlstate-p "42601" (parse-statements "VALUES (1),(1,2)"))))
 
 (rove:deftest values-ordering-evaluates-seed-once
     (let* ((*catalog* (make-catalog))

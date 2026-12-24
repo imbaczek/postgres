@@ -32,8 +32,7 @@
         (setf (aref *query-parameter-values* 1) +null+)
         (rove:ok (eq (eval-expr second nil) +null+))))
   (let ((*query-parameter-types* nil))
-    (rove:ok (handler-case (progn (analyze-expr '(:parameter 1) nil) nil)
-               (pg-error (condition) (string= (pg-error-sqlstate condition) "42P02"))))))
+    (rove:ok (signals-sqlstate-p "42P02" (analyze-expr '(:parameter 1) nil)))))
 
 (rove:deftest test-typed-parameter-query-plan-reuses-bindings
     (let* ((*query-parameter-types* #(:int4 :text))
@@ -45,8 +44,7 @@
       (map-query-plan-rows plan nil (lambda (row) (push (copy-seq (car row)) rows)))
       (rove:ok (equalp (nreverse rows) (list (vector 3 "one") (vector 8 +null+)))))
   (rove:ok (handler-case (progn (tokenize "$1junk") nil) (error () t)))
-  (rove:ok (handler-case (progn (analyze-expr '(:parameter 0) nil) nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "42P02")))))
+  (rove:ok (signals-sqlstate-p "42P02" (analyze-expr '(:parameter 0) nil))))
 
 (defun logical-test-extended-statement-start
     (registration &optional (advance-command-p *statement-command-start-advance-p*))
@@ -328,19 +326,14 @@
       (setf (gethash "s" (extended-query-state-statements *extended-query-state*)) statement)
       (unwind-protect
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
-             (rove:ok (handler-case
-                          (progn (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ())
-                                                           payload) nil)
-                        (pg-error (condition) (string= (pg-error-sqlstate condition) "22021"))))
+             (rove:ok (signals-sqlstate-p "22021" (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ())
+                                                                            payload)))
              (rove:ok (null (gethash "p" (extended-query-state-portals *extended-query-state*))))
              (dolist (invalid '(#(255) #(195) #(192 128) #(237 160 128)))
-               (rove:ok (handler-case
-                            (progn (extended-apply-operation
-                                    out (list :bind "p" "s" '(0)
-                                              (list (cons 0 (length invalid))) nil)
-                                    (coerce invalid '(vector (unsigned-byte 8))))
-                                   nil)
-                          (pg-error (condition) (string= (pg-error-sqlstate condition) "22021"))))
+               (rove:ok (signals-sqlstate-p "22021" (extended-apply-operation
+                                                     out (list :bind "p" "s" '(0)
+                                                               (list (cons 0 (length invalid))) nil)
+                                                     (coerce invalid '(vector (unsigned-byte 8))))))
                (rove:ok (null (gethash "p" (extended-query-state-portals *extended-query-state*)))))
              (setf (extended-statement-types statement) #(17))
              (extended-apply-operation out '(:bind "p" "s" (1) ((0 . 3)) ()) payload)
@@ -413,10 +406,8 @@
             (make-extended-statement :types #(:int4)))
       (unwind-protect
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
-             (rove:ok (handler-case
-                          (progn (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ())
-                                                           (string->bytes "bad")) nil)
-                        (pg-error (condition) (string= (pg-error-sqlstate condition) "25P02"))))
+             (rove:ok (signals-sqlstate-p "25P02" (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ())
+                                                                            (string->bytes "bad"))))
              (rove:ok (null (gethash "p" (extended-query-state-portals *extended-query-state*)))))
         (when (probe-file path) (delete-file path)))))
 
@@ -628,13 +619,8 @@
              (rove:ok (equal (getf (first (parse-statements "DEALLOCATE PREPARE")) :name)
                              "prepare"))
              (dolist (sql '("DEALLOCATE" "DEALLOCATE \"\"" "DEALLOCATE PREPARE \"\""))
-               (rove:ok (equal (handler-case (parse-statements sql)
-                                 (pg-error (condition) (pg-error-sqlstate condition)))
-                               "42601")))
-             (rove:ok (equal (handler-case
-                                 (exec-deallocate out (first (parse-statements "DEALLOCATE plan")))
-                               (pg-error (condition) (pg-error-sqlstate condition)))
-                             "26000")))
+               (rove:ok (signals-sqlstate-p "42601" (parse-statements sql))))
+             (rove:ok (signals-sqlstate-p "26000" (exec-deallocate out (first (parse-statements "DEALLOCATE plan"))))))
         (when (probe-file path) (delete-file path)))))
 
 (rove:deftest test-extended-failed-unnamed-parse-preserves-portal
@@ -1377,8 +1363,7 @@
       (unwind-protect
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
              (dolist (operation '((:describe #\S "s") (:describe #\P "p")))
-               (rove:ok (handler-case (progn (extended-apply-operation out operation #()) nil)
-                          (pg-error (condition) (string= (pg-error-sqlstate condition) "25P02")))))
+               (rove:ok (signals-sqlstate-p "25P02" (extended-apply-operation out operation #()))))
              (rove:ok (zerop (file-position out))))
         (when (probe-file path) (delete-file path)))))
 

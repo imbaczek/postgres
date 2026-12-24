@@ -34,11 +34,7 @@
             (equalp prefix (read-bounded-regular-file path (length bytes))))))))))
 
 (rove:deftest continuation-selector-absence-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-selector-absence-keeps-bootstrap-temporary-unselected
-                                         :seed 11915 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 40 (getf result :trials)))))
+    (unit-check-property 'continuation-selector-absence-keeps-bootstrap-temporary-unselected :seed 11915 :profile :normal :expected-trials 40))
 
 (rove:deftest continuation-selector-observation-keeps-stable-and-prepared-files
     (dolist (prepared '(nil t))

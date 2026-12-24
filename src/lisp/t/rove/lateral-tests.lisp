@@ -23,15 +23,13 @@
   (rove:ok (equal '((7 8))
                   (subquery-test-rows "SELECT d.y,d.z FROM (SELECT 7 AS x,8 AS z) d(y)")))
   (rove:ok
-   (handler-case
-       (progn (prepare-select (first (parse-statements "SELECT * FROM (SELECT 7) d(x,y)"))) nil)
-     (pg-error (condition) (string= "42P10" (pg-error-sqlstate condition))))))
+   (signals-sqlstate-p "42P10" (prepare-select (first (parse-statements "SELECT * FROM (SELECT 7) d(x,y)"))))))
 
 (rove:deftest lateral-function-ordinality-in-materialized-cte
-  (rove:ok
-   (equal '((2 22 2) (2 23 3) (4 42 2) (4 43 3))
-          (subquery-test-rows
-           "WITH q AS MATERIALIZED (
+    (rove:ok
+     (equal '((2 22 2) (2 23 3) (4 42 2) (4 43 3))
+            (subquery-test-rows
+             "WITH q AS MATERIALIZED (
               SELECT l.factor, r.value, r.ordinality
               FROM unnest(ARRAY[2,4]) AS l(factor)
               CROSS JOIN LATERAL generate_series(l.factor*10+1,l.factor*10+3)
@@ -48,8 +46,7 @@
                   ("SELECT b.y FROM (SELECT 1 AS x) a RIGHT JOIN LATERAL (SELECT a.x AS y) b ON true" "42P10")
                   ("SELECT b.y FROM (SELECT 1 AS x) a FULL JOIN LATERAL (SELECT a.x AS y) b ON true" "42P10")
                   ("SELECT b.y FROM LATERAL (SELECT a.x AS y) b CROSS JOIN (SELECT 1 AS x) a" "42P01")))
-      (rove:ok (handler-case (progn (prepare-select (first (parse-statements (first case)))) nil)
-                 (pg-error (condition) (string= (second case) (pg-error-sqlstate condition))))
+      (rove:ok (signals-sqlstate-p (second case) (prepare-select (first (parse-statements (first case)))))
                (first case)))
   (rove:ok (equal '((2)) (subquery-test-rows
                           "SELECT b.y FROM (SELECT 1 AS x) a RIGHT JOIN LATERAL (SELECT 2 AS y) b ON true")))
@@ -95,13 +92,9 @@
                      (push cache closed)
                      (funcall close-cache cache)))
              (rove:ok
-              (handler-case
-                  (progn
-                    (make-subquery-scan-iterator
-                     '(:subquery-scan 0 42 (:unsupported))
-                     (list (list :table (make-pg-class :oid 42))))
-                    nil)
-                (pg-error (condition) (string= "0A000" (pg-error-sqlstate condition)))))
+              (signals-sqlstate-p "0A000" (make-subquery-scan-iterator
+                                           '(:subquery-scan 0 42 (:unsupported))
+                                           (list (list :table (make-pg-class :oid 42))))))
              (rove:ok (and (= 1 (length closed)) (hash-table-p (first closed))))
              (rove:ok (eq parent-frames *subquery-outer-frames*)))
         (setf (symbol-function 'close-cte-frame-cache) close-cache))))

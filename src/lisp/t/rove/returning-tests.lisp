@@ -298,8 +298,7 @@
                (rove:ok (query-execution-owner-closed-p owner))
                (rove:ok (zerop *active-snapshots*))
                (rove:ok
-                (handler-case (progn (extended-apply-operation stream '(:execute "p" 1) #()) nil)
-                  (pg-error (condition) (string= "55000" (pg-error-sqlstate condition)))))
+                (signals-sqlstate-p "55000" (extended-apply-operation stream '(:execute "p" 1) #())))
                (rove:ok (= 1 (car calls)))
                (rove:ok (equal (mapcar #'car (select-portal-test-frames stream)) '(#\1 #\2)))))
            :after-finish (when (eq phase :receiver) #'leave))))))
@@ -440,8 +439,7 @@
              (rove:ok (plusp (query-temp-quota-used-bytes quota)))
              (let ((*query-temp-file-limit-bytes* (1+ (query-temp-quota-used-bytes quota))))
                (rove:ok
-                (handler-case (progn (extended-apply-operation stream '(:execute "two" 1) #()) nil)
-                  (pg-error (condition) (string= (pg-error-sqlstate condition) "53400")))))
+                (signals-sqlstate-p "53400" (extended-apply-operation stream '(:execute "two" 1) #()))))
              (rove:ok (query-execution-owner-closed-p one))
              (rove:ok (query-execution-owner-closed-p two))
              (rove:ok (zerop *active-snapshots*))
@@ -609,9 +607,7 @@
             (make-extended-portal :statement statement :values #() :returns-rows-p t :result-formats #()))
       (dolist (operation '((:describe #\S "s") (:describe #\P "p")))
         (rove:ok
-         (handler-case
-             (progn (extended-apply-operation nil operation #()) nil)
-           (pg-error (condition) (string= (pg-error-sqlstate condition) "25P02")))))))
+         (signals-sqlstate-p "25P02" (extended-apply-operation nil operation #()))))))
 
 (defun returning-compatible-column-lists-p (columns expected)
   ;; Format is a Bind choice, independent of the result tuple descriptor.

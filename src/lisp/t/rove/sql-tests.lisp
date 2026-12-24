@@ -377,9 +377,7 @@
                          "SELECT r::text,count(*) FROM (SELECT q AS r FROM (SELECT 1 AS id,'{}'::jsonb AS j UNION ALL SELECT 1,'{}'::jsonb) q) s GROUP BY r")))))
   (dolist (json '("'{}'::json" "NULL::json"))
     (let ((sql (format nil "SELECT r,count(*) FROM (SELECT q AS r FROM (SELECT 1 AS id,~a AS j UNION ALL SELECT 1,~a) q) s GROUP BY r" json json)))
-      (rove:ok (equal "42883"
-                      (handler-case (progn (subquery-test-rows sql) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition))))
+      (rove:ok (signals-sqlstate-p "42883" (subquery-test-rows sql))
                sql))))
 
 (cl-spec:defproperty record-grouping-prefix-determines-groups
@@ -396,10 +394,7 @@
     (equal (reverse result) (list (list prefix 1) (list (+ prefix delta) 1)))))
 
 (rove:deftest generated-record-grouping-prefix
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'record-grouping-prefix-determines-groups :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'record-grouping-prefix-determines-groups :expected-trials 100))
 
 (rove:deftest record-distinct-lineage-stops-at-slot-and-volatility-boundaries
     (let ((sql "SELECT DISTINCT r FROM (SELECT c AS c,q AS r FROM (SELECT '{}'::json AS j) c CROSS JOIN (SELECT 1 AS id UNION ALL SELECT 2) q) s GROUP BY r"))
@@ -407,9 +402,7 @@
 
 (rove:deftest record-distinct-volatile-projection-is-a-barrier
     (let ((sql "SELECT DISTINCT r FROM (SELECT q AS r,random() AS x FROM (SELECT '{}'::json AS j) q) s CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) n"))
-      (rove:ok (equal "42883"
-                      (handler-case (progn (subquery-test-rows sql) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))) sql)))
+      (rove:ok (signals-sqlstate-p "42883" (subquery-test-rows sql)) sql)))
 
 (rove:deftest distinct-on-keys-use-aliases-ordinals-and-hidden-expressions
     (let* ((ast (first (parse-statements
@@ -426,9 +419,7 @@
       (dolist (sql '("SELECT DISTINCT ON (1) 7 AS chosen, 2 AS other ORDER BY other, chosen"
                      "SELECT DISTINCT ON (3) 7 AS chosen, 2 AS other"
                      "SELECT DISTINCT ON (1) x, x FROM (VALUES (7)) AS q(x) ORDER BY 2"))
-        (rove:ok (equal "42P10"
-                        (handler-case (progn (subquery-test-rows sql) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))
+        (rove:ok (signals-sqlstate-p "42P10" (subquery-test-rows sql))
                  sql))))
 
 (rove:deftest instrumented-distinct-on-closes-sort-readers
@@ -458,10 +449,7 @@
          (sql-compare ">" right left))))
 
 (rove:deftest generated-record-prefix-comparison
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'record-prefix-determines-comparison :seed 42))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'record-prefix-determines-comparison :expected-trials 200))
 
 (defun map-rove-sorted-distinct (rows keys function)
   (with-query-temp-files ()
@@ -491,12 +479,9 @@
           (let* ((record (record 1 :json "{}"))
                  (values (vector record)))
             (rove:ok
-             (equal "42883"
-                    (handler-case
-                        (map-rove-sorted-distinct
-                         (list (cons values values) (cons values values))
-                         '((:col 1 :type :record)) (lambda (row) (declare (ignore row))))
-                      (pg-error (condition) (pg-error-sqlstate condition))))))))))
+             (signals-sqlstate-p "42883" (map-rove-sorted-distinct
+                                          (list (cons values values) (cons values values))
+                                          '((:col 1 :type :record)) (lambda (row) (declare (ignore row)))))))))))
 
 (rove:deftest record-distinct-preserves-constant-projection-lineage
     (dolist (sql '("SELECT DISTINCT r FROM (SELECT q AS r FROM (SELECT '{\"a\":1}'::json AS j) q) s CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) n"
@@ -512,9 +497,7 @@
   (dolist (sql '("WITH s AS MATERIALIZED (SELECT q AS r FROM (SELECT '{\"a\":1}'::json AS j) q) SELECT DISTINCT r FROM s CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) n"
                  "SELECT DISTINCT r FROM (SELECT q AS r FROM (SELECT '{\"a\":1}'::json AS j) q LIMIT 1) s CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) n"
                  "SELECT DISTINCT r FROM (SELECT q AS r FROM (SELECT 1 AS n UNION ALL SELECT 2) n LEFT JOIN (SELECT '{\"a\":1}'::json AS j) q ON n.n = 1) s CROSS JOIN (SELECT 1 AS m UNION ALL SELECT 2) m"))
-    (rove:ok (equal "42883"
-                    (handler-case (progn (subquery-test-rows sql) nil)
-                      (pg-error (condition) (pg-error-sqlstate condition))))
+    (rove:ok (signals-sqlstate-p "42883" (subquery-test-rows sql))
              sql)))
 
 (cl-spec:defproperty record-distinct-projection-depth
@@ -530,10 +513,7 @@
       (null (select-distinct-keys prepared)))))
 
 (rove:deftest generated-record-distinct-projection-lineage
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'record-distinct-projection-depth :seed 42))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 40 (getf result :trials)))))
+    (unit-check-property 'record-distinct-projection-depth :expected-trials 40))
 
 (rove:deftest test-sql-strict-let-evaluation
     (let ((evaluations '()))
@@ -610,10 +590,7 @@
         (flet ((receive-row (row)
                  (push (copy-seq row) rows)
                  nil))
-          (rove:ok (string= "42804"
-                            (handler-case
-                                (map-plpgsql-return-query-select setting '(("value" :int4)) #'receive-row)
-                              (pg-error (condition) (pg-error-sqlstate condition)))))
+          (rove:ok (signals-sqlstate-p "42804" (map-plpgsql-return-query-select setting '(("value" :int4)) #'receive-row)))
           (map-plpgsql-return-query-select empty '(("value" :int4)) #'receive-row)
           (map-plpgsql-return-query-select nested '(("value" :int4)) #'receive-row)
           (map-plpgsql-return-query-select (statement "SELECT 3") '(("value" :int4)) #'receive-row)
@@ -845,9 +822,7 @@
             (rove:ok (eq first hit))
             (rove:ok (= 71 (eval-expr (first (third hit)) nil))))
           (let ((*query-parameter-types* #()) (*query-parameter-values* #()))
-            (rove:ok (equal "42P02"
-                            (handler-case (cached-dynamic-plpgsql-return-query-call query entry)
-                              (pg-error (condition) (pg-error-sqlstate condition))))))
+            (rove:ok (signals-sqlstate-p "42P02" (cached-dynamic-plpgsql-return-query-call query entry))))
           (let ((*query-parameter-types* (vector :int8)))
             (let ((wide (cached-dynamic-plpgsql-return-query-call query entry)))
               (rove:ok (= 20002 (getf (cdddr wide) :routine-oid))))
@@ -949,9 +924,7 @@
                     (write-string "SELECT 1; " stream)
                     (dotimes (index 65)
                       (write-string "END; " stream)))))
-      (rove:ok (equal "54001"
-                      (handler-case (progn (parse-statements nested) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition))))))
+      (rove:ok (signals-sqlstate-p "54001" (parse-statements nested))))
   (rove:ok (eq :select (getf (first (parse-statements "SELECT 1")) :type))))
 
 (rove:deftest projected-top-n-retains-hidden-keys-across-spill
@@ -1982,9 +1955,7 @@
            (not (null (member key (where-conjuncts tree) :test #'eq)))))))
 
 (rove:deftest exact-index-probe-retains-residual-filters
-    (let ((data (cl-spec:result-data (cl-spec:run-property 'index-residual-preserves-conjuncts :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 64 (getf data :trials))))
+    (unit-check-property 'index-residual-preserves-conjuncts :expected-trials 64)
   (let* ((table (make-pg-class :oid 91011 :name "single_key"
                                :columns (vector (make-pg-column :type :int2))))
          (index (make-pg-index :oid 91013 :table-oid 91011 :columns '(1)))
@@ -2651,3 +2622,159 @@
                      (vector 10 +null+ 30) #(20) nil nil nil nil)
             #(10 20 30))
            "greedy join execution writes rows into source-order Var slots"))
+
+(rove:deftest sql-regex-and-pg-are-coverage
+    (let ((nl (format nil "a~%b")))
+      (dolist (c `(("abc" "a.c" "" t) ("abc" "a.c" "i" t) ("ABC" "a.c" "c" nil)
+                                      ("ABC" "a.c" "i" t) (,nl "a.b" "s" t) (,nl "a.b" "n" nil)
+                                      (,nl "^b" "m" t) (,nl "^b" "p" nil) (,nl "a.b" "w" t)
+                                      ("abc" "a b c" "x" t) ("abc" "a b c" "t" nil)
+                                      ("a+b" "a+b" "q" t) ("aab" "a+b" "q" nil) ("abc" "a\\(b\\)c" "b" t)
+                                      ("abc" "***=a+b" "" nil) ("a+b" "***=a+b" "" t) ("abc" "***:ab" "b" t)
+                                      ("foobar" "^foo" "" t) ("foobar" "bar$" "" t)
+                                      ("foobar" "\\Afoo" "" t) ("foobar" "bar\\Z" "" t)
+                                      ("foo bar" "\\mfoo\\M" "" t) ("foobar" "\\mfoo\\M" "" nil)
+                                      ("foo bar" "\\yfoo\\y" "" t) ("foobar" "\\Ybar" "" t)
+                                      ("a1Z_ " "[a-z][0-9][A-Z]_\\s" "" t)
+                                      ("a1" "\\d\\D" "" nil) ("1a" "\\d\\D" "" t)
+                                      ("a1" "[[:alpha:]][[:digit:]]" "" t) ("Az" "[[:upper:]][[:lower:]]" "" t)
+                                      ("a " "[[:alnum:]][[:space:]]" "" t) ("!" "[^a-zA-Z0-9]" "" t)
+                                      ("cat" "dog|cat|bird" "" t) ("abbc" "(?:a)(b{2,3}?)c" "" t)
+                                      ("abab" "(ab)\\1" "" t) ("abac" "(ab)\\1" "" nil)
+                                      ("aaabbb" "(a+)\\1" "" t)
+                                      ("foobar" "foo(?=bar)" "" t) ("foobaz" "foo(?=bar)" "" nil)
+                                      ("foobaz" "foo(?!bar)" "" t) ("foobar" "foo(?!bar)" "" nil)
+                                      ("foobar" "(?<=foo)bar" "" t) ("xxbar" "(?<=foo)bar" "" nil)
+                                      ("xxbar" "(?<!foo)bar" "" t) ("foobar" "(?<!foo)bar" "" nil)
+                                      ("abbbbb" "ab{2,5}" "" t) ("a" "ab{2,5}" "" nil)
+                                      ("ab" "ab*?" "" t) ("abb" "ab+?" "" t)
+                                      ("éà" "é." "" t) ("αβγ" "α.γ" "" t) ("日本語" "日本." "" t)
+                                      ("αβ" "(α)\\1" "" nil) ("αα" "(α)\\1" "" t)))
+        (destructuring-bind (text pat opts expected) c
+          (rove:ok (eq expected (not (null (sql-regexp-like text pat opts))))
+                   (format nil "~s ~s ~s" text pat opts)))))
+  (dolist (c '(("~" "abc" "b" t) ("!~" "abc" "z" t) ("~*" "ABC" "b" t)
+               ("!~*" "ABC" "z" t) ("~" "abc" "z" nil) ("!~" "abc" "b" nil)))
+    (destructuring-bind (op left right expected) c
+      (rove:ok (eq expected (sql-regex-operator op left right)))))
+  (rove:ok (eq +null+ (sql-regex-operator "~" +null+ "a")))
+  (rove:ok (eq +null+ (sql-regex-operator "~" "a" +null+)))
+  (dolist (op '("~" "!~" "~*" "!~*"))
+    (rove:ok (regex-operator-p op)))
+  (rove:ng (regex-operator-p "~~"))
+  (rove:ok (equal "123" (sql-regex-substring "abc123def" "([0-9]+)")))
+  (rove:ok (equal "abc" (sql-regex-substring "abcdef" "a.c")))
+  (rove:ok (eq +null+ (sql-regex-substring "abcdef" "[0-9]+")))
+  (dolist (c '(("abc" "a%c" "\\" "abc") ("abc" "a_c" "\\" "abc")
+               ("abbbc" "a(b|d)+c" "\\" "abbbc") ("abc" "a[b-d]c" "\\" "abc")
+               ("a%c" "a\\%c" "\\" "a%c") ("abc" "a?b*c" "\\" "abc")
+               ("abbc" "ab{2}c" "\\" "abbc") ("xyz" "a%c" "\\" :null)))
+    (destructuring-bind (text pat esc expected) c
+      (rove:ok (equal (if (eq expected :null) +null+ expected)
+                      (sql-similar-substring text pat esc))
+               (format nil "~s ~s" text pat))))
+  (rove:ok (signals-sqlstate-p "22023" (sql-regexp-like "a" "a" "z")))
+  (rove:ok (signals-sqlstate-p "22023" (sql-regexp-like "a" "a" "g")))
+  (rove:ok (signals-sqlstate-p "2201B" (sql-regexp-like "a" "a" "qm")))
+  (rove:ok (signals-sqlstate-p "2201B" (sql-regex-match-p "a" "(unclosed"))))
+
+(rove:deftest sql-datetime-and-interval-coverage
+    (let ((utc (sql-load-timezone "UTC"))
+          (d (sql-date-input "2024-02-29")))
+      (rove:ok (equal "2024-02-29" (sql-date-output d :iso :mdy)))
+      (rove:ok (equal "02/29/2024" (sql-date-output d :sql :mdy)))
+      (rove:ok (equal "29.02.2024" (sql-date-output d :german :dmy)))
+      (rove:ok (eql (sql-date-input "2024-03-01") (sql-date-arithmetic "+" d 1 :date :int4)))
+      (rove:ok (eql (sql-date-input "2024-02-28") (sql-date-arithmetic "-" d 1 :date :int4)))
+      (rove:ok (eql 1 (sql-date-arithmetic "-" (sql-date-input "2024-03-01") d :date :date)))
+      (dolist (c '(("2024-01-15" :mdy "2024-01-15") ("01/15/2024" :mdy "2024-01-15")
+                   ("15/01/2024" :dmy "2024-01-15") ("2024/01/15" :ymd "2024-01-15")
+                   ("infinity" :mdy "infinity") ("-infinity" :mdy "-infinity")
+                   ("2024-01-15 BC" :mdy "2024-01-15 BC")))
+        (destructuring-bind (input order expected) c
+          (rove:ok (equal expected (sql-date-output (sql-date-input input nil order))))))
+      (rove:ok (signals-sqlstate-p "22008" (sql-date-input "2023-02-29")))
+      (rove:ok (signals-sqlstate-p "22007" (sql-date-input "not-a-date")))
+      (dolist (c '(("00:00:00" -1 "00:00:00") ("12:34:56" -1 "12:34:56")
+                   ("23:59:59.123456" -1 "23:59:59.123456") ("24:00:00" -1 "24:00:00")
+                   ("12:34:56.1234" 2 "12:34:56.12")))
+        (destructuring-bind (input typmod expected) c
+          (rove:ok (equal expected (sql-time-output (sql-time-input input typmod))))))
+      (rove:ok (signals-sqlstate-p "22008" (sql-time-input "25:00:00" -1)))
+      (dolist (c '(("12:34:56+02" "12:34:56+02") ("12:34:56-05:30" "12:34:56-05:30")
+                   ("12:34:56Z" "12:34:56+00") ("01:02:03.5+00:00" "01:02:03.5+00")))
+        (destructuring-bind (input expected) c
+          (rove:ok (equal expected (sql-timetz-output (sql-timetz-input input -1 utc))))))
+      ;; PostgreSQL timetz_cmp_internal breaks equal-UTC ties by zone-west descending.
+      (let ((t-utc (sql-timetz-input "12:00:00+00" -1 utc))
+            (t-p2 (sql-timetz-input "14:00:00+02" -1 utc))
+            (t-later (sql-timetz-input "13:00:00+00" -1 utc)))
+        (rove:ok (eql 0 (sql-timetz-compare t-utc t-utc)))
+        (rove:ok (eql 1 (sql-timetz-compare t-utc t-p2)))
+        (rove:ok (eql -1 (sql-timetz-compare t-p2 t-utc)))
+        (rove:ok (eql -1 (sql-timetz-compare t-utc t-later))))
+      (dolist (c '(("1 year 2 mons 3 days 04:05:06.5" "1 year 2 mons 3 days 04:05:06.5")
+                   ("-2 days -03:04:05" "-2 days -03:04:05")
+                   ("P1Y2M3DT4H5M6S" "1 year 2 mons 3 days 04:05:06")
+                   ("PT30M" "00:30:00") ("P2W" "14 days")
+                   ("P1DT2H3M4.5S" "1 day 02:03:04.5")
+                   ("1-2" "1 year 2 mons") ("3 04:05:06" "3 days 04:05:06")
+                   ("15 minutes" "00:15:00") ("2 hours ago" "-02:00:00") ("0" "00:00:00")))
+        (destructuring-bind (input expected) c
+          (rove:ok (equal expected (sql-interval-output (sql-interval-input input))) input)))
+      (let ((iv (sql-interval-input "1 year 2 mons 3 days 04:05:06.789")))
+        (rove:ok (equal "" (sql-interval-typmod-sql -1)))
+        (dolist (c `((,(sql-interval-typmod 32767 2) "(2)"
+                                                     "1 year 2 mons 3 days 04:05:06.79")
+                     (,(sql-interval-typmod 4 #xffff) " year" "1 year")
+                     (,(sql-interval-typmod 6 #xffff) " year to month" "1 year 2 mons")
+                     (,(sql-interval-typmod 8 #xffff) " day" "1 year 2 mons 3 days")))
+          (destructuring-bind (tm expected-sql expected-val) c
+            (rove:ok (equal expected-sql (sql-interval-typmod-sql tm)))
+            (rove:ok (equal expected-val
+                            (sql-interval-output (sql-interval-adjust-typmod iv tm)))))))
+      (rove:ok (signals-sqlstate-p "22007" (sql-interval-input "not an interval")))
+      (rove:ok (signals-sqlstate-p "22007" (sql-interval-input "-P1DT2H3M4.5S")))
+      (let ((ts (sql-timestamp-input "2024-02-29 12:34:56.123456" -1 t utc)))
+        (rove:ok (eql ts (sql-timestamp-input "2024-02-29T12:34:56.123456Z" -1 t utc))))
+      (rove:ok (eql (sql-timestamp-input "epoch" -1 t utc)
+                    (sql-timestamp-input "1970-01-01 00:00:00+00:00" -1 t utc)))
+      (rove:ok (eql #x7fffffffffffffff (sql-timestamp-input "infinity" -1 t utc)))
+      (rove:ok (eql (- #x8000000000000000) (sql-timestamp-input "-infinity" -1 t utc)))
+      (rove:ok (signals-sqlstate-p "22007" (sql-timestamp-input "bad-ts" -1 nil utc)))))
+
+(rove:deftest sql-builtin-eval-coverage
+    (dolist (c `(("SELECT abs(-5), sign(-3), mod(10, 3), power(2, 3), sqrt(16.0), cbrt(27.0)"
+                  (5 -1.0d0 1 8.0d0 ,(make-sql-decimal 4000000000000000 15) 3.0000000000000004d0))
+                 ("SELECT ceil(1.2), floor(1.8), round(1.567, 2), trunc(1.567, 1)"
+                  (,(make-sql-decimal 2 0) ,(make-sql-decimal 1 0)
+                                           ,(make-sql-decimal 157 2) ,(make-sql-decimal 15 1)))
+                 ("SELECT exp(0.0), ln(1.0), log10(100.0)"
+                  (,(make-sql-decimal 10000000000000000 16)
+                   ,(make-sql-decimal 0 16)
+                   ,(make-sql-decimal 20000000000000000 16)))
+                 ("SELECT sin(0.0), cos(0.0), tan(0.0), asin(0.0), acos(1.0), atan(0.0), atan2(0.0, 1.0)"
+                  (0.0d0 1.0d0 0.0d0 0.0d0 0.0d0 0.0d0 0.0d0))
+                 ("SELECT degrees(0.0), radians(0.0), pi(), div(10, 3), factorial(5), gcd(12, 8), lcm(4, 6)"
+                  (0.0d0 0.0d0 ,pi ,(make-sql-decimal 3 0) ,(make-sql-decimal 120 0) 4 12))
+                 ("SELECT length('abc'), char_length('hé'), octet_length('hé'), bit_length('a')"
+                  (3 2 3 8))
+                 ("SELECT upper('ab'), lower('AB'), initcap('hello world'), left('abcd', 2), right('abcd', 2)"
+                  ("AB" "ab" "Hello World" "ab" "cd"))
+                 ("SELECT btrim('  a  '), ltrim('  a'), rtrim('a  '), strpos('abc', 'b'), position('b' in 'abc')"
+                  ("a" "a" "a" 2 2))
+                 ("SELECT overlay('Txxxxas' placing 'hom' from 2 for 4), concat('a', NULL, 'b')"
+                  ("Thomas" "ab"))
+                 ("SELECT concat_ws(',', 'a', NULL, 'b'), substr('abcd', 2, 2), starts_with('abc', 'a')"
+                  ("a,b" "bc" t))
+                 ("SELECT coalesce(NULL, 1, 2), nullif(1, 1), greatest(1, 3, 2), least(1, 3, 2)"
+                  (1 ,+null+ 3 1))
+                 ("SELECT array_length(ARRAY[1,2,3], 1), cardinality(ARRAY[1,2,3]), array_to_string(ARRAY[1,2], ',')"
+                  (3 3 "1,2"))
+                 ("SELECT pg_typeof(1), pg_typeof('a'::text)" (23 25))))
+      (destructuring-bind (sql expected) c
+        (let* ((stmt (first (parse-statements sql)))
+               (actual (mapcar (lambda (tg)
+                                 (eval-expr (analyze-expr (getf tg :expr) nil) nil))
+                               (getf stmt :targets))))
+          (rove:ok (equalp expected actual) sql)))))

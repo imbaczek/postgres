@@ -38,11 +38,7 @@
         (error () t)))))
 
 (rove:deftest continuation-cleanup-effect-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-effect-keeps-unaffected-resources
-                                         :seed 11917 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 40 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-effect-keeps-unaffected-resources :seed 11917 :profile :normal :expected-trials 40))
 
 (rove:deftest continuation-cleanup-effect-rename-and-partial-tombstones
     (multiple-value-bind (root rows) (unit-cold-cleanup-ledger)

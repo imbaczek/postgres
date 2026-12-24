@@ -37,10 +37,7 @@
 (rove:deftest imported-origin-history-generated-contracts
     (dolist (property '(imported-origin-history-keeps-ancestor-intervals
                         imported-origin-history-refuses-sibling-branches))
-      (let ((result (cl-spec:result-data
-                     (cl-spec:run-property property :seed 49310 :profile :normal))))
-        (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-        (rove:ok (= 200 (getf result :trials))))))
+      (unit-check-property property :seed 49310 :profile :normal :expected-trials 200)))
 
 (rove:deftest imported-origin-history-refuses-rewritten-forks
     (multiple-value-bind (bytes history fork parent) (unit-imported-origin-history 9 4 2)

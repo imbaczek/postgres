@@ -39,10 +39,7 @@
          (when witness (sb-posix:close witness)))))))
 
 (rove:deftest staging-observer-prefix-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'observed-promotion-prefix-keeps-owned-inode-and-bytes
-                                       :seed 315933))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'observed-promotion-prefix-keeps-owned-inode-and-bytes :seed 315933))
 
 (rove:deftest staging-observer-history-retains-install-inode-through-alias-removal
     (call-with-unit-promotion-directory

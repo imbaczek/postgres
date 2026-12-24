@@ -42,9 +42,7 @@
                 (equal stable (physical-image-file-facts directory (file-namestring history))))))))))
 
 (rove:deftest cold-scratch-generated-history-and-prefix-cleanup
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'cold-scratch-cleanup-preserves-canonical-history :seed 77142))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'cold-scratch-cleanup-preserves-canonical-history :seed 77142))
 
 (rove:deftest cold-scratch-rejects-unbound-or-unsafe-residue-before-mutation
     (dolist (kind '(:symlink :directory :fifo :mode :outside-link :timeline-alias :bad-name))

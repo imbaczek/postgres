@@ -638,11 +638,7 @@
          (equalp raw (subseq frame 40)))))
 
 (rove:deftest continuation-tail-transcript-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-tail-transcript-keeps-coordinates-and-exact-bytes
-                                         :seed 11402 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'continuation-tail-transcript-keeps-coordinates-and-exact-bytes :seed 11402 :profile :normal :expected-trials 200))
 
 (rove:deftest continuation-tail-transcript-spills-outside-pgdata-and-unwinds
     (dolist (exit '(:normal :error :throw))

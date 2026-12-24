@@ -41,10 +41,7 @@
              (physical-bootstrap-manifest-text value))))
 
 (rove:deftest metadata-literal-generated-canonical-text-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'metadata-literal-printing-keeps-canonical-text
-                                       :seed 714 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'metadata-literal-printing-keeps-canonical-text :seed 714 :profile :normal))
 
 (cl-spec:defproperty metadata-manifest-image-keeps-canonical-bytes
     ((size (range integer 0 256)) (seed (range integer 0 10000))
@@ -60,10 +57,7 @@
     (equalp expected (physical-bootstrap-manifest-image value))))
 
 (rove:deftest metadata-manifest-image-generated-canonical-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'metadata-manifest-image-keeps-canonical-bytes
-                                       :seed 7528 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'metadata-manifest-image-keeps-canonical-bytes :seed 7528 :profile :normal))
 
 (rove:deftest metadata-manifest-envelope-boundaries
     (dolist (size '(0 1 255 256 65536))

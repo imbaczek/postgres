@@ -220,9 +220,7 @@
                                                '(1 2) columns scope)
                    (aref *query-parameter-types* 0))))
           (rove:ok (eq :int4 (analyze "INSERT INTO dst VALUES ($1::int,$1),($1,DEFAULT)")))
-          (rove:ok (equal "42P08"
-                          (handler-case (analyze "INSERT INTO dst VALUES ($1,$1::int),($1,DEFAULT)")
-                            (pg-error (condition) (pg-error-sqlstate condition)))))))))
+          (rove:ok (signals-sqlstate-p "42P08" (analyze "INSERT INTO dst VALUES ($1,$1::int),($1,DEFAULT)")))))))
 
 (rove:deftest insert-value-walks-use-executable-locations
     (let* ((column (make-pg-column :attnum 1 :type :int4))

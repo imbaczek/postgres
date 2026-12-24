@@ -351,8 +351,7 @@
                                (lambda () (logical-decode-change encoded))
                                (lambda () (logical-validate-change-from-cursor
                                            (make-logical-cursor :bytes encoded)))))
-        (rove:ok (handler-case (progn (funcall operation) nil)
-                   (pg-error (condition) (string= (pg-error-sqlstate condition) "54000")))))))
+        (rove:ok (signals-sqlstate-p "54000" (funcall operation))))))
 
 (rove:deftest test-logical-capture-reused-toast-images
     (let* ((pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000

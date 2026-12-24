@@ -103,9 +103,7 @@
       (rove:ok (equal snapshot (wal-checkpoint-record-snapshot record))))))
 
 (rove:deftest checkpoint-full-page-writes-generated-roundtrip
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'checkpoint-full-page-writes-roundtrip :seed 248))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))))
+    (unit-check-property 'checkpoint-full-page-writes-roundtrip :seed 248))
 
 (rove:deftest checkpoint-full-page-writes-reporting-preserves-known-false
     (dolist (policy '(:unknown nil t))

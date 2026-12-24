@@ -754,16 +754,11 @@
                   (logical-reader-store-change reader second)
                   (let ((spool (logical-reader-state-spool reader)))
                     (logical-spool-seal spool)
-                    (rove:ok (handler-case
-                                 (progn
-                                   (standard-send-scoped-transaction
-                                    state (make-logical-transaction :xid 88 :spool spool
-                                                                    :commit-record-lsn 90
-                                                                    :commit-lsn 100 :commit-timestamp 0)
-                                    '("p"))
-                                   nil)
-                               (pg-error (condition)
-                                 (string= (pg-error-sqlstate condition) "0A000"))))
+                    (rove:ok (signals-sqlstate-p "0A000" (standard-send-scoped-transaction
+                                                          state (make-logical-transaction :xid 88 :spool spool
+                                                                                          :commit-record-lsn 90
+                                                                                          :commit-lsn 100 :commit-timestamp 0)
+                                                          '("p"))))
                     (rove:ok (null frames)))))))
         (setf (symbol-function 'standard-xlog-data) original))))
 

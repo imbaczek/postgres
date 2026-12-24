@@ -48,11 +48,7 @@
            (equalp original (logical-slot-state-encode baseline))))))
 
 (rove:deftest imported-state-progress-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'imported-state-keeps-origin-through-progress
-                                         :seed 7524 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'imported-state-keeps-origin-through-progress :seed 7524 :profile :normal :expected-trials 200))
 
 (rove:deftest imported-state-rejects-progress-regression-and-uncertainty
     (dolist (mode '(:restart :confirmed :ahead :uncertain :creation :drop :owner :generation :p6))

@@ -33,10 +33,7 @@
          (equal (loop for i below size collect i) (sort (mapcar #'cdr actual) #'<)))))
 
 (rove:deftest test-private-index-order
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'private-index-order-agrees-with-comparison :seed 99))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials))))
+    (unit-check-property 'private-index-order-agrees-with-comparison :seed 99 :expected-trials 200)
   (let* ((keys (mapcar #'string->bytes '("abb" "ab" "b" "aa")))
          (entries (mapcar #'list keys)))
     (rove:ok (equalp (sort (copy-list keys) #'key<)
@@ -54,8 +51,7 @@
                               (list (write-to-string (lognot limit)) "22003")
                               (list (format nil "~dx" limit) "22P02")
                               '("-" "22P02") '("" "22P02")))
-            (rove:ok (handler-case (progn (sql-cast-value (first case) source type -1) nil)
-                       (pg-error (e) (string= (second case) (pg-error-sqlstate e))))))))))
+            (rove:ok (signals-sqlstate-p (second case) (sql-cast-value (first case) source type -1))))))))
 
 (rove:deftest replacement-read-reuses-private-scratch
     (dolist (limit '(0 8))
@@ -1115,9 +1111,7 @@
               (scratch (cons nil nil)))
           (rove:ok (equal (funcall pull cursor nil scratch) '(70000 . 1)))
           (rove:ok (equal (funcall pull cursor nil scratch) '(70001 . 2)))
-          (rove:ok (equal (handler-case (funcall pull cursor nil scratch)
-                            (pg-error (condition) (pg-error-sqlstate condition)))
-                          "XX001"))))))
+          (rove:ok (signals-sqlstate-p "XX001" (funcall pull cursor nil scratch)))))))
 
 (rove:deftest right-edge-proof-respects-inclusive-prefix-bounds
     (call-with-wal-scan-test-files
@@ -1228,8 +1222,7 @@
       (page-set-lp page 4 (1- (length page)) +lp-normal+ 12)
       (rove:ok (equal '(1 4 nil) (multiple-value-list (btree-scan-leaf-range page nil bound))))
       (rove:ok (equal '(5 . 1) (btree-scan-leaf-tid page 1 nil bound)))
-      (rove:ok (handler-case (progn (btree-scan-leaf-tid page 4 nil bound) nil)
-                 (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))))
+      (rove:ok (signals-sqlstate-p "XX001" (btree-scan-leaf-tid page 4 nil bound)))))
 
 (cl-spec:defproperty branch-prefix-cuts-match-decoded-children
     ((lo (range integer 0 17)) (hi (range integer 0 17)) (n (range integer 1 64)))
@@ -1829,8 +1822,7 @@
                     (iterator (make-select-index-scan-iterator
                                table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
                (unwind-protect
-                    (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
-                               (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+                    (rove:ok (signals-sqlstate-p "57014" (sql-iterator-next iterator)))
                  (close-sql-iterator iterator)))
              (rove:ok (= pulls 1))
              (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
@@ -2496,8 +2488,7 @@
                       (iterator (make-resumable-query-plan-iterator (%make-query-plan :physical physical) relations)))
                  (unwind-protect
                       (progn
-                        (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
-                                   (pg-error (condition) (string= (pg-error-sqlstate condition) "22012"))))
+                        (rove:ok (signals-sqlstate-p "22012" (sql-iterator-next iterator)))
                         (rove:ok (zerop calls)))
                    (close-sql-iterator iterator)))
                ;; A volatile target used as a sort key is computed once per input.
@@ -2698,8 +2689,7 @@
       (dolist (bad (list (cdr chunks) (list (first chunks) (third chunks))
                          (append chunks (list (third chunks)))
                          (list (cons 0 #(0 1)) (second chunks) (third chunks))))
-        (rove:ok (handler-case (progn (toast-assemble-chunks bad 10 4) nil)
-                   (pg-error (e) (string= (pg-error-sqlstate e) "XX001")))
+        (rove:ok (signals-sqlstate-p "XX001" (toast-assemble-chunks bad 10 4))
                  "missing, repeated and incorrectly sized chunks signal corruption"))))
 
 (rove:deftest toast-chunk-validation-uses-only-uncompressed-inline-lengths
@@ -2744,48 +2734,43 @@
     (call-with-wal-scan-test-files
      nil 0
      (lambda ()
-       (let* ((*query-temp-directory* *pgdata*)
-              (*wal-temp-cleanup-domain* nil)
-              (*query-temp-file-limit-bytes* 0)
-              (*wal-dirty-resident-limit-pages* 0)
-              (*wal-dirty-store* nil)
-              (*wal-page-cache* (make-hash-table :test #'equal))
-              (*wal-page-cache-xids* (make-hash-table :test #'equal))
-              (*relation-streams* (make-hash-table :test #'equal))
-              (*wal-control-metadata* nil)
-              (*wal-ready* t)
-              (*wal-poisoned* nil)
-              (*wal-insert-spill-buffer* nil)
-              (*backend* (make-backend :xid 44))
-              (dirty-node 8311)
-              (clean-node 8313)
-              (cache (make-buf-spill-read-cache :spill-only-p t)))
-         (flet ((test-page (value)
-                  (let ((page (page-init)))
-                    (setf (aref page 100) value)
-                    page))
-                (verify-clean (block expected)
-                  (with-buf-read-page (page clean-node block :main cache)
-                    (rove:ok (= (aref page 100) expected))
-                    (rove:ok (not (eq page (buf-spill-read-cache-page cache)))))
-                  (rove:ok (nth-value 1 (gethash (smgr-clean-tag clean-node :main block) *smgr-clean-pages*)))))
-           (unwind-protect
-                (progn
-                  (smgr-create clean-node)
-                  (smgr-write clean-node 0 (test-page 53))
-                  (smgr-write clean-node 1 (test-page 61))
-                  (verify-clean 0 53)
-                  (rove:ok (null (buf-spill-read-cache-page cache)))
-                  (wal-buffer-write dirty-node 0 (test-page 29) :main :recycle)
-                  (with-buf-read-page (page dirty-node 0 :main cache)
-                    (rove:ok (= (aref page 100) 29))
-                    (rove:ok (eq page (buf-spill-read-cache-page cache))))
-                  (rove:ok (eq (buf-spill-read-cache-reference cache)
-                               (gethash (wal-page-key dirty-node 0) *wal-page-cache*)))
-                  (verify-clean 1 61)
-                  (rove:ok (null (buf-spill-read-cache-reference cache))))
-             (clear-wal-test-page-cache)
-             (smgr-close-all)))))))
+       (with-test-wal-env (:wal-ready t)
+         (let* ((*query-temp-directory* *pgdata*)
+                (*wal-temp-cleanup-domain* nil)
+                (*query-temp-file-limit-bytes* 0)
+                (*wal-dirty-resident-limit-pages* 0)
+                (*wal-control-metadata* nil)
+                (*wal-poisoned* nil)
+                (*wal-insert-spill-buffer* nil)
+                (dirty-node 8311)
+                (clean-node 8313)
+                (cache (make-buf-spill-read-cache :spill-only-p t)))
+           (flet ((test-page (value)
+                    (let ((page (page-init)))
+                      (setf (aref page 100) value)
+                      page))
+                  (verify-clean (block expected)
+                    (with-buf-read-page (page clean-node block :main cache)
+                      (rove:ok (= (aref page 100) expected))
+                      (rove:ok (not (eq page (buf-spill-read-cache-page cache)))))
+                    (rove:ok (nth-value 1 (gethash (smgr-clean-tag clean-node :main block) *smgr-clean-pages*)))))
+             (unwind-protect
+                  (progn
+                    (smgr-create clean-node)
+                    (smgr-write clean-node 0 (test-page 53))
+                    (smgr-write clean-node 1 (test-page 61))
+                    (verify-clean 0 53)
+                    (rove:ok (null (buf-spill-read-cache-page cache)))
+                    (wal-buffer-write dirty-node 0 (test-page 29) :main :recycle)
+                    (with-buf-read-page (page dirty-node 0 :main cache)
+                      (rove:ok (= (aref page 100) 29))
+                      (rove:ok (eq page (buf-spill-read-cache-page cache))))
+                    (rove:ok (eq (buf-spill-read-cache-reference cache)
+                                 (gethash (wal-page-key dirty-node 0) *wal-page-cache*)))
+                    (verify-clean 1 61)
+                    (rove:ok (null (buf-spill-read-cache-reference cache))))
+               (clear-wal-test-page-cache)
+               (smgr-close-all))))))))
 
 (rove:deftest test-toast-chunk-slice-and-boundaries
     (let ((chunks (list (cons 1 #(4 5 6 7)) (cons 2 #(8 9 10 11)))))
@@ -2794,18 +2779,14 @@
                "slices accept only the selected chunk range")
       (rove:ok (equalp #() (toast-assemble-chunks nil 12 4 :offset 12 :length 0))
                "empty slices require no chunks")
-      (rove:ok (handler-case
-                   (progn (toast-assemble-chunks (list (cons 0 #(0 1 2 3))
-                                                       (cons 1 #(4 5 6)))
-                                                 8 4)
-                          nil)
-                 (pg-error (e) (string= (pg-error-sqlstate e) "XX001")))
+      (rove:ok (signals-sqlstate-p "XX001" (toast-assemble-chunks (list (cons 0 #(0 1 2 3))
+                                                                        (cons 1 #(4 5 6)))
+                                                                  8 4))
                "a final chunk is full when size is an exact multiple")))
 
 (rove:deftest test-toast-chunk-invalid-list
     (dolist (chunks (list '(0) (cons (cons 0 #(1)) 7)))
-      (rove:ok (handler-case (progn (toast-assemble-chunks chunks 1 1) nil)
-                 (pg-error (e) (string= (pg-error-sqlstate e) "XX001")))
+      (rove:ok (signals-sqlstate-p "XX001" (toast-assemble-chunks chunks 1 1))
                "invalid chunk containers signal corruption")))
 
 (rove:deftest test-toast-oid-storage-and-index-order
@@ -3276,8 +3257,7 @@
                    (when (= (incf polls) 2)
                      (ereport "57014" "injected spill decode cancellation"))))
            (setf caught
-                 (handler-case (progn (query-spill-decode input) nil)
-                   (pg-error (condition) (string= "57014" (pg-error-sqlstate condition))))))
+                 (signals-sqlstate-p "57014" (query-spill-decode input))))
       (setf (symbol-function 'check-for-interrupts) original))
     (rove:ok caught "long list decoding polls after 4096 elements")
     (rove:ok (= polls 2))))
@@ -3673,18 +3653,14 @@
             (gethash "building" (database-indexes database)) building
             (gethash "valid" (database-indexes database)) valid
             (gethash "unready" (database-indexes database)) unready)
-      (rove:ok (equal "42P10"
-                      (handler-case (prepare-on-conflict table raw nil)
-                        (pg-error (condition) (pg-error-sqlstate condition))))
+      (rove:ok (signals-sqlstate-p "42P10" (prepare-on-conflict table raw nil))
                "a ready-invalid index alone cannot support inference")
       (setf (pg-class-indexes table) (list 51 52 53))
       (let ((prepared (prepare-on-conflict table raw nil)))
         (rove:ok (equal '(51 52) (getf prepared :arbiters))
                  "include a matching ready-invalid index when a matching valid index exists")
         (setf (pg-class-indexes table) (list 51 53))
-        (rove:ok (equal "42P10"
-                        (handler-case (refresh-on-conflict-arbiters table prepared)
-                          (pg-error (condition) (pg-error-sqlstate condition))))
+        (rove:ok (signals-sqlstate-p "42P10" (refresh-on-conflict-arbiters table prepared))
                  "revalidation also requires a valid index"))))
 
 (rove:deftest test-simple-update-toast-demand
@@ -3805,8 +3781,7 @@
              (setf (symbol-function 'sql-jsonb-output)
                    (lambda (&rest args) (declare (ignore args))
                      (setf rendered t) (error "unexpected full rendering")))
-             (rove:ok (handler-case (progn (sql-array-output array) nil)
-                        (pg-error (condition) (string= (pg-error-sqlstate condition) "54000"))))
+             (rove:ok (signals-sqlstate-p "54000" (sql-array-output array)))
              (rove:ok (not rendered)))
         (setf (symbol-function 'sql-jsonb-output) old))))
 
@@ -3859,11 +3834,8 @@
                              (equalp original actual))))
         (let ((bad (copy-seq encoded)))
           (page-set-u32 bad 8 0)
-          (rove:ok (handler-case (progn (sql-varlena-array-decode bad type) nil)
-                     (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001")))))
-        (rove:ok (handler-case
-                     (progn (sql-varlena-array-decode (subseq encoded 0 (1- (length encoded))) type) nil)
-                   (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001"))))))
+          (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode bad type))))
+        (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode (subseq encoded 0 (1- (length encoded))) type)))))
   (let* ((empty (make-sql-array :element-type-id :bytea :elements #() :dimensions nil :lower-bounds nil))
          (encoded (sql-varlena-array-encode empty :bytea)))
     (rove:ok (= (length encoded) 12))
@@ -3874,9 +3846,7 @@
            (payload (sql-varlena-array-encode empty :varbit)))
       (rove:ok (equalp #() (sql-array-elements (sql-varlena-array-decode payload :varbit))))
       (page-set-u32 payload 4 16)
-      (rove:ok (handler-case
-                   (progn (sql-varlena-array-decode payload :varbit) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001"))))))
+      (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode payload :varbit)))))
 
 (rove:deftest test-stored-common-array-codecs
     (dolist (case '((:bool "[0:1][-1:0]={{f,NULL},{t,f}}")
@@ -3938,10 +3908,7 @@
                                           (funcall (make-array-span-test probes overlap) page padding end))))))))
 
 (rove:deftest test-inline-array-qualification
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'inline-array-qualification-agrees-with-decoding :seed 76))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'inline-array-qualification-agrees-with-decoding :seed 76 :expected-trials 200))
 
 (cl-spec:defproperty array-filtered-integer-matches-deformation
     ((size (range integer 1 128)) (key (range integer -50000 50000)))
@@ -3961,10 +3928,7 @@
         (and handled (= key value (funcall fallback tuple 0 (length tuple))))))))
 
 (rove:deftest test-array-filtered-integer
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'array-filtered-integer-matches-deformation :seed 77))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'array-filtered-integer-matches-deformation :seed 77 :expected-trials 200))
 
 (rove:deftest test-stored-name-array-padding
     (let* ((array (sql-array-input "{é,NULL,\"\"}" :name))
@@ -3975,9 +3939,7 @@
       (rove:ok (equalp (string->bytes "é") (subseq payload first (+ first 2))))
       (rove:ok (every #'zerop (subseq payload (+ first 2))))
       (fill payload 65 :start first :end (+ first width))
-      (rove:ok (handler-case
-                   (progn (sql-varlena-array-decode payload :name) nil)
-                 (pg-error (condition) (string= "XX001" (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode payload :name)))))
 
 (rove:deftest test-int8-array-heap-alignment
     (let* ((columns (vector (make-pg-column :type :int4)
@@ -4092,8 +4054,7 @@
     (page-set-u32 bad 0 1) (page-set-u32 bad 8 17)
     (page-set-u32 bad 12 100000000) (page-set-u32 bad 16 1)
     (let ((before (sb-ext:get-bytes-consed)))
-      (rove:ok (handler-case (progn (sql-varlena-array-decode bad :bytea) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001"))))
+      (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode bad :bytea)))
       (rove:ok (< (- (sb-ext:get-bytes-consed) before) (* 16 1024 1024)))))
   (let* ((count (1+ +max-varlena-array-elements+))
          (start (maxalign (+ 24 (ceiling count 8))))
@@ -4101,8 +4062,7 @@
     (page-set-u32 bad 0 1) (page-set-u32 bad 4 start) (page-set-u32 bad 8 17)
     (page-set-u32 bad 12 count) (page-set-u32 bad 16 1)
     (let ((before (sb-ext:get-bytes-consed)))
-      (rove:ok (handler-case (progn (sql-varlena-array-decode bad :bytea) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition) "54000"))))
+      (rove:ok (signals-sqlstate-p "54000" (sql-varlena-array-decode bad :bytea)))
       (rove:ok (< (- (sb-ext:get-bytes-consed) before) (* 16 1024 1024)))))
   (let* ((array (make-sql-array :element-type-id :json :elements (vector "{}")
                                 :dimensions '(1) :lower-bounds '(1)))
@@ -4110,8 +4070,7 @@
     (dolist (octet '(255 120))
       (let ((bad (copy-seq encoded)))
         (setf (aref bad 24) octet)
-        (rove:ok (handler-case (progn (sql-varlena-array-decode bad :json) nil)
-                   (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001"))))))))
+        (rove:ok (signals-sqlstate-p "XX001" (sql-varlena-array-decode bad :json)))))))
 
 (rove:deftest test-varlena-array-codec-interrupts
     (let* ((items (make-array 5000 :initial-element +null+))

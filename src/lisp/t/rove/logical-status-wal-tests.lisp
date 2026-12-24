@@ -39,10 +39,7 @@
                        (wal-logical-status-next unknown (unit-logical-status-record t :start 512) 3))))))
 
 (rove:deftest logical-on-interval-generated-redundant-enables
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-on-interval-survives-redundant-enable :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'logical-on-interval-survives-redundant-enable :expected-trials 100))
 
 (rove:deftest logical-on-interval-checkpoint-roundtrip
     (dolist (resources '(nil t))
@@ -171,10 +168,7 @@
                  (physical-logical-state-from-fact (physical-logical-decode-fact bytes)))))))
 
 (rove:deftest logical-on-interval-physical-generated-codec
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-on-interval-physical-codec-preserves-full-width :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'logical-on-interval-physical-codec-preserves-full-width :expected-trials 100))
 
 (rove:deftest logical-on-interval-physical-codec-rejects-false-knowledge
     (let* ((state (wal-logical-status-next nil (unit-logical-status-record t :start 32) 1))

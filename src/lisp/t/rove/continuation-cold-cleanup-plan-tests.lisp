@@ -50,11 +50,7 @@
               (equalp before (logical-slot-continuation-cold-read-raw-inventory directory check))))))))
 
 (rove:deftest continuation-cleanup-plan-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-plan-ignores-temporary-local-eligibility
-                                         :seed 11916 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 40 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-plan-ignores-temporary-local-eligibility :seed 11916 :profile :normal :expected-trials 40))
 
 (rove:deftest continuation-cleanup-plan-classifies-complete-mixed-inventory-without-effects
     (multiple-value-bind (certificate host children) (unit-continuation-active-inputs)

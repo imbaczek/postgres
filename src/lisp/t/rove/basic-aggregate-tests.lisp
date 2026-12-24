@@ -339,10 +339,7 @@
                                     (step-aggregate-transition-states states descriptors input 0)
                                     ;; Lower the limit after accumulation so only the JSON finalizer can fail.
                                     (let ((*json-aggregate-output-max-bytes* 1))
-                                      (rove:ok (handler-case
-                                                   (progn (aggregate-transition-results states descriptors) nil)
-                                                 (pg-error (condition)
-                                                   (equal "42883" (pg-error-sqlstate condition)))))))
+                                      (rove:ok (signals-sqlstate-p "42883" (aggregate-transition-results states descriptors)))))
                                (close-aggregate-transition-states states)))))
 
 (rove:deftest ordered-transition-retains-its-share-of-work-memory
@@ -399,10 +396,7 @@
          (zerop (sql-string-compare left (copy-seq left))))))
 
 (rove:deftest generated-compact-string-order
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'compact-string-order-follows-first-difference :seed 42))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 500 (getf result :trials)))))
+    (unit-check-property 'compact-string-order-follows-first-difference :expected-trials 500))
 
 (rove:deftest text-order-matches-character-order-across-packed-layouts
     (flet ((check-order (left right)
@@ -779,11 +773,7 @@
                                                      (setf charged (query-temp-quota-used-bytes quota))
                                                      (ereport "22012" "division by zero"))
                                                    (values (vector (incf position)) t)))))
-                                    (rove:ok (handler-case
-                                                 (progn
-                                                   (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 128)
-                                                   nil)
-                                               (pg-error (condition) (equal "22012" (pg-error-sqlstate condition)))))
+                                    (rove:ok (signals-sqlstate-p "22012" (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 128)))
                                     (rove:ok (and charged (> charged before)))
                                     (rove:ok (= before (query-temp-quota-used-bytes quota)))
                                     (rove:ok (probe-file sibling))))
@@ -805,11 +795,7 @@
                                   (let* ((row #(1))
                                          (input (make-sql-iterator
                                                  (lambda () (when row (values (shiftf row nil) t))))))
-                                    (rove:ok (handler-case
-                                                 (progn
-                                                   (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 1)
-                                                   nil)
-                                               (pg-error (condition) (equal "57014" (pg-error-sqlstate condition)))))
+                                    (rove:ok (signals-sqlstate-p "57014" (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 1)))
                                     (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
                                     (rove:ok (null (uiop:directory-files directory)))))
         (setf (symbol-function 'write-query-sort-run) original)
@@ -928,11 +914,7 @@
                    (lambda ()
                      (when (= (incf polls) 2)
                        (ereport "57014" "radix sort interrupted"))))
-             (rove:ok (handler-case
-                          (progn
-                            (radix-sort-integer-pair-indices indices scratch buckets keys keys nil nil)
-                            nil)
-                        (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+             (rove:ok (signals-sqlstate-p "57014" (radix-sort-integer-pair-indices indices scratch buckets keys keys nil nil)))
              (rove:ok (= (aref buckets 7) 65536)))
         (setf (symbol-function 'check-for-interrupts) original))))
 
@@ -1838,8 +1820,7 @@
       (rove:ng (make-bound-aggregate-reduction nil nil columns inputs layout slots))))
   (dolist (delta '(-1 1))
     (let ((limit (if (plusp delta) 9223372036854775807 -9223372036854775808)))
-      (rove:ok (equal "22003" (handler-case (sum-small-integer-transition limit delta)
-                                (pg-error (e) (pg-error-sqlstate e))))))))
+      (rove:ok (signals-sqlstate-p "22003" (sum-small-integer-transition limit delta))))))
 
 (rove:deftest float-sums-preserve-order-and-modes
     (unit-check-property 'float-sum-retains-input-precision)
@@ -2059,8 +2040,7 @@
                         scan-polls-p)))
         (unwind-protect
              (progn
-               (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
-                          (pg-error (e) (string= "57014" (pg-error-sqlstate e)))))
+               (rove:ok (signals-sqlstate-p "57014" (sql-iterator-next iterator)))
                (rove:ok (= pulls (if scan-polls-p 2 1)))
                (rove:ok (not (backend-cancel-pending *backend*))))
           (close-sql-iterator iterator)))))
@@ -2148,9 +2128,7 @@
                     ("SELECT 0.00123::numeric(2,4)::text" "0.0012")
                     ("SELECT 1::numeric(5,3)::text" "1.000")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'numeric-typmod-rounds-and-pads :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-typmod-rounds-and-pads))
 
 (cl-spec:defproperty numeric-index-key-order
     ((left (range integer -1000000 1000000))
@@ -2172,8 +2150,7 @@
            (tuple (form-heap-tuple (vector original) columns 1 0 0 0 1))
            (restored (aref (deform-heap-tuple tuple columns) 0)))
       (rove:ok (string= "-12.0300" (sql-numeric-output restored))))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-index-key-order :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-index-key-order))
 
 (rove:deftest smallint-storage-codec
     (let* ((columns (vector (make-pg-column :name "n" :type :int2 :typmod -1)))
@@ -2637,9 +2614,7 @@
          (< original (expt (+ value half-unit) 2)))))
 
 (rove:deftest numeric-sqrt-rounding-property
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-sqrt-rounding-bound :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-sqrt-rounding-bound))
 
 (rove:deftest float-trigonometric-expressions
     (dolist (case '(("SELECT sind(30)::text" "0.5")
@@ -2791,8 +2766,7 @@
                     ("SELECT sqrt('NaN'::numeric)::text" "NaN")
                     ("SELECT sqrt(4::float8)::text" "2")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-sqrt-perfect-squares :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-sqrt-perfect-squares))
 
 (cl-spec:defproperty numeric-exp-zero-scale
     ((scale (range integer 0 32)))
@@ -2812,9 +2786,7 @@
     (< (abs (- (* positive negative) 1)) 1/10000000000000)))
 
 (rove:deftest numeric-exp-reciprocal-property
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-exp-reciprocal :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-exp-reciprocal))
 
 (rove:deftest numeric-exp-expressions
     (dolist (case '(("SELECT exp(0::numeric)::text" "1.0000000000000000")
@@ -2825,8 +2797,7 @@
                     ("SELECT exp('NaN'::numeric)::text" "NaN")
                     ("SELECT exp(0::float8)::text" "1")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-exp-zero-scale :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-exp-zero-scale))
 
 (cl-spec:defproperty numeric-ln-one
     ((scale (range integer 0 32)))
@@ -2846,9 +2817,7 @@
        1/10000000000000)))
 
 (rove:deftest numeric-ln-inverse-property
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-ln-exp-inverse :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-ln-exp-inverse))
 
 (rove:deftest numeric-ln-expressions
     (dolist (case '(("SELECT ln(1::numeric)::text" "0.0000000000000000")
@@ -2857,8 +2826,7 @@
                     ("SELECT ln('NaN'::numeric)::text" "NaN")
                     ("SELECT ln(1::float8)::text" "0")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-ln-one :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-ln-one))
 
 (rove:deftest numeric-log-expressions
     (dolist (case '(("SELECT log(100::numeric)::text" "2.0000000000000000")
@@ -2884,8 +2852,7 @@
                     ("SELECT power('NaN'::numeric,0::numeric)::text" "1")
                     ("SELECT power(1::numeric,'NaN'::numeric)::text" "1")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-power-small-integers :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-power-small-integers))
 
 (cl-spec:defproperty power-operator-resolution-diagnostic-fields
     ((invalid (member "true" "'x'::text" "NULL::text" "1::oid" "ARRAY[1]"))
@@ -2916,9 +2883,7 @@
                 "You might need to add explicit type casts."))))
 
 (rove:deftest power-operator-resolution-diagnostics
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'power-operator-resolution-diagnostic-fields :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'power-operator-resolution-diagnostic-fields)
   ;; Analyze operands first; coerce unknowns only after a candidate resolves.
   (dolist (case '(("SELECT missing_power_operand ^ true" "42703"
                    "column \"missing_power_operand\" does not exist")
@@ -2957,9 +2922,7 @@
          (equal (pg-error-hint condition) "You might need to add explicit type casts."))))
 
 (rove:deftest trunc-unknown-resolution
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'trunc-unknown-resolution-ambiguity :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'trunc-unknown-resolution-ambiguity)
   (dolist (case '(("SELECT trunc('2',1)::text" "2.0")
                   ("SELECT trunc('2'::float8)::text" "2")
                   ("SELECT trunc('2'::numeric)::text" "2")
@@ -2987,9 +2950,7 @@
                     ("SELECT trim_scale(12.000::numeric)::text" "12")
                     ("SELECT trim_scale('NaN'::numeric)::text" "NaN")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'numeric-trim-scale-preserves-value :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-trim-scale-preserves-value))
 
 (cl-spec:defproperty numeric-div-rem-identity
     ((left (range integer -1000000 1000000))
@@ -3017,9 +2978,7 @@
           (sql-numeric-rational remainder)))))
 
 (rove:deftest decimal-div-rem-property
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'decimal-div-rem-identity :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'decimal-div-rem-identity))
 
 (rove:deftest numeric-catalog-helper-functions
     (dolist (case '(("SELECT numeric_eq('NaN','NaN')::text" "true")
@@ -3054,8 +3013,7 @@
                     ("SELECT numeric_mul(1.20::numeric,2::numeric)::text" "2.40")
                     ("SELECT numeric_div(1::numeric,2::numeric)::text" "0.50000000000000000000")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-div-rem-identity :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-div-rem-identity))
 
 (cl-spec:defproperty integer-mod-alias-remainder
     ((left (range integer -32768 32767))
@@ -3429,9 +3387,7 @@
     (let ((condition (handler-case (progn (subquery-test-rows (first case)) nil)
                        (pg-error (error) error))))
       (rove:ok (and condition (string= (pg-error-sqlstate condition) (second case))) (first case))))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'integer-mod-alias-remainder :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'integer-mod-alias-remainder))
 
 (cl-spec:defproperty numeric-gcd-divides-inputs
     ((left (range integer -1000000 1000000))
@@ -3461,8 +3417,7 @@
                     ("SELECT factorial(0)::text" "1")
                     ("SELECT gcd('Infinity'::numeric,1)::text" "NaN")))
       (rove:ok (equal (list (list (second case))) (subquery-test-rows (first case))) (first case)))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-gcd-divides-inputs :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-gcd-divides-inputs))
 
 (rove:deftest numeric-gcd-lcm-cancellation
     (dolist (lcm-p '(nil t))
@@ -3507,9 +3462,7 @@
            '(t nil))))
 
 (rove:deftest numeric-rounding-property
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-rounding-is-symmetric :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-rounding-is-symmetric))
 
 (rove:deftest numeric-special-properties-and-indexes
     (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-special-total-order :seed 42)))
@@ -3623,8 +3576,7 @@
       (destructuring-bind (year month day julian) case
         (rove:ok (= julian (sql-date-to-julian year month day)))
         (rove:ok (equal (list year month day) (multiple-value-list (sql-julian-to-date julian))))))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'julian-calendar-roundtrip :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'julian-calendar-roundtrip))
 
 (rove:deftest date-input-output
     (dolist (case '(("2000-01-01" 0 "2000-01-01")
@@ -3863,9 +3815,7 @@
                    "SELECT (TIME '12:34:56.123456'::interval)::text, (TIME '05:00' - TIME '01:30')::text")))
   (rove:ok (equal '(("01:00:00"))
                   (subquery-test-rows "SELECT (INTERVAL '2 hours' - TIME '01:00')::text")))
-  (rove:ok (equal "42725"
-                  (handler-case (progn (subquery-test-rows "SELECT TIME '01:00' + TIME '02:00'") nil)
-                    (pg-error (condition) (pg-error-sqlstate condition))))))
+  (rove:ok (signals-sqlstate-p "42725" (subquery-test-rows "SELECT TIME '01:00' + TIME '02:00'"))))
 
 (cl-spec:defproperty integer-float-exact-casts
     ((small (range integer -32768 32767))
@@ -3928,8 +3878,7 @@
                        (pg-error (error) error))))
       (rove:ok (and condition (string= (pg-error-sqlstate condition) "22P02")) sql)))
   (rove:ok (equal '((t)) (subquery-test-rows "SELECT 1.2 = '1.2'")))
-  (let ((data (cl-spec:result-data (cl-spec:run-property 'numeric-operator-unknown-coercion :seed 42))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+  (unit-check-property 'numeric-operator-unknown-coercion))
 
 (rove:deftest numeric-operator-function-identity
     (dolist (sql '("SELECT DISTINCT @ x FROM (SELECT 4 AS x) s ORDER BY abs(x)"
@@ -4070,14 +4019,10 @@
       (rove:ok (equal '(0 1 3 4 5 6 7 9 10) (map 'list #'token-pos tokens)))))
 
 (rove:deftest generated-numeric-literal-roundtrip
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-literal-roundtrip :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-literal-roundtrip))
 
 (rove:deftest generated-numeric-text-roundtrip
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'numeric-text-retains-coefficient-and-scale :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'numeric-text-retains-coefficient-and-scale))
 
 (rove:deftest grouped-aggregate-filter-transition-input
     (let* ((filter '(:col 1 :type :bool))

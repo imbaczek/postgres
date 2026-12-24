@@ -10,10 +10,7 @@
          (= generation (logical-slot-parse-generation text)))))
 
 (rove:deftest logical-slot-generation-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-slot-generation-roundtrip :seed 246))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'logical-slot-generation-roundtrip :seed 246 :expected-trials 200))
 
 (rove:deftest logical-slot-generation-canonical-boundaries
     (dolist (pair '((0 "00000000000000000000000000000000")
@@ -76,10 +73,7 @@
          (= timeline (logical-slot-provenance-on-start-timeline proof)))))
 
 (rove:deftest logical-slot-provenance-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-slot-provenance-preserves-full-width :seed 247))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'logical-slot-provenance-preserves-full-width :seed 247 :expected-trials 200))
 
 (rove:deftest logical-slot-restart-selection-keeps-position-role-at-fork
     (let ((history (timeline-parse-history 2 (format nil "1~C0/80~Cfork~%" #\Tab #\Tab))))
@@ -120,10 +114,7 @@
                                                              (cons boundary child))))))))
 
 (rove:deftest logical-slot-restart-selection-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-slot-restart-selection-prefers-pending-tie :seed 248))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'logical-slot-restart-selection-prefers-pending-tie :seed 248 :expected-trials 200))
 
 (rove:deftest logical-slot-public-creation-persists-captured-provenance
     (dolist (entry '(("standard" :standard) ("sql" :sql)))
@@ -1037,8 +1028,7 @@
                             (lambda ()
                               (call-with-wal-retained-slot-scan
                                "fixture" 80 100 (lambda (scan) (declare (ignore scan)) t)))))
-               (rove:ok (handler-case (progn (funcall operation) nil)
-                          (pg-error (condition) (string= "55000" (pg-error-sqlstate condition))))
+               (rove:ok (signals-sqlstate-p "55000" (funcall operation))
                         "ACK, save and retained scan all reject uncertain state")))
            (rove:ok
             (handler-case
@@ -1257,10 +1247,7 @@
            (error () t)))))
 
 (rove:deftest logical-slot-state-detached-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-slot-state-detached-preserves-ahead-positions :seed 249))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'logical-slot-state-detached-preserves-ahead-positions :seed 249 :expected-trials 100))
 
 (rove:deftest logical-slot-state-restart-start-can-follow-confirmed-timeline-at-fork
     (let ((slot (unit-logical-provenance-slot :end 128)))
@@ -1342,10 +1329,7 @@
         (rove:ok (eql 0 (search "PGSLOT7 " (bytes->string bytes))))
         (rove:ok (eql owner (wal-replication-slot-child-owner decoded)))
         (rove:ok (equalp bytes (wal-encode-replication-slot decoded)))))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'logical-slot-child-owner-detached-roundtrip :seed 627))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-    (rove:ok (= 100 (getf data :trials)))))
+  (unit-check-property 'logical-slot-child-owner-detached-roundtrip :seed 627 :expected-trials 100))
 
 (cl-spec:defproperty logical-slot-catalog-xmin-detached-roundtrip
     ((epoch (range integer 0 4294967295))
@@ -1371,10 +1355,7 @@
       (dolist (invalid '(0 2 4294967297 18446744073709551616))
         (setf (wal-replication-slot-catalog-xmin slot) invalid)
         (rove:ok (rove:signals (wal-encode-replication-slot slot) 'error))))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'logical-slot-catalog-xmin-detached-roundtrip :seed 628))))
-    (rove:ok (eq :passed (getf data :status)))
-    (rove:ok (= 100 (getf data :trials)))))
+  (unit-check-property 'logical-slot-catalog-xmin-detached-roundtrip :seed 628 :expected-trials 100))
 
 (rove:deftest logical-slot-child-owner-rejects-malformed-images
     (let* ((bytes (wal-encode-replication-slot (unit-logical-provenance-slot :child-owner 1)))

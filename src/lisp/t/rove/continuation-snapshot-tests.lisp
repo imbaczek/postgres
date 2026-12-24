@@ -82,10 +82,7 @@
     (dolist (property '(continuation-snapshot-roundtrips-claims
                         continuation-normalization-keeps-whole-boundary-runs
                         continuation-snapshot-retains-wide-slot-identities))
-      (let ((result (cl-spec:result-data
-                     (cl-spec:run-property property :seed 90513 :profile :normal))))
-        (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-        (rove:ok (= 200 (getf result :trials))))))
+      (unit-check-property property :seed 90513 :profile :normal :expected-trials 200)))
 
 (rove:deftest continuation-plan-keeps-multiple-base-identities-and-proof-work
     (let* ((snapshot (unit-continuation-snapshot))

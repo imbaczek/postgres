@@ -429,9 +429,7 @@
       (check-rollback "SET TIME ZONE 'Invalid/Timezone'" "22023")))
 
 (rove:deftest transaction-settings-undo-is-deferred
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'transaction-settings-first-write :seed 7342))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result)))
+    (unit-check-property 'transaction-settings-first-write :seed 7342)
   (let ((*backend* (make-backend)) (*catalog* (make-catalog)))
     (begin-query-transaction :read-only t)
     (setf (backend-application-name *backend*) "stale")
@@ -1011,16 +1009,12 @@
              (rove:ok (= (1+ cid) (backend-command-id *backend*)))
              (rove:ok (eq snapshot (backend-snapshot *backend*)))
              (setf (backend-cancel-pending *backend*) t)
-             (rove:ok (equal "57014"
-                             (handler-case (evaluate-scalar-sql-routine routine '(2147483647) nil)
-                               (pg-error (condition) (pg-error-sqlstate condition)))))
+             (rove:ok (signals-sqlstate-p "57014" (evaluate-scalar-sql-routine routine '(2147483647) nil)))
              (let ((stable (copy-pg-routine routine)))
                (setf (pg-routine-volatility stable) :stable)
                (rove:ok (functionp (simple-sql-routine-evaluator stable)))
                (setf (backend-cancel-pending *backend*) t)
-               (rove:ok (equal "57014"
-                               (handler-case (evaluate-scalar-sql-routine stable '(2147483647) nil)
-                                 (pg-error (condition) (pg-error-sqlstate condition))))))
+               (rove:ok (signals-sqlstate-p "57014" (evaluate-scalar-sql-routine stable '(2147483647) nil))))
              (rove:ok (= (+ cid 2) (backend-command-id *backend*)))
              (rove:ok (eq snapshot (backend-snapshot *backend*)))
              (rove:ok (= active *active-snapshots*))))))))
@@ -1166,8 +1160,7 @@
        (rove:ok (zerop *active-snapshots*))
        (dolist (operation '((:execute "p" 1) (:describe #\P "p") (:describe #\S "s")))
          (rove:ok
-          (handler-case (progn (extended-apply-operation stream operation #()) nil)
-            (pg-error (condition) (string= (pg-error-sqlstate condition) "25P02")))))
+          (signals-sqlstate-p "25P02" (extended-apply-operation stream operation #()))))
        (abort-transaction)
        (rove:ok (not (gethash "p" (extended-query-state-portals *extended-query-state*)))))))
 
@@ -1243,9 +1236,7 @@
        (set-backend-state *backend* :idle)
        (let ((statements
                (parse-statements "SELECT 1; DROP INDEX CONCURRENTLY IF EXISTS absent")))
-         (rove:ok (equal "25001"
-                         (handler-case (execute-simple-query-statements stream statements)
-                           (pg-error (condition) (pg-error-sqlstate condition)))))
+         (rove:ok (signals-sqlstate-p "25001" (execute-simple-query-statements stream statements)))
          (rove:ok (eq :idle (backend-state *backend*)))))))
 
 (rove:deftest materialized-routine-record-projection-requires-identity
@@ -1373,13 +1364,8 @@ DROP VIEW IF EXISTS v, w CASCADE")
           (rove:ok (and (sql-subplan-plan descriptor) (equal '(1) (sql-subplan-depths descriptor)))))
         (dolist (suffix '("WHEN NOT MATCHED BY TARGET AND t.id = 1 THEN DO NOTHING"
                           "WHEN NOT MATCHED BY SOURCE AND s.id = 1 THEN DO NOTHING"))
-          (rove:ok (equal "42P01"
-                          (handler-case (progn (prepare suffix) nil)
-                            (pg-error (condition) (pg-error-sqlstate condition))))))
-        (rove:ok (equal "42601"
-                        (handler-case (progn (prepare "WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE")
-                                             nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+          (rove:ok (signals-sqlstate-p "42P01" (prepare suffix))))
+        (rove:ok (signals-sqlstate-p "42601" (prepare "WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE"))))))
 
 (rove:deftest stored-view-relation-reference-resolves-by-oid
     (let* ((*catalog* (make-catalog))
@@ -1438,11 +1424,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
           (rove:ok (= 81 (pg-class-oid (getf inner :table))))
           (rove:ok (equal "a" (getf (first (getf prepared :targets)) :name))))
         (install-view 81 "inner_view" "SELECT a FROM outer_view")
-        (rove:ok (equal "42P17"
-                        (handler-case
-                            (progn (prepare-select (first (parse-statements "SELECT * FROM outer_view")))
-                                   nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "42P17" (prepare-select (first (parse-statements "SELECT * FROM outer_view"))))))))
 
 (rove:deftest view-catalog-entries-are-skipped-by-heap-maintenance
     (let* ((*catalog* (make-catalog))
@@ -1514,12 +1496,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
         (rove:ok (eq :return (getf return :type)))
         (rove:ok (equal '(:parameter 1 :routine-argument-name "delta")
                         (getf (first (getf (getf return :query) :targets)) :expr))))
-      (rove:ok (equal "42P13"
-                      (handler-case
-                          (progn
-                            (bind-sql-routine-body routine '(:return (:cast (:const "x") :text -1)))
-                            nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "42P13" (bind-sql-routine-body routine '(:return (:cast (:const "x") :text -1)))))))
 
 (rove:deftest sql-routine-dml-binder-retains-target-source-and-attributes
     (let* ((*catalog* (make-catalog))
@@ -1581,9 +1558,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
               (pg-class-columns renamed) (vector changed))
         (rove:ok (eq renamed (lookup-sql-user-relation reference)))
         (setf (pg-column-type changed) :int8)
-        (rove:ok (equal "0A000"
-                        (handler-case (progn (lookup-sql-user-relation reference) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "0A000" (lookup-sql-user-relation reference))))
       (remhash "renamed" (database-tables database))
       (rove:ok (null (lookup-sql-user-relation reference)))))
 
@@ -1830,8 +1805,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
 
 #+(or x86-64 arm64)
 (rove:deftest scan-text-prefix-validates-each-suffix
-    (let ((data (cl-spec:result-data (cl-spec:run-property 'scan-text-prefix-preserves-suffix :seed 128))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'scan-text-prefix-preserves-suffix :seed 128)
   ;; The matching eight-byte word ends one byte into a three-byte scalar.
   (let* ((read-field (make-scan-text-reader))
          (text (make-string 32 :initial-element #\字))
@@ -1984,9 +1958,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
              (end (+ (maxalign +size-of-heap-tuple-header+) (column-fixed-size column))))
         (dolist (adaptive '(nil t))
           (let ((predicate (make-integer-column-page-predicate columns 0 #'plusp adaptive)))
-            (rove:ok (handler-case
-                         (progn (funcall predicate tuple 0 (1- end) 0) nil)
-                       (pg-error (e) (string= "XX001" (pg-error-sqlstate e))))))))))
+            (rove:ok (signals-sqlstate-p "XX001" (funcall predicate tuple 0 (1- end) 0))))))))
 
 (cl-spec:defproperty unary-integer-prefilter-matches-sql
     ((value (range integer -32767 32767)) (limit (range integer -32768 32767)))
@@ -2021,8 +1993,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
         (rove:ok (eql slot 0))
         (rove:ok (funcall accept -3))
         (rove:ok (not (funcall accept -4)))
-        (rove:ok (handler-case (progn (funcall accept -2147483648) nil)
-                   (pg-error (e) (string= "22003" (pg-error-sqlstate e)))))))))
+        (rove:ok (signals-sqlstate-p "22003" (funcall accept -2147483648)))))))
 
 (rove:deftest unary-integer-page-filter-preserves-unknown
     (let* ((columns (vector (make-pg-column :type :int4)))
@@ -2042,8 +2013,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
               (rove:ok (eql reject (eql value -4)))
               (if reject
                   (rove:ok (not (true-p (eval-expr qual row))))
-                  (rove:ok (handler-case (progn (eval-expr qual row) nil)
-                             (pg-error (e) (string= "22012" (pg-error-sqlstate e))))))))))))
+                  (rove:ok (signals-sqlstate-p "22012" (eval-expr qual row))))))))))
 
 (cl-spec:defproperty integer-scan-conjunction-matches-where
     ((value (range integer -32768 32767)) (limit (range integer -32768 32767)))
@@ -2088,8 +2058,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
                (funcall (make-integer-conjunction-rejector columns (list (cons 0 first) last))
                         tuple 0 limit 0)))
         (rove:ok (nth-value 1 (check #'minusp)))
-        (rove:ok (handler-case (progn (check #'plusp) nil)
-                   (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))))
+        (rove:ok (signals-sqlstate-p "XX001" (check #'plusp)))))
   (let* ((key (make-pg-column :type :int4))
          (columns (vector key (make-pg-column :type :varchar) key))
          (tuple (form-heap-tuple #(1 "payload" 2) columns +frozen-xid+ 0 0 0 1))
@@ -2199,14 +2168,9 @@ DROP VIEW IF EXISTS v, w CASCADE")
              (let* ((portal (gethash "held" (extended-query-state-portals *extended-query-state*)))
                     (execution (extended-select-execution-for portal))
                     (plan (extended-select-execution-plan execution)))
-               (rove:ok (equal "42P01"
-                               (handler-case
-                                   (progn
-                                     (with-write-lock
-                                       (revalidate-select-relations
-                                        (getf (query-plan-prepared plan) :relations)))
-                                     nil)
-                                 (pg-error (condition) (pg-error-sqlstate condition))))))
+               (rove:ok (signals-sqlstate-p "42P01" (with-write-lock
+                                                      (revalidate-select-relations
+                                                       (getf (query-plan-prepared plan) :relations))))))
              (extended-apply-operation stream '(:execute "held" 0) #())
              (extended-apply-operation stream '(:bind "fresh" "s" () () ()) #())
              (extended-apply-operation stream '(:execute "fresh" 0) #())
@@ -2631,20 +2595,15 @@ DROP VIEW IF EXISTS v, w CASCADE")
                                   (*wal-end-lsn* 123) (called nil))
         (dolist (mode '(:invalid nil))
           (rove:ok
-           (equal "XX000"
-                  (handler-case
-                      (progn
-                        (wal-commit-transaction 777 (lambda (end) (declare (ignore end)) (setf called t))
-                                                :source-id :policy-source
-                                                :local-durability mode
-                                                :terminal-durable-function (lambda (end)
-                                                                             (declare (ignore end))
-                                                                             (setf called t))
-                                                :accepted-function (lambda (receipt)
-                                                                     (declare (ignore receipt))
-                                                                     (setf called t)))
-                        nil)
-                    (pg-error (condition) (pg-error-sqlstate condition)))))
+           (signals-sqlstate-p "XX000" (wal-commit-transaction 777 (lambda (end) (declare (ignore end)) (setf called t))
+                                                               :source-id :policy-source
+                                                               :local-durability mode
+                                                               :terminal-durable-function (lambda (end)
+                                                                                            (declare (ignore end))
+                                                                                            (setf called t))
+                                                               :accepted-function (lambda (receipt)
+                                                                                    (declare (ignore receipt))
+                                                                                    (setf called t)))))
           (rove:ok (not called))
           (rove:ok (= 123 *wal-end-lsn*))
           (rove:ok (not *wal-poisoned*))))))

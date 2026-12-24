@@ -17,11 +17,7 @@
              (wal-replication-slot-logical-provenance (logical-slot-startup-entry-slot entry))))))
 
 (rove:deftest startup-selected-entry-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'startup-entry-detaches-the-selected-image
-                                         :seed 11604 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 100 (getf result :trials)))))
+    (unit-check-property 'startup-entry-detaches-the-selected-image :seed 11604 :profile :normal :expected-trials 100))
 
 (rove:deftest startup-selected-inventory-forgeries-refuse-before-io
     (let* ((calls 0) (reads 0) (original (symbol-function 'physical-image-file-facts))

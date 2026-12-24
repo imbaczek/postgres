@@ -31,10 +31,7 @@
                     '("kept" "logical-slot-copy.install") names)))))
 
 (rove:deftest local-root-workspace-filter-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'local-root-workspace-filter-is-exact
-                                       :seed 7525 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'local-root-workspace-filter-is-exact :seed 7525 :profile :normal)
   (rove:ok (handler-case
                (progn (physical-adoption-install-inventory-names nil :implicit) nil)
              (error () t))))
@@ -914,10 +911,7 @@
            (eq (not (null local)) (<= confirmed frontier))))))
 
 (rove:deftest generated-logical-slot-source-frontiers
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-slot-image-preserves-source-frontiers :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials))))
+    (unit-check-property 'logical-slot-image-preserves-source-frontiers :expected-trials 200)
   (let* ((*wal-durable-lsn* nil)
          (maximum #xffffffffffffffff)
          (slot (make-wal-replication-slot
@@ -1087,11 +1081,8 @@
            (rove:ok (wal-replication-slot-drop-claim slot))
            (rove:ok (= 40 (wal-slot-reserved-p slot)) "failed drop retains the WAL pin")
            (sb-thread:with-mutex (*wal-lock*)
-             (rove:ok (handler-case
-                          (progn (wal-find-usable-replication-slot-under-lock "pending") nil)
-                        (pg-error (condition) (equal "55000" (pg-error-sqlstate condition))))))
-           (rove:ok (handler-case (progn (wal-save-replication-slot slot) nil)
-                      (pg-error (condition) (equal "55000" (pg-error-sqlstate condition)))))
+             (rove:ok (signals-sqlstate-p "55000" (wal-find-usable-replication-slot-under-lock "pending"))))
+           (rove:ok (signals-sqlstate-p "55000" (wal-save-replication-slot slot)))
            (wal-drop-replication-slot "pending")
            (rove:ok (null (gethash "pending" *wal-replication-slots*)))
            (rove:ok (null (directory-entry-names (wal-replication-slot-directory)))))))))

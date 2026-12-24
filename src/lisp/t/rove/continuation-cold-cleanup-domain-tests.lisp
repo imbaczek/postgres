@@ -23,11 +23,7 @@
                   domain)))))
 
 (rove:deftest continuation-cleanup-certified-domain-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-certified-domain-keeps-only-installed-images
-                                         :seed 11913 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 80 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-certified-domain-keeps-only-installed-images :seed 11913 :profile :normal :expected-trials 80))
 
 (rove:deftest continuation-cleanup-certified-domain-rejects-ambiguous-certificate
     (dolist (mode '(:duplicate :deferred-duplicate :name :bytes :system :horizon :owner))
@@ -103,11 +99,7 @@
                (equalp expected bootstrap) (equalp expected stable)))))))
 
 (rove:deftest continuation-cleanup-child-selection-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-child-selection-keeps-bootstrap-and-stable
-                                         :seed 11914 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 80 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-child-selection-keeps-bootstrap-and-stable :seed 11914 :profile :normal :expected-trials 80))
 
 (rove:deftest continuation-cleanup-child-selection-preserves-empty-descendant
     (multiple-value-bind (certificate host rows) (unit-continuation-active-inputs)

@@ -27,11 +27,7 @@
              (error () t))))))
 
 (rove:deftest continuation-cleanup-raw-name-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-names-preserve-one-staging-suffix
-                                         :seed 11911 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 80 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-names-preserve-one-staging-suffix :seed 11911 :profile :normal :expected-trials 80))
 
 (rove:deftest continuation-cleanup-raw-inventory-observes-scratch-without-eligibility
     (unit-continuation-inventory-fixture

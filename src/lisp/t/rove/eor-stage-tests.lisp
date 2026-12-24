@@ -34,6 +34,4 @@
           (rove:ok (unit-commit-ts-error-p (lambda () (physical-replay-check-eor-stage store 152 2))))))))
 
 (rove:deftest eor-stage-generated-checkpoint-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'eor-stage-requires-a-completed-current-checkpoint :seed 270))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))))
+    (unit-check-property 'eor-stage-requires-a-completed-current-checkpoint :seed 270))

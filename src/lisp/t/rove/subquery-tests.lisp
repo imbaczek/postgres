@@ -444,11 +444,8 @@
     (let ((prepared (prepare-select (first (parse-statements
                                             "SELECT d.x, (SELECT d.x) FROM (SELECT 1 AS x) d GROUP BY d.x")))))
       (rove:ok (= (length (getf prepared :targets)) 2)))
-  (rove:ok (handler-case
-               (progn (prepare-select (first (parse-statements
-                                              "SELECT count(*), (SELECT d.x) FROM (SELECT 1 AS x) d")))
-                      nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "42803")))))
+  (rove:ok (signals-sqlstate-p "42803" (prepare-select (first (parse-statements
+                                                               "SELECT count(*), (SELECT d.x) FROM (SELECT 1 AS x) d"))))))
 
 (defun subquery-test-rows (sql)
   "Execute virtual-only query fixtures without storage or backend registration."
@@ -519,8 +516,7 @@
                               "SELECT to_json(next_oid),to_json(oldest_active_xid) FROM pg_control_checkpoint()"))))
         (setf (symbol-function 'native-control-read) original)))
   (dolist (sql '("SELECT pg_control_checkpoint(1)" "SELECT public.pg_control_checkpoint()"))
-    (rove:ok (handler-case (progn (plan-select-query (first (parse-statements sql))) nil)
-               (pg-error (condition) (string= "42883" (pg-error-sqlstate condition))))
+    (rove:ok (signals-sqlstate-p "42883" (plan-select-query (first (parse-statements sql))))
              sql)))
 
 (rove:deftest checkpoint-record-counter-property-and-json
@@ -566,8 +562,7 @@
     (rove:ok (= (second case) (funcall 'sql-oid8-input (first case)))))
   (dolist (case '(("" "22P02") ("08" "22P02") ("1_0" "22P02") ("0x" "22P02")
                   ("18446744073709551616" "22003") ("-18446744073709551616" "22003")))
-    (rove:ok (handler-case (progn (funcall 'sql-oid8-input (first case)) nil)
-               (pg-error (condition) (string= (second case) (pg-error-sqlstate condition)))))))
+    (rove:ok (signals-sqlstate-p (second case) (funcall 'sql-oid8-input (first case))))))
 
 (cl-spec:defproperty do-options-preserve-uncompiled-source
     ((value (range integer -10000 10000)) (language-first (member t nil)))
@@ -595,8 +590,7 @@
                     (getf ast :options))
              "C defers duplicate option validation to execution"))
   (dolist (sql '("DO" "DO LANGUAGE" "DO 1"))
-    (rove:ok (handler-case (progn (parse-statements sql) nil)
-               (pg-error (condition) (string= "42601" (pg-error-sqlstate condition))))
+    (rove:ok (signals-sqlstate-p "42601" (parse-statements sql))
              sql)))
 
 (rove:deftest do-block-compiles-supported-statements-and-nesting
@@ -613,8 +607,7 @@
   (rove:ok (null (getf (compile-do-source "BEGIN END") :statements)))
   (dolist (source '("BEGIN NULL END;" "BEGIN" "BEGIN END; NULL;" "BEGIN BEGIN END END"
                     "BEGIN IF ; THEN NULL; END IF; END;"))
-    (rove:ok (handler-case (progn (compile-do-source source) nil)
-               (pg-error (condition) (string= "42601" (pg-error-sqlstate condition))))
+    (rove:ok (signals-sqlstate-p "42601" (compile-do-source source))
              source))
   (let* ((block (compile-do-source "DECLARE n integer; BEGIN EXECUTE 'SELECT $1' INTO n USING 1; END;"))
          (statement (first (getf block :statements))))
@@ -642,9 +635,7 @@
           (rove:ok (eq :int8 (expr-type (getf target :expr))) sql)
           (rove:ok (null (backend-xid *backend*)) "planning does not assign an XID")))
       (dolist (sql '("SELECT txid_current(1)" "SELECT public.txid_current()"))
-        (rove:ok (handler-case
-                     (progn (plan-select-query (first (parse-statements sql))) nil)
-                   (pg-error (condition) (string= "42883" (pg-error-sqlstate condition))))
+        (rove:ok (signals-sqlstate-p "42883" (plan-select-query (first (parse-statements sql))))
                  sql))))
 
 (rove:deftest txid-current-reuses-transaction-owner-and-full-width
@@ -754,8 +745,7 @@
     (dolist (sql '("SELECT * FROM to_json(pg_stat_get_activity(NULL))"
                    "SELECT * FROM json_build_array(pg_stat_get_wal_senders())"))
       (rove:ok
-       (equal "0A000" (handler-case (progn (subquery-test-rows sql) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))) sql)))
+       (signals-sqlstate-p "0A000" (subquery-test-rows sql)) sql)))
 
 (rove:deftest scalar-function-from-plan-reuses-parameter-bindings
     (let* ((*query-parameter-types* #(:int4))
@@ -788,23 +778,17 @@
 
 (rove:deftest subquery-scalar-cardinality
     (rove:ok
-     (handler-case
-         (progn (subquery-test-rows "SELECT (SELECT 1 UNION ALL SELECT 2)") nil)
-       (pg-error (condition) (string= (pg-error-sqlstate condition) "21000")))))
+     (signals-sqlstate-p "21000" (subquery-test-rows "SELECT (SELECT 1 UNION ALL SELECT 2)"))))
 
 (rove:deftest subquery-aggregate-owner
     (rove:ok (equal '((3)) (subquery-test-rows
                             "SELECT (SELECT sum(d.x)) FROM (SELECT 1 AS x UNION ALL SELECT 2) d")))
   (rove:ok (equal '((4)) (subquery-test-rows
                           "SELECT (SELECT sum(d.x)+1) FROM (SELECT 1 AS x UNION ALL SELECT 2) d")))
-  (rove:ok (handler-case
-               (progn (subquery-test-rows
-                       "SELECT sum((SELECT sum(d.x))) FROM (SELECT 1 AS x) d") nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "42803"))))
-  (rove:ok (handler-case
-               (progn (subquery-test-rows
-                       "SELECT (SELECT sum(d.x) FROM (SELECT 1 UNION ALL SELECT 2) i) FROM (SELECT 1 AS x) d") nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "21000")))))
+  (rove:ok (signals-sqlstate-p "42803" (subquery-test-rows
+                                        "SELECT sum((SELECT sum(d.x))) FROM (SELECT 1 AS x) d")))
+  (rove:ok (signals-sqlstate-p "21000" (subquery-test-rows
+                                        "SELECT (SELECT sum(d.x) FROM (SELECT 1 UNION ALL SELECT 2) i) FROM (SELECT 1 AS x) d"))))
 
 (rove:deftest subquery-distinct-grouped-output-order
     (rove:ok (equal '((1)) (subquery-test-rows "SELECT DISTINCT count(*) ORDER BY count(*)")))
@@ -945,8 +929,7 @@
           (*relation-build-groups* (make-hash-table :test #'eq))
           (*backend* (make-backend :statement-deadline (1- (get-internal-real-time)))))
       (setf (gethash 20 *relation-reader-blockers*) :blocked)
-      (rove:ok (handler-case (progn (register-relation-accesses '(10) '(10 20) 42) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition) "57014"))))
+      (rove:ok (signals-sqlstate-p "57014" (register-relation-accesses '(10) '(10 20) 42)))
       (rove:ok (zerop (hash-table-count *relation-writers*)) "blocked admission installs no writer")
       (rove:ok (zerop (hash-table-count *relation-readers*)) "blocked admission installs no reader")
       (remhash 20 *relation-reader-blockers*)

@@ -295,9 +295,7 @@
             (rove:ok (equal "integer" (aref row 4)))
             (rove:ok (not (aref row 9))))
           (rove:ok (equal show (startup-setting-show-value name)))
-          (rove:ok (equal "55P02"
-                          (handler-case (startup-check-session-setting name)
-                            (pg-error (condition) (pg-error-sqlstate condition)))))))))
+          (rove:ok (signals-sqlstate-p "55P02" (startup-check-session-setting name)))))))
 
 (rove:deftest writer-background-idle-cycles-enter-hibernation-and-remain-wakeable
     (call-with-writer-policy-test

@@ -110,10 +110,7 @@
            (= owners (* 2 objects))))))
 
 (rove:deftest generated-resource-parameters-codec-and-capacity
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'resource-parameters-roundtrip-and-capacity :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'resource-parameters-roundtrip-and-capacity :expected-trials 200))
 
 (rove:deftest resource-control-roundtrip-preserves-known-and-unknown-facts
     (dolist (retained '(nil t))
@@ -340,10 +337,7 @@
          (equal metadata (seventh decoded)))))
 
 (rove:deftest generated-legacy-checkpoint-resource-proof
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'legacy-checkpoint-resource-proof-stays-unknown :seed 42))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials))))
+    (unit-check-property 'legacy-checkpoint-resource-proof-stays-unknown :expected-trials 200)
   (let ((snapshot (resource-checkpoint-test-snapshot :known nil)))
     (dolist (metadata '((:resource-parameters nil :resource-lsn 32 :resource-timeline 2)
                         (:resource-parameters (100 8 10 0 128))
@@ -360,7 +354,4 @@
     (and (= 136 (length bytes)) (equal snapshot (wal-decode-checkpoint-snapshot bytes)))))
 
 (rove:deftest generated-resource-checkpoint-facts-roundtrip
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'resource-checkpoint-facts-roundtrip :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'resource-checkpoint-facts-roundtrip :expected-trials 200))

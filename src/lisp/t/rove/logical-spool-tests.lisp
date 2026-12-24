@@ -41,8 +41,7 @@
                     (spool (make-logical-spool)))
                (unwind-protect
                     (progn
-                      (rove:ok (handler-case (progn (logical-spool-append spool event) nil)
-                                 (pg-error (condition) (string= (pg-error-sqlstate condition) "53400"))))
+                      (rove:ok (signals-sqlstate-p "53400" (logical-spool-append spool event)))
                       (rove:ok (logical-spool-failed-p spool))
                       (rove:ok (handler-case (progn (logical-spool-seal spool) nil)
                                  (error () t)))
@@ -81,8 +80,7 @@
              (dotimes (i 66) (logical-spool-append spool event))
              (rove:ok (> (logical-spool-bytes spool) +max-logical-wal-transaction-bytes+))
              (rove:ok (= 66 (logical-spool-count spool)))
-             (rove:ok (handler-case (progn (logical-spool-append spool event) nil)
-                        (pg-error (condition) (string= (pg-error-sqlstate condition) "53400"))))
+             (rove:ok (signals-sqlstate-p "53400" (logical-spool-append spool event)))
              (rove:ok (logical-spool-failed-p spool))
              (rove:ok (= 66 (logical-spool-count spool)))
              (rove:ok (handler-case (progn (logical-preflight-spool spool) nil) (error () t))))
@@ -245,10 +243,7 @@
           (array (make-instance 'sql-array-jsonb-count-stream :buffer nil :limit 1)))
       (rove:ok (rove:signals (write-string (concatenate 'string "SELECT " (string (code-char 0))) query)
                              'error))
-      (rove:ok (equal "54000"
-                      (handler-case
-                          (write-string (make-string 5000 :initial-element #\x) array)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "54000" (write-string (make-string 5000 :initial-element #\x) array)))))
 
 (rove:deftest bytea-text-streaming-preserves-hex-and-escape-frames
     (let ((bytes (make-array 5003 :element-type '(unsigned-byte 8))))
@@ -305,9 +300,7 @@
              (let ((spool (make-logical-spool)))
                (unwind-protect
                     (progn
-                      (rove:ok (handler-case
-                                   (progn (logical-spool-append-change spool change (1- size)) nil)
-                                 (pg-error (condition) (string= (pg-error-sqlstate condition) "54000"))))
+                      (rove:ok (signals-sqlstate-p "54000" (logical-spool-append-change spool change (1- size))))
                       (rove:ok (logical-spool-failed-p spool))
                       (rove:ok (zerop (logical-spool-count spool))))
                  (close-logical-spool spool)))
@@ -322,9 +315,7 @@
                                                                          :initial-element #\x)))))
       (unwind-protect
            (progn
-             (rove:ok (handler-case
-                          (progn (logical-spool-append-change spool change +max-logical-event-bytes+) nil)
-                        (pg-error (error) (string= (pg-error-sqlstate error) "54000"))))
+             (rove:ok (signals-sqlstate-p "54000" (logical-spool-append-change spool change +max-logical-event-bytes+)))
              (rove:ok (zerop (logical-spool-count spool)))
              (rove:ok (logical-spool-failed-p spool))
              (rove:ok (handler-case (progn (logical-preflight-spool spool) nil) (error () t))))

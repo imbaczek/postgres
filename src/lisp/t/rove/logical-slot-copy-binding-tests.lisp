@@ -234,10 +234,7 @@
              (equalp before (logical-slot-state-encode slot)))))))
 
 (rove:deftest copy-verification-generated-lifetime-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'copy-verification-lifetime-keeps-slot-bytes :seed 2331))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'copy-verification-lifetime-keeps-slot-bytes :seed 2331 :expected-trials 100))
 
 (defun copy-base-proof-test-value (generation position)
   (list :phase :base-verified :copy-id (logical-slot-generation-token generation)
@@ -262,10 +259,7 @@
          (handler-case (progn (logical-slot-copy-base-proof-decode bad) nil) (error () t)))))
 
 (rove:deftest copy-base-proof-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'copy-base-proof-roundtrip-preserves-binding :seed 2341))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'copy-base-proof-roundtrip-preserves-binding :seed 2341 :expected-trials 200))
 
 (rove:deftest copy-base-proof-rejects-invalid-and-noncanonical-images
     (let* ((value (copy-base-proof-test-value 0 0))

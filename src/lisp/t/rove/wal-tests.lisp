@@ -170,9 +170,7 @@ Each entry in SEGMENTS contains a segment number followed by its byte vectors."
        (rove:ok (= +clog-committed+ (clog-get 12)))
        (sb-posix:ftruncate (sb-sys:fd-stream-fd *clog-stream*) 3)
        (dolist (xid '(12 16))
-         (rove:ok (equal "XX001"
-                         (handler-case (clog-get xid)
-                           (pg-error (e) (pg-error-sqlstate e)))))))))
+         (rove:ok (signals-sqlstate-p "XX001" (clog-get xid)))))))
 
 (defun pending-clog-reservation-result (slot)
   (call-with-pending-clog-test

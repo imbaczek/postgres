@@ -20,12 +20,10 @@
                     "1 ()" "one," ",one" "one two" "one)" "1(one) trailing"
                     "\"unterminated" "one-two" "FIRST 1 (ANY)" "FIRST 1 (one,)"))
       (rove:ok
-       (equal "42601" (handler-case (progn (parse-sync-standby-names text) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition))))
+       (signals-sqlstate-p "42601" (parse-sync-standby-names text))
        (format nil "reject invalid syntax ~s" text)))
   (rove:ok
-   (equal "22023" (handler-case (progn (parse-sync-standby-names "0(one)") nil)
-                    (pg-error (condition) (pg-error-sqlstate condition))))))
+   (signals-sqlstate-p "22023" (parse-sync-standby-names "0(one)"))))
 
 (cl-spec:defgenerator sync-valid-config-arguments ()
   (list (format nil "~a ~d (peer~d)"
@@ -542,15 +540,9 @@
          (rove:ok (eq :waiting (sync-replication-waiter-state pending)))
          (rove:ok (eq :acknowledged (sync-replication-waiter-state done)))
          (rove:ok
-          (equal "42601"
-                 (handler-case
-                     (sync-replication-install-configuration "FIRST (" :source-a :source-a 1)
-                   (pg-error (condition) (pg-error-sqlstate condition)))))
+          (signals-sqlstate-p "42601" (sync-replication-install-configuration "FIRST (" :source-a :source-a 1)))
          (rove:ok
-          (equal "55000"
-                 (handler-case
-                     (sync-replication-install-configuration "" :source-a :source-a 0)
-                   (pg-error (condition) (pg-error-sqlstate condition)))))
+          (signals-sqlstate-p "55000" (sync-replication-install-configuration "" :source-a :source-a 0)))
          (rove:ok (= 1 (sync-replication-state-generation *sync-replication-state*)))
          (rove:ok (equal "FIRST 1 (peer)" (sync-replication-state-names *sync-replication-state*)))
          (rove:ok (eq sender (wal-sender-for-backend (wal-sender-status-backend sender))))
@@ -616,17 +608,11 @@
          (sync-replication-install-configuration "FIRST 1 (*)" :source-b :source-b 2)
          (let ((new (sync-test-sender "peer" 1 20 20 20)))
            (rove:ok
-            (equal "55000"
-                   (handler-case
-                       (wal-sender-register (make-backend :pid 9 :replication-mode :database) :source-a)
-                     (pg-error (condition) (pg-error-sqlstate condition)))))
+            (signals-sqlstate-p "55000" (wal-sender-register (make-backend :pid 9 :replication-mode :database) :source-a)))
            (rove:ok (eq :waiting
                         (sync-replication-waiter-state (sync-test-enqueue 50 :flush :source-b))))
            (rove:ok
-            (equal "55000"
-                   (handler-case
-                       (sync-replication-install-configuration "" :source-a :source-a 1)
-                     (pg-error (condition) (pg-error-sqlstate condition)))))
+            (signals-sqlstate-p "55000" (sync-replication-install-configuration "" :source-a :source-a 1)))
            (rove:ok (eq new (wal-sender-for-backend (wal-sender-status-backend new))))
            (wal-sender-unregister (wal-sender-status-backend old) old)
            (rove:ok (eq new (wal-sender-for-backend (wal-sender-status-backend new)))))))))
@@ -1005,11 +991,8 @@
                   (rove:ok (equal (list (wal-sender-status-backend sender)) retired))
                   (rove:ok (null (wal-sender-note-reply sender 999 999 999 1)))
                   (rove:ok
-                   (equal "55000"
-                          (handler-case
-                              (wal-sender-register
-                               (make-backend :replication-mode :physical) :source-a)
-                            (pg-error (condition) (pg-error-sqlstate condition)))))))
+                   (signals-sqlstate-p "55000" (wal-sender-register
+                                                (make-backend :replication-mode :physical) :source-a)))))
            (setf (symbol-function 'terminate-backend) original))))))
 
 (rove:deftest synchronous-source-invalidation-terminates-captured-owners-after-unlock
@@ -1048,9 +1031,7 @@
                           (lambda () (sync-test-enqueue 100 :flush source))
                           (lambda () (wal-sender-register
                                       (make-backend :pid 1 :replication-mode :database) source))))
-             (rove:ok (equal "22023"
-                             (handler-case (progn (funcall function) nil)
-                               (pg-error (condition) (pg-error-sqlstate condition)))))))
+             (rove:ok (signals-sqlstate-p "22023" (funcall function)))))
          (multiple-value-bind (source generation names) (sync-replication-configuration-state)
            (rove:ok (eq source :source-a))
            (rove:ok (= generation 1))

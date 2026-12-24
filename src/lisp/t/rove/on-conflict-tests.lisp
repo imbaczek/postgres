@@ -45,12 +45,8 @@
            (refresh-on-conflict-arbiters table conflict)
            (rove:ok (equal '(101) (getf conflict :arbiters)))
            (setf (getf conflict :inference-columns) '(1 2))
-           (rove:ok (equal "42P10"
-                           (handler-case (refresh-on-conflict-arbiters table conflict)
-                             (pg-error (condition) (pg-error-sqlstate condition))))))
-         (rove:ok (equal "42P10"
-                         (handler-case (prepare-on-conflict table (getf invalid :on-conflict) nil)
-                           (pg-error (condition) (pg-error-sqlstate condition)))))))))
+           (rove:ok (signals-sqlstate-p "42P10" (refresh-on-conflict-arbiters table conflict))))
+         (rove:ok (signals-sqlstate-p "42P10" (prepare-on-conflict table (getf invalid :on-conflict) nil)))))))
 
 (rove:deftest on-conflict-refresh-targetless-new-index
     (call-with-on-conflict-analysis-fixture

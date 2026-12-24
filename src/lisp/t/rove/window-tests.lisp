@@ -195,12 +195,8 @@
                  (close-sql-iterator reader)))))
       (let ((maximum #x7fffffffffffffff)
             (minimum (- #x8000000000000000)))
-        (rove:ok (equal "22003"
-                        (handler-case (transition maximum :int8 1 1 -1)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
-        (rove:ok (equal "22003"
-                        (handler-case (transition minimum :int8 1 -1 1)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "22003" (transition maximum :int8 1 1 -1)))
+        (rove:ok (signals-sqlstate-p "22003" (transition minimum :int8 1 -1 1)))
         (rove:ok (= (transition maximum :numeric 1 1) (1+ maximum)))
         (rove:ok (= (transition maximum :int8 -1 -1) minimum))
         (rove:ok (= (transition minimum :int8 -1 1) maximum)))))
@@ -663,9 +659,7 @@
                    "SELECT 1 GROUP BY row_number() OVER ()"
                    "SELECT rank() OVER (w) WINDOW w AS (ROWS UNBOUNDED PRECEDING)"
                    "SELECT 1 WINDOW w AS (),w AS ()"))
-      (rove:ok (handler-case (progn (prepare-select (first (parse-statements sql))) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition)
-                                                (if (equal sql "SELECT sum(row_number() OVER ())") "42803" "42P20")))) sql)))
+      (rove:ok (signals-sqlstate-p (if (equal sql "SELECT sum(row_number() OVER ())") "42803" "42P20") (prepare-select (first (parse-statements sql)))) sql)))
 
 (rove:deftest window-frame-inheritance-hint
     (dolist (case '(("SELECT count(*) OVER (w) WINDOW w AS (ROWS UNBOUNDED PRECEDING)"
@@ -2264,11 +2258,8 @@
     (rove:ok (simple-routine-expression-p input t :native-integer-calls))
     (rove:ok (= 1 (funcall (make-simple-routine-expression-evaluator input :row) #(-3)))))
   ;; NULL in the first position must not hide an error in the second.
-  (rove:ok (handler-case
-               (progn (subquery-test-rows
-                       "SELECT sum(mod(NULL::integer, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)")
-                      nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
+  (rove:ok (signals-sqlstate-p "22012" (subquery-test-rows
+                                        "SELECT sum(mod(NULL::integer, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)"))))
 
 (cl-spec:defproperty window-conditional-readers-match-interpreter
     ((value (range integer -8 8)))
@@ -2292,11 +2283,8 @@
 
 (rove:deftest window-conditionals-preserve-null-and-branch-order
     (unit-check-property 'window-conditional-readers-match-interpreter)
-  (rove:ok (handler-case
-               (progn (subquery-test-rows
-                       "SELECT max(greatest(i, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)")
-                      nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
+  (rove:ok (signals-sqlstate-p "22012" (subquery-test-rows
+                                        "SELECT max(greatest(i, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)"))))
 
 (rove:deftest window-aggregate-groups-reset-at-frame-boundaries
     (let ((*backend* nil)
@@ -2459,5 +2447,4 @@
                    "SELECT sum(1) OVER(ROWS 1 PRECEDING)"
                    "SELECT rank() OVER(GROUPS UNBOUNDED PRECEDING)"
                    "SELECT rank() OVER(ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)"))
-      (rove:ok (handler-case (progn (prepare-select (first (parse-statements sql))) nil)
-                 (pg-error (condition) (string= (pg-error-sqlstate condition) "0A000"))) sql)))
+      (rove:ok (signals-sqlstate-p "0A000" (prepare-select (first (parse-statements sql)))) sql)))

@@ -26,11 +26,7 @@
                    (logical-slot-continuation-encode children))))))
 
 (rove:deftest continuation-cleanup-child-bootstrap-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'continuation-cleanup-child-bootstrap-matches-full-proof
-                                         :seed 11912 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 80 (getf result :trials)))))
+    (unit-check-property 'continuation-cleanup-child-bootstrap-matches-full-proof :seed 11912 :profile :normal :expected-trials 80))
 
 (rove:deftest continuation-cleanup-child-bootstrap-excludes-unrelated-temporary-eligibility
     (multiple-value-bind (certificate host rows) (unit-continuation-active-inputs)

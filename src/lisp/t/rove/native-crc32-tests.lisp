@@ -106,9 +106,7 @@
 
 #+x86-64
 (rove:deftest native-crc32-generated-native-and-forced-scalar-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'crc32-native-and-scalar-paths-agree :seed 3401))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'crc32-native-and-scalar-paths-agree :seed 3401))
 
 #+x86-64
 (rove:deftest native-crc32-feature-refresh-uses-cpuid-and-keeps-one-init-hook

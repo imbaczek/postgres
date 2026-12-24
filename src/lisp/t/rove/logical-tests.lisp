@@ -41,10 +41,7 @@
           (error () nil)))))
 
 (rove:deftest timeline-lineage-validation-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'timeline-lineage-validation-matches-reverse-reference
-                                       :seed 7513 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'timeline-lineage-validation-matches-reverse-reference :seed 7513 :profile :normal))
 
 (rove:deftest timeline-lineage-validation-preserves-input-and-finite-tip
     (dolist (finite-head-p '(nil t))
@@ -88,10 +85,7 @@
     (equal (outcome nil) (outcome t))))
 
 (rove:deftest archive-cached-eof-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'archive-cached-eof-matches-index
-                                       :seed 7512 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'archive-cached-eof-matches-index :seed 7512 :profile :normal))
 
 (rove:deftest archive-cached-eof-does-not-rescan-index
     (let ((original (symbol-function 'logical-wal-archive-certified-end))
@@ -229,10 +223,7 @@
              (typep output '(simple-array character (*)))))))
 
 (rove:deftest sql-literal-compact-representation-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'sql-literal-preserves-compact-representation
-                                       :seed 7524 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'sql-literal-preserves-compact-representation :seed 7524 :profile :normal))
 
 (cl-spec:defproperty sql-literal-direct-fill-matches-stream
     ((shape (member :simple :fill-pointer :displaced))
@@ -247,10 +238,7 @@
          (not (eq text actual)))))
 
 (rove:deftest sql-literal-direct-fill-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'sql-literal-direct-fill-matches-stream
-                                       :seed 7521 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'sql-literal-direct-fill-matches-stream :seed 7521 :profile :normal))
 
 (rove:deftest sql-literal-direct-fill-boundaries
     (rove:ok (string= "NULL" (logical-sql-literal nil)))
@@ -273,10 +261,7 @@
          (= expected (pgoutput-string-utf8-size text)))))
 
 (rove:deftest utf8-size-counters-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'utf8-size-counters-match-encoder
-                                       :seed 7515 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'utf8-size-counters-match-encoder :seed 7515 :profile :normal))
 
 (rove:deftest utf8-size-counters-preserve-encoding-errors
     (dolist (position '(0 4095 4096 8192))
@@ -360,10 +345,7 @@
            (unit-byte-span-outcome #'bytes->string bytes start end))))
 
 (rove:deftest utf8-span-decoding-generated-boundary-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'utf8-span-decoding-matches-owned-copy
-                                       :seed 313 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'utf8-span-decoding-matches-owned-copy :seed 313 :profile :normal))
 
 (cl-spec:defproperty compact-utf8-span-matches-native-decoder
     ((shape (member :simple :adjustable :fill-pointer :displaced))
@@ -380,10 +362,7 @@
             bytes start end))))
 
 (rove:deftest compact-utf8-span-generated-boundary-contract
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'compact-utf8-span-matches-native-decoder
-                                     :seed 317 :profile :normal))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'compact-utf8-span-matches-native-decoder :seed 317 :profile :normal))
 
 (rove:deftest utf8-span-decoding-owns-result-and-obeys-active-vector-length
     (dolist (shape '(:simple :adjustable :fill-pointer :displaced))

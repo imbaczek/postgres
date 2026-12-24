@@ -68,3 +68,42 @@
           (values t (backend-logical-change-bytes *backend*)))
       (error ()
         (values nil (backend-logical-change-bytes *backend*))))))
+
+(defun unit-check-property (name &key (seed 42) profile expected-trials)
+  "Run registered property NAME with SEED and optional PROFILE.
+Assert that it passes, and when EXPECTED-TRIALS is given, that the
+reported trial count equals EXPECTED-TRIALS."
+  (let* ((args (if profile
+                   (list :seed seed :profile profile)
+                   (list :seed seed)))
+         (data (cl-spec:result-data (apply #'cl-spec:run-property name args)))
+         (actual-trials (getf data :trials))
+         (status-ok (eq :passed (getf data :status)))
+         (trials-ok (or (null expected-trials)
+                        (eql expected-trials actual-trials)))
+         (passed (and status-ok trials-ok)))
+    (rove:ok passed
+             (cond (passed (format nil "~s passed" name))
+                   ((and status-ok expected-trials)
+                    (format nil "~s ran ~s trials, expected ~s: ~s"
+                            name actual-trials expected-trials data))
+                   (t (format nil "~s" data))))))
+
+(defmacro signals-sqlstate-p (expected &body body)
+  "Return true when BODY signals a PG-ERROR whose SQLSTATE equals EXPECTED."
+  (let ((expected-var (gensym "EXPECTED-"))
+        (err-var (gensym "ERR-")))
+    `(let ((,expected-var ,expected))
+       (handler-case (progn ,@body nil)
+         (pg-error (,err-var)
+           (equal ,expected-var (pg-error-sqlstate ,err-var)))))))
+
+(defmacro with-test-wal-env ((&key (xid 44) wal-ready) &body body)
+  "Run BODY with isolated WAL page cache, dirty store, relation streams, and backend."
+  `(let ((*relation-streams* (make-hash-table :test #'equal))
+         (*wal-ready* ,wal-ready)
+         (*wal-dirty-store* nil)
+         (*wal-page-cache* (make-hash-table :test #'equal))
+         (*wal-page-cache-xids* (make-hash-table :test #'equal))
+         (*backend* (make-backend :xid ,xid)))
+     ,@body))

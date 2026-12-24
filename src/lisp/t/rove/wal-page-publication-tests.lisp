@@ -339,10 +339,7 @@
            (tuple (make-page)))
       (setf (gethash relfilenode *heap-fsms*) fsm)
       (wal-recycle-retired-dirty-page retired t)
-      (rove:ok (equal "54000"
-                      (handler-case
-                          (heapam-insert-formed-tuples relfilenode (list tuple) 3)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "54000" (heapam-insert-formed-tuples relfilenode (list tuple) 3)))
       (rove:ok (eq retired (wal-take-recycled-dirty-page)))
       (rove:ok (zerop (hash-table-count (heap-fsm-pages fsm))))))
 
@@ -624,10 +621,8 @@
              (rove:ok (equalp clean (smgr-read node 1))))
            (rove:ok (eq bad-layout (wal-take-recycled-dirty-page)))
            (rove:ok (null (gethash (smgr-clean-tag node :main 2) *smgr-clean-pages*)))
-           (rove:ok (string= "XX001"
-                             (handler-case (with-buf-read-page (page node 2)
-                                             (declare (ignore page)) nil)
-                               (pg-error (condition) (pg-error-sqlstate condition))))))))))
+           (rove:ok (signals-sqlstate-p "XX001" (with-buf-read-page (page node 2)
+                                                  (declare (ignore page)) nil))))))))
 
 (rove:deftest maintenance-owned-spill-pages-recycle-after-the-write
     (call-with-queued-clog-test

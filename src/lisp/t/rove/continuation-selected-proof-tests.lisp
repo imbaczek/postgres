@@ -22,12 +22,7 @@
             (null result))))))
 
 (rove:deftest continuation-parent-proof-anchor-generated-contract
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property
-                    'continuation-parent-proof-uses-only-earlier-reserved-anchors
-                    :seed 11603 :profile :normal))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
-      (rove:ok (= 200 (getf result :trials)))))
+    (unit-check-property 'continuation-parent-proof-uses-only-earlier-reserved-anchors :seed 11603 :profile :normal :expected-trials 200))
 
 (rove:deftest continuation-parent-proof-rejects-an-open-lane-seam
     (let* ((start 80)

@@ -1006,8 +1006,7 @@
       (let ((*next-xid* (+ oldest (- #x7fffffff 3000000))))
         (sb-thread:with-mutex (*xid-lock*)
           (rove:ok
-           (handler-case (progn (xid-check-allocation-under-lock oldest) nil)
-             (pg-error (condition) (string= (pg-error-sqlstate condition) "55000"))))))))
+           (signals-sqlstate-p "55000" (xid-check-allocation-under-lock oldest)))))))
 
 (rove:deftest mandatory-toast-freeze-selection-crosses-the-xid-epoch
     (let* ((*catalog* (make-catalog))
@@ -1574,9 +1573,7 @@
         (rove:ok (= 2 (btree-plain-leaf-insert-slot buffer key 90 2)))
         (multiple-value-bind (start flag length) (page-get-lp buffer 1)
           (page-set-lp buffer 1 start flag (1- length)))
-        (rove:ok (equal "XX001"
-                        (handler-case (btree-plain-leaf-insert-slot buffer key 12 2)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "XX001" (btree-plain-leaf-insert-slot buffer key 12 2))))))
 
 (rove:deftest btree-packed-prefix-pages-handle-segmented-postings-and-holes
     (flet ((octets (&rest bytes)

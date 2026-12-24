@@ -17,8 +17,7 @@
           for bits in '(16 32 64)
           for minimum = (- (ash 1 (1- bits)))
           for maximum = (lognot minimum)
-          do (rove:ok (equal "22003" (handler-case (sql-integer-abs minimum type)
-                                       (pg-error (condition) (pg-error-sqlstate condition)))))
+          do (rove:ok (signals-sqlstate-p "22003" (sql-integer-abs minimum type)))
              (let ((magnitude (sql-integer-abs (1+ minimum) type)))
                (rove:ok (= maximum magnitude))
                (rove:ok (funcall (signed-integer-filter-operator "=" nil) maximum magnitude))
@@ -49,8 +48,7 @@
   (let ((limit (expt 10 131072)))
     (rove:ok (= (1- limit) (sql-numeric-coefficient (sql-numeric-result (1- limit) 0))))
     (rove:ok (= limit (sql-numeric-coefficient (sql-numeric-result limit 1))))
-    (rove:ok (equal "22003" (handler-case (sql-numeric-result (- limit) 0)
-                              (pg-error (condition) (pg-error-sqlstate condition)))))))
+    (rove:ok (signals-sqlstate-p "22003" (sql-numeric-result (- limit) 0)))))
 
 (cl-spec:defproperty mixed-numeric-remainder
     ((magnitude (range integer 1 100000)) (negative boolean) (b (range integer 1 1000)) (reverse-p boolean))
@@ -79,8 +77,7 @@
       (rove:ok (eq +null+ (evaluate sql))))
     ;; Both operands must run before strict NULL handling.
     (dolist (sql '("select null::numeric + (1 / 0)" "select 1::numeric / 0" "select 1::float4 / 0::float4"))
-      (rove:ok (equal "22012" (handler-case (evaluate sql)
-                                (pg-error (condition) (pg-error-sqlstate condition))))))))
+      (rove:ok (signals-sqlstate-p "22012" (evaluate sql))))))
 
 (cl-spec:defproperty packed-numeric-preserves-zero-groups-and-scale
     ((high (range integer -9999 9999)) (gap (range integer 0 64))

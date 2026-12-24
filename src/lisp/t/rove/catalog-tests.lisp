@@ -132,9 +132,7 @@
       (run-plpgsql-block nil block)
       (let ((cell (svref *plpgsql-variable-pool* 2)))
         (rove:ok (plpgsql-variable-p cell))
-        (rove:ok (equal "22012"
-                        (handler-case (run-plpgsql-block nil failure)
-                          (pg-error (error) (pg-error-sqlstate error)))))
+        (rove:ok (signals-sqlstate-p "22012" (run-plpgsql-block nil failure)))
         (rove:ok (zerop *plpgsql-variable-pool-position*))
         (rove:ok (every (lambda (variable)
                           (or (null variable) (null (plpgsql-variable-value variable))))
@@ -175,9 +173,7 @@
                    (rove:ok (eql value (svref *plpgsql-argument-values* 0))))
           (dolist (source (if (eq type :int8) (list type) (list type :int8)))
             (dolist (value (list limit (1- (- limit))))
-              (rove:ok (equal "22003"
-                              (handler-case (assign-plpgsql-variable variable value source)
-                                (pg-error (error) (pg-error-sqlstate error)))))))
+              (rove:ok (signals-sqlstate-p "22003" (assign-plpgsql-variable variable value source)))))
           (rove:ok (eql 7 (plpgsql-variable-value variable)))
           (rove:ok (eql 7 (svref *plpgsql-argument-values* 0)))))))
 
@@ -295,12 +291,8 @@
                                               :grantor first-role))
            (chain (merge-language-acl second-option (list reader) nil nil
                                       :grantor second-role)))
-      (rove:ok (handler-case
-                   (progn (merge-language-acl chain (list first-role) t t) nil)
-                 (pg-error (condition) (string= "2BP01" (pg-error-sqlstate condition)))))
-      (rove:ok (handler-case
-                   (progn (merge-language-acl chain (list first-role) nil t :grantor second-role) nil)
-                 (pg-error (condition) (string= "0LP01" (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "2BP01" (merge-language-acl chain (list first-role) t t)))
+      (rove:ok (signals-sqlstate-p "0LP01" (merge-language-acl chain (list first-role) nil t :grantor second-role)))
       (let ((revoked (merge-language-acl chain (list first-role) t t :cascade-p t)))
         (rove:ok (equal (list 0 owner first-role)
                         (map 'list #'sql-aclitem-grantee (sql-array-elements revoked))))
@@ -343,15 +335,9 @@
     (rove:ok (zerop (length (sql-array-elements (sql-language-acl plpgsql-oid)))))
     (rove:ok (not (sql-has-language-privilege "plpgsql" "USAGE")))
     (rove:ok
-     (equal "42501"
-            (handler-case
-                (progn (do-statement-block (first (parse-statements "DO $$BEGIN NULL; END$$"))) nil)
-              (pg-error (condition) (pg-error-sqlstate condition)))))
+     (signals-sqlstate-p "42501" (do-statement-block (first (parse-statements "DO $$BEGIN NULL; END$$")))))
     (rove:ok
-     (equal "42501"
-            (handler-case
-                (progn (check-language-usage :sql) nil)
-              (pg-error (condition) (pg-error-sqlstate condition)))))
+     (signals-sqlstate-p "42501" (check-language-usage :sql)))
     (let ((restored (current-database)))
       (setf (gethash sql-oid (database-language-acls restored))
             (merge-language-acl (sql-language-acl-or-default sql-oid) (list reader) nil nil)))
@@ -408,9 +394,7 @@
         (loop for (grant evaluator . arguments) in calls
               do (if (eq (first entry) grant)
                      (rove:ok (eq +null+ (apply evaluator arguments)))
-                     (rove:ok (equal "42501"
-                                     (handler-case (apply evaluator arguments)
-                                       (pg-error (error) (pg-error-sqlstate error))))))))
+                     (rove:ok (signals-sqlstate-p "42501" (apply evaluator arguments))))))
       (setf (pg-role-function-grants role) '(:ls-dir :stat-file :read-binary-file :read-binary-file-range))
       (rove:ok (role-can-rewind-native-p role))))
 
@@ -634,8 +618,7 @@
           for expression = (list :binop "+" (list :col 1 :type type) (list :col 2 :type type) :type type)
           for reader = (make-simple-routine-expression-evaluator expression :row)
           do (rove:ok (= maximum (funcall reader (vector (1- maximum) 1))))
-             (rove:ok (equal "22003" (handler-case (funcall reader (vector maximum 1))
-                                       (pg-error (condition) (pg-error-sqlstate condition))))))
+             (rove:ok (signals-sqlstate-p "22003" (funcall reader (vector maximum 1)))))
   (unit-check-property 'binary-row-readers-match-expression-evaluation))
 
 (rove:deftest compiled-integer-routine-comparisons-preserve-null-and-errors
@@ -652,14 +635,10 @@
                        (:parameter 2 :type :int4) :type :int4)
                       :type :bool))
          (evaluate (make-simple-routine-expression-evaluator condition :vector)))
-    (rove:ok (equal "22012"
-                    (handler-case (funcall evaluate (vector +null+ 0))
-                      (pg-error (condition) (pg-error-sqlstate condition))))))
+    (rove:ok (signals-sqlstate-p "22012" (funcall evaluate (vector +null+ 0)))))
   (let* ((expression '(:binop "+" (:parameter 1 :type :int8) (:const 1 :type :int8) :type :int8))
          (evaluate (make-simple-routine-expression-evaluator expression :vector)))
-    (rove:ok (equal "22003"
-                    (handler-case (funcall evaluate (vector +int8-max+))
-                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+    (rove:ok (signals-sqlstate-p "22003" (funcall evaluate (vector +int8-max+))))))
 
 (rove:deftest simple-sql-routine-expression-reuses-types-and-current-values
     (let* ((*simple-sql-routine-evaluators* (make-hash-table :test #'eq :weakness :key))
@@ -679,13 +658,9 @@
       (rove:ok (= 9 (evaluate-scalar-sql-routine routine '(8) nil)))
       (rove:ok (= 43 (evaluate-scalar-sql-routine routine '(42) nil)))
       (rove:ok (= 43 (evaluate-scalar-sql-routine routine #(42) nil)))
-      (rove:ok (equal "42P02"
-                      (handler-case (evaluate-scalar-sql-routine routine nil nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "42P02" (evaluate-scalar-sql-routine routine nil nil)))
       (rove:ok (eq +null+ (evaluate-scalar-sql-routine routine (list +null+) nil)))
-      (rove:ok (equal "22003"
-                      (handler-case (evaluate-scalar-sql-routine routine (list +int8-max+) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "22003" (evaluate-scalar-sql-routine routine (list +int8-max+) nil)))
       (setf (pg-routine-source replacement) "SELECT n - 1")
       (rove:ok (= 7 (evaluate-scalar-sql-routine replacement '(8) nil)))
       (let ((filtered (copy-pg-routine routine)))
@@ -733,9 +708,7 @@
               ;; A strict NULL skips the statement. A real volatile call still
               ;; enters statement-start, which rejects an aborted transaction.
               (rove:ok (eq +null+ (evaluate-scalar-sql-routine routine (list +null+) nil)))
-              (rove:ok (equal "25P02"
-                              (handler-case (evaluate-scalar-sql-routine routine '(1) nil)
-                                (pg-error (condition) (pg-error-sqlstate condition))))))
+              (rove:ok (signals-sqlstate-p "25P02" (evaluate-scalar-sql-routine routine '(1) nil))))
             (let ((*statement-statistics-store* t))
               (rove:ok (null (simple-sql-routine-evaluator routine))))))
         (dolist (tail '("OFFSET 1" "LIMIT 0" "LIMIT -1" "OFFSET $1" "LIMIT $1"
@@ -750,14 +723,10 @@
            (expression (prepare-simple-sql-routine-expression routine))
            (evaluate (make-portal-unary-routine-evaluator routine expression)))
       (rove:ok (= (funcall evaluate 42) 43))
-      (rove:ok (equal "22003"
-                      (handler-case (funcall evaluate 2147483647)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "22003" (funcall evaluate 2147483647)))
       (let ((*sql-routine-call-depth* 64))
         (rove:ok (eq (funcall evaluate +null+) +null+))
-        (rove:ok (equal "54001"
-                        (handler-case (funcall evaluate 1)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "54001" (funcall evaluate 1))))
       (let ((*statement-statistics-store* t))
         (rove:ok (null (make-portal-unary-routine-evaluator routine expression))))))
 
@@ -960,9 +929,7 @@
         (rove:ng (current-p)))))
 
 (rove:deftest prepared-class-version-follows-in-place-ddl
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'column-version-agrees-with-encoding :seed 1081))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result)))
+    (unit-check-property 'column-version-agrees-with-encoding :seed 1081)
   (let* ((column (make-pg-column :attnum 1 :name "v" :type :varchar :storage :extended))
          (table (make-pg-class :relfilenode 42 :columns (vector column) :indexes '(2)))
          (saved (catalog-relation-definition-version table)))
@@ -1053,8 +1020,7 @@
         (let ((recreated (copy-pg-routine first)))
           (setf (pg-routine-oid recreated) 10003)
           (publish recreated))
-        (rove:ok (handler-case (progn (lookup-stored-routine-for-call pick) nil)
-                   (pg-error (condition) (equal (pg-error-sqlstate condition) "42883")))))))
+        (rove:ok (signals-sqlstate-p "42883" (lookup-stored-routine-for-call pick))))))
 
 (rove:deftest startup-database-creation-serializes-catalog-publication
     (let* ((*catalog* (make-catalog :next-oid 20000))
@@ -1117,9 +1083,7 @@
       (catalog-transaction-stage transaction :routine (pg-routine-signature caller) caller)
       (rove:ok (null (catalog-transaction-validate transaction database)))
       (catalog-transaction-stage transaction :routine signature nil)
-      (rove:ok (string= "40001"
-                        (handler-case (catalog-transaction-validate transaction database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))))
 
 (rove:deftest index-routine-dependency-validates-commit-image
     (dolist (placement '(:key :predicate))
@@ -1141,15 +1105,11 @@
         (rove:ok (null (catalog-transaction-validate creation database)))
         ;; A concurrently dropped callee invalidates an index staged earlier.
         (remhash signature (database-routines database))
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-validate creation database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate creation database)))
         (setf (gethash signature (database-routines database)) callee
               (gethash "dependent" (database-indexes database)) index)
         (catalog-transaction-stage drop :routine signature nil)
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-validate drop database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate drop database)))
         (catalog-transaction-stage drop :index "dependent" nil)
         (rove:ok (null (catalog-transaction-validate drop database))))))
 
@@ -1218,9 +1178,7 @@
         (catalog-transaction-stage transaction :routine caller-signature restored))
       (rove:ok (null (catalog-transaction-validate transaction database)))
       (catalog-transaction-stage transaction :routine signature nil)
-      (rove:ok (equal "40001"
-                      (handler-case (catalog-transaction-validate transaction database)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))))
 
 (rove:deftest sql-routine-body-validates-bound-relation-columns-and-sequences
     (let* ((*backend* nil)
@@ -1296,14 +1254,10 @@
                                    :routine-sequence-dependencies dependencies)
         (rove:ok (null (catalog-transaction-validate transaction database)))
         (remhash "seed" (database-sequences database))
-        (rove:ok (string= "40001"
-                          (handler-case (catalog-transaction-validate transaction database)
-                            (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))
         (setf (gethash "seed" (database-sequences database))
               (make-pg-sequence :name "seed" :oid 10003))
-        (rove:ok (string= "40001"
-                          (handler-case (catalog-transaction-validate transaction database)
-                            (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database))))))
 
 (rove:deftest native-routine-namespaces-survive-catalog-publication
     (let* ((*backend* nil)
@@ -1341,9 +1295,7 @@
       (let* ((created (catalog-transaction-prepare-database creator database))
              (later-move (make-catalog-transaction created)))
         (catalog-transaction-stage later-move :native-routine-namespace oid 2200)
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database later-move created)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database later-move created))))
       (let* ((image (catalog-transaction-prepare-database writer database))
              (restored (database-from-sexp (database-to-sexp image)))
              (move-back (make-catalog-transaction restored)))
@@ -1351,12 +1303,8 @@
         (rove:ok (= 2200 (sql-native-routine-namespace-oid oid restored)))
         (setf (database-native-routine-namespaces database)
               (database-native-routine-namespaces image))
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database rival database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database creator database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database rival database)))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database creator database)))
         (catalog-transaction-stage move-back :native-routine-namespace oid nil)
         (let ((bootstrap (catalog-transaction-prepare-database move-back restored)))
           (rove:ok (= 11 (sql-native-routine-namespace-oid oid bootstrap)))
@@ -1400,12 +1348,8 @@
       (let* ((created (catalog-transaction-prepare-database creator database))
              (image (catalog-transaction-prepare-database writer database))
              (restored (database-from-sexp (database-to-sexp image))))
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database writer created)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database creator image)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database writer created)))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database creator image)))
         (rove:ok (equal name (sql-native-routine-visible-name oid "abs" restored nil)))
         (rove:ok (= 2200 (sql-native-routine-namespace-oid oid restored nil)))
         (let ((rename (make-catalog-transaction restored))
@@ -1417,20 +1361,14 @@
                 (bootstrap (catalog-transaction-prepare-database reset restored)))
             (rove:ok (equal "final_abs" (sql-native-routine-visible-name oid "abs" renamed nil)))
             (rove:ok (equal "abs" (sql-native-routine-visible-name oid "abs" bootstrap nil)))
-            (rove:ok (equal "40001"
-                            (handler-case (catalog-transaction-prepare-database reset renamed)
-                              (pg-error (condition) (pg-error-sqlstate condition)))))
+            (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database reset renamed)))
             (let* ((created (make-pg-routine :oid 19998 :schema "pg_catalog" :name "abs"
                                              :argument-types '(:int4) :result-type :int4))
                    (creator (make-catalog-transaction restored)))
               (catalog-transaction-stage creator :routine (pg-routine-signature created) created)
-              (rove:ok (equal "40001"
-                              (handler-case (catalog-transaction-prepare-database creator bootstrap)
-                                (pg-error (condition) (pg-error-sqlstate condition)))))
+              (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database creator bootstrap)))
               (let ((created-image (catalog-transaction-prepare-database creator restored)))
-                (rove:ok (equal "40001"
-                                (handler-case (catalog-transaction-prepare-database reset created-image)
-                                  (pg-error (condition) (pg-error-sqlstate condition))))))))))))
+                (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database reset created-image))))))))))
 
 (rove:deftest native-routine-replacement-catalog-identity
     (let* ((*catalog* (make-catalog :next-oid 20000))
@@ -1443,17 +1381,13 @@
                                          :argument-types '(:int4) :result-type :int4
                                          :language :sql :owner "postgres" :source "SELECT 19")))
       (catalog-transaction-stage writer :routine signature replacement)
-      (rove:ok (equal "40001"
-                      (handler-case (catalog-transaction-prepare-database writer database)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database writer database)))
       (catalog-transaction-stage writer :native-routine-namespace oid 2200)
       (let ((malformed (make-catalog-transaction database)))
         (catalog-transaction-stage malformed :native-routine-namespace oid 2200)
         (catalog-transaction-stage malformed :routine signature replacement)
         (catalog-transaction-stage malformed :routine '("public" "abs_alias" (:int4)) replacement)
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database malformed database)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database malformed database))))
       (rove:ok (scalar-builtin-p (sql-routine-by-oid oid)))
       (let ((checkpoint (capture-catalog-savepoint writer)))
         (setf (backend-catalog-transaction *backend*) writer)
@@ -1505,9 +1439,7 @@
               (backend-catalog-transaction *backend*) nil)
         (rove:ok (equal "SELECT 19" (pg-routine-source (sql-routine-by-oid oid))))
         (catalog-transaction-stage move :native-routine-namespace oid nil)
-        (rove:ok (equal "40001"
-                        (handler-case (catalog-transaction-prepare-database move restored)
-                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+        (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database move restored))))))
 
 (rove:deftest stored-variadic-call-packs-only-expanded-operands
     (let ((routine (make-pg-routine :oid 19999 :schema "public" :name "variadic_probe"
@@ -1649,9 +1581,7 @@
       (setf (gethash "doomed" (database-sequences database)) sequence)
       (catalog-transaction-stage transaction :sequence "doomed" nil)
       (setf (gethash "publisher" (database-publications database)) publication)
-      (rove:ok (string= "40001"
-                        (handler-case (catalog-transaction-prepare-database transaction database)
-                          (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-prepare-database transaction database)))
       (catalog-transaction-remove-publication-sequences transaction '("doomed"))
       (let* ((image (catalog-transaction-prepare-database transaction database))
              (replacement (gethash "publisher" (database-publications image))))
@@ -1675,9 +1605,7 @@
         (let ((replacement (copy-pg-column column)))
           (setf (pg-column-default-expression replacement) '(:const 42 :type :int4)
                 (pg-class-columns table) (vector replacement))
-          (rove:ok (string= "40001"
-                            (handler-case (stage-dependent-table-expression-drop transaction dependency)
-                              (pg-error (condition) (pg-error-sqlstate condition)))))
+          (rove:ok (signals-sqlstate-p "40001" (stage-dependent-table-expression-drop transaction dependency)))
           (rove:ok (eq replacement (aref (pg-class-columns table) 0)))))))
 
 (rove:deftest bound-routine-default-retains-native-resolution
@@ -1774,10 +1702,7 @@
                 (pg-routine-source published) "SELECT 3"
                 (gethash signature routines) published)
           (dolist (stale-baseline (list nil original))
-            (rove:ok (equal "40001"
-                            (handler-case
-                                (stage-validated-sql-routine transaction candidate stale-baseline nil)
-                              (pg-error (condition) (pg-error-sqlstate condition)))))
+            (rove:ok (signals-sqlstate-p "40001" (stage-validated-sql-routine transaction candidate stale-baseline nil)))
             (rove:ok (eq published (catalog-transaction-lookup transaction :routine signature))))
           (multiple-value-bind (retry statements prior)
               (prepare-scalar-sql-routine-ddl transaction create)
@@ -1846,9 +1771,7 @@
                       (or (find (code-char 0) text) (eq scratch encoded))))))
 
 (rove:deftest terminated-index-components-retain-their-byte-layout
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'singleton-text-key-matches-composite-prefix :seed 127))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+    (unit-check-property 'singleton-text-key-matches-composite-prefix :seed 127)
   (let ((text (make-string 4097 :initial-element #\x :element-type 'character)))
     (setf (char text 4095) #\λ (char text 4096) #\𝄞)
     (rove:ok (equalp (encode-index-text-key text)
@@ -2096,9 +2019,7 @@
         (rove:ok (eq new (gethash "rel" merged)))
         (rove:ok (eq old (gethash "rel" live))))
       (setf (pg-class-indexes old) (list 91))
-      (rove:ok (equal "40001"
-                      (handler-case (catalog-transaction-validate writer database)
-                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate writer database)))))
 
 (defun check-typed-point-index (column-type parameter-types key &optional (typmod -1))
   (let* ((database (make-database :oid 5 :name "point_probe"))
@@ -2153,9 +2074,7 @@
             (*backend* (make-backend :database "overlay" :catalog-transaction writer)))
         (setf (gethash "overlay" (catalog-databases *catalog*)) database)
         (rove:ok (backend-own-wal-effects-p *backend*))
-        (rove:ok (equal "0A000"
-                        (handler-case (let ((*wal-ready* nil)) (commit-transaction))
-                          (pg-error (condition) (pg-error-sqlstate condition))))
+        (rove:ok (signals-sqlstate-p "0A000" (let ((*wal-ready* nil)) (commit-transaction)))
                  "catalog changes require native WAL")
         (rove:ok (eq index (lookup-index "public.probe")))
         (rove:ok (eq index (find-index-by-oid 12)))
@@ -2182,9 +2101,7 @@
           (rove:ok (null (pg-class-indexes table))
                    "preparing disk metadata does not edit the live table descriptor")))
       (flet ((conflict-p ()
-               (equal "40001"
-                      (handler-case (catalog-transaction-validate writer database)
-                        (pg-error (condition) (pg-error-sqlstate condition))))))
+               (signals-sqlstate-p "40001" (catalog-transaction-validate writer database))))
         (setf (gethash "probe" (database-sequences database)) (make-pg-sequence :name "probe"))
         (rove:ok (conflict-p) "a concurrent sequence can claim the same relation name")
         (remhash "probe" (database-sequences database))
@@ -2244,11 +2161,8 @@
             (rove:ok (btree-page-build left internal-p) "left page fits")
             (rove:ok (btree-page-build right internal-p) "right page fits")
             (rove:ok (= 103 (+ (length left) (length right))) "all entries retained"))))
-      (rove:ok (handler-case
-                   (progn (btree-split-entries (list (list (key 9000) 1 1)
-                                                     (list (key 2) 1 2)) nil)
-                          nil)
-                 (pg-error (e) (string= (pg-error-sqlstate e) "54000")))
+      (rove:ok (signals-sqlstate-p "54000" (btree-split-entries (list (list (key 9000) 1 1)
+                                                                      (list (key 2) 1 2)) nil))
                "an unsplittable entry reports 54000")))
 
 (rove:deftest btree-rightmost-append-split-leaves-room-on-the-right
@@ -2425,9 +2339,7 @@
           (let ((start (page-get-lp page 2)))
             (page-set-u16 page start (logior +btree-posting-flag+ #x3fff))
             (rove:ok (null (probe page)))
-            (rove:ok (equal "XX001"
-                            (handler-case (progn (btree-compare-page-key page 2 (key 2) 6) nil)
-                              (pg-error (e) (pg-error-sqlstate e))))))))))
+            (rove:ok (signals-sqlstate-p "XX001" (btree-compare-page-key page 2 (key 2) 6))))))))
 
 (rove:deftest btree-repeated-leaf-probes-check-predecessors
     (unit-check-property 'btree-leaf-hints-preserve-duplicates))
@@ -2906,10 +2818,7 @@
       (check-view-replacement-columns view (vector replacement))
       (setf (pg-column-collation-oid replacement) (sql-type-collation-oid :text))
       (rove:ok
-       (equal "42P16"
-              (handler-case
-                  (progn (check-view-replacement-columns view (vector replacement)) nil)
-                (pg-error (condition) (pg-error-sqlstate condition)))))))
+       (signals-sqlstate-p "42P16" (check-view-replacement-columns view (vector replacement))))))
 
 (rove:deftest view-routine-dependency-validates-both-commit-orders
     (let* ((*backend* nil)
@@ -2963,9 +2872,7 @@
                     (equal '("idx") (getf drop :names))))
       (rove:ok (not (getf ordinary :concurrently))))
   (dolist (sql '("DROP INDEX CONCURRENTLY a, b" "DROP INDEX CONCURRENTLY a CASCADE"))
-    (rove:ok (equal "0A000"
-                    (handler-case (parse-statements sql)
-                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+    (rove:ok (signals-sqlstate-p "0A000" (parse-statements sql)))))
 
 (rove:deftest index-catalog-omits-default-state-flags
     (let* ((index (make-pg-index :oid 51 :name "idx" :valid-p nil))
@@ -3013,9 +2920,7 @@
          (eq logical-visible (pg-index-logical-visible-p result)))))
 
 (rove:deftest concurrent-index-catalog-generated-roundtrip
-    (let ((result (cl-spec:result-data
-                   (cl-spec:run-property 'concurrent-index-catalog-state-roundtrip :seed 1050))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))))
+    (unit-check-property 'concurrent-index-catalog-state-roundtrip :seed 1050))
 
 (rove:deftest test-catalog-mutation-rollback-preserves-object-identity
     (let* ((*catalog* (make-catalog :next-oid 20000))
@@ -3167,11 +3072,7 @@
            (physical-history-catalog-images-equal-p spaced bytes)))))
 
 (rove:deftest catalog-comparison-generated-reader-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'catalog-comparison-keeps-complete-reader-forms
-                                       :seed 7619 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'catalog-comparison-keeps-complete-reader-forms :seed 7619 :profile :normal :expected-trials 100))
 
 (rove:deftest catalog-comparison-rejects-changed-complete-forms
     (dolist (pair (list (list '(:name "Case") '(:name "case"))
@@ -3482,8 +3383,7 @@
                               (encode-index-key (list right) '(:uuid))))))))
 
 (rove:deftest uuid-histogram-retains-common-prefix-and-point-mass
-    (let ((result (cl-spec:result-data (cl-spec:run-property 'uuid-scalar-preserves-index-order :seed 317))))
-      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result)))
+    (unit-check-property 'uuid-scalar-preserves-index-order :seed 317)
   (let* ((key (sql-uuid-input "ffffffff-ffff-ffff-ffff-fffffffffffe"))
          (n (- (ash 1 128) 2))
          (stats (make-pg-column-statistics :null-fraction 0d0

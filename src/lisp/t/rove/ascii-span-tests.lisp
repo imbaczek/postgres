@@ -16,10 +16,7 @@
            (equal (array-element-type expected) (array-element-type actual))))))
 
 (rove:deftest ascii-span-generated-decoding-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'ascii-span-decoding-matches-sbcl
-                                       :seed 613 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'ascii-span-decoding-matches-sbcl :seed 613 :profile :normal))
 
 (rove:deftest ascii-span-all-codes-own-general-character-output
     (let ((bytes (make-array 130 :element-type '(unsigned-byte 8) :initial-element 255)))

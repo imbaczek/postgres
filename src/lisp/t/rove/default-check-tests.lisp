@@ -23,8 +23,7 @@
       (setf (pg-class-checks table) (list (cook-check-constraint table raw)))
       (rove:ok (progn (check-table-constraints table (vector +null+)) t))
       (rove:ok (progn (check-table-constraints table #(1)) t))
-      (rove:ok (equal "23514" (handler-case (progn (check-table-constraints table #(0)) nil)
-                                (pg-error (e) (pg-error-sqlstate e)))))
+      (rove:ok (signals-sqlstate-p "23514" (check-table-constraints table #(0))))
       (let ((restored (test-analyze-catalog-class-image-roundtrip table)))
         (rove:ok (equal (pg-class-checks table) (pg-class-checks restored))))))
 
@@ -43,8 +42,7 @@
         (rove:ok (= 2 (insert-column-default column)))
         (rove:ok (equal (catalog-table-definition-sql table) (catalog-table-definition-sql restored))))
       (rove:ok (progn (check-table-constraints table #(4)) t))
-      (rove:ok (equal "23514" (handler-case (progn (check-table-constraints table #(5)) nil)
-                                (pg-error (e) (pg-error-sqlstate e)))))))
+      (rove:ok (signals-sqlstate-p "23514" (check-table-constraints table #(5))))))
 
 (rove:deftest general-default-analysis-boundaries
     (let ((column (make-pg-column :name "a" :type :int4 :typmod -1 :attnum 1)))
@@ -72,9 +70,7 @@
                    (first case))))
       (let* ((ast (first (parse-statements "CREATE TABLE d(a int, CHECK(sin(1 ORDER BY missing.column) > 0))")))
              (raw (first (getf ast :constraints))))
-        (rove:ok (equal "42809"
-                        (handler-case (progn (cook-check-constraint table raw) nil)
-                          (pg-error (e) (pg-error-sqlstate e))))))))
+        (rove:ok (signals-sqlstate-p "42809" (cook-check-constraint table raw))))))
 
 (cl-spec:defproperty bound-integer-assignments-preserve-cast-results
     ((n (range integer -90000 90000)))
@@ -127,8 +123,7 @@
   (let ((narrow (bind-row-assignment
                  '(:assignment (:cast (:col 1 :type :int4) :type :int2 :typmod -1)
                    :type :int8 :typmod -1))))
-    (rove:ok (equal "22003" (handler-case (funcall narrow #(32768))
-                              (pg-error (condition) (pg-error-sqlstate condition))))))
+    (rove:ok (signals-sqlstate-p "22003" (funcall narrow #(32768)))))
   (let ((truncate (bind-row-assignment
                    '(:assignment (:cast (:col 1 :type :text) :type :varchar :typmod 7)
                      :type :varchar :typmod 8)))
@@ -194,18 +189,13 @@
                        "SELECT 1 HAVING false AND nextval('absent')>0"
                        "SELECT 1 HAVING true OR currval('absent')>0"))
           (rove:ok
-           (equal "42P01"
-                  (handler-case (progn (plan-select-query (first (parse-statements sql))) nil)
-                    (pg-error (condition) (pg-error-sqlstate condition))))
+           (signals-sqlstate-p "42P01" (plan-select-query (first (parse-statements sql))))
            sql))
       (let* ((ast (first (parse-statements
                           "CREATE TABLE d(a int DEFAULT CASE WHEN false THEN nextval('absent') ELSE 7 END)")))
              (raw (getf (first (getf ast :columns)) :default-expression)))
         (rove:ok
-         (equal "42P01"
-                (handler-case
-                    (progn (cook-column-default raw (make-pg-column :name "a" :type :int4 :typmod -1 :attnum 1)) nil)
-                  (pg-error (condition) (pg-error-sqlstate condition))))))
+         (signals-sqlstate-p "42P01" (cook-column-default raw (make-pg-column :name "a" :type :int4 :typmod -1 :attnum 1)))))
       (dolist (case '(("SELECT CASE WHEN false THEN nextval('absent'::text) ELSE 7 END" ((7)))
                       ("SELECT 1 HAVING false AND nextval('absent'::text)>0" nil)
                       ("SELECT 1 HAVING true OR currval('absent'::text)>0" ((1)))
@@ -223,11 +213,7 @@
       (dolist (sql '("SELECT nextval(DISTINCT 'absent')"
                      "SELECT nextval('absent' ORDER BY 1)"
                      "SELECT setval(DISTINCT 'absent','bad')"))
-        (rove:ok (equal "42809"
-                        (handler-case (progn (plan-select-query (first (parse-statements sql))) nil)
-                          (pg-error (condition) (pg-error-sqlstate condition))))
+        (rove:ok (signals-sqlstate-p "42809" (plan-select-query (first (parse-statements sql))))
                  sql))
       (rove:ok
-       (equal "42809"
-              (handler-case (progn (subquery-test-rows "SELECT nextval('dst')") nil)
-                (pg-error (condition) (pg-error-sqlstate condition)))))))
+       (signals-sqlstate-p "42809" (subquery-test-rows "SELECT nextval('dst')")))))

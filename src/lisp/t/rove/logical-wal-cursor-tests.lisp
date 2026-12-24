@@ -233,10 +233,7 @@ The shared slot fixture mocks the logger and leaves control metadata unset."
           (call-with-cursor-provider-input path read)))))))
 
 (rove:deftest logical-wal-provider-generated-byte-preservation
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-wal-provider-preserves-owned-record-bytes :seed 2321))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 50 (getf data :trials)))))
+    (unit-check-property 'logical-wal-provider-preserves-owned-record-bytes :seed 2321 :expected-trials 50))
 
 (rove:deftest logical-wal-provider-never-falls-back-and-keeps-reader-scoped
     (let* ((*wal-lock* (sb-thread:make-mutex :name "cursor provider scope"))

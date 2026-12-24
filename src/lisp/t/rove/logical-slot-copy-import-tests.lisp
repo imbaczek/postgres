@@ -40,10 +40,7 @@
       (let* ((value (unit-logical-import-value :generation generation))
              (image (logical-slot-copy-import-image value)))
         (rove:ok (equal value (logical-slot-copy-import-decode image)))))
-  (let ((data (cl-spec:result-data
-               (cl-spec:run-property 'logical-import-control-preserves-full-width :seed 732))))
-    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-    (rove:ok (= 100 (getf data :trials)))))
+  (unit-check-property 'logical-import-control-preserves-full-width :seed 732 :expected-trials 100))
 
 (rove:deftest logical-import-control-rejects-corruption
     (let ((image (logical-slot-copy-import-image (unit-logical-import-value))))
@@ -192,10 +189,7 @@
          (equalp before (wal-encode-replication-slot slot)))))
 
 (rove:deftest logical-import-source-disposition-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-import-disposition-keeps-first-cause
-                                       :profile :normal :seed 7411))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~S" data))))
+    (unit-check-property 'logical-import-disposition-keeps-first-cause :seed 7411 :profile :normal))
 
 (cl-spec:defproperty cold-source-callbacks-reject-unregistered-owners
     ((value (range integer -2147483648 2147483647)))
@@ -211,11 +205,7 @@
          (not called))))
 
 (rove:deftest cold-source-callback-registration-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'cold-source-callbacks-reject-unregistered-owners
-                                       :seed 7537 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 100 (getf data :trials)))))
+    (unit-check-property 'cold-source-callbacks-reject-unregistered-owners :seed 7537 :profile :normal :expected-trials 100))
 
 (cl-spec:defproperty import-control-temporaries-require-an-exact-prefix
     ((word (range integer 0 18446744073709551615))
@@ -234,11 +224,7 @@
                     (not (logical-slot-copy-import-control-prefix-p prefix expected)))))))
 
 (rove:deftest import-control-temporary-prefix-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'import-control-temporaries-require-an-exact-prefix
-                                       :seed 7541 :profile :normal))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'import-control-temporaries-require-an-exact-prefix :seed 7541 :profile :normal :expected-trials 200))
 
 (rove:deftest logical-import-source-unknown-and-ahead-stay-deferred
     (let* ((history (timeline-parse-history 1 ""))
@@ -275,10 +261,7 @@
         (setf (symbol-function 'logical-slot-new-generation) original)))))
 
 (rove:deftest logical-import-owner-selection-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-import-owner-excludes-copied-identities
-                                       :profile :normal :seed 7511))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~S" data))))
+    (unit-check-property 'logical-import-owner-excludes-copied-identities :seed 7511 :profile :normal))
 
 (rove:deftest logical-import-owner-selection-bounds-collision-retries
     (let ((original (symbol-function 'logical-slot-new-generation)) (calls 0))
@@ -307,10 +290,7 @@
               (getf result :promotion-logical-decoding-enabled)))))
 
 (rove:deftest logical-import-interest-policy-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'logical-import-interest-preserves-configured-policy
-                                       :profile :normal :seed 7514))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~S" data))))
+    (unit-check-property 'logical-import-interest-preserves-configured-policy :seed 7514 :profile :normal))
 
 (rove:deftest logical-import-interest-keeps-absent-and-known-off-policies
     (rove:ok (null (logical-slot-copy-import-add-interest nil nil)))

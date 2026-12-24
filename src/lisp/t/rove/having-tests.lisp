@@ -94,7 +94,5 @@
                   ("SELECT 1 HAVING row_number() OVER()>0" "42P20")
                   ("SELECT 1 HAVING pg_get_publication_tables('x') IS NULL" "0A000")
                   ("SELECT 1 HAVING sum(sum(1))>0" "42803")))
-      (rove:ok (handler-case
-                   (progn (plan-select-query (first (parse-statements (first case)))) nil)
-                 (pg-error (condition) (string= (second case) (pg-error-sqlstate condition))))
+      (rove:ok (signals-sqlstate-p (second case) (plan-select-query (first (parse-statements (first case)))))
                (first case))))

@@ -33,9 +33,7 @@
                                                  +wal-segment-size+))))))
 
 (rove:deftest held-promotion-prefix-generated-contract
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'held-promotion-prefix-keeps-exact-parent-bytes :seed 7520))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+    (unit-check-property 'held-promotion-prefix-keeps-exact-parent-bytes :seed 7520))
 
 (rove:deftest held-promotion-directory-rejects-unbound-or-retired-descriptors
     (call-with-unit-promotion-directory

@@ -154,10 +154,7 @@
    :objects limit :owners limit))
 
 (rove:deftest generated-relation-admission-modes-and-quota
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'relation-admission-keeps-modes-and-quota :seed 52))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'relation-admission-keeps-modes-and-quota :seed 52 :expected-trials 200))
 
 (rove:deftest relation-resource-multi-relation-admission-is-atomic
     (call-with-relation-resource-fixture
@@ -358,10 +355,7 @@
    :objects nil :owners nil))
 
 (rove:deftest generated-relation-resource-footprint
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'relation-resource-footprint-deduplicates-ownership :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'relation-resource-footprint-deduplicates-ownership :expected-trials 200))
 
 (cl-spec:defproperty relation-admission-matches-distinct-pairs
     ((count (range integer 0 30)) (limit (range integer 0 15)))
@@ -389,10 +383,7 @@
                 (fits objects owners))))))))
 
 (rove:deftest generated-relation-admission
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'relation-admission-matches-distinct-pairs :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'relation-admission-matches-distinct-pairs :expected-trials 200))
 
 (rove:deftest relation-resource-gate-before-xid-reuses-the-later-owner
     (call-with-relation-resource-fixture
@@ -997,10 +988,7 @@
    :objects nil :owners nil))
 
 (rove:deftest generated-relation-resource-pending-union
-    (let ((data (cl-spec:result-data
-                 (cl-spec:run-property 'relation-resource-pending-and-granted-union :seed 42))))
-      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
-      (rove:ok (= 200 (getf data :trials)))))
+    (unit-check-property 'relation-resource-pending-and-granted-union :expected-trials 200))
 
 (rove:deftest relation-resource-queued-gate-grant-and-callback-throw-release-reservations
     (dolist (kind '(:build :maintenance))
