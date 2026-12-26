@@ -523,6 +523,12 @@ This is separate from the checks for pending page and CLOG debt."
 
 (declaim (ftype function wal-logical-info-publish-under-lock))
 
+(defun wal-revoke-clean-token-under-lock ()
+  "Exclude optimistic readers before a new authority becomes visible.
+Even an empty handoff can recycle a map without a dirty install."
+  (when *wal-clean-read-token*
+    (sb-thread:barrier (:write) (setf *wal-clean-read-token* nil))))
+
 (defun wal-replace-storage-incarnation-under-lock (&optional begin-publication)
   "Rotate local WAL store identity only after pending page and CLOG debt is gone.
 This identity is separate from the source used for remote acknowledgments."
@@ -530,6 +536,7 @@ This identity is separate from the source used for remote acknowledgments."
   (require-primary-wal-writer-retired-under-lock)
   (wal-require-no-pending-storage)
   (wal-require-no-temp-cleanup-under-lock)
+  (wal-revoke-clean-token-under-lock)
   (when begin-publication (funcall begin-publication))
   (smgr-settle-deferred-pages)
   (let ((incarnation (gensym "WAL-STORE-")))
@@ -1004,7 +1011,7 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
 (defun wal-dirty-install-page (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
   "Publish a complete reference and transfer its ownership without interruption."
   (sb-sys:without-interrupts
-    (when *wal-clean-read-token* (setf *wal-clean-read-token* nil))
+    (wal-revoke-clean-token-under-lock)
     (handler-case
         (let* ((reference (wal-dirty-new-reference key page recycling-mode certified-zero-gap leaf-base-lsn))
                (map (if *wal-page-batch* *wal-page-batch* *wal-page-cache*))
@@ -1058,6 +1065,19 @@ so a closed spool is retried before a new store can be used."
             (setf *wal-dirty-store* nil))
         (error (condition) (error 'wal-dirty-store-error :cause condition)))))
   (values))
+
+(defun wal-clean-token-under-lock ()
+  "Issue one identity per clean interval for both heap and index reads.
+The first dirty install revokes it, even in a batch that later rolls back."
+  (declare (special *wal-pending-page-publication* *wal-pending-page-publication-tail*))
+  (when (and *wal-ready* (not *wal-page-batch*) (not (recovery-in-progress-p))
+             (zerop (hash-table-count *wal-page-cache*))
+             (not *wal-pending-page-publication*) (not *wal-pending-page-publication-tail*))
+    (unless (eq *wal-page-cache* (car *wal-clean-read-token*))
+      (let ((token (list *wal-page-cache* t)))
+        (sb-thread:barrier (:write))
+        (setf *wal-clean-read-token* token)))
+    *wal-clean-read-token*))
 
 (defun wal-visible-page-reference-under-lock (key)
   (or (and *wal-page-batch* (gethash key *wal-page-batch*))
@@ -1198,6 +1218,7 @@ in the WAL record only. Discard the hint at that boundary."
 
 (defun wal-install-dirty-cache-replacement-under-lock (pages contributors)
   "Install the prevalidated replacements during the masked publication handoff."
+  (wal-revoke-clean-token-under-lock)
   (setf *wal-page-cache* pages
         *wal-page-cache-xids* contributors
         *wal-pending-btree-split* nil)
@@ -2428,7 +2449,7 @@ Zero means unknown. Other entries pack the lower and upper byte offsets."
               (begin-publication)
               (smgr-finish-deferred-pages *wal-deferred-heap-owner*))))))))
 
-(defun wal-admit-persisted-page-span (pages event span successor-pages)
+(defun wal-admit-persisted-page-span (pages event span successor-pages file version)
   "Transfer an unborrowed resident WAL vector after its complete home write.
 The WAL lock excludes new borrows of the dirty reference during transfer.
 SUCCESSOR-PAGES is the next queued map, used only to avoid caching a page
@@ -2451,7 +2472,7 @@ already superseded by the next publication."
                      (wal-dirty-reference-recyclable-p reference)
                      (not (buf-page-borrowed-p page))
                      (smgr-admit-written-clean-page (wal-dirty-reference-key reference) page
-                                                    event offset *wal-storage-incarnation*))
+                                                    event offset *wal-storage-incarnation* file version))
             ;; The dirty reference still accounts for the bytes until FIFO retirement.
             (setf (wal-dirty-reference-recyclable-p reference) nil)))))))
 
@@ -2501,6 +2522,42 @@ The explicit batching flag retains its existing short-run and deferral policy."
                ;; Restoration overwrites every byte. Keep this vector private
                ;; until all scalar writes and any split fault hooks return.
                (or page (setf page (or (wal-take-recycled-dirty-page pool) (make-page)))))
+             (write-run (pending count event)
+               (if (> count 1)
+                   (let* ((*port-positional-relation-io-p*
+                            (or transaction-p *port-positional-relation-io-p*))
+                          (offsets
+                            (when (and *port-positional-relation-io-p*
+                                       (typep event '(simple-array (unsigned-byte 8) (*))))
+                              (loop for span in pending
+                                    repeat count
+                                    unless (wal-full-page-span-p span) do (return nil)
+                                      collect (fourth span)))))
+                     (if offsets
+                         (destructuring-bind (node block fork &rest fields) (first pending)
+                           (declare (ignore fields))
+                           (smgr-write-page-run node block fork event count offsets))
+                         (progn
+                           (unless slab
+                             (setf slab (make-array (* +wal-page-write-run-limit+ +blcksz+)
+                                                    :element-type '(unsigned-byte 8)))
+                             (when maintenance-scratch
+                               (setf (car maintenance-scratch) slab
+                                     (cdr maintenance-scratch) nil)))
+                           (wal-write-primary-page-span-run
+                            slab (scratch-page) event pending count
+                            (wal-maintenance-run-gap-ranges maintenance-scratch pending count)))))
+                   (destructuring-bind (relfilenode block fork &rest fields) (first pending)
+                     (declare (ignore fields))
+                     (multiple-value-prog1
+                         (smgr-write relfilenode block
+                                     (wal-restore-primary-page-span (scratch-page) event (first pending)) fork)
+                       (when (and awaiting-split-p
+                                  (or (null *wal-test-pause-relfilenode*)
+                                      (and (eql *wal-test-pause-relfilenode* relfilenode)
+                                           (plusp block))))
+                         (setf awaiting-split-p nil)
+                         (wal-test-pause :after-btree-split-page-write))))))
              (apply-record (spans event)
                (loop with pending = spans
                      while pending
@@ -2512,43 +2569,12 @@ The explicit batching flag retains its existing short-run and deferral policy."
                                                (max 1 run)
                                                1))
                                          1)))
-                          (if (> count 1)
-                              (let* ((*port-positional-relation-io-p*
-                                       (or transaction-p *port-positional-relation-io-p*))
-                                     (offsets
-                                       (when (and *port-positional-relation-io-p*
-                                                  (typep event '(simple-array (unsigned-byte 8) (*))))
-                                         (loop for span in pending
-                                               repeat count
-                                               unless (wal-full-page-span-p span) do (return nil)
-                                                 collect (fourth span)))))
-                                (if offsets
-                                    (destructuring-bind (node block fork &rest fields) (first pending)
-                                      (declare (ignore fields))
-                                      (smgr-write-page-run node block fork event count offsets))
-                                    (progn
-                                      (unless slab
-                                        (setf slab (make-array (* +wal-page-write-run-limit+ +blcksz+)
-                                                               :element-type '(unsigned-byte 8)))
-                                        (when maintenance-scratch
-                                          (setf (car maintenance-scratch) slab
-                                                (cdr maintenance-scratch) nil)))
-                                      (wal-write-primary-page-span-run
-                                       slab (scratch-page) event pending count
-                                       (wal-maintenance-run-gap-ranges maintenance-scratch pending count)))))
-                              (destructuring-bind (relfilenode block fork &rest fields) (first pending)
-                                (declare (ignore fields))
-                                (smgr-write relfilenode block
-                                            (wal-restore-primary-page-span (scratch-page) event (first pending)) fork)
-                                (when (and awaiting-split-p
-                                           (or (null *wal-test-pause-relfilenode*)
-                                               (and (eql *wal-test-pause-relfilenode* relfilenode)
-                                                    (plusp block))))
-                                  (setf awaiting-split-p nil)
-                                  (wal-test-pause :after-btree-split-page-write))))
-                          (when cache-pages
-                            (loop for span in pending repeat count
-                                  do (wal-admit-persisted-page-span cache-pages event span successor-pages)))
+                          (multiple-value-bind (ignored file version) (write-run pending count event)
+                            (declare (ignore ignored))
+                            (when (and cache-pages file)
+                              (loop for span in pending repeat count
+                                    do (wal-admit-persisted-page-span cache-pages event span
+                                                                      successor-pages file version))))
                           (setf pending (nthcdr count pending))))))
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)

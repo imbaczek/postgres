@@ -12,6 +12,8 @@
                (:file "t/rove/primitives-tests")
                (:file "t/rove/storage-tests")
                (:file "t/rove/lock-observation-tests")
+               (:file "t/smgr-concurrency")
+               (:file "t/rove/smgr-tests")
                (:file "t/rove/column-evolution-tests")
                (:file "t/rove/foreign-key-tests")
                (:file "t/rove/replication-slot-state-tests")

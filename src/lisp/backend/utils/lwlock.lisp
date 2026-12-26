@@ -41,7 +41,7 @@ only a hint. Callers still acquire the mutex normally."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun lock-observation-classes ()
-    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write))
+    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write :smgr-io))
 
   (defun storage-observation-events ()
     '(:reads :writes :clean-hits :borrows :page-copies :page-reuse :wal-bytes))

@@ -29,7 +29,7 @@ Install once per disposable process, outside all timed measurements."
                        (buf-read-clean-page . :clean)
                        (smgr-clean-hit-locked . :hits)
                        (smgr-cached-index-meta-locked . :meta)
-                       (smgr-read-locked . :reads)
+                       (smgr-read-home-page . :reads)
                        (wal-dirty-fill-spilled-page . :spill)))
         (let ((original (symbol-function (car entry)))
               (kind (cdr entry)))

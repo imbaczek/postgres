@@ -35,6 +35,7 @@ while a writer queues behind the lease.
 | shared | Disjoint original ranges of one indexed heap. Inserts and new tuple versions can share tail pages. |
 | heap | The same DML without a primary index, including the cost of scanning for each target. |
 | read | One primary index per client, with no writes. |
+| scan | Each client sums IDs in its own heap without an index. A full count before CHECKPOINT warms visibility hints on both servers. |
 | maintenance | The shared workload with an additional session issuing VACUUM and CHECKPOINT after the first commit. The trace counts actual overlaps for each command. |
 
 Use the same pinned C build, SBCL and storage. Compile each revision before
@@ -48,6 +49,8 @@ python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --samples 3
 python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --observe
 python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case separate \
   --type int8 --type uuid --type ascii127 --type int2 --type date --type float8 --clients 4 --samples 3
+python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case scan \
+  --type ascii127 --rows 262144 --transactions 6 --samples 3
 python3 t/concurrency-ownership.py --postgres-bin "$PG_C_BINDIR"
 ```
 
@@ -81,7 +84,9 @@ macros, `wal-publish` the WAL critical and fenced publication paths, and
 `wal-snapshot` primary snapshot settlement. The [audit](LOCKING.md) also
 lists direct WAL callers outside these three counters. `btree-write`
 includes waiting for readers to release their leases. `smgr` covers the
-runtime storage mutex. Counter collection is off by default. Each completed
+registry, including the original serialized I/O on the baseline. From
+stage 2, `smgr-io` covers per-fork ownership, including stream position.
+Counter collection is off by default. Each completed
 acquisition updates the original counter array after release. Stop recording
 after foreground completion. Late background work can fall outside this
 cut. The extra clock and control requests affect instrumented CPU and heap
@@ -99,7 +104,7 @@ bytes exclude address gaps.
 
 - [x] Inventory and measure existing ownership. Identify the first source
   of contention with controlled holds and a multi-client baseline.
-- [ ] Separate file-position ownership by relation and fork. Verify overlap
+- [x] Separate file-position ownership by relation and fork. Verify overlap
   and close, reopen, reset and synchronization races.
 - [ ] Validate private heap edits against a page generation. Include storage
   identity, separate extension ownership and cancellation tests.
@@ -190,3 +195,80 @@ WAL before reading from disk. Verify actual progress with a paused read.
 Changing stream ownership alone leaves synchronous WAL publication in
 the path of every durable commit. The comparison and per-client traces
 are in `../pg-ha-artifacts/pg-lisp-p16-ownership.O5XJ2vGf/`.
+
+## 2. Fork I/O
+
+The [revised ownership rules](LOCKING.md#current-storage-ownership-after-p162)
+separate the short registry, a pin covering the queue and transfer,
+and the mutex for one file position. Fsync and close of the whole
+store drain users. Forget holds both forks through unlink.
+
+The [native fixture](t/join-ddl-concurrency.sh) stops a frontend at a cold
+heap read with its own fork mutex held. While it is stopped a second
+frontend reads a different heap from disk, commits two updates and reads
+the changed rows. The test checks a completed home write, both sets of
+results and the owners at the barrier. A failed transfer cannot leave the
+old bytes cached. The [storage tests](t/rove/smgr-tests.lisp) also cover
+two forks of the same node, stale reads and delayed admissions, borrowed
+vectors, interrupt delivery during pin registration and I/O, and queued
+waiters across reset, forget, fsync, reopen and shutdown.
+
+The first version released WAL for every eligible cold miss but took it
+again after each transfer. On eight wide scans it made 67,056 WAL page
+acquisitions for 33,504 pages. Large sequential scans now use a private
+eight-page window after adjacent misses. Each lookup still checks the
+current clean WAL interval and home generation. A fresh lookup resolves
+stale bytes. Scratch handles carry the cache tag until an edit needs the
+full WAL key. The short registry waits use the existing bounded frontend
+spin policy.
+
+For the comparison with `92984245744`, both revisions used the same
+driver. Scan pairs have 262,144 rows with 127-byte ASCII values or
+1,048,576 rows with integer values across eight heaps. Each client
+sums its heap six times. A count before the initial checkpoint avoids
+charging first-time hint updates to timed C scans. The diagnostic
+captures earlier cold experiments separately. Other workloads follow
+the stage 1 schedule.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| separate | 8 | 1920.3 | 1864.2 | 6.97× | 193 | 876 | 39.28/62.26/70.93 | 98.6 | 79.8 |
+| shared | 8 | 2889.1 | 2903.9 | 11.03× | 188 | 874 | 41.37/57.19/62.85 | 118.9 | 59.8 |
+| heap | 8 | 5839.4 | 5972.7 | 6.73× | 180 | 929 | 43.60/53.87/59.55 | 876.9 | 36.3 |
+| read | 8 | 93.2 | 94.0 | 0.96× | 1872 | 1855 | 4.26/5.64/6.30 | 3.8 | 0.0 |
+| maintenance | 8 | 3256.6 | 3392.8 | 12.34× | 180 | 879 | 42.41/62.71/77.49 | 114.7 | 58.8 |
+| ascii127 scan | 1 | 2078.8 | 1999.7 | 2.28× | 435 | 879 | 2.23/2.56/2.56 | 112.1 | 0.0 |
+| ascii127 scan | 2 | 2291.2 | 2122.3 | 2.13× | 793 | 1569 | 2.43/2.86/2.86 | 94.4 | 0.0 |
+| ascii127 scan | 4 | 5255.7 | 2237.8 | 1.98× | 1264 | 2584 | 2.91/4.25/4.31 | 85.6 | 0.0 |
+| ascii127 scan | 8 | 8949.8 | 2663.5 | 2.10× | 1947 | 2133 | 3.39/7.38/7.94 | 81.2 | 0.0 |
+| int4 scan | 8 | 13920.7 | 5871.1 | 1.82× | 1070 | 1674 | 6.03/9.88/10.39 | 81.8 | 0.0 |
+| int8 scan | 8 | 12966.6 | 5751.3 | 1.98× | 1033 | 1783 | 6.14/9.41/11.78 | 81.2 | 0.0 |
+
+At eight clients the three paired scan medians used 30%, 42% and
+44% of the parent CPU for ASCII, int4 and int8. Wide throughput rose
+from 404 to 1,947 requests/s. All three are below the 3× CPU and RSS
+growth goals. Wide ready/peak/growth in MiB was 152.83/202.21/49.45
+on Lisp and 107.37/216.98/109.73 on C. The two integer scans used at
+most 61 MiB above ready on Lisp. Median GC time was zero for every
+scan.
+
+Write throughput remains close to the parent. Shared writes at eight
+clients allocated 8% more per transaction and cost 11.03× C CPU.
+Four-client separate writes across int2, int8, float8, date, UUID and
+ASCII cost 7.15–8.12× C CPU. All maintenance runs overlapped both
+VACUUM and CHECKPOINT. With maintenance at eight clients the Lisp
+process used 152.79/157.56/4.77 MiB and C sessions used
+121.79/162.73/40.83 MiB. The Lisp GC median was 3.07 ms. The CPU
+target for writes remains open.
+
+An instrumented eight-client wide scan returned 33,504 pages on each
+revision. WAL page acquisitions fell from 33,552 to 48 and their summed
+wait fell from 667.00 to 0.11 ms. The child took 4,320 fork locks with
+0.29 ms of wait and 46,416 registry locks with 39.61 ms of wait.
+Eight independent writers still waited 6,806 ms for the write lock and
+1,905 ms for WAL page state. WAL publication held the lock for 1,180 ms.
+Registry and fork waits added up to 4.09 ms. The remaining serialization
+includes synchronous WAL and legacy heap edits.
+
+The full comparisons, per-client histograms and failed probes are in
+`../pg-ha-artifacts/pg-lisp-p16-forks.z6IG1HAP/`.

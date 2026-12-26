@@ -1539,11 +1539,7 @@ account for private batches, rollback or publication after the writer exits."
     (when (and state *backend* (or (not (backend-explicit *backend*))
                                    (backend-transaction-read-only-p)))
       (with-wal-page-state-lock
-        (when (and (zerop (hash-table-count *wal-page-cache*))
-                   (null *wal-pending-page-publication*)
-                   (null *wal-pending-page-publication-tail*))
-          (unless (eq *wal-page-cache* (car *wal-clean-read-token*))
-            (setf *wal-clean-read-token* (list *wal-page-cache* t)))
+        (when (wal-clean-token-under-lock)
           (make-btree-branch-cache
            :state state :token (cdr *wal-clean-read-token*)
            :generation *smgr-page-generation* :incarnation *wal-storage-incarnation*

@@ -21,7 +21,7 @@ reference = bench["reference"]
 check = reference["memory"]["check"]
 TYPES = bench["TYPES"]
 SLOTS = 8
-CASES = ("separate", "shared", "heap", "read", "maintenance")
+DEFAULT_CASES = ("separate", "shared", "heap", "read", "maintenance")
 
 
 def finish_observation(counters):
@@ -56,12 +56,12 @@ def owners(counters):
 
 
 def table(case, slot):
-    return f"work_{slot}" if case in ("separate", "read") else "work_0"
+    return f"work_{slot}" if case in ("separate", "read", "scan") else "work_0"
 
 
 def seed(db, case, kind, rows):
     sql_type, expression = TYPES[kind]
-    key = "" if case == "heap" else " PRIMARY KEY"
+    key = "" if case in ("heap", "scan") else " PRIMARY KEY"
     tables = sorted({table(case, slot) for slot in range(SLOTS)})
     for slot, name in enumerate(tables):
         db.query(f"CREATE TABLE {name} (id int{key}, v int, payload {sql_type}) "
@@ -71,6 +71,10 @@ def seed(db, case, kind, rows):
                  f"generate_series({slot * width + 1},{(slot + 1) * width}) AS s(i)")
         check(db.commands == [f"INSERT 0 {width}"], db.commands)
         db.query(f"ANALYZE {name}")
+        if case == "scan":
+            # Set tuple visibility hints on both sides before CHECKPOINT.
+            # Otherwise a C heap scan can log a full image of every page.
+            check(db.query(f"SELECT count(*) FROM {name}") == [[str(width)]], name)
         if key:
             plan = reference["memory"]["explain_text"](db, f"EXPLAIN SELECT id FROM {name} WHERE id=1")
             check("Index" in plan, plan)
@@ -83,6 +87,11 @@ def requests(case, slot, kind, args):
     name = table(case, slot)
     base = slot * (args.rows // SLOTS)
     for txn in range(args.transactions):
+        if case == "scan":
+            width = args.rows // SLOTS
+            total = width * (2 * base + width + 1) // 2
+            yield f"SELECT sum(id) FROM {name}", ["SELECT 1"], [[str(total)]]
+            continue
         if case == "read":
             key = base + (txn * 131) % (args.rows // SLOTS) + 1
             yield f"SELECT id FROM {name} WHERE id={key}", ["SELECT 1"], [[str(key)]]
@@ -101,7 +110,7 @@ def requests(case, slot, kind, args):
 
 def verify(db, tables, case, clients, args):
     expected = dict.fromkeys(range(1, args.rows + 1), 0)
-    if case != "read":
+    if case not in ("read", "scan"):
         for slot in range(clients):
             base = slot * (args.rows // SLOTS)
             for n in range(args.batch * args.transactions):
@@ -197,7 +206,8 @@ def measure(connections, server, sample, case, kind, clients, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
-    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--case", choices=(*DEFAULT_CASES, "scan"), action="append",
+                        help="scan runs independent heap sums, use wide rows for sustained I/O")
     parser.add_argument("--type", choices=TYPES, action="append")
     parser.add_argument("--clients", type=int, choices=(1, 2, 4, 8), action="append")
     parser.add_argument("--samples", type=int, default=1)
@@ -215,7 +225,7 @@ def main():
         parser.error("rows must divide evenly into eight slots with space for all updates and deletes")
     for sample in range(args.first, args.first + args.samples):
         for kind in args.type or ["int4"]:
-            for case in args.case or CASES:
+            for case in args.case or DEFAULT_CASES:
                 for clients in args.clients or (1, 2, 4, 8):
                     count = clients + int(case == "maintenance")
                     with reference["paired_servers"](args.postgres_bin, sample, count) as engines:

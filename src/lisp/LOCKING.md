@@ -252,3 +252,49 @@ position or origin. A file can appear in both tables.
 | [storage/wal-transaction-publication](backend/storage/wal-transaction-publication.lisp) | **MKF** `wal-commit-transaction`<br>**F** `wal-commit-maintenance` |
 | [tcop/postgres](backend/tcop/postgres.lisp) | **M** `startup-check-retired-storage`<br>**K** `initialize-primary-storage` |
 | [utils/control-data](backend/utils/control-data.lisp) | **M** `wal-mark-primary-startup`, `prepare-primary-shutdown`<br>**K** `wal-set-primary-state`<br>**MK** `prepare-primary-shutdown-with-senders` |
+
+## Current storage ownership after P16.2
+
+The S entries in the starting audit now use three scopes in
+[smgr-forks](backend/storage/smgr-forks.lisp). The backend keeps shared
+streams and serializes each file position. C [reads at a specified
+offset](../backend/storage/smgr/md.c#L858) and [closes each cached
+fork](../backend/storage/smgr/smgr.c#L349) in the process that owns it.
+
+| Scope | Rule |
+|---|---|
+| Registry | `with-smgr-lock` protects the mapping from node and fork to file, its users and version, drain state, scratch generation, deferred images and clean slots. Borrow accounting can nest inside. Leave before waiting for a file or doing I/O. |
+| File position | `with-smgr-fork` pins the entry before queueing. It owns open, seek, transfer, length changes, sync and close for that fork. It can briefly take the registry. Release the mutex before dropping the pin on every exit. |
+| Lifecycle | Take the lifecycle mutex before a paired forget or a whole-store drain. Forget owns main then visibility through unlink. Close and sync of all files stop admission and wait outside the registry for the last user. The drain then owns every stream until it reopens admission. |
+
+A caller may enter storage with WAL held. Never take WAL with a fork pin
+or the registry held. The pin counts cancelled waiters until cleanup. If
+the last user leaves a closed entry, remove it. Reload invalidates derived
+cache state. A server upgrading from the starting layout must restart
+because the stream table now holds fork records and read windows refer
+to those records.
+
+[Physical writes](backend/storage/smgr.lisp) invalidate slots and advance
+the version before transferring bytes, including on a failed transfer.
+Only a successful transfer can retire a deferred image. A delayed cache
+admission must still name the same file and version. Reset truncates
+and reopens under one owner so stale stream buffers cannot survive.
+This follows C's [invalidation before truncation](../backend/storage/smgr/smgr.c#L878).
+
+[Buffer reads](backend/storage/bufmgr.lisp) honor private replacements,
+active WAL and queued images before home storage. The clean WAL token
+expires before dirty installation, map handoff or storage replacement.
+On a cold main-fork miss a frontend can release WAL, read into a private
+vector, release the pin and recheck WAL, incarnation, file and version.
+Discard a stale result even if the read was short or the bytes appear
+corrupt. Validate before cache admission. A borrowed or published vector
+cannot serve as a fill buffer.
+
+Large sequential scans reuse private read-ahead. For a buffered page the
+registry checks the current file, scratch generation and clean interval.
+A physical scratch read rechecks the interval under the fork mutex.
+A later physical edit using that scratch page must revalidate the exact
+tag, generation, storage domain and WAL visibility. A failed check
+returns to the guarded path. Dirty reads, recovery and legacy callers
+can still hold WAL through storage. Waiting for the same file under WAL
+can consequently delay other relations.

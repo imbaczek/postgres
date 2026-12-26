@@ -248,19 +248,69 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
           (buf-page-handle-clean-generation handle) nil))
   (values))
 
-(defun buf-read-clean-page (handle relfilenode block fork &optional scratch)
+(defun buf-record-clean-source (handle node block fork generation)
+  "Keep the cache's compact tag on scratch reads. Only callers preparing
+a physical edit need to reconstruct the WAL lookup key."
+  (setf (buf-page-handle-clean-key handle) (smgr-clean-tag node fork block)
+        (buf-page-handle-clean-generation handle) generation))
+
+(defun buf-return-clean-page-locked (handle node block fork page cached scratch)
+  "Pin or copy before eviction can recycle the vector. A private scratch
+page needs a generation witness if its caller later uses it for a write."
+  (when (and page (eq page scratch))
+    (buf-record-clean-source handle node block fork *smgr-page-generation*))
+  (values (if cached (buf-pin-shared-page handle page) page) nil t))
+
+(defun buf-clean-hit-locked (handle node block fork scratch)
+  (multiple-value-bind (page cached)
+      (smgr-lookup-clean-page-locked node block fork *wal-storage-incarnation*
+                                     #'buf-verify-page scratch (and *backend-mutex-spins* *wal-clean-read-token*))
+    (when page
+      (buf-return-clean-page-locked handle node block fork page cached scratch))))
+
+(defun buf-finish-clean-read-locked (handle node block fork page scratch)
+  "Validate only a current result, including EOF. The registry protects
+admission and the handoff to HANDLE as a single operation."
+  (smgr-ensure-clean-domain-locked *wal-storage-incarnation*)
+  (buf-verify-page (wal-check-read-page page node block) node block fork)
+  (let ((cached (and page (not scratch)
+                     (smgr-admit-clean-read-locked node block fork page *buf-borrow-lock* *buf-borrowed-pages*))))
+    (buf-return-clean-page-locked handle node block fork page cached scratch)))
+
+(defun buf-read-clean-page (handle node block fork &optional scratch allow-wal-release-p)
+  "On a cold main-fork miss a frontend may drop WAL for the physical read.
+Return its clean interval and incarnation for that case only. Other callers
+keep their existing exclusion and read while owning just this file position."
   (with-smgr-lock
-    (multiple-value-bind (page cached clean-key)
-        (smgr-read-clean-page-locked relfilenode block fork *wal-storage-incarnation*
-                                     #'buf-verify-page *buf-borrow-lock* *buf-borrowed-pages* scratch
-                                     (and *backend-mutex-spins* *wal-clean-read-token*))
-      (when clean-key
-        (setf (buf-page-handle-clean-key handle) clean-key
-              (buf-page-handle-clean-generation handle) *smgr-page-generation*))
-      ;; Register the borrow or finish the owned copy before eviction can
-      ;; recycle the cached vector.
-      (values (if cached (buf-pin-shared-page handle page) page)
-              nil t))))
+    (let ((page (buf-clean-hit-locked handle node block fork scratch)))
+      (when page (return-from buf-read-clean-page (values page nil t))))
+    (when (and allow-wal-release-p (eq fork :main) (wal-clean-token-under-lock)
+               (not (smgr-deferred-relation-owner node fork)))
+      (return-from buf-read-clean-page
+        (values nil nil nil *wal-clean-read-token* *wal-storage-incarnation*))))
+  (with-smgr-fork (file node fork)
+    (let ((hit (with-smgr-lock (buf-clean-hit-locked handle node block fork scratch))))
+      (when hit (return-from buf-read-clean-page (values hit nil t))))
+    (let ((page (smgr-read-clean-home file block *wal-storage-incarnation*
+                                      *buf-borrow-lock* *buf-borrowed-pages* scratch)))
+      (with-smgr-lock (buf-finish-clean-read-locked handle node block fork page scratch)))))
+
+(defun buf-read-optimistic-miss (handle node block scratch token incarnation)
+  "Never reacquire WAL with a fork pin. A changed interval, file identity
+or version discards the raw bytes and forces a normal WAL lookup. Checking
+only the dirty map misses a publication that already reached home storage."
+  (multiple-value-bind (page file version)
+      (with-smgr-fork (owner node :main)
+        (values (smgr-read-clean-home owner block incarnation *buf-borrow-lock* *buf-borrowed-pages* scratch)
+                owner (smgr-fork-version owner)))
+    (with-wal-page-state-lock
+      ;; A matching clean interval rules out private, active and queued pages.
+      (when (and (eq token (wal-clean-token-under-lock))
+                 (eq incarnation *wal-storage-incarnation*))
+        (with-smgr-lock
+          (when (and (smgr-fork-current-under-lock-p file version)
+                     (not (smgr-deferred-relation-owner node :main)))
+            (buf-finish-clean-read-locked handle node block :main page scratch)))))))
 
 (defstruct (buf-spill-read-cache
             (:constructor make-buf-spill-read-cache
@@ -286,10 +336,7 @@ interval on both sides of lookup so a concurrent write forces a normal read."
                          (sb-thread:barrier (:read)
                            (svref directory (smgr-shared-slot directory key))))))
         (when (and entry (eql key (car entry))
-                   (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
-                   (eq *relation-streams* *smgr-clean-streams*)
-                   (equal *pgdata* *smgr-clean-pgdata*)
-                   (= *smgr-clean-limit-pages* (length *smgr-clean-slots*))
+                   (smgr-clean-domain-matches-p *wal-storage-incarnation*)
                    (eq directory *smgr-shared-reads*)
                    (eq token *wal-clean-read-token*)
                    (not *wal-pending-page-publication*)
@@ -298,6 +345,46 @@ interval on both sides of lookup so a concurrent write forces a normal read."
           (note-storage-event :clean-hits)
           (charge-statement-resource statement-resource-usage-clean-cache-hits)
           (wal-check-read-page (cdr entry) node block))))))
+
+(defun buf-scratch-interval-current-p (token incarnation)
+  "Pair the final token read with revocation before dirty installation,
+map handoff or storage replacement. A successful check is the read point."
+  (and (eq (car token) *wal-page-cache*)
+       (eq incarnation *wal-storage-incarnation*)
+       (smgr-clean-domain-matches-p incarnation)
+       (not *wal-pending-page-publication*) (not *wal-pending-page-publication-tail*)
+       (not (recovery-in-progress-p))
+       (progn (sb-thread:barrier (:read)) (eq token *wal-clean-read-token*))))
+
+(defun buf-read-clean-scratch (handle node block scratch token)
+  "Read caller-owned scratch without a WAL round trip in a clean interval.
+A hit on private read-ahead is current at the registry check. A miss needs
+a fresh check after I/O while the fork still excludes reset and home writes."
+  (let ((incarnation *wal-storage-incarnation*))
+    (multiple-value-bind (generation buffered)
+        (with-smgr-lock
+          (unless (and (not (smgr-deferred-relation-owner node :main))
+                       (buf-scratch-interval-current-p token incarnation))
+            (return-from buf-read-clean-scratch nil))
+          (wal-check-healthy)
+          (let ((hit (buf-clean-hit-locked handle node block :main scratch)))
+            (when hit (return-from buf-read-clean-scratch (values hit t))))
+          (values *smgr-page-generation* (smgr-main-window-hit-locked *smgr-read-window* node block scratch)))
+      (let ((page (if buffered
+                      (smgr-count-read (smgr-copy-window-page *smgr-read-window* block))
+                      (with-smgr-fork (file node :main)
+                        (let ((raw (smgr-read-home-page file block scratch)))
+                          (unless (and (not (smgr-deferred-relation-owner node :main))
+                                       (buf-scratch-interval-current-p token incarnation))
+                            (return-from buf-read-clean-scratch nil))
+                          (wal-check-healthy)
+                          raw)))))
+        (buf-verify-page (wal-check-read-page page node block) node block :main)
+        (when page
+          ;; A generation taken before the read is conservative if another
+          ;; fork changed or we had to wait for this one.
+          (buf-record-clean-source handle node block :main generation))
+        (values page t)))))
 
 (defun buf-acquire-read-page (handle relfilenode block &optional (fork :main) scratch)
   "Fill an empty, already owned HANDLE and return the page for read-only use.
@@ -321,59 +408,73 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
          (replacement (current-relation-replacement relfilenode fork))
          (shared (and *backend-mutex-spins* *wal-ready* (not replacement)
                       (buf-shared-clean-hit relfilenode block fork))))
-    (multiple-value-bind (page copy-p validated-p)
-        (cond
-          (shared (values shared nil t))
-          (replacement (replacement-read-page
-                        replacement block
-                        (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
-                             (= (length scratch) +blcksz+) scratch)))
-          ((not *wal-ready*) (buf-read-clean-page handle relfilenode block fork clean-scratch))
-          (t
-           (with-wal-page-state-lock
-             (let* ((key (wal-page-key relfilenode block fork))
-                    (reference (wal-visible-page-reference-under-lock key)))
-               (declare (dynamic-extent key))
-               (cond
-                 ((and (wal-dirty-reference-p reference)
-                       (wal-dirty-reference-page reference))
-                  (buf-pin-shared-page handle (wal-dirty-read-reference key reference)))
-                 ((wal-dirty-reference-p reference)
-                  (setf spill-reference reference)
-                  (when (and spill-only-p (null scratch))
-                    (setf scratch (make-page)
-                          (buf-spill-read-cache-page cache) scratch))
-                  (if (and (eq reference cached-reference)
-                           (equal key (wal-dirty-reference-key reference)))
-                      scratch
-                      (wal-dirty-read-reference key reference nil
-                                                (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
-                                                     (= (length scratch) +blcksz+)
-                                                     scratch))))
-                 (reference (values reference t))
-                 (t (buf-read-clean-page handle relfilenode block fork clean-scratch)))))))
-      (setf page (if copy-p (copy-private-page page) page)
-            (buf-page-handle-page handle) page)
-      (prog1 (if validated-p page (buf-verify-page page relfilenode block fork))
-        (when (and cache spill-reference (eq page scratch))
-          (setf (buf-spill-read-cache-reference cache) spill-reference))))))
+    (flet ((read-current (allow-wal-release-p)
+             (with-wal-page-state-lock
+               (let* ((key (wal-page-key relfilenode block fork))
+                      (reference (wal-visible-page-reference-under-lock key)))
+                 (declare (dynamic-extent key))
+                 (cond
+                   ((and (wal-dirty-reference-p reference)
+                         (wal-dirty-reference-page reference))
+                    (buf-pin-shared-page handle (wal-dirty-read-reference key reference)))
+                   ((wal-dirty-reference-p reference)
+                    (setf spill-reference reference)
+                    (when (and spill-only-p (null scratch))
+                      (setf scratch (make-page)
+                            (buf-spill-read-cache-page cache) scratch))
+                    (if (and (eq reference cached-reference)
+                             (equal key (wal-dirty-reference-key reference)))
+                        scratch
+                        (wal-dirty-read-reference key reference nil
+                                                  (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
+                                                       (= (length scratch) +blcksz+)
+                                                       scratch))))
+                   (reference (values reference t))
+                   (t (buf-read-clean-page handle relfilenode block fork clean-scratch allow-wal-release-p)))))))
+      (multiple-value-bind (page copy-p validated-p token incarnation)
+          (cond
+            (shared (values shared nil t))
+            (replacement (replacement-read-page
+                          replacement block
+                          (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
+                               (= (length scratch) +blcksz+) scratch)))
+            ((not *wal-ready*) (buf-read-clean-page handle relfilenode block fork clean-scratch))
+            (t
+             (let ((interval (and clean-scratch *backend* (eq fork :main) (not *wal-page-batch*)
+                                  (sb-thread:barrier (:read) *wal-clean-read-token*))))
+               (if interval
+                   (multiple-value-bind (page current)
+                       (buf-read-clean-scratch handle relfilenode block clean-scratch interval)
+                     (if current
+                         (values page nil t)
+                         (progn
+                           (setf cached-reference nil)
+                           (read-current nil))))
+                   (read-current *backend*)))))
+        (when token
+          (multiple-value-setq (page copy-p validated-p)
+            (buf-read-optimistic-miss handle relfilenode block clean-scratch token incarnation))
+          (unless validated-p
+            (when clean-scratch (setf cached-reference nil))
+            (multiple-value-setq (page copy-p validated-p) (read-current nil))))
+        (setf page (if copy-p (copy-private-page page) page)
+              (buf-page-handle-page handle) page)
+        (prog1 (if validated-p page (buf-verify-page page relfilenode block fork))
+          (when (and cache spill-reference (eq page scratch))
+            (setf (buf-spill-read-cache-reference cache) spill-reference)))))))
 
 (defun buf-clean-source-current-p (handle page relfilenode block fork)
   "Check a scratch read held by HANDLE while the write and WAL locks are held.
 The caller's relation maintenance lock excludes dropping or replacing its file."
   (when (and *wal-ready* handle (eq page (buf-page-handle-page handle)))
-    (let ((key (buf-page-handle-clean-key handle)))
-      (and key
-           (= relfilenode (first key))
-           (eq fork (second key))
-           (= block (third key))
+    (let ((key (wal-page-key relfilenode block fork)))
+      (declare (dynamic-extent key))
+      (and (equal (buf-page-handle-clean-key handle) (smgr-clean-tag relfilenode fork block))
            (not (current-relation-replacement relfilenode fork))
            (not (wal-visible-page-reference-under-lock key))
            (with-smgr-lock
-             (and (= *smgr-page-generation* (buf-page-handle-clean-generation handle))
-                  (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
-                  (eq *relation-streams* *smgr-clean-streams*)
-                  (equal *pgdata* *smgr-clean-pgdata*)))))))
+             (and (eql *smgr-page-generation* (buf-page-handle-clean-generation handle))
+                  (smgr-clean-domain-matches-p *wal-storage-incarnation*)))))))
 
 (defun make-sequential-scan-page (nblocks)
   "Reuse private scratch above the bulk scan threshold.
@@ -381,6 +482,17 @@ Cache hits still borrow existing pages. Clean misses use scratch so a
 large scan cannot displace pages retained for random access."
   (when (> nblocks (smgr-bulk-page-limit))
     (make-page)))
+
+(defun make-sequential-scan-window (nblocks)
+  "Only large scans have private scratch. Allocate read-ahead on the
+second adjacent disk read so a LIMIT or a warm scan pays no slab cost."
+  (let ((page (make-sequential-scan-page nblocks)))
+    (when page (make-smgr-read-window page nblocks t))))
+
+(defun buf-acquire-scan-page (handle node block window)
+  "Keep a resumable scan's window in its iterator across frontend calls."
+  (let ((*smgr-read-window* window))
+    (buf-acquire-read-page handle node block :main (when window (smgr-read-window-scratch window)))))
 
 (defmacro with-buf-page-handle ((lease &optional handle) &body body)
   "Protect a supplied empty handle or a temporary one before its first borrow."

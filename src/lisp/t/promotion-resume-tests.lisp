@@ -115,7 +115,7 @@
                      (error "injected cold storage failure"))))
                 (capture ()
                   (setf clog pg::*clog-stream*)
-                  (pushnew (sb-thread:with-mutex (pg::*smgr-lock*) (pg::smgr-open-locked 900))
+                  (pushnew (pg::with-smgr-fork (file 900 :main) (pg::smgr-open-fork file))
                            relations :test #'eq)))
          (unwind-protect
               (progn
@@ -296,7 +296,7 @@
                       (:wal-ready (setf borrowed t pg::*wal-ready* t))
                       (:relations
                        (setf borrowed
-                             (sb-thread:with-mutex (pg::*smgr-lock*) (pg::smgr-open-locked 900))))
+                             (pg::with-smgr-fork (file 900 :main) (pg::smgr-open-fork file))))
                       (:admission
                        (setf (symbol-function 'pg::physical-follow-check-startup-admission)
                              (lambda (state)

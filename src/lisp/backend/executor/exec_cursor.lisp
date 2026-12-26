@@ -169,7 +169,8 @@ Sum the row counts supplied by MAP-PAGE."
          (handle (make-buf-page-handle))
          ;; As in a resumable scan, admit small clean misses. Private
          ;; replacements and spilled dirty pages still need reusable storage.
-         (scratch (or (make-sequential-scan-page nblocks)
+         (*smgr-read-window* (make-sequential-scan-window nblocks))
+         (scratch (or (when *smgr-read-window* (smgr-read-window-scratch *smgr-read-window*))
                       (if (current-relation-replacement relfilenode :main)
                           (make-page)
                           (make-buf-spill-read-cache :spill-only-p t))))
@@ -1406,7 +1407,7 @@ requires the physical column count to equal the number of decoded slots."
          (source (getf relation :row-source))
          (placement (make-select-scan-row-placement relations relation))
          (block 0) (nblocks nil) (rows nil) (page-reader nil) (move-reader nil) (initialized nil)
-         (scan-page nil)
+         (scan-window nil)
          (terminal-status-cache nil)
          (page-handle (make-buf-page-handle))
          (snapshot *current-snapshot*)
@@ -1462,7 +1463,7 @@ requires the physical column count to equal the number of decoded slots."
          (setf initialized t)
          (if source (setf rows (funcall source))
              (setf nblocks (buf-nblocks (pg-class-relfilenode table))
-                   scan-page (make-sequential-scan-page nblocks)
+                   scan-window (make-sequential-scan-window nblocks)
                    terminal-status-cache (when (> nblocks 1)
                                            (make-clog-terminal-status-cache)))))
        (loop
@@ -1493,8 +1494,7 @@ requires the physical column count to equal the number of decoded slots."
          (check-for-interrupts)
          (when (or source (>= block nblocks)) (return (values nil nil)))
          (let* ((current block)
-                (page (buf-acquire-read-page page-handle
-                                             (pg-class-relfilenode table) current :main scan-page)))
+                (page (buf-acquire-scan-page page-handle (pg-class-relfilenode table) current scan-window)))
            (incf block)
            (when page
              (when page-count
@@ -1513,7 +1513,7 @@ requires the physical column count to equal the number of decoded slots."
                                                     (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))))
      nil
      (lambda ()
-       (setf rows nil page-reader nil move-reader nil scan-page nil terminal-status-cache nil)
+       (setf rows nil page-reader nil move-reader nil scan-window nil terminal-status-cache nil)
        (buf-release-page page-handle)))))
 
 (defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible)

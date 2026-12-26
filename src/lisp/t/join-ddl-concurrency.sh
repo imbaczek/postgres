@@ -86,6 +86,51 @@ run -c "create table join_ddl_b (id int)" >/dev/null
 run -c "insert into join_ddl_a values (1), (2)" >/dev/null
 run -c "insert into join_ddl_b values (1), (2)" >/dev/null
 
+# The first reader still owns A's file position after reading block zero.
+# B must perform physical I/O and finish before we release A.
+run -c "checkpoint" >/dev/null
+gate=$(control <<EOF
+(load "$BASE/t/smgr-concurrency.lisp")
+(smgr-test-arm "join_ddl_a" "join_ddl_b")
+(quit)
+EOF
+)
+echo "$gate" | grep -q ':ARMED' || fail "could not arm cold SELECTs"
+(run -c 'select sum(id) from join_ddl_a' > "$TMP/cold-a.out" 2>&1 \
+    && : > "$TMP/cold-a.done") &
+READER_B=$!
+paused=$(printf '%s\n' '(and (sb-thread:wait-on-semaphore *smgr-test-started* :timeout 5) :paused)' \
+    '(quit)' | control)
+echo "$paused" | grep -q ':PAUSED' || fail "first SELECT did not pause in home I/O"
+(run -c 'select sum(id) from join_ddl_b' \
+     -c 'update join_ddl_b set id=12 where id=2' \
+     -c 'select sum(id) from join_ddl_b' \
+     -c 'update join_ddl_b set id=2 where id=12' \
+     -c 'select sum(id) from join_ddl_b' > "$TMP/cold-b.out" 2>&1 \
+    && : > "$TMP/cold-b.done") &
+READER_C=$!
+i=0
+while [ ! -f "$TMP/cold-b.done" ] && [ "$i" -lt 250 ]; do
+    i=$((i + 1))
+    sleep 0.02
+done
+if [ ! -f "$TMP/cold-b.done" ] || [ -f "$TMP/cold-a.done" ]; then
+    printf '%s\n' '(smgr-test-owners)' '(quit)' | control >&2 || :
+    fail "unrelated read and writes could not finish while A held its fork"
+fi
+wait "$READER_C" || fail "second cold SELECT failed"
+READER_C=
+released=$(printf '%s\n' '(smgr-test-release)' '(quit)' | control)
+echo "$released" | grep -q ':OVERLAPPED' || {
+    printf '%s\n' "$released" >&2
+    fail "missing home read or write on B while A held its fork"
+}
+wait_for_file "$TMP/cold-a.done"
+wait "$READER_B" || fail "first cold SELECT failed"
+READER_B=
+[ "$(cat "$TMP/cold-a.out")" = 3 ] && [ "$(cat "$TMP/cold-b.out")" = "$(printf '3\n13\n3')" ] \
+    || fail "cold SELECTs and independent commits returned incorrect rows"
+
 install_output=$(control <<EOF
 (defvar *join-ddl-heap-a* nil)
 (defvar *join-ddl-heap-b* nil)
