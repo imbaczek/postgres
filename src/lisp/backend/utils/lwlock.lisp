@@ -41,10 +41,10 @@ only a hint. Callers still acquire the mutex normally."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun lock-observation-classes ()
-    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write :smgr-io))
+    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write :smgr-io :page-content))
 
   (defun storage-observation-events ()
-    '(:reads :writes :clean-hits :borrows :page-copies :page-reuse :wal-bytes))
+    '(:reads :writes :clean-hits :borrows :page-copies :page-reuse :wal-bytes :page-retries))
 
   (defun lock-observation-offset (kind)
     (* 2 +lock-duration-width+ (position kind (lock-observation-classes))))

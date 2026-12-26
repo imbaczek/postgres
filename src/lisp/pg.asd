@@ -63,6 +63,7 @@
       :serial t
       :components ((:file "bufpage")
                    (:file "smgr-forks")
+                   (:file "page-locks")
                    (:file "smgr")
                    (:file "wal-core.hot")
                    (:file "wal-crc32.hot" :if-feature :x86-64)

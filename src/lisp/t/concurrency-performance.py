@@ -22,6 +22,7 @@ check = reference["memory"]["check"]
 TYPES = bench["TYPES"]
 SLOTS = 8
 DEFAULT_CASES = ("separate", "shared", "heap", "read", "maintenance")
+DELETE_CASES = ("delete", "neighbors")
 
 
 def finish_observation(counters):
@@ -70,6 +71,8 @@ def seed(db, case, kind, rows):
         db.query(f"INSERT INTO {name} SELECT i, 0, {expression} FROM "
                  f"generate_series({slot * width + 1},{(slot + 1) * width}) AS s(i)")
         check(db.commands == [f"INSERT 0 {width}"], db.commands)
+        if case in DELETE_CASES:
+            db.query(f"VACUUM FREEZE {name}")
         db.query(f"ANALYZE {name}")
         if case == "scan":
             # Set tuple visibility hints on both sides before CHECKPOINT.
@@ -96,6 +99,14 @@ def requests(case, slot, kind, args):
             key = base + (txn * 131) % (args.rows // SLOTS) + 1
             yield f"SELECT id FROM {name} WHERE id={key}", ["SELECT 1"], [[str(key)]]
             continue
+        if case in DELETE_CASES:
+            # One transaction claims a contiguous run of TIDs. Alternate
+            # clients by batch for neighbors and by full region for delete.
+            first = (base + txn * args.batch if case == "delete" else
+                     (txn * SLOTS + slot) * args.batch) + 1
+            query = f"DELETE FROM {name} WHERE id>={first} AND id<={first + args.batch - 1}"
+            yield query, [f"DELETE {args.batch}"], []
+            continue
         sql, tags = ["BEGIN"], ["BEGIN"]
         for n in range(txn * args.batch, (txn + 1) * args.batch):
             delete = base + n * 2 + 1
@@ -110,7 +121,16 @@ def requests(case, slot, kind, args):
 
 def verify(db, tables, case, clients, args):
     expected = dict.fromkeys(range(1, args.rows + 1), 0)
-    if case not in ("read", "scan"):
+    if case in DELETE_CASES:
+        for i in range(args.rows):
+            if case == "delete":
+                slot, offset = divmod(i, args.rows // SLOTS)
+                txn = offset // args.batch
+            else:
+                txn, slot = divmod(i // args.batch, SLOTS)
+            if slot < clients and txn < args.transactions:
+                del expected[i + 1]
+    elif case not in ("read", "scan"):
         for slot in range(clients):
             base = slot * (args.rows // SLOTS)
             for n in range(args.batch * args.transactions):
@@ -121,7 +141,7 @@ def verify(db, tables, case, clients, args):
     rows = []
     for name in tables:
         rows.extend(db.query(f"SELECT id,v,payload FROM {name} ORDER BY id"))
-    check(len(rows) == args.rows and {int(i): int(v) for i, v, _ in rows} == expected,
+    check(len(rows) == len(expected) and {int(i): int(v) for i, v, _ in rows} == expected,
           (case, clients, len(rows), "unexpected final state"))
     return rows
 
@@ -194,6 +214,8 @@ def measure(connections, server, sample, case, kind, clients, args):
         timing.update(run_clients(connections, jobs, counters))
         if counters and args.observe:
             timing.update(finish_observation(counters))
+            if case in DELETE_CASES and "page-content" in timing["locks"]:
+                check(sum(timing["locks"]["page-content"]["hold"]) > 0, "no page proposals")
 
     workload = dict(clients=clients, rows=args.rows, transactions=args.transactions, batch=args.batch,
                     async_commit=args.async_commit, observed=args.observe)
@@ -206,8 +228,8 @@ def measure(connections, server, sample, case, kind, clients, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
-    parser.add_argument("--case", choices=(*DEFAULT_CASES, "scan"), action="append",
-                        help="scan runs independent heap sums, use wide rows for sustained I/O")
+    parser.add_argument("--case", choices=(*DEFAULT_CASES, *DELETE_CASES, "scan"), action="append",
+                        help="scan sums independent heaps. delete and neighbors remove disjoint ranges")
     parser.add_argument("--type", choices=TYPES, action="append")
     parser.add_argument("--clients", type=int, choices=(1, 2, 4, 8), action="append")
     parser.add_argument("--samples", type=int, default=1)

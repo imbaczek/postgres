@@ -570,6 +570,48 @@ using ordinary deformation for NULLs and missing attributes."
                                  (deform-heap-tuple page columns :start start :limit limit :metadata :none
                                                                  :destination row :decode-through last-slot))))))))))))
 
+(defun bounded-delete-index-blocks (node lower upper)
+  "Return candidate heap blocks in heap order, or :ALL for a broad scan.
+Limit the candidate list to one batch of TIDs including duplicates and
+dead versions. A sparse tree can still lead us through many empty leaves.
+An empty list proves no candidate blocks. :ALL requests the full heap scan.
+Release the lease before qualifying rows or changing any page."
+  (call-with-btree-relation-read-lock
+   node
+   (lambda ()
+     ;; This scan cannot be detached. Reserve the session's spare cell
+     ;; until the last index frame is discarded, including on early exit.
+     (let* ((scratch (or *session-index-leaf-scratch* (list nil)))
+            (*session-index-leaf-scratch* nil)
+            (cursor (open-btree-scan-cursor-unlocked node lower upper :leaf-scratch scratch))
+            (tid (cons 0 0))
+            (blocks nil))
+       (declare (dynamic-extent tid))
+       (loop for i from 0
+             while (btree-scan-next-tid cursor scratch tid)
+             do (when (= i +dml-page-batch-size+) (return :all))
+                (pushnew (car tid) blocks)
+             finally (return (sort blocks #'<)))))))
+
+(defun delete-candidate-blocks (table where)
+  "Use an index only to narrow a qualified TID scan. The admission held by
+the caller protects the target and its indexes. Retain the full heap filter
+for every tuple, including extra conditions and other keys on the page."
+  (when (and (pg-class-indexes table)
+             (notany #'btree-read-lease-active-p *btree-read-leases*))
+    (let ((terms (index-range-comparisons (where-conjuncts where) 0)))
+      (when terms
+        (loop for index in (with-catalog-read-lock (table-indexes table nil #'usable-plain-index-p))
+              do (let* ((path (index-path-for-range table index terms t))
+                        (range (select-scan-path-range path)))
+                   (when (and (not (select-index-range-runtime-terms range))
+                              (select-index-range-lower range) (select-index-range-upper range))
+                     (return-from delete-candidate-blocks
+                       (bounded-delete-index-blocks (pg-index-relfilenode index)
+                                                    (select-index-range-lower range)
+                                                    (select-index-range-upper range)))))))))
+  :all)
+
 (defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p delete-tid-function)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
@@ -658,7 +700,8 @@ using ordinary deformation for NULLs and missing attributes."
                       (*query-row-origins* nil))
                   (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
                                delete-tid-function
-                               :raw-filter prefix-filter :tid-only-p t)))
+                               :raw-filter prefix-filter :tid-only-p t
+                               :blocks (delete-candidate-blocks table where))))
                (t (do-table-tuples (tuple table :prefilter prefilter :demand slot
                                                 :values-filter values-filter :raw-filter raw-filter
                                                 :decode-through decode-through)

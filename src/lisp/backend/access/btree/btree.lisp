@@ -733,10 +733,8 @@ duplicates on either side of an equal separator."
           ;; The previous leaf has been popped before reusing the private image.
           (let ((leaf (when leaf-p
                         (if leaf-scratch
-                            (replace (or (car leaf-scratch)
-                                         (setf (car leaf-scratch) (make-page)))
-                                     page)
-                            (copy-seq page)))))
+                            (setf (car leaf-scratch) (copy-private-page page (car leaf-scratch)))
+                            (copy-private-page page)))))
             (push (make-btree-scan-frame :level level :children children
                                          :next first :end last :page leaf :bounds-checked-p checked)
                   (btree-scan-cursor-stack cursor))))))))
@@ -963,13 +961,14 @@ refill buffer. The buffer only contains packed TIDs and does not retain pages."
         (1 (or (not (btree-scan-bound-inclusive-p upper))
                (not (zerop (btree-bound-key-order low-key upper)))))))))
 
-(defun open-btree-scan-cursor-unlocked (relfilenode lower upper &key backward-p)
-  "Open a prefix-bounded scan under the caller's relation read lease."
+(defun open-btree-scan-cursor-unlocked (relfilenode lower upper &key backward-p leaf-scratch)
+  "Open a prefix-bounded scan under the caller's relation read lease.
+A caller supplying LEAF-SCRATCH owns the cell until the cursor is discarded."
   (let ((cursor (make-btree-scan-cursor :relfilenode relfilenode :lower lower :upper upper
                                         :step (if backward-p -1 1))))
     (unless (btree-scan-empty-p lower upper)
       (multiple-value-bind (level root) (btree-read-meta relfilenode)
-        (btree-scan-push-node cursor level root)))
+        (btree-scan-push-node cursor level root leaf-scratch)))
     cursor))
 
 (declaim (inline btree-internal-item-shape))

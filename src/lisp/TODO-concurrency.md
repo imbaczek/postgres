@@ -36,6 +36,8 @@ while a writer queues behind the lease.
 | heap | The same DML without a primary index, including the cost of scanning for each target. |
 | read | One primary index per client, with no writes. |
 | scan | Each client sums IDs in its own heap without an index. A full count before CHECKPOINT warms visibility hints on both servers. |
+| delete | Each client deletes short ranges inside its own region of one frozen indexed heap. |
+| neighbors | Clients alternate neighboring ranges in the same frozen heap. The rows are disjoint but can start on the same page. |
 | maintenance | The shared workload with an additional session issuing VACUUM and CHECKPOINT after the first commit. The trace counts actual overlaps for each command. |
 
 Use the same pinned C build, SBCL and storage. Compile each revision before
@@ -51,6 +53,8 @@ python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case separa
   --type int8 --type uuid --type ascii127 --type int2 --type date --type float8 --clients 4 --samples 3
 python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case scan \
   --type ascii127 --rows 262144 --transactions 6 --samples 3
+python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case delete --case neighbors \
+  --batch 32 --transactions 16 --samples 3
 python3 t/concurrency-ownership.py --postgres-bin "$PG_C_BINDIR"
 ```
 
@@ -86,6 +90,9 @@ lists direct WAL callers outside these three counters. `btree-write`
 includes waiting for readers to release their leases. `smgr` covers the
 registry, including the original serialized I/O on the baseline. From
 stage 2, `smgr-io` covers per-fork ownership, including stream position.
+Stage 3 records the publication portion of a private proposal under
+`page-content`. A `page-retries` event counts a stale proposal, including
+the last one before a guarded fallback.
 Counter collection is off by default. Each completed
 acquisition updates the original counter array after release. Stop recording
 after foreground completion. Late background work can fall outside this
@@ -97,7 +104,8 @@ read-ahead window hits. Deferred and dirty hits take separate paths.
 `writes` counts home pages. `clean-hits` includes immutable directory
 lookups and `borrows` counts successful registered pins. `page-copies`
 counts new full-page vectors at the measured buffer and WAL transfer
-points. `page-reuse` counts copies into existing vectors there. WAL record
+points and, from stage 3, at range cursor leaf copies. `page-reuse`
+counts copies into existing vectors there. WAL record
 bytes exclude address gaps.
 
 ## Milestones
@@ -106,10 +114,11 @@ bytes exclude address gaps.
   of contention with controlled holds and a multi-client baseline.
 - [x] Separate file-position ownership by relation and fork. Verify overlap
   and close, reopen, reset and synchronization races.
-- [ ] Validate private heap edits against a page generation. Include storage
-  identity, separate extension ownership and cancellation tests.
-- [ ] Convert ordinary INSERT, UPDATE and DELETE. Audit uniqueness,
-  conflict waits, TOAST, visibility, contributors, checkpoint and replay.
+- [x] Validate private heap edits against a page generation. Include storage
+  identity, a concurrent extension under its existing owner and cancellation.
+- [ ] Convert ordinary INSERT, UPDATE and DELETE. Give unlocked appends a
+  separate extension owner. Audit uniqueness, conflict waits, TOAST,
+  visibility, contributors, checkpoint and replay.
 - [ ] Measure long B-tree reads against writers. Retain the lease unless
   a separately verified traversal can handle splits, duplicates and removal.
 - [ ] Audit remaining guards, retire obsolete ones and exercise the final
@@ -272,3 +281,190 @@ includes synchronous WAL and legacy heap edits.
 
 The full comparisons, per-client histograms and failed probes are in
 `../pg-ha-artifacts/pg-lisp-p16-forks.z6IG1HAP/`.
+
+## 3. Private edits of heap pages
+
+The [page registry](backend/storage/page-locks.lisp) retains a generation
+only while a proposal can use it. A qualifying DELETE edits a private
+copy before taking a page content mutex. It can overlap both converted
+and legacy edits. The [publication order](LOCKING.md#stage-3--heap-page-edits)
+still includes the global writer lock, to avoid losing edits made by
+callers that hold it from read through write. This first step changes
+DELETE preparation only. Heap extension retains its existing writer
+until the inserters move in stage 4. In-place upgrades require a restart
+to load the new ASDF component and rebuild all observation offsets.
+
+The [native checks](t/concurrency-ownership.py) stop the first writer
+after editing its copy. Another backend commits on a different table,
+clears a different heap block in the same visibility map page, or
+appends 4,096 rows before the first writer resumes. These take no
+retry. The map test checks the target flags and the number of untouched
+visible and frozen blocks before either publication, between them and
+after both. A different DELETE on the same page, a neighboring UPDATE,
+a competing DELETE of the same row and an uncommitted neighboring
+DELETE each require one retry. An ON CONFLICT claim with a false WHERE
+clause changes no heap bytes. The DELETE must release the pin before
+waiting for the owning transaction. A cancelled proposal leaves all
+rows visible. Compare every command result and surviving row with C.
+C executes the rival first and takes cancellation at a transaction wait.
+
+[Page tests](t/rove/page-lock-tests.lisp) interrupt the backend just
+after registration, at each mutex wait and in publication cleanup.
+They cover savepoint undo, repeated supersession, node reuse, spilled
+and resident images, borrowed bytes, and immutability and contributors
+of a pending publication. A real [restart test](t/pending-pages.py)
+forces two transactions to share both heap and index pages. It kills
+the server before the terminal record, after WAL flush before CLOG
+completion, and after the first home write. The first restart loses
+both transactions. The others keep just the committed changes. Recovery
+checks transaction status, empty dirty and pending maps, on-disk page
+checksums, and results via sequential and indexed plans.
+
+### Finding the pages to edit
+
+The first version still scanned all 8,192 rows for a small indexed
+range. At eight clients an int4 DELETE cost 10.57× C CPU and the
+127-byte ASCII case cost 18.41×. In separate eight-writer CPU profiles
+with shorter runs of four or eight rows per statement, `heapam-scan`
+appeared in 169 of 301 int4 samples and 236 of 322 wide samples.
+Transaction publication appeared in 76 and 57 samples. These are
+inclusive sample shares. The profiler is disabled for timings.
+
+The [executor](backend/executor/exec_joined_dml.lisp) can now collect
+a sorted set of candidate blocks from a plain index for a proven
+integer DELETE. As in a [lossy bitmap scan](../backend/executor/nodeBitmapHeapscan.c#L192)
+it must check visibility and the full qualification on every candidate
+page. It releases the read lease before using those pages. The 65th
+index TID triggers an ordinary scan before any edit. This limits the
+number of candidates held. A sparse index can still have many empty
+leaves to visit. An existing lease or an unsuitable index also leaves
+the scan unchanged. The non-detachable probe reserves the session's
+spare leaf image until it discards the cursor, including early exit.
+[Generated cases](t/rove/joined-dml-tests.lisp) cover open and closed
+bounds, duplicate runs, disordered heap positions and the cutoff.
+
+### Stage 3 measurements
+
+Against `314e51e026b`, each revision ran three fresh pairs per cell,
+alternating which revision went first. Each DELETE takes a 32-row
+interval per transaction for 16 transactions per client. A companion
+test marks three heap pages all-visible. It checks that the
+restricted scan visits only blocks 0 and 2, and emits the same three
+TIDs as a regular visibility check.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| delete | 1 | 1116.0 | 656.3 | 4.57× | 200 | 1082 | 4.91/5.90/5.90 | 39.5 | 10.7 |
+| delete | 2 | 1265.1 | 756.3 | 4.12× | 220 | 1413 | 9.00/10.24/10.25 | 38.6 | 11.0 |
+| delete | 4 | 1503.3 | 843.3 | 4.91× | 218 | 2645 | 17.72/23.17/30.61 | 33.7 | 11.0 |
+| delete | 8 | 1989.1 | 991.9 | 5.31× | 215 | 3101 | 34.59/53.62/63.20 | 30.5 | 11.0 |
+| neighbors | 1 | 1414.2 | 624.9 | 4.23× | 208 | 1015 | 4.75/5.26/5.26 | 49.2 | 17.8 |
+| neighbors | 2 | 1342.0 | 729.1 | 4.27× | 218 | 1388 | 9.12/11.05/11.20 | 42.9 | 14.2 |
+| neighbors | 4 | 1584.9 | 903.0 | 4.71× | 217 | 2636 | 17.98/23.38/26.37 | 36.5 | 10.9 |
+| neighbors | 8 | 2117.9 | 964.5 | 5.33× | 219 | 3086 | 34.30/54.53/61.11 | 34.5 | 10.3 |
+| int8 delete | 8 | 2176.1 | 980.9 | 5.20× | 216 | 2926 | 35.55/52.14/58.10 | 31.1 | 11.1 |
+| int8 neighbors | 8 | 2182.7 | 1012.6 | 5.69× | 215 | 3071 | 33.31/56.97/63.74 | 33.6 | 10.1 |
+| ascii127 delete | 8 | 4213.3 | 977.1 | 5.10× | 214 | 3180 | 35.50/54.68/62.12 | 39.7 | 18.2 |
+| ascii127 neighbors | 8 | 4051.4 | 1029.3 | 4.13× | 214 | 2553 | 33.46/58.62/64.75 | 37.9 | 17.0 |
+| uuid delete | 8 | 2276.7 | 976.1 | 5.10× | 220 | 2925 | 33.81/55.68/69.53 | 31.3 | 11.5 |
+| uuid neighbors | 8 | 2065.9 | 1067.3 | 5.56× | 210 | 3123 | 33.56/59.96/70.20 | 33.0 | 10.8 |
+
+At eight clients the disjoint ranges used 50%, 45%, 23% and 43% of
+the parent's CPU for int4, int8, ASCII and UUID. Reusing the session
+leaf buffer cut the int4 allocation from the first indexed version's
+38.7 KiB to 30.5 KiB per transaction. The other three fell from
+39.0/47.2/39.8 KiB to 31.1/39.7/31.3 KiB. Neighboring ranges can
+still take more space than the parent, up to 11% in the int4 run.
+Eight-client Lisp ready/peak/growth for the disjoint int4 case was
+153.47/154.98/1.52 MiB against 108.34/140.12/32.09 MiB on C. For
+ASCII it was 153.41/155.60/2.19 MiB against 107.84/145.46/37.90 MiB.
+Median GC time was zero. All these DELETE medians meet the RSS growth
+goal. CPU still exceeds 3× C, and throughput stays near 215 TPS even
+as more clients join.
+
+### Mixed writes and contention
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| separate | 8 | 2031.0 | 1896.8 | 6.66× | 195 | 881 | 40.15/59.05/68.10 | 101.9 | 80.5 |
+| shared | 8 | 2981.7 | 2346.9 | 7.11× | 179 | 839 | 43.43/65.71/78.24 | 114.7 | 56.2 |
+| heap | 8 | 6090.9 | 6039.6 | 6.49× | 175 | 963 | 44.48/55.09/64.66 | 877.2 | 34.4 |
+| read | 8 | 90.1 | 101.8 | 0.93× | 1791 | 1772 | 4.35/5.71/6.10 | 3.8 | 0.0 |
+| maintenance | 8 | 3327.7 | 1981.3 | 7.01× | 195 | 854 | 39.59/59.66/75.72 | 116.8 | 57.8 |
+
+At eight clients the shared case used 21% less CPU and completed
+3% fewer transactions per second than the parent. Under maintenance
+CPU fell by 40% and throughput rose by 11%. All 12 paired maintenance
+runs per revision overlapped both VACUUM and CHECKPOINT. With
+maintenance the Lisp ready/peak/growth in MiB was 153.54/158.16/4.63,
+against 121.19/162.32/41.13 on C. Median Lisp GC time was 3.13 ms.
+The unindexed heap still allocated 877 KiB per transaction and spent
+26.46 ms on GC across the run. The separate four-client holdouts
+across six other types used 94–103% of the parent's CPU and 6.74–8.46× C.
+
+A separate eight-client trace of the disjoint int4 ranges reduced
+registered borrows from 11,668 to 704 and WAL page acquisitions from
+6,312 to 987. Their total wait fell from 4,058 to 1,813 ms while the
+writer wait rose from 150 to 991 ms. There were 148 page content
+acquisitions, no retries and only 0.012 ms waiting for page content.
+All four disjoint payloads had zero retries. With neighboring ranges
+there were 59 retries on int4, 76 on int8, 24 on UUID and 18 on ASCII.
+The int4 page content mutex accumulated 151 ms of waiting. It can
+remain held while the global writer waits behind WAL.
+
+In the original mixed workload at eight clients, independent writers
+still waited 7,607 ms for the writer lock and 1,844 ms for WAL page
+state. WAL publication held the lock for 1,286 ms. Those waits sum
+across sessions. Nested hold times overlap.
+
+### Why a writer retried
+
+A separate diagnostic copied the source before the private edit.
+After a rejected installation it read the latest page and compared all
+bytes except the leading LSN and checksum. Across 768 transactions on
+independent tables it saw 182 retries. Each followed a single home
+write and the remaining bytes matched in every case. A different
+backend can flush a shared WAL batch with the writer's earlier edits.
+The version check deliberately rejects that change too.
+
+On neighboring eight-row ranges, 161 of 226 retries saw different
+bytes. In 119 of these cases the last version change was a home write.
+Skipping the check whenever the latest change came from storage could
+lose a real update. Disjoint eight-row ranges had no retries across
+512 transactions. These diagnostics add their own copies and timing
+effects. They ran separately from the reported pairs.
+
+### Read and scan holdouts
+
+The short read-only samples at eight clients cost 13% more CPU
+than the parent. With 512 lookups per client, the same workload
+took 84.5 µs per request against 84.6 µs on the parent and cost
+0.95× C CPU. One and two clients cost 1.28× and 1.15× C. The short
+single- and two-client heap workloads also showed 7–8% more CPU.
+At 128 transactions per client both were within 1% of the parent
+and still cost 4.90× and 5.24× C.
+
+Six large scans per client showed a 15% CPU increase on int4, 6%
+on int8 and a 4% drop on ASCII. Repeating each three-pair comparison
+with 60 scans per client narrowed the changes to +5%, −4% and +3%.
+The int4 throughput median remained 4% lower. All three longer runs
+at eight clients met the RSS and CPU targets. Their median GC times
+were 3.19, 3.16 and 1.76 ms respectively.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ascii127 scan | 8 | 2702.3 | 2776.3 | 2.32× | 2150 | 2313 | 3.38/5.73/7.15 | 86.0 | 0.0 |
+| int4 scan | 8 | 5459.0 | 5710.6 | 1.91× | 1233 | 2198 | 6.06/8.04/12.26 | 86.0 | 0.0 |
+| int8 scan | 8 | 5845.1 | 5610.3 | 1.79× | 1248 | 2069 | 5.90/8.83/10.50 | 86.0 | 0.0 |
+
+All 18 final batches passed. The strict unit suite ran 2,717 heads
+and 61,302 checks. Eight physical lifecycle heads ran 394 checks.
+The three lanes took 231.096 s together against 652.967 s summed,
+with six SBCL processes at the sampled peak. The longest single load
+was the physical test system at 49.630 s. Late recovery cleanup took
+20.044 s. The final restart and fail-stop suites included 23 pending
+page cases and eight transaction-status cases.
+
+The full comparisons, lock histories, failed probes, server logs
+and verification timings are in
+`../pg-ha-artifacts/pg-lisp-p16-pages.kPjyuEc8/`.

@@ -298,3 +298,59 @@ tag, generation, storage domain and WAL visibility. A failed check
 returns to the guarded path. Dirty reads, recovery and legacy callers
 can still hold WAL through storage. Waiting for the same file under WAL
 can consequently delay other relations.
+
+## Stage 3 — Heap page edits
+
+The [page registry](backend/storage/page-locks.lisp) retains one version
+and content mutex for each page with a live proposal. The key includes
+the WAL storage incarnation, stream table, relfilenode, fork and block.
+The registry mutex covers lookup, pin counts and version changes. A pin
+allows the writer to detect a stale edit. It grants no ownership of a
+file position or of the page bytes. Interrupts stay masked between the
+pin and its cleanup, and during unpin. The final unpin removes the entry.
+
+1. For a qualified same-page [DELETE](backend/access/heap/heapam.lisp)
+   keep the registered writer and statement snapshot. Pin and save the
+   generation before reading the WAL-visible page into owned storage.
+   Validate all items and prepare a local undo list. The proposal can
+   run beside another edit, including another proposal on the same page.
+2. Acquire the page content mutex, then the legacy write lock. Recheck
+   ON CONFLICT owners here. A rejected update can hold a row lock
+   without writing any bytes. No legacy writer may wait for a content
+   mutex under the write lock.
+3. Enter the WAL page batch and check the generation under the registry.
+   Reject a superseded copy before staging anything. Build the map clear
+   from the latest visible map page so that a different clear in the
+   same byte survives. Publish both edits, preserving earlier contributors
+   and marker zero. Install the undo list and mark the relation dirty
+   before allowing interruption. A queued image remains immutable.
+4. Release all these locks before returning a conflict for a scalar
+   recheck or transaction wait. After two stale proposals, start over
+   under the legacy write lock. A retired identity raises `40001`.
+   Own inserts need combo command IDs, so they bypass speculative header
+   edits. TOAST cleanup, private replacements and nested batches retain
+   the existing paths.
+
+WAL installation, discard and an in-place map clear advance outstanding
+versions. A home or deferred write advances each covered page before
+the transfer. Reset, forget and close retire identities. A change that
+later fails may cause a retry. Moving the same reference into the WAL
+queue preserves its visible bytes. New pins that race an empty registry
+check must still acquire WAL before reading their source.
+
+This follows the [C DELETE conflict recheck](../backend/access/heap/heapam.c#L2818)
+and [release before waiting](../backend/access/heap/heapam.c#L2922).
+C holds exclusive buffer content access during the edit. The private
+Lisp edit here takes a single content mutex only for acceptance and
+publication. A future operation needing two blocks must follow
+[block order](../backend/access/heap/hio.c#L438) or restart. The
+content mutex can still wait behind other work in the write or WAL
+critical section.
+
+A DELETE cannot reserve new heap blocks. The two ordinary heap
+inserters still own the write lock from the choice of logical EOF
+through publication. `wal-buffer-extend` makes that choice under WAL
+and includes staged, active and queued pages. Physical append owns
+the fork's I/O mutex. Moving heap append outside the write lock also
+requires a separate logical extension owner through publication.
+Physical file length and an advisory free-space map cannot provide it.

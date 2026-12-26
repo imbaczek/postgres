@@ -1019,6 +1019,7 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
                (installed nil))
           (unwind-protect
                (progn
+                 (note-wal-page-change key)
                  (wal-note-page-xid-under-lock key)
                  (setf (gethash key map) reference
                        installed t)
@@ -1039,6 +1040,7 @@ walk the vacant slots left by a bulk build."
                  (sb-sys:without-interrupts
                    (handler-case
                        (progn
+                         (note-wal-page-change key)
                          (remhash key pages)
                          (when (hash-table-p contributors) (remhash key contributors))
                          (wal-dirty-release-reference reference))

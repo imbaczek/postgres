@@ -144,6 +144,7 @@ the ordinary copy-on-write path."
                    (not (gethash key *wal-page-batch*))
                    (eq xids (wal-page-write-contributors xids t))
                    (not (buf-page-borrowed-p page)))
+          (note-wal-page-change key)
           (values page offset (dpb status (byte 2 shift) (aref page offset))))))))
 
 (defun visibilitymap-set-status (relfilenode heap-block status &optional workspace)

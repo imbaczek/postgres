@@ -19,10 +19,11 @@ class RangeCounters:
     """Use the shared allocation sampler without launching SBCL before each short probe."""
 
     def __init__(self, path):
-        self.path = str(path)
+        self.path = path if isinstance(path, tuple) else str(path)
 
     def control(self, expression):
-        with socket.socket(socket.AF_UNIX) as client:
+        family = socket.AF_INET if isinstance(self.path, tuple) else socket.AF_UNIX
+        with socket.socket(family) as client:
             client.settimeout(15)
             client.connect(self.path)
             client.sendall((expression + "\n(quit)\n").encode())

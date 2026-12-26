@@ -95,10 +95,13 @@ Leave room for transient copies during garbage collection as the cache fills.")
 (defvar *smgr-redo-p* nil)
 (defvar *smgr-redo-existing-main-forks* nil)
 
-(defun smgr-mark-fork-changed (file)
+(defun smgr-mark-fork-changed (file &optional first (count 1))
   "Advance both witnesses under the registry before a physical edit.
 A scratch handle can outlive a closed file, so it uses the store-wide
 generation. A pending read checks the identity and version of its fork."
+  (when *pinned-page-locks*
+    (destructuring-bind (node fork) (smgr-fork-key file)
+      (invalidate-page-locks-locked node fork first count)))
   (incf *smgr-page-generation*)
   (incf (smgr-fork-version file)))
 
@@ -656,9 +659,9 @@ Charge the entire backing vector until the scan ends, even after individual reti
                      (notany (lambda (span) (gethash (second span) images)) spans))
             (sb-sys:without-interrupts
               (incf (smgr-deferred-page-owner-record-budget-used owner) (length event))
-              (smgr-mark-fork-changed file)
               (dolist (span spans)
                 (let ((block (second span)))
+                  (smgr-mark-fork-changed file block)
                   (when (plusp (hash-table-count *smgr-clean-pages*))
                     (smgr-remove-clean-page-locked (smgr-clean-tag node :main block)))
                   (setf (gethash block images) (cons event span)))))
@@ -690,7 +693,7 @@ Charge the entire backing vector until the scan ends, even after individual reti
             (let ((prefix (subseq page 0 size)))
               (sb-sys:without-interrupts
                 (smgr-remove-clean-page-locked (smgr-clean-tag node :main block))
-                (smgr-mark-fork-changed file)
+                (smgr-mark-fork-changed file block)
                 (setf (gethash block images) prefix
                       (smgr-deferred-page-owner-prefix-bytes owner) bytes)))
             t))))))
@@ -698,7 +701,7 @@ Charge the entire backing vector until the scan ends, even after individual reti
 (defun smgr-start-write (file first count)
   "Invalidate before I/O, including a partial write that signals an error."
   (with-smgr-lock
-    (smgr-mark-fork-changed file)
+    (smgr-mark-fork-changed file first count)
     (when (plusp (hash-table-count *smgr-clean-pages*))
       (destructuring-bind (node kind) (smgr-fork-key file)
         (dotimes (index count)
@@ -899,6 +902,7 @@ can reuse the mutex only after the old stream has been retired."
                   (smgr-close-fork file))
                 *relation-streams*)
        (with-smgr-lock
+         (invalidate-page-locks-locked)
          (incf *smgr-page-generation*)
          (smgr-clear-clean-pages-locked 0)
          (setf *smgr-clean-incarnation* nil

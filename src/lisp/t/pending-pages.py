@@ -1,4 +1,6 @@
 """Inspect pending PAGE ownership in the server, then recover after failure."""
+from contextlib import closing
+import json
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import runpy
@@ -16,7 +18,7 @@ def install_boundary(server, pid, phase, crash):
     server.control(
         '(defvar *page-test-pause* (symbol-function \'wal-test-pause)) '
         '(defvar *page-test-close* (symbol-function \'close-logical-spool)) '
-        '(defvar *page-test-write* (symbol-function \'smgr-write)) '
+        '(defvar *page-test-finish-write* (symbol-function \'smgr-finish-write)) '
         '(defvar *page-test-stop* (symbol-function \'wal-fail-stop)) '
         '(defvar *page-test-owner* nil) (defvar *page-test-paused* nil) '
         '(setf *wal-dirty-resident-limit-pages* 0 *wal-transaction-spool-memory-bytes* 0 *logical-capture-memory-bytes* 0)')
@@ -29,12 +31,12 @@ def install_boundary(server, pid, phase, crash):
     if phase == 'apply':
         action = f'(setf *page-test-paused* t) {release}' if crash else '(error "injected PAGE write failure")'
         server.control(
-            '(setf (symbol-function \'smgr-write) '
-            '(lambda (node block page &optional (fork :main)) '
-            '(funcall *page-test-write* node block page fork) '
+            '(setf (symbol-function \'smgr-finish-write) '
+            '(lambda (file first count) '
+            '(multiple-value-prog1 (funcall *page-test-finish-write* file first count) '
             f'(when (and {selected} *wal-pending-page-publication* (not *page-test-owner*)) '
             '(setf *page-test-owner* *wal-pending-page-publication*) '
-            f'{action})))')
+            f'{action}))))')
     elif phase == 'close':
         server.control(
             '(setf (symbol-function \'close-logical-spool) '
@@ -45,7 +47,9 @@ def install_boundary(server, pid, phase, crash):
             '(error "injected PAGE close failure"))))')
     else:
         point = {'transfer': ':after-page-publication-transfer',
-                 'reset': ':after-relation-resets'}.get(phase, ':after-wal-flush')
+                 'reset': ':after-relation-resets',
+                 'before-terminal': ':before-terminal-append',
+                 'flush': ':after-wal-flush'}[phase]
         action = f'(setf *page-test-paused* t) {release}' if crash else '(error "injected PAGE publication failure")'
         server.control(
             '(setf (symbol-function \'wal-test-pause) (lambda (point &rest options) '
@@ -141,6 +145,74 @@ def run_case(phase, crash=False):
             actor.close()
         if witness is not None:
             witness.close()
+        server.stop()
+        print(f'artifacts: {server.root}', flush=True)
+
+
+def run_mixed_page_crash(phase):
+    """Stop one commit with the other XID's edits on the same heap and index pages."""
+    server = OwnedLisp(parameters=(("autovacuum", "off"),))
+    helpers = json.dumps(str(Path(__file__).with_name("page-mutation-concurrency.lisp").resolve()))
+    committed = phase != "before-terminal"
+    try:
+        server.start()
+        with closing(Connection(server.port)) as other, closing(Connection(server.port)) as actor:
+            other.query("CREATE TABLE shared_page (id int PRIMARY KEY, v int)")
+            other.query("INSERT INTO shared_page SELECT i,i FROM generate_series(1,1024) s(i)")
+            other.query("VACUUM FREEZE shared_page")
+            other.query("CHECKPOINT")
+            node, index = [int(other.query(f"SELECT relfilenode FROM pg_class WHERE relname='{name}'")[0][0])
+                           for name in ("shared_page", "shared_page_pkey")]
+            pid = int(actor.query("SELECT pg_backend_pid()")[0][0])
+            install_boundary(server, pid, phase, crash=True)
+            server.control(f"(load {helpers}) (setf *lock-observation* (make-lock-observation)) (values)")
+            other.query("BEGIN")
+            other.query("DELETE FROM shared_page WHERE id=2")
+            loser = int(other.query("SELECT txid_current()")[0][0])
+            actor.query("BEGIN")
+            actor.query("DELETE FROM shared_page WHERE id=1")
+            winner = int(actor.query("SELECT txid_current()")[0][0])
+            assert winner != loser
+
+            other.query("UPDATE shared_page SET v=-4 WHERE id=4")
+            actor.query("UPDATE shared_page SET v=-3 WHERE id=3")
+            other.query("INSERT INTO shared_page VALUES (1026,6)")
+            actor.query("INSERT INTO shared_page VALUES (1025,5)")
+            assert ":VERIFIED" in server.control(f"(page-test-contributors {node} {index} {winner} {loser})")
+            actor.send(b'Q', b'COMMIT\0')
+            writer_controls["wait_control"](server, "(list :paused *page-test-paused*)", ":PAUSED T")
+            # The stopped actor owns WAL. Read CLOG separately on both sides of completion.
+            status = "+clog-committed+" if phase == "apply" else "+clog-in-progress+"
+            server.control(f"(assert (= (clog-get {winner}) {status})) "
+                           f"(assert (xid-in-progress-p {loser}))")
+            if committed:
+                server.control("(assert (<= (wal-page-publication-terminal-end *page-test-owner*) "
+                               "*wal-durable-lsn*))")
+            process = server.process
+            server.stop(immediate=True)
+            assert process.returncode == -signal.SIGKILL, process.returncode
+            expect_closed(actor)
+        server.start()
+        verdict = "t" if committed else "nil"
+        expression = f"(page-test-recovered {node} {index} {winner} {loser} {verdict})"
+        assert ":VERIFIED" in server.control(f"(load {helpers}) {expression}")
+        with closing(Connection(server.port)) as reader:
+            expected = {i: i for i in range(1, 1025)}
+            if committed:
+                del expected[1]
+                expected.update({3: -3, 1025: 5})
+            plan = reader.query("EXPLAIN SELECT id,v FROM shared_page ORDER BY id")
+            assert any("Seq Scan on shared_page" in row[0] for row in plan), plan
+            plan = reader.query("EXPLAIN SELECT v FROM shared_page WHERE id=2")
+            assert any("Index Scan using shared_page_pkey" in row[0] for row in plan), plan
+            rows = reader.query("SELECT id,v FROM shared_page ORDER BY id")
+            assert rows == [[str(k), str(v)] for k, v in expected.items()], (phase, rows[:6], rows[-3:])
+            for key in (1, 2, 3, 4, 1025, 1026):
+                found = reader.query(f"SELECT v FROM shared_page WHERE id={key}")
+                assert found == ([[str(expected[key])]] if key in expected else []), (phase, key, found)
+        print(f"mixed-page: phase={phase} XIDs={winner}/{loser} rows={len(rows)} recovery PASS", flush=True)
+    finally:
+        (server.root / 'continue').touch()
         server.stop()
         print(f'artifacts: {server.root}', flush=True)
 
@@ -482,6 +554,8 @@ if __name__ == '__main__':
     run_case('flush', crash=True)
     run_case('apply', crash=True)
     run_case('reset', crash=True)
+    for phase in ('before-terminal', 'flush', 'apply'):
+        run_mixed_page_crash(phase)
     run_contributor_case()
     run_competing_commit_case()
     run_queued_predecessor_case()

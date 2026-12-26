@@ -157,6 +157,110 @@
                          "DELETE FROM dst WHERE id::smallint = 1"))
             (rove:ok (not (batchable-p sql)))))))
 
+(cl-spec:defproperty bounded-delete-blocks-follow-index-tids
+    ((lo (range integer -4 23))
+     (hi (range integer 0 29))
+     (exclusive (range integer 0 3)))
+  (:about btree-scan-next-tid)
+  (:trials (:normal 40))
+  (with-smgr-test-store
+      (let ((node 8147)
+            (tids nil)
+            (*wal-ready* nil))
+        (flet ((key (i) (encode-index-key (list i) '(:int8))))
+          (unwind-protect
+               (progn
+                 (btree-init node)
+                 (dotimes (i 104)
+                   (let ((value (mod i 26))
+                         (block (mod (+ (floor i 26) (* i 7)) 13)))
+                     (btree-insert node (key value) block (1+ i))
+                     (when (<= (+ lo (ldb (byte 1 0) exclusive)) value (- hi (ldb (byte 1 1) exclusive)))
+                       (push block tids))))
+                 (let ((blocks (bounded-delete-index-blocks
+                                node (make-btree-scan-bound :prefix (key lo) :inclusive-p (not (logbitp 0 exclusive)))
+                                (make-btree-scan-bound :prefix (key hi) :inclusive-p (not (logbitp 1 exclusive))))))
+                   (and (null *btree-read-leases*)
+                        (equal blocks (if (> (length tids) +dml-page-batch-size+)
+                                          :all
+                                          (sort (remove-duplicates tids) #'<))))))
+            (btree-forget node))))))
+
+(rove:deftest delete-index-blocks-respect-a-bounded-probe
+    (unit-check-property 'bounded-delete-blocks-follow-index-tids :profile :normal :seed 2108427 :expected-trials 40))
+
+(rove:deftest delete-requalifies-lossy-index-heap-pages
+    (with-smgr-test-store
+        (with-joined-dml-test-catalog
+            (let* ((*wal-ready* nil)
+                   (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
+                   (table (gethash "dst" (database-tables database)))
+                   (columns (pg-class-columns table))
+                   (node (pg-class-relfilenode table))
+                   (tree 9003)
+                   (index (make-pg-index :name "dst_key" :oid tree :table-oid 9001 :relfilenode tree
+                                         :columns '(1) :valid-p t))
+                   (prepared (prepare-dml-subqueries
+                              (first (parse-statements "DELETE FROM dst WHERE 4 <= id AND id < 8 AND v % 2 = 1"))))
+                   (where (or (getf prepared :dml-row-where) (getf prepared :where)))
+                   (*session-index-leaf-scratch* (list nil))
+                   (leaf nil))
+              (setf (gethash "dst_key" (database-indexes database)) index
+                    (pg-class-indexes table) (list tree))
+              (unwind-protect
+                   (progn
+                     (smgr-create node)
+                     (btree-init tree)
+                     (loop for ids in '((8 7 6 6) (1 2 3 9) (4 5 7 1))
+                           for block from 0
+                           for page = (page-init)
+                           do (loop for id in ids for slot from 1
+                                    for tuple = (form-heap-tuple (vector id slot) columns +frozen-xid+ 0 0 0 0)
+                                    do (heap-page-add-tuple page tuple block nil)
+                                       (btree-insert tree (encode-index-key (list id) '(:int4)) block slot))
+                              (smgr-write node block page)
+                              (visibilitymap-set-status node block +vm-all-visible-bit+))
+                     (rove:ok (equal '(0 2) (delete-candidate-blocks table where)))
+                     (setf leaf (car *session-index-leaf-scratch*))
+                     (fill leaf 0)
+                     (flet ((scan ()
+                              (let ((seen nil))
+                                (stream-joined-dml-candidates
+                                 prepared table (lambda (&rest args) (error "Expected a TID, got ~s" args))
+                                 nil nil t
+                                 (lambda (block slot)
+                                   (assert (null *btree-read-leases*))
+                                   (push (cons block slot) seen)))
+                                (nreverse seen))))
+                       (let ((expected (scan))
+                             (visit (symbol-function 'scan-visible-page-tids))
+                             (visited nil)
+                             (*wal-ready* t))
+                         (rove:ok (equal '((0 . 3) (2 . 1) (2 . 3)) expected))
+                         (setf (backend-xid *backend*) 44)
+                         (flet ((record-block (page block callback filter)
+                                  (push block visited)
+                                  (funcall visit page block callback filter))
+                                (acquire (registration)
+                                  (sb-thread:with-mutex (*xid-lock*)
+                                    (register-active-snapshot *current-snapshot* registration))))
+                           (with-statement-snapshot (snapshot #'acquire)
+                             (unwind-protect
+                                  (progn
+                                    (setf (symbol-function 'scan-visible-page-tids) #'record-block)
+                                    (rove:ok (equal expected (scan))))
+                               (setf (symbol-function 'scan-visible-page-tids) visit))))
+                         (rove:ok (equal '(0 2) (nreverse visited)))))
+                     (rove:ok (eq leaf (car *session-index-leaf-scratch*)))
+                     (rove:ok (equalp leaf (smgr-read tree 1)))
+                     (call-with-btree-relation-read-lock
+                      tree (lambda () (rove:ok (eq :all (delete-candidate-blocks table where)))))
+                     (setf (pg-index-predicate index) '(:bool t))
+                     (rove:ok (eq :all (delete-candidate-blocks table where)))
+                     (setf (pg-index-predicate index) nil (pg-index-valid-p index) nil)
+                     (rove:ok (eq :all (delete-candidate-blocks table where))))
+                (btree-forget tree))))))
+
 (cl-spec:defproperty dml-prefix-matches-deformed-qualification
     ((x (range integer -32768 32767)) (y (range integer -32768 32767)))
   (:about prepare-dml-prefix-filter)
