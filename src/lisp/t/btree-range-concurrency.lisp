@@ -3,20 +3,56 @@
 (in-package #:pg)
 
 (defstruct range-test-gate
-  reader state puller resume pause-at dead-tid
+  reader state generation puller resume acquire pause-at dead-tid
   (entered (sb-thread:make-semaphore))
   (release (sb-thread:make-semaphore))
   (pulls 0) (private 0) (refills 0) (restored 0) (opened 0))
 
 (defvar *range-test-gate* nil)
 
+(defun range-test-unhook (gate)
+  ;; During reload the reader must drop our wrappers before it leaves admission.
+  ;; The harness must never reinstall an old function after ASDF has run.
+  (when (range-test-gate-puller gate)
+    (setf (symbol-function 'make-restarting-range-puller) (shiftf (range-test-gate-puller gate) nil)
+          (symbol-function 'resume-select-index-range) (range-test-gate-resume gate))
+    (when (range-test-gate-acquire gate)
+      (setf (symbol-function 'acquire-btree-read-lease) (range-test-gate-acquire gate)))))
+
+(defun range-test-reload-waiting-p (gate)
+  "Check the adopted frontend credit while the reload owner is draining it."
+  (with-live-operation-lock
+    (and *live-operation-quiescence-owner-thread*
+         (eq *live-operation-quiescence-owner-thread* (sb-thread:mutex-owner *reload-run-lock*))
+         (not *live-operation-admission-open*) *live-operation-drain-open*
+         (plusp (gethash (range-test-gate-reader gate) *live-operation-backend-counts* 0)))))
+
 (defun range-test-stop (gate)
+  "Wait for release or for reload to adopt the stopped reader's credit."
+  (when (eq (range-test-gate-pause-at gate) :reload) (range-test-unhook gate))
   (sb-thread:signal-semaphore (range-test-gate-entered gate))
   (loop repeat 2000
         do (check-for-interrupts)
+        when (and (eq (range-test-gate-pause-at gate) :reload) (range-test-reload-waiting-p gate))
+          do (setf (range-test-gate-pause-at gate) :drained)
+          and return t
         when (sb-thread:wait-on-semaphore (range-test-gate-release gate) :timeout 0.01)
           return t
         finally (error "timed out waiting for the range reader release")))
+
+(defun range-test-before-lease (gate)
+  "Stop with the original lock state in hand, before this reader has a credit."
+  (let ((acquire (symbol-function 'acquire-btree-read-lease)))
+    (setf (range-test-gate-acquire gate) acquire
+          (symbol-function 'acquire-btree-read-lease)
+          (lambda (lease)
+            (when (and (eq *backend* (range-test-gate-reader gate))
+                       (eq (btree-read-lease-lock-state lease) (range-test-gate-state gate))
+                       (eq (range-test-gate-pause-at gate) :before))
+              (assert (eq (btree-read-lease-status lease) :new))
+              (setf (range-test-gate-pause-at gate) nil)
+              (range-test-stop gate))
+            (funcall acquire lease)))))
 
 (defun range-test-pause (gate scan pair)
   "Stop after a real private TID, with no traversable path or reader credit."
@@ -42,7 +78,9 @@
          (puller (symbol-function 'make-restarting-range-puller))
          (resume (symbol-function 'resume-select-index-range))
          (gate (make-range-test-gate :reader *backend* :state (btree-relation-lock node)
+                                     :generation (btree-split-generation node)
                                      :puller puller :resume resume :pause-at pause-at)))
+    (when (eq pause-at :before) (range-test-before-lease gate))
     (flet ((target (pair)
              (and (eq *backend* (range-test-gate-reader gate)) (= (car pair) node))))
       (setf *range-test-gate* gate
@@ -58,8 +96,9 @@
                             (incf (range-test-gate-pulls gate))
                             (cond
                               ((not (btree-read-lease-active-p (cdr pair)))
-                               (when (eql (incf (range-test-gate-private gate)) (range-test-gate-pause-at gate))
-                                 (range-test-pause gate scan pair)))
+                               (let ((pause (range-test-gate-pause-at gate)))
+                                 (when (eql (incf (range-test-gate-private gate)) (if (eq pause :reload) 4 pause))
+                                   (range-test-pause gate scan pair))))
                               ((eq (range-test-gate-pause-at gate) :reacquired)
                                (assert (= 1 (range-test-gate-refills gate)))
                                (assert (eq scan (first *select-index-scans*)))
@@ -110,6 +149,36 @@
             (btree-relation-lock-state-writer-depth state)
             (btree-relation-lock-state-waiting-writers state)))))
 
+(defun range-test-blocks-ddl-p (pid)
+  "Match this DDL backend's live blocker to the reader stopped by our gate."
+  (let ((waiter (lookup-backend pid))
+        (reader (range-test-gate-reader *range-test-gate*)))
+    (assert (and waiter reader))
+    (sb-thread:with-mutex (*relation-lock-mutex*)
+      (loop for dependency in (gethash waiter *relation-wait-dependencies*)
+              thereis (eq reader (relation-wait-owner dependency))))))
+
+(defun range-test-check-node (phase)
+  "Compare the captured state and split generation after a completed DDL phase."
+  (let* ((gate *range-test-gate*)
+         (state (range-test-gate-state gate))
+         (node (btree-relation-lock-state-node state))
+         (before (range-test-gate-generation gate))
+         (current (sb-thread:with-mutex (*btree-relation-lock-map-lock*)
+                    (gethash node *btree-relation-locks*)))
+         (now (btree-split-generation node)))
+    (assert (plusp before))
+    (assert (equal '(0 0 nil 0 0) (range-test-owners)))
+    (ecase phase
+      ((:unchanged :reloaded)
+       (assert (and (eq state current) (= now before)))
+       (when (eq phase :reloaded)
+         (assert (eq (range-test-gate-pause-at gate) :drained))
+         (assert (not (eq (range-test-gate-resume gate) (symbol-function 'resume-select-index-range))))))
+      (:reset (assert (and (eq state current) (> now before))))
+      (:retired (assert (and (null current) (zerop now))))))
+  :verified)
+
 (defun range-test-layout (phase edge)
   "Check the actual dead heap slot and root height before releasing the reader."
   (let* ((gate *range-test-gate*)
@@ -156,7 +225,6 @@
                    (range-test-gate-opened gate) (range-test-gate-pulls gate)
                    (range-test-gate-private gate) (range-test-gate-refills gate)
                    (range-test-gate-restored gate)))
-      (setf (symbol-function 'make-restarting-range-puller) (range-test-gate-puller gate)
-            (symbol-function 'resume-select-index-range) (range-test-gate-resume gate)
-            *range-test-gate* nil)))
+      (range-test-unhook gate)
+      (setf *range-test-gate* nil)))
   :verified)

@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 memory = runpy.run_path(str(HERE / "workload-memory.py"))
 wire = runpy.run_path(str(HERE / "hash-join.py"))
 wait_for = runpy.run_path(str(HERE / "concurrent-index-ddl.py"))["wait_for"]
+from control_client import control_on_error
 from parking_wire import explain_text
 
 VARIANTS = (("sequential", None), ("equality", "tenant"), ("bounded", "tenant, id"))
@@ -69,10 +70,10 @@ def range_probe(counters, reader, pause=0, index="p16_range_ix"):
     memory["check"](":ARMED" in response, response)
     try:
         yield metrics
-    except Exception as error:
-        error.add_note(counters.control("(range-test-owners)"))
+    except BaseException as error:
+        control_on_error(error, counters, "(range-test-owners)", "(range-test-finish)")
         raise
-    finally:
+    else:
         response = counters.control("(range-test-finish)")
         counts = re.search(r"RANGE=(\d+) (\d+) (\d+) (\d+) (\d+)", response)
         memory["check"](counts and ":VERIFIED" in response, response)

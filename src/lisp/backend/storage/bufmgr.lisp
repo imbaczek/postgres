@@ -464,7 +464,7 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
             (setf (buf-spill-read-cache-reference cache) spill-reference)))))))
 
 (defun buf-clean-source-current-p (handle page relfilenode block fork)
-  "Check a scratch read held by HANDLE while the write and WAL locks are held.
+  "Check a scratch read held by HANDLE under the heap page content and WAL locks.
 The caller's relation maintenance lock excludes dropping or replacing its file."
   (when (and *wal-ready* handle (eq page (buf-page-handle-page handle)))
     (let ((key (wal-page-key relfilenode block fork)))

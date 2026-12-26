@@ -10,6 +10,8 @@ from pathlib import Path
 
 import psycopg2
 
+from control_client import ControlClient, wait_for_reload
+
 # Posting lists store six bytes per TID. Exceed one 8 KiB leaf even
 # when the duplicate key is stored only once.
 MATCHING = 1500
@@ -43,16 +45,6 @@ def wait_until(predicate):
     while not predicate():
         assert time.monotonic() < deadline, "index parking barrier timed out"
         time.sleep(0.05)
-
-
-def control(expression):
-    result = subprocess.run(
-        [os.environ.get("SBCL", "sbcl"), "--script", str(base / "t/control-client.lisp"),
-         "unix", str(root / "target.sock")],
-        input=expression + "\n(quit)\n", text=True, capture_output=True,
-        timeout=30, check=True)
-    assert ";; error:" not in result.stdout + result.stderr, result.stdout + result.stderr
-    return result.stdout
 
 
 def index_blocks():
@@ -93,6 +85,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--setup":
 
 
 base, root = Path(sys.argv[1]), Path(sys.argv[2])
+control = ControlClient(root / "target.sock", timeout=30).control
 source_port, target_port, target_pid = map(int, sys.argv[3:])
 source, target, reader = connect(source_port), connect(target_port), connect(target_port)
 pool = ThreadPoolExecutor(max_workers=1)
@@ -155,7 +148,7 @@ try:
         prefix = "scan" + ":b:a" * index
         assert row[2:] == (prefix + ":b", "resumed" if index == 0 else "visited", prefix + ":b:a"), row
     assert all(not path.exists() for path in paths), "detached spool survived query cleanup"
-    wait_until(lambda: ":NEW" in control("(if (parking-native-reloaded-p) :new :old)"))
+    wait_for_reload(control)
     control(f"(assert (index-parking-verify {matching}))")
     assert sorted(query(reader, f"SELECT id,label FROM promotion_index_items WHERE label='{MATCH_LABEL}'")) == sorted(before)
     assert scalar(reader, "SHOW transaction_read_only") == "on"

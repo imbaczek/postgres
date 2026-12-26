@@ -4,8 +4,6 @@
 
 (defvar *write-lock* (sb-thread:make-mutex :name "pg write lock"))
 (defvar *catalog-lock* (sb-thread:make-mutex :name "pg catalog lock"))
-(defvar *buffer-lock* (sb-thread:make-mutex :name "pg buffer lock"))
-
 (defconstant +mutex-spin-limit+ 64)
 
 (defvar *backend-mutex-spins* nil
@@ -175,6 +173,3 @@ Only use for operations that cannot edit shared descriptors."
   "Run BODY with the write lock acquired before the catalog lock."
   `(with-write-lock
      (with-catalog-lock ,@body)))
-
-(defmacro with-buffer-lock (&body body)
-  `(sb-thread:with-mutex (*buffer-lock*) ,@body))

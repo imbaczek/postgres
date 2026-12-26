@@ -1397,6 +1397,8 @@ The native fault script defaults to all nine cases. The C fault script accepts a
 single case and uses a `recovery_end_command` barrier with matching C libraries;
 it does not use SIGSTOP. The executor SQL mode adds test-only barriers around
 promotion and callback resumption; the common SQL contract runs without them.
+See [parallel executor parking checks](TODO-concurrency.md#parallel-executor-parking-checks)
+for a four-group run with private caches and an eight-image limit.
 See [physical HA implementation and limits](PHYSICAL-HA.md) for validation scope.
 The [supported native formats](PHYSICAL-HA.md#supported-native-formats) table
 lists current startup, backup, and follow requirements.

@@ -36,7 +36,7 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 ## P16 — Concurrent relation and page access
 
-[Milestones and qualification](TODO-concurrency.md) · [Ownership audit](LOCKING.md)
+[Milestones and qualification](TODO-concurrency.md) · [Final lifecycle checks](TODO-concurrency.md#6-retirement-and-lifecycle) · [Ownership audit](LOCKING.md#current-order-and-retirement-after-stage-6)
 
 ## Open development tasks
 

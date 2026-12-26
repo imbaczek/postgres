@@ -465,3 +465,125 @@ unchanged. Reload between requests to install the new iterator and
 executor functions together. Existing suspended portals retain their
 ordinary detached scans. Index updates, equality scans, extended
 execution, unproven cuts and more complex plans keep their leases.
+
+## Current order and retirement after stage 6
+
+Read the original caller tables with the changes below. The stages
+describe how individual edits and reads work. This section gives the
+order across them. An arrow means that both resources may be held
+while entering the second. Dropping and rechecking an earlier resource
+starts a new interval. Never wait for transaction completion or retry
+relation admission from inside a content, tree or WAL critical section.
+
+| Path | Order and required release |
+|---|---|
+| Frontend and DDL | Register the live operation and acquire relation admission. Revalidate the descriptor under W. An eligible reader keeps admission, its snapshot and its executable state even while it has no tree credit. A replacement needs the existing exclusive gate or the concurrent index drop protocol. |
+| Index operations | Acquire distinct public trees in increasing order. Drop W before waiting for a new public lease. Recheck the index set under W with leases held. Builders can enter unpublished constraint and TOAST indexes under W. Writers can reenter their own trees, including during TRUNCATE. A read lease cannot upgrade. The map mutex protects lookup, creation and retirement. Never wait for a lease under it. See the final unlink exception below. |
+| DML | Sorted tree leases → optional W for historic capture → heap extension or content → WAL. A batch that needs both takes extension first and then ascending blocks. A newly discovered earlier block is try-only. Release content before index work or XID wait. Reuse an existing page guard for a nested update to that page. |
+| Catalog and checkpoint | W → catalog when needed → WAL. C combines W with the catalog lock. Historic publication choice takes a separate catalog mutex under W. A checkpoint keeps the W → WAL barrier. Primary snapshot capture settles pending transactions under WAL before inspecting XIDs. |
+| Storage | WAL → optional lifecycle barrier → fork → registry → borrow bookkeeping. Pin under the registry, release it before waiting for a fork, release the I/O mutex before the pin. A private cold miss drops WAL before I/O, drops the pin before returning to WAL and rechecks both versions. No registry wait spans I/O or a drain. |
+| Close and reset | The lifecycle mutex excludes overlapping drains. A drain blocks admission of new fork pins and waits outside the registry for the last user. Forget holds main before visibility, through unlink. Reset retires version pins before writes. An outstanding editor sees a new generation or a retired file. |
+| Code reload | Close admission under the reload run mutex. Adopt active frontend frames, drain them, then check parked and suspended executable owners. Reopen admission before waiting for a parked owner. Acquire definition exclusion only after the drain. Storage reset and code reload have different lifetimes. |
+
+### Unlink and tree retirement
+
+[PostgreSQL buffer invalidation](../backend/storage/buffer/bufmgr.c#L4775)
+requires higher layers to stop new users before discarding blocks.
+[File removal](../backend/storage/smgr/smgr.c#L548) closes forks and
+invalidates other backends before unlink. Our address space shares
+the registry. [Forget](backend/storage/smgr.lisp) invalidates the
+cache and pins, closes both forks, unlinks them, then releases the
+fork and lifecycle mutexes before discarding FSM and tree state.
+
+The final call to `btree-forget` is an exception to the usual tree-first
+order. [Durable catalog publication](backend/storage/wal-catalog-publication.lisp)
+can still own WAL. There must be no conflicting user to wait for.
+For a public relation the DDL gate drains earlier users. For
+[concurrent index removal](../backend/catalog/index.c#L2298) the two
+cohorts drain users of the old states and the dead index is ineligible
+for new scans or writes. Private build failures clean up unpublished
+nodes. Startup and full catalog replay exclude live operations.
+Row-only standby replay cannot apply a catalog terminal.
+
+A zero reader count alone is insufficient. A caller can retain a
+reference between looking up the state and acquiring its lease, or
+between two range refills. Keep the existing retirement protocol.
+TRUNCATE resets the contents using the same physical node in Lisp.
+It acquires sorted tree ownership before W and reenters it to initialize
+the indexes. [C truncation](../backend/storage/smgr/smgr.c#L875)
+also invalidates removed pages before changing the underlying files.
+
+### Changes to the caller tables
+
+There are now 283 explicit W/C/I/R/L/S sites in 234 forms across
+59 modules. The counts in that order are 168, 50, 12, 13, 1 and 39.
+S still includes one direct acquisition for storage initialization
+on reload. In the following changes the letters show source order
+within a form. Repetitions include separate branches. The original
+tables still give the other direct callers. The WAL table gains
+one P site in [buf-read-optimistic-miss](backend/storage/bufmgr.lisp).
+That makes 317 sites in 266 forms, with 233 M, 12 P, 14 B, 27 K
+and 31 F.
+
+| Module | Guard sequence | Direct forms |
+|---|---|---|
+| [heapam](backend/access/heap/heapam.lisp) | remove W | `heapam-delete-page-candidates`, `heapam-delete-tid`, `heapam-set-ctid`, `undo-heap-to-savepoint` |
+| [heapam](backend/access/heap/heapam.lisp) | add W | `with-dml-publication-lock` |
+| [vacuumlazy](backend/access/vacuum/vacuumlazy.lisp) | remove W | `try-vacuum-page-publication` |
+| [exec_insert](backend/executor/exec_insert.lisp) | W → R | `capture-insert-indexes` |
+| [exec_insert](backend/executor/exec_insert.lisp) | remove W | `insert-tuple-with-unique`, `publish-indexed-insert-batch` |
+| [exec_insert](backend/executor/exec_insert.lisp) | add R | `insert-indexes-current-p` |
+| [exec_subplan_dml](backend/executor/exec_subplan_dml.lisp) | W → R | `inline-heap-insert-target-p` |
+| [exec_subplan_dml](backend/executor/exec_subplan_dml.lisp) | remove W | `publish-inline-heap-insert-batch`, `try-inline-unique-update` |
+| [exec_toast](backend/executor/exec_toast.lisp) | W → R | `delete-toast-pointers` |
+| [bufmgr](backend/storage/bufmgr.lisp) | S → SSS | `buf-read-clean-page` |
+| [bufmgr](backend/storage/bufmgr.lisp) | add S | `buf-read-clean-scratch`, `buf-read-optimistic-miss` |
+| [smgr](backend/storage/smgr.lisp) | remove S | `smgr-extend`, `smgr-fsync-all`, `smgr-nblocks`, `smgr-read`, `smgr-write`, `smgr-write-page-run` |
+| [smgr](backend/storage/smgr.lisp) | S → SS | `smgr-forget`, `smgr-reset-fork` |
+| [smgr](backend/storage/smgr.lisp) | add S | `smgr-detach-deferred-pages-locked`, `smgr-finish-write`, `smgr-read-clean-home`, `smgr-read-window-page`, `smgr-start-write`, `smgr-take-read-buffer`, `smgr-write-page-locked` |
+| [smgr](backend/storage/smgr.lisp) | add SS | `smgr-drain-deferred-pages` |
+| [exec_joined_dml](backend/executor/exec_joined_dml.lisp) | add R | `delete-candidate-blocks` |
+| [page-locks](backend/storage/page-locks.lisp) | add S | `call-with-page-lock-pin`, `current-page-generation`, `note-wal-page-change`, `pin-page-lock` |
+| [smgr-forks](backend/storage/smgr-forks.lisp) | add S | `smgr-pin-fork`, `smgr-unpin-fork` |
+| [smgr-forks](backend/storage/smgr-forks.lisp) | add SS | `call-with-drained-smgr` |
+
+A separate pass traced calls to the fork, drain, page, publication,
+invalidation and tree entry points in these modules. It found 95
+direct sites in 80 forms. The count excludes indirect calls such as
+the retirement callback in `smgr-forget`. Nested calls, assertions,
+saved mutexes, and callers that already own the lock need separate
+review. These counts describe the source. Use the wait and hold
+measurements to assess contention.
+
+Remove `*buffer-lock*` and `with-buffer-lock`. Neither had a caller.
+The registry protects membership, borrowed pages stay immutable,
+content guards protect edits and WAL protects the published version.
+Keep the actual write mutex in `dml-unique-equality-index` and
+`simple-update-toast-demand`. Changing W to R would retain the same
+exclusion and change token invalidation. It would buy no overlap.
+
+### Reload and restart
+
+Use a fresh image when upgrading across the fork, read-window and
+observation layout changes in stages 2 and 4. The on-disk format
+did not change. From stage 5 the last removal can be loaded in place.
+A live image may retain the old binding and macro until restart.
+No execution path needs to call or unbind either one.
+
+The [lifecycle test](t/concurrency-ownership.py) compares SQL effects
+with a C cursor after the fourth fetched row. On Lisp the reader pauses
+after looking up the state but before its first lease, or on its fourth
+private TID between leases. In both gaps it has no credit. Require
+registered blockers and an independent commit while DDL waits. Check
+old state identity, generation and owners before and after the wait.
+TRUNCATE advances the generation even after rollback. DROP rollback
+preserves the original state. A committed removal or rewrite retires it.
+After replacement or recreation, a fresh indexed read must match an
+independent heap scan.
+
+The reload case lets the same reader proceed only after the reload
+owner closes admission and adopts its frontend credit. The reader
+restores the original functions before that wait. Verify the reader's
+result, the new function definition and the unchanged server PID, then
+exercise a fresh writer and reader. PostgreSQL's configuration reload
+does not replace executable code. This check is specific to Lisp.

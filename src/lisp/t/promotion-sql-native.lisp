@@ -40,7 +40,7 @@
     (sql-promotion-test-marker "sql-parked")))
 
 (defun sql-promotion-test-before-open ()
-  (when (and (string= (sb-thread:thread-name sb-thread:*current-thread*) "pg reloader")
+  (when (and (eq sb-thread:*current-thread* *reload-code-worker*)
              (plusp (live-operation-parked-count))
              (not (probe-file (merge-pathnames "sql-reload-backed-off" *sql-promotion-test-root*))))
     (sql-promotion-test-marker "sql-reload-backed-off")))

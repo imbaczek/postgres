@@ -138,9 +138,9 @@ a max tree over approximate categories instead of these exact-space buckets."
   (or (sb-thread:with-mutex (*heap-fsm-lock*)
         (gethash relfilenode *heap-fsms*))
       (let ((fsm (make-heap-fsm)))
-        ;; Build a private candidate without holding either the FSM lock or the
-        ;; global write lock across relation page reads.  Concurrent builders
-        ;; install only one candidate; all other callers use that shared FSM.
+        ;; Build a private candidate without taking the global write lock or
+        ;; holding the FSM lock across page reads. Concurrent builders install
+        ;; only one candidate and all other callers use that shared FSM.
         (dotimes (block (buf-nblocks relfilenode))
           (let ((page (buf-read relfilenode block)))
             (when page

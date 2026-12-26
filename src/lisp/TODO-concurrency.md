@@ -127,7 +127,7 @@ bytes exclude address gaps.
   visibility, contributors, checkpoint and replay.
 - [x] Measure long B-tree reads against writers. Retain the lease unless
   a separately verified traversal can handle splits, duplicates and removal.
-- [ ] Audit remaining guards, retire obsolete ones and exercise the final
+- [x] Audit remaining guards, retire obsolete ones and exercise the final
   lifecycle, crash and performance matrix.
 
 ## 1. Ownership baseline
@@ -995,3 +995,418 @@ and measure the compile, startup and cleanup phases separately.
 
 Raw runs, server logs, timing records and the patch are in
 `../pg-ha-artifacts/pg-lisp-p16-range.iO691cBM/`.
+
+## 6. Retirement and lifecycle
+
+[Current order and caller changes](LOCKING.md#current-order-and-retirement-after-stage-6)
+extend the initial inventory. The only retired guard was a buffer
+mutex with an unused macro. The guards that protect
+write exclusion, catalog installation, tree retirement, visibility,
+publication, cache membership and shared file state retain real callers.
+
+Run the paired lifetime checks against the matching C build.
+
+```sh
+python3 t/concurrency-ownership.py --kind lifecycle --postgres-bin "$PG_C_BINDIR"
+```
+
+All eight DDL cases returned the 76 original rows on C and Lisp.
+The reader blocked DROP INDEX, DROP TABLE, VACUUM FULL, TRUNCATE
+and DROP INDEX CONCURRENTLY. The test repeats both ordinary drops and
+TRUNCATE with rollback. It stops a C cursor after the fourth row.
+[EXPLAIN DECLARE](../backend/commands/explain.c#L442) must show
+an ordered scan on the named index. The test checks the reader's
+PID in `pg_blocking_pids`. On Lisp the probe follows live dependency
+edges to the specific paused reader.
+
+A third connection committed to a separate table while DDL waited.
+After each change the test populates a different tenant, runs ANALYZE
+and compares the heap to an actual index read. Small or empty
+replacements had chosen a sequential plan in the development probe.
+C may choose a bitmap scan on the replacement index once the race
+has finished.
+
+A P16.5 server checkpointed 2,000 rows before a live reload to P16.6.
+It kept its PID and drained an active range reader while it held no
+tree credit. All original rows matched. The superseded binding and
+macro remained reachable in that image. Restart from an empty compiler
+cache found neither definition and retained all 2,000 rows with ten
+updates made after reload. The restart checks exercised the indexed
+range, uniqueness, a new update and DROP. A separate unique index
+build against duplicate rows returned `23505`
+on both systems. The native probe checked its real private file and
+generation before failure and their removal along with the tree entry
+after failure. Rebuilding with the same name enforced uniqueness.
+
+### Cost of the final lock order
+
+Repeat the [measurements](#measurement-method) on the stage 1 baseline
+(`92984245744`), stage 5 parent (`417f6263e90`) and stage 6. Use the same
+driver on every revision. Rotate all three through each execution
+position and reverse the C/Lisp measurement order on the middle sample.
+Each entry has three fresh server pairs. The timings exclude lock
+observation. CPU, allocation and WAL are per request. GC CPU is per
+run. The ratios use medians of paired measurements. Ready, peak and
+growth each have their own median.
+
+The following tables show the standard int4 mix at eight clients.
+The 1 / 5 / 6 columns give the three stages. Other Lisp values and C
+comparisons are for stage 6. Every standard maintenance run on each
+engine overlapped both VACUUM and CHECKPOINT.
+
+| Workload | CPU 1 / 5 / 6 µs | CPU / C | TPS 1 / 5 / 6 | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| separate | 1824.3/2056.8/2048.9 | 7.83× | 198/201/198 | 873 | 39.85/54.16/60.75 | 101.9 | 83.2 |
+| shared | 2857.3/2074.3/2055.5 | 8.02× | 189/199/199 | 876 | 38.87/58.15/68.16 | 117.0 | 52.4 |
+| heap | 5728.8/4056.7/4022.8 | 4.59× | 186/195/196 | 946 | 40.50/51.97/58.47 | 124.0 | 39.0 |
+| read | 90.8/91.2/90.2 | 0.93× | 1864/1871/1898 | 1901 | 4.19/5.33/5.98 | 3.8 | 0.0 |
+| maintenance | 3187.4/2024.4/2005.8 | 7.60× | 182/201/200 | 887 | 38.31/59.70/66.89 | 116.7 | 53.2 |
+
+| Workload | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|
+| separate | 153.09/154.78/1.66 | 108.37/146.54/38.37 | 0.04× | 1.89 |
+| shared | 153.11/157.36/4.28 | 106.49/144.64/38.23 | 0.11× | 3.11 |
+| heap | 153.13/154.64/1.50 | 107.18/139.84/33.88 | 0.05× | 7.85 |
+| read | 153.14/154.81/1.59 | 107.46/129.14/21.96 | 0.07× | 0.00 |
+| maintenance | 153.21/158.04/4.89 | 122.14/162.25/40.01 | 0.12× | 3.07 |
+
+Shared indexed writes used 28% less CPU than stage 1. Unindexed
+writes saved 30%, with allocation falling from 868 to 124 KiB per
+transaction. The maintenance mix saved 37%. Independent indexed writes
+cost 12% more CPU with essentially unchanged throughput. All five CPU
+medians stayed within 1.1% of the parent at eight clients. Removing the
+unused guard had no expected effect on execution.
+
+Across the standard mix and its typed controls, the 3× CPU goal held
+for six of 26 medians. These were the four point-read groups and the
+unindexed mix at one and two clients. All 78 stage 6 pairs met the 2×
+RSS growth goal. The Lisp ready image alone used about 153 MiB.
+
+### Queueing during the indexed reads
+
+The indexed DELETE workload covered 14 cases per revision. Eight
+clients deleting disjoint or neighboring ranges used 47–49% of the stage 1
+CPU for int4 and int8. UUID took 43–46% and ASCII took about 25%.
+These eight cases still used 4.60–4.94× C CPU. The concurrent range
+workload shows a different cost of removing write exclusion.
+
+| Key / payload | Clients | Reader maximum 1 / 5 / 6 ms | C maximum ms | Writer p99 ms | CPU / C |
+|---|---:|---:|---:|---:|---:|
+| int4 | 4 | 38.3/90.8/83.4 | 72.6 | 23.5 | 4.48× |
+| int8 | 4 | 39.8/56.2/57.9 | 69.5 | 26.0 | 4.46× |
+| int4 | 8 | 47.9/1077.6/1073.6 | 262.1 | 73.0 | 6.25× |
+| int8 | 8 | 42.1/1078.6/1060.8 | 261.0 | 68.9 | 6.09× |
+| int4 / uuid | 8 | 45.6/1048.2/1057.0 | 260.6 | 67.1 | 5.84× |
+| int4 / ascii127 | 8 | 40.6/1074.8/1064.8 | 261.5 | 64.5 | 5.83× |
+
+The maximum is the median of three runs of four reads. At eight
+clients, the new reader lets writers commit between leaves. On all
+four payloads and in all three repetitions every one of the 224
+writes completed during a read interval on stages 5 and 6. The cost
+is visible in the slowest read. A reader must let every queued
+writer pass, including writers arriving after it. An initial
+acquisition or a refill can therefore wait for the whole burst.
+At four clients, int2, date and float8 reader maxima were 47–60 ms
+at stage 6.
+
+Raising each writer from 32 to 96 transactions also lengthened the
+slowest of 12 reads at eight clients. All 672 writes completed within
+read intervals on stages 5 and 6 in all six runs. The median of
+the int4 maxima was 49 ms at stage 1, 3,204 ms at stage 5 and
+3,197 ms at stage 6. The corresponding int8 times were 52, 3,179
+and 3,170 ms. C took 734 and 737 ms in the stage 6 pairs. Median
+read latency remained near 27 ms on both systems. Writer p99 reached
+70 and 73 ms on Lisp and 10 and 11 ms on C. The reader needs a
+turn even when new writers keep arriving.
+
+### Typed holdouts and full scans
+
+The heap holdouts repeated the int4 control. Int4, int8, UUID and
+127-byte ASCII ran at eight clients. Int2, date and float8 ran at four.
+All seven reduced CPU by 24–41% and allocation by 85–97% from stage 1.
+Their CPU medians remained at 3.35–6.51× C.
+
+Eight clients each scanned an independent heap 60 times. The integer
+tables had 1,048,576 rows each and the ASCII tables had 262,144 rows.
+All nine stage 6 pairs met both 3× goals. Against stage 1, throughput
+rose 4.7–5.6× and allocation fell about 20%. CPU per scan is within
+2% of the parent. See [fork I/O](#2-fork-io) for the read window and
+version checks.
+
+| Workload | CPU 1 / 5 / 6 µs | CPU / C | TPS 1 / 5 / 6 | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 13221.0/5530.7/5591.8 | 1.87× | 269/1273/1290 | 2248 | 5.81/7.52/9.89 | 86.1 | 0.0 |
+| int8 | 13123.0/5500.2/5604.7 | 1.87× | 273/1294/1279 | 2262 | 5.81/7.73/10.80 | 86.0 | 0.0 |
+| ascii127 | 8805.3/2680.2/2690.5 | 2.24× | 420/2199/2351 | 2572 | 3.17/5.10/7.07 | 86.2 | 0.0 |
+
+| Workload | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|
+| int4 | 153.29/221.46/68.11 | 107.84/214.36/106.21 | 0.64× | 1.92 |
+| int8 | 153.09/220.42/67.33 | 107.52/214.45/106.93 | 0.63× | 1.81 |
+| ascii127 | 153.11/203.79/50.59 | 108.34/217.64/109.20 | 0.46× | 3.34 |
+
+### Longer runs and limits
+
+The main comparison covered 747 fresh pairs. Each stage ran 83
+workload groups three times, including the repeated heap control.
+Stage 6 met the CPU goal on 21 group medians and the 2× stretch
+goal on 13, the same counts as stage 5. Stage 1 met them on 17
+and 12. All 249 stage 6 pairs met the 2× RSS growth goal. The
+largest individual growth ratio was 1.041×. Relative to stage 5
+the medians across the 83 groups moved +0.5% for CPU, −0.2% for
+throughput and less than 0.1% for allocation.
+
+At 96 transactions per writer and eight clients, independent,
+shared and maintenance runs reached 202, 200 and 203 TPS against
+875, 879 and 880 on C. CPU took 8.39×, 8.80× and 8.22× C. The
+longer maintenance runs also overlapped both VACUUM and CHECKPOINT
+on each engine. Across four independent writers and 128 transactions
+each, int4, date and float8 used 7.79–7.94× C CPU. At one client
+and 4,096 point reads, int4, int8 and ASCII used 1.09–1.36× C CPU
+and allocated 2.5–2.6 KiB per read. ASCII had the largest growth
+ratio. Lisp used 152.22/177.03/24.91 MiB ready/peak/growth and C
+used 15.02/39.10/24.00 MiB.
+
+On a 50,000-row table, a separate probe paused each index scan
+after its first 16 TIDs.
+On the bounded range, the stage 1 writer waited 23.778 ms for the
+tree. Stages 5 and 6 waited 0.001 ms and committed in all three
+repetitions before the reader resumed. The stage 6 equality scan
+still held the tree, with a 27.932 ms writer wait. Pausing the
+bounded scan before its first pull also held its lease, with a
+21.872 ms wait.
+
+The largest CPU shift from stage 5 was a 13.9% increase in the
+16-transaction int4 DELETE run at one client. A separate 45 pairs
+repeated five controls. With 128 transactions over 65,536 rows,
+the increase was 4.4% on int4 and 0.05% on int8. Both used about
+88% less CPU and 35% less allocation than stage 1. Single-client
+shared writes on both types and two-client int4 point reads were
+within 1.2% of stage 5 CPU. These samples do not establish a
+speedup from the unused guard removal.
+
+### Remaining serialization
+
+One separate observation per workload counted waits and holds
+across threads. These times overlap, including waits inside other
+critical sections. Each cell below gives int4 totals in ms for
+stages 1 / 5 / 6 at eight clients.
+
+| Workload | Global write wait | WAL page wait | Tree write wait | WAL publication hold |
+|---|---:|---:|---:|---:|
+| separate | 6189.5/73.1/64.8 | 1565.7/5332.9/5704.9 | 0.4/0.4/0.4 | 1068.6/1117.4/1125.1 |
+| shared | 4031.0/17.6/18.9 | 3687.8/1441.0/1316.5 | 484.1/4106.0/3966.1 | 1099.5/1096.1/1070.1 |
+| heap | 1292.1/22.7/20.0 | 6614.8/7786.1/7405.8 | 0.0/0.0/0.0 | 1085.8/1116.1/1064.5 |
+| maintenance | 2952.6/44.0/49.1 | 5281.5/1387.9/1554.3 | 311.6/4381.8/3990.6 | 1101.4/1132.6/1097.8 |
+
+The independent writers entered the write lock 9,988 times on both
+stages 1 and 6. Shorter ownership cut the wait p99 bucket ceiling
+from 16,383 to 127 µs and total hold time from 1,171 to 29 ms.
+The stage 6 WAL page wait p99 reached the 16,383 µs bucket. With
+a shared index the corresponding tree writer wait p99 reached
+32,767 µs. Independent page content and extension waits totaled
+0.25 ms. The fork I/O mutex added 0.69 ms of waits.
+
+Independent writers borrowed 4,617 pages at stage 6. There were
+7,483 clean hits, 322 page copies, 701 reuses and 38 stale
+proposals. A [home write](#why-a-writer-retried) can invalidate a
+proposal even if the table has only one writer.
+
+The disjoint DELETE cases at eight clients needed no retries for
+any of the four payloads. Neighboring ranges retried 34, 37, 42
+and 10 times for int4, int8, UUID and ASCII. Page wait time for
+int4 went from 0.020 to 47.088 ms between these runs.
+
+The instrumented scans did six passes per client. Both integers
+read 34,032 pages and ASCII read 33,504. WAL page acquisitions
+dropped from 34,080 and 33,552 at stage 1 to 48 in all three
+stage 6 runs. The int4 wait fell from 1,038 ms to 0.008 ms.
+
+For independent int4, int8 and ASCII writers, 259 of 1,353 CPU
+samples landed in system calls from mutex release (216) and futex
+wait (43). The brief spin helper itself accounted for 29 samples.
+With a shared index, notification added another 34 of 380 samples
+in system calls. The unindexed profile recorded 67 of 431 in
+system calls from release and wait.
+
+The int4 allocation profiles attributed 582 of 3,704 independent
+writer samples and 443 of 2,613 unindexed samples to page creation.
+Clean home reads accounted for 449 and 292 of those calls. Copying
+a shared page for a WAL buffer read accounted for another 241 and
+337 allocation samples. The storage manager already reuses eligible
+victims and the WAL path tries retired buffers first. An evicted
+published page can still have readers. A dirty page can belong to
+a queued commit. Both need private storage for a new writer.
+
+Synchronous publication limits throughput in the measured
+write-heavy workloads. The C
+[flush path](../backend/access/transam/xlog.c#L2934) can cover
+records other backends already inserted. The Lisp
+[publication lock](backend/storage/wal-transaction-publication.lisp#L124)
+covers admission to publication, flush, CLOG, callbacks, home writes
+and completion. A flush cannot include the commit record of a
+writer still waiting to enter that section. Sharing more flushes
+needs a separate design for ownership and failure across those
+steps.
+
+### Final qualification
+
+The 41 acceptance commands used the same source hash on three
+isolated copies. The strict unit suite passed 2,727 heads and 61,424
+checks. The selected physical suite passed 92 heads and 1,006 checks.
+The selection covers storage recovery, B-tree leases, reader detachment,
+parking and cleanup. The legacy runner passed 163 cases and 1,180 checks.
+A separate REPL run checked 200 unit heads. Seven properties passed
+488 trials at seed `161606`, including page generations, extension,
+typed predicates, ordered leaf cuts and lock counters.
+
+| Selection | Commands | Wall s | Sum of command times s | Peak Lisp images |
+|---|---:|---:|---:|---:|
+| Unit, physical and SQL groups | 36 | 476.785 | 1177.701 | 6 |
+| Additional DDL and logical interop | 4 | 67.755 | 116.932 | 5 |
+| Cold four-group parking run | 1 | 188.106 | 187.997 | 8 |
+
+Elapsed time was 732.700 s including 0.054 s between runs. The
+commands totaled 1,482.630 s. Production and test loading took
+33.535 and 43.560 s for unit tests, 33.407 and 48.252 s for physical
+tests. Execution took 34.293 and 59.055 s. The longest unit head was
+the continuation cleanup test at 2.179 s. Late recovery cleanup of
+streaming resources took 20.127 s. The four parking groups started
+from empty caches, ran each of the 15 cases once and matched C.
+Each paired standby completed exactly one reload. A preliminary
+36.360 s formatter check found one indentation error. The corrected
+source passed both formatting checks. The first 41-command run
+also passed in 728.499 s. Four documentation changes in the
+backend followed that run. The table covers the repeat on the
+final code.
+
+The 34 write and conflict cases matched C after removing elapsed
+times. Seven ordered scan races matched C, including both split
+directions, posting runs and VACUUM. Three more cases checked native
+admission and cancellation. The 144 composite range comparisons,
+23 pending-page cases, eight CLOG cases and concurrent index crash
+checks passed. Native standby replay, index DDL and unchanged
+TOAST checks passed. Logical replication with C passed in both
+directions.
+Three SQL promotion scenarios and all nine native fault cases passed.
+
+From the repository root, the raw logs, fixture checks, code
+digests and timing and distribution tables for stage 6 are in
+`../pg-ha-artifacts/pg-lisp-p16-audit.pLt4qU3K/`.
+The summary links each group to its commands and server logs.
+
+### Parking time and process budget
+
+These are whole runs of the same 15 cases using the same pinned
+runtime. Each group started with warm disk caches. Each case still
+compiled 530 source components and loaded 539 during reload. The
+serial run spent 424 s in forced compilation, 86% of case time.
+One cold PG compile took 31 s separately. Four private caches took
+37 s to prepare together, including loading Swank and Python checks.
+
+| Client | Groups | Wall s | Sum of group times s | Command CPU s | Peak Lisp images |
+|---|---:|---:|---:|---:|---:|
+| Previous | 2 | 273.344 | 516.978 | 502.67 | 6 |
+| Socket | 1 | 494.288 | 494.134 | 479.68 | 2 |
+| Socket | 2 | 269.922 | 509.031 | 492.35 | 4 |
+| Socket | 4 | 143.890 | 542.470 | 520.12 | 8 |
+
+Reusing the range sampler's control protocol freed room for four
+groups within the eight-image limit. Time fell by 71% against one
+group and 47% against two. Each schedule ran once. Treat the small
+difference at identical concurrency as noise. Overlapping compiles
+cost more CPU and memory. Two groups used 1,076 MiB sampled total
+RSS and four used 2,087 MiB, counting shared pages per process.
+The largest individual peak was 398 MiB with four groups. Each
+reload allocated about 12.1 GiB and spent 5.1–5.6 CPU seconds in GC.
+Command CPU excludes detached C postmasters. Image counts include
+transient verification children. The serial monitor also caught an
+idle development worker during two cases.
+
+An uninstrumented trial split the discovered cases by position.
+It completed all 15 from empty private caches in 181.706 s. Four
+parallel compilers peaked at 4.1 GiB sampled RSS. The table used a
+fixed split, placing the slowest case (`nested_indexes`, 35.8 s
+serial) in the group of three.
+
+The separate SQL promotion timeout case exposed a stale test
+barrier. It waited for the old reloader thread name after configuration
+and code reloads acquired separate workers. Both parking fixtures now
+identify the code worker directly. The nine promotion fault cases
+passed with their original deadlines.
+
+The [timing method](#measurement-method) and archived runs in
+`../pg-ha-artifacts/pg-lisp-p16-test-time.MawSHohY/`
+include the group assignments and phase costs.
+
+### Parallel executor parking checks
+
+Each [executor parking case](t/executor-parking.sh) starts a fresh
+source and standby. It compares results to C and forces a full code
+reload across promotion. [Control requests](t/interop/control_client.py)
+use one socket per request and require the complete reply through
+EOF. There are two Lisp processes per group, including during control
+probes. The standalone live-operation and index-scan drivers share
+that client and the 60 s deadline for the full reload. Other drivers
+can start extra peers and Lisp clients.
+
+Run from `src/lisp` with all eight test image slots free and
+sufficient memory for simultaneous compilation.
+Use a frozen tree, a pinned SBCL, the matching `PG_C_BINDIR`, and
+`PATRONI_PYTHON` with a working psycopg2. Reserve
+ports 29710–29712, 29715–29717, 29720–29722 and 29725–29727.
+Keep ASDF output in each group's private cache. Clear any output
+translation override before starting and use a short path for
+`TMPDIR` so the Unix sockets fit. The compile step warms the cache
+before the server readiness check.
+
+```sh
+(
+    set -efu
+    unset ASDF_OUTPUT_TRANSLATIONS
+    BASE=$(pwd -P)
+    . ./t/test-workspace.sh
+    inventory=$(LD_LIBRARY_PATH="${PG_C_LIBDIR:-$PG_C_BINDIR/../lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$PATRONI_PYTHON" t/interop/executor-parking.py --list-cases)
+    set -- $inventory
+    test "$#" -ge 4
+    root=$(mktemp -d "${TMPDIR:-/tmp}/p.XXXXXX")
+    printf 'Parking logs and fixtures in %s\n' "$root"
+    printf '%s\n' "$@" >"$root/cases"
+    sort -u "$root/cases" >"$root/expected"
+    test "$(wc -l <"$root/expected")" -eq "$#"
+    run_executor_parking_group() (
+        slot=$1
+        shift
+        test "$#" -gt 0
+        export PORT=$((29710 + 5 * slot))
+        export REFERENCE_PORT=$((PORT + 2))
+        export TMPDIR="$root"
+        test_create_workspace "$slot"
+        ./t/compile.sh
+        exec ./t/executor-parking.sh "$@"
+    )
+    jobs=
+    for slot in 0 1 2 3
+    do
+        names=$(awk -v i="$slot" '(NR - 1) % 4 == i' "$root/cases")
+        run_executor_parking_group "$slot" $names >"$root/$slot.log" 2>&1 &
+        jobs="$jobs $!"
+    done
+    status=0
+    for job in $jobs
+    do
+        wait "$job" || status=1
+    done
+    test "$status" -eq 0
+    set +f
+    awk '/^executor-parking: .* PASS$/ && $2 != "requested" {print $2}' "$root"/[0-3].log |
+        sort >"$root/passed"
+    diff -u "$root/expected" "$root/passed"
+)
+```
+
+The round-robin split uses the live case list.
+Every group reports its own results. The final check rejects missing,
+duplicate or unrequested passes. Retain the logs and remove the
+private caches and clusters after checking that all processes exited.

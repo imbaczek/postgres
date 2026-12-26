@@ -5,32 +5,15 @@ import json
 import os
 from pathlib import Path
 import runpy
-import socket
 
 
 HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "workload-reference.py"))
 matrix = runpy.run_path(str(HERE / "btree-range-memory.py"))
+from control_client import ControlClient as RangeCounters
+
 ROWS = 1_000_000
 RUNS = 3
-
-
-class RangeCounters:
-    """Use the shared allocation sampler without launching SBCL before each short probe."""
-
-    def __init__(self, path):
-        self.path = path if isinstance(path, tuple) else str(path)
-
-    def control(self, expression):
-        family = socket.AF_INET if isinstance(self.path, tuple) else socket.AF_UNIX
-        with socket.socket(family) as client:
-            client.settimeout(15)
-            client.connect(self.path)
-            client.sendall((expression + "\n(quit)\n").encode())
-            reply = b"".join(iter(lambda: client.recv(4096), b"")).decode()
-        if ";; error:" in reply or ";; read error:" in reply or not reply.endswith("\nbye\n"):
-            raise ValueError(f"incomplete or failed counter request: {reply!r}")
-        return reply
 
 
 def cases(variant):

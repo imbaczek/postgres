@@ -47,8 +47,11 @@ trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 sql() { PGCONNECT_TIMEOUT=2 "$PSQL" -X -h 127.0.0.1 -p "$1" -U postgres -d postgres -qAt -v ON_ERROR_STOP=1 -c "$2"; }
 checked() {
-    printf '%s\n(quit)\n' "$2" | "$SBCL" --script "$BASE/t/control-client.lisp" unix "$TMP/$1.sock" >"$TMP/$3.log"
-    if grep -q ';; error:' "$TMP/$3.log"; then cat "$TMP/$3.log" >&2; exit 1; fi
+    if ! "$PATRONI_PYTHON" "$BASE/t/interop/control_client.py" "$TMP/$1.sock" \
+        "${PARKING_DRIVER_TIMEOUT:-180}" "$2" >"$TMP/$3.log" 2>&1; then
+        cat "$TMP/$3.log" >&2
+        exit 1
+    fi
 }
 mkdir -m 700 "$TMP/copy"
 "$BASE/pg-lisp.sh" -p "$PORT" -D "$TMP/source" --control-socket "$TMP/source.sock" >"$TMP/source.log" 2>&1 &

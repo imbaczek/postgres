@@ -1078,7 +1078,8 @@ and run before the destination coercion."
 (defun register-dml-subquery-relations (prepared &optional xid)
   ;; Admit the target write and every source read together. Registering the target
   ;; first can deadlock with an index builder waiting on that writer while blocking
-  ;; a source reader. Admission also excludes target index DDL during revalidation.
+  ;; a source reader. Admission excludes ordinary conflicting DDL. Concurrent
+  ;; index readiness can change, so insertion rechecks the ready set under tree leases.
   ;; Check the portal's advertised shape before admission or any target write.
   (when *select-suppress-description*
     (check-result-column-shape

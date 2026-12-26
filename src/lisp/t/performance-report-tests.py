@@ -206,8 +206,78 @@ class Qualification(unittest.TestCase):
             self.assertTrue(client.sendall.call_args.args[0].endswith(b"\n(quit)\n"))
             for tail in (b"", b"bye", b";; read error: bad form\nbye\n", b";; error: bad data\nbye\n"):
                 client.recv.side_effect = [b"ALLOC-GC=123:45\n", tail, b""]
-                with self.assertRaisesRegex(ValueError, "counter request"):
+                with self.assertRaisesRegex(ValueError, "control request"):
                     sampler(counters)
+
+    def test_control_deadline_includes_all_fragments(self):
+        ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
+        control = ranges["RangeCounters"](("127.0.0.1", 55432))
+        with patch("socket.socket") as socket, patch("time.monotonic", side_effect=[1, 2, 4, 10]):
+            client = socket.return_value.__enter__.return_value
+            client.recv.side_effect = [b"pg> partial", b" reply\nbye\n", b""]
+            with self.assertRaises(TimeoutError) as raised:
+                control.control("(checkpoint)", deadline=10)
+        if hasattr(BaseException, "add_note"):
+            self.assertIn("partial", " ".join(raised.exception.__notes__))
+        client.sendall.assert_called_once_with(b"(checkpoint)\n(quit)\n")
+        self.assertEqual([call.args[0] for call in client.settimeout.call_args_list], [9, 8, 6])
+        client.recv.assert_called_once()
+
+    def test_control_without_timeout(self):
+        ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
+        control = ranges["RangeCounters"]("pg.sock", timeout=0)
+        with patch("socket.socket") as socket:
+            client = socket.return_value.__enter__.return_value
+            client.recv.side_effect = [b"pg> ok\nbye\n", b""]
+            self.assertEqual(control.control("(checkpoint)"), "pg> ok\nbye\n")
+        self.assertEqual([call.args[0] for call in client.settimeout.call_args_list], [None] * 4)
+
+    def test_reload_probes_share_one_deadline(self):
+        module = runpy.run_path(str(Path(__file__).with_name("interop") / "control_client.py"))
+        calls = []
+
+        def control(expression, *, deadline):
+            calls.append((expression, deadline))
+            return ":WAITING" if len(calls) == 1 else ":DONE"
+
+        with patch("time.monotonic", side_effect=[10, 20]), patch("time.sleep"):
+            module["wait_for_reload"](control, "(ready-p)")
+        self.assertEqual(calls, [("(if (ready-p) :done :waiting)", 70)] * 2)
+
+    def test_lost_control_preserves_range_failure(self):
+        driver = runpy.run_path(str(Path(__file__).with_name("concurrency-ownership.py")))
+        run = driver["run"]
+        error = ValueError("DDL failed")
+        reader = SimpleNamespace(backend_pid=77)
+        future = SimpleNamespace(done=lambda: False)
+
+        def fail(connections, counters):
+            with driver["range_probe"](counters, reader, 4), driver["paused_reader"](counters, future):
+                raise error
+
+        with patch.dict(run.__globals__, range_races=fail), patch("socket.socket") as socket, \
+                patch("time.monotonic", return_value=7):
+            client = socket.return_value.__enter__.return_value
+            client.recv.side_effect = [b":ARMED\nbye\n", b"", b":PAUSED\nbye\n", b""] + [
+                TimeoutError("control unavailable") for _ in range(4)]
+            with self.assertRaises(ValueError) as raised:
+                run([], "pg.sock", ["range"])
+        self.assertIs(raised.exception, error)
+        requests = [call.args[0].splitlines()[0] for call in client.sendall.call_args_list]
+        self.assertEqual(requests[2:5], [b"(range-test-release)", b"(range-test-owners)", b"(range-test-finish)"])
+        self.assertEqual(len(requests), 6 if hasattr(error, "add_note") else 5)
+        self.assertEqual(client.settimeout.call_args.args[0], 1)
+        if hasattr(error, "add_note"):
+            self.assertEqual(len(error.__notes__), 4)
+            self.assertIn("control unavailable", error.__notes__[-1])
+
+    def test_successful_query_requires_verified_cleanup(self):
+        driver = runpy.run_path(str(Path(__file__).with_name("btree-range-memory.py")))
+        replies = iter([":ARMED", "RANGE=1 4 3 0 0"])
+        counters = SimpleNamespace(control=lambda expression: next(replies))
+        with self.assertRaisesRegex(AssertionError, "RANGE=1"):
+            with driver["range_probe"](counters, SimpleNamespace(backend_pid=42)):
+                pass
 
     def test_range_diagnostics(self):
         ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))

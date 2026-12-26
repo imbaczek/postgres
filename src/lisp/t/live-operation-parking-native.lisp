@@ -57,7 +57,7 @@ an extensionless destination."
           (symbol-function 'sql-setting-value) *parking-native-wrapper*
           *live-operation-before-open-hook*
           (lambda ()
-            (when (and (string= (sb-thread:thread-name sb-thread:*current-thread*) "pg code reloader")
+            (when (and (eq sb-thread:*current-thread* *reload-code-worker*)
                        (plusp (live-operation-parked-count))
                        (not (probe-file (merge-pathnames "reload-backed-off" root))))
               (parking-native-marker "reload-backed-off")))))

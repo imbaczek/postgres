@@ -9,6 +9,8 @@ from pathlib import Path
 
 import psycopg2
 
+from control_client import ControlClient, wait_for_reload
+
 
 def connect(port):
     connection = psycopg2.connect(host="127.0.0.1", port=port, user="postgres",
@@ -35,17 +37,8 @@ def wait_until(predicate):
         time.sleep(0.05)
 
 
-def control(expression):
-    result = subprocess.run(
-        [os.environ.get("SBCL", "sbcl"), "--script", str(base / "t/control-client.lisp"),
-         "unix", str(root / "target.sock")],
-        input=expression + "\n(quit)\n", text=True, capture_output=True,
-        timeout=30, check=True)
-    assert ";; error:" not in result.stdout + result.stderr, result.stdout + result.stderr
-    return result.stdout
-
-
 base, root = Path(sys.argv[1]), Path(sys.argv[2])
+control = ControlClient(root / "target.sock", timeout=30).control
 source_port, target_port, target_pid = map(int, sys.argv[3:])
 source, target, reader = connect(source_port), connect(target_port), connect(target_port)
 pool = ThreadPoolExecutor(max_workers=1)
@@ -83,7 +76,7 @@ try:
     (root / "release").touch()
     assert future.result(timeout=30) == [
         ("native-parking:before", "resumed", "native-parking:before:after")]
-    wait_until(lambda: ":NEW" in control("(if (parking-native-reloaded-p) :new :old)"))
+    wait_for_reload(control)
     control("(assert (parking-native-verify))")
     assert query(reader, "SELECT id,label FROM promotion_sql_items ORDER BY id") == before
     assert scalar(reader, "SHOW transaction_read_only") == "on"

@@ -17,6 +17,8 @@ import threading
 import time
 
 bench = runpy.run_path(str(Path(__file__).with_name("autoanalyze-performance.py")))
+from control_client import control_on_error
+
 reference = bench["reference"]
 check = reference["memory"]["check"]
 TYPES = bench["TYPES"]
@@ -47,13 +49,17 @@ def finish_observation(counters):
     return dict(ticks_per_second=int(re.search(r"TICKS=(\d+)", output)[1]), locks=locks, events=events)
 
 
-def owners(counters):
-    """Inspect mutex owners without waiting for any measured mutex."""
-    return counters.control("""
+OWNER_PROBE = """
         (loop for mutex in (list pg::*write-lock* pg::*catalog-lock* pg::*wal-lock* pg::*smgr-lock*)
               for owner = (sb-thread:mutex-owner mutex)
               collect (list (sb-thread:mutex-name mutex) (when owner (sb-thread:thread-name owner))
-                            (when owner (sb-thread:thread-os-tid owner))))""")
+                            (when owner (sb-thread:thread-os-tid owner))))"""
+
+
+def note_owners(error, counters, probe=OWNER_PROBE):
+    """Sample owners without taking a measured mutex or hiding a failing query."""
+    if counters is not None and hasattr(error, "add_note"):
+        control_on_error(error, counters, probe)
 
 
 def table(case, slot):
@@ -201,8 +207,7 @@ def run_clients(connections, jobs, counters, range_case=False):
         try:
             results = [f.result(timeout=90) for f in futures]
         except Exception as error:
-            if counters:
-                error.add_note(owners(counters))
+            note_owners(error, counters)
             raise
     samples = [item for times in results for item in times]
     begin = min(when for when, _ in samples)

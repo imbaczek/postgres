@@ -11,6 +11,7 @@ from pathlib import Path
 
 import psycopg2
 
+from control_client import ControlClient, wait_for_reload
 from parking_wire import RawConnection, WireError
 
 MATCH_LABEL = "match" + "x" * 80
@@ -96,8 +97,8 @@ def scalar(connection, sql):
     return query(connection, sql)[0][0]
 
 
-def wait_until(predicate, timeout=25):
-    deadline = time.monotonic() + timeout
+def wait_until(predicate):
+    deadline = time.monotonic() + 25
     while not predicate():
         assert time.monotonic() < deadline, "executor parking barrier timed out"
         time.sleep(0.025)
@@ -172,26 +173,8 @@ def oracle(port, path):
         connection.close()
 
 
-def control(base, root, expression, timeout=30):
-    result = subprocess.run(
-        [os.environ.get("SBCL", "sbcl"), "--script", str(base / "t/control-client.lisp"),
-         "unix", str(root / "target.sock")], input=expression + "\n(quit)\n",
-        text=True, capture_output=True, timeout=timeout, check=True)
-    assert ";; error:" not in result.stdout + result.stderr, result.stdout + result.stderr
-    return result.stdout
-
-
-def wait_for_reload(base, root, predicate):
-    # The control client can queue behind a whole-system recompile. Give the
-    # compiler and all probes one deadline, leaving the other barriers alone.
-    timeout = 60
-    deadline = time.monotonic() + timeout
-    expression = f"(if {predicate} :done :waiting)"
-    wait_until(lambda: ":DONE" in control(base, root, expression, deadline - time.monotonic()), timeout)
-
-
-def index_blocks(base, root):
-    output = control(base, root, '(format t "RESOURCE_INDEX_BLOCKS=~d~%" (resource-parking-index-blocks))')
+def index_blocks(control):
+    output = control('(format t "RESOURCE_INDEX_BLOCKS=~d~%" (resource-parking-index-blocks))')
     return int(re.search(r"RESOURCE_INDEX_BLOCKS=(\d+)", output)[1])
 
 
@@ -224,7 +207,7 @@ def verify_mutations(connection, role, added, indexed=False):
         assert scalar(connection, f"SELECT tag FROM resource_inner_indexed WHERE id={50000 + added}") == role
 
 
-def finish_failed_case(base, root, case, reader, target, future):
+def finish_failed_case(control, root, case, reader, target, future):
     action = case["action"]
     disconnected = action == "disconnect"
     if action == "cancel":
@@ -233,7 +216,7 @@ def finish_failed_case(base, root, case, reader, target, future):
         with socket.fromfd(reader.fileno(), socket.AF_INET, socket.SOCK_STREAM) as connection:
             connection.shutdown(socket.SHUT_RDWR)
     else:
-        control(base, root, "(resource-parking-exhaust-quota)")
+        control("(resource-parking-exhaust-quota)")
     (root / "release").touch()
     try:
         future.result(timeout=30)
@@ -244,9 +227,9 @@ def finish_failed_case(base, root, case, reader, target, future):
         else:
             assert failure.pgcode == ("57014" if action == "cancel" else "53400"), failure
     flag = "t" if disconnected else "nil"
-    wait_for_reload(base, root, f"(resource-parking-abort-ready-p {flag})")
+    wait_for_reload(control, f"(resource-parking-abort-ready-p {flag})")
     expected_visits = case["visits"] if disconnected else case["after"]
-    control(base, root, f"(assert (resource-parking-verify-aborted {flag} {expected_visits}))")
+    control(f"(assert (resource-parking-verify-aborted {flag} {expected_visits}))")
     assert scalar(target, "SELECT pg_is_in_recovery()") is False
     verify_mutations(target, "parent-after", 1000)
     verify_mutations(target, "child-after", 2000)
@@ -257,6 +240,7 @@ def finish_failed_case(base, root, case, reader, target, future):
 
 
 def run(base, root, source_port, target_port, target_pid):
+    control = ControlClient(root / "target.sock", timeout=30).control
     name = os.environ["RESOURCE_PARKING_CASE"]
     case = cases()[name]
     source, target = connect(source_port), connect(target_port)
@@ -279,17 +263,17 @@ def run(base, root, source_port, target_port, target_pid):
                 assert any(index in row[0] for row in plan), (name, index, plan)
         query(reader, "SELECT set_config('pg_lisp.resource_effects','trace',false)")
         backend_pid = int(scalar(reader, "SELECT pg_backend_pid()"))
-        control(base, root, f'(load "{base}/t/live-operation-parking-native.lisp")')
-        control(base, root, f'(load "{base}/t/executor-parking-native.lisp")')
+        control(f'(load "{base}/t/live-operation-parking-native.lisp")')
+        control(f'(load "{base}/t/executor-parking-native.lisp")')
         sql_promotion = os.environ.get("RESOURCE_SQL_PROMOTION") == "1"
         options = [case.get(key, 0) for key in ("files", "readers", "writers", "io")]
         arena = str(case["arena"]) if case.get("arena") else "nil"
-        control(base, root, f'(resource-parking-install #p"{root}/" {case["after"]} '
+        control(f'(resource-parking-install #p"{root}/" {case["after"]} '
                 f'{case.get("budget", 1)} {arena} {"t" if sql_promotion else "nil"} ' + " ".join(map(str, options)) +
                 f' {case.get("match_phase", ":any")} {case.get("index_scans", 0)})')
         if sql_promotion:
-            control(base, root, f'(load "{base}/t/promotion-sql-native.lisp")')
-            control(base, root, f'(resource-parking-install-sql-promotion #p"{root}/" {backend_pid})')
+            control(f'(load "{base}/t/promotion-sql-native.lisp")')
+            control(f'(resource-parking-install-sql-promotion #p"{root}/" {backend_pid})')
         future = pool.submit(query, reader, case["query"])
         wait_until(lambda: (root / "parked").exists() or future.done())
         if future.done():
@@ -306,7 +290,7 @@ def run(base, root, source_port, target_port, target_pid):
             prefix = list(reader.rows_seen)
             assert 1 <= len(prefix) < case["after"]
             assert prefix == before[:len(prefix)]
-        control(base, root, "(sb-ext:gc :full t)")
+        control("(sb-ext:gc :full t)")
         subprocess.run([sys.executable, str(base / "t/interop/signal-owned-server.py"),
                         str(target_pid), str(root / "copy"), "HUP"], check=True, timeout=5)
         wait_until(lambda: (root / "reload-backed-off").exists())
@@ -324,16 +308,16 @@ def run(base, root, source_port, target_port, target_pid):
         assert scalar(target, "SELECT pg_is_in_recovery()") is False
         assert not future.done(), f"{name} resumed before release"
         verify_mutations(target, "parent-after", 1000, case.get("indexed"))
-        blocks = index_blocks(base, root) if case.get("indexed") else None
+        blocks = index_blocks(control) if case.get("indexed") else None
         query(target, "SET statement_timeout='15s'")
         mutate(target, "child-after", 2000, case.get("indexed"))
         verify_mutations(target, "child-after", 2000, case.get("indexed"))
         if case.get("indexed"):
             query(target, "INSERT INTO resource_inner_indexed (id,owner_id,tag) VALUES " +
                   ",".join(f"({100000 + i},{i % 96 + 1},'growth')" for i in range(512)))
-            assert index_blocks(base, root) > blocks, "child writer did not split the selected inner index"
+            assert index_blocks(control) > blocks, "child writer did not split the selected inner index"
         if case.get("action"):
-            finish_failed_case(base, root, case, reader, target, future)
+            finish_failed_case(control, root, case, reader, target, future)
             print(f"executor-parking: {name} expected abort, cleanup, reload and primary state PASS", flush=True)
             return
         (root / "release").touch()
@@ -341,8 +325,8 @@ def run(base, root, source_port, target_port, target_pid):
         assert normalized(actual, case) == normalized(before, case), (name, actual, before)
         assert scalar(reader, "SELECT current_setting('pg_lisp.resource_effects')") == "trace" + ":b:a" * case["visits"]
         assert all(not path.exists() for path in paths), f"{name} retained spill files"
-        wait_for_reload(base, root, "(parking-native-reloaded-p)")
-        control(base, root, f'(assert (resource-parking-verify {case["visits"]} {case.get("pages", 0)} '
+        wait_for_reload(control)
+        control(f'(assert (resource-parking-verify {case["visits"]} {case.get("pages", 0)} '
                 f'{1 if case.get("arena") else 0} {case.get("repairs", 0)}))')
         assert normalized(query(reader, case["before"]), case) == normalized(before, case)
         assert scalar(reader, "SHOW transaction_read_only") == "on"

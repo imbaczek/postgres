@@ -299,7 +299,8 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
 (defun toast-externalize-tuple-unlocked (toast values columns xid cid &optional reuse compressed-reuse)
   "Return a physical tuple while keeping VALUES usable for SQL and replication.
 REUSE holds external pointers from the claimed old tuple for unchanged columns.
-The caller holds the TOAST index and write locks and must abort after errors."
+When TOAST is present the caller holds its index writer lease. The caller
+must abort after errors."
   (let ((planning-values (copy-seq values)))
     (when reuse
       (loop for pointer across reuse for i from 0

@@ -1,4 +1,4 @@
-"""Check XID wait handoff against the local C server or a native test server."""
+"""Compare ownership handoffs against PostgreSQL and exercise native lifecycle barriers."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +13,8 @@ import time
 HERE = Path(__file__).resolve().parent
 perf = runpy.run_path(str(HERE / "concurrency-performance.py"))
 ddl = runpy.run_path(str(HERE / "concurrent-index-ddl.py"))
+from control_client import control_on_error
+
 wait_for = ddl["wait_for"]
 check = perf["check"]
 ranges = perf["bench"]["matrix"]["matrix"]
@@ -172,8 +174,7 @@ def race_page_delete(connections, counters, case):
                     page_control(counters, "(page-test-map 2)", "VERIFIED")
             completed = True
         except Exception as error:
-            if counters:
-                error.add_note(counters.control("(page-test-owners)"))
+            perf["note_owners"](error, counters, "(page-test-owners)")
             raise
         finally:
             if held:
@@ -228,8 +229,7 @@ def paused_writer(pool, writer, counters, table, phase, sql):
         check(not counters or not pending.done(), ("writer escaped barrier", phase))
         completed = True
     except Exception as error:
-        if counters:
-            error.add_note(counters.control("(page-test-owners)"))
+        perf["note_owners"](error, counters, "(page-test-owners)")
         raise
     finally:
         if counters:
@@ -440,6 +440,17 @@ def check_range_plan(db, query):
             and f"Index Scan using {RANGE_INDEX} on {RANGE_TABLE}" in plan, plan)
 
 
+def check_c_range_plan(db, statement, *, cursor):
+    """Match the cursor plan itself. A sorted bitmap result cannot exercise suspended index traversal."""
+    plan = explain_text(db, "EXPLAIN (COSTS OFF) " + statement)
+    index = f"using {RANGE_INDEX} on {RANGE_TABLE}"
+    ordered = f"Index Scan {index}" in plan or f"Index Scan Backward {index}" in plan
+    if cursor:
+        check(ordered and "Sort" not in plan, plan)
+    else:
+        check(ordered or f"Bitmap Index Scan on {RANGE_INDEX}" in plan, plan)
+
+
 def heap_order(db):
     sql = f"SELECT mark FROM {RANGE_TABLE} WHERE tenant+0=0 AND id+0>=2 AND id+0<=400 ORDER BY id+0,mark"
     check("Seq Scan" in explain_text(db, "EXPLAIN " + sql), sql)
@@ -470,11 +481,29 @@ def split_range(writer, counters, edge):
     layout("after")
 
 
+@contextmanager
+def paused_reader(counters, future):
+    """Keep the original reader or DDL failure if the control service is also lost."""
+    release = "(range-test-release)"
+    try:
+        page_control(counters, "(range-test-await)", "PAUSED")
+        yield
+    except BaseException as error:
+        if not future.done():
+            control_on_error(error, counters, release)
+        raise
+    else:
+        if not future.done():
+            page_control(counters, release, "RELEASED")
+
+
 def paused_query(reader, counters, sql, mutate):
     if not counters:
         reader.query("BEGIN")
         try:
-            reader.query("DECLARE p16_scan NO SCROLL CURSOR FOR " + sql)
+            declare = "DECLARE p16_scan NO SCROLL CURSOR FOR " + sql
+            check_c_range_plan(reader, declare, cursor=True)
+            reader.query(declare)
             first = reader.query("FETCH 4 FROM p16_scan")
             check(len(first) == 4, first)
             mutate()
@@ -484,12 +513,9 @@ def paused_query(reader, counters, sql, mutate):
     check_range_plan(reader, sql)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(reader.query, sql)
-        try:
-            page_control(counters, "(range-test-await)", "PAUSED")
+        with paused_reader(counters, pending):
             mutate()
             check(not pending.done(), "reader escaped before writer commit")
-        finally:
-            page_control(counters, "(range-test-release)", "RELEASED")
         return pending.result(timeout=10)
 
 
@@ -582,8 +608,7 @@ def cancelled_range(connections, counters, queued):
 
     with range_probe(counters, reader, 4) as observed, ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(reader.observe, query)
-        try:
-            page_control(counters, "(range-test-await)", "PAUSED")
+        with paused_reader(counters, pending):
             if queued:
                 sql = f"INSERT INTO {RANGE_TABLE} VALUES (0,404,4040000)"
                 with paused_writer(pool, writer, counters, RANGE_TABLE, "insert", sql):
@@ -592,8 +617,6 @@ def cancelled_range(connections, counters, queued):
                     cancel()
             else:
                 cancel()
-        finally:
-            page_control(counters, "(range-test-release)", "RELEASED")
     check(observed["opened"] == 1 and observed["refills"] == int(queued) and not observed["restored"], observed)
     check(observed["private"] == (199 if queued else 4), observed)
     reader.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,11,110000)")
@@ -637,8 +660,7 @@ def queued_range(connections, counters, query, changed, cancel=False):
     reader, writer, observer = connections
     with range_probe(counters, reader, 4) as queued, ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(reader.observe if cancel else reader.query, query)
-        try:
-            page_control(counters, "(range-test-await)", "PAUSED")
+        with paused_reader(counters, pending):
             if changed:
                 sql = f"INSERT INTO {RANGE_TABLE} VALUES (0,4001,0,12001)"
                 with paused_writer(pool, writer, counters, RANGE_TABLE, "insert", sql):
@@ -653,8 +675,6 @@ def queued_range(connections, counters, query, changed, cancel=False):
             rows = pending.result(timeout=10)
             if cancel:
                 check(rows == ("error", "57014"), rows)
-        finally:
-            page_control(counters, "(range-test-release)", "RELEASED")
     return rows, queued
 
 
@@ -743,48 +763,143 @@ def trailing_keys(connections, counters):
     return dict(case="nullable-trailing-key", observed=observed)
 
 
-def drop_during_range(connections, counters):
-    """The registered reader must outlive index invalidation and delay physical removal."""
+def load_fixture(counters, name):
+    source = json.dumps(str(HERE / name))
+    page_control(counters, f"(progn (load {source}) :loaded)", "LOADED")
+
+
+def replace_during_range(connections, counters, operation, *, before=False, rollback=False):
+    """Stop a registered reader with no tree credit and wait for the real DDL dependency."""
     reader, dropper, observer = connections
     setup_range(observer)
     expected = heap_order(observer)
     sql = ordered_range("ASC")
-
+    statement, phase = {
+        "drop-during-range": (f"DROP INDEX CONCURRENTLY {RANGE_INDEX}", "retired"),
+        "drop-index": (f"DROP INDEX {RANGE_INDEX}", "unchanged" if rollback else "retired"),
+        "drop-table": (f"DROP TABLE {RANGE_TABLE}", "unchanged" if rollback else "retired"),
+        "truncate": (f"TRUNCATE {RANGE_TABLE}", "reset"),
+        "rewrite": (f"VACUUM FULL {RANGE_TABLE}", "retired"),
+    }[operation]
+    observer.query("CREATE TABLE p16_witness (id int)")
+    if rollback:
+        dropper.query("BEGIN")
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = None
 
         def invalidate():
             nonlocal pending
-            pending = pool.submit(dropper.query, f"DROP INDEX CONCURRENTLY {RANGE_INDEX}")
+            pending = pool.submit(dropper.query, statement)
             if counters:
-                ddl["wait_for_dependencies"](counters, dropper)
+                probe = f"(range-test-blocks-ddl-p {dropper.backend_pid})"
+                wait_for("the paused reader to block DDL", lambda: "\nT\n" in counters.control(probe))
+                page_control(counters, "(range-test-check-node :unchanged)", "VERIFIED")
             else:
-                wait_for("the C cursor to block index removal", lambda: observer.query(
+                wait_for("the C cursor to block DDL", lambda: observer.query(
                     f"SELECT {reader.backend_pid}=ANY(pg_blocking_pids({dropper.backend_pid}))") == [["t"]])
-            state = ddl["index_state"](observer, RANGE_INDEX)
-            check(state == [["f", "t", "t"]] and not pending.done(), state)
+            if operation == "drop-during-range":
+                state = ddl["index_state"](observer, RANGE_INDEX)
+                check(state == [["f", "t", "t"]], state)
+            observer.query("INSERT INTO p16_witness VALUES (1)")
+            check(not pending.done(), "DDL escaped before the reader resumed")
 
-        with range_probe(counters, reader, 4) as observed:
+        with range_probe(counters, reader, ":before" if before else 4) as observed:
             rows = paused_query(reader, counters, sql, invalidate)
-        pending.result(timeout=10)
+            pending.result(timeout=10)
+            if rollback:
+                dropper.query("ROLLBACK")
+            if counters:
+                page_control(counters, f"(range-test-check-node :{phase})", "VERIFIED")
+
     check_bag(rows, expected, "ASC")
-    check(ddl["index_state"](observer, RANGE_INDEX) == [], "index still present")
-    check_bag(reader.query(sql), expected, "ASC")
     if counters:
         check(observed["refills"] == 1 and observed["private"] == 199, observed)
+    check(reader.query("SELECT id FROM p16_witness") == [["1"]], "missing unrelated commit")
+    observer.query("DROP TABLE p16_witness")
+    missing = not rollback and operation in ("drop-during-range", "drop-index", "drop-table")
+    state = ddl["index_state"](observer, RANGE_INDEX)
+    check(state == ([] if missing else [["t", "t", "t"]]), state)
+    if not rollback and operation in ("truncate", "drop-table"):
+        expected = []
+    if not rollback and operation == "drop-table":
+        observer.query(f"CREATE TABLE {RANGE_TABLE} (tenant int,id int,mark int)")
+    check_bag(reader.query(sql), expected, "ASC")
+    if missing:
+        observer.query(f"CREATE INDEX {RANGE_INDEX} ON {RANGE_TABLE}(tenant,id)")
+    dropper.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,5,50000)")
+    # Rebuild enough statistics to select the replacement index even after TRUNCATE.
+    dropper.query(f"INSERT INTO {RANGE_TABLE} SELECT 1,i,-i FROM generate_series(500,2499) AS s(i)")
+    dropper.query(f"ANALYZE {RANGE_TABLE}")
+    if counters:
+        check_range_plan(reader, sql)
+    else:
+        check_c_range_plan(reader, sql, cursor=False)
+    wanted = sorted(expected + [50000])
+    check(heap_order(observer) == wanted, operation)
+    with range_probe(counters, reader) as fresh:
+        check_bag(reader.query(sql), wanted, "ASC")
+    if counters:
+        check(fresh["opened"] == 1 and fresh["pulls"] >= len(wanted), fresh)
     observer.query(f"DROP TABLE {RANGE_TABLE}")
-    return dict(case="drop-during-range", rows=len(rows), observed=observed)
+    return dict(case=("rollback-" if rollback else "") + operation, rows=len(rows), observed=observed)
+
+
+def lifecycle_races(connections, counters, server):
+    if counters:
+        load_fixture(counters, "btree-range-concurrency.lisp")
+    results = [
+        replace_during_range(connections, counters, "drop-index", before=True),
+        replace_during_range(connections, counters, "drop-table"),
+        replace_during_range(connections, counters, "rewrite", before=True),
+        replace_during_range(connections, counters, "truncate"),
+        replace_during_range(connections, counters, "drop-index", rollback=True),
+        replace_during_range(connections, counters, "drop-table", before=True, rollback=True),
+        replace_during_range(connections, counters, "truncate", before=True, rollback=True),
+        replace_during_range(connections, counters, "drop-during-range"),
+    ]
+    if server:
+        results.append(reload_during_range(connections, counters, server))
+    return results
+
+
+def reload_during_range(connections, counters, server):
+    """Make an actual reload drain the reader while its tree lease is absent."""
+    reader, writer, observer = connections
+    setup_range(observer)
+    expected = heap_order(observer)
+    sql = ordered_range("ASC")
+    check_range_plan(reader, sql)
+    pid = server.process.pid
+    with range_probe(counters, reader, ":reload") as observed:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            query = pool.submit(reader.query, sql)
+            with paused_reader(counters, query):
+                page_control(counters, "(range-test-check-node :unchanged)", "VERIFIED")
+                check(not query.done(), "reader escaped before reload")
+                result = server.control("(reload)", timeout=180)
+                check("reload complete" in result and server.process.poll() is None, result)
+            rows = query.result(timeout=10)
+        page_control(counters, f"(when (= {pid} (sb-posix:getpid)) :same-pid)", "SAME-PID")
+        page_control(counters, "(range-test-check-node :reloaded)", "VERIFIED")
+    check(observed["opened"] == 1 and observed["private"] == 199, observed)
+    check_bag(rows, expected, "ASC")
+    writer.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,5,50000)")
+    with range_probe(counters, reader) as fresh:
+        check_bag(reader.query(sql), sorted(expected + [50000]), "ASC")
+    check(fresh["opened"] == 1 and fresh["refills"] > 0, fresh)
+    observer.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="reload-during-range", rows=len(rows), observed=observed)
 
 
 def range_races(connections, counters):
     """C holds a partially fetched cursor. Lisp stops inside the simple-query iterator."""
     if counters:
         for name in ("btree-range-concurrency.lisp", "page-mutation-concurrency.lisp", "dml-page-concurrency.lisp"):
-            page_control(counters, f"(progn (load {json.dumps(str(HERE / name))}) :loaded)", "LOADED")
+            load_fixture(counters, name)
     results = [split_case(connections, counters, direction) for direction in ("ASC", "DESC")]
     results.extend(posting_case(connections, counters, direction) for direction in ("ASC", "DESC"))
     results.append(posting_case(connections, counters, "ASC", remove_edge=True))
-    results.append(drop_during_range(connections, counters))
+    results.append(replace_during_range(connections, counters, "drop-during-range"))
     results.append(trailing_keys(connections, counters))
     if counters:
         results.append(range_admission(connections[0], counters))
@@ -792,19 +907,20 @@ def range_races(connections, counters):
     return results
 
 
-def run(connections, control, cases):
+def run(connections, control, cases, server=None):
     for db in connections:
         db.socket.settimeout(15)
     counters = perf["bench"]["matrix"]["RangeCounters"](control) if control else None
-    if cases == ["range"]:
-        return range_races(connections, counters)
-    connections[0].query(f"CREATE TABLE {TABLE} (id int PRIMARY KEY, v int)")
     results = []
     try:
+        if cases == ["range"]:
+            return range_races(connections, counters)
+        if cases == ["lifecycle"]:
+            return lifecycle_races(connections, counters, server)
+        connections[0].query(f"CREATE TABLE {TABLE} (id int PRIMARY KEY, v int)")
         if counters and ("delete" in cases or "vacuum" in cases):
             for fixture in ("page-mutation-concurrency.lisp", "dml-page-concurrency.lisp"):
-                source = json.dumps(str(HERE / fixture))
-                page_control(counters, f"(progn (load {source}) :loaded)", "LOADED")
+                load_fixture(counters, fixture)
         for case in cases:
             if case == "vacuum":
                 results.append(shared_heap_writers(connections, counters, case))
@@ -815,8 +931,7 @@ def run(connections, control, cases):
             results.extend(page_races(connections, counters))
             results.extend(dml_races(connections, counters))
     except Exception as error:
-        if counters:
-            error.add_note(perf["owners"](counters))
+        perf["note_owners"](error, counters)
         raise
     else:
         connections[0].query(f"DROP TABLE {TABLE}")
@@ -828,7 +943,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--postgres-bin", type=Path)
     source.add_argument("--port", type=int, help="already running disposable native fixture")
-    parser.add_argument("--kind", choices=("unique", "row", "vacuum", "range"))
+    parser.add_argument("--kind", choices=("unique", "row", "vacuum", "range", "lifecycle"))
     parser.add_argument("--control-port", type=int, help="native server control REPL on loopback")
     args = parser.parse_args()
     cases = []
@@ -838,6 +953,10 @@ def main():
         cases.extend(("update", "delete"))
     if args.kind in (None, "vacuum"):
         cases.append("vacuum")
+    if args.kind == "lifecycle":
+        if args.port:
+            parser.error("lifecycle reload tests require disposable servers from --postgres-bin")
+        cases.append("lifecycle")
     if args.kind == "range":
         cases.append("range")
         if args.port and not args.control_port:
@@ -851,7 +970,7 @@ def main():
         return
     with perf["reference"]["paired_servers"](args.postgres_bin, 1, 3) as engines:
         for connections, server in engines:
-            results = run(connections, server.control_socket if server else None, cases)
+            results = run(connections, server.control_socket if server else None, cases, server)
             print(json.dumps(dict(engine="lisp" if server else "c", conflicts=results)), flush=True)
 
 
