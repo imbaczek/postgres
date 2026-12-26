@@ -493,7 +493,7 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                   (return-from scan
                     (values dead-offsets modified retained-dead reclaimed vm-status live
                             (and count-live-p (zerop (page-upper source-page)))
-                            dead-count)))))))
+                            dead-count write-page-p)))))))
       ;; FSM updates are advisory and stay outside WAL/page locks.
       (when free-space (heap-fsm-record-page unindexed-fsm block free-space)))))
 
@@ -779,9 +779,23 @@ estimate the skipped tuples from a previous measurement."
       (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)
       +vm-all-frozen-bit+))
 
+(defun vacuum-publish-visibility-batch (publish pages frozen visible scanned live new-pages)
+  "Try the final visibility-only batch before reporting the scan complete.
+A successful publication ends the batch of map images with the catalog record.
+On a preflight error, flush accepted edits before propagating the failure.
+The catalog fence fail-stops after insertion begins and must never be retried."
+  (check-vacuum-stop)
+  (let ((returned nil))
+    (unwind-protect
+         (multiple-value-prog1
+             (funcall publish pages frozen visible scanned live new-pages)
+           (setf returned t))
+      (unless (or returned *wal-poisoned*)
+        (vacuum-commit-maintenance)))))
+
 (defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
                                     &key survey-range-function after-page-function after-batch-function
-                                      accounting-xmin count-live-p relfrozenxid prior-density-p)
+                                      accounting-xmin count-live-p relfrozenxid prior-density-p try-publish-visibility)
   "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
 sampled visibility bits, and a read-only source valid during the call, or NIL for a skipped range."
   (call-with-heap-vacuum-workspace
@@ -812,7 +826,11 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
             (scanned-new-pages 0)
             (live-tuples 0))
        (flet ((finish-batch (scanned)
-                (when batch-dirty
+                (when (and batch-dirty
+                           (not (and try-publish-visibility (= scanned nblocks)
+                                     (vacuum-publish-visibility-batch
+                                      try-publish-visibility nblocks all-frozen-pages all-visible-pages
+                                      scanned-pages live-tuples scanned-new-pages))))
                   (multiple-value-bind (frozen visible)
                       (heap-vacuum-finish-batch relfilenode index-relfilenodes pending-blocks
                                                 pending-store fsm oldest-xmin freeze-cutoff
@@ -859,10 +877,11 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                              (when survey-range-function
                                (funcall survey-range-function block (1+ block) status nil))
                              (multiple-value-bind
-                                   (offsets changed retained reclaimed-now new-status live new-page-p dead-count)
+                                   (offsets changed retained reclaimed-now new-status live new-page-p dead-count heap-write-p)
                                  (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
                                                         accounting-xmin unindexed-fsm status count-live-p
                                                         survey-range-function vm-known-clear-p (= block next-pack-block))
+                               (when (or heap-write-p offsets) (setf try-publish-visibility nil))
                                (when count-live-p
                                  (incf scanned-pages)
                                  (when new-page-p (incf scanned-new-pages))

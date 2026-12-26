@@ -212,6 +212,106 @@ def verify_multiple_vacuum_batches(server, connection):
     assert connection.query("SELECT id FROM batch_probe") == [[str(survivor)]]
 
 
+def verify_autovacuum_visibility_replay(fixture, *, committed):
+    """The last visibility pages and estimates must survive or disappear together."""
+    server = fixture["OwnedLisp"]()
+    catalog = server.data / "global/pg_catalog.dat"
+    point = "after-catalog-wal-flush" if committed else "after-catalog-page-images"
+    marker = server.data / f"pg_wal/test-paused-{point}"
+    counts = ("SELECT relpages, relallvisible, relallfrozen, reltuples::integer "
+              "FROM pg_class WHERE relname='visible_batch'")
+    status = f"""
+        (let* ((node (pg::pg-class-relfilenode {table_form('visible_batch')}))
+               (pages (pg::buf-nblocks node)))
+          (when (loop for block below pages
+                      always (= (pg::visibilitymap-status node block) {int(committed)}))
+            pages))"""
+    try:
+        server.start()
+        with contextlib.closing(fixture["Connection"](server.port)) as db:
+            db.query("CREATE TABLE visible_batch (i integer PRIMARY KEY) WITH "
+                     "(autovacuum_analyze_threshold=5000, autovacuum_vacuum_insert_threshold=0, "
+                     "autovacuum_vacuum_insert_scale_factor=0)")
+            [[path]] = db.query("SELECT pg_relation_filepath('visible_batch'::regclass)")
+            vm = server.data / (path + ".vm")
+            initial = db.query(counts)
+            before = catalog.read_bytes()
+            server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
+            db.query("INSERT INTO visible_batch SELECT i FROM generate_series(1,4000) AS g(i)")
+            fixture["wait_for_file"](marker, server.process)
+            # A separate maintenance flush would already have applied this page.
+            assert not vm.exists() or not vm.stat().st_size
+            assert catalog.read_bytes() == before
+            server.stop(immediate=True)
+        marker.unlink()
+        server.parameters = (("autovacuum", "off"),)
+        for restart in range(2):
+            server.start()
+            with contextlib.closing(fixture["Connection"](server.port)) as db:
+                result = server.control(status).splitlines()
+                [pages] = [line for line in result if line.isdecimal()]
+                assert int(pages) > 1
+                assert db.query(counts) == ([[pages, pages, "0", "4000"]] if committed else initial)
+                assert db.query("SELECT count(*),sum(i) FROM visible_batch") == [["4000", "8002000"]]
+                lookup = "SELECT i FROM visible_batch WHERE i=20"
+                assert any("visible_batch_pkey" in row[0] for row in db.query("EXPLAIN " + lookup))
+                assert db.query(lookup) == [["20"]]
+                assert db.observe("INSERT INTO visible_batch VALUES (20)") == ("error", "23505")
+                if not restart:
+                    db.query("CHECKPOINT")
+            server.stop(immediate=True)
+    finally:
+        server.stop()
+
+
+def verify_autovacuum_visibility_retry(fixture):
+    """A rejected estimate leaves the inserts eligible and publishes the accepted map."""
+    server = fixture["OwnedLisp"]()
+    table = table_form("visible_retry")
+    counts = ("SELECT relpages, relallvisible, reltuples::integer "
+              "FROM pg_class WHERE relname='visible_retry'")
+    try:
+        server.start()
+        with contextlib.closing(fixture["Connection"](server.port)) as db:
+            db.query("CREATE TABLE visible_retry (i integer) WITH "
+                     "(autovacuum_vacuum_insert_threshold=0, autovacuum_vacuum_insert_scale_factor=0)")
+            [[path]] = db.query("SELECT pg_relation_filepath('visible_retry'::regclass)")
+            initial = db.query(counts)
+            server.control(f"""
+              (let ((encode #'pg::catalog-image-bytes)
+                    (node (pg::pg-class-relfilenode {table})))
+                (setf (symbol-value 'pg::*saved-encoder*) encode
+                      (symbol-function 'pg::catalog-image-bytes)
+                      (lambda (&rest args)
+                        (when (and pg::*vacuum-stop-requested-p* (pg::wal-visibility-batch-p node))
+                          (error "injected visibility estimate failure"))
+                        (apply encode args))))""")
+            try:
+                db.query("INSERT INTO visible_retry VALUES (1), (2), (3)")
+                deadline = time.monotonic() + 15
+                while b"injected visibility estimate failure" not in (server.root / "server.log").read_bytes():
+                    assert time.monotonic() < deadline, server.control("(pg::autovacuum-status)")
+                    time.sleep(.1)
+                assert db.query(counts) == initial
+                assert read_change_counters(server, table)[:2] == (3, 0)
+                assert (server.data / (path + ".vm")).stat().st_size > 0
+                state = server.control(f"""
+                  (let ((node (pg::pg-class-relfilenode {table})))
+                    (list (pg::visibilitymap-status node 0) (pg::wal-visibility-batch-p node)))""")
+                assert "(1 NIL)" in state.splitlines(), state
+            finally:
+                server.control("""(progn
+                  (setf (symbol-function 'pg::catalog-image-bytes) (symbol-value 'pg::*saved-encoder*))
+                  (makunbound 'pg::*saved-encoder*))""")
+            deadline = time.monotonic() + 15
+            while db.query(counts) != [["1", "1", "3"]]:
+                assert time.monotonic() < deadline, server.control("(pg::autovacuum-status)")
+                time.sleep(.1)
+            assert read_change_counters(server, table)[:2] == (0, 0)
+    finally:
+        server.stop()
+
+
 def verify_ordinary_vacuum(fixture):
     server = fixture["OwnedLisp"]()
     try:
@@ -3265,6 +3365,9 @@ def run_checks(fixture, args):
         print("autovacuum-freeze: paired relation options and threshold reload PASS")
         return
     verify_ordinary_vacuum(fixture)
+    verify_autovacuum_visibility_replay(fixture, committed=False)
+    verify_autovacuum_visibility_replay(fixture, committed=True)
+    verify_autovacuum_visibility_retry(fixture)
     verify_server_vacuum_thresholds(fixture)
     verify_threshold_reload(fixture)
     verify_vacuum_relation_targets(fixture)

@@ -21,8 +21,8 @@ SELECTIVITIES = (1, 10, 100, 1000, 5000)
 LIMITS = (10, 100, 10000)
 
 
-def seed(connection, rows):
-    connection.query("CREATE TABLE range_workload (tenant int, id int)")
+def seed(connection, rows, options=""):
+    connection.query("CREATE TABLE range_workload (tenant int, id int)" + (" " + options if options else ""))
     for start in range(0, rows, 1000):
         # One tenant owns half the heap. The other rows span 63 smaller tenants.
         tuples = ",".join(

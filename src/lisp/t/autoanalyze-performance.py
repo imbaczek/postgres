@@ -94,8 +94,9 @@ def measure_manual(connections, server, sample, name, args):
     return result
 
 
-def lookup_stream(db, stop):
+def lookup_stream(db, stop, started):
     observations = []
+    started.set()
     while not stop.is_set():
         start = time.time_ns()
         assert db.query(LOOKUP) == [["1"]]
@@ -135,19 +136,28 @@ def thread_ids(db, server):
     return leader, pid, None
 
 
-def observe_refresh(observer, server):
-    """Find C's transient ANALYZE worker while its progress row is visible."""
-    deadline = time.monotonic() + 30
+def automatic_window(observer, server, table, action, leader, initial):
+    """Sample C's transient worker while its progress row is visible.
+
+    Look for new children locally between SQL polls. An existing worker
+    can also reach this relation, so keep polling the progress view until
+    it identifies the worker. Lisp ANALYZE publishes its own elapsed time.
+    """
+    deadline = time.monotonic() + 40
     worker = None
     worker_cpu = 0
     worker_peak = None
+    children = Path(f"/proc/{leader}/task/{leader}/children")
+    next_check = next_progress = 0
     while time.monotonic() < deadline:
         if not server:
-            if not worker:
-                active = observer.query("SELECT pid FROM pg_stat_progress_analyze "
-                                        "WHERE relid='measured'::regclass")
+            if not worker and (time.monotonic() >= next_progress or
+                               any(int(pid) not in initial for pid in children.read_text().split())):
+                active = observer.query(f"SELECT pid FROM pg_stat_progress_{action} "
+                                        f"WHERE relid='{table}'::regclass")
                 if active:
                     worker = Path(f"/proc/{active[0][0]}")
+                next_progress = time.monotonic() + 0.004
             if worker:
                 try:
                     worker_cpu = int((worker / "schedstat").read_text().split()[0])
@@ -156,17 +166,70 @@ def observe_refresh(observer, server):
                         worker_peak = int(peak[1])
                 except (FileNotFoundError, ProcessLookupError):
                     break
-        if (server or not worker) and probe["activity"](observer, "measured")[2]:
-            break
-        time.sleep(0.001 if not server else 0.01)
+        if not worker and time.monotonic() >= next_check:
+            [[jobs]] = observer.query(f"SELECT auto{action}_count FROM pg_stat_user_tables "
+                                      f"WHERE relname='{table}'")
+            if int(jobs):
+                break
+            next_check = time.monotonic() + (0.01 if server else 0.1)
+        time.sleep(0.01 if server else 0.001)
     else:
-        raise TimeoutError("automatic refresh did not finish")
+        raise TimeoutError(f"automatic {action} did not finish")
     assert server or (worker_cpu > 0 and worker_peak), "C worker not sampled"
     [[end, elapsed]] = observer.query(
-        "SELECT extract(epoch FROM last_autoanalyze), total_autoanalyze_time "
-        "FROM pg_stat_user_tables WHERE relname='measured'")
+        f"SELECT extract(epoch FROM last_auto{action}), total_auto{action}_time "
+        f"FROM pg_stat_user_tables WHERE relname='{table}'")
     end = int(Decimal(end) * 10**9)
-    return end - int(float(elapsed) * 10**6), end, worker_cpu, worker_peak
+    return end - int(Decimal(elapsed) * 10**6), end, worker_cpu, worker_peak, worker and worker.name
+
+
+def measure_automatic(connections, server, baseline, counters, trigger, observe, read, window_ms):
+    """Bracket one verified maintenance job with a continuous foreground stream."""
+    db, observer = connections
+    pids, ready = baseline
+    window = window_ms * 1_000_000
+    margin = window_ms * 1.25 / 1000
+    started = threading.Event()
+    leader, frontend, worker = thread_ids(db, server)
+    pid = leader if server else int(frontend)
+    stop = threading.Event()
+    snapshot = support["server_process_snapshot"]
+    if counters:
+        allocated, gc = support["allocation_and_gc_cpu"](counters)
+    before = snapshot(leader, False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stream = pool.submit(read, db, stop, started)
+        try:
+            if not started.wait(10):
+                stream.result(timeout=1)
+            time.sleep(margin)
+            warm = time.time_ns()
+            observer.query(trigger)
+            probe["flush"](observer, server)
+            start, end, worker_cpu, worker_peak, transient = observe(observer, leader, before)
+            time.sleep(margin)
+        finally:
+            stop.set()
+        observations = stream.result()
+    assert warm <= start < end, (warm, start, end)
+    after = snapshot(leader, False)
+    peak = sum(support["rss_status"](process)[0] for process in pids)
+    cpu = support["server_process_delta"](before, after, False)["cluster_cpu_ns"] + worker_cpu
+    foreground_cpu = after[pid][0][frontend] - before[pid][0][frontend]
+    if server:
+        worker_cpu = after[pid][0][worker] - before[pid][0][worker]
+        final_allocated, final_gc = support["allocation_and_gc_cpu"](counters)
+    assert cpu >= foreground_cpu + worker_cpu and min(worker_cpu, foreground_cpu) > 0
+    return dict(engine="lisp" if server else "c", worker_cpu_ns=worker_cpu,
+                leader_pid=leader, frontend_tid=int(frontend), worker_tid=int(worker or transient),
+                foreground_cpu_ns=foreground_cpu, cluster_cpu_ns=cpu, queries=len(observations),
+                elapsed_ns=end - start, ready_rss_kib=sum(ready), peak_after_kib=peak,
+                peak_growth_kib=peak - sum(ready), transient_worker_peak_kib=worker_peak,
+                allocated_bytes=final_allocated - allocated if server else None,
+                gc_cpu_ns=final_gc - gc if server else None,
+                before=latency(observations, warm - window, warm),
+                during=latency(observations, start, end),
+                after=latency(observations, end, end + window))
 
 
 def sustained_writes(db, server, name, rows, seconds):
@@ -192,7 +255,7 @@ def sustained_writes(db, server, name, rows, seconds):
 
 def measure_worker(connections, server, sample, name, args):
     db, observer = connections
-    pids, ready = reference["ready_processes"](connections, server)
+    baseline = reference["ready_processes"](connections, server)
     if not server:
         db.query("ALTER SYSTEM SET autovacuum_naptime = '1s'")
         db.query("SELECT pg_reload_conf()")
@@ -205,48 +268,17 @@ def measure_worker(connections, server, sample, name, args):
     assert probe["activity"](db, "measured") == (0, 1, 0)
     db.query("ALTER TABLE measured RESET (autovacuum_enabled)")
     verify_lookup_plan(db)
-    leader, frontend, worker = thread_ids(db, server)
-    pid = leader if server else int(frontend)
-    stop = threading.Event()
-    snapshot = support["server_process_snapshot"]
     counters = matrix["RangeCounters"](server.control_socket) if server else None
-    if counters:
-        allocated, gc = support["allocation_and_gc_cpu"](counters)
-    before = snapshot(leader, False)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        stream = pool.submit(lookup_stream, db, stop)
-        try:
-            time.sleep(0.25)
-            warm = time.time_ns()
-            observer.query("UPDATE measured SET k=k WHERE id=2")
-            probe["flush"](observer, server)
-            start, end, worker_cpu, worker_peak = observe_refresh(observer, server)
-            time.sleep(0.25)
-        finally:
-            stop.set()
-        observations = stream.result()
-    after = snapshot(leader, False)
-    peak = sum(support["rss_status"](process)[0] for process in pids)
-    cpu = support["server_process_delta"](before, after, False)["cluster_cpu_ns"] + worker_cpu
-    foreground_cpu = after[pid][0][frontend] - before[pid][0][frontend]
-    if server:
-        worker_cpu = after[pid][0][worker] - before[pid][0][worker]
-        final_allocated, final_gc = support["allocation_and_gc_cpu"](counters)
-    assert cpu >= foreground_cpu + worker_cpu and min(worker_cpu, foreground_cpu) > 0
+
+    def observe(connection, leader, initial):
+        return automatic_window(connection, server, "measured", "analyze", leader, initial)
+
+    result = measure_automatic(connections, server, baseline, counters,
+                               "UPDATE measured SET k=k WHERE id=2", observe, lookup_stream, 200)
     assert probe["activity"](observer, "measured") == (0, 1, 1)
     assert abs(probe["estimate"](observer, "measured") - args.rows) <= args.rows * 0.02
     verify_lookup_plan(db)
-    window = 200_000_000
-    return dict(engine="lisp" if server else "c", sample=sample, case=name, phase="autoanalyze",
-                rows=args.rows, worker_cpu_ns=worker_cpu, foreground_cpu_ns=foreground_cpu,
-                cluster_cpu_ns=cpu, queries=len(observations), elapsed_ns=end - start,
-                  ready_rss_kib=sum(ready), peak_after_kib=peak, peak_growth_kib=peak - sum(ready),
-                  transient_worker_peak_kib=worker_peak,
-                  allocated_bytes=final_allocated - allocated if server else None,
-                  gc_cpu_ns=final_gc - gc if server else None,
-                before=latency(observations, warm - window, warm),
-                during=latency(observations, start, end),
-                after=latency(observations, end, end + window),
+    return dict(result, sample=sample, case=name, phase="autoanalyze", rows=args.rows,
                 writes=sustained_writes(db, server, name, args.rows, args.seconds))
 
 

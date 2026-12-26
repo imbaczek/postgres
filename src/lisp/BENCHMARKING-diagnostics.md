@@ -2,6 +2,109 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Foreground queries during automatic VACUUM
+
+The [overlap diagnostic](t/autovacuum-performance.py) uses the same
+million-row bounded scan at 5000 bp and LIMIT 10000. It also checks indexed
+point lookups on 200,000-row tables. Both engines finish loading with the
+worker disabled on this table. One extra committed insert outside the query
+predicate crosses the exact insert threshold. Automatic ANALYZE stays below
+its threshold. The driver checks the plan and verifies every response
+against the full expected result, comparing wire frames on repeated scans.
+
+C reports the first job through `pg_stat_progress_vacuum`, `last_autovacuum`
+and `total_autovacuum_time` with millisecond duration precision. The Lisp
+probe timestamps the worker on the disposable server and accepts completed
+jobs on the target table. The before window ends just before the trigger
+insert. The after window starts at worker completion. Each lasts 300 ms.
+Latency and throughput use queries starting in each window. Raw results
+also include requests crossing either edge and the longest overlapping
+request. Very short jobs give few samples, so p95 and p99 can both be the
+slowest request. Values below are medians across fresh server pairs.
+
+```sh
+taskset -c 2,3,4,5 python3 t/autovacuum-performance.py --postgres-bin "$PG_C_BINDIR" --samples 3
+taskset -c 2,3,4,5 python3 t/autovacuum-performance.py --postgres-bin "$PG_C_BINDIR" \
+  --case int4 --case ascii127 --case int2 --seconds 12 --samples 1
+```
+
+The scheduler spent about 4 ms flushing the visibility map and another
+6–7 ms flushing and installing the catalog. A reader starting a snapshot
+during publication can wait for both. The [lazy scan](backend/access/vacuum/vacuumlazy.lisp)
+can now include the last map pages in the [catalog WAL batch](backend/storage/wal-catalog-publication.lisp)
+when an ordinary automatic heap pass has changed its estimate. An advancing
+freeze horizon, heap edits, dead index entries or unrelated pending pages
+keep their existing publication boundaries. C also [updates relation statistics at scan completion](../backend/access/heap/vacuumlazy.c#L963).
+The single catalog flush here follows pg-lisp's own WAL and catalog format.
+
+Alternating the parent `ee53c85834b` and the change on an otherwise idle
+machine gave the following p95/p99 in ms and queries/s. C is the reference
+paired with the change. The last column sums query starts across three
+range pairs or 21 point pairs. The point cases cover int4, int8, UUID,
+127-byte ASCII varchar, int2, date and float8.
+
+| Query | Server | Before | During | After | Queries during |
+|---|---|---:|---:|---:|---:|
+| Range | C | 1.264/1.376 at 867 | 1.202/1.306 at 908 | 1.195/1.310 at 903 | 297 |
+| Range | Parent | 1.931/1.991 at 557 | 12.576/12.576 at 267 | 1.949/2.032 at 550 | 19 |
+| Range | Lisp | 1.933/2.055 at 553 | 9.488/9.488 at 287 | 1.958/2.138 at 550 | 17 |
+| Point | C | 0.215/0.258 at 5877 | 0.248/0.286 at 5435 | 0.220/0.259 at 5870 | 4057 |
+| Point | Parent | 0.286/0.325 at 4313 | 11.427/11.669 at 879 | 0.289/0.333 at 4277 | 334 |
+| Point | Lisp | 0.281/0.325 at 4523 | 7.530/7.585 at 1173 | 0.287/0.333 at 4413 | 352 |
+
+The median vacuum duration fell from 25.78 to 19.26 ms for the range and
+from 15.25 to 11.08 ms for the points. Every point type improved its median
+overlap p99. Synchronous catalog publication still stalls snapshot acquisition.
+The range tail is sensitive to competing I/O. With recovery tests running
+on the same device, the range p99 rose from 13.16 to 21.92 ms, while the
+point p99 fell from 15.64 to 9.22 ms. One date pair reached 3.24× foreground
+CPU in that run.
+
+Each CPU figure covers the continuous reader and the scheduling wait.
+Linux schedstat gives per-thread CPU for the foreground backend and the
+Lisp scheduler, including its other work. C worker CPU includes startup
+and any earlier work in that process. The last live sample misses its exit
+tail. The cluster estimate sums persistent threads, including the observer,
+and adds that C worker once. Other short-lived processes can escape this
+estimate. The Lisp allocator and GC totals cover the whole process.
+RSS growth includes setup and execution. For C, sum the two persistent
+backend peaks and report transient worker peak separately. Shared pages
+can count twice.
+
+| Query | Server | Foreground µs/query | Worker ms | Cluster µs/query | Ready/peak/growth MiB | Worker peak MiB |
+|---|---|---:|---:|---:|---:|---:|
+| Range | C | 938 | 24.42 | 977 | 28.30/97.86/69.56 | 49.38 |
+| Range | Lisp | 1601 | 11.76 | 1626 | 151.41/241.95/90.59 | included |
+| Point | C | 39.97 | 6.12 | 44.72 | 28.48/54.80/26.43 | 22.80 |
+| Point | Lisp | 97.35 | 3.58 | 99.05 | 151.40/178.13/26.87 | included |
+
+All 24 isolated pairs stayed within 2.93× foreground CPU, 2.65× cluster
+CPU and 1.45× RSS growth. The Lisp process allocated 40,398 and 15,332
+bytes per query with 3.15 and 8.18 ms of GC CPU per run, respectively.
+
+The write phase offers 100 inserts and 100 indexed updates every 100 ms
+with an indexed reader active. The script checks update counts, automatic
+job completion, final row count and ID sum, and drains both counters.
+C uses a one-second launcher interval. Lisp retains its five-second
+per-relation retry interval. Adding `--pace-pages 100` models a 2 ms sleep
+at safe scan boundaries on the disposable Lisp server, inspired by
+[C's delay points](../backend/commands/vacuum.c#L2496). This does not model
+all C page costs. The production worker has no new delay. Mandatory vacuum
+and its existing [freeze deadline tests](t/autovacuum-freeze.py) retain their
+own admission and durability rules.
+
+Each run sustained 12,000 inserts and 12,000 updates over 12 seconds.
+Lisp completed two vacuums during load, reached 5,100 dead tuples and
+drained in 2.67–2.77 seconds. C completed eleven, peaked at 1,100 dead
+tuples or fewer and drained within 0.51 seconds. Pacing brought point p99
+from 1.582 to 1.400 ms on varchar and from 0.407 to 0.421 ms on int2.
+It lengthened the varchar job from 18.25 to 102.67 ms and the drain to
+2.97 seconds. A separate probe crossed a disabled table's mandatory
+freeze threshold under write load. Both policies froze its page and
+advanced its horizon within half a second. See the traces and replay
+checks in `../pg-ha-artifacts/pg-lisp-vacuum-overlap.44YJ55Zx/`.
+
+
 ## P03 autovacuum overlap on the broad bounded range
 
 The strongest explanation for the [8.901× sample](#p03-bounded-range-tail-checks)

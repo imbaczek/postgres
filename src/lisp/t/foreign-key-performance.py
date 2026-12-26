@@ -110,7 +110,8 @@ def holdout_cases():
            f"id >= {timestamp(979)}", 979)
 
 
-def resources(pid):
+def thread_cpu_ns(pid):
+    """Read schedstat alone. An exiting worker may have already lost its RSS fields."""
     proc = Path(f"/proc/{pid}")
     thread_cpu = {}
     for thread in (proc / "task").glob("*/schedstat"):
@@ -119,7 +120,13 @@ def resources(pid):
         except (FileNotFoundError, ProcessLookupError):
             # A thread can exit before open or between open and read.
             continue
-    return thread_cpu, *rss_status(pid)
+    if not thread_cpu:
+        raise ProcessLookupError(pid)
+    return thread_cpu
+
+
+def resources(pid):
+    return thread_cpu_ns(pid), *rss_status(pid)
 
 
 def server_cpu_delta_ns(before, after):
@@ -149,9 +156,8 @@ def server_process_snapshot(leader_pid, capture_io):
     snapshot = {}
     for pid in (leader_pid, *children):
         try:
-            cpu, _, _ = resources(pid)
-            snapshot[pid] = cpu, process_io(pid) if capture_io else None
-        except FileNotFoundError:
+            snapshot[pid] = thread_cpu_ns(pid), process_io(pid) if capture_io else None
+        except (FileNotFoundError, ProcessLookupError):
             if pid == leader_pid:
                 raise
     return snapshot

@@ -97,6 +97,17 @@ Call with the WAL lock held, before beginning publication."
   (wal-settle-page-publications-under-lock)
   (wal-require-no-pending-storage))
 
+(defun wal-visibility-batch-p (node)
+  "Check whether the current WAL batch contains only NODE's visibility pages.
+This is a cost check under writer exclusion. Catalog publication still
+settles its predecessors and takes a fresh inventory under the WAL lock."
+  (sb-thread:with-mutex (*wal-lock*)
+    (and *wal-ready* (not *wal-pending-btree-split*) (not *wal-pending-deletes*)
+         (not *wal-pending-page-publication*)
+         (plusp (hash-table-count *wal-page-cache*))
+         (loop for key being the hash-keys of *wal-page-cache*
+               always (and (eql (first key) node) (eq (second key) :visibility))))))
+
 (defun wal-index-reservation-needs-save-p ()
   "Run the catalog WAL preflight before using an already reserved file.
 Drain queued commits before the build and keep the full publication path
@@ -139,6 +150,7 @@ Keep the no-interest decision under the same WAL lock as publication."
           (wal-primary-record-page-xids keys (wal-append-batch-start))
           (wal-primary-append-pages keys spool)
           (wal-primary-seal-page-spool spool)
+          (when keys (wal-test-pause :after-catalog-page-images :sync-output t))
           (when chunked-p
             (wal-append-catalog-chunks catalog-payload chunk-count)
             (when *wal-output-stream* (finish-output *wal-output-stream*))

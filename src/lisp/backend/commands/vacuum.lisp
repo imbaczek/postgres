@@ -92,9 +92,14 @@ requested relations and an ownership callback, published atomically with gates."
            (incf dead (heap-page-dead-tuple-estimate page cutoff))))))
     dead))
 
+(defun vacuum-make-page-estimate (node old-live old-pages pages frozen visible scanned live scanned-new)
+  "Build the same catalog fields from the final scan counts for heap and TOAST."
+  (list node (if (plusp pages) (/ (- pages frozen) pages) 1) frozen visible pages
+        (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages)))
+
 (defun vacuum-heap-with-counter-feedback
     (node indexes oldest-xmin cutoff after-page-function after-batch-function
-     &key relfrozenxid prior-density-p)
+     &key relfrozenxid prior-density-p try-publish-visibility)
   "Vacuum NODE and reconcile maintenance counters, preserving survey progress on interruption."
   (multiple-value-bind (entry initial)
       (sb-thread:with-mutex (*maintenance-counters-lock*)
@@ -123,6 +128,7 @@ requested relations and an ownership callback, published atomically with gates."
                             (setf survey-next end)))))))
                 :after-page-function after-page-function :after-batch-function after-batch-function
                 :count-live-p t :relfrozenxid relfrozenxid :prior-density-p prior-density-p
+                :try-publish-visibility try-publish-visibility
                 :accounting-xmin (when (> accounting-xmin oldest-xmin) accounting-xmin))
              (declare (ignore reclaimed))
              (sb-thread:with-mutex (*maintenance-counters-lock*)
@@ -136,18 +142,32 @@ requested relations and an ownership callback, published atomically with gates."
                        (min (maintenance-counters-inserted initial)
                             (maintenance-counters-inserted entry)))
                  (setf completed-p t)))
-             (values (if (plusp pages) (/ (- pages frozen-pages) pages) 1) frozen-pages visible-pages pages
-                     scanned live scanned-new))
+             (values pages frozen-pages visible-pages scanned live scanned-new))
         (when (and (not completed-p) (integerp survey-next))
           (sb-thread:with-mutex (*maintenance-counters-lock*)
             (sb-sys:without-interrupts
               (incf (maintenance-counters-dead entry) recovered-dead)
               (setf (maintenance-counters-survey-next-block entry) survey-next))))))))
 
+(defun vacuum-save-heap-estimate (table verify-function new-xid estimate &key visibility-only)
+  "Publish changed estimates under catalog exclusion. A visibility-only
+scan can include its last map pages in the same WAL batch as the catalog.
+If the batch is ineligible, the caller finishes it before saving the estimate."
+  (with-write-catalog-locks
+    (when verify-function (funcall verify-function))
+    (when (and (or (not (eql (pg-class-relfrozenxid table) new-xid))
+                   (not (equal (pg-class-vacuum-page-estimate table) estimate)))
+               (or (not visibility-only)
+                   (wal-visibility-batch-p (pg-class-relfilenode table))))
+      (save-maintenance-fields-under-lock table
+        (pg-class-relfrozenxid new-xid)
+        (pg-class-vacuum-page-estimate estimate))
+      t)))
+
 (defun vacuum-catalog-relation
     (table index-provider verify-function
      &key forced-oldest-xmin forced-freeze-cutoff after-page-function after-batch-function
-       fsync-function skip-busy-p autovacuum-age)
+       fsync-function skip-busy-p autovacuum-age ordinary-autovacuum-p)
   "Vacuum one catalog relation and durably advance its relfrozenxid."
   (call-with-table-maintenance-locks
    table index-provider verify-function
@@ -166,32 +186,32 @@ requested relations and an ownership callback, published atomically with gates."
                :max-age (if autovacuum-age
                             (catalog-relation-freeze-age table nil autovacuum-age)
                             (installed-autovacuum-freeze-max-age))))
-            (node (pg-class-relfilenode table)))
+            (node (pg-class-relfilenode table))
+            (new-xid (max old-relfrozenxid freeze-cutoff))
+            (estimate-published-p nil))
        (multiple-value-bind (old-live old-pages) (pg-class-reltuples table)
-         (multiple-value-bind (unfrozen-fraction frozen-pages visible-pages pages scanned live scanned-new)
-             (flet ((scan ()
-                      (vacuum-heap-with-counter-feedback
-                       node index-relfilenodes oldest-xmin freeze-cutoff
-                       after-page-function after-batch-function :relfrozenxid old-relfrozenxid
-                       :prior-density-p (and old-live old-pages (plusp old-pages)))))
+         (labels ((save-estimate (pages frozen visible scanned live scanned-new &optional visibility-only)
+                    (vacuum-save-heap-estimate
+                     table verify-function new-xid
+                     (vacuum-make-page-estimate node old-live old-pages pages frozen visible scanned live scanned-new)
+                     :visibility-only visibility-only))
+                  (try-publish-visibility (pages frozen visible scanned live scanned-new)
+                    (setf estimate-published-p (save-estimate pages frozen visible scanned live scanned-new t)))
+                  (scan ()
+                    (vacuum-heap-with-counter-feedback
+                     node index-relfilenodes oldest-xmin freeze-cutoff
+                     after-page-function after-batch-function :relfrozenxid old-relfrozenxid
+                     :prior-density-p (and old-live old-pages (plusp old-pages))
+                     :try-publish-visibility (when (and ordinary-autovacuum-p (= old-relfrozenxid new-xid))
+                                               #'try-publish-visibility))))
+           (multiple-value-bind (pages frozen visible scanned live scanned-new)
                (if index-relfilenodes
                    (call-with-wal-deferred-heap-pages node #'scan)
-                   (scan)))
-           (with-write-catalog-locks
-             (when verify-function (funcall verify-function))
-             (let* ((previous-xid (pg-class-relfrozenxid table))
-                    (previous-estimate (pg-class-vacuum-page-estimate table))
-                    (new-xid (max old-relfrozenxid freeze-cutoff))
-                    (new-estimate
-                      (list node unfrozen-fraction frozen-pages visible-pages pages
-                            (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages))))
-               (unless (and (eql previous-xid new-xid)
-                            (equal previous-estimate new-estimate))
-                 (save-maintenance-fields-under-lock table
-                   (pg-class-relfrozenxid new-xid)
-                   (pg-class-vacuum-page-estimate new-estimate)))))))
+                   (scan))
+             (unless estimate-published-p
+               (save-estimate pages frozen visible scanned live scanned-new)))))
        (when fsync-function
-         (funcall fsync-function (pg-class-relfilenode table)))
+         (funcall fsync-function node))
        (pg-class-relfrozenxid table)))
    :skip-busy-p skip-busy-p))
 
@@ -246,7 +266,7 @@ to the TOAST pass independently of the main relation."
                                        (catalog-relation-freeze-age table t autovacuum-age)
                                        (installed-autovacuum-freeze-max-age)))))
             (multiple-value-bind (old-live old-pages) (pg-class-reltuples toast)
-              (multiple-value-bind (unfrozen frozen visible pages scanned live scanned-new)
+              (multiple-value-bind (pages frozen visible scanned live scanned-new)
                   (call-with-wal-deferred-heap-pages
                    heap-node
                    (lambda ()
@@ -259,8 +279,8 @@ to the TOAST pass independently of the main relation."
                          (previous-estimate (pg-toast-vacuum-page-estimate toast))
                          (new-xid (max old-xid cutoff))
                          (new-estimate
-                           (list heap-node unfrozen frozen visible pages
-                                 (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages))))
+                           (vacuum-make-page-estimate heap-node old-live old-pages
+                                                      pages frozen visible scanned live scanned-new)))
                     (unless (and (eql previous-xid new-xid)
                                  (equal previous-estimate new-estimate))
                       (save-maintenance-fields-under-lock toast
@@ -593,7 +613,7 @@ Use one data removal horizon for the heap rewrite and index builds."
 
 (defun vacuum-database-table (database table relfilenode
                               &key forced-horizon after-page-function after-batch-function fsync-function skip-busy-p
-                                autovacuum-age definition-revision (target :both)
+                                autovacuum-age definition-revision ordinary-autovacuum-p (target :both)
                                 (heap-generation (pg-class-heap-generation table)))
   "Vacuum the heap, its owned TOAST relation, or both for this incarnation.
 Return :BUSY if conditional admission fails for a selected relation.
@@ -613,7 +633,7 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                 :forced-oldest-xmin forced-horizon :forced-freeze-cutoff forced-horizon
                 :after-page-function after-page-function :after-batch-function after-batch-function
                 :fsync-function fsync-function :autovacuum-age autovacuum-age
-                :skip-busy-p skip-busy-p)))
+                :skip-busy-p skip-busy-p :ordinary-autovacuum-p (and ordinary-autovacuum-p (eq target :heap)))))
            ;; TOAST needs the parent heap, but has no dependency on parent indexes.
            (toast-horizon
              (unless (eq target :heap)
@@ -828,7 +848,7 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
     (unwind-protect (funcall function)
       (end-backend-session))))
 
-(defun run-autovacuum-job (job stop-requested-p &optional definition-revision)
+(defun run-autovacuum-job (job stop-requested-p &key definition-revision ordinary-autovacuum-p)
   "Run the selected incarnation and target in a dedicated backend context."
   (wal-test-pause :before-autovacuum-lock)
   (destructuring-bind (database table node key) job
@@ -839,7 +859,7 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
          (catch 'stop-autovacuum
            (vacuum-database-table
             database table node :skip-busy-p t :heap-generation (fourth key)
-            :definition-revision definition-revision
+            :definition-revision definition-revision :ordinary-autovacuum-p ordinary-autovacuum-p
             :autovacuum-age (installed-autovacuum-freeze-max-age) :target (or (fifth key) :both)
             :after-batch-function
             (lambda () (when (funcall stop-requested-p)
@@ -1003,7 +1023,9 @@ the vacuum gates are released. A skipped VACUUM also skips ANALYZE."
       (when vacuum-p
         (let ((result (unwind-protect
                            (call-with-autovacuum-status
-                            job (lambda () (run-autovacuum-job job stop-p definition-revision)))
+                            job (lambda ()
+                                  (run-autovacuum-job job stop-p :definition-revision definition-revision
+                                                                 :ordinary-autovacuum-p (not (eq selection :mandatory)))))
                         (when retry-after
                           (setf (gethash key retry-after)
                                 (+ (get-internal-real-time) +maintenance-retry-delay+))))))

@@ -126,7 +126,7 @@
                    (symbol-function 'vacuum-heap-with-counter-feedback)
                    (lambda (&rest arguments)
                      (declare (ignore arguments))
-                     (values 0 2 2 2 2 37 0)))
+                     (values 2 2 2 2 37 0)))
              (dolist (durable-p '(nil t))
                (setf (symbol-function 'save-catalog)
                      (lambda ()
@@ -308,6 +308,88 @@
              (rove:ok (equal visited '(4 3 2 1 0))))
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names originals))))
+
+(cl-spec:defproperty wal-visibility-batch-requires-an-isolated-relation
+    ((node (range integer 1 10000)) (pages (range integer 1 24)) (pivot (range integer 0 23)))
+  (:about wal-visibility-batch-p)
+  (:trials (:normal 64))
+  (let ((*wal-ready* t)
+        (*wal-page-cache* (make-hash-table :test #'equal))
+        (*wal-pending-page-publication* nil)
+        (*wal-pending-btree-split* nil)
+        (*wal-pending-deletes* nil))
+    (and (not (wal-visibility-batch-p node))
+         (progn
+           (dotimes (block pages)
+             (setf (gethash (wal-page-key node block :visibility) *wal-page-cache*) t))
+           (wal-visibility-batch-p node))
+         (not (wal-visibility-batch-p (1+ node)))
+         (let ((*wal-ready* nil)) (not (wal-visibility-batch-p node)))
+         (let ((*wal-pending-page-publication* t)) (not (wal-visibility-batch-p node)))
+         (let ((*wal-pending-btree-split* t)) (not (wal-visibility-batch-p node)))
+         (let ((*wal-pending-deletes* (list node))) (not (wal-visibility-batch-p node)))
+         (loop for key in (list (wal-page-key node pivot)
+                                (wal-page-key (1+ node) pivot :visibility))
+               always (progn
+                        (setf (gethash key *wal-page-cache*) t)
+                        (prog1 (not (wal-visibility-batch-p node))
+                          (remhash key *wal-page-cache*)))))))
+
+(rove:deftest vacuum-only-combines-the-final-map-batch
+    (let* ((names '(buf-nblocks visibilitymap-status heap-fsm-for-relation
+                    heap-vacuum-scan-page vacuum-commit-maintenance))
+           (saved (mapcar #'symbol-function names))
+           (limit +vacuum-max-pages-per-batch+)
+           (*backend* nil))
+      (unwind-protect
+           (flet ((scan (pages mode)
+                    (let* ((events nil)
+                           (visited 0)
+                           (*wal-poisoned* nil)
+                           (*vacuum-stop-requested-p*
+                             (lambda () (and (eq mode :stop) (= visited pages)))))
+                      (setf (symbol-function 'buf-nblocks)
+                            (lambda (node &optional fork)
+                              (declare (ignore node))
+                              (if (eq fork :visibility) 0 pages))
+                            (symbol-function 'visibilitymap-status) (constantly 0)
+                            (symbol-function 'heap-fsm-for-relation) (constantly nil)
+                            (symbol-function 'heap-vacuum-scan-page)
+                            (lambda (&rest ignored)
+                              (declare (ignore ignored))
+                              (incf visited)
+                              (values nil t 0 0 1 4 nil 0 (and (eq mode :heap) (= visited 1))))
+                            (symbol-function 'vacuum-commit-maintenance)
+                            (lambda (&key recycle-page-capacity)
+                              (declare (ignore recycle-page-capacity))
+                              (push :maintenance events)))
+                      (let ((outcome
+                              (catch 'stop-autovacuum
+                                (heap-vacuum-relation-locked
+                                 6203 nil 200 150 :count-live-p t
+                                 :try-publish-visibility
+                                 (lambda (&rest stats)
+                                   (push stats events)
+                                   (case mode
+                                     (:decline nil)
+                                     (:preflight (throw 'stop-autovacuum :preflight))
+                                     (:poison (setf *wal-poisoned* t) (throw 'stop-autovacuum :poison))
+                                     (otherwise t)))
+                                 :after-batch-function (lambda () (push :batch events)))
+                                :complete)))
+                        (cons outcome (nreverse events))))))
+             (flet ((stats (pages) (list pages 0 pages pages (* 4 pages) 0)))
+               (rove:ok (equal (scan limit :accept) (list :complete (stats limit) :batch)))
+               (rove:ok (equal (scan (1+ limit) :accept)
+                               (list :complete :maintenance :batch (stats (1+ limit)) :batch)))
+               (rove:ok (equal (scan (1+ limit) :heap)
+                               '(:complete :maintenance :batch :maintenance :batch)))
+               (rove:ok (equal (scan 4 :decline) (list :complete (stats 4) :maintenance :batch)))
+               (rove:ok (equal (scan 4 :stop) '(:stopped :maintenance)))
+               (rove:ok (equal (scan 4 :preflight) (list :preflight (stats 4) :maintenance)))
+               (rove:ok (equal (scan 4 :poison) (list :poison (stats 4))))))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names saved))))
 
 (rove:deftest vacuum-notifies-only-completed-nonempty-batches
     (let* ((*backend* nil)
