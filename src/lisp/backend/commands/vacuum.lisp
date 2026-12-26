@@ -94,12 +94,11 @@ requested relations and an ownership callback, published atomically with gates."
 
 (defun vacuum-heap-with-counter-feedback
     (node indexes oldest-xmin cutoff after-page-function after-batch-function
-     &key count-live-p relfrozenxid)
+     &key relfrozenxid prior-density-p)
   "Vacuum NODE and reconcile maintenance counters, preserving survey progress on interruption."
   (multiple-value-bind (entry initial)
       (sb-thread:with-mutex (*maintenance-counters-lock*)
-        (let ((entry (or (gethash node *maintenance-counters*)
-                         (setf (gethash node *maintenance-counters*) (make-maintenance-counters)))))
+        (let ((entry (ensure-maintenance-counters-under-lock node)))
           (values entry (copy-maintenance-counters entry))))
     (let (;; Every committed death in INITIAL must precede the accounting horizon.
           (accounting-xmin (next-full-xid))
@@ -123,7 +122,7 @@ requested relations and an ownership callback, published atomically with gates."
                             (incf recovered-dead dead)
                             (setf survey-next end)))))))
                 :after-page-function after-page-function :after-batch-function after-batch-function
-                :count-live-p count-live-p :relfrozenxid relfrozenxid
+                :count-live-p t :relfrozenxid relfrozenxid :prior-density-p prior-density-p
                 :accounting-xmin (when (> accounting-xmin oldest-xmin) accounting-xmin))
              (declare (ignore reclaimed))
              (sb-thread:with-mutex (*maintenance-counters-lock*)
@@ -168,44 +167,40 @@ requested relations and an ownership callback, published atomically with gates."
                             (catalog-relation-freeze-age table nil autovacuum-age)
                             (installed-autovacuum-freeze-max-age))))
             (node (pg-class-relfilenode table)))
-       (multiple-value-bind (unfrozen-fraction frozen-pages visible-pages pages)
-           (flet ((scan ()
-                    (vacuum-heap-with-counter-feedback
-                     node index-relfilenodes oldest-xmin freeze-cutoff
-                     after-page-function after-batch-function :relfrozenxid old-relfrozenxid)))
-             (if index-relfilenodes
-                 (call-with-wal-deferred-heap-pages node #'scan)
-                 (scan)))
-         (with-write-catalog-locks
-           (when verify-function (funcall verify-function))
-           (let ((previous-xid (pg-class-relfrozenxid table))
-                 (previous-estimate (pg-class-vacuum-page-estimate table))
-                 (new-xid (max old-relfrozenxid freeze-cutoff))
-                 (new-estimate (when (plusp pages)
-                                 (list node unfrozen-fraction frozen-pages visible-pages pages))))
-             (unless (and (eql previous-xid new-xid)
-                          (equal previous-estimate new-estimate))
-               (call-with-catalog-durability-rollback-under-lock
-                (lambda ()
-                  (setf (pg-class-relfrozenxid table) previous-xid
-                        (pg-class-vacuum-page-estimate table) previous-estimate))
-                (lambda ()
-                  (setf (pg-class-relfrozenxid table) new-xid
-                        (pg-class-vacuum-page-estimate table) new-estimate)
-                  (save-catalog)))))))
+       (multiple-value-bind (old-live old-pages) (pg-class-reltuples table)
+         (multiple-value-bind (unfrozen-fraction frozen-pages visible-pages pages scanned live scanned-new)
+             (flet ((scan ()
+                      (vacuum-heap-with-counter-feedback
+                       node index-relfilenodes oldest-xmin freeze-cutoff
+                       after-page-function after-batch-function :relfrozenxid old-relfrozenxid
+                       :prior-density-p (and old-live old-pages (plusp old-pages)))))
+               (if index-relfilenodes
+                   (call-with-wal-deferred-heap-pages node #'scan)
+                   (scan)))
+           (with-write-catalog-locks
+             (when verify-function (funcall verify-function))
+             (let* ((previous-xid (pg-class-relfrozenxid table))
+                    (previous-estimate (pg-class-vacuum-page-estimate table))
+                    (new-xid (max old-relfrozenxid freeze-cutoff))
+                    (new-estimate
+                      (list node unfrozen-fraction frozen-pages visible-pages pages
+                            (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages))))
+               (unless (and (eql previous-xid new-xid)
+                            (equal previous-estimate new-estimate))
+                 (save-maintenance-fields-under-lock table
+                   (pg-class-relfrozenxid new-xid)
+                   (pg-class-vacuum-page-estimate new-estimate)))))))
        (when fsync-function
          (funcall fsync-function (pg-class-relfilenode table)))
        (pg-class-relfrozenxid table)))
    :skip-busy-p skip-busy-p))
 
-(defun estimate-toast-live-tuples (pages scanned scanned-new live previous)
-  "Estimate unscanned frozen pages using prior density when available."
-  (let* ((old-pages (fifth previous))
-         (old-live (sixth previous))
-         (sampled (- scanned scanned-new))
+(defun vacuum-estimate-reltuples (pages scanned scanned-new live old-live old-pages)
+  "Estimate skipped pages from prior density as in vacuum.c's vac_estimate_reltuples."
+  (let* ((sampled (- scanned scanned-new))
          (sampleable (- pages scanned-new))
          (small-sample-p (or (<= sampled 1) (< (* sampled 50) sampleable))))
-    (cond ((= scanned pages) live)
+    (cond ((>= scanned pages) live)
           ((and old-live old-pages (plusp old-pages))
            (if (and (= old-pages pages) small-sample-p)
                old-live
@@ -239,13 +234,8 @@ to the TOAST pass independently of the main relation."
                               (= heap-node (pg-toast-relfilenode toast))
                               (= index-node (pg-toast-index-relfilenode toast)))
                    (ereport "55000" "TOAST relation changed while waiting for lock"))))
-        (with-acquired-relation-locks
-            (relations token
-                       (lambda (publish)
-                         (unless (acquire-relation-maintenance-locks
-                                  (list parent-node heap-node index-node) publish nil (not skip-busy-p))
-                           (return-from vacuum-toast-relation :busy)))
-                       #'release-relation-maintenance-locks)
+        (with-relation-maintenance-locks
+            ((list parent-node heap-node index-node) :skip-busy-p skip-busy-p)
           (with-write-lock (verify-ownership))
           (let* ((oldest-xmin (or forced-oldest-xmin (vacuum-data-oldest-xmin *current-snapshot*)))
                  (old-xid (or (pg-toast-relfrozenxid toast) +first-normal-xid+))
@@ -255,34 +245,27 @@ to the TOAST pass independently of the main relation."
                           :max-age (if autovacuum-age
                                        (catalog-relation-freeze-age table t autovacuum-age)
                                        (installed-autovacuum-freeze-max-age)))))
-            (multiple-value-bind (unfrozen frozen visible pages scanned live scanned-new)
-                (call-with-wal-deferred-heap-pages
-                 heap-node
-                 (lambda ()
-                   (vacuum-heap-with-counter-feedback
-                    heap-node (list index-node) oldest-xmin cutoff
-                    after-page-function after-batch-function :count-live-p t)))
-              (with-write-catalog-locks
-                (verify-ownership)
-                (let* ((previous-xid (pg-toast-relfrozenxid toast))
-                       (previous-estimate (pg-toast-vacuum-page-estimate toast))
-                       (new-xid (max old-xid cutoff))
-                       (new-estimate
-                         (list heap-node unfrozen frozen visible pages
-                               (estimate-toast-live-tuples
-                                pages scanned scanned-new live
-                                (when (eql (first previous-estimate) heap-node)
-                                  previous-estimate)))))
-                  (unless (and (eql previous-xid new-xid)
-                               (equal previous-estimate new-estimate))
-                    (call-with-catalog-durability-rollback-under-lock
-                     (lambda ()
-                       (setf (pg-toast-relfrozenxid toast) previous-xid
-                             (pg-toast-vacuum-page-estimate toast) previous-estimate))
-                     (lambda ()
-                       (setf (pg-toast-relfrozenxid toast) new-xid
-                             (pg-toast-vacuum-page-estimate toast) new-estimate)
-                       (save-catalog)))))))
+            (multiple-value-bind (old-live old-pages) (pg-class-reltuples toast)
+              (multiple-value-bind (unfrozen frozen visible pages scanned live scanned-new)
+                  (call-with-wal-deferred-heap-pages
+                   heap-node
+                   (lambda ()
+                     (vacuum-heap-with-counter-feedback
+                      heap-node (list index-node) oldest-xmin cutoff
+                      after-page-function after-batch-function)))
+                (with-write-catalog-locks
+                  (verify-ownership)
+                  (let* ((previous-xid (pg-toast-relfrozenxid toast))
+                         (previous-estimate (pg-toast-vacuum-page-estimate toast))
+                         (new-xid (max old-xid cutoff))
+                         (new-estimate
+                           (list heap-node unfrozen frozen visible pages
+                                 (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages))))
+                    (unless (and (eql previous-xid new-xid)
+                                 (equal previous-estimate new-estimate))
+                      (save-maintenance-fields-under-lock toast
+                        (pg-toast-relfrozenxid new-xid)
+                        (pg-toast-vacuum-page-estimate new-estimate)))))))
             (when fsync-function (funcall fsync-function heap-node))
             (pg-toast-relfrozenxid toast)))))))
 
@@ -415,13 +398,15 @@ implementation's replacement metadata transition atomic as well."
               (with-wal-page-batch
                 (buf-write target-relfilenode target-block page :main :take-ownership)
                 (visibilitymap-clear target-relfilenode target-block))
-              (mark-dirty target-relfilenode))))))))
+              (mark-dirty target-relfilenode)))
+          t)))))
 
 (defun vacuum-full-copy-heap (table target-table target-relfilenode oldest-xmin
                               freeze-cutoff)
   "Copy every non-prunable tuple version to compact detached storage."
   (let* ((source-relfilenode (pg-class-relfilenode table))
-         (nblocks (buf-nblocks source-relfilenode)))
+         (nblocks (buf-nblocks source-relfilenode))
+         (copied 0))
     (dotimes (block nblocks)
       (check-for-interrupts)
       (with-buf-read-page (page source-relfilenode block)
@@ -430,11 +415,14 @@ implementation's replacement metadata transition atomic as well."
                 do (multiple-value-bind (off flags len)
                        (page-get-lp page offnum)
                      (declare (ignore off len))
-                     (when (= flags +lp-normal+)
-                       (vacuum-full-copy-tuple
-                        table source-relfilenode target-table target-relfilenode
-                        block offnum oldest-xmin freeze-cutoff)))))))
-    (buf-nblocks target-relfilenode)))
+                     (when (and (= flags +lp-normal+)
+                                (vacuum-full-copy-tuple
+                                 table source-relfilenode target-table target-relfilenode
+                                 block offnum oldest-xmin freeze-cutoff))
+                       (incf copied)))))))
+    ;; FULL starts with an empty visibility map and counts every copied version.
+    (setf (pg-class-vacuum-page-estimate target-table)
+          (list target-relfilenode 1 0 0 (buf-nblocks target-relfilenode) copied))))
 
 (defun vacuum-full-freeze-cutoff (table oldest-xmin next-xid)
   (vacuum-compute-freeze-cutoff
@@ -509,7 +497,13 @@ implementation's replacement metadata transition atomic as well."
                          index)))
                ;; If WAL append completed, recovery may still replay it. Keep
                ;; replacement metadata and both file sets in that case.
-               (error condition)))))))
+               (error condition)))))
+        (sb-thread:with-mutex (*maintenance-counters-lock*)
+          (reset-maintenance-heap-under-lock (pg-class-relfilenode new-table)
+                                             :previous (pg-class-relfilenode table))
+          (when (pg-class-toast new-table)
+            (reset-maintenance-heap-under-lock (pg-toast-relfilenode (pg-class-toast new-table))
+                                               :previous (pg-toast-relfilenode (pg-class-toast table)))))))
     (values)))
 
 (defun vacuum-full-table (table &key freeze-p)
@@ -556,14 +550,8 @@ Use one data removal horizon for the heap rewrite and index builds."
            (when (pg-class-toast new-table)
              (smgr-create (pg-toast-relfilenode (pg-class-toast new-table)))
              (btree-init (pg-toast-index-relfilenode (pg-class-toast new-table))))
-           (let* ((new-heap-relfilenode
-                    (pg-class-relfilenode new-table))
-                  (nblocks
-                    (vacuum-full-copy-heap
-                     table new-table new-heap-relfilenode oldest-xmin freeze-cutoff)))
-             ;; The rewritten heap starts with an empty visibility map.
-             (setf (pg-class-vacuum-page-estimate new-table)
-                   (when (plusp nblocks) (list new-heap-relfilenode 1 0 0 nblocks)))
+           (let ((new-heap-relfilenode (pg-class-relfilenode new-table)))
+             (vacuum-full-copy-heap table new-table new-heap-relfilenode oldest-xmin freeze-cutoff)
              (loop for old-index in indexes
                    for new-index in new-indexes
                    for was-valid = (pg-index-valid-p old-index)
@@ -596,7 +584,7 @@ Use one data removal horizon for the heap rewrite and index builds."
             (lambda () (setf keep-replacement-files t)))))))))
 
 (defun maintenance-target-current-under-lock-p (database table node generation)
-  "Check the captured database, relation descriptor and heap generation under the write lock."
+  "Check the captured database, relation descriptor and heap generation under the catalog lock."
   (and (eq database (gethash (database-name database) (catalog-databases *catalog*)))
        (eq table (gethash (pg-class-name table) (database-tables database)))
        (eql node (pg-class-relfilenode table))
@@ -607,10 +595,12 @@ Use one data removal horizon for the heap rewrite and index builds."
                                 autovacuum-age (target :both)
                                 (heap-generation (pg-class-heap-generation table)))
   "Vacuum the heap, its owned TOAST relation, or both for this incarnation.
-Return :BUSY if conditional admission fails for a selected relation."
+Return :BUSY if conditional admission fails for a selected relation.
+Automatic VACUUM reports :STALE if the selected incarnation has gone away."
   (check-type target (member :heap :toast :both))
   (flet ((verify-incarnation ()
            (unless (maintenance-target-current-under-lock-p database table relfilenode heap-generation)
+             (when autovacuum-age (return-from vacuum-database-table :stale))
              (ereport "42P01" "relation \"~a\" changed before vacuum" (pg-class-name table))))
          (index-relfilenodes ()
            (mapcar #'pg-index-relfilenode (table-indexes table database))))
@@ -692,12 +682,9 @@ Return :BUSY if conditional admission fails for a selected relation."
 
 (defun autovacuum-unfrozen-fraction (table &optional toast-p)
   "Match autovacuum.c's single-precision frozen-page calculation."
-  (let* ((toast (and toast-p (pg-class-toast table)))
-         (estimate (if toast-p (and toast (pg-toast-vacuum-page-estimate toast))
-                       (pg-class-vacuum-page-estimate table)))
-         (node (if toast-p (and toast (pg-toast-relfilenode toast))
-                   (pg-class-relfilenode table))))
-    (if (and estimate (eql (first estimate) node))
+  (let* ((relation (if toast-p (pg-class-toast table) table))
+         (estimate (and relation (current-vacuum-page-estimate relation))))
+    (if estimate
         (let ((frozen (third estimate))
               (pages (fifth estimate)))
           (if (and frozen pages (plusp pages))
@@ -705,25 +692,42 @@ Return :BUSY if conditional admission fails for a selected relation."
               (float (second estimate) 1.0f0)))
         1.0f0)))
 
+(defun autovacuum-threshold-setting (options toast-p settings key setting fallback)
+  "Use the same float4 conversion for table options, installed settings and defaults."
+  (float (or (catalog-effective-autovacuum-option options key toast-p nil)
+             (and settings (startup-setting-value settings setting))
+             fallback)
+         1.0f0))
+
+(defun autoanalyze-score (table counters &optional prior-rows)
+  "Return the C analysis score only above the strict relation_needs_vacanalyze threshold."
+  (let ((options (pg-class-autovacuum-options table))
+        (settings *startup-server-settings*)
+        (changes (analyze-counters-changes (maintenance-counters-analyze counters))))
+    (when (and (plusp changes) (getf options :autovacuum_enabled t))
+      (let* ((base (autovacuum-threshold-setting options nil settings
+                                                 :autovacuum_analyze_threshold
+                                                 "autovacuum_analyze_threshold" 50))
+             (scale (autovacuum-threshold-setting options nil settings
+                                                  :autovacuum_analyze_scale_factor
+                                                  "autovacuum_analyze_scale_factor" 1/10))
+             (rows (or prior-rows (pg-class-reltuples table) 0))
+             (threshold (+ base (* scale (float rows 1.0f0))))
+             (modified (float changes 1.0f0)))
+        (when (> modified threshold)
+          (/ (float modified 1.0d0) (max threshold 1.0f0)))))))
+
 (defun ordinary-vacuum-score (table counters &optional toast-p)
   "Match C's float4 eligibility thresholds and double-precision score division."
   (let ((options (pg-class-autovacuum-options table))
-        (statistics (pg-class-statistics table))
         (settings *startup-server-settings*))
     (when (catalog-effective-autovacuum-option options :autovacuum_enabled toast-p t)
       (flet ((threshold (key setting fallback)
-               (float (or (catalog-effective-autovacuum-option options key toast-p nil)
-                          (and settings (startup-setting-value settings setting))
-                          fallback)
-                      1.0f0)))
-        (let* ((rows (float (max 0 (cond (toast-p
-                                          (let* ((toast (pg-class-toast table))
-                                                 (estimate (pg-toast-vacuum-page-estimate toast)))
-                                            (or (and (eql (first estimate) (pg-toast-relfilenode toast))
-                                                     (sixth estimate))
-                                                (maintenance-counters-live-delta counters))))
-                                         (statistics (pg-table-statistics-row-count statistics))
-                                         (t 0))) 1.0f0))
+               (autovacuum-threshold-setting options toast-p settings key setting fallback)))
+        (let* ((rows (float (max 0 (if toast-p
+                                       (or (pg-class-reltuples (pg-class-toast table))
+                                           (maintenance-counters-live-delta counters))
+                                       (or (pg-class-reltuples table) 0))) 1.0f0))
                (cap (threshold :autovacuum_vacuum_max_threshold "autovacuum_vacuum_max_threshold" 100000000))
                (dead-base (threshold :autovacuum_vacuum_threshold "autovacuum_vacuum_threshold" 50))
                (dead-scale (threshold :autovacuum_vacuum_scale_factor "autovacuum_vacuum_scale_factor" 1/5))
@@ -806,7 +810,7 @@ Return :BUSY if conditional admission fails for a selected relation."
            (let* ((*vacuum-progress-function* #'report-autovacuum-progress)
                   (result (funcall function)))
              (setf outcome (case result
-                             ((:busy :stopped) result)
+                             ((:busy :stopped :stale) result)
                              (otherwise :completed)))
              result)
         (sb-thread:with-mutex (*autovacuum-status-lock*)
@@ -874,8 +878,7 @@ Return :BUSY if conditional admission fails for a selected relation."
                    (= (maintenance-survey-target-revision target)
                       (maintenance-counters-vacuum-revision current)))
           current)
-        (let ((entry (or current (setf (gethash node *maintenance-counters*)
-                                       (make-maintenance-counters)))))
+        (let ((entry (ensure-maintenance-counters-under-lock node)))
           (setf (maintenance-survey-target-counters target) entry
                 (maintenance-survey-target-revision target)
                 (maintenance-counters-vacuum-revision entry))
@@ -954,18 +957,65 @@ Return :BUSY if conditional admission fails for a selected relation."
           (when (fatal-error-p condition) (error condition))
           (format *error-output* "~&autovacuum startup survey: ~a~%" condition))))))
 
-(defun dispatch-autovacuum-job (job retry-after stop-requested-p)
+(defconstant +maintenance-retry-delay+ (* 5 internal-time-units-per-second))
+
+(defvar *maintenance-vacuum-retry-after* nil
+  "The scheduler thread's vacuum retry map during one dispatch pass.
+A registered ANALYZE job can also run the VACUUM phase on its heap.")
+
+(defun automatic-maintenance-phases (job selection retry-after)
+  "Recheck the work before either phase can change reltuples, as in table_recheck_autovac.
+The second value is the row estimate used for a qualifying ANALYZE. A mandatory
+vacuum never depends on optional work being enabled or eligible."
+  (destructuring-bind (database table node key) job
+    (with-catalog-read-lock
+      (when (maintenance-target-current-under-lock-p database table node (fourth key))
+        (sb-thread:with-mutex (*maintenance-counters-lock*)
+          (let* ((toast-p (eq (fifth key) :toast))
+                 (target (if toast-p (pg-toast-relfilenode (pg-class-toast table)) node))
+                 (entry (gethash target *maintenance-counters*))
+                 (enabled (and entry (autovacuum-enabled-p)))
+                 (now (get-internal-real-time))
+                 (vacuum (or (eq selection :mandatory)
+                             (and enabled (ordinary-vacuum-score table entry toast-p))))
+                 (analyze (and enabled (not toast-p) (autoanalyze-score table entry))))
+            ;; The ANALYZE turn cannot bypass a paired vacuum's retry delay
+            ;; or disqualify that vacuum by updating the density first.
+            (when (and vacuum (eq selection :autoanalyze) retry-after (> (gethash key retry-after 0) now))
+              (return-from automatic-maintenance-phases nil))
+            (when (and analyze (not (eq selection :autoanalyze)))
+              (setf (maintenance-counters-analyze-retry-at entry)
+                    (+ now +maintenance-retry-delay+)))
+            (values vacuum (and analyze (or (pg-class-reltuples table) 0)))))))))
+
+(defun perform-automatic-maintenance (job retry-after stop-p selection)
+  "Use a separate backend for VACUUM. Start the ANALYZE snapshot only after
+the vacuum gates are released. A skipped VACUUM also skips ANALYZE."
+  (destructuring-bind (database table node key) job
+    (multiple-value-bind (vacuum-p analyze-rows)
+        (automatic-maintenance-phases job selection retry-after)
+      (when vacuum-p
+        (let ((result (unwind-protect
+                           (call-with-autovacuum-status
+                            job (lambda () (run-autovacuum-job job stop-p)))
+                        (when retry-after
+                          (setf (gethash key retry-after)
+                                (+ (get-internal-real-time) +maintenance-retry-delay+))))))
+          (when (member result '(:busy :stopped :stale))
+            (return-from perform-automatic-maintenance result))))
+      (when (and analyze-rows (not (funcall stop-p)))
+        (flet ((analyze ()
+                 (run-autoanalyze-job database table node (fourth key) stop-p analyze-rows)))
+          ;; Registered jobs already have a backend for the analysis phase.
+          (if (eq selection :autoanalyze)
+              (analyze)
+              (call-with-maintenance-backend database "autoanalyze" #'analyze)))))))
+
+(defun dispatch-autovacuum-job (job retry-after stop-requested-p &optional (selection :autovacuum))
   (when (and job (not (funcall stop-requested-p)))
-    (unwind-protect
-         (handler-case
-             (call-with-autovacuum-status
-              job (lambda () (run-autovacuum-job job stop-requested-p)))
-           (pg-error (error)
-             (when (fatal-error-p error) (error error))
-             (unless (equal (pg-error-sqlstate error) "42P01")
-               (format *error-output* "~&autovacuum: ~a~%" error))))
-      (setf (gethash (fourth job) retry-after)
-            (+ (get-internal-real-time) (* 5 internal-time-units-per-second))))
+    (invoke-maintenance-source
+     :autovacuum
+     (lambda () (perform-automatic-maintenance job retry-after stop-requested-p selection)))
     t))
 
 (defstruct maintenance-scheduler
@@ -1009,17 +1059,22 @@ and must recheck the captured incarnation under its own operation-specific gates
           (remove name *maintenance-job-sources* :key #'car :test #'eq)))
   (values))
 
-(defun invoke-maintenance-source (source function)
-  "Contain callback failures without masking fatal server errors."
+(defun invoke-maintenance-source (name function)
+  "Contain a failed turn without masking fatal server errors.
+A selector returns a database or NIL, so :FAILED always consumes the turn."
   (handler-case-nonfatal (funcall function)
                          (condition
-                          (format *error-output* "~&maintenance job ~a: ~a~%" (car source) condition)
-                          (values nil nil nil nil nil t))))
+                          ;; A phase's private backend may have already unwound.
+                          (when *wal-poisoned* (error condition))
+                          (format *error-output* "~&maintenance job ~a: ~a~%" name condition)
+                          :failed)))
 
 (defun dispatch-registered-maintenance-job (source stop-p)
-  (multiple-value-bind (database table node generation job failed-p)
+  "Revalidate a selected heap before giving the source a maintenance backend.
+The job must recheck the heap incarnation under its operation-specific gates."
+  (multiple-value-bind (database table node generation job)
       (invoke-maintenance-source
-       source
+       (car source)
        (lambda ()
          (multiple-value-bind (database table node generation job) (funcall (cdr source))
            (when database
@@ -1029,13 +1084,13 @@ and must recheck the captured incarnation under its own operation-specific gates
              (check-type job function)
              (check-type generation (integer 0)))
            (values database table node generation job))))
-    (or failed-p
+    (or (eq database :failed)
         (when (and database (not (funcall stop-p))
                    (maintenance-target-current-p database table node generation)
                    (not (funcall stop-p)))
           (call-with-maintenance-backend
            database (string-downcase (symbol-name (car source)))
-           (lambda () (invoke-maintenance-source source (lambda () (funcall job stop-p)))))
+           (lambda () (invoke-maintenance-source (car source) (lambda () (funcall job stop-p)))))
           t))))
 
 (defun next-mandatory-vacuum-job (next-xid oldest retry-after now attempted
@@ -1052,7 +1107,8 @@ At the round boundary let ordinary sources take one dispatch pass."
 
 (defun maintenance-dispatch-pass (retry-after stop-p survey last-source mandatory-attempted)
   (unless (funcall stop-p)
-    (let ((now (get-internal-real-time))
+    (let ((*maintenance-vacuum-retry-after* retry-after)
+          (now (get-internal-real-time))
           (next-xid (next-full-xid))
           (oldest *catalog-oldest-relfrozenxid*))
       (maphash (lambda (key deadline)
@@ -1062,7 +1118,7 @@ At the round boundary let ordinary sources take one dispatch pass."
              (next-mandatory-vacuum-job next-xid oldest retry-after now mandatory-attempted
                                         (installed-autovacuum-freeze-max-age)
                                         *catalog-earliest-table-freeze-deadline*)
-             retry-after stop-p)
+             retry-after stop-p :mandatory)
         (return-from maintenance-dispatch-pass last-source))
       (let* ((enabled-p (autovacuum-enabled-p))
              (registered (sb-thread:with-mutex (*maintenance-scheduler-lock*)

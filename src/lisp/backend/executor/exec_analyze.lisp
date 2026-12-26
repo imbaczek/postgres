@@ -3,36 +3,110 @@
 (in-package #:pg)
 
 (defun publish-analyze-statistics (table statistics pages visible frozen)
+  "Publish the completed sample only if TABLE still names the current relation.
+The catalog save precedes the activity reset, so a failed save leaves the change count intact."
   (with-write-catalog-locks
+    (check-analyze-interrupts)
     (ensure-current-table table)
-    (let* ((previous (pg-class-statistics table))
-           (previous-estimate (pg-class-vacuum-page-estimate table))
-           (node (pg-class-relfilenode table))
-           (estimate (and (eql (first previous-estimate) node) previous-estimate))
-           (observed-pages (max pages (or (fifth estimate) 0))))
-      (call-with-catalog-durability-rollback-under-lock
-       (lambda ()
-         (setf (pg-class-statistics table) previous
-               (pg-class-vacuum-page-estimate table) previous-estimate))
-       (lambda ()
-         (setf (pg-class-statistics table) statistics
-               (pg-class-vacuum-page-estimate table)
-               (when (plusp observed-pages)
-                 (list node (/ (- observed-pages frozen) observed-pages)
-                       frozen visible observed-pages)))
-         (save-catalog)))))
+    (save-maintenance-fields-under-lock table
+      (pg-class-statistics statistics)
+      (pg-class-vacuum-page-estimate
+       (when (plusp pages)
+         (list (pg-class-relfilenode table) (/ (- pages frozen) pages)
+               frozen visible pages)))))
   (values))
 
-(defun analyze-registered-relation (table relfilenode)
-  "Sample a relation whose reader registration protects its heap and columns."
-  (multiple-value-bind (statistics pages)
-      (analyze-table-statistics table relfilenode *current-snapshot*)
-    (multiple-value-bind (visible frozen) (visibilitymap-count relfilenode pages)
-      (publish-analyze-statistics table statistics pages visible frozen))))
+(defun analyze-locked-relation (table node &optional automatic-p)
+  "Sample under the heap maintenance gate, leaving activity intact on failure."
+  (let ((start (postgres-current-timestamp)))
+    (multiple-value-bind (statistics pages)
+        (analyze-table-statistics table node *current-snapshot*)
+      (multiple-value-bind (visible frozen) (visibilitymap-count node pages)
+        (when automatic-p (wal-test-pause :before-autoanalyze-publish))
+        (check-analyze-interrupts)
+        (publish-analyze-statistics table statistics pages visible frozen)
+        (report-analyze node automatic-p start)))))
+
+(defun call-with-analyze-lock (node function &key automatic-stop-p)
+  "Serialize samples under the heap maintenance gate. Only the automatic
+worker skips busy heaps and yields to a waiter after deadlock_timeout."
+  (if (transaction-held-relation-lock-p node *backend*)
+      (funcall function)
+      (with-relation-maintenance-locks
+          ((list node) :kind (if automatic-stop-p :autoanalyze :analyze)
+                       :skip-busy-p automatic-stop-p :token token)
+        (let ((*autoanalyze-stop-requested-p*
+                (when automatic-stop-p
+                  (lambda ()
+                    (or (funcall automatic-stop-p)
+                        (relation-gate-token-cancel-requested-p token))))))
+          (funcall function)))))
 
 (defun analyze-relation (table)
-  (with-registered-table (table relfilenode xid :read)
-    (analyze-registered-relation table relfilenode)))
+  (let ((node (pg-class-relfilenode table)))
+    (call-with-analyze-lock
+     node
+     (lambda ()
+       (with-registered-table (table registered-node xid :read)
+         (analyze-locked-relation table registered-node))))))
+
+(defun autoanalyze-target-ready-p (database table node generation prior-rows)
+  "Recheck the captured heap and its current activity after conditional admission."
+  (with-catalog-read-lock
+    (and (autovacuum-enabled-p)
+         (maintenance-target-current-under-lock-p database table node generation)
+         (sb-thread:with-mutex (*maintenance-counters-lock*)
+           (let ((entry (gethash node *maintenance-counters*)))
+             (and entry (autoanalyze-score table entry prior-rows)))))))
+
+(defun begin-maintenance-statement-snapshot (registration)
+  "Pin a maintenance scan before gate acquisition. Index validation need
+not wait for this snapshot because the scan reads the heap directly."
+  (let ((*concurrent-index-snapshot-safe-p* t))
+    (begin-statement-snapshot *backend* (backend-command-id *backend*) registration)))
+
+(defun run-autoanalyze-job (database table node generation stop-p prior-rows)
+  "Pin the statement horizon before taking the gate so wraparound can run first."
+  (wal-test-pause :before-autoanalyze-lock)
+  (when (funcall stop-p) (return-from run-autoanalyze-job :stopped))
+  (catch 'stop-autoanalyze
+    (with-statement-snapshot (snapshot #'begin-maintenance-statement-snapshot)
+      (call-with-analyze-lock
+       node
+       (lambda ()
+         (when (autoanalyze-target-ready-p database table node generation prior-rows)
+           (check-analyze-interrupts)
+           (analyze-locked-relation table node t)))
+       :automatic-stop-p stop-p))))
+
+(defun next-autoanalyze-job ()
+  "Select one eligible user heap. Prefer the least recently attempted group,
+then its highest score. Delay retries even when admission or sampling fails."
+  (when (autovacuum-enabled-p)
+    (let* ((now (get-internal-real-time))
+           (earliest now) (best 0) database table candidate)
+      (with-catalog-read-lock
+        (sb-thread:with-mutex (*maintenance-counters-lock*)
+          (loop for db being the hash-values of (catalog-databases *catalog*)
+                do (loop for relation being the hash-values of (database-tables db)
+                         for node = (pg-class-relfilenode relation)
+                         for entry = (and node (gethash node *maintenance-counters*))
+                         for retry = (and entry (maintenance-counters-analyze-retry-at entry))
+                         for score = (and retry (<= retry earliest) (autoanalyze-score relation entry))
+                         when (and score (or (< retry earliest) (> score best)))
+                           do (setf database db table relation candidate entry
+                                    earliest retry best score)))
+          (when candidate
+            (setf (maintenance-counters-analyze-retry-at candidate)
+                  (+ now +maintenance-retry-delay+))
+            (let* ((node (pg-class-relfilenode table))
+                   (key (autovacuum-job-key database table node :heap))
+                   (job (list database table node key)))
+              (values database table node (fourth key)
+                      (lambda (stop-p)
+                        (perform-automatic-maintenance job *maintenance-vacuum-retry-after* stop-p :autoanalyze))))))))))
+
+(register-maintenance-job-source :autoanalyze #'next-autoanalyze-job)
 
 (defun resolve-maintenance-tables (ast)
   "Validate every named target before publishing any maintenance changes."

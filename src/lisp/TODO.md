@@ -30,6 +30,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Autovacuum workloads and results](TODO-autovacuum.md)
 
+## P15 — Automatic ANALYZE
+
+[Automatic statistics refresh and qualification](TODO-analyze.md)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

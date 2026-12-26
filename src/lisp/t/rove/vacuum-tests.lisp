@@ -72,10 +72,10 @@
 (rove:deftest maintenance-source-propagates-latched-wal-failure
     (let* ((*backend* (make-backend))
            (*error-output* (make-broadcast-stream))
-           (source (list :test))
+           (source :test)
            (failure (make-condition 'simple-error :format-control "injected maintenance error")))
       (flet ((callback () (error failure)))
-        (rove:ok (sixth (multiple-value-list (invoke-maintenance-source source #'callback))))
+        (rove:ok (eq :failed (invoke-maintenance-source source #'callback)))
         (note-backend-wal-failure failure)
         (rove:ok (eq failure (handler-case (invoke-maintenance-source source #'callback)
                                (error (condition) condition)))))))
@@ -126,7 +126,7 @@
                    (symbol-function 'vacuum-heap-with-counter-feedback)
                    (lambda (&rest arguments)
                      (declare (ignore arguments))
-                     (values 0 2 2 2)))
+                     (values 0 2 2 2 2 37 0)))
              (dolist (durable-p '(nil t))
                (setf (symbol-function 'save-catalog)
                      (lambda ()
@@ -139,7 +139,7 @@
                               (error (condition) condition))))
                (rove:ok (= (pg-class-relfrozenxid table) (if durable-p 150 100)))
                (rove:ok (equal (pg-class-vacuum-page-estimate table)
-                               (if durable-p '(6201 0 2 2 2) old-estimate)))))
+                               (if durable-p '(6201 0 2 2 2 37) old-estimate)))))
         (mapc (lambda (name function) (setf (symbol-function name) function)) names saved))))
 
 (rove:deftest created-heap-counters-start-with-a-complete-survey
@@ -194,7 +194,7 @@
                                       (< delete-xid accounting-xmin))
                                  1
                                  0)
-                             0 1 0 0))
+                             0 1 0 0 1 0 0))
                    (symbol-function 'save-catalog) (constantly nil))
              (vacuum-catalog-relation table nil nil :forced-oldest-xmin 200)
              (rove:ok (= (maintenance-counters-dead entry) 1)
@@ -357,13 +357,15 @@
                      (declare (ignore node oldest cutoff accounting fsm ignored))
                      (push block scanned)
                      (values nil nil 0 0 status 0 nil 0)))
-             (loop for (horizon count-live-p expected)
+             (loop for (horizon count-live-p expected prior-density-p)
                      in '((150 nil (1)) (151 nil (1)) (149 nil (0 1))
-                          (nil nil (0 1)) (150 t (0 1)))
+                          (nil nil (0 1)) (150 t (0 1))
+                          (150 t (1) t) (149 t (0 1) t))
                    do (setf scanned nil skipped nil)
                       (multiple-value-bind (retained reclaimed pages frozen visible)
                           (heap-vacuum-relation-locked
                            6203 nil 200 150 :relfrozenxid horizon :count-live-p count-live-p
+                           :prior-density-p prior-density-p
                            :survey-range-function
                            (lambda (start end status source)
                              (when (zerop start)
@@ -1171,7 +1173,8 @@
                         (10 5 3 4 nil 14)
                         (10 5 4 2 ,previous 30)))
         (destructuring-bind (pages scanned scanned-new live prior expected) sample
-          (rove:ok (eql expected (estimate-toast-live-tuples pages scanned scanned-new live prior)))))))
+          (rove:ok (eql expected (vacuum-estimate-reltuples
+                                  pages scanned scanned-new live (sixth prior) (fifth prior))))))))
 
 (rove:deftest vacuum-block-keyed-dead-tids-match-flat-membership
     (let* ((tids '((3 . 1) (3 . 14) (7 . 4) (3 . 14) (3 . 10) (3 . 11)

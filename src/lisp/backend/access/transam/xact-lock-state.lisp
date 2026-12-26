@@ -102,7 +102,9 @@ These reserve capacity only; they do not grant conflict permissions.")
   "A gate scope with an owner independent of the build group metadata.
 OWNER may be an XID or backend; a token without an owner identifies itself."
   (owner nil :read-only t)
-  (kind nil :read-only t))
+  (kind nil :read-only t)
+  ;; A timed-out waiter can ask this particular automatic sample to yield.
+  cancel-requested-p)
 
 (defvar *active-xid-backends* (make-hash-table :test #'eql)
   "Backend owners of active real XIDs, protected by *XID-LOCK*.")
@@ -310,8 +312,16 @@ skipping the broadcast without missing a transition."
                (setf (gethash *backend* *relation-wait-dependencies*) blockers)
                (let* ((now (get-internal-real-time))
                       (check-at (relation-acquisition-deadlock-check-at now)))
-                 (when (and (>= now check-at) (relation-wait-cycle-p *backend*))
-                   (ereport "40P01" "deadlock detected"))
+                 (when (>= now check-at)
+                   (when (relation-wait-cycle-p *backend*)
+                     (ereport "40P01" "deadlock detected"))
+                   ;; Like ProcSleep, ask ordinary automatic maintenance to
+                   ;; yield after deadlock_timeout. Never interrupt a catalog
+                   ;; publication, or cancel a later job on the same thread.
+                   (dolist (blocker blockers)
+                     (when (and (relation-gate-token-p blocker)
+                                (eq :autoanalyze (relation-gate-token-kind blocker)))
+                       (setf (relation-gate-token-cancel-requested-p blocker) t))))
                  (with-backend-wait-state (*backend* backend-activity-wait-event
                                                      (if (backend-waiting-xid *backend*)
                                                          :transactionid :relation))
@@ -326,7 +336,10 @@ skipping the broadcast without missing a transition."
   "Return a gate that must retire before new DML blockers can be published."
   (or (gethash relfilenode *relation-builders*)
       (let ((maintenance (gethash relfilenode *relation-maintainers*)))
-        (when (and maintenance (eq :concurrent-index (relation-gate-token-kind maintenance)))
+        ;; A gate owner may still register readers. Do not let a
+        ;; waiting builder block that registration.
+        (when (and maintenance (member (relation-gate-token-kind maintenance)
+                                       '(:concurrent-index :analyze :autoanalyze)))
           maintenance))))
 
 (defun relation-maintenance-admission-blocker (relfilenode)

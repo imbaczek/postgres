@@ -272,20 +272,24 @@ def validation_reads_late_predicate_columns(server, builder, witness):
         assert_index_key_entries(server, "late_idx", key, count)
 
 
-def queued_vacuum_does_not_block_validation(server, builder, vacuum, witness):
+def queued_maintenance_does_not_block_validation(server, builder, maintenance, witness, command):
     ready = "after-concurrent-index-ready"
-    witness.query("CREATE TABLE vacuum_rows(id int)")
-    witness.query("INSERT INTO vacuum_rows VALUES (1)")
+    table = command.lower() + "_rows"
+    index = command.lower() + "_idx"
+    witness.query(f"CREATE TABLE {table}(id int)")
+    witness.query(f"INSERT INTO {table} VALUES (1)")
     arm_phase(server, ready)
-    builder.send(b"Q", b"CREATE INDEX CONCURRENTLY vacuum_idx ON vacuum_rows(id)\0")
-    wait_for_file(phase_file(server, ready, "paused"), server.process)
-    vacuum.send(b"Q", b"VACUUM vacuum_rows\0")
-    wait_for_dependencies(server, vacuum)
-    witness.query("INSERT INTO vacuum_rows VALUES (2)")
-    phase_file(server, ready, "resume").touch()
+    try:
+        builder.send(b"Q", f"CREATE INDEX CONCURRENTLY {index} ON {table}(id)\0".encode())
+        wait_for_file(phase_file(server, ready, "paused"), server.process)
+        maintenance.send(b"Q", f"{command} {table}\0".encode())
+        wait_for_dependencies(server, maintenance)
+        witness.query(f"INSERT INTO {table} VALUES (2)")
+    finally:
+        release_phase(server, ready)
     finish_utility(builder, b"CREATE INDEX")
-    finish_utility(vacuum, b"VACUUM")
-    assert_index_key_entries(server, "vacuum_idx", 2, 1)
+    finish_utility(maintenance, command.encode())
+    assert_index_key_entries(server, index, 2, 1)
 
 
 def queued_read_committed_truncate_does_not_block_validation(server, builder, truncater, witness):
@@ -1109,7 +1113,8 @@ def run():
         validation_reads_late_predicate_columns(server, connections[0], connections[2])
         expression_build_fetches_only_demanded_toast(server, connections[0], connections[2])
         partial_build_preserves_plain_key_compression(server, connections[2])
-        queued_vacuum_does_not_block_validation(server, *connections[:3])
+        for command in ("VACUUM", "ANALYZE"):
+            queued_maintenance_does_not_block_validation(server, *connections[:3], command)
         queued_read_committed_truncate_does_not_block_validation(server, *connections[:3])
         admitted_upsert_survives_invalidation(server, *connections)
         print("concurrent index DDL: PASS")

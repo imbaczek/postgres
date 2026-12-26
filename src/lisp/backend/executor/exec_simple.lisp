@@ -141,12 +141,15 @@ Recheck identities after waiting and under catalog locks before changing storage
               (transaction-replace-relation node))
             (accept-relation-catalog-changes)
             (dolist (table targets)
-              (note-maintenance-storage-reset (pg-class-relfilenode table))
+              (note-maintenance-storage-reset (pg-class-relfilenode table) :truncate-p t)
               (dolist (index (table-indexes table))
                 (btree-init (pg-index-relfilenode index)))
-              (let ((toast (pg-class-toast table)))
+              (let* ((toast (pg-class-toast table))
+                     (node (and toast (pg-toast-relfilenode toast))))
                 (when toast
-                  (note-maintenance-storage-reset (pg-toast-relfilenode toast))
+                  ;; C reports TRUNCATE only for the parent. TOAST gets new
+                  ;; storage but retains changes from earlier in this transaction.
+                  (note-maintenance-storage-reset node :rewrite-from node)
                   (btree-init (pg-toast-index-relfilenode toast))))
               (push (copy-seq (pg-class-name table)) names)
               (push (pg-class-oid table) oids)

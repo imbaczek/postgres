@@ -3,37 +3,24 @@
 (in-package #:pg)
 
 (defun analyze-relation-after-vacuum (oid)
-  "Register the current descriptor for OID and skip a relation that disappeared."
-  (let ((previous-reader (backend-virtual-reader-xid *backend*)))
-    (unwind-protect
-         (loop for table = (with-write-lock (find-table-by-oid oid))
-               for first-p = t then nil
-               while table
-               for node = (pg-class-relfilenode table)
-               do (when first-p (wal-test-pause :after-vacuum-analyze-lookup))
-                  (block retry-analyze
-                    (with-registered-relation-access (nodes reader :read)
-                        (list node)
-                        (unless (eq table (find-table-by-oid oid))
-                          (return-from retry-analyze))
-                      (let ((*current-snapshot* (refresh-statement-snapshot)))
-                        (return-from analyze-relation-after-vacuum
-                          (analyze-registered-relation table node))))))
-      ;; VACUUM bypasses the ordinary autocommit transaction end.
-      (let ((reader (backend-virtual-reader-xid *backend*)))
-        (when (and reader (not previous-reader))
-          (release-xid reader *backend*))))))
+  "Refresh the descriptor after a rewrite and skip a relation that disappeared."
+  (loop for table = (with-write-lock (find-table-by-oid oid))
+        for first-p = t then nil
+        while table
+        for node = (pg-class-relfilenode table)
+        do (when first-p (wal-test-pause :after-vacuum-analyze-lookup))
+           (call-with-analyze-lock
+            node
+            (lambda ()
+              (when (with-write-lock (eq table (find-table-by-oid oid)))
+                (let ((*current-snapshot* (refresh-statement-snapshot)))
+                  (return-from analyze-relation-after-vacuum
+                    (analyze-locked-relation table node))))))))
 
 (defun vacuum-statement-relation (stream original ast)
   ;; VACUUM participates in wraparound admission and keeps CLOG stable.
   (prepare-xid-wraparound-for-statement *backend*)
-  (with-statement-snapshot
-      (snapshot
-       (lambda (registration)
-         (let ((*concurrent-index-snapshot-safe-p* t))
-           (begin-statement-snapshot *backend*
-                                     (backend-command-id *backend*)
-                                     registration))))
+  (with-statement-snapshot (snapshot #'begin-maintenance-statement-snapshot)
     (let ((table (current-maintenance-table original)))
       (unless table
         (warn-vanished-maintenance-table stream original "vacuum")

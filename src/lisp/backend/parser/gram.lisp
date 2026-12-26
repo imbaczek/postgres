@@ -2321,11 +2321,6 @@ A cast or subscript can bind more tightly than a leading sign."
         (t (push constraint result))))
     (nreverse result)))
 
-(defparameter +autovacuum-table-option-keys+
-  '(:autovacuum_enabled :autovacuum_freeze_max_age :autovacuum_vacuum_threshold
-    :autovacuum_vacuum_max_threshold :autovacuum_vacuum_insert_threshold
-    :autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor))
-
 (defun autovacuum-table-option-key (name)
   (or (find name +autovacuum-table-option-keys+
             :key (lambda (key) (string-downcase (symbol-name key))) :test #'string=)
@@ -2357,49 +2352,53 @@ A cast or subscript can bind more tightly than a leading sign."
                      (parse-autovacuum-numeric-option-text p name))))
        (handler-case (sql-cast-boolean-input text :trim-whitespace nil)
          (pg-error () (ereport "22023" "invalid Boolean value for table parameter ~s" name)))))
-    ((:autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor)
+    ((:autovacuum_analyze_scale_factor :autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor)
      (let* ((text (parse-autovacuum-numeric-option-text p name))
             (value (handler-case (sql-float-input text :float8)
                      (pg-error ()
                        (ereport "22023" "invalid scale factor for table parameter ~s" name)))))
-       (unless (and (not (sb-ext:float-nan-p value)) (<= 0 value 100))
+       (unless (valid-autovacuum-option-value-p key value)
          (ereport "22023" "table parameter ~s must be between 0 and 100" name))
        value))
-    (:autovacuum_freeze_max_age
-     (let ((value (parse-autovacuum-integer-option p name)))
-       (unless (<= 100000 value 2000000000)
-         (ereport "22023" "table parameter ~s is out of range" name))
-       value))
     (otherwise
-     (let ((value (parse-autovacuum-integer-option p name))
-           (minimum (if (eq key :autovacuum_vacuum_threshold) 0 -1)))
-       (unless (<= minimum value 2147483647)
+     (let ((value (parse-autovacuum-integer-option p name)))
+       (unless (valid-autovacuum-option-value-p key value)
          (ereport "22023" "table parameter ~s is out of range" name))
        value))))
 
-(defun parse-autovacuum-table-options (p &optional reset-p)
-  "Read validated autovacuum options or the keys to reset."
+(defun parse-autovacuum-table-options (p &key alter-p reset-p)
+  "Return typed options or RESET keys. For ALTER SET also return a heap-only
+option addressed to TOAST. ATExecSetRelOptions validates it only when the
+table actually has TOAST storage. Never put it in the stored options."
   (with-parens (p)
-    (let ((options nil) (keys nil))
+    (let ((options nil) (keys nil) (invalid-toast nil))
       (loop
         (let* ((first-name (pident p))
                (namespace (when (match-punct p #\.) first-name))
                (name (if namespace (pident p) first-name))
                (value-key (autovacuum-table-option-key name))
                (key (cond ((null namespace) value-key)
-                          ((string= namespace "toast")
-                           (cdr (assoc value-key +toast-autovacuum-option-keys+)))
+                          ((string= namespace "toast") (cdr (assoc value-key +toast-autovacuum-option-keys+)))
                           (t (ereport "22023" "unrecognized table parameter ~a.~a" namespace name)))))
-          (when (and (not reset-p) (member key keys))
-            (ereport "22023" "table parameter ~s specified more than once" name))
-          (pushnew key keys)
-          (unless reset-p
-            (setf (getf options key)
-                  (cond ((match-op p "=") (parse-autovacuum-table-option-value p name value-key))
-                        ((eq value-key :autovacuum_enabled) t)
-                        (t (ereport "22023" "missing value for table parameter ~s" name))))))
+          (cond
+            ((null key)
+             (unless alter-p (ereport "22023" "unrecognized table parameter toast.~a" name))
+             (unless reset-p
+               (setf invalid-toast (or invalid-toast name))
+               (when (match-op p "=")
+                 (if (eq (pkind p) :ident) (pnext p)
+                     (parse-autovacuum-numeric-option-text p name)))))
+            (reset-p (pushnew key keys))
+            (t
+             (when (member key keys)
+               (ereport "22023" "table parameter ~s specified more than once" name))
+             (push key keys)
+             (setf (getf options key)
+                   (cond ((match-op p "=") (parse-autovacuum-table-option-value p name value-key))
+                         ((eq value-key :autovacuum_enabled) t)
+                         (t (ereport "22023" "missing value for table parameter ~s" name)))))))
         (unless (match-punct p #\,)
-          (return (if reset-p keys options)))))))
+          (return (values (if reset-p keys options) invalid-toast)))))))
 
 (defun merge-not-null-constraint-name (prior name)
   (when (and prior name (not (equal prior name)))
@@ -3015,9 +3014,12 @@ Qualified names use catalog cast syntax, with admission checked against the heap
 (defun parse-alter-table-action (p)
   (cond
     ((match-kw p "set")
-     (list :action :set-autovacuum-options :autovacuum-options (parse-autovacuum-table-options p)))
+     (multiple-value-bind (options invalid-toast) (parse-autovacuum-table-options p :alter-p t)
+       (list* :action :set-autovacuum-options :autovacuum-options options
+              (when invalid-toast (list :invalid-toast-option invalid-toast)))))
     ((match-kw p "reset")
-     (list :action :reset-autovacuum-options :autovacuum-options (parse-autovacuum-table-options p t)))
+     (list :action :reset-autovacuum-options
+           :autovacuum-options (parse-autovacuum-table-options p :alter-p t :reset-p t)))
     ((match-kw p "alter")
      (match-kw p "column")
      (let ((column (pident p)))

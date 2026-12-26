@@ -217,7 +217,9 @@ def verify_ordinary_vacuum(fixture):
     try:
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
-            connection.query("CREATE TABLE ordinary_probe (id integer PRIMARY KEY)")
+            # Keep reltuples unknown through the 50/51 dead-tuple boundary.
+            connection.query("CREATE TABLE ordinary_probe (id integer PRIMARY KEY) WITH "
+                             "(autovacuum_analyze_threshold = 101)")
             values = ", ".join(f"({identifier})" for identifier in range(1, 51))
             connection.query("INSERT INTO ordinary_probe VALUES " + values)
             connection.query("UPDATE ordinary_probe SET id = id")
@@ -592,12 +594,11 @@ def verify_analyze_revalidates_relation(fixture, server, connection, *, replace,
 
 def verify_scale_factor_rounding(connection, server=None):
     table = "vacuum_round_probe"
-    # Keep C autoanalyze from lowering reltuples while the dead count is at equality.
-    analyze_option = ", autovacuum_analyze_threshold = 10000" if server is None else ""
+    # Keep both engines' row estimates stable while the dead count is at equality.
     connection.query(f"CREATE TABLE {table} (id integer) WITH (autovacuum_enabled = false, "
                      "autovacuum_vacuum_threshold = 0, autovacuum_vacuum_max_threshold = -1, "
-                     "autovacuum_vacuum_scale_factor = 0.7, autovacuum_vacuum_insert_threshold = -1"
-                     f"{analyze_option})")
+                     "autovacuum_vacuum_scale_factor = 0.7, autovacuum_vacuum_insert_threshold = -1, "
+                     "autovacuum_analyze_threshold = 10000)")
     try:
         connection.query(f"INSERT INTO {table} VALUES " + ",".join(f"({row})" for row in range(1, 91)))
         connection.query(f"ANALYZE {table}")
@@ -1385,7 +1386,8 @@ def verify_promotion_dispatch(fixture):
         with contextlib.closing(fixture["Connection"](source.port)) as connection:
             connection.query("CREATE TABLE promotion_probe (id integer PRIMARY KEY, "
                              "CONSTRAINT promotion_positive CHECK (id > 0)) WITH "
-                             "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)")
+                             "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1, "
+                             "autovacuum_analyze_threshold = 0)")
             connection.query("INSERT INTO promotion_probe VALUES (1), (2)")
             connection.query("DELETE FROM promotion_probe WHERE id = 1")
             check_catalog = "SELECT oid FROM pg_constraint WHERE conname = 'promotion_positive'"
@@ -1413,6 +1415,9 @@ def verify_promotion_dispatch(fixture):
                 "(sb-thread:with-mutex (pg::*maintenance-counters-lock*) "
                 "(zerop (hash-table-count pg::*maintenance-counters*)))"
             ).splitlines()
+            activity = ("SELECT n_mod_since_analyze, autoanalyze_count FROM pg_stat_user_tables "
+                        "WHERE relname='promotion_probe'")
+            assert connection.query(activity) == [["0", "0"]]
             assert connection.query("SELECT pg_promote(true, 10)") == [["t"]]
             assert connection.query("SELECT pg_is_in_recovery()") == [["f"]]
             assert connection.query(check_catalog) == checks
@@ -1429,6 +1434,13 @@ def verify_promotion_dispatch(fixture):
                 "(eq (symbol-value 'pg::*promotion-probe-scheduler*) (pg::start-maintenance-scheduler)))"
             ).splitlines()
             assert connection.query("SELECT id FROM promotion_probe ORDER BY id") == [["2"], ["3"]]
+            connection.query("INSERT INTO promotion_probe VALUES (4)")
+            deadline = time.monotonic() + 10
+            while connection.query(activity) != [["0", "1"]]:
+                assert time.monotonic() < deadline, "automatic analysis did not start after promotion"
+                time.sleep(0.1)
+            assert connection.query("SELECT reltuples::int FROM pg_class "
+                                    "WHERE relname='promotion_probe'") == [["3"]]
     finally:
         target.stop()
         source.stop()
@@ -1729,8 +1741,11 @@ def verify_startup_dead_tuple_survey(fixture):
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
             verify_visibilitymap_range(server, connection)
+            # A single recovered dead tuple must qualify even after the
+            # initial vacuum has published the full 16,000-row estimate.
             connection.query("CREATE TABLE startup_probe (id integer PRIMARY KEY, payload varchar(127)) WITH "
-                             "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)")
+                             "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, "
+                             "autovacuum_vacuum_insert_threshold = -1)")
             payload = "a" * 127
             for start in range(1, 16001, 500):
                 values = ",".join(f"({number}, '{payload}')" for number in range(start, start + 500))
@@ -1746,6 +1761,7 @@ def verify_startup_dead_tuple_survey(fixture):
                 f'(pg::vacuum-database-table (pg::get-database "postgres") {table} '
                 f' (pg::pg-class-relfilenode {table}) :forced-horizon (pg::next-full-xid))'
             )
+            assert connection.query("SELECT reltuples::int FROM pg_class WHERE relname='startup_probe'") == [["16000"]]
             assert "T" in server.control(
                 f'(logtest pg::+vm-all-frozen-bit+ '
                 f' (pg::visibilitymap-status (pg::pg-class-relfilenode {table}) 0))'
@@ -2802,6 +2818,9 @@ def verify_transaction_counters(server, connection, table):
     connection.query("INSERT INTO scheduler_probe VALUES (2) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id")
     connection.query("COMMIT")
     assert read_change_counters(server, table) == (3, 5, 2)
+    # The two original rows, one delete, one COPY row and the conflict update.
+    assert connection.query("SELECT n_mod_since_analyze FROM pg_stat_user_tables "
+                            "WHERE relname='scheduler_probe'") == [["5"]]
 
 
 def verify_partial_statement_counters(server, connection):
@@ -2865,6 +2884,11 @@ def verify_partial_statement_counters(server, connection):
     assert connection.observe("INSERT INTO scheduler_partial_batch VALUES " + rows) == ("error", "23502")
     assert read_dead_counter(server, table_form("scheduler_partial_batch")) == 64
     assert connection.query("SELECT count(*) FROM scheduler_partial_batch") == [['0']]
+    # Failed writes create dead versions but never count towards ANALYZE.
+    assert connection.query("SELECT relname, n_mod_since_analyze FROM pg_stat_user_tables "
+                            "WHERE relname IN ('scheduler_partial', 'scheduler_partial_batch', "
+                            "'scheduler_partial_new') ORDER BY relname") == [
+        ["scheduler_partial", "2"], ["scheduler_partial_batch", "0"], ["scheduler_partial_new", "1"]]
 
 
 def verify_partial_toast_statement_counters(server, connection):

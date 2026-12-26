@@ -436,6 +436,24 @@ longer contain transaction-status references."
           (funcall rollback))
         (error condition)))))
 
+(defmacro save-maintenance-fields-under-lock (descriptor &body updates)
+  "Replace (ACCESSOR VALUE) pairs under the catalog write locks. Maintenance
+only swaps whole fields on one descriptor, so a catalog-wide snapshot would
+copy unrelated tables. Use the same fields for publication and rollback."
+  (let ((object (gensym "DESCRIPTOR-"))
+        (saved (loop repeat (length updates) collect (gensym "OLD-"))))
+    `(let* ((,object ,descriptor)
+            ,@(loop for (accessor) in updates for old in saved
+                    collect `(,old (,accessor ,object))))
+       (call-with-catalog-durability-rollback-under-lock
+        (lambda ()
+          (setf ,@(loop for (accessor) in updates for old in saved
+                        append `((,accessor ,object) ,old))))
+        (lambda ()
+          (setf ,@(loop for (accessor value) in updates
+                        append `((,accessor ,object) ,value)))
+          (save-catalog))))))
+
 (defun call-with-catalog-mutation-rollback-under-lock (database function)
   ;; tablecmds.c rolls catalog changes back with the surrounding transaction.
   ;; This project has no catalog transaction manager, so snapshot the supported

@@ -392,7 +392,9 @@ including during smart shutdown. The signal worker remains available for immedia
         (progn
           (call-with-live-operation #'postmaster-retire-abandoned-backends)
           (physical-recovery-prepare-shutdown))
-        (prepare-primary-shutdown))
+        (progn
+          (prepare-primary-shutdown)
+          (save-analyze-statistics)))
     (stop-wal-archiver)
     (sb-thread:with-mutex (*shutdown-lock*)
       (setf *shutdown-finished* t)))

@@ -1074,6 +1074,43 @@ not a complete PostgreSQL type catalog.
 Meta-commands that need `pg_catalog` and regular-expression operators (`\d`,
 `\dt`, `\l`) return an error from the server; `psql` prints it and continues.
 
+### Automatic ANALYZE
+
+The primary's maintenance worker runs automatic VACUUM and ANALYZE. It
+prioritizes mandatory freeze work. With `autovacuum` enabled, a table
+qualifies for ANALYZE when its committed inserts, updates and deletes
+since the last analysis exceed `autovacuum_analyze_threshold` plus
+`autovacuum_analyze_scale_factor` times the last `pg_class.reltuples`
+estimate. The defaults are 50 and 0.1. An unknown estimate counts as
+zero, so a new table qualifies on its 51st change. Both settings support
+configuration reload and per-table overrides. When a table qualifies for
+both operations, the worker decides both using the same estimate, runs
+VACUUM first and then takes a fresh snapshot for ANALYZE.
+
+```sql
+ALTER TABLE events SET (autovacuum_analyze_threshold = 20,
+                        autovacuum_analyze_scale_factor = 0.05);
+SELECT n_mod_since_analyze, last_autoanalyze, autoanalyze_count
+FROM pg_stat_user_tables WHERE relname = 'events';
+ANALYZE events;
+ALTER TABLE events RESET (autovacuum_analyze_threshold,
+                          autovacuum_analyze_scale_factor);
+```
+
+The supported columns of `pg_stat_user_tables` and `pg_stat_all_tables`
+are `relid`, `schemaname`, `relname`, `n_mod_since_analyze`, `last_analyze`,
+`last_autoanalyze`, `analyze_count`, `autoanalyze_count`, `total_analyze_time`
+and `total_autoanalyze_time`. The two totals are cumulative milliseconds.
+The all-tables view also includes TOAST heaps. The worker samples the
+owning user heap only.
+
+A successful ANALYZE clears changes reported through completion, including
+commits made during the sample. Plain VACUUM updates the row estimate
+without clearing this counter. The primary restores activity on a clean
+restart and starts fresh after a crash. Published planner statistics
+survive recovery. See [automatic ANALYZE](TODO-analyze.md) for the worker
+and test coverage.
+
 ## Logical replication
 
 `./pg-lisp-subscribe` defaults to extension mode between two `pg-lisp` servers. It creates a
@@ -2099,19 +2136,18 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   transient reservoir of at most 300 physical tuples. It skips individual values
   over 1024 bytes for equality statistics, keeps narrow columns from the same
   rows, and limits retained decoded most-common values across columns to about
-  4 MiB. It persists row count,
-  NULL fraction, distinct-count estimate, and up to ten most-common values per
-  column; raw sample rows are not stored. These estimates feed a small cost
+  4 MiB. It persists row count, NULL fraction, distinct-count estimate,
+  up to ten most-common values per column and, for supported types, histogram
+  bounds and correlation. It discards the raw sample. These estimates feed a small cost
   model for SeqScan, single-column equality IndexScan, parameterized INNER/LEFT
   nested-loop inputs, and greedy
-  INNER/CROSS join order. Statistics are explicit and can become stale between
-  ANALYZE commands. Index scans stream duplicate-key TIDs, enforce MVCC
+  INNER/CROSS join order. Statistics can become stale between manual and
+  automatic refreshes. Index scans stream duplicate-key TIDs, enforce MVCC
   visibility, and recheck the full predicate. Composite equality and range
   paths use plain B-tree keys. Bitmap and index-only scans are deferred.
-- VACUUM is manual only; autovacuum and index-only scans are not implemented.
-  Manual VACUUM removes dead index TIDs before making safe dead heap slots
-  reusable, freezes eligible tuples, and updates the visibility map and volatile
-  free-space map. Its first FSM rebuild after restart scans the existing heap
+- Manual and automatic VACUUM remove dead index TIDs before making safe dead heap slots
+  reusable, freeze eligible tuples, and update the visibility map and volatile
+  free-space map. The first FSM rebuild after restart scans the existing heap
   once.
 - Byte-wise comparison only, i.e. C-like collation for ASCII. Text index keys
   preserve byte-wise lexical order; range scans and ordered index iteration are

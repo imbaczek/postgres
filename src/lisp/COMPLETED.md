@@ -27,6 +27,10 @@
 - **P11, views.** Added persistent read-only views with definition-time
   bindings, transactional replacement and drop, planner and portal integration,
   introspection and physical replay.
+- **P15, automatic ANALYZE.** The primary maintenance worker refreshes
+  planner statistics after committed changes cross the table's threshold.
+  [Qualification and limits](TODO-analyze.md#qualification) cover paired
+  tests, automatic refresh under load and memory growth.
 - **Storage, replication and HA.** Completed the recorded WAL publication,
   acknowledgment and shutdown work, retained-root ownership checks, and
   reseed preparation and handoff milestones. See the [HA roadmap](PHYSICAL-HA.md)
@@ -1346,8 +1350,8 @@ varchar holdout, Lisp estimated 280 rows and C estimated 1,456, against
 independence assumption misses the actual overlap.
 
 Both range holdouts moved from sequential scans to index scans. The
-numeric holdout kept its hash join. Automatic refresh scheduling
-belongs to P15.
+numeric holdout kept its hash join. [P15](TODO-analyze.md) adds automatic
+refresh scheduling to this statistics path.
 
 ## P07 — Transactional catalog foundation for P04
 
@@ -1608,6 +1612,17 @@ plan invalidation. View definitions require stable attribute identities.
   SQL after a second rename preserves those labels and bindings.
   Typed temporal arrays retain their bounds, NULL elements and
   definition-time values across session time zones.
+
+## P15 — Automatic ANALYZE
+
+The [P14 worker](TODO-autovacuum.md#L2751) now runs ANALYZE after committed
+inserts, updates and deletes cross a configurable threshold. It decides
+VACUUM and ANALYZE together, then takes a fresh snapshot for the sample.
+The [paired regression](t/autoanalyze.py) checks this scheduling rule,
+transaction outcomes and planner estimates against PostgreSQL. It also
+checks that a crash after the catalog WAL flush recovers the new estimates
+and clears volatile counters. See the [P15 record](TODO-analyze.md) for
+the SQL interface, remaining limits and performance measurements.
 
 ## Other completed development tasks
 

@@ -362,7 +362,8 @@
       :pathname "replication"
       :depends-on ("physical-follow-runtime")
       :serial t
-      :components ((:file "../utils/control-data")
+      :components ((:file "../utils/activity/pgstat_relation")
+                   (:file "../utils/control-data")
                    (:file "logical-slot-startup-types")
                    (:file "logical-slot-startup-source")
                    (:file "logical-slot-imported-startup-principal")

@@ -786,6 +786,13 @@ setting on every use so SET LOCAL and rollback take effect immediately."
 (defconstant +sql-default-tablespace-oid+ 1663)
 (defconstant +sql-global-tablespace-oid+ 1664)
 
+(defparameter +sql-table-analyze-fields+
+  '(("relid" :oid t 1) ("schemaname" :name t 2) ("relname" :name t 3)
+    ("n_mod_since_analyze" :int8 t 17)
+    ("last_analyze" :timestamptz nil 21) ("last_autoanalyze" :timestamptz nil 22)
+    ("analyze_count" :int8 t 25) ("autoanalyze_count" :int8 t 26)
+    ("total_analyze_time" :float8 t 29) ("total_autoanalyze_time" :float8 t 30)))
+
 (defparameter +sql-system-relations+
   ;; Catalog OIDs and original attribute numbers follow the pinned C tree.
   ;; The sequence view OID is from that tree's unmodified initdb catalog.
@@ -810,6 +817,10 @@ setting on every use so SET LOCAL and rollback take effect immediately."
     15994 "pg_lisp_runtime_stats" #\v 'sql-lisp-runtime-stats-rows
     '(("gc_cpu_time_ms" :float8 t 1) ("allocated_bytes" :int8 t 2)
       ("dynamic_heap_bytes" :int8 t 3) ("build_revision" :text nil 4)))
+   (make-sql-system-relation-descriptor 12155 "pg_stat_all_tables" #\v
+                                        'sql-all-table-analyze-rows +sql-table-analyze-fields+)
+   (make-sql-system-relation-descriptor 12174 "pg_stat_user_tables" #\v
+                                        'sql-user-table-analyze-rows +sql-table-analyze-fields+)
    (make-sql-system-relation-descriptor 12109 "pg_settings" #\v
                                         'startup-settings-rows +sql-settings-fields+)
    (make-sql-system-relation-descriptor 3381 "pg_statistic_ext" #\r 'sql-empty-feature-catalog-rows
@@ -2473,6 +2484,43 @@ handler result type, method description, and handler description.")
                           (pg-sequence-max-value sequence) (pg-sequence-min-value sequence)
                           1 nil))))
 
+(defun sql-table-analyze-rows (include-toast-p)
+  "Snapshot analysis counters for visible heaps in the current database."
+  (with-catalog-read-lock
+    (sb-thread:with-mutex (*maintenance-counters-lock*)
+      (let ((rows nil))
+        (flet ((emit (oid schema name node)
+                 (let* ((entry (gethash node *maintenance-counters*))
+                        (stats (if entry (maintenance-counters-analyze entry)
+                                   (staged-analyze-counters node))))
+                   (push (vector oid schema name
+                                 (if stats (analyze-counters-changes stats) 0)
+                                 (or (and stats (analyze-counters-last stats)) +null+)
+                                 (or (and stats (analyze-counters-last-auto stats)) +null+)
+                                 (if stats (analyze-counters-count stats) 0)
+                                 (if stats (analyze-counters-auto-count stats) 0)
+                                 (if stats (float (analyze-counters-total-ms stats) 1d0) 0d0)
+                                 (if stats (float (analyze-counters-total-auto-ms stats) 1d0) 0d0))
+                         rows))))
+          (catalog-map-visible-relations
+           (lambda (name table)
+             (let ((node (pg-class-relfilenode table))
+                   (toast (pg-class-toast table)))
+               (when node
+                 (emit (pg-class-oid table) "public" name node)
+                 (when (and include-toast-p toast)
+                   (emit (pg-toast-oid toast) "pg_toast"
+                         (format nil "pg_toast_~d" (pg-class-oid table))
+                         (pg-toast-relfilenode toast))))))
+           (current-database) :table))
+        rows))))
+
+(defun sql-user-table-analyze-rows ()
+  (sql-table-analyze-rows nil))
+
+(defun sql-all-table-analyze-rows ()
+  (sql-table-analyze-rows t))
+
 (defun sql-class-rows ()
   "Snapshot implemented catalog relations and persisted user objects."
   (with-write-lock
@@ -2497,9 +2545,8 @@ handler result type, method description, and handler description.")
          (let* ((toast (pg-class-toast table))
                 (parent-oid (pg-class-oid table))
                 (view-p (pg-class-view-definition table))
-                (statistics (pg-class-statistics table))
-                (estimate (pg-class-vacuum-page-estimate table))
-                (vacuum-estimate (and (eql (first estimate) (pg-class-relfilenode table)) estimate)))
+                (reltuples (pg-class-reltuples table))
+                (vacuum-estimate (current-vacuum-page-estimate table)))
            (push (sql-class-row parent-oid name (if view-p #\v #\r)
                                 (length (pg-class-columns table))
                                 :row-type (or (pg-class-row-type-oid table) 0)
@@ -2510,9 +2557,7 @@ handler result type, method description, and handler description.")
                                 :has-index (not (null (table-indexes table)))
                                 :has-triggers (gethash parent-oid trigger-tables)
                                 :check-count (length (pg-class-checks table))
-                                :reltuples (if statistics
-                                               (float (pg-table-statistics-row-count statistics) 1.0f0)
-                                               -1.0f0)
+                                :reltuples (float (or reltuples -1) 1.0f0)
                                 :pages (or (fifth vacuum-estimate) 0)
                                 :all-frozen (or (third vacuum-estimate) 0)
                                 :all-visible (or (fourth vacuum-estimate) (third vacuum-estimate) 0)
@@ -2520,9 +2565,7 @@ handler result type, method description, and handler description.")
                  rows)
            (when toast
              (let ((toast-name (format nil "pg_toast_~d" parent-oid))
-                   (estimate (pg-toast-vacuum-page-estimate toast)))
-               (unless (eql (first estimate) (pg-toast-relfilenode toast))
-                 (setf estimate nil))
+                   (estimate (current-vacuum-page-estimate toast)))
                (push (sql-class-row (pg-toast-oid toast) toast-name #\t 3
                                     :namespace 99 :has-index t :filenode (pg-toast-relfilenode toast)
                                     :frozen-xid (pg-toast-relfrozenxid toast)

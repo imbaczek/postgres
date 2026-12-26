@@ -1048,24 +1048,14 @@ revalidated by this codec."
   (or (null options)
       (and (logical-proper-nonempty-list-p options)
            (evenp (length options))
-           (let ((seen nil))
-             (loop for (key value) on options by #'cddr
-                   always (and (not (member key seen))
-                               (progn (push key seen) t)
-                               (case (or (car (rassoc key +toast-autovacuum-option-keys+)) key)
-                                 (:autovacuum_enabled (member value '(nil t)))
-                                 (:autovacuum_freeze_max_age
-                                  (and (integerp value) (<= 100000 value 2000000000)))
-                                 ((:autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor)
-                                  (and (floatp value) (<= 0 value 100)))
-                                 ((:autovacuum_vacuum_threshold :autovacuum_vacuum_max_threshold
-                                   :autovacuum_vacuum_insert_threshold)
-                                  (and (integerp value)
-                                       (<= (if (member key '(:autovacuum_vacuum_threshold :toast.autovacuum_vacuum_threshold)) 0 -1)
-                                           value 2147483647))))))))))
+           (loop with seen = nil
+                 for (key value) on options by #'cddr
+                 for base = (or (car (rassoc key +toast-autovacuum-option-keys+)) key)
+                 always (and (not (member key seen))
+                             (valid-autovacuum-option-value-p base value))
+                 do (push key seen)))))
 
 (defun logical-alter-table-replay-fields (ast)
-  (declare (special +autovacuum-table-option-keys+))
   (when (stringp (getf ast :table))
     (case (getf ast :action)
       (:alter-column-type

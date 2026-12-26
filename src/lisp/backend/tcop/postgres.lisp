@@ -1091,11 +1091,17 @@ Hold the drained admission gate and borrow the real postmaster ownership."
         (when imported-startup
           (logical-slot-imported-startup-check-owned imported-startup))
         (let* ((initialize (primary-storage-bootstrap-p))
-               (catalog (unless initialize (load-catalog))))
+               (catalog (unless initialize (load-catalog)))
+               (shutdown-key nil))
           (unless initialize
             (unless (probe-file (clog-path))
               (error "transaction status file ~a is missing" (clog-path)))
-            (check-primary-catalog-identity catalog (nth-value 6 (wal-read-control-fields))))
+            (multiple-value-bind (checkpoint durable snapshot timeline checkpoint-id namespace metadata)
+                (wal-read-control-fields)
+              (declare (ignore durable snapshot checkpoint-id namespace))
+              (check-primary-catalog-identity catalog metadata)
+              (unless imported-startup
+                (setf shutdown-key (analyze-shutdown-key metadata timeline checkpoint)))))
           (wal-mark-primary-startup)
           (wal-init)
           (xact-init :initialize initialize)
@@ -1122,6 +1128,7 @@ Hold the drained admission gate and borrow the real postmaster ownership."
                  gate-owner ownership (getf (getf imported-startup :inputs) :proof)
                  selections :collect))))
           (if initialize (catalog-init :initialize t) (catalog-init))
+          (restore-analyze-statistics shutdown-key)
           (wal-ensure-directory-durable (merge-pathnames "base/" *pgdata*))
           (physical-backup-lease-load-records)
           (physical-source-pin-load)
@@ -1204,7 +1211,8 @@ throughout replay and shutdown."
           host port :existing-only t :startup-before-pid #'offline-primary-recovery-check-before-pid)
          (initialize-primary-storage)
          (physical-export-origin-load)
-         (prepare-primary-shutdown)))))
+         (prepare-primary-shutdown)
+         (save-analyze-statistics)))))
   (sb-ext:exit :code 0))
 
 (defun native-initdb-check-stage (directory allowed)

@@ -97,6 +97,23 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
 
 (declaim (inline analyze-next-selection))
 
+(declaim (inline analyze-uniform analyze-next-candidate))
+
+(defun analyze-uniform ()
+  "Draw a midpoint strictly inside (0,1), even after taking a 300th root."
+  (- 1d0 (* (+ 0.5d0 (the (unsigned-byte 42) (funcall *analyze-random-function* (ash 1 42))))
+            (scale-float 1d0 -42))))
+
+(defun analyze-next-candidate (seen weight)
+  "Next visible ordinal whose independent uniform priority falls below WEIGHT."
+  (declare (type double-float weight))
+  (if (= weight 1d0)
+      (1+ seen)
+      (let* ((remaining (- 1d0 weight))
+             ;; When subtraction rounds to one, log(1-p) rounds to -p.
+             (denominator (if (= remaining 1d0) (- weight) (log remaining))))
+        (+ seen 1 (floor (/ (log (analyze-uniform)) denominator))))))
+
 (defun analyze-next-selection (seen weight)
   "Return the next selected visible ordinal and its updated weight.
 Algorithm L maintains the largest of the retained uniform priorities
@@ -105,27 +122,26 @@ of K independent uniform draws, each new priority falls below the
 threshold with that probability, giving a geometric skip.
 Unlike Algorithm R this needs no random draw for each rejected tuple."
   (declare (type double-float weight))
-  (flet ((uniform ()
-           ;; Midpoints exclude both endpoints, even after the 300th root.
-           (- 1d0 (* (+ 0.5d0 (the (unsigned-byte 42) (funcall *analyze-random-function* (ash 1 42))))
-                     (scale-float 1d0 -42)))))
-    (declare (inline uniform))
-    (let* ((threshold (the (double-float (0d0) (1d0))
-                           (* weight (exp (/ (log (uniform)) +analyze-sample-size+)))))
-           ;; When subtraction rounds to one, log(1-p) rounds to -p.
-           (remaining (- 1d0 threshold))
-           (denominator (if (= remaining 1d0) (- threshold) (log remaining)))
-           (skip (floor (/ (log (uniform)) denominator))))
-      (values (+ seen 1 skip) threshold))))
+  (let ((threshold (the (double-float (0d0) (1d0))
+                        (* weight (exp (/ (log (analyze-uniform)) +analyze-sample-size+))))))
+    (values (analyze-next-candidate seen threshold) threshold)))
+
+(declaim (inline analyze-add-reservoir-tuple))
 
 (defun analyze-add-reservoir-tuple (page offset length ordinal sample &optional positions)
   "Retain an owned copy of a selected tuple and its physical ordinal.
 Reservoir slots stay private until sampling ends, so a replacement of
 the same width can overwrite its predecessor without retaining a page."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (unsigned-byte 15) offset length)
+           (type (vector t) sample)
+           (type (or null simple-vector) positions)
+           (optimize (speed 3)))
   (let* ((append-p (< (fill-pointer sample) (array-dimension sample 0)))
          (slot (if append-p (fill-pointer sample)
                    (funcall *analyze-random-function* (length sample))))
-         (old (unless append-p (aref sample slot)))
+         (old (the (or null (simple-array (unsigned-byte 8) (*)))
+                   (unless append-p (aref sample slot))))
          (tuple (if (and old (= (length old) length))
                     (replace old page :start2 offset :end2 (+ offset length))
                     (subseq page offset (+ offset length)))))
@@ -137,49 +153,74 @@ the same width can overwrite its predecessor without retaining a page."
 (defconstant +analyze-wide-value+ :analyze-wide-value
   "Marker for a non-NULL datum exceeding PostgreSQL's ANALYZE width cutoff.")
 
+(defvar *autoanalyze-stop-requested-p* nil
+  "Cooperative stop predicate for the maintenance worker's read-only sample.")
+
+(defun check-analyze-interrupts (&optional (iteration 0))
+  "Abandon an unpublished sample on shutdown. No vacuum edits need flushing."
+  (check-for-interrupts)
+  (when (and *autoanalyze-stop-requested-p* (zerop (mod iteration 64))
+             (funcall *autoanalyze-stop-requested-p*))
+    (throw 'stop-autoanalyze :stopped)))
+
 (defun analyze-sample-visible-rows (table relfilenode snapshot)
-  "Count visible rows and keep a bounded reservoir of physical tuples.
-Copy selected tuples before reusing the scan page. Only terminal transaction
-statuses can be reused across pages, and the cache lasts for this scan."
+  "Count visible rows and keep a uniform sample of owned physical tuples.
+Use the last row estimate to reduce copying while filling the reservoir.
+Always visit every visible tuple for the row count and average width."
   (let* ((nblocks (buf-nblocks relfilenode))
          (scratch (make-sequential-scan-page nblocks))
          (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (my-xid (and *backend* (backend-xid *backend*)))
-         (row-count 0)
-         (tuple-bytes 0)
-         (next +analyze-sample-size+)
-         (weight 1d0)
+         (estimate (or (pg-class-reltuples table) 0))
+         (target (* 2 +analyze-sample-size+))
          (sample (make-array +analyze-sample-size+ :fill-pointer 0))
          (positions (when (some (lambda (column)
                                   (and (not (pg-column-dropped-p column))
                                        (member (pg-column-type column) '(:int2 :int4 :int8 :uuid))))
                                 (pg-class-columns table))
                       (make-array +analyze-sample-size+))))
-    ;; Even 2^32 heap blocks of 8 KiB fit in a 64-bit build's fixnum.
-    ;; NEXT can skip past the relation by an arbitrary number of rows.
-    (declare (type double-float weight)
-             #+64-bit (type fixnum row-count tuple-bytes)
-             (optimize (speed 3)))
-    (dotimes (block nblocks)
-      (check-for-interrupts)
-      (with-buf-read-page (page relfilenode block :main scratch)
-        (when page
-          (let ((state (make-heap-page-visibility)))
-            (declare (dynamic-extent state))
-            (do-live-page-items (page offnum off len t)
-              (when (heap-page-item-visibility page off snapshot my-xid state)
-                (incf row-count)
-                (incf tuple-bytes len)
-                (when (or (< row-count +analyze-sample-size+) (eql row-count next))
-                  (analyze-add-reservoir-tuple page off len row-count sample positions)
-                  (when (eql row-count next)
-                    (multiple-value-setq (next weight) (analyze-next-selection row-count weight))))))))))
-    (values row-count (coerce sample 'vector) tuple-bytes nblocks
-            (when positions
-              (let ((order (make-array (length sample))))
-                (dotimes (index (length sample))
-                  (setf (svref order index) index))
-                (sort order #'< :key (lambda (index) (aref positions index))))))))
+    ;; Give each visible tuple an independent uniform priority. The first
+    ;; K priorities below P are independent uniforms on (0,P). Algorithm L
+    ;; can therefore start at their maximum, using P as its initial weight.
+    (flet ((scan (weight)
+             (declare (type double-float weight) (optimize (speed 3)))
+             (setf (fill-pointer sample) 0)
+             (let ((row-count 0)
+                   (tuple-bytes 0)
+                   (next (analyze-next-candidate 0 weight)))
+               ;; Even 2^32 heap blocks of 8 KiB fit in a 64-bit build's fixnum.
+               ;; NEXT can skip past the relation by an arbitrary number of rows.
+               #+64-bit (declare (type fixnum row-count tuple-bytes))
+               (dotimes (block nblocks)
+                 (check-analyze-interrupts block)
+                 (with-buf-read-page (page relfilenode block :main scratch)
+                   (when page
+                     (let ((state (make-heap-page-visibility)))
+                       (declare (dynamic-extent state))
+                       (do-live-page-items (page offnum off len t)
+                         (when (heap-page-item-visibility page off snapshot my-xid state)
+                           (incf row-count)
+                           (incf tuple-bytes len)
+                           (when (eql row-count next)
+                             (analyze-add-reservoir-tuple page off len row-count sample positions)
+                             (if (< (length sample) +analyze-sample-size+)
+                                 (setf next (analyze-next-candidate row-count weight))
+                                 (multiple-value-setq (next weight) (analyze-next-selection row-count weight))))))))))
+               (values row-count tuple-bytes))))
+      ;; Aim for twice the required hits. If the estimate was too large or
+      ;; the draw unlucky, start over on the same snapshot with P=1. The
+      ;; underfill event is symmetric in the rows, so this introduces no bias.
+      (multiple-value-bind (row-count tuple-bytes)
+          (scan (if (> estimate target) (/ (float target 1d0) estimate) 1d0))
+        (when (< (length sample) (min row-count +analyze-sample-size+))
+          (multiple-value-setq (row-count tuple-bytes) (scan 1d0)))
+        (values row-count sample tuple-bytes nblocks
+                (when positions
+                  (let ((order (make-array (length sample))))
+                    (dotimes (index (length sample))
+                      (setf (svref order index) index))
+                    (sort order (lambda (left right)
+                                  (< (svref positions left) (svref positions right)))))))))))
 
 (defun analyze-estimate-distinct-count (row-count sample-count observed
                                         singleton-count doubleton-count)
@@ -373,22 +414,25 @@ NULLs are excluded and equal keys keep physical order, as in analyze.c."
              (- (* count squares) sum-squared)))))))
 
 (defun analyze-physical-column-statistics (table sample index row-count snapshot remaining
-                                           &key physical-order (value-hash #'analyze-statistics-value-hash))
+                                           &key physical-order (value-hash #'analyze-statistics-value-hash)
+                                             (buckets (make-hash-table :test #'eql :size (length sample))))
   "Count values using physical tuple references for representatives.
 REMAINING limits decoded distribution values retained across all columns."
   (let* ((type (pg-column-type (aref (pg-class-columns table) index)))
          (scratch (make-array (length (pg-class-columns table))))
-         (buckets (make-hash-table :test #'equal))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-p (planner-scalar-range-type-p type))
-         (key-sample (when scalar-p
+         ;; Plain strings and byte vectors are bounded by the raw datum
+         ;; cutoff. Reuse them for equality rechecks and MCVs. Decoded
+         ;; arrays can be much larger, so keep just their row indexes.
+         (key-sample (when (or scalar-p (member type '(:text :varchar :bytea)))
                        (make-array (length sample)))))
     (flet ((value-at (row-index)
              (if key-sample (aref key-sample row-index)
                  (analyze-physical-column-value table (aref sample row-index) index snapshot scratch))))
       (loop for bytes across sample for row-index from 0
             for value = (analyze-physical-column-value table bytes index snapshot scratch)
-            do (check-for-interrupts)
+            do (check-analyze-interrupts row-index)
                (when key-sample (setf (aref key-sample row-index) value))
                (cond ((eq value +null+) (incf null-count))
                      ((eq value +analyze-wide-value+) (incf wide-count))
@@ -435,9 +479,13 @@ REMAINING limits decoded distribution values retained across all columns."
       (analyze-sample-visible-rows table relfilenode snapshot)
     (let* ((columns (pg-class-columns table))
            (statistics (make-array (length columns)))
+           ;; At most one key per sample row. Reuse the backing storage across
+           ;; columns, even when their cardinalities differ greatly.
+           (buckets (make-hash-table :test #'eql :size (length sample)))
            (remaining (list +analyze-sample-memory-bytes+)))
       (loop for column across columns for index from 0
-            do (setf (aref statistics index)
+            do (check-analyze-interrupts)
+               (setf (aref statistics index)
                      (cond
                        ((pg-column-dropped-p column)
                         (make-pg-column-statistics :null-fraction 1.0d0 :distinct-count 0))
@@ -457,7 +505,8 @@ REMAINING limits decoded distribution values retained across all columns."
                                               (/ (float null-count 1.0d0) (length sample)))
                            :distinct-count 0 :most-common-values nil)))
                        (t (analyze-physical-column-statistics table sample index row-count snapshot remaining
-                                                              :physical-order physical-order)))))
+                                                              :physical-order physical-order
+                                                              :buckets (clrhash buckets))))))
       (values (make-pg-table-statistics :row-count row-count :sample-count (length sample)
                                         :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
                                         :columns statistics)

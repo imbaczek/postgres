@@ -1964,3 +1964,4 @@ report in the lifetime peak. Use only the separate timing run for RSS comparison
 - [Indexed writes, WAL and prepared execution](BENCHMARKING-writes.md)
 - [Join execution, replay and spill](BENCHMARKING-joins.md)
 - [Planner statistics, catalogs, stored types, rewrites, foreign keys and views](BENCHMARKING-storage.md)
+- [Automatic ANALYZE, sample size controls and foreground latency](TODO-analyze.md#qualification)

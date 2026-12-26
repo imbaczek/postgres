@@ -654,6 +654,13 @@ scan predicates can request ordinary deformation and TOAST handling."
       (ereport "XX001" "invalid compressed varlena"))
     (values (pglz-decompress bytes raw-size :start (+ offset 8) :end end) end)))
 
+(declaim (inline heap-inline-raw-size))
+
+(defun heap-inline-raw-size (start end)
+  "Normalize the header to four bytes even for short inline datums, as
+toast_raw_datum_size does before applying the ANALYZE width limit."
+  (+ 4 (- end start)))
+
 (defun heap-inline-varlena-bytes (bytes offset &optional (limit (length bytes)))
   "Return a fresh uncompressed payload and the physical end of an inline datum."
   (if (= (logand (aref bytes offset) 3) 2)
@@ -706,7 +713,7 @@ scan predicates can request ordinary deformation and TOAST handling."
              (ereport "XX001" "invalid compressed varlena"))
            (values end (+ 4 (logand info #x3fffffff)))))
         (t (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
-             (values end (+ 4 (- end start)))))))
+             (values end (heap-inline-raw-size start end))))))
 
 (defmacro heap-decode-case (type bytes cursor start limit destination uuid-reuse &body other)
   "Use the SQL registry's alignment and width for each fixed heap datum."
@@ -947,18 +954,21 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                       (unless (and (< cursor limit) (not (zerop (aref bytes cursor))))
                         (setf cursor (+ start (align-up (- cursor start) (heap-varlena-alignment type)))))
                       (when (>= cursor limit) (ereport "XX001" "truncated heap attribute"))
-                      (if (and (or (null demand) (= i demand)) (null max-varlena-size)
+                      (if (and (or (null demand) (= i demand))
                                (member type '(:text :varchar :json :numeric :bytea))
                                (/= 1 (aref bytes cursor))
                                (/= 2 (logand 3 (aref bytes cursor))))
                           (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
                             (setf (aref values i)
-                                  (or (and character-count-p (heap-text-character-count bytes start end))
-                                      (and inline-text-reader (member type '(:text :varchar))
-                                           (funcall inline-text-reader i bytes start end))
-                                      (decode-plain-heap-value bytes start end type i octet-slots
-                                                               inline-octet-slots wire-text-slots text-sample
-                                                               (when (eql i reuse-slot) reuse)))
+                                  (if (and max-varlena-size
+                                           (> (heap-inline-raw-size start end) max-varlena-size))
+                                      wide-value
+                                      (or (and character-count-p (heap-text-character-count bytes start end))
+                                          (and inline-text-reader (member type '(:text :varchar))
+                                               (funcall inline-text-reader i bytes start end))
+                                          (decode-plain-heap-value bytes start end type i octet-slots
+                                                                   inline-octet-slots wire-text-slots text-sample
+                                                                   (when (eql i reuse-slot) reuse))))
                                   cursor end))
                           (multiple-value-bind (physical-end raw-size)
                               (heap-varlena-physical-end-and-raw-size bytes cursor limit)

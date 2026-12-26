@@ -118,7 +118,7 @@ old identity before publishing the event and replacement catalog object."
       (error "index has no owning table"))
     (when table
       (with-relation-maintenance-locks
-          ((list (pg-class-relfilenode table) (pg-index-relfilenode index)) :concurrent-index)
+          ((list (pg-class-relfilenode table) (pg-index-relfilenode index)) :kind :concurrent-index)
         (let ((target (with-write-lock
                         (concurrent-drop-target table name index if-exists))))
           (when target
@@ -236,7 +236,7 @@ old identity before publishing the event and replacement catalog object."
          (table (with-write-lock (resolve-table-or-error (getf ast :table))))
          (built nil))
     (check-index-key-count (or (getf ast :index-keys) (getf ast :columns)))
-    (with-relation-maintenance-locks ((list (pg-class-relfilenode table)) :concurrent-index)
+    (with-relation-maintenance-locks ((list (pg-class-relfilenode table)) :kind :concurrent-index)
       (multiple-value-bind (index routine-bindings) (reserve-concurrent-index database table ast)
         (when (and index (install-concurrent-index-definition database table index ast routine-bindings))
           (run-concurrent-index-create database table index ast routine-bindings)

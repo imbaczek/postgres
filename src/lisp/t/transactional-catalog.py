@@ -1575,8 +1575,12 @@ def verify_catalog_capture_records(server):
                              (when (equal (getf ast :name) "capture_items")
                                (let ((options (getf ast :autovacuum-options)))
                                  (assert (= 7 (getf options :autovacuum_vacuum_threshold)))
-                                 (assert (= 0.25d0 (getf options :autovacuum_vacuum_scale_factor)))))
-                             (or (getf ast :type) :schema-contract))
+                                 (assert (= 0.25d0 (getf options :autovacuum_vacuum_scale_factor)))
+                                 (assert (= 13 (getf options :autovacuum_analyze_threshold)))
+                                 (assert (= 0.125d0 (getf options :autovacuum_analyze_scale_factor)))))
+                             (if (eq (getf ast :type) :create-table)
+                                 (list :create-table (getf ast :name))
+                                 (or (getf ast :type) :schema-contract)))
                           kind))))
              (format t "~&CATALOG-CAPTURE=~s~%"
                (loop for transaction in (pg::wal-logical-slot-read-transactions "catalog_capture")
@@ -1584,8 +1588,8 @@ def verify_catalog_capture_records(server):
                                (pg::logical-transaction-map-changes
                                 transaction (lambda (change) (push (operation-kind change) kinds)))
                                (nreverse kinds)))))))))""")
-    expected = ("CATALOG-CAPTURE=((:CREATE-TABLE :INSERT :CREATE-INDEX :UPDATE :SCHEMA-CONTRACT)"
-                " (:CREATE-TABLE :INSERT :DROP-TABLE :SCHEMA-CONTRACT)"
+    expected = ('CATALOG-CAPTURE=(((:CREATE-TABLE "capture_items") :INSERT :CREATE-INDEX :UPDATE :SCHEMA-CONTRACT)'
+                ' ((:CREATE-TABLE "capture_transient") :INSERT :DROP-TABLE :SCHEMA-CONTRACT)'
                 " (:DROP-INDEX :DELETE :SCHEMA-CONTRACT))")
     assert expected in " ".join(result.split()), result
 
@@ -1909,7 +1913,8 @@ def verify_ordered_catalog_capture(server):
 
         writer.query("BEGIN")
         writer.query("CREATE TABLE capture_items (id int primary key) WITH "
-                     "(autovacuum_vacuum_threshold = 7, autovacuum_vacuum_scale_factor = 0.25)")
+                     "(autovacuum_vacuum_threshold = 7, autovacuum_vacuum_scale_factor = 0.25, "
+                     "autovacuum_analyze_threshold = 13, autovacuum_analyze_scale_factor = 0.125)")
         writer.query("CREATE TABLE IF NOT EXISTS capture_items (id int)")
         writer.query("INSERT INTO capture_items VALUES (42)")
         writer.query("CREATE UNIQUE INDEX capture_index ON capture_items ((id + 1)) WHERE id > 0")
@@ -2433,26 +2438,30 @@ def verify_logical_column_type_rewrite():
                                '(options (pg::pg-class-autovacuum-options table))) '
                                '(list (getf options :autovacuum_enabled :absent) '
                                '(getf options :autovacuum_vacuum_threshold :absent) '
+                               '(getf options :autovacuum_analyze_threshold :absent) '
+                               '(getf options :autovacuum_analyze_scale_factor :absent) '
                                '(getf options :toast.autovacuum_freeze_max_age :absent)))')
                     writer.query("BEGIN")
                     writer.query("ALTER TABLE logical_retype SET (autovacuum_enabled=false, "
+                                 "autovacuum_analyze_threshold=77, autovacuum_analyze_scale_factor=100, "
                                  "autovacuum_vacuum_threshold=17, toast.autovacuum_freeze_max_age=100000)")
                     writer.query("UPDATE logical_retype SET code=46 WHERE id=3")
                     writer.query("COMMIT")
                     await_rows(reader, rows, [["2", "43"], ["3", "46"]])
-                    assert "(NIL 17 100000)" in target.control(options).splitlines()
+                    assert "(NIL 17 77 100.0d0 100000)" in target.control(options).splitlines()
                     writer.query("BEGIN")
                     writer.query("ALTER TABLE logical_retype RESET (toast.autovacuum_freeze_max_age)")
                     writer.query("ROLLBACK")
                     writer.query("BEGIN")
                     writer.query("ALTER TABLE logical_retype SET (autovacuum_enabled=true), "
-                                 "RESET (autovacuum_enabled, autovacuum_vacuum_threshold), "
-                                 "SET (autovacuum_vacuum_threshold=21, "
+                                 "RESET (autovacuum_enabled, autovacuum_vacuum_threshold, "
+                                 "autovacuum_analyze_scale_factor), "
+                                 "SET (autovacuum_vacuum_threshold=21, autovacuum_analyze_threshold=21, "
                                  "autovacuum_vacuum_scale_factor=0, autovacuum_vacuum_insert_threshold=-1)")
                     writer.query("UPDATE logical_retype SET code=47 WHERE id=3")
                     writer.query("COMMIT")
                     await_rows(reader, rows, [["2", "43"], ["3", "47"]])
-                    assert "(:ABSENT 21 100000)" in target.control(options).splitlines()
+                    assert "(:ABSENT 21 21 :ABSENT 100000)" in target.control(options).splitlines()
                 finally:
                     worker.terminate()
                     try:
@@ -2462,9 +2471,12 @@ def verify_logical_column_type_rewrite():
                         worker.wait()
         target.stop(immediate=True)
         target.start()
-        assert "(:ABSENT 21 100000)" in target.control(options).splitlines()
+        assert "(:ABSENT 21 21 :ABSENT 100000)" in target.control(options).splitlines()
         with contextlib.closing(Connection(target.port)) as recovered:
             assert recovered.query(rows) == [["2", "43"], ["3", "47"]]
+            activity = ("SELECT n_mod_since_analyze, autoanalyze_count FROM pg_stat_user_tables "
+                        "WHERE relname='logical_retype'")
+            assert recovered.query(activity) == [["0", "0"]]
             for _ in range(22):
                 recovered.query("UPDATE logical_retype SET code=code WHERE id=3")
             outcome = ('(let ((job (getf (pg::autovacuum-status) :last))) '
@@ -2474,6 +2486,9 @@ def verify_logical_column_type_rewrite():
             deadline = time.monotonic() + 10
             while "T" not in target.control(outcome).splitlines():
                 assert time.monotonic() < deadline, "replayed policy did not trigger autovacuum"
+                time.sleep(0.1)
+            while recovered.query(activity) != [["0", "1"]]:
+                assert time.monotonic() < deadline, "replayed policy did not trigger autoanalyze"
                 time.sleep(0.1)
             assert recovered.query(rows) == [["2", "43"], ["3", "47"]]
     finally:

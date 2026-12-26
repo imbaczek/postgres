@@ -77,6 +77,7 @@
                (:file "t/rove/logical-fragment-tests")
                (:file "t/rove/logical-schema-contract-tests")
                (:file "t/rove/vacuum-tests")
+               (:file "t/rove/autoanalyze-tests")
                (:file "t/rove/join-tests")
                (:file "t/rove/int4-hash-join-tests")
                (:file "t/rove/spill-tests")

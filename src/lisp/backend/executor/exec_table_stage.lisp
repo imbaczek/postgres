@@ -278,6 +278,10 @@
 
 (defun prepare-staged-autovacuum-options (transaction table ast)
   "Change maintenance policy in a detached descriptor without replacing storage."
+  (when (and (getf ast :invalid-toast-option) (pg-class-toast table))
+    (ereport "22023" "unrecognized table parameter toast.~a" (getf ast :invalid-toast-option)))
+  (unless (getf ast :autovacuum-options)
+    (return-from prepare-staged-autovacuum-options table))
   (admit-staged-catalog-change transaction)
   (reject-logical-transaction-ddl-private-table (pg-class-name table))
   (let* ((replacement (copy-pg-class table))
@@ -494,7 +498,8 @@ Complete constraints and TOAST writes before evaluating the next row."
               transaction (list source) nil
               (pg-column-attnum (resolve-column-or-error source (getf ast :column))))
              (prepare-column-type-rewrite transaction source ast))
-         (catalog-transaction-create-storage (pg-class-relfilenode target) :heap)
+         (catalog-transaction-create-storage (pg-class-relfilenode target) :heap
+                                             :rewrite-from (pg-class-relfilenode source))
          (create-table-toast-storage target t)
          ;; An older active transaction can insert after the rewrite commits.
          (let ((horizon (oldest-xmin)))
@@ -581,7 +586,8 @@ Complete constraints and TOAST writes before evaluating the next row."
              (ensure-current-table table)
              (catalog-transaction-stage transaction :table (pg-class-name table) descriptor))
            (dolist (action actions)
-             (when (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options))
+             (when (and (getf action :autovacuum-options)
+                        (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options)))
                (capture-staged-transaction-ddl (transaction)
                  (list :type :alter-table :table (pg-class-name table)
                        :action (getf action :action)

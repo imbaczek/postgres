@@ -371,17 +371,22 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
 (defun release-relation-maintenance-lock (relfilenode token)
   (release-relation-maintenance-locks (list relfilenode) token))
 
-(defmacro with-relation-maintenance-locks ((relfilenodes &optional kind) &body body)
+(defmacro with-relation-maintenance-locks
+    ((relfilenodes &key kind skip-busy-p (token (gensym "MAINTENANCE-TOKEN-"))) &body body)
+  "Own the requested gates through BODY. Conditional acquisition returns
+:BUSY on conflict. TOKEN names the exact gate for cooperative cancellation."
   (let ((requested (gensym "REQUESTED-"))
         (rels (gensym "RELATIONS-"))
-        (token (gensym "MAINTENANCE-TOKEN-")))
+        (publish (gensym "PUBLISH-")))
     `(let ((,requested ,relfilenodes))
        (with-acquired-relation-locks
            (,rels ,token
-                  (lambda (publish)
-                    (acquire-relation-maintenance-locks ,requested publish ,kind))
+                  (lambda (,publish)
+                    (acquire-relation-maintenance-locks ,requested ,publish ,kind (not ,skip-busy-p)))
                   #'release-relation-maintenance-locks)
-         ,@body))))
+         (if (or ,rels (null ,requested))
+             (locally ,@body)
+             :busy)))))
 
 (defmacro with-relation-maintenance-lock ((relfilenode) &body body)
   `(with-relation-maintenance-locks ((list ,relfilenode))
@@ -465,10 +470,22 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
   ;; Keep admission closed until the rolled-back registrations are gone.
   (release-transaction-relation-locks backend (fourth checkpoint)))
 
+(defstruct analyze-counters
+  "Cumulative analysis statistics follow the table across heap rewrites."
+  (changes 0)
+  (count 0)
+  last
+  (total-ms 0)
+  (auto-count 0)
+  last-auto
+  (total-auto-ms 0))
+
 (defstruct maintenance-counters
   (inserted 0)
   (dead 0)
   (live-delta 0)
+  (analyze (make-analyze-counters))
+  (analyze-retry-at 0)
   (vacuum-revision 0)
   (survey-next-block 0))
 
@@ -533,11 +550,84 @@ Keep nested overrides and give callers outside a frontend their own scratch."
               (backend-maintenance-changes *backend*))
         (when entry (decf (third entry) (+ inserted updated)))))))
 
-(defun note-maintenance-storage-reset (relfilenode &optional retired-p)
-  "Record the replacement identity, or mark provisional storage as retired."
-  (push (list relfilenode nil nil nil
-              (if retired-p :retired (current-relation-replacement relfilenode :main)))
-        (backend-maintenance-changes *backend*)))
+(defun analyze-rewrite-history (source)
+  "Capture the old heap's committed statistics and this transaction's changes
+separately. A later TRUNCATE discards only the latter. The rewrite already
+owns exclusive admission on SOURCE, and savepoint rollback drops this record."
+  (let ((changes 0))
+    (loop for (node inserted updated deleted nil history) in (backend-maintenance-changes *backend*)
+          when (eql node source)
+            do (cond (inserted (incf changes (+ inserted updated deleted)))
+                     (history (return-from analyze-rewrite-history
+                                (cons (car history) (+ changes (cdr history)))))
+                     (t (return))))
+    (sb-thread:with-mutex (*maintenance-counters-lock*)
+      (let ((entry (gethash source *maintenance-counters*)))
+        (cons (if entry
+                  (maintenance-counters-analyze entry)
+                  (make-analyze-counters))
+              changes)))))
+
+(defun staged-analyze-counters (node)
+  "Return the committed counters inherited by a provisional heap. The creating
+transaction can see its new storage, but its own changes are still pending."
+  (when (and *backend* (backend-catalog-transaction *backend*))
+    (loop for (target nil nil nil nil history) in (backend-maintenance-changes *backend*)
+          when (and (eql target node) history)
+            return (car history))))
+
+(defun note-maintenance-storage-reset (relfilenode &key retired-p rewrite-from truncate-p)
+  "Journal the new storage identity and any history inherited from a heap rewrite."
+  (let ((history
+          (cond (rewrite-from (analyze-rewrite-history rewrite-from))
+                (truncate-p
+                 (let ((prior (staged-analyze-counters relfilenode)))
+                   (when prior (cons prior 0)))))))
+    (push (list relfilenode nil nil nil
+                (if retired-p :retired (current-relation-replacement relfilenode :main))
+                history)
+          (backend-maintenance-changes *backend*))))
+
+(defun ensure-maintenance-counters-under-lock (node)
+  (or (gethash node *maintenance-counters*)
+      (setf (gethash node *maintenance-counters*) (make-maintenance-counters))))
+
+(defun reset-maintenance-heap-under-lock (node &key (previous node) history)
+  "Reset physical tallies on TRUNCATE or rewrite. A staged rewrite journals
+the committed counters and surviving changes. FULL transfers them directly."
+  (let* ((old (gethash previous *maintenance-counters*))
+         (stats (cond (history (copy-analyze-counters (car history)))
+                      (old (maintenance-counters-analyze old))
+                      (t (make-analyze-counters)))))
+    (when history (incf (analyze-counters-changes stats) (cdr history)))
+    (setf (gethash node *maintenance-counters*)
+          (make-maintenance-counters :analyze stats :survey-next-block :complete))
+    (unless (eql previous node)
+      (remhash previous *maintenance-counters*))))
+
+(defun report-analyze (node automatic-p start)
+  "Report a completed whole-table analysis after its catalog save succeeds.
+Like pgstat_report_analyze, clear all modifications reported through completion.
+Changes still held by active transactions enter the count only if they commit."
+  (sb-thread:with-mutex (*maintenance-counters-lock*)
+    (let* ((entry (ensure-maintenance-counters-under-lock node))
+           (stats (maintenance-counters-analyze entry))
+           (now (postgres-current-timestamp))
+           ;; TimestampDifferenceMilliseconds rounds up and caps at INT_MAX.
+           (elapsed (min #x7fffffff (max 0 (ceiling (- now start) 1000)))))
+      (setf (analyze-counters-changes stats) 0)
+      (if automatic-p
+          (progn
+            (incf (analyze-counters-auto-count stats))
+            (incf (analyze-counters-total-auto-ms stats) elapsed)
+            ;; Keep the attempt order but release the failure backoff.
+            (setf (analyze-counters-last-auto stats) now
+                  (maintenance-counters-analyze-retry-at entry) (get-internal-real-time)))
+          (progn
+            (incf (analyze-counters-count stats))
+            (incf (analyze-counters-total-ms stats) elapsed)
+            (setf (analyze-counters-last stats) now)))))
+  (values))
 
 (defun note-maintenance-created-heaps (heap &optional toast-heap)
   "Mark the recovery survey complete for a newly created table and its TOAST heap.
@@ -546,9 +636,7 @@ heaps have been registered."
   (sb-thread:with-mutex (*maintenance-counters-lock*)
     (dolist (node (list heap toast-heap))
       (when node
-        (let ((counters (or (gethash node *maintenance-counters*)
-                            (setf (gethash node *maintenance-counters*)
-                                  (make-maintenance-counters)))))
+        (let ((counters (ensure-maintenance-counters-under-lock node)))
           (setf (maintenance-counters-survey-next-block counters) :complete)))))
   (values))
 
@@ -566,34 +654,33 @@ heaps have been registered."
          ;; PENDING is newest first. A second TRUNCATE discards the first replacement.
          (resets (when committed-p
                    (loop with latest = nil
-                         for (node inserted nil nil replacement) in pending
-                         when (and (null inserted) (not (assoc node latest :test #'eql)))
-                           do (push (cons node replacement) latest)
+                         for change in pending
+                         when (and (null (second change)) (not (assoc (first change) latest)))
+                           do (push change latest)
                          finally (return latest)))))
     (when (or pending discarded)
       (sb-thread:with-mutex (*maintenance-counters-lock*)
         (dolist (reset resets)
-          (if (eq (cdr reset) :retired)
-              (remhash (car reset) *maintenance-counters*)
-              (setf (gethash (car reset) *maintenance-counters*)
-                    (make-maintenance-counters :survey-next-block :complete))))
+          (let ((node (first reset)))
+            (if (eq (fifth reset) :retired)
+                (remhash node *maintenance-counters*)
+                (reset-maintenance-heap-under-lock node :history (sixth reset)))))
         (flet ((publish (changes commit-p)
-                 (dolist (change changes)
-                   (destructuring-bind (node inserted updated deleted replacement) change
-                     (when (and inserted
-                                (if committed-p
-                                    ;; With no surviving reset, the original heap wins.
-                                    (eq replacement (cdr (assoc node resets :test #'eql)))
-                                    (null replacement)))
-                       (let ((counters (or (gethash node *maintenance-counters*)
-                                           (setf (gethash node *maintenance-counters*)
-                                                 (make-maintenance-counters)))))
-                         (if commit-p
-                             (progn
-                               (incf (maintenance-counters-inserted counters) inserted)
-                               (incf (maintenance-counters-dead counters) (+ updated deleted))
-                               (incf (maintenance-counters-live-delta counters) (- inserted deleted)))
-                             (incf (maintenance-counters-dead counters) (+ inserted updated)))))))))
+                 (loop for (node inserted updated deleted replacement) in changes
+                       when (and inserted
+                                 (if committed-p
+                                     ;; With no surviving reset, the original heap wins.
+                                     (eq replacement (fifth (assoc node resets :test #'eql)))
+                                     (null replacement)))
+                         do (let ((counters (ensure-maintenance-counters-under-lock node)))
+                              (if commit-p
+                                  (progn
+                                    (incf (analyze-counters-changes (maintenance-counters-analyze counters))
+                                          (+ inserted updated deleted))
+                                    (incf (maintenance-counters-inserted counters) inserted)
+                                    (incf (maintenance-counters-dead counters) (+ updated deleted))
+                                    (incf (maintenance-counters-live-delta counters) (- inserted deleted)))
+                                  (incf (maintenance-counters-dead counters) (+ inserted updated)))))))
           (publish pending committed-p)
           (publish discarded nil))))
     (setf (backend-maintenance-changes backend) nil

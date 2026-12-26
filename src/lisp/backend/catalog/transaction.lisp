@@ -1024,42 +1024,46 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                                                                       (catalog-transaction-provisional-nodes view-transaction)
                                          collect node)))
                   (return-from commit-backend-wal
-                    (wal-commit-transaction
-                     xid
-                     (lambda (end)
-                       ;; Publish the durable image with XIP removal, keeping
-                       ;; existing descriptor identities for admitted waiters.
-                       (sb-thread:with-mutex (*xid-lock*)
-                         (dolist (update updates)
-                           (let ((prior (car update)) (prepared (cdr update)))
-                             (setf (pg-class-indexes prior) (pg-class-indexes prepared)
-                                   (pg-class-row-array-name prior) (pg-class-row-array-name prepared)
-                                   (pg-class-statistics prior) (pg-class-statistics prepared)
-                                   (pg-class-heap-generation prior) (pg-class-heap-generation prepared)
-                                   (pg-class-vacuum-page-estimate prior) (pg-class-vacuum-page-estimate prepared))
-                             (when (pg-class-toast prior)
-                               (setf (pg-toast-vacuum-page-estimate (pg-class-toast prior))
-                                     (pg-toast-vacuum-page-estimate (pg-class-toast prepared))))))
-                         (setf (database-tables database) (database-tables view)
-                               (database-indexes database) (database-indexes view)
-                               (database-routines database) (database-routines view)
-                               (database-routine-oid-index database) (database-routine-oid-index view)
-                               (database-routine-name-index database) (database-routine-name-index view)
-                               (database-sequences database) (database-sequences view)
-                               (database-publications database) (database-publications view)
-                               (database-language-acls database) (database-language-acls view)
-                               (database-native-routine-namespaces database)
-                               (database-native-routine-namespaces view)
-                               *catalog-oldest-relfrozenxid* (first freeze-horizons)
-                               *catalog-earliest-table-freeze-deadline* (second freeze-horizons)
-                               *active-xids* (delete xid *active-xids* :test #'eql))
-                         (incf *catalog-durable-generation*))
-                       (funcall completion end))
-                     :logical-changes changes :source-id source :local-durability :flush
-                     :terminal-durable-function on-durable :accepted-function on-accepted
-                     :catalog-payload payload :catalog-create-nodes fresh-nodes
-                     :catalog-database-oid catalog-database-oid
-                     :catalog-logical-ddl (catalog-transaction-logical-ddl-p view-transaction))))))))))
+                    (multiple-value-prog1
+                        (wal-commit-transaction
+                         xid
+                         (lambda (end)
+                           ;; Publish the durable image with XIP removal, keeping
+                           ;; existing descriptor identities for admitted waiters.
+                           (sb-thread:with-mutex (*xid-lock*)
+                             (dolist (update updates)
+                               (let ((prior (car update)) (prepared (cdr update)))
+                                 (setf (pg-class-indexes prior) (pg-class-indexes prepared)
+                                       (pg-class-row-array-name prior) (pg-class-row-array-name prepared)
+                                       (pg-class-statistics prior) (pg-class-statistics prepared)
+                                       (pg-class-heap-generation prior) (pg-class-heap-generation prepared)
+                                       (pg-class-vacuum-page-estimate prior) (pg-class-vacuum-page-estimate prepared))
+                                 (when (pg-class-toast prior)
+                                   (setf (pg-toast-vacuum-page-estimate (pg-class-toast prior))
+                                         (pg-toast-vacuum-page-estimate (pg-class-toast prepared))))))
+                             (setf (database-tables database) (database-tables view)
+                                   (database-indexes database) (database-indexes view)
+                                   (database-routines database) (database-routines view)
+                                   (database-routine-oid-index database) (database-routine-oid-index view)
+                                   (database-routine-name-index database) (database-routine-name-index view)
+                                   (database-sequences database) (database-sequences view)
+                                   (database-publications database) (database-publications view)
+                                   (database-language-acls database) (database-language-acls view)
+                                   (database-native-routine-namespaces database)
+                                   (database-native-routine-namespaces view)
+                                   *catalog-oldest-relfrozenxid* (first freeze-horizons)
+                                   *catalog-earliest-table-freeze-deadline* (second freeze-horizons)
+                                   *active-xids* (delete xid *active-xids* :test #'eql))
+                             (incf *catalog-durable-generation*))
+                           (funcall completion end))
+                         :logical-changes changes :source-id source :local-durability :flush
+                         :terminal-durable-function on-durable :accepted-function on-accepted
+                         :catalog-payload payload :catalog-create-nodes fresh-nodes
+                         :catalog-database-oid catalog-database-oid
+                         :catalog-logical-ddl (catalog-transaction-logical-ddl-p view-transaction))
+                      ;; Expose replacement counters with their descriptors. The
+                      ;; normal postcommit path finds the journal consumed.
+                      (publish-maintenance-changes backend t))))))))))
     (macrolet ((publish-rows (&rest admission)
                  `(wal-commit-transaction xid completion :logical-changes changes :source-id source
                                                          :local-durability local-durability
@@ -1070,7 +1074,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
           (publish-rows :catalog-database-oid catalog-database-oid)
           (publish-rows)))))
 
-(defun catalog-transaction-create-storage (relfilenode kind)
+(defun catalog-transaction-create-storage (relfilenode kind &key rewrite-from)
   "Create a newly reserved node in the owning backend's private fork store."
   (let* ((transaction (backend-catalog-transaction *backend*))
          (nodes (catalog-transaction-provisional-nodes transaction))
@@ -1087,7 +1091,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
              (:btree (btree-init relfilenode)))
            (sb-sys:without-interrupts
              (when (eq kind :heap)
-               (note-maintenance-storage-reset relfilenode))
+               (note-maintenance-storage-reset relfilenode :rewrite-from rewrite-from))
              (setf (gethash relfilenode nodes) t
                    completed t)))
       (unless completed
@@ -1106,4 +1110,4 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
         (setf (backend-dirty-relations *backend*)
               (delete relfilenode (backend-dirty-relations *backend*) :test #'eql))
         (remhash relfilenode nodes)
-        (note-maintenance-storage-reset relfilenode t)))))
+        (note-maintenance-storage-reset relfilenode :retired-p t)))))

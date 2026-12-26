@@ -268,6 +268,8 @@
            (rove:ok (zerop (hash-table-count *relation-resource-requests*))))
          (setf (gethash "job" (database-tables database))
                (make-pg-class :name "job" :oid 22 :relfilenode 72))
+         (rove:ok (eq :stale (vacuum-database-table database table 71 :skip-busy-p t
+                                                                      :autovacuum-age +autovacuum-freeze-max-age+)))
          (let ((failure (handler-case (vacuum-database-table database table 71 :skip-busy-p t)
                           (pg-error (error) error))))
            (rove:ok (and (typep failure 'pg-error) (equal (pg-error-sqlstate failure) "42P01"))))
@@ -850,7 +852,7 @@
                  (lambda ()
                    (let ((*backend* builder))
                      (progv '(*relation-wait-dependencies*) (list dependencies)
-                       (with-relation-maintenance-locks ((list 1) :concurrent-index)
+                       (with-relation-maintenance-locks ((list 1) :kind :concurrent-index)
                          (wait-for-xid writer)))))
                  (lambda (worker outcome)
                    (unless (loop repeat 1000

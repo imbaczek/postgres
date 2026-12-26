@@ -701,6 +701,23 @@ for catalog output. Replay uses explicit quoting and typed literals."
     (:autovacuum_vacuum_insert_scale_factor . :toast.autovacuum_vacuum_insert_scale_factor))
   "Map heap option names to their explicit TOAST overrides.")
 
+(defparameter +autovacuum-table-option-keys+
+  (append (mapcar #'car +toast-autovacuum-option-keys+)
+          '(:autovacuum_analyze_threshold :autovacuum_analyze_scale_factor))
+  "Only heap relations have columns to analyze.")
+
+(defun valid-autovacuum-option-value-p (key value)
+  "Check a typed reloption from SQL or logical replay. KEY is the heap spelling."
+  (case key
+    (:autovacuum_enabled (typep value 'boolean))
+    (:autovacuum_freeze_max_age (typep value '(integer 100000 2000000000)))
+    ((:autovacuum_analyze_threshold :autovacuum_vacuum_threshold)
+     (typep value '(integer 0 2147483647)))
+    ((:autovacuum_vacuum_max_threshold :autovacuum_vacuum_insert_threshold)
+     (typep value '(integer -1 2147483647)))
+    ((:autovacuum_analyze_scale_factor :autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor)
+     (and (floatp value) (not (sb-ext:float-nan-p value)) (<= 0 value 100)))))
+
 (defun catalog-effective-autovacuum-option (options key toast-p default)
   "Read KEY, preferring explicit TOAST and heap values over DEFAULT.
 An explicitly disabled autovacuum option is represented by NIL."

@@ -341,6 +341,9 @@ Do not perform wire I/O while restoring transaction state."
     ("autovacuum_vacuum_insert_threshold" "Minimum number of tuple inserts prior to vacuum.")
     ("autovacuum_vacuum_max_threshold"
      "Maximum number of tuple updates or deletes prior to vacuum.")
+    ("autovacuum_analyze_scale_factor"
+     "Number of tuple inserts, updates, or deletes prior to analyze as a fraction of reltuples.")
+    ("autovacuum_analyze_threshold" "Minimum number of tuple inserts, updates, or deletes prior to analyze.")
     ("autovacuum_vacuum_scale_factor"
      "Number of tuple updates or deletes prior to vacuum as a fraction of reltuples.")
     ("autovacuum_vacuum_threshold" "Minimum number of tuple updates or deletes prior to vacuum.")

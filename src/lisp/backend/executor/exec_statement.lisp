@@ -50,7 +50,9 @@ without a change; each actual publication captures its own schema precondition."
           (when (member (getf ast :type) '(:create-table :alter-table :create-view :create-index))
             :untracked))
         (*concurrent-index-snapshot-safe-p*
-          (or (member (getf ast :type) '(:create-index :drop-index :alter-index
+          ;; ANALYZE only reads the heap. It may queue behind the index build
+          ;; whose validation is waiting for older index-using snapshots.
+          (or (member (getf ast :type) '(:analyze :create-index :drop-index :alter-index
                                          :drop-table :alter-table))
               (and (eq :truncate (getf ast :type))
                    (eq :read-committed (backend-isolation-level *backend*))))))

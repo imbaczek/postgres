@@ -82,7 +82,7 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   view-definition
   autovacuum-options
   (definition-revision 0)
-  vacuum-page-estimate  ; (relfilenode unfrozen-fraction frozen-pages visible-pages pages)
+  vacuum-page-estimate  ; (relfilenode unfrozen-fraction frozen-pages visible-pages pages [reltuples])
   statistics)       ; derived ANALYZE estimates; raw samples remain transient
 
 (defstruct pg-index
@@ -117,6 +117,24 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   sample-count
   average-tuple-bytes
   columns)
+
+(defun current-vacuum-page-estimate (relation)
+  "Use only the page counts measured on the current heap."
+  (multiple-value-bind (node estimate)
+      (etypecase relation
+        (pg-class (values (pg-class-relfilenode relation) (pg-class-vacuum-page-estimate relation)))
+        (pg-toast (values (pg-toast-relfilenode relation) (pg-toast-vacuum-page-estimate relation))))
+    (when (eql (first estimate) node) estimate)))
+
+(defun pg-class-reltuples (relation)
+  "Return the last VACUUM or ANALYZE row estimate and its page count.
+VACUUM records a sixth field without replacing column statistics. ANALYZE
+replaces both estimates and stores the row count in its statistics object.
+Older catalog entries may have a row count without a page count."
+  (let ((current (current-vacuum-page-estimate relation))
+        (statistics (and (pg-class-p relation) (pg-class-statistics relation))))
+    (values (or (sixth current) (and statistics (pg-table-statistics-row-count statistics)))
+            (fifth current))))
 
 (defstruct pg-sequence
   oid name increment start-value min-value max-value last-value called-p

@@ -770,8 +770,18 @@ recovery survey status."
           (return-from vacuum-skippable-range-status nil))))
      +vm-all-visible-bit+)))
 
+(defun vacuum-page-skip-mask (relfrozenxid freeze-cutoff count-live-p prior-density-p)
+  "An all-visible page needs no pruning. Skip it only when the catalog rules
+out every XMIN below the freeze cutoff and a live count, if requested, can
+estimate the skipped tuples from a previous measurement."
+  (if (and relfrozenxid (<= freeze-cutoff relfrozenxid)
+           (or (not count-live-p) prior-density-p))
+      (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)
+      +vm-all-frozen-bit+))
+
 (defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
-                                    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p relfrozenxid)
+                                    &key survey-range-function after-page-function after-batch-function
+                                      accounting-xmin count-live-p relfrozenxid prior-density-p)
   "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
 sampled visibility bits, and a read-only source valid during the call, or NIL for a skipped range."
   (call-with-heap-vacuum-workspace
@@ -780,12 +790,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
      (let* ((fsm (heap-fsm-for-relation relfilenode))
             (unindexed-fsm (unless index-relfilenodes fsm))
             (next-pack-block -1)
-            ;; An all-visible page needs no pruning. Skip it only when the
-            ;; catalog already rules out every XMIN below the freeze cutoff.
-            (skip-mask (if (and relfrozenxid (<= freeze-cutoff relfrozenxid)
-                                (not count-live-p))
-                           (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)
-                           +vm-all-frozen-bit+))
+            (skip-mask (vacuum-page-skip-mask relfrozenxid freeze-cutoff count-live-p prior-density-p))
             (nblocks (buf-nblocks relfilenode))
             ;; The scan visits each block once under the relation maintenance
             ;; lock. Row writers only clear bits, and any map page created

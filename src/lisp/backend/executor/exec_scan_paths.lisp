@@ -93,10 +93,13 @@ Only planner estimates may reuse this count. Execution needs a fresh extent."
             pages))))
 
 (defun table-row-estimate (table)
-  (let ((statistics (pg-class-statistics table)))
-    (if statistics
-        (pg-table-statistics-row-count statistics)
-        (* 100 (planner-relation-pages (pg-class-relfilenode table))))))
+  "Scale the last known density to the current extent as in tableam.c.
+When a previously empty heap grows, use the usual unmeasured page density."
+  (multiple-value-bind (rows pages) (pg-class-reltuples table)
+    (cond ((and rows pages (plusp pages))
+           (values (round (* rows (planner-relation-pages (pg-class-relfilenode table))) pages)))
+          ((and rows (plusp rows)) rows)
+          (t (* 100 (planner-relation-pages (pg-class-relfilenode table)))))))
 
 (defun table-page-estimate (table)
   (max 1 (planner-relation-pages (pg-class-relfilenode table))))

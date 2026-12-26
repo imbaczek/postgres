@@ -2,6 +2,15 @@
 
 ## Open development tasks
 
+- [ ] Revalidate foreground table descriptors across metadata-only DDL.
+  At `83650b6e8cda` with autovacuum off, repeated indexed lookups of
+  `SELECT id FROM measured WHERE id=1` on a 20,000-row analyzed table can
+  fail with `42P01` while a second connection alternates `ALTER TABLE
+  measured RESET (autovacuum_enabled)` and `SET (autovacuum_enabled=false)`.
+  The relation still exists. Recheck the plan and lock ordering without
+  accepting a dropped or rewritten relation. The [P15 worker probe](t/autoanalyze-performance.py)
+  finishes DDL before the timed stream and triggers the job with an UPDATE.
+
 - [ ] Complete Common Lisp ARE coverage for patterns that still use the
   optional C fallback. Extend the paired tests against C PostgreSQL and
   remove the adapter build and `PG_LISP_REGEX_LIBRARY` once the fallback

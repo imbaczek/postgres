@@ -270,6 +270,8 @@ synchronous configuration plan against the same source and generation."
    (make-startup-setting-descriptor "autovacuum" :sighup :boolean "on")
    (make-startup-setting-descriptor "autovacuum_freeze_max_age"
                                     :postmaster :integer "200000000" 100000 2000000000 nil)
+   (make-startup-setting-descriptor "autovacuum_analyze_scale_factor" :sighup :real "0.1" 0 100 nil)
+   (make-startup-setting-descriptor "autovacuum_analyze_threshold" :sighup :integer "50" 0 2147483647 nil)
    (make-startup-setting-descriptor "autovacuum_vacuum_scale_factor" :sighup :real "0.2" 0 100 nil)
    (make-startup-setting-descriptor "autovacuum_vacuum_insert_scale_factor" :sighup :real "0.2" 0 100 nil)
    (make-startup-setting-descriptor "autovacuum_vacuum_threshold" :sighup :integer "50" 0 2147483647 nil)
