@@ -20,14 +20,14 @@ guard. Preserve the format of pages and WAL.
 ## Measurement method
 
 The [concurrency diagnostic](t/concurrency-performance.py) starts fresh pairs
-of servers. Each starts with 8,192 rows in eight slots. A writer issues 32
-transactions. Each transaction updates two original rows, deletes two others
+of servers. The default mix starts with 8,192 rows in eight slots.
+A writer issues 32 transactions. Each transaction updates two original rows, deletes two others
 and inserts two new keys. Check every command tag, final ID and update
 value, and compare the payloads with C. Each read request is one indexed
 lookup. The direct [arbitration checks](t/concurrency-ownership.py) force a
 transaction ID wait before letting a third client write to the same heap
-and index. The [range probe](t/btree-range-memory.py) holds a real scan open
-while a writer queues behind the lease.
+and index. The [range probe](t/btree-range-memory.py) pauses a real scan
+and distinguishes a queued writer from one that commits during the pause.
 
 | Workload | What the clients share |
 |---|---|
@@ -38,6 +38,7 @@ while a writer queues behind the lease.
 | scan | Each client sums IDs in its own heap without an index. A full count before CHECKPOINT warms visibility hints on both servers. |
 | delete | Each client deletes short ranges inside its own region of one frozen indexed heap. |
 | neighbors | Clients alternate neighboring ranges in the same frozen heap. The rows are disjoint but can start on the same page. |
+| range | One client reads an ordered half of an indexed heap. Other clients change versions inside that half and insert above it. |
 | maintenance | The shared workload with an additional session issuing VACUUM and CHECKPOINT after the first commit. The trace counts actual overlaps for each command. |
 
 Use the same pinned C build, SBCL and storage. Compile each revision before
@@ -56,6 +57,11 @@ python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case scan \
 python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case delete --case neighbors \
   --batch 32 --transactions 16 --samples 3
 python3 t/concurrency-ownership.py --postgres-bin "$PG_C_BINDIR"
+python3 t/concurrency-ownership.py --postgres-bin "$PG_C_BINDIR" --kind range
+python3 t/concurrency-performance.py --postgres-bin "$PG_C_BINDIR" --case range \
+  --type int4 --type int8 --rows 16384 --transactions 32 --batch 2 --samples 3
+python3 t/btree-range-memory.py --writer-only --rows 50000
+python3 t/btree-range-memory.py --writer-only --rows 50000 --mid-scan
 ```
 
 CPU covers persistent server threads on Lisp and the client backends on C.
@@ -119,7 +125,7 @@ bytes exclude address gaps.
 - [x] Convert ordinary INSERT, UPDATE and DELETE. Give unlocked appends a
   separate extension owner. Audit uniqueness, conflict waits, TOAST,
   visibility, contributors, checkpoint and replay.
-- [ ] Measure long B-tree reads against writers. Retain the lease unless
+- [x] Measure long B-tree reads against writers. Retain the lease unless
   a separately verified traversal can handle splits, duplicates and removal.
 - [ ] Audit remaining guards, retire obsolete ones and exercise the final
   lifecycle, crash and performance matrix.
@@ -662,3 +668,330 @@ and sampled concurrency peaked at 6 SBCL processes.
 The full comparisons, lock histories, failed runs, recovery logs
 and verification timings are in
 `../pg-ha-artifacts/pg-lisp-p16-dml.6zcvrmic/`.
+
+## 5. B-tree readers and writers
+
+The [traversal contract](BTREE-RANGE.md) restricts lease replacement to
+a single ordered integer range in a simple wire SELECT at an admitted
+MVCC snapshot. A strict boundary between distinct full keys lets the
+reader give back its credit while it drains a clipped private leaf. On
+demand it gets a fresh lease, honors queued writers and resumes at the
+first untouched key. Equality, ambiguous boundaries, extended Execute
+and ineligible plans retain their existing leases.
+
+### Pausing an admitted reader
+
+These are medians from three fresh servers per revision and pause.
+Run the same [probe](t/btree-range-memory.py) on stage 4 with
+`--expect-coarse-range`. The table has 50,000 rows. The query takes
+10,000 rows in descending order from a half-table interval. The
+writer inserts a key outside the interval on the same table. The first
+pause is before the first index pull, with a rollback after the timed
+statement. The second follows delivery of candidate 16 and uses
+autocommit. The sequential control pauses on the first heap page.
+
+| Pause | Access | Credits before → after | B-tree wait ms before → after | Statement ms before → after |
+|---|---|---:|---:|---:|
+| Initial | Sequential | 0 → 0 | 0 → 0 | 0.89 → 0.96 |
+| Initial | Equality | 1 → 1 | 27.84 → 27.61 | 29.02 → 28.71 |
+| Initial | Bounded | 1 → 1 | 23.69 → 22.14 | 24.88 → 24.03 |
+| Mid-scan | Sequential | 0 → 0 | 0 → 0 | 5.71 → 5.49 |
+| Mid-scan | Equality | 1 → 1 | 28.19 → 28.11 | 34.52 → 34.41 |
+| Mid-scan | Bounded | 1 → 0 | 23.721 → 0.002 | 29.53 → 5.87 |
+
+Check the waiting writer's `LWLock / BtreeRelation` event before
+releasing a blocking gate. The measured wait includes coordination
+with the test driver. At the second pause all three bounded writers
+committed while the reader was stopped. The same three writers on
+the parent waited. The resumed readers returned the exact old rows.
+
+### Million-row P03 workload
+
+Run [range-reference.py](t/range-reference.py) on one CPU. Each of
+three fresh pairs per revision covers five selectivities, three LIMITs
+and three paths. The selected index is forced in the paired diagnostic.
+A separate run checks natural plans, candidates, heap work and actual
+wire pulls. C uses a backward index-only scan on the wide interval.
+Lisp still checks heap visibility.
+
+| Access | Stage 4 CPU / C | Stage 5 CPU / C | Stage 5 RSS growth / C | Stage 5 CPU ≤2× | Stage 5 CPU and growth ≤3× |
+|---|---:|---:|---:|---:|---:|
+| Sequential | 1.46× | 1.49× | 0.45× | 42/45 | 45/45 |
+| Equality | 1.52× | 1.59× | 1.11× | 45/45 | 45/45 |
+| Bounded | 1.66× | 1.61× | 1.08× | 43/45 | 45/45 |
+
+Ratios are medians across the 15 per-phase medians. All 135 growth
+samples were below 2× C. The largest individual CPU and growth ratios
+were 2.36× and 1.22×. Across the 15 bounded phases the median CPU change
+against the parent was +5%. The wide half-table interval with LIMIT
+10,000 took 1.81 → 1.92 ms CPU against 1.06 ms C and 32.31 → 31.89 ms
+elapsed against 30.83 ms C. Allocation was 106,032 → 138,032 bytes
+with zero median GC CPU. The ready / maximum peak / median growth
+readings in MiB were 152.06 / 269.76 / 94.98 on stage 4,
+152.06 / 247.65 / 88.45 on stage 5 and 15.01 / 98.07 / 82.81 on
+the paired C backend. The maximum peak need not be from the median run.
+
+Both revisions returned and examined 31,650 bounded candidates across
+the 15 cases. The new reader delivered 31,527 without a credit and
+validated 123 clean refills. The wide case used 89 heap pages, 9,962
+credit-free deliveries and 38 refills. Its natural plan used the
+ordered index. Sequential and forced equality paths touched 4,425
+pages and examined 1,000,000 and 500,000 rows respectively.
+
+An initial version always descended from the root, spending 13% more
+CPU at the median than its parent. Sampling implicated scan frames
+and child lists. In the warmed 50,000-row descending query, checking
+the existing clean token reduced CPU from about 2.24 to 1.99 ms and
+allocation from about 49 to 29 KiB per query. Interleaving the two
+versions in one server also reduced clean CPU on all seven typed
+probes, by 2–8%. Dirty transactions always used the original descent.
+Their CPU changes ranged from −9% to +4%. The wide paired results above
+include startup of the iterator and the cost of the new ownership checks.
+
+### Mixed load
+
+The range client reads 8,192 payloads in descending key order four
+times. Each additional client runs 32 transactions of two UPDATEs to
+the scanned half and two INSERTs above it. The updated version column
+is outside the projection. Every snapshot must return the heap oracle's
+ordered values. Compare the final keys, versions and payloads against C.
+Time through the last wire reply and check each role separately.
+A writer reply during a reader request can occur while the driver is
+decoding rows. The stopped reader above supplies the ownership evidence.
+
+Use `--case range --rows 16384 --transactions 32 --batch 2` and the
+types and client counts below. The integer cases use that type for
+both key and payload. The remaining cases vary the payload on int4
+keys. These are medians across three fresh pairs per revision. Latency
+columns give p50/p95/p99. The last two reader percentiles are the
+maximum of just four requests in each run.
+
+| Key / payload | Clients | Parent reader ms | Reader ms | C reader ms | Parent writer ms | Writer ms | C writer ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 1 | 26.8/27.6/27.6 | 26.9/27.5/27.5 | 26.6/27.2/27.2 | – | – | – |
+| int4 | 2 | 30.1/32.3/32.3 | 31.6/33.6/33.6 | 26.9/37.2/37.2 | 5.0/7.3/7.6 | 5.1/8.2/10.6 | 1.2/1.7/2.6 |
+| int4 | 4 | 36.3/47.7/47.7 | 48.6/58.1/58.1 | 26.4/71.9/71.9 | 13.5/18.2/23.7 | 13.9/18.2/22.9 | 2.0/3.7/6.5 |
+| int4 | 8 | 27.0/1056.2/1056.2 | 27.3/1110.1/1110.1 | 26.5/264.2/264.2 | 30.0/54.2/76.5 | 29.9/57.8/64.0 | 7.5/9.3/10.1 |
+| int8 | 1 | 26.9/27.6/27.6 | 26.9/27.5/27.5 | 27.0/27.2/27.2 | – | – | – |
+| int8 | 2 | 30.5/32.6/32.6 | 31.8/31.9/31.9 | 27.0/35.7/35.7 | 5.1/6.9/8.9 | 5.1/7.5/8.6 | 1.2/2.1/4.9 |
+| int8 | 4 | 34.1/39.6/39.6 | 43.3/66.0/66.0 | 26.9/69.9/69.9 | 13.8/19.5/29.3 | 13.8/19.3/25.7 | 1.9/3.5/6.6 |
+| int8 | 8 | 27.1/1044.8/1044.8 | 26.6/1085.2/1085.2 | 26.6/263.1/263.1 | 31.1/55.3/66.2 | 31.1/56.1/66.3 | 7.5/9.3/10.5 |
+| int4 / uuid | 1 | 26.7/27.3/27.3 | 26.6/27.5/27.5 | 27.1/27.8/27.8 | – | – | – |
+| int4 / uuid | 8 | 28.0/1057.3/1057.3 | 27.1/1070.8/1070.8 | 27.1/263.8/263.8 | 31.3/54.4/68.2 | 29.8/55.4/70.5 | 7.6/9.4/11.3 |
+| int4 / ascii127 | 1 | 27.6/34.3/34.3 | 28.1/35.7/35.7 | 27.2/28.3/28.3 | – | – | – |
+| int4 / ascii127 | 8 | 28.9/1034.6/1034.6 | 28.1/1062.6/1062.6 | 27.7/263.8/263.8 | 30.8/55.6/69.1 | 30.3/55.0/66.2 | 7.4/10.0/13.1 |
+| int2 | 4 | 31.3/35.4/35.4 | 39.6/47.8/47.8 | 27.1/70.4/70.4 | 14.0/18.7/24.7 | 13.5/17.9/25.4 | 1.9/3.3/5.0 |
+| int4 / date | 4 | 30.6/40.5/40.5 | 42.1/59.4/59.4 | 27.0/74.1/74.1 | 14.4/22.5/24.3 | 13.4/22.3/28.8 | 2.0/3.5/4.7 |
+| int4 / float8 | 4 | 35.5/40.7/40.7 | 41.5/54.0/54.0 | 27.1/73.1/73.1 | 14.0/19.1/22.4 | 13.6/19.4/21.7 | 2.0/3.8/6.0 |
+
+CPU, allocation, WAL and throughput below count the same mixed set
+of requests. An individual request can be a whole scan or a writer
+transaction. The combined percentiles at eight clients can hide a
+long reader stall.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| int4 range | 1 | 1506.3 | 1508.0 | 1.54× | 37 | 37 | 26.88/27.50/27.50 | 48.0 | 0.0 |
+| int4 range | 2 | 857.0 | 903.5 | 3.14× | 202 | 292 | 5.13/32.36/33.56 | 39.8 | 29.2 |
+| int4 range | 4 | 1073.6 | 1133.7 | 4.68× | 220 | 660 | 13.94/22.29/54.58 | 40.5 | 41.4 |
+| int4 range | 8 | 1578.4 | 1596.4 | 5.99× | 191 | 663 | 29.43/58.26/65.11 | 49.4 | 43.3 |
+| int8 range | 1 | 1630.4 | 1601.6 | 1.47× | 37 | 37 | 26.87/27.55/27.55 | 48.1 | 0.0 |
+| int8 range | 2 | 904.9 | 929.0 | 3.05× | 207 | 287 | 5.20/31.83/31.95 | 47.2 | 29.2 |
+| int8 range | 4 | 1140.1 | 1174.3 | 4.61× | 215 | 658 | 13.87/24.68/54.80 | 49.1 | 41.1 |
+| int8 range | 8 | 1614.5 | 1616.6 | 6.23× | 196 | 663 | 30.64/56.86/69.74 | 62.4 | 44.8 |
+
+| Case | Clients | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|---:|
+| int4 range | 1 | 152.46/152.91/0.45 | 15.14/23.97/8.81 | 0.05× | 0.00 |
+| int4 range | 8 | 153.15/154.96/1.89 | 107.71/147.92/40.21 | 0.05× | 2.10 |
+| int8 range | 1 | 152.21/152.68/0.49 | 15.18/24.51/9.38 | 0.05× | 0.00 |
+| int8 range | 8 | 153.09/154.54/1.53 | 107.80/149.54/41.20 | 0.04× | 0.00 |
+| uuid range | 1 | 152.30/152.74/0.41 | 15.08/24.57/9.49 | 0.04× | 0.00 |
+| uuid range | 8 | 153.09/154.68/1.61 | 107.99/151.00/43.46 | 0.04× | 0.00 |
+| ascii127 range | 1 | 152.27/153.86/1.57 | 15.04/30.31/15.24 | 0.10× | 0.00 |
+| ascii127 range | 8 | 153.21/156.27/3.11 | 108.02/159.35/51.70 | 0.06× | 0.00 |
+
+### Repeated writer queues
+
+Cutting on every eligible leaf raised the median four-client reader
+maximum from 49 to 251 ms on int4 and from 41 to 168 ms on int8 in
+the first comparison. One traced int4 read spent 235 ms in 21
+refills. No individual refill took more than 33 ms. The same effect
+appeared with int2, date and float8.
+
+After a refill actually waits, keep the next 15 new candidate leaf
+frames under the fresh lease. The sixteenth can release it again.
+In single-run trials with four clients and seven payloads, the reader
+maximum ranged from 109 to 207 ms with a four-frame interval, 60 to
+105 ms with eight and 50 to 90 ms with sixteen. The table above uses
+the last policy. At four clients the remaining reader cost against the
+fresh int4 and int8 controls was 10 and 26 ms at the maximum. Writer
+p99 fell by 0.8 and 3.6 ms. These short runs establish the size of the
+regression and its reduction. They give little precision on small
+differences in writer latency.
+
+Each of four traced int4 reads at four clients blocked on two refills.
+The longest request still took 130 ms, including one 70 ms wait.
+The four int8 reads blocked on three refills each. At eight clients
+one wait spanned practically the whole writer burst. The revised int4
+reader waited 1,056 ms in one refill, with 1,027 ms total writer
+ownership and 959 ms of summed WAL page waits over the run. A separate
+trace on the coarse parent had a 1,002 ms initial wait. Moving writers
+to another table removed the reader's tree wait. The revised reader's
+maximum over four reads was then 37 ms at eight clients. Reacquisition
+still honors the writer queue. A writer can wait for WAL publication
+while holding the tree.
+
+### Longer runs
+
+The same data and SQL with `--transactions 256` for one client gives
+32 reads. With four and eight clients use `--transactions 96` for
+12 reads and 96 transactions per writer.
+
+| Key / payload | Clients | Parent reader ms | Reader ms | C reader ms | Parent writer ms | Writer ms | C writer ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 4 | 35.3/63.6/63.6 | 56.5/87.5/87.5 | 27.0/91.3/91.3 | 14.0/17.7/21.8 | 13.8/18.3/22.9 | 2.0/3.5/4.2 |
+| int4 | 8 | 27.2/3197.7/3197.7 | 27.1/3219.8/3219.8 | 26.8/739.8/739.8 | 31.2/57.0/71.7 | 31.9/59.1/72.0 | 7.5/9.2/10.7 |
+| int8 | 4 | 33.3/46.7/46.7 | 48.5/65.5/65.5 | 27.2/80.5/80.5 | 14.2/18.2/23.2 | 14.0/18.6/21.7 | 1.9/3.4/6.9 |
+| int8 | 8 | 27.2/3185.9/3185.9 | 26.9/3261.6/3261.6 | 26.9/737.6/737.6 | 32.4/56.2/68.7 | 31.8/56.2/69.9 | 7.5/9.1/10.4 |
+
+Independent readers meet the CPU and RSS growth goals with int4,
+int8, UUID and 127-byte ASCII. The integer cases allocate 20.9 and
+24.0 KiB per read, up from 14.9 and 16.0 KiB. Each cut owns a full key
+and every refill requires a new token. UUID and ASCII already allocate
+about 1.6 and 1.2 MiB per read. Their extra 7 KiB per read is under
+1%. At four and eight clients, allocation per mixed request is within
+2% of stage 4. The extra queueing is visible in the reader percentiles.
+At eight clients the slowest read in a run can follow the writer
+burst for over three seconds on either revision. CPU with writers
+still exceeds 3× C, including these isolated comparisons.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| int4 range | 1 | 1651.3 | 1550.8 | 1.54× | 36 | 37 | 27.12/32.64/33.12 | 20.9 | 0.0 |
+| int8 range | 1 | 1574.1 | 1640.9 | 1.43× | 35 | 36 | 27.45/35.42/35.64 | 24.0 | 0.0 |
+| uuid range | 1 | 2556.9 | 2660.7 | 2.16× | 36 | 36 | 26.90/35.51/36.13 | 1684.3 | 0.0 |
+| ascii127 range | 1 | 2686.5 | 2789.2 | 2.20× | 35 | 36 | 27.25/35.99/36.05 | 1211.7 | 0.0 |
+| int4 range | 4 | 1090.4 | 1155.2 | 5.05× | 220 | 635 | 13.84/21.14/62.23 | 45.0 | 43.4 |
+| int4 range | 8 | 1619.4 | 1639.0 | 6.82× | 193 | 655 | 31.80/59.11/74.36 | 51.6 | 47.2 |
+| int8 range | 4 | 1126.4 | 1152.1 | 4.86× | 218 | 644 | 14.02/21.22/52.86 | 48.1 | 44.4 |
+| int8 range | 8 | 1691.5 | 1639.4 | 6.57× | 191 | 655 | 31.71/56.23/72.81 | 55.1 | 48.5 |
+
+| Case | Clients | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|---:|
+| int4 range | 1 | 151.93/152.44/0.52 | 15.09/23.88/8.79 | 0.06× | 0.00 |
+| int8 range | 1 | 151.89/152.57/0.61 | 15.13/24.52/9.38 | 0.07× | 0.00 |
+| uuid range | 1 | 151.95/153.29/1.34 | 15.14/24.54/9.40 | 0.14× | 3.22 |
+| ascii127 range | 1 | 152.00/156.53/4.54 | 15.08/30.10/15.10 | 0.30× | 4.03 |
+| int4 range | 8 | 152.85/161.76/8.91 | 108.80/156.33/48.32 | 0.18× | 7.76 |
+| int8 range | 8 | 152.89/162.63/9.74 | 107.99/156.78/48.81 | 0.20× | 5.82 |
+
+### Other controls
+
+The standard 26 comparisons ran three times per revision. All 12
+maintenance runs on each engine overlapped both VACUUM and CHECKPOINT.
+At eight clients CPU per request changed by less than 4% from stage 4.
+Unindexed heap mutation remains below 3× C with one or two clients.
+At four clients the six additional disjoint writer payloads used
+6.83–7.46× C CPU. All writer groups at eight clients still miss the
+CPU goal. Median RSS growth stayed at or below 0.13× C across this set.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| separate | 8 | 2028.5 | 2036.7 | 7.89× | 201 | 909 | 39.41/52.97/59.65 | 102.0 | 82.0 |
+| shared | 8 | 2056.4 | 2073.9 | 7.56× | 204 | 877 | 38.38/56.16/63.95 | 116.7 | 52.0 |
+| heap | 8 | 3984.9 | 4124.5 | 4.67× | 192 | 910 | 40.33/51.68/59.62 | 125.6 | 39.4 |
+| read | 8 | 90.5 | 93.6 | 0.93× | 1873 | 1896 | 4.22/5.60/6.25 | 3.8 | 0.0 |
+| maintenance | 8 | 2022.6 | 2065.8 | 7.43× | 198 | 868 | 39.11/59.45/71.17 | 114.0 | 52.3 |
+
+| Case | Clients | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|---:|
+| int4 separate | 8 | 152.85/154.71/1.82 | 107.37/146.12/38.75 | 0.05× | 2.05 |
+| int4 shared | 8 | 152.89/157.31/4.45 | 107.87/145.10/37.25 | 0.12× | 3.23 |
+| int4 heap | 8 | 152.83/154.61/1.82 | 108.05/141.57/33.63 | 0.05× | 7.77 |
+| int4 read | 8 | 152.86/154.58/1.72 | 108.37/129.95/21.59 | 0.08× | 0.00 |
+| int4 maintenance | 8 | 153.02/157.37/4.37 | 121.16/162.01/40.84 | 0.11× | 3.35 |
+
+One observed pass per revision used separate servers. These are totals
+across callers in ms, with counts for cache hits and private page
+copies. The arrows go from stage 4 to stage 5. The tree columns cover
+writers. The reader condition waits above were traced separately.
+
+| Case | Clients | B-tree writer wait ms | Tree held ms | WAL page wait ms | WAL publish held ms | Write wait ms | Clean hits | Page copies |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| int4 separate | 8 | 0.4 → 0.4 | 3912.4 → 4034.6 | 5627.8 → 5627.6 | 1093.2 → 1130.1 | 62.8 → 58.5 | 7355 → 7466 | 349 → 332 |
+| int4 shared | 8 | 4367.0 → 4164.8 | 1174.7 → 1146.7 | 1350.8 → 1343.9 | 1109.9 → 1082.4 | 18.7 → 17.1 | 6140 → 6232 | 408 → 393 |
+| int4 range | 1 | 0.0 → 0.0 | 0.0 → 0.0 | 0.0 → 0.0 | 0.0 → 0.0 | 0.0 → 0.0 | 280 → 280 | 0 → 0 |
+| int4 range | 4 | 139.5 → 174.7 | 389.2 → 401.5 | 364.3 → 390.5 | 400.8 → 398.2 | 1.3 → 1.4 | 2205 → 2591 | 14 → 11 |
+| int8 range | 4 | 175.2 → 215.5 | 411.7 → 366.3 | 395.0 → 371.5 | 436.3 → 395.7 | 3.3 → 2.2 | 2356 → 2473 | 14 → 18 |
+| int4 range | 8 | 4529.3 → 4393.8 | 1072.7 → 1027.7 | 1007.0 → 965.8 | 1004.8 → 959.5 | 2.3 → 2.1 | 7338 → 8175 | 43 → 38 |
+
+The pause test establishes when a writer can pass a live reader.
+Aggregate tree wait can move either way under load. Writers can
+still queue behind one another for the entire tree. On independent
+tables the long wait is for WAL page state while a preceding group
+publishes. The change leaves both sources of serialization in place.
+
+### Snapshot and lifecycle checks
+
+In the [paired races](t/concurrency-ownership.py), the native reader
+pauses inside the iterator and the C cursor after four rows. The
+original heap has 76 visible rows and 124 pre-deleted rows in the
+interval. Update and delete after the snapshot, vacuum the index,
+reuse a known dead heap slot and insert 1,800 copies of the saved
+boundary key. Confirm the root grew. In either direction the resumed
+reader pulled 2,000 TIDs and returned exactly the old 76 rows. A new
+snapshot saw 1,876. Repeat with 120-entry postings, split the next
+posting, then separately remove the entire reserved key. The latter
+scan must continue to its next key. Concurrent index removal can mark
+the index invalid but cannot unlink it while the scan remains admitted.
+
+With nullable trailing key fields a clean scan restored 27 paths.
+One unrelated commit during the scan, or a dirty explicit transaction,
+forced all 27 refills to descend again. Holding a writer through
+one refill gave 12 restorations with an unchanged tree in DESC or
+13 fresh descents after an INSERT in ASC. The first leaf of a fresh
+descent uses one of the 15 retained frames. The restored frame was
+already counted. Cancelling during a private slice, in the queue, or
+just after a waited refill returned `57014`, cleared ownership and
+allowed the connection to be used again.
+
+The [mixed-page crashes](t/pending-pages.py) cut off the server before
+the terminal append, after WAL flush and during page application.
+After each restart read both projected columns separately in both
+directions. Each scan exercised three real refills. Keep the existing
+CLOG, checksum, heap and index checks.
+
+### Qualification
+
+The strict run passed 2,727 unit heads with 61,424 checks. A separate
+46-head physical selection passed 298 checks. The combined run also
+passed all 163 legacy cases and 1,180 legacy checks. The C comparisons
+cover 144 composite ranges, seven shared reader scenarios and 34
+arbitration and mutation cases. Native tests include 23 pending page
+and eight CLOG crash cases, physical replay, VACUUM FULL, concurrent
+index DDL and PID-preserving reload.
+
+All 15 executor parking cases passed across replay and promotion.
+SQL promotion also passed at aggregate output, sort output and nested
+index scans. Corrected two iterator test doubles, a test port collision
+with a standby and three outdated assumptions in the parking fixture.
+Since 11803c76bfe small results may stay buffered until ReadyForQuery.
+The test now widens only the first two projected rows to force a real
+wire prefix before the fifth visit. Ungrouped ARRAY_AGG closes the
+input spool before projection. The fixture checks its presence on the
+last input and its removal at output. One control request took over
+26 s behind the compiler, beyond the old 25 s barrier. Reload and its
+probes now share a 60 s deadline. Other barriers keep their limits.
+
+The qualification sequence took 1973.395 s wall time including overlap,
+corrections and reruns. The 39 successful commands sum to
+2268.732 s. Five failed commands cost 567.363 s,
+including earlier cases in two partial parking matrices. The peak
+was 7 sampled Lisp processes including a development server.
+The repeated server and reload work dominates the parking matrix.
+Compare independent groups on isolated caches with the same cases
+and measure the compile, startup and cleanup phases separately.
+
+Raw runs, server logs, timing records and the patch are in
+`../pg-ha-artifacts/pg-lisp-p16-range.iO691cBM/`.

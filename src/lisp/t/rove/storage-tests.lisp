@@ -1224,6 +1224,79 @@
       (rove:ok (equal '(5 . 1) (btree-scan-leaf-tid page 1 nil bound)))
       (rove:ok (signals-sqlstate-p "XX001" (btree-scan-leaf-tid page 4 nil bound)))))
 
+(rove:deftest range-cut-keeps-a-partly-consumed-posting-and-owns-its-bound
+    (let* ((a #(1 3))
+           (b #(1 9))
+           (items (list (make-btree-leaf-posting :key a :count 3 :entries
+                                                 (list (list a 5 1) (list a 5 4) (list a 5 3)))
+                        (make-btree-leaf-posting :key b :count 2 :entries
+                                                 (list (list b 5 2) (list b 5 5))))))
+      (dolist (step '(1 -1))
+        (let* ((page (btree-page-build items nil))
+               (frame (make-btree-scan-frame :level 0 :page page :bounds-checked-p t
+                                             :next (if (plusp step) 1 2) :end (if (plusp step) 2 1)))
+               (parent (make-btree-scan-frame :level 1 :next 0 :end 0))
+               (cursor (make-btree-scan-cursor :step step :stack (list frame parent)))
+               (first (btree-scan-next-tid cursor))
+               (bound (isolate-btree-scan-prefix cursor)))
+          (rove:ok (btree-scan-bound-p bound))
+          (rove:ok (btree-scan-bound-inclusive-p bound))
+          (rove:ok (equal (list frame) (btree-scan-cursor-stack cursor)))
+          (rove:ok (equal (if (plusp step) '(1 4 3) '(5 2))
+                          (cons (cdr first)
+                                (loop for tid = (btree-scan-next-tid cursor) while tid collect (cdr tid)))))
+          (fill page 0)
+          (rove:ok (equalp (if (plusp step) b a) (btree-scan-bound-prefix bound)))))))
+
+(cl-spec:defproperty range-cuts-partition-one-leaf-in-scan-order
+    ((n (range integer 2 80)) (run (range integer 1 7)) (shift (range integer 0 7)))
+  (:about isolate-btree-scan-prefix btree-scan-leaf-range)
+  (:trials (:normal 96))
+  (let* ((entries (loop for i from 1 to n
+                        collect (list (vector 9 (floor (+ shift i) run)) 5 i)))
+         (page (btree-page-build entries nil)))
+    (loop for step in '(1 -1)
+          for first = (if (plusp step) 1 n)
+          for last = (if (plusp step) n 1)
+          for frame = (make-btree-scan-frame :level 0 :page page :bounds-checked-p t :next first :end last)
+          for cursor = (make-btree-scan-cursor :step step :stack (list frame))
+          for head = (btree-scan-next-tid cursor)
+          for cut = (isolate-btree-scan-prefix cursor)
+          for expected = (loop for i from 0 below n collect (+ first (* step i)))
+          for actual = (cons (cdr head) (loop for tid = (btree-scan-next-tid cursor)
+                                              while tid collect (cdr tid)))
+          always
+          (and (eq (not (null cut))
+                   (/= (floor (+ shift last) run) (floor (+ shift (- last step)) run)))
+               (equal expected
+                      (if cut
+                          (multiple-value-bind (lo hi)
+                              (btree-scan-leaf-range page (when (plusp step) cut) (when (minusp step) cut))
+                            (append actual (loop for slot from lo to hi
+                                                 collect (cdr (btree-scan-leaf-tid page slot nil nil)))))
+                          actual))))))
+
+(rove:deftest range-cut-declines-ambiguous-and-damaged-edges
+    (unit-check-property 'range-cuts-partition-one-leaf-in-scan-order :seed 161505 :expected-trials 96)
+  (dolist (issue '(:unchecked :empty :equal :hole :short :bad-predecessor :segmented))
+    (let* ((page (btree-page-build (list (list #(1) 3 1) (list #(2) 3 2)
+                                         (list (case issue
+                                                 (:equal #(2))
+                                                 (:segmented
+                                                  (make-btree-storage-key :logical #(3)
+                                                                          :payload #(0 1 0 0 0 1 0 0 0 3)))
+                                                 (t #(3))) 3 3)) nil))
+           (frame (make-btree-scan-frame :level 0 :page page :bounds-checked-p (not (eq issue :unchecked))
+                                         :next (if (eq issue :empty) 4 2) :end 3))
+           (stack (list frame (make-btree-scan-frame :level 1)))
+           (cursor (make-btree-scan-cursor :stack stack)))
+      (case issue
+        (:hole (page-mark-dead page 3))
+        (:short (page-set-lp page 3 (1- (length page)) +lp-normal+ 1))
+        (:bad-predecessor (page-set-lp page 2 (1- (length page)) +lp-normal+ 1)))
+      (rove:ok (not (isolate-btree-scan-prefix cursor)))
+      (rove:ok (and (eq stack (btree-scan-cursor-stack cursor)) (= 3 (btree-scan-frame-end frame)))))))
+
 (cl-spec:defproperty branch-prefix-cuts-match-decoded-children
     ((lo (range integer 0 17)) (hi (range integer 0 17)) (n (range integer 1 64)))
   (:about btree-scan-page-children btree-scan-child-range)
@@ -1741,8 +1814,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'make-select-index-tid-iterator)
-                   (lambda (ignored-table ignored-path ignored-environment)
-                     (declare (ignore ignored-table ignored-path ignored-environment))
+                   (lambda (table path environment &optional restart-pair)
+                     (declare (ignore table path environment restart-pair))
                      (let ((rows (list #(1 1) #(1 2))))
                        (make-sql-iterator
                         (lambda () (incf pulls) (when rows (values (pop rows) t)))
@@ -1862,8 +1935,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'make-select-index-tid-iterator)
-                   (lambda (table path environment)
-                     (declare (ignore table path environment))
+                   (lambda (table path environment &optional restart-pair)
+                     (declare (ignore table path environment restart-pair))
                      (let ((tids (loop for block below (length pages)
                                        append (loop for slot from 1 to (if (zerop block) 3 1)
                                                     collect (vector block slot)))))

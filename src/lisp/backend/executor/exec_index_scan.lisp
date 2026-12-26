@@ -213,6 +213,123 @@ leases before initializing a nonempty new domain."
             (error "cannot initialize an index domain under an existing read lease"))
           (call-with-select-index-lease-group *select-index-lease-domain* function)))))
 
+(defvar *portal-index-restart* nil
+  "The admitted physical scan node paired with its owner's mutable (node . lease) pair.")
+
+(defun call-with-portal-index-leases (nodes candidate function)
+  "Lend CANDIDATE a replaceable one-node lease only in a fresh outer domain.
+The enclosing acquisition owns the initial token. Keep a private thread
+list so that every replacement is visible to detachment until cleanup
+restores the original pair. Other plans retain normal domain ownership."
+  (let ((eligible (and candidate nodes (null (rest nodes))
+                       (null *select-index-lease-domain*) (null *select-index-scans*)
+                       (null *select-index-lease-groups*) (null *btree-read-leases*))))
+    (call-with-select-index-lease-domain
+     nodes
+     (lambda ()
+       (let* ((pair (and eligible
+                         (first (select-index-lease-group-leases (first *select-index-lease-groups*)))))
+              (original (cdr pair)))
+         (if (and original (not (btree-read-lease-writer-reentrant-p original)))
+             (let ((*btree-read-leases* (list original))
+                   (*portal-index-restart* (cons candidate pair)))
+               (unwind-protect (funcall function)
+                 (sb-sys:without-interrupts
+                   (let ((current (shiftf (cdr pair) original)))
+                     (unless (eq current original)
+                       (release-btree-read-lease current))))))
+             (let ((*portal-index-restart* nil))
+               (funcall function))))))))
+
+(defun reacquire-select-index-range (scan pair)
+  "Replace the sole lease and return whether the reader had to wait.
+Until acquisition succeeds the group exposes only its released token.
+Transfer cleanup to the portal before opening or validating a path."
+  (let* ((old (select-index-scan-lease scan))
+         (lease (make-btree-read-lease :lock-state (btree-read-lease-lock-state old)
+                                       :thread sb-thread:*current-thread*)))
+    (unless (and (eq old (cdr pair)) (eq old (car *btree-read-leases*))
+                 (eq (btree-read-lease-status old) :released) (null *select-index-scans*))
+      (error "invalid owner for B-tree range restart"))
+    (unwind-protect
+         (prog1 (nth-value 1 (acquire-btree-read-lease lease))
+           (sb-sys:without-interrupts
+             (setf (select-index-scan-lease scan) lease
+                   (car *btree-read-leases*) lease
+                   (cdr pair) lease)))
+      (sb-sys:without-interrupts
+        (unless (eq (cdr pair) lease) (release-btree-read-lease lease))))))
+
+(defun resume-select-index-range (scan pair bound proof path)
+  "Restart inclusively at BOUND. Return the previously checked frame only
+when the original path is still current, and whether acquisition waited."
+  (let* ((waited (reacquire-select-index-range scan pair))
+         (cursor (select-index-scan-cursor scan))
+         (backward (minusp (btree-scan-cursor-step cursor)))
+         (frame (and proof (btree-branch-cache-current-p proof (car pair)) (first path))))
+    (if frame
+        (let ((end (+ (btree-scan-frame-end frame) (btree-scan-cursor-step cursor))))
+          (assert (and (= end (btree-scan-frame-next frame))
+                       (zerop (btree-scan-frame-posting-remaining frame))))
+          (setf (btree-scan-frame-end frame) end
+                (btree-scan-cursor-stack cursor) path))
+        (setf (select-index-scan-cursor scan)
+              (open-btree-scan-cursor-unlocked
+               (car pair)
+               (if backward (btree-scan-cursor-lower cursor) bound)
+               (if backward bound (btree-scan-cursor-upper cursor))
+               :backward-p backward :leaf-scratch (select-index-scan-leaf-scratch scan))))
+    (push scan *select-index-scans*)
+    (values frame waited)))
+
+(declaim (inline pull-held-index-tid))
+(defun pull-held-index-tid (scan pull tid-scratch)
+  (unless (btree-read-lease-active-p (select-index-scan-lease scan))
+    (error "iterator index scan outlived its group lease"))
+  (funcall pull (select-index-scan-cursor scan) (select-index-scan-leaf-scratch scan) tid-scratch))
+
+(defun make-restarting-range-puller (pair)
+  "Inspect each leaf after its first scalar TID. Allow packed lookahead
+inside an isolated prefix or a leaf that declined a cut. The packed reader
+drains before a frame transition and enters the next leaf by scalar pull.
+A saved path stays inaccessible while the private prefix drains. Reuse it
+only after the fresh lease confirms the unchanged-tree proof."
+  ;; Issue the clean token before START-SELECT-INDEX-TIDS opens the path.
+  ;; After one invalidation, use root descent for the rest of this scan.
+  (let ((proof (btree-new-branch-cache (car pair)))
+        (bound nil) (path nil) (tested nil) (held-frames-left 0))
+    (lambda (scan pull tid-scratch)
+      (loop
+        (let ((cursor (select-index-scan-cursor scan)))
+          (if bound
+              (let ((tid (funcall pull cursor (select-index-scan-leaf-scratch scan) tid-scratch)))
+                (when tid (return tid))
+                (multiple-value-bind (frame waited)
+                    (resume-select-index-range scan pair bound proof (shiftf path nil))
+                  (setf tested frame bound nil)
+                  (unless frame (setf proof nil))
+                  ;; A busy reader can queue behind a fresh group of writers
+                  ;; on every leaf. After an actual wait, try the sixteenth
+                  ;; frame that delivers a TID. A restored leaf is already tested.
+                  ;; A fresh descent checks its first leaf against the budget.
+                  (when waited (setf held-frames-left 15))))
+              (let* ((next (if tested pull #'select-index-cursor-next-tid))
+                     (tid (pull-held-index-tid scan next tid-scratch))
+                     (frame (first (btree-scan-cursor-stack cursor))))
+                (when (and tid (not (eq frame tested)))
+                  (if (plusp held-frames-left)
+                      (decf held-frames-left)
+                      (multiple-value-setq (bound path) (isolate-btree-scan-prefix cursor)))
+                  (setf tested (unless bound frame))
+                  (when bound
+                    (unless proof (setf path nil))
+                    (unless (and (eq scan (first *select-index-scans*)) (null (rest *select-index-scans*))
+                                 (eq (select-index-scan-lease scan) (cdr pair)))
+                      (error "unexpected owner for B-tree range prefix"))
+                    (pop *select-index-scans*)
+                    (release-btree-read-lease (cdr pair))))
+                (return tid))))))))
+
 (defun require-select-index-domain-member (relfilenode domain)
   (unless (member relfilenode (select-index-lease-domain-nodes domain) :test #'eql)
     (error "cursor index is outside the enclosing plan lease domain")))

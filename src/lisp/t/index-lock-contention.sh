@@ -263,3 +263,5 @@ echo "$restore_output" | grep -Eq ';; (read )?error:' \
 
 printf 'index-lock-contention: %d synchronized duplicate-key scans over %d rows; gated read lease %s; unrelated INSERT commit completion from lease acquisition %s\n' \
     "$SCANS" "$ROWS" "$search_stats" "$insert_stats"
+
+python3 "$BASE/t/concurrency-ownership.py" --kind range --port "$PORT" --control-port "$CONTROL_PORT"

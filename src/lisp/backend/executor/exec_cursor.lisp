@@ -922,17 +922,19 @@ A join can keep the reopener alive through many subsequent memo hits."
     (unregister-select-index-probe state)
     (setf environment nil)))
 
-(defun make-select-index-tid-iterator (table path environment)
+(defun make-select-index-tid-iterator (table path environment &optional restart-pair)
   "Pull TIDs under the active index group, or read a detached scan's sealed tail.
-The group owns the borrowed lease. A pause copies unread TIDs before the group
-releases it; closing an active scan discards its unread cursor without a copy.
+RESTART-PAIR admits only the portal's isolated prefix reader. A pause
+copies an active cursor's tail before releasing the group's lease.
+Closing either scan discards its unread cursor without a copy.
 The iterator may reuse its TID vector. Read both slots before pulling again.
 Return the private TID state as a second value only for a streaming scan."
   (unless *iterator-index-scan-domain-p*
     (return-from make-select-index-tid-iterator
       (make-buffered-select-index-tid-iterator table path environment)))
   (let ((node (pg-index-relfilenode (select-scan-path-index path)))
-        (state (make-select-index-tid-state :environment environment)))
+        (state (make-select-index-tid-state :environment environment))
+        (restart (when restart-pair (make-restarting-range-puller restart-pair))))
     (with-slots (scan buffered store phase pull-tid tid-row tid-scratch) state
       (values
        (make-sql-iterator
@@ -945,18 +947,16 @@ Return the private TID state as a second value only for a streaming scan."
               (let ((spool (select-index-scan-spool scan)))
                 (if spool
                     (next-detached-select-index-tid state spool)
-                    (progn
-                      (unless (btree-read-lease-active-p (select-index-scan-lease scan))
-                        (error "iterator index scan outlived its group lease"))
-                      (let ((tid (funcall pull-tid (select-index-scan-cursor scan)
-                                          (select-index-scan-leaf-scratch scan) tid-scratch)))
-                        (if tid
-                            (progn
-                              (setf (svref tid-row 0) (car tid) (svref tid-row 1) (cdr tid))
-                              (values tid-row t))
-                            (progn
-                              (unregister-select-index-probe state)
-                              (values nil nil))))))))))
+                    (let ((tid (if restart
+                                   (funcall restart scan pull-tid tid-scratch)
+                                   (pull-held-index-tid scan pull-tid tid-scratch))))
+                      (if tid
+                          (progn
+                            (setf (svref tid-row 0) (car tid) (svref tid-row 1) (cdr tid))
+                            (values tid-row t))
+                          (progn
+                            (unregister-select-index-probe state)
+                            (values nil nil)))))))))
         (lambda ()
           (unwind-protect (close-sql-iterator buffered)
             (when scan
@@ -1114,13 +1114,13 @@ later foreign writes. Own writes and private replacements must read afresh."
         (make-canonical-heap-row-reader columns wire-text-slots))))
 
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
-                                        &key row-destination only-slot rescan reusable-p rejector project-visible)
+                                        &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
 ONLY-SLOT limits decoding. REJECTOR can skip proven mismatches.
 PROJECT-VISIBLE replaces decoding and filtering for a terminal scan.
 It returns a borrowed output vector or NIL to skip the tuple.
 Streaming joins must close before reopening unless finish succeeds."
-  (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment)
+  (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment restart-pair)
     (when (and state rescan)
       (setf (select-index-tid-state-key-reader state) (index-rescan-layout-key-reader rescan)))
     (let* ((reopen-state (and reusable-p rescan state))
@@ -1529,6 +1529,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
      table path *current-snapshot* relation relations
      (copy-query-sort-value *lateral-outer-environment*)
      *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
+     :restart-pair (and (eq node (car *portal-index-restart*)) (cdr *portal-index-restart*))
      :row-destination destination :rejector rejector :project-visible project-visible
      :only-slot (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot))))
 
@@ -4913,7 +4914,8 @@ integer words directly, splitting int8 so neither half needs a bignum."
   "Recognize a filter fully enforced by the currently admitted index range.
 Check after admission because a prepared index scan can fall back to a
 sequential scan. Signed integer bounds preserve SQL ordering and exclude NULL.
-Expression and partial indexes keep their heap filters."
+Expression and partial indexes keep their heap filters. Return the admitted
+path as a second value on success."
   (when (eq (first child) :index-scan)
     (let ((path (matching-physical-index-path child (physical-scan-relation child relations))))
       (when (and path (select-scan-path-range path)
@@ -4921,12 +4923,57 @@ Expression and partial indexes keep their heap filters."
                  (null (physical-index-scan-parameter child))
                  (equal (fifth child) (select-scan-path-qual path)))
         (let ((bounds (where-conjuncts (select-scan-path-qual path))))
-          (every (lambda (term)
-                   (and (member term bounds :test #'equal)
-                        (eq (first term) :binop)
-                        (member (expr-type (third term)) '(:int2 :int4 :int8))
-                        (member (expr-type (fourth term)) '(:int2 :int4 :int8))))
-                 (where-conjuncts qual)))))))
+          (when (every (lambda (term)
+                         (and (member term bounds :test #'equal)
+                              (eq (first term) :binop)
+                              (member (expr-type (third term)) '(:int2 :int4 :int8))
+                              (member (expr-type (fourth term)) '(:int2 :int4 :int8))))
+                       (where-conjuncts qual))
+            (values t path)))))))
+
+(defun restartable-ordered-index-scan (plan relations)
+  "Return the exact physical node of a simple ordered integer range.
+Recheck ordering on the admitted path, just as for ordered aggregates.
+A point cursor, a runtime endpoint or any operation outside a direct
+single-column projection, its enforced filter and plain LIMIT stays
+on the existing lease path."
+  (let* ((node (query-plan-physical plan))
+         (prepared (query-plan-prepared plan))
+         (order (getf prepared :order))
+         (project (if (eq (first node) :limit)
+                      (when (and (typep (second node) '(or null (integer 0)))
+                                 (typep (fifth node) '(or null (integer 0)))
+                                 (null (sixth node)))
+                        (third node))
+                      node))
+         (filter (and (eq (first project) :project) (null (fourth project))
+                      (third project)))
+         (scan (and (eq (first filter) :filter) (third filter)))
+         (path (and scan order (null (rest relations)) (portal-wire-column-slot node)
+                    (notany (lambda (key) (getf prepared key)) '(:ctes :sublinks :set-functions :windows))
+                    (nth-value 1 (index-range-enforces-integer-filter-p (second filter) scan relations)))))
+    (when path
+      (let* ((relation (first relations))
+             (table (getf relation :table))
+             (index (select-scan-path-index path))
+             (range (select-scan-path-range path))
+             (backward (select-index-range-backward-p range)))
+        (when (and (null (getf relation :registered-toast-nodes))
+                   (null (getf relation :row-source))
+                   (null (select-index-range-runtime-terms range))
+                   (select-index-range-ordered-p range)
+                   (eq (eighth scan) (if backward :backward :forward))
+                   (< (select-index-range-equality-count range) (length (pg-index-columns index)))
+                   (every (lambda (type) (member type '(:int2 :int4 :int8))) (index-types index table)))
+          (let* ((terms (where-conjuncts (select-scan-path-qual path)))
+                 (comparisons (index-range-comparisons terms 0))
+                 (proof (copy-path-for-index-order path)))
+            (when (and (= (length terms) (length comparisons))
+                       (notany #'sixth comparisons)
+                       (some (lambda (term) (not (string= "=" (second term)))) comparisons)
+                       (satisfy-index-order table proof order (getf prepared :targets) comparisons)
+                       (eql backward (select-index-range-backward-p (select-scan-path-range proof))))
+              scan)))))))
 
 (defun exact-index-equality-layout (qual child relations)
   "Resolve the invariant part of a single-column equality proof.

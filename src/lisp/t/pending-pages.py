@@ -151,6 +151,23 @@ def run_case(phase, crash=False):
         print(f'artifacts: {server.root}', flush=True)
 
 
+def check_recovered_ranges(server, reader, rows):
+    """Count real lease refills after restart and match both direct projections to the heap."""
+    here = Path(__file__).resolve().parent
+    probe = runpy.run_path(str(here / "btree-range-memory.py"))["range_probe"]
+    server.control(f"(load {json.dumps(str(here / 'btree-range-concurrency.lisp'))})")
+    for direction in ("ASC", "DESC"):
+        ordered = rows if direction == "ASC" else rows[::-1]
+        for pos, column in enumerate(("id", "v")):
+            sql = (f"SELECT {column} FROM shared_page WHERE id>=1 AND id<=1026 "
+                   f"ORDER BY id {direction} LIMIT 1026")
+            with probe(server, reader, index="shared_page_pkey") as stats:
+                result = reader.query(sql)
+            assert result == [[row[pos]] for row in ordered], (column, direction, result[:5], result[-3:])
+            assert stats["opened"] == 1 and stats["private"] > 0 and stats["refills"] > 0, stats
+            print(f"recovered-range: {column} {direction} {stats}", flush=True)
+
+
 def run_mixed_page_crash(phase):
     """Stop one commit with the other XID's edits on the same heap and index pages."""
     server = OwnedLisp(parameters=(("autovacuum", "off"),))
@@ -223,6 +240,7 @@ def run_mixed_page_crash(phase):
             assert any("Index Scan using shared_page_pkey" in row[0] for row in plan), plan
             rows = reader.query("SELECT id,v FROM shared_page ORDER BY id")
             assert rows == [[str(k), str(v)] for k, v in expected.items()], (phase, rows[:6], rows[-3:])
+            check_recovered_ranges(server, reader, rows)
             payloads = reader.query("SELECT payload FROM shared_overflow ORDER BY id")
             assert payloads == [[saved if committed else first], [second]], phase
             for key in (1, 2, 3, 4, 5, 1025, 1026):

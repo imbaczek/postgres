@@ -46,9 +46,10 @@
   "Return true for the backend selected by the test harness."
   (and *backend* (equal "executor-parking" (backend-application-name *backend*))))
 
-(defun resource-parking-capture (minima)
+(defun resource-parking-capture (minima input-files)
   "Capture the parked query's temporary resources and check the requested minima.
-Verify that index scans are detached and record paths for later cleanup checks."
+Check detached index scans and record paths for later cleanup checks.
+For :RELEASED verify that the final input's files disappeared before output."
   (assert (notany #'btree-read-lease-active-p *btree-read-leases*))
   (let* ((entries (when *query-temp-cleanup-owner*
                     (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*)))
@@ -68,7 +69,12 @@ Verify that index scans are detached and record paths for later cleanup checks."
                 collect (query-temp-stream-entry-pathname entry))
           *resource-parking-page-prefix* (length *resource-parking-pages*))
     (destructuring-bind (files-needed readers-needed writers-needed io-needed match-phase indexes-needed) minima
-      (assert (>= (length *resource-parking-paths*) files-needed))
+      (if (eq files-needed :released)
+          (progn
+            (assert input-files)
+            (assert (null *resource-parking-paths*))
+            (assert (every #'query-temp-file-absent-p input-files)))
+          (assert (>= (length *resource-parking-paths*) files-needed)))
       (assert (>= readers readers-needed))
       (assert (>= writers writers-needed))
       (assert (>= io io-needed))
@@ -89,12 +95,13 @@ Verify that index scans are detached and record paths for later cleanup checks."
       (format output "files=~d~%readers=~d~%writers=~d~%io=~d~%pages-before=~d~%"
               (length *resource-parking-paths*) readers writers io *resource-parking-page-prefix*))))
 
-(defun resource-parking-install (root after budget arena &rest minima)
+(defun resource-parking-install (root after budget arena sql-promotion-p &rest minima)
   "Install test-only wrappers for the selected backend and parking point.
 Record executor resources and replace the setting call used to park the query.
 A later HUP reload restores the production functions."
   (parking-native-install root)
   (let ((setting (symbol-function 'sql-setting-value))
+        (input-files nil)
         (plan (symbol-function 'run-select-portal))
         (heap (symbol-function 'heapam-scan))
         (read-page (symbol-function 'buf-acquire-read-page))
@@ -173,10 +180,16 @@ A later HUP reload restores the production functions."
             (if (equal name "pg_lisp_test_resource_park")
                 (progn
                   (incf *resource-parking-visits*)
-                  (if (= *resource-parking-after* *resource-parking-visits*)
-                      (progn
-                        (prog1 (parking-native-wait) (setf *resource-parking-resumed* t)))
-                      "visited"))
+                  ;; Capture input files before the ungrouped ARRAY_AGG closes
+                  ;; its transition state and projects the result.
+                  (when (and (eq (first minima) :released)
+                             (= (1+ *resource-parking-visits*) *resource-parking-after*))
+                    (setf input-files (copy-list *query-temp-files*))
+                    (assert (every #'probe-file input-files)))
+                  (cond
+                    ((/= *resource-parking-after* *resource-parking-visits*) "visited")
+                    (sql-promotion-p "promote")
+                    (t (prog1 (parking-native-wait) (setf *resource-parking-resumed* t)))))
                 (funcall setting name missing-ok)))
           (symbol-function 'sql-setting-value) *parking-native-wrapper*
           (symbol-function 'run-select-portal) *resource-parking-plan-wrapper*
@@ -188,7 +201,7 @@ A later HUP reload restores the production functions."
           *live-operation-parking-test-hook*
           (lambda (point token)
             (declare (ignore token))
-            (when (eq point :after-park) (resource-parking-capture minima)))))
+            (when (eq point :after-park) (resource-parking-capture minima input-files)))))
   t)
 
 (defun resource-parking-verify-cleanup ()
@@ -252,7 +265,6 @@ Clear the test hooks after verification."
 (defun resource-parking-install-sql-promotion (root backend-pid)
   (let ((capture *live-operation-parking-test-hook*)
         (open *live-operation-before-open-hook*)
-        (setting (symbol-function 'sql-setting-value))
         (wait (symbol-function 'physical-promotion-wait-for-sql)))
     (sql-promotion-test-install root backend-pid :normal)
     (let ((park *live-operation-parking-test-hook*))
@@ -267,15 +279,7 @@ Clear the test hooks after verification."
                             (backend-virtual-reader-xid *backend*)))
                 (parking-native-marker "parked")))
             *live-operation-before-open-hook* open))
-    (setf *parking-native-wrapper*
-          (lambda (name &optional missing-ok)
-            (if (equal name "pg_lisp_test_resource_park")
-                (progn
-                  (incf *resource-parking-visits*)
-                  (if (= *resource-parking-after* *resource-parking-visits*) "promote" "visited"))
-                (funcall setting name missing-ok)))
-          (symbol-function 'sql-setting-value) *parking-native-wrapper*
-          (symbol-function 'physical-promotion-wait-for-sql)
+    (setf (symbol-function 'physical-promotion-wait-for-sql)
           (lambda (deadline)
             (let ((result (funcall wait deadline)))
               (when (and result (resource-parking-backend-p))

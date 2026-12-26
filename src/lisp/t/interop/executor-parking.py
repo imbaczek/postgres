@@ -32,8 +32,12 @@ def cases():
             "FROM resource_join_left l FULL JOIN resource_right r ON l.id=r.k")
     sorted_rows = ("SELECT s.id,s.label,{marker} AS marker FROM "
                    "(SELECT id,label FROM resource_left ORDER BY id) s ORDER BY s.id")
+    # Push a complete DataRow past the frame and socket buffers before the fifth visit.
+    # The heap layout and the number of pages crossed by the scan stay the same.
+    pad = "x" * 65536
     result = {
-        "seq_stream": dict(sql="SELECT id,label,{marker} AS marker FROM resource_left",
+        "seq_stream": dict(sql=(f"SELECT id,label,CASE WHEN id<=2 THEN '{pad}' ELSE '' END AS pad,"
+                                "{marker} AS marker FROM resource_left"),
                            after=5, visits=96, raw=True, pages=3, plan="Seq Scan"),
         "join_load": dict(sql=join, after=2, visits=16, files=1, writers=1, io=1,
                           unordered=True, plan="Full", match_phase=":unfinished"),
@@ -43,8 +47,11 @@ def cases():
                                unordered=True, plan="Full", match_phase=":finished"),
         "aggregate_input": dict(sql="SELECT count(*),sum(id),array_agg({marker}) FROM resource_left",
                                 value="label::text", after=3, visits=96, files=1, writers=1, plan="Aggregate"),
-        "aggregate_output": dict(sql="SELECT count(*),sum(id),array_agg(label::text),{marker} AS marker FROM resource_left",
-                                 after=1, visits=1, files=1, plan="Aggregate"),
+        # Observe the spill at the last input, then park at projection after scalar cleanup.
+        "aggregate_output": dict(sql=("SELECT count(*),sum(id),"
+                                      "array_agg(CASE WHEN {marker}=1 THEN label::text END),"
+                                      "{marker} AS marker FROM resource_left"),
+                                 after=97, visits=97, files=":released", plan="Aggregate"),
         "hash_output": dict(sql="SELECT label,count(*),{marker} AS marker FROM resource_left GROUP BY label",
                             after=2, visits=4, files=1, unordered=True, plan="HashAggregate"),
         "sort_input": dict(sql="SELECT id,label FROM resource_left ORDER BY {marker}",
@@ -89,8 +96,8 @@ def scalar(connection, sql):
     return query(connection, sql)[0][0]
 
 
-def wait_until(predicate):
-    deadline = time.monotonic() + 25
+def wait_until(predicate, timeout=25):
+    deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, "executor parking barrier timed out"
         time.sleep(0.025)
@@ -165,13 +172,22 @@ def oracle(port, path):
         connection.close()
 
 
-def control(base, root, expression):
+def control(base, root, expression, timeout=30):
     result = subprocess.run(
         [os.environ.get("SBCL", "sbcl"), "--script", str(base / "t/control-client.lisp"),
          "unix", str(root / "target.sock")], input=expression + "\n(quit)\n",
-        text=True, capture_output=True, timeout=30, check=True)
+        text=True, capture_output=True, timeout=timeout, check=True)
     assert ";; error:" not in result.stdout + result.stderr, result.stdout + result.stderr
     return result.stdout
+
+
+def wait_for_reload(base, root, predicate):
+    # The control client can queue behind a whole-system recompile. Give the
+    # compiler and all probes one deadline, leaving the other barriers alone.
+    timeout = 60
+    deadline = time.monotonic() + timeout
+    expression = f"(if {predicate} :done :waiting)"
+    wait_until(lambda: ":DONE" in control(base, root, expression, deadline - time.monotonic()), timeout)
 
 
 def index_blocks(base, root):
@@ -228,8 +244,7 @@ def finish_failed_case(base, root, case, reader, target, future):
         else:
             assert failure.pgcode == ("57014" if action == "cancel" else "53400"), failure
     flag = "t" if disconnected else "nil"
-    wait_until(lambda: ":DONE" in control(
-        base, root, f"(if (resource-parking-abort-ready-p {flag}) :done :waiting)"))
+    wait_for_reload(base, root, f"(resource-parking-abort-ready-p {flag})")
     expected_visits = case["visits"] if disconnected else case["after"]
     control(base, root, f"(assert (resource-parking-verify-aborted {flag} {expected_visits}))")
     assert scalar(target, "SELECT pg_is_in_recovery()") is False
@@ -266,12 +281,12 @@ def run(base, root, source_port, target_port, target_pid):
         backend_pid = int(scalar(reader, "SELECT pg_backend_pid()"))
         control(base, root, f'(load "{base}/t/live-operation-parking-native.lisp")')
         control(base, root, f'(load "{base}/t/executor-parking-native.lisp")')
+        sql_promotion = os.environ.get("RESOURCE_SQL_PROMOTION") == "1"
         options = [case.get(key, 0) for key in ("files", "readers", "writers", "io")]
         arena = str(case["arena"]) if case.get("arena") else "nil"
         control(base, root, f'(resource-parking-install #p"{root}/" {case["after"]} '
-                f'{case.get("budget", 1)} {arena} ' + " ".join(map(str, options)) +
+                f'{case.get("budget", 1)} {arena} {"t" if sql_promotion else "nil"} ' + " ".join(map(str, options)) +
                 f' {case.get("match_phase", ":any")} {case.get("index_scans", 0)})')
-        sql_promotion = os.environ.get("RESOURCE_SQL_PROMOTION") == "1"
         if sql_promotion:
             control(base, root, f'(load "{base}/t/promotion-sql-native.lisp")')
             control(base, root, f'(resource-parking-install-sql-promotion #p"{root}/" {backend_pid})')
@@ -285,8 +300,9 @@ def run(base, root, source_port, target_port, target_pid):
         paths = [Path(line) for line in (root / "resource-paths").read_text().splitlines()]
         assert all(path.exists() and path.resolve().is_relative_to(root / "copy") for path in paths)
         if case.get("raw"):
-            # The first row flushes immediately. Later frames may share a socket buffer.
-            wait_until(lambda: len(reader.rows_seen) >= 1)
+            # ReadyForQuery can flush a small result all at once. Require a real prefix here.
+            wait_until(lambda: reader.rows_seen or future.done())
+            assert not future.done(), "reader finished while its executor was parked"
             prefix = list(reader.rows_seen)
             assert 1 <= len(prefix) < case["after"]
             assert prefix == before[:len(prefix)]
@@ -325,7 +341,7 @@ def run(base, root, source_port, target_port, target_pid):
         assert normalized(actual, case) == normalized(before, case), (name, actual, before)
         assert scalar(reader, "SELECT current_setting('pg_lisp.resource_effects')") == "trace" + ":b:a" * case["visits"]
         assert all(not path.exists() for path in paths), f"{name} retained spill files"
-        wait_until(lambda: ":NEW" in control(base, root, "(if (parking-native-reloaded-p) :new :old)"))
+        wait_for_reload(base, root, "(parking-native-reloaded-p)")
         control(base, root, f'(assert (resource-parking-verify {case["visits"]} {case.get("pages", 0)} '
                 f'{1 if case.get("arena") else 0} {case.get("repairs", 0)}))')
         assert normalized(query(reader, case["before"]), case) == normalized(before, case)

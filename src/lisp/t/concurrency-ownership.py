@@ -12,8 +12,12 @@ import time
 
 HERE = Path(__file__).resolve().parent
 perf = runpy.run_path(str(HERE / "concurrency-performance.py"))
-wait_for = runpy.run_path(str(HERE / "concurrent-index-ddl.py"))["wait_for"]
+ddl = runpy.run_path(str(HERE / "concurrent-index-ddl.py"))
+wait_for = ddl["wait_for"]
 check = perf["check"]
+ranges = perf["bench"]["matrix"]["matrix"]
+explain_text = ranges["explain_text"]
+range_probe = ranges["range_probe"]
 TABLE = "p16_arbitration"
 
 
@@ -407,10 +411,393 @@ def dml_races(connections, counters):
     return results
 
 
+RANGE_TABLE = "p16_range"
+RANGE_INDEX = "p16_range_ix"
+
+
+def setup_range(db, postings=False):
+    db.query(f"CREATE TABLE {RANGE_TABLE} (tenant int,id int,mark int) WITH (autovacuum_enabled=false)")
+    if postings:
+        values = ",".join(f"(0,{i},{i * 10000 + j})" for j in range(120) for i in (398, 400))
+    else:
+        values = ",".join(f"(0,{i},{i * 10000})" for i in range(2, 401, 2)) + ",(0,null,-1),(1,9,-2)"
+    db.query(f"INSERT INTO {RANGE_TABLE} VALUES " + values)
+    db.query(f"CREATE INDEX {RANGE_INDEX} ON {RANGE_TABLE}(tenant,id)")
+    db.query(f"ANALYZE {RANGE_TABLE}")
+    if not postings:
+        # Keep stale TIDs in the initial leaf until the reader stops.
+        db.query(f"DELETE FROM {RANGE_TABLE} WHERE id>=10 AND id<=256")
+
+
+def ordered_range(direction, limit=100):
+    bounds = "id>=2 AND id<402" if direction == "ASC" else "id>0 AND id<=400"
+    return f"SELECT mark FROM {RANGE_TABLE} WHERE tenant=0 AND {bounds} ORDER BY id {direction} LIMIT {limit}"
+
+
+def check_range_plan(db, query):
+    plan = explain_text(db, "EXPLAIN " + query)
+    check([line.strip().split()[0] for line in plan.splitlines()] == ["Limit", "Project", "Filter", "Index"]
+            and f"Index Scan using {RANGE_INDEX} on {RANGE_TABLE}" in plan, plan)
+
+
+def heap_order(db):
+    sql = f"SELECT mark FROM {RANGE_TABLE} WHERE tenant+0=0 AND id+0>=2 AND id+0<=400 ORDER BY id+0,mark"
+    check("Seq Scan" in explain_text(db, "EXPLAIN " + sql), sql)
+    return [int(row[0]) for row in db.query(sql)]
+
+
+def check_bag(rows, wanted, direction):
+    # Equal keys can have a different TID order after a split.
+    marks = [int(row[0]) for row in rows]
+    keys = [value // 10000 for value in marks]
+    check(sorted(marks) == wanted and keys == sorted(keys, reverse=direction == "DESC"),
+            (direction, len(marks), len(wanted), marks[:6], marks[-6:]))
+
+
+def split_range(writer, counters, edge):
+    def layout(phase):
+        if counters:
+            page_control(counters, f"(range-test-layout :{phase} {edge})", "VERIFIED")
+
+    layout("before")
+    writer.query(f"DELETE FROM {RANGE_TABLE} WHERE id=270")
+    writer.query(f"UPDATE {RANGE_TABLE} SET id=281, mark=2810000 WHERE id=280")
+    writer.query(f"VACUUM {RANGE_TABLE}")
+    layout("vacuum")
+    writer.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,11,110000)")
+    values = ",".join(f"(0,{edge},{edge * 10000 + i})" for i in range(1, 1801))
+    writer.query(f"INSERT INTO {RANGE_TABLE} VALUES " + values + ",(0,402,4020000),(0,0,0)")
+    layout("after")
+
+
+def paused_query(reader, counters, sql, mutate):
+    if not counters:
+        reader.query("BEGIN")
+        try:
+            reader.query("DECLARE p16_scan NO SCROLL CURSOR FOR " + sql)
+            first = reader.query("FETCH 4 FROM p16_scan")
+            check(len(first) == 4, first)
+            mutate()
+            return first + reader.query("FETCH ALL FROM p16_scan")
+        finally:
+            reader.query("ROLLBACK")
+    check_range_plan(reader, sql)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(reader.query, sql)
+        try:
+            page_control(counters, "(range-test-await)", "PAUSED")
+            mutate()
+            check(not pending.done(), "reader escaped before writer commit")
+        finally:
+            page_control(counters, "(range-test-release)", "RELEASED")
+        return pending.result(timeout=10)
+
+
+def split_case(connections, counters, direction):
+    reader, writer, observer = connections
+    setup_range(observer)
+    edge = 400 if direction == "ASC" else 2
+    before = heap_order(observer)
+    check(len(before) == 76, len(before))
+    with range_probe(counters, reader, 4) as observed:
+        rows = paused_query(reader, counters, ordered_range(direction), lambda: split_range(writer, counters, edge))
+    check_bag(rows, before, direction)
+    if counters:
+        check(observed == dict(opened=1, pulls=2000, private=199, refills=1, restored=0), observed)
+
+    after = sorted([value for value in before if value not in (2700000, 2800000)]
+                   + [2810000, 110000] + [edge * 10000 + i for i in range(1, 1801)])
+    check(heap_order(observer) == after, "heap after committed split")
+    observer.query(f"ANALYZE {RANGE_TABLE}")
+    refreshed = []
+    for order in ("ASC", "DESC"):
+        sql = ordered_range(order, 2400)
+        if counters:
+            check_range_plan(reader, sql)
+        with range_probe(counters, reader) as stats:
+            check_bag(reader.query(sql), after, order)
+        if counters:
+            check(stats["opened"] == 1 and stats["pulls"] >= len(after), stats)
+        refreshed.append(stats)
+    observer.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="split-" + direction, original=len(before), committed=len(after),
+                observed=observed, refreshed=refreshed)
+
+
+def posting_case(connections, counters, direction, remove_edge=False):
+    """Stop four TIDs into one posting. Its neighbor is the restart key."""
+    reader, writer, observer = connections
+    setup_range(observer, postings=True)
+    edge = 400 if direction == "ASC" else 398
+    if remove_edge:
+        observer.query(f"DELETE FROM {RANGE_TABLE} WHERE id={edge}")
+    before = heap_order(observer)
+
+    def mutate():
+        if counters:
+            page_control(counters, f"(range-test-layout :postings {edge})", "VERIFIED")
+        if remove_edge:
+            writer.query(f"VACUUM {RANGE_TABLE}")
+            writer.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,401,4010000)")
+        else:
+            values = ",".join(f"(0,{edge},{edge * 10000 + i})" for i in range(120, 1920))
+            writer.query(f"INSERT INTO {RANGE_TABLE} VALUES " + values)
+        if counters:
+            phase = "gap" if remove_edge else "split"
+            page_control(counters, f"(range-test-layout :{phase} {edge})", "VERIFIED")
+
+    with range_probe(counters, reader, 4) as observed:
+        rows = paused_query(reader, counters, ordered_range(direction, 241), mutate)
+    check_bag(rows, before, direction)
+    if counters:
+        check(observed == dict(opened=1, pulls=121 if remove_edge else 2040, private=120, refills=1, restored=0),
+              observed)
+    after = before if remove_edge else sorted(before + [edge * 10000 + i for i in range(120, 1920)])
+    check(heap_order(observer) == after, "heap after posting change")
+    if remove_edge:
+        check(observer.query(f"SELECT mark FROM {RANGE_TABLE} WHERE id=401") == [["4010000"]], edge)
+    observer.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="missing-edge" if remove_edge else "posting-" + direction,
+                original=len(before), committed=len(after) + int(remove_edge), observed=observed)
+
+
+def wait_for_range_refill(reader, observer):
+    wait_for("the reader to queue for B-tree refill",
+             lambda: observer.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                                    f"WHERE pid={reader.backend_pid}") ==
+             [["LWLock", "BtreeRelation"]])
+
+
+def cancelled_range(connections, counters, queued):
+    """Cancel during a private prefix or while a known writer prevents refill."""
+    reader, writer, observer = connections
+    setup_range(observer)
+    observer.query(f"CREATE UNIQUE INDEX p16_mark ON {RANGE_TABLE}(mark)")
+    query = ordered_range("ASC")
+    check_range_plan(reader, query)
+
+    def cancel():
+        check(observer.query(f"SELECT pg_cancel_backend({reader.backend_pid})") == [["t"]], queued)
+        check(pending.result(timeout=5) == ("error", "57014"), queued)
+
+    with range_probe(counters, reader, 4) as observed, ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(reader.observe, query)
+        try:
+            page_control(counters, "(range-test-await)", "PAUSED")
+            if queued:
+                sql = f"INSERT INTO {RANGE_TABLE} VALUES (0,404,4040000)"
+                with paused_writer(pool, writer, counters, RANGE_TABLE, "insert", sql):
+                    page_control(counters, "(range-test-release)", "RELEASED")
+                    wait_for_range_refill(reader, observer)
+                    cancel()
+            else:
+                cancel()
+        finally:
+            page_control(counters, "(range-test-release)", "RELEASED")
+    check(observed["opened"] == 1 and observed["refills"] == int(queued) and not observed["restored"], observed)
+    check(observed["private"] == (199 if queued else 4), observed)
+    reader.query(f"INSERT INTO {RANGE_TABLE} VALUES (0,11,110000)")
+    check_bag(reader.query(query), heap_order(observer), "ASC")
+    observer.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="cancel-refill" if queued else "cancel-prefix", tag="57014", observed=observed)
+
+
+def range_admission(reader, counters):
+    """The same SQL under an unbounded Execute must keep ordinary portal ownership."""
+    setup_range(reader)
+    query = ordered_range("ASC", 4)
+    check_range_plan(reader, query)
+    expected = [[str(i * 10000)] for i in (2, 4, 6, 8)]
+    with range_probe(counters, reader) as short:
+        check(reader.query(query) == expected, query)
+    check(short == dict(opened=1, pulls=4, private=4, refills=0, restored=0), short)
+    with range_probe(counters, reader) as excluded:
+        for other in (query.replace("mark", "mark+0"), query.replace("id ASC", "id+0 ASC"),
+                      f"WITH earlier AS ({query}) SELECT * FROM earlier"):
+            check(reader.query(other) == expected, other)
+        both = query.replace("SELECT mark", "SELECT id,mark")
+        check(reader.query(both) == [[str(i), str(i * 10000)] for i in (2, 4, 6, 8)], both)
+        point = query.replace("id>=2 AND id<402", "id=4")
+        check(reader.query(point) == expected[1:2], point)
+        check("Index Scan" in explain_text(reader, "EXPLAIN ANALYZE " + query), query)
+        reader.send(b"P", b"\0" + query.encode() + bytes(3))
+        reader.send(b"B", bytes(8))
+        reader.send(b"E", bytes(5))
+        reader.send(b"S", b"")
+        frames = ddl["utility_frames"](reader)
+        check([kind for kind, _ in frames] == [b"1", b"2"] + [b"D"] * 4 + [b"C", b"Z"], frames)
+        check([reader.data_row(body) for kind, body in frames if kind == b"D"] == expected, frames)
+    check(excluded["opened"] == 0, excluded)
+    reader.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="range-admission", limit=short, excluded=excluded)
+
+
+def queued_range(connections, counters, query, changed, cancel=False):
+    """Force one condition wait, then finish the scan or cancel with its replacement lease held."""
+    reader, writer, observer = connections
+    with range_probe(counters, reader, 4) as queued, ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(reader.observe if cancel else reader.query, query)
+        try:
+            page_control(counters, "(range-test-await)", "PAUSED")
+            if changed:
+                sql = f"INSERT INTO {RANGE_TABLE} VALUES (0,4001,0,12001)"
+                with paused_writer(pool, writer, counters, RANGE_TABLE, "insert", sql):
+                    page_control(counters, "(range-test-release)", "RELEASED")
+                    wait_for_range_refill(reader, observer)
+            elif cancel:
+                page_control(counters, "(range-test-unchanged-writer t)", "QUEUED")
+                page_control(counters, "(range-test-await)", "PAUSED")
+                check(observer.query(f"SELECT pg_cancel_backend({reader.backend_pid})") == [["t"]], query)
+            else:
+                page_control(counters, "(range-test-unchanged-writer)", "QUEUED")
+            rows = pending.result(timeout=10)
+            if cancel:
+                check(rows == ("error", "57014"), rows)
+        finally:
+            page_control(counters, "(range-test-release)", "RELEASED")
+    return rows, queued
+
+
+def trailing_keys(connections, counters):
+    """Check a full resume key longer than ORDER BY, with varying NULL encodings."""
+    reader, writer, observer = connections
+    reader.query(f"CREATE TABLE {RANGE_TABLE}(tenant smallint,id bigint,suffix int,mark int) "
+                 "WITH (autovacuum_enabled=false)")
+    reader.query(f"INSERT INTO {RANGE_TABLE} SELECT 0,(i-1)/3+1,CASE WHEN i%3=0 THEN NULL ELSE i%3 END,i "
+                 "FROM generate_series(1,12000) AS s(i)")
+    reader.query(f"CREATE INDEX {RANGE_INDEX} ON {RANGE_TABLE}(tenant,id,suffix)")
+    reader.query(f"ANALYZE {RANGE_TABLE}")
+    writer.query("CREATE TABLE p16_unrelated(id int) WITH (autovacuum_enabled=false)")
+    reader.query("CHECKPOINT")
+    observed = []
+    ordered = {}
+
+    def verify(rows, direction="ASC", offset=0):
+        marks = [int(row[0]) for row in rows]
+        start = offset + 1 if direction == "ASC" else 6001 - offset
+        keys = [(mark - 1) // 3 for mark in marks]
+        check(sorted(marks) == list(range(start, start + 6000)) and
+              keys == sorted(keys, reverse=direction == "DESC"),
+              (direction, offset, marks[:5], marks[-5:]))
+
+    for direction in ("ASC", "DESC"):
+        for offset in (0, 3):
+            sql = (f"SELECT mark FROM {RANGE_TABLE} WHERE tenant=0 AND id>=1 AND id<=4000 "
+                   f"ORDER BY id {direction} LIMIT 6000" + (" OFFSET 3" if offset else ""))
+            if counters:
+                if offset:
+                    # select-scan-order-request leaves the full sort in place with OFFSET.
+                    check("Sort" in explain_text(reader, "EXPLAIN " + sql), sql)
+                else:
+                    check_range_plan(reader, sql)
+            with range_probe(counters, reader) as stats:
+                verify(reader.query(sql), direction, offset)
+            if not offset:
+                ordered[direction] = sql
+            if counters:
+                if offset:
+                    check(not stats["opened"], stats)
+                else:
+                    check(stats["opened"] == 1 and stats["pulls"] == 6000 and
+                          stats["restored"] == stats["refills"] > 1, stats)
+            observed.append(stats)
+    ascending = ordered["ASC"]
+    # Even an unrelated write expires the initial clean token. No later refill may revive it.
+    with range_probe(counters, reader, 4) as invalidated:
+        verify(paused_query(reader, counters, ascending,
+                            lambda: writer.query("INSERT INTO p16_unrelated VALUES (1)")))
+    reader.query("BEGIN")
+    try:
+        reader.query("INSERT INTO p16_unrelated VALUES (2)")
+        with range_probe(counters, reader) as dirty:
+            verify(reader.query(ascending))
+    finally:
+        reader.query("ROLLBACK")
+    for stats in (invalidated, dirty):
+        if counters:
+            check(stats["pulls"] == 6000 and stats["refills"] > 1 and not stats["restored"], stats)
+        observed.append(stats)
+    if counters:
+        # Reuse the clean path in DESC and force a fresh root descent in ASC.
+        observer.query(f"CREATE UNIQUE INDEX p16_mark ON {RANGE_TABLE}(mark)")
+        observer.query("CHECKPOINT")
+        for changed, direction, baseline in ((False, "DESC", observed[2]), (True, "ASC", observed[0])):
+            query = ordered[direction]
+            check_range_plan(reader, query)
+            rows, queued = queued_range(connections, counters, query, changed)
+            verify(rows, direction)
+            # With a root descent the reserved slot occupies one of the
+            # 15 frames. With reuse it belongs to the already checked leaf.
+            held = 14 if changed else 15
+            check(queued["pulls"] == 6000 and 1 < queued["refills"] == baseline["refills"] - held, queued)
+            check(queued["restored"] == (0 if changed else queued["refills"]), queued)
+            observed.append(queued)
+        observer.query("CHECKPOINT")
+        _, cancelled = queued_range(connections, counters, ordered["DESC"], False, cancel=True)
+        check(cancelled["refills"] == cancelled["restored"] == 1 and
+              cancelled["pulls"] == cancelled["private"] + 1, cancelled)
+        verify(reader.query(ordered["DESC"]), "DESC")
+        observed.append(cancelled)
+    writer.query("DROP TABLE p16_unrelated")
+    reader.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="nullable-trailing-key", observed=observed)
+
+
+def drop_during_range(connections, counters):
+    """The registered reader must outlive index invalidation and delay physical removal."""
+    reader, dropper, observer = connections
+    setup_range(observer)
+    expected = heap_order(observer)
+    sql = ordered_range("ASC")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = None
+
+        def invalidate():
+            nonlocal pending
+            pending = pool.submit(dropper.query, f"DROP INDEX CONCURRENTLY {RANGE_INDEX}")
+            if counters:
+                ddl["wait_for_dependencies"](counters, dropper)
+            else:
+                wait_for("the C cursor to block index removal", lambda: observer.query(
+                    f"SELECT {reader.backend_pid}=ANY(pg_blocking_pids({dropper.backend_pid}))") == [["t"]])
+            state = ddl["index_state"](observer, RANGE_INDEX)
+            check(state == [["f", "t", "t"]] and not pending.done(), state)
+
+        with range_probe(counters, reader, 4) as observed:
+            rows = paused_query(reader, counters, sql, invalidate)
+        pending.result(timeout=10)
+    check_bag(rows, expected, "ASC")
+    check(ddl["index_state"](observer, RANGE_INDEX) == [], "index still present")
+    check_bag(reader.query(sql), expected, "ASC")
+    if counters:
+        check(observed["refills"] == 1 and observed["private"] == 199, observed)
+    observer.query(f"DROP TABLE {RANGE_TABLE}")
+    return dict(case="drop-during-range", rows=len(rows), observed=observed)
+
+
+def range_races(connections, counters):
+    """C holds a partially fetched cursor. Lisp stops inside the simple-query iterator."""
+    if counters:
+        for name in ("btree-range-concurrency.lisp", "page-mutation-concurrency.lisp", "dml-page-concurrency.lisp"):
+            page_control(counters, f"(progn (load {json.dumps(str(HERE / name))}) :loaded)", "LOADED")
+    results = [split_case(connections, counters, direction) for direction in ("ASC", "DESC")]
+    results.extend(posting_case(connections, counters, direction) for direction in ("ASC", "DESC"))
+    results.append(posting_case(connections, counters, "ASC", remove_edge=True))
+    results.append(drop_during_range(connections, counters))
+    results.append(trailing_keys(connections, counters))
+    if counters:
+        results.append(range_admission(connections[0], counters))
+        results.extend(cancelled_range(connections, counters, queued) for queued in (False, True))
+    return results
+
+
 def run(connections, control, cases):
     for db in connections:
         db.socket.settimeout(15)
     counters = perf["bench"]["matrix"]["RangeCounters"](control) if control else None
+    if cases == ["range"]:
+        return range_races(connections, counters)
     connections[0].query(f"CREATE TABLE {TABLE} (id int PRIMARY KEY, v int)")
     results = []
     try:
@@ -441,7 +828,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--postgres-bin", type=Path)
     source.add_argument("--port", type=int, help="already running disposable native fixture")
-    parser.add_argument("--kind", choices=("unique", "row", "vacuum"))
+    parser.add_argument("--kind", choices=("unique", "row", "vacuum", "range"))
     parser.add_argument("--control-port", type=int, help="native server control REPL on loopback")
     args = parser.parse_args()
     cases = []
@@ -451,6 +838,10 @@ def main():
         cases.extend(("update", "delete"))
     if args.kind in (None, "vacuum"):
         cases.append("vacuum")
+    if args.kind == "range":
+        cases.append("range")
+        if args.port and not args.control_port:
+            parser.error("range tests on an existing native server require --control-port")
     if args.port:
         with ExitStack() as stack:
             connect = perf["reference"]["memory"]["MeasuredConnection"]

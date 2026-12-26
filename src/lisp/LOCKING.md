@@ -424,3 +424,44 @@ deletion rereads the last page even if validation just visited it.
 The new extension observation class changes counter offsets. Restart
 and recompile observers when upgrading from stage 3. No page or WAL
 format changes.
+
+## B-tree range readers after stage 5
+
+The [cut and restart protocol](BTREE-RANGE.md) changes one simple-query
+path. Table admission and the registered snapshot protect relation
+lifetime and visibility until the query finishes. The shared B-tree
+lease protects descent. Returning that credit never surrenders the
+table to DROP, TRUNCATE or physical replacement.
+
+Only the outer group with a single lease may replace it. A private
+prefix is absent from the active scan list and cannot be detached.
+Its group and thread list contain the same released token. There is
+no reader credit to prevent a writer from splitting the tree. Each
+restart waits for a new read lease without another index or heap
+content lock held. On acquisition, move the fresh credit into the
+existing cleanup scope with interrupts masked. Scope exit releases
+the current token and restores the original released token for
+idempotent outer cleanup.
+
+A strict cut separates whole keys. An active posting remains on the
+private side. Reuse ancestors only when the original clean proof is
+still current under the new lease. Otherwise re-descend at the whole
+first unconsumed key. A split, rollback or deletion can change the
+path. MVCC still requires checking every fetched heap tuple. The
+protocol follows
+[C's protection against TID recycling](../backend/access/nbtree/README#L443)
+with inclusive root descent in place of a saved right link.
+
+On a busy tree, repeated releases can leave a reader queuing behind
+successive groups of writers. Only a refill that actually waited can
+defer the next cut. Hold the fresh lease for 15 new leaf frames that
+deliver a TID, then try the next cut. Empty leaves do not count.
+The rule changes no lock order or priority. A reader can still wait
+through a long burst of writers. A writer can wait through a long
+posting or a client stalled while a lease is held.
+
+The page, posting, WAL, lock-state and portal structure layouts are
+unchanged. Reload between requests to install the new iterator and
+executor functions together. Existing suspended portals retain their
+ordinary detached scans. Index updates, equality scans, extended
+execution, unproven cuts and more complex plans keep their leases.

@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 memory = runpy.run_path(str(HERE / "workload-memory.py"))
 wire = runpy.run_path(str(HERE / "hash-join.py"))
+wait_for = runpy.run_path(str(HERE / "concurrent-index-ddl.py"))["wait_for"]
 from parking_wire import explain_text
 
 VARIANTS = (("sequential", None), ("equality", "tenant"), ("bounded", "tenant, id"))
@@ -55,6 +56,27 @@ def install_tid_counter(server):
               (setf (symbol-function 'pg::make-btree-plain-leaf-tid-puller)
                     (lambda () (observe (funcall make-pull)))))))
     """)
+
+
+@contextlib.contextmanager
+def range_probe(counters, reader, pause=0, index="p16_range_ix"):
+    """Count actual wire pulls separately from EXPLAIN ANALYZE. Restore the hooks before timing."""
+    metrics = {}
+    if not counters:
+        yield metrics
+        return
+    response = counters.control(f"(range-test-arm {reader.backend_pid} {pause} {json.dumps(index)})")
+    memory["check"](":ARMED" in response, response)
+    try:
+        yield metrics
+    except Exception as error:
+        error.add_note(counters.control("(range-test-owners)"))
+        raise
+    finally:
+        response = counters.control("(range-test-finish)")
+        counts = re.search(r"RANGE=(\d+) (\d+) (\d+) (\d+) (\d+)", response)
+        memory["check"](counts and ":VERIFIED" in response, response)
+        metrics.update(zip(("opened", "pulls", "private", "refills", "restored"), map(int, counts.groups())))
 
 
 def install_index_choice(server):
@@ -136,6 +158,11 @@ def run_matrix(server, connection, args, variant, table_pages):
             counters = collect_lookup_work(server, connection, query, variant, table_pages)
             if variant == "bounded":
                 assert counters["candidate_tids"] == len(expected), (query, counters)
+                if not args.expect_coarse_range:
+                    with range_probe(server, connection, index="range_workload_ix") as stats:
+                        execute()
+                    assert stats["opened"] == 1 and stats["pulls"] == len(expected), (query, stats)
+                    counters["wire"] = stats
             measured = memory["measure"](server, execute, None)
             print(json.dumps(dict(
                 variant=variant, rows=args.rows, selectivity_basis_points=points, limit=limit,
@@ -143,14 +170,28 @@ def run_matrix(server, connection, args, variant, table_pages):
             )), flush=True)
 
 
-def install_writer_probe(server, variant, reader_ready, writer_ready, release):
+def install_writer_probe(server, variant, reader_ready, writer_ready, release, mid_scan, reader_pid, writer_pid):
     # Scalar top-N visits pages without constructing a row reader. Pause
     # both sequential paths with the first table page already acquired.
     sequential = variant == "sequential"
-    reader = "pg::buf-acquire-read-page" if sequential else "pg::range-probe-pull"
-    pull = ("(let ((page (apply reader args))) "
-            "  (when (and page (eql (second args) heap) (eq (fourth args) :main)) (pause-reader)) page)"
-            if sequential else "(progn (pause-reader) (apply reader args))")
+    if sequential:
+        reader = "pg::buf-acquire-read-page"
+        pull = ("(let ((page (apply reader args))) "
+                "  (when (and page (eql (second args) heap) (eq (fourth args) :main)) (pause-reader)) page)")
+    elif mid_scan:
+        # A scalar decoder can be just inside a new leaf, before the cut.
+        # Pause after the iterator has delivered the same candidate on either revision.
+        reader = "pg::make-select-index-tid-iterator"
+        pull = ("(multiple-value-bind (iterator state) (apply reader args) "
+                "  (let ((next (pg::sql-iterator-next-function iterator))) "
+                "    (setf (pg::sql-iterator-next-function iterator) "
+                "          (lambda () (multiple-value-bind (tid present) (funcall next) "
+                "            (when (and present (= (incf pulls) 16)) (pause-reader)) "
+                "            (values tid present))))) "
+                "  (values iterator state))")
+    else:
+        reader = "pg::make-select-index-tid-iterator"
+        pull = "(progn (pause-reader) (apply reader args))"
     server.control(
         "(let* ((pg::*backend* (pg::make-backend :database \"postgres\")) "
         f"       (reader (symbol-function '{reader})) "
@@ -158,8 +199,10 @@ def install_writer_probe(server, variant, reader_ready, writer_ready, release):
         "       (index (pg::lookup-index \"range_workload_ix\")) "
         "       (target (and index (pg::pg-index-relfilenode index))) "
         '       (heap (pg::pg-class-relfilenode (pg::lookup-table "range_workload"))) '
-        "       (reader-armed t) (writer-armed t)) "
-        "  (declare (ignorable heap)) "
+        f"       (scan-backend (pg::lookup-backend {reader_pid})) "
+        f"       (insert-backend (pg::lookup-backend {writer_pid})) "
+        "       (reader-armed t) (writer-armed t) (pulls 0)) "
+        "  (declare (ignorable heap pulls)) "
         "  (defparameter pg::*range-probe-reader* reader) "
         "  (defparameter pg::*range-probe-writer* writer) "
         "  (defparameter pg::*range-probe-wait-ms* nil) "
@@ -168,17 +211,18 @@ def install_writer_probe(server, variant, reader_ready, writer_ready, release):
         f"  (setf (symbol-function '{reader}) "
         "        (lambda (&rest args) "
         "          (declare (dynamic-extent args)) "
-        "          (flet ((pause-reader () (when reader-armed "
+        "          (flet ((pause-reader () (when (and reader-armed (eq pg::*backend* scan-backend)) "
         "            (setf reader-armed nil) "
         f"            (with-open-file (marker {json.dumps(str(reader_ready))} :direction :output) "
-        '              (write-line "ready" marker)) '
-        f"            (loop until (probe-file {json.dumps(str(release))}) "
-        "                  do (pg::check-for-interrupts) (sleep 0.001)) "
+        "              (format marker \"~d~%\" (count-if #'pg::btree-read-lease-active-p pg::*btree-read-leases*))) "
+        f"            (loop repeat 30000 until (probe-file {json.dumps(str(release))}) "
+        "                  do (pg::check-for-interrupts) (sleep 0.001) finally (unless (probe-file "
+        f"                     {json.dumps(str(release))}) (error \"reader barrier expired\"))) "
         "            (setf pg::*range-probe-release-tick* (get-internal-real-time))))) "
         f"            {pull})) "
         "        (symbol-function 'pg::call-with-btree-relation-write-lock) "
-        "        (lambda (node callback) "
-        "          (if (and writer-armed target (= node target)) "
+        "        (lambda (node callback &key stop-requested-p) "
+        "          (if (and writer-armed target (= node target) (eq pg::*backend* insert-backend)) "
         "              (progn "
         "                (setf writer-armed nil) "
         f"                (with-open-file (marker {json.dumps(str(writer_ready))} :direction :output) "
@@ -193,24 +237,27 @@ def install_writer_probe(server, variant, reader_ready, writer_ready, release):
         "                                     (and pg::*range-probe-release-tick* "
         "                                          (/ (* 1000 (- acquired pg::*range-probe-release-tick*)) "
         "                                             internal-time-units-per-second)))) "
-        "                             (funcall callback))))) "
-        "              (funcall writer node callback)))))"
+        "                             (funcall callback)) :stop-requested-p stop-requested-p))) "
+        "              (funcall writer node callback :stop-requested-p stop-requested-p)))))"
     )
     return reader
 
 
-def writer_probe(server, connection, rows, variant):
+def writer_probe(server, connection, rows, variant, mid_scan, expect_coarse):
+    blocked = variant == "equality" or (variant == "bounded" and (not mid_scan or expect_coarse))
     points, limit = 5000, 10000
     query, expected = workload(rows, points, limit)
     plan = explain_text(connection, "EXPLAIN " + query)
     assert ("Seq Scan" in plan) == (variant == "sequential"), plan
     assert plan.startswith("Limit") == (variant == "bounded"), plan
     with contextlib.closing(memory["connect"](server)) as writer:
-        writer.query("BEGIN")
+        if not mid_scan:
+            writer.query("BEGIN")
         markers = tuple(server.root / f"range-{variant}-{kind}"
                         for kind in ("reader-ready", "writer-ready", "reader-release"))
         reader_ready, writer_ready, release = markers
-        reader_hook = install_writer_probe(server, variant, *markers)
+        reader_hook = install_writer_probe(server, variant, *markers, mid_scan,
+                                            connection.backend_pid, writer.backend_pid)
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 read = pool.submit(connection.query, query)
@@ -219,17 +266,22 @@ def writer_probe(server, connection, rows, variant):
                     wait_for_file(reader_ready, server.process)
                     start = time.monotonic()
                     write = pool.submit(writer.query, "INSERT INTO range_workload VALUES (0,-2)")
-                    if variant == "sequential":
+                    if not blocked:
                         write.result(timeout=10)
                         write_ms = 1000 * (time.monotonic() - start)
                         assert not read.done()
                     else:
                         wait_for_file(writer_ready, server.process)
+                        # The marker precedes lock acquisition. Require an actual queued writer.
+                        with contextlib.closing(memory["connect"](server)) as witness:
+                            wait_for("the writer to queue for this B-tree", lambda: witness.query(
+                                "SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                                f"WHERE pid={writer.backend_pid}") == [["LWLock", "BtreeRelation"]])
                         assert not write.done()
                 finally:
                     release.touch()
                 write.result(timeout=120)
-                if variant != "sequential":
+                if blocked:
                     write_ms = 1000 * (time.monotonic() - start)
                 assert read.result(timeout=120) == expected
             response = server.control(
@@ -237,10 +289,16 @@ def writer_probe(server, connection, rows, variant):
                 '         (or pg::*range-probe-after-release-ms* 0) '
                 '         (not (null pg::*range-probe-after-release-ms*)))'
             )
-            assert ("\nACQUIRED-AFTER=T\n" in response) == (variant != "sequential"), response
+            credits = int(reader_ready.read_text())
+            assert credits == int(blocked), (variant, credits, response)
+            assert ("\nACQUIRED-AFTER=T\n" in response) == blocked, (credits, response)
+            if variant != "sequential":
+                assert writer_ready.exists(), "writer never touched the scan index"
             wait_ms, after_release_ms = map(float, re.search(r"WAIT=([\d.]+) ([\d.]+)", response).groups())
             print(json.dumps(dict(phase="writer_probe", variant=variant, rows=rows,
-                                  selectivity_basis_points=points, limit=limit,
+                                  selectivity_basis_points=points, limit=limit, reader_credits=credits,
+                                  writer_queued=blocked, committed_while_paused=mid_scan and not blocked,
+                                  paused_after_tids=16 if mid_scan and variant != "sequential" else 0,
                                   writer_btree_wait_ms=wait_ms, writer_after_release_ms=after_release_ms,
                                   writer_statement_ms=write_ms)), flush=True)
         finally:
@@ -248,7 +306,10 @@ def writer_probe(server, connection, rows, variant):
                 f"(setf (symbol-function '{reader_hook}) pg::*range-probe-reader* "
                 "      (symbol-function 'pg::call-with-btree-relation-write-lock) pg::*range-probe-writer*)"
             )
-        writer.query("ROLLBACK")
+        if mid_scan:
+            writer.query("DELETE FROM range_workload WHERE id=-2")
+        else:
+            writer.query("ROLLBACK")
 
 
 def main():
@@ -258,16 +319,23 @@ def main():
                         help="basis points of the whole table")
     parser.add_argument("--limit", action="append", type=int, choices=LIMITS)
     parser.add_argument("--writer-only", action="store_true", help="measure an aligned same-table writer overlap")
+    parser.add_argument("--mid-scan", action="store_true", help="pause after 16 pulls and time an autocommit INSERT")
+    parser.add_argument("--expect-coarse-range", action="store_true", help="compare a source predating range restarts")
     args = parser.parse_args()
+    if args.mid_scan and not args.writer_only:
+        parser.error("--mid-scan requires --writer-only")
     if args.rows < 10000 or args.rows % 10000:
         parser.error("rows must be a positive multiple of 10,000")
     server = memory["OwnedLisp"]()
     try:
         server.start()
         with contextlib.closing(memory["connect"](server)) as connection:
-            seed(connection, args.rows)
+            seed(connection, args.rows, "WITH (autovacuum_enabled=false)")
             pages = heap_pages(server)
-            install_tid_counter(server)
+            if not args.writer_only and not args.expect_coarse_range:
+                server.control(f"(load {json.dumps(str(HERE / 'btree-range-concurrency.lisp'))})")
+            if not args.writer_only:
+                install_tid_counter(server)
             install_index_choice(server)
             for variant, columns in VARIANTS:
                 if columns:
@@ -275,7 +343,7 @@ def main():
                 if args.writer_only:
                     if columns:
                         server.control("(setf pg::*range-benchmark-force-index* t)")
-                    writer_probe(server, connection, args.rows, variant)
+                    writer_probe(server, connection, args.rows, variant, args.mid_scan, args.expect_coarse_range)
                 else:
                     run_matrix(server, connection, args, variant, pages)
                 if columns:

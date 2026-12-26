@@ -65,7 +65,8 @@ def seed(db, case, kind, rows):
     key = "" if case in ("heap", "scan") else " PRIMARY KEY"
     tables = sorted({table(case, slot) for slot in range(SLOTS)})
     for slot, name in enumerate(tables):
-        db.query(f"CREATE TABLE {name} (id int{key}, v int, payload {sql_type}) "
+        key_type = {"int2": "smallint", "int8": "bigint"}.get(kind, "int") if case == "range" else "int"
+        db.query(f"CREATE TABLE {name} (id {key_type}{key}, v int, payload {sql_type}) "
                  "WITH (autovacuum_enabled=false)")
         width = rows // len(tables)
         db.query(f"INSERT INTO {name} SELECT i, 0, {expression} FROM "
@@ -85,10 +86,29 @@ def seed(db, case, kind, rows):
     return tables
 
 
+def range_reader(db, args):
+    """Fetch half the heap while rival transactions update versions in that interval.
+    Sorting the equivalent heap expression gives a stable oracle across snapshots.
+    Keep the reader and writer latency distributions separate.
+    """
+    width = args.rows // 2
+    sql = f"SELECT payload FROM work_0 WHERE id>=1 AND id<={width} ORDER BY id DESC LIMIT {width}"
+    plan = reference["memory"]["explain_text"](db, "EXPLAIN " + sql)
+    check("Sort" not in plan and plan.startswith("Limit") and "using work_0_pkey" in plan, plan)
+    expected = db.query(f"SELECT payload FROM work_0 WHERE id+0>0 AND id+0<={width} ORDER BY id+0 DESC")
+    check(len(expected) == width and db.query(sql) == expected, (width, plan))
+    # One long read for each eight short transactions per writer.
+    return [(sql, [f"SELECT {width}"], expected)] * ((args.transactions + 7) // 8), plan
+
+
+def writer_base(case, slot, rows):
+    return slot * (rows // (2 * SLOTS if case == "range" else SLOTS))
+
+
 def requests(case, slot, kind, args):
     """Give each client a disjoint initial range. Inserts exercise the shared tail."""
     name = table(case, slot)
-    base = slot * (args.rows // SLOTS)
+    base = writer_base(case, slot, args.rows)
     for txn in range(args.transactions):
         if case == "scan":
             width = args.rows // SLOTS
@@ -112,10 +132,13 @@ def requests(case, slot, kind, args):
             delete = base + n * 2 + 1
             new = args.rows + delete
             value = re.sub(r"\bi\b", str(new), TYPES[kind][1])
-            sql.extend((f"UPDATE {name} SET v=v+1 WHERE id={delete + 1}",
-                        f"DELETE FROM {name} WHERE id={delete}",
-                        f"INSERT INTO {name} VALUES ({new},2,{value})"))
-            tags.extend(("UPDATE 1", "DELETE 1", "INSERT 0 1"))
+            sql.append(f"UPDATE {name} SET v=v+1 WHERE id={delete + 1}")
+            tags.append("UPDATE 1")
+            if case != "range":
+                sql.append(f"DELETE FROM {name} WHERE id={delete}")
+                tags.append("DELETE 1")
+            sql.append(f"INSERT INTO {name} VALUES ({new},2,{value})")
+            tags.append("INSERT 0 1")
         yield "; ".join([*sql, "COMMIT"]), [*tags, "COMMIT"], []
 
 
@@ -131,11 +154,12 @@ def verify(db, tables, case, clients, args):
             if slot < clients and txn < args.transactions:
                 del expected[i + 1]
     elif case not in ("read", "scan"):
-        for slot in range(clients):
-            base = slot * (args.rows // SLOTS)
+        for slot in range(1 if case == "range" else 0, clients):
+            base = writer_base(case, slot, args.rows)
             for n in range(args.batch * args.transactions):
                 key = base + 2 * n + 1
-                del expected[key]
+                if case != "range":
+                    del expected[key]
                 expected[key + 1] = 1
                 expected[args.rows + key] = 2
     rows = []
@@ -146,7 +170,7 @@ def verify(db, tables, case, clients, args):
     return rows
 
 
-def run_clients(connections, jobs, counters):
+def run_clients(connections, jobs, counters, range_case=False):
     """Start all clients together. The optional maintenance backend issues two commands."""
     start = threading.Barrier(len(connections), timeout=30)
     first = threading.Event()
@@ -184,6 +208,15 @@ def run_clients(connections, jobs, counters):
     begin = min(when for when, _ in samples)
     end = max(when + duration for when, duration in samples)
     latency = bench["latency"](samples, begin, end)
+    if range_case:
+        reads, *writers = results
+        latency["reader"] = bench["latency"](reads, begin, end)
+        if writers:
+            writes = [item for times in writers for item in times]
+            latency["writers"] = bench["latency"](writes, begin, end)
+            latency["writes_during_reads"] = sum(
+                any(start <= when + duration < start + elapsed for start, elapsed in reads)
+                for when, duration in writes)
     for sql, when, duration in work:
         overlap = any(t < when + duration and when < t + d for t, d in samples)
         window = (bench["latency"](samples, when, when + duration) if overlap else
@@ -203,15 +236,18 @@ def measure(connections, server, sample, case, kind, clients, args):
         if args.async_commit:
             db.query("SET synchronous_commit=off")
     tables = seed(connections[0], case, kind, args.rows)
-    jobs = [list(requests(case, slot, kind, args)) for slot in range(clients)]
-    timing = {}
+    jobs, timing = [], {}
+    if case == "range":
+        reads, timing["plan"] = range_reader(connections[0], args)
+        jobs.append(reads)
+    jobs.extend(list(requests(case, slot, kind, args)) for slot in range(len(jobs), clients))
 
     def execute(_):
         # Exclude the sampler's LSN queries. A fresh snapshot can settle the
         # outstanding commit queue after the last asynchronous acknowledgment.
         if counters and args.observe:
             counters.control("(progn (setf pg::*lock-observation* (pg::make-lock-observation)) t)")
-        timing.update(run_clients(connections, jobs, counters))
+        timing.update(run_clients(connections, jobs, counters, case == "range"))
         if counters and args.observe:
             timing.update(finish_observation(counters))
             if case in DELETE_CASES and "page-content" in timing["locks"]:
@@ -228,8 +264,8 @@ def measure(connections, server, sample, case, kind, clients, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
-    parser.add_argument("--case", choices=(*DEFAULT_CASES, *DELETE_CASES, "scan"), action="append",
-                        help="scan sums independent heaps. delete and neighbors remove disjoint ranges")
+    parser.add_argument("--case", choices=(*DEFAULT_CASES, *DELETE_CASES, "scan", "range"), action="append",
+                        help="scan sums heaps, range adds a long ordered reader, delete and neighbors remove rows")
     parser.add_argument("--type", choices=TYPES, action="append")
     parser.add_argument("--clients", type=int, choices=(1, 2, 4, 8), action="append")
     parser.add_argument("--samples", type=int, default=1)
@@ -245,6 +281,11 @@ def main():
         parser.error("use positive counts and at least two transactions")
     if args.rows % SLOTS or args.transactions * args.batch * 2 > args.rows // SLOTS:
         parser.error("rows must divide evenly into eight slots with space for all updates and deletes")
+    if "range" in (args.case or ()):
+        if args.rows % (2 * SLOTS) or args.transactions * args.batch * 2 > args.rows // (2 * SLOTS):
+            parser.error("range needs eight writer slots in the scanned half")
+        if "int2" in (args.type or ()) and args.rows * 3 // 2 > 32767:
+            parser.error("range smallint keys need room for tail inserts")
     for sample in range(args.first, args.first + args.samples):
         for kind in args.type or ["int4"]:
             for case in args.case or DEFAULT_CASES:

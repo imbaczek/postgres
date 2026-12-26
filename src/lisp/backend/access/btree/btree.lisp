@@ -82,7 +82,8 @@ A condition wait can unwind with the mutex either held or released."
 
 (defun acquire-btree-read-lease (lease)
   "Acquire a new lease for its owning thread, respecting waiting writers.
-A thread already reading may nest while a writer waits."
+A thread already reading may nest while a writer waits. Return the lease
+and whether this acquisition waited on a writer or its queue."
   (unless (and (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
                (eq (btree-read-lease-status lease) :new))
     (error "B-tree read lease must be new and owned by this thread"))
@@ -91,24 +92,26 @@ A thread already reading may nest while a writer waits."
     (call-with-btree-read-lease-lock
      state
      (lambda ()
-       (if (eq (btree-relation-lock-state-writer-owner state) thread)
-           (sb-sys:without-interrupts
-             (setf (btree-read-lease-writer-reentrant-p lease) t
-                   (btree-read-lease-status lease) :held))
-           (progn
-             (loop while (or (btree-relation-lock-state-writer-owner state)
-                             (and (zerop (gethash thread
-                                                  (btree-relation-lock-state-reader-owners state) 0))
-                                  (plusp (btree-relation-lock-state-waiting-writers state))))
-                   do (btree-relation-condition-wait state))
+       (let ((waited nil))
+         (if (eq (btree-relation-lock-state-writer-owner state) thread)
              (sb-sys:without-interrupts
-               (let ((next-count (1+ (btree-relation-lock-state-reader-count state)))
-                     (next-depth (1+ (gethash thread
-                                              (btree-relation-lock-state-reader-owners state) 0))))
-                 (setf (gethash thread (btree-relation-lock-state-reader-owners state)) next-depth
-                       (btree-relation-lock-state-reader-count state) next-count
-                       (btree-read-lease-status lease) :held))))))))
-  lease)
+               (setf (btree-read-lease-writer-reentrant-p lease) t
+                     (btree-read-lease-status lease) :held))
+             (progn
+               (loop while (or (btree-relation-lock-state-writer-owner state)
+                               (and (zerop (gethash thread
+                                                    (btree-relation-lock-state-reader-owners state) 0))
+                                    (plusp (btree-relation-lock-state-waiting-writers state))))
+                     do (setf waited t)
+                        (btree-relation-condition-wait state))
+               (sb-sys:without-interrupts
+                 (let ((next-count (1+ (btree-relation-lock-state-reader-count state)))
+                       (next-depth (1+ (gethash thread
+                                                (btree-relation-lock-state-reader-owners state) 0))))
+                   (setf (gethash thread (btree-relation-lock-state-reader-owners state)) next-depth
+                         (btree-relation-lock-state-reader-count state) next-count
+                         (btree-read-lease-status lease) :held)))))
+         (values lease waited))))))
 
 (defun release-btree-read-lease (lease)
   "Release the owner's lease; repeated release is harmless.
@@ -843,7 +846,7 @@ Decline invalid entries during speculative probes of an unrelated leaf."
                     (1- count))))))))
 
 (defun btree-scan-next-tid (cursor &optional leaf-scratch tid-scratch)
-  "Yield one in-range heap TID while the caller holds the relation lease.
+  "Yield one in-range heap TID. Hold the lease unless confined to a private prefix.
 A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell.
 When supplied, return TID-SCRATCH itself. The caller must consume the TID
 before reusing the cell."
@@ -1134,6 +1137,33 @@ Decline malformed and segmented entries for the ordinary decoder."
               (values field 1 end)))
       (when (and field (not (logbitp 15 field)))
         (values (btree-bound-slice-order page (+ start 2) field bound) key-end count)))))
+
+(defun isolate-btree-scan-prefix (cursor)
+  "After the first leaf TID, isolate a private prefix and return the next full key.
+The last slot must be untouched and strictly beyond its predecessor. Its
+key then restarts the scan inclusively even across a split or a duplicate
+run. A posting in progress still belongs to the prefix. On uncertainty,
+keep the path intact for ordinary traversal under the read lease.
+The secondary value is the detached path, clipped by exactly one slot.
+Only an unchanged-tree proof under a fresh lease permits restoring them."
+  (let* ((frame (car (btree-scan-cursor-stack cursor)))
+         (step (btree-scan-cursor-step cursor)))
+    (when (and frame (btree-scan-frame-bounds-checked-p frame))
+      (let* ((page (btree-scan-frame-page frame))
+             (count (page-lp-count page))
+             (end (btree-scan-frame-end frame))
+             (prior (- end step)))
+        (when (and (<= 1 prior count)
+                   (not (minusp (* step (- end (btree-scan-frame-next frame))))))
+          (with-live-page-item (page end start size count)
+            (multiple-value-bind (field tids key-end) (btree-leaf-item-shape page start size t)
+              (declare (ignore tids))
+              (when (and field (not (logbitp 15 field)))
+                (let* ((bound (make-btree-scan-bound :prefix (subseq page (+ start 2) key-end)))
+                       (order (btree-probe-scan-bound page prior bound count 6)))
+                  (when (and order (plusp (* step order)))
+                    (setf (btree-scan-frame-end frame) prior)
+                    (values bound (shiftf (btree-scan-cursor-stack cursor) (list frame)))))))))))))
 
 (defun btree-page-key-lower-bound (page slot-count logical low high value-size &optional after-equal-p)
   "Search slots in [LOW, HIGH) for the first key not less than LOGICAL.

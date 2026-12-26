@@ -1166,12 +1166,30 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
                                     (extended-select-execution-terminal-rescan execution)))
        t))))
 
+(defvar *simple-select-execution* nil
+  "The unsuspendable simple-query execution. Execute with count zero can also be extended.")
+
+(defun simple-portal-range-scan (execution plan relations)
+  "Require the same registered snapshot and retained table for the entire scan."
+  (when (and (eq execution *simple-select-execution*) *backend* *current-snapshot*
+             (null *query-plan-instrumentation-p*)
+             (null (extended-select-execution-terminal-rescan execution))
+             (eq *query-execution-owner* (extended-select-execution-owner execution))
+             *query-executor-tables* (null (rest *query-executor-tables*))
+             (eq (first *query-executor-tables*) (getf (first relations) :table)))
+    (let ((registration (query-execution-owner-snapshot-registration *query-execution-owner*)))
+      (when (and (snapshot-registration-active-p registration)
+                 (eq (snapshot-registration-snapshot registration) *current-snapshot*)
+                 (not (recovery-in-progress-p)))
+        (restartable-ordered-index-scan plan relations)))))
+
 (defun run-select-portal-slice (stream execution limit &optional row-receiver)
   "Send SELECT rows and return the count and whether the portal reached the end.
 A nonpositive LIMIT requests all remaining rows. Keep the iterator in the
 portal owner so a bounded Execute can resume the same plan and snapshot.
 Detach active index scans before a suspended execution releases its leases.
-On completion or error, close the iterators while those leases are still held."
+Close the iterators before unwinding the group. A simple range can finish
+inside a private prefix after it has already released its read lease."
   (let ((count 0)
         (*select-routine-evaluator-cache* :empty)
         (*select-plpgsql-body-cache* :empty)
@@ -1203,8 +1221,10 @@ On completion or error, close the iterators while those leases are still held."
                  (when (and terminal-slot
                             (if row-receiver (eq row-receiver *scalar-fetch-receiver*) stream))
                    (make-array 1))))
-          (call-with-select-index-lease-domain
+          (call-with-portal-index-leases
            (query-plan-index-relfilenodes plan relations)
+           (and stream (null row-receiver) (null iterator) (zerop limit) terminal-slot
+                (simple-portal-range-scan execution plan relations))
            (lambda ()
              (let ((batch-p (and (<= limit 0) (null iterator)))
                    (*iterator-index-scan-domain-p* t)
@@ -1615,7 +1635,11 @@ without repeating admission or sending a second description."
                  (progn
                    (let ((columns (extended-initialize-select-portal portal :snapshot *current-snapshot* :admitted admitted)))
                      (unless admitted (send-row-description stream columns)))
-                   (setf count (run-select-portal stream portal 0)))
+                   (let ((*simple-select-execution*
+                           (and (null *query-execution-owner*) (null *plpgsql-routine*)
+                                (zerop *sql-routine-call-depth*) (null admitted)
+                                (extended-select-execution-for portal))))
+                     (setf count (run-select-portal stream portal 0))))
                (pg-error (condition)
                  (when (fatal-error-p condition) (setf original-fatal condition))
                  (error condition)))

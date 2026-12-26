@@ -214,6 +214,111 @@
                      (ok (null (uiop:directory-files root))))
                 (pg::smgr-close-all)))))))))
 
+(defun call-with-restart-test-iterator (function)
+  "Exercise the actual portal group, TID iterator and temp-file lifetime."
+  (call-with-fpw-wal-fixture
+   (lambda ()
+     (call-with-detachment-test-state
+      (lambda (root)
+        (let* ((node 901)
+               (path (pg::make-select-scan-path
+                      :kind :index-scan
+                      :index (pg::make-pg-index :oid 200901 :relfilenode node :table-oid 100901 :columns '(1))
+                      :range (pg::make-select-index-range
+                              :lower (pg::make-btree-scan-bound :prefix #(1))
+                              :upper (pg::make-btree-scan-bound :prefix #(4)))))
+               (pair nil) (original nil))
+          (unwind-protect
+               (progn
+                 (pg::btree-init node)
+                 (loop for i from 1 to 4 do (pg::btree-insert node (vector i) i 1))
+                 (pg::with-query-temp-files
+                   (pg::with-live-operation
+                     (pg::call-with-portal-index-leases
+                      (list node) :range
+                      (lambda ()
+                        (ok (eq :range (car pg::*portal-index-restart*)))
+                        (setf pair (cdr pg::*portal-index-restart*)
+                              original (cdr pair))
+                        (let* ((pg::*iterator-index-scan-domain-p* t)
+                               (iterator (pg::make-select-index-tid-iterator nil path nil pair)))
+                          (unwind-protect
+                               (funcall function iterator pair)
+                            (pg::close-sql-iterator iterator)))))))
+                 (ok (eq (cdr pair) original))
+                 (ok (eq :released (pg::btree-read-lease-status original)))
+                 (ok (not pg::*select-index-scans*))
+                 (ok (null (uiop:directory-files root))))
+            (pg::smgr-close-all))))))))
+
+(deftest range-parking-skips-the-private-prefix-and-detaches-the-reopened-tail
+    (call-with-restart-test-iterator
+     (lambda (iterator pair)
+       (let ((original (cdr pair)))
+         (ok (equalp (pg::sql-iterator-next iterator) #(1 1)))
+         (ok (null pg::*select-index-scans*))
+         (pg::call-with-live-operation-parked
+          (lambda ()
+            (ok (eq :released (pg::btree-read-lease-status original)))))
+         (pg::btree-insert (car pair) #(4) 40 1)
+         (ok (equalp (pg::sql-iterator-next iterator) #(2 1)))
+         (ok (equalp (pg::sql-iterator-next iterator) #(3 1)))
+         (ok (eq original (cdr pair)))
+         (let* ((first (aref (pg::sql-iterator-next iterator) 0))
+                (scan (first pg::*select-index-scans*))
+                (lease (cdr pair)))
+           (ok (not (eq original lease)))
+           (ok (pg::btree-read-lease-active-p lease))
+           (ok (eq lease (pg::select-index-scan-lease scan)))
+           (pg::call-with-live-operation-parked
+            (lambda ()
+              (ok (pg::query-row-spool-sealed-p (pg::select-index-scan-spool scan)))
+              (ok (eq :released (pg::btree-read-lease-status lease)))))
+           (pg::btree-insert (car pair) #(4) 400 1)
+           (ok (equal '(4 40) (sort (list first (aref (pg::sql-iterator-next iterator) 0)) #'<)))
+           (ok (not (nth-value 1 (pg::sql-iterator-next iterator)))))))))
+
+(deftest range-replacement-exit-discharges-exactly-one-reader
+    (dolist (stage '(:acquired :installed))
+      (let ((acquire (symbol-function 'pg::acquire-btree-read-lease))
+            (open (symbol-function 'pg::open-btree-scan-cursor-unlocked))
+            (initial nil) (replacement nil) (pair nil))
+        (unwind-protect
+             (ok (eq :interrupted
+                     (catch 'range-exit
+                       (call-with-restart-test-iterator
+                        (lambda (iterator owner)
+                          (setf pair owner initial (cdr owner))
+                          (loop for i from 1 to 3
+                                do (ok (equalp (pg::sql-iterator-next iterator) (vector i 1))))
+                          ;; Force root descent even if the fixture can issue a clean token.
+                          (pg::btree-insert (car owner) #(5) 5 1)
+                          (setf (symbol-function 'pg::acquire-btree-read-lease)
+                                (lambda (lease)
+                                  (prog1 (funcall acquire lease)
+                                    (setf replacement lease)
+                                    (when (eq stage :acquired)
+                                      (ok (eq initial (cdr pair)))
+                                      (ok (equal (list initial) pg::*btree-read-leases*))
+                                      (pg::check-select-index-scan-ownership)
+                                      (throw 'range-exit :interrupted))))
+                                (symbol-function 'pg::open-btree-scan-cursor-unlocked)
+                                (lambda (&rest args)
+                                  (declare (ignore args))
+                                  (ok (eq replacement (cdr pair)))
+                                  (ok (equal (list replacement) pg::*btree-read-leases*))
+                                  (pg::check-select-index-scan-ownership)
+                                  (throw 'range-exit :interrupted)))
+                          (pg::sql-iterator-next iterator))))))
+          (setf (symbol-function 'pg::acquire-btree-read-lease) acquire
+                (symbol-function 'pg::open-btree-scan-cursor-unlocked) open))
+        (ok (eq initial (cdr pair)))
+        (ok (eq :released (pg::btree-read-lease-status initial)))
+        (ok (eq :released (pg::btree-read-lease-status replacement)))
+        (let ((state (pg::btree-read-lease-lock-state initial)))
+          (ok (zerop (pg::btree-relation-lock-state-reader-count state)))
+          (ok (zerop (hash-table-count (pg::btree-relation-lock-state-reader-owners state))))))))
+
 (deftest real-plan-index-lease-is-released-with-its-detached-cursor
     (call-with-detachment-test-state
      (lambda (root)
