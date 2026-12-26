@@ -587,3 +587,22 @@ restores the original functions before that wait. Verify the reader's
 result, the new function definition and the unchanged server PID, then
 exercise a fresh writer and reader. PostgreSQL's configuration reload
 does not replace executable code. This check is specific to Lisp.
+
+## Cancelling a relation or transaction wait
+
+[Statement cancellation](backend/postmaster/postmaster.lisp) sets the
+pending flag while holding the live-operation mutex and then the
+backend's frame mutex. Wake the reload gate there. Release both mutexes
+before trying the [relation wait queue](backend/access/transam/xact-lock-state.lisp).
+Try its raw mutex once so the sender neither waits for the target nor
+transfers local reader slots. Broadcast only if the target has a
+registered dependency. Each waiter still checks its own interrupts and
+blockers under the usual protocol. Only the target consumes its flag.
+
+[C sets a per-backend latch](../backend/tcop/postgres.c#L3159) that
+[lock waits observe](../backend/storage/lmgr/proc.c#L1515). The Lisp
+condition variable is shared. A cancel request can race with wait
+registration or find the mutex busy. Keep the pending flag and the
+bounded interrupt poll. A missed notification can still cost about
+100 ms. Cancellation never grants a lock or removes a dependency on
+behalf of another thread.

@@ -292,22 +292,23 @@ nothing if a cooperative check has already delivered it."
   (values))
 
 (defun cancel-backend (backend)
-  "Deliver the equivalent of SIGINT: cancel BACKEND's running statement.
-
-As in PostgreSQL, a cancel request that arrives while the backend is reading a
-command (idle) is ignored; the connection and its transaction state survive."
+  "Request cancellation of BACKEND's current statement.
+Ignore a request that arrives during command input. The connection and its
+transaction survive an idle cancel, as in PostgreSQL."
   (cond
     ((null backend) nil)
     ((eq backend *backend*)
      (ereport "57014" "canceling statement due to user request"))
     (t
-     ;; Query start/end and reload admission use this lock too. Wake a backend
-     ;; waiting on the reload gate so it can observe the cancel promptly.
-     (sb-thread:with-mutex (*live-operation-lock*)
-       (sb-thread:with-mutex ((backend-frame-lock backend))
-         (when (backend-executing backend)
-           (setf (backend-cancel-pending backend) t)
-           (sb-thread:condition-broadcast *live-operation-cv*))))))
+     ;; Query admission and completion share this lock. Set the flag and
+     ;; wake the reload gate before trying a separate wait queue.
+     (when (sb-thread:with-mutex (*live-operation-lock*)
+             (sb-thread:with-mutex ((backend-frame-lock backend))
+               (when (backend-executing backend)
+                 (setf (backend-cancel-pending backend) t)
+                 (sb-thread:condition-broadcast *live-operation-cv*)
+                 t)))
+       (try-wake-cancelled-relation-waiter backend))))
   (values))
 
 (defun terminate-all-backends ()

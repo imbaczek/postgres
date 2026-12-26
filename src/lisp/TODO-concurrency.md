@@ -1410,3 +1410,37 @@ The round-robin split uses the live case list.
 Every group reports its own results. The final check rejects missing,
 duplicate or unrequested passes. Retain the logs and remove the
 private caches and clusters after checking that all processes exited.
+
+## Cancelling blocked statements after stage 6
+
+The stage 6 conflict run timed five cancellations including detection
+and an independent write. They took 110–137 ms in Lisp and about 3 ms in C.
+Measure delivery separately. Confirm the lock wait first, start the clock
+before sending the request and stop it when the cancelled client receives
+`57014` and `ReadyForQuery`. Keep the blocker open. Split requests between
+`pg_cancel_backend` and wire CancelRequest. The [wake protocol](LOCKING.md#cancelling-a-relation-or-transaction-wait)
+retains the pending flag and the fallback poll.
+
+| Sessions | Trials per revision | Parent p50/p99 ms | With wake p50/p99 ms | C p50/p99 ms | CPU / C | RSS growth / C |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 | 450 | 101.92 / 103.12 | 2.20 / 3.10 | 0.52 / 1.16 | 2.30 | 0.037 |
+| 8 | 200 | 100.55 / 102.46 | 1.20 / 3.30 | 0.49 / 1.16 | 2.35 | 0.034 |
+
+Five fresh C/Lisp pairs per row and revision covered conflicting DML,
+blocked DDL and requests behind TRUNCATE. With eight sessions cancel
+one of six waiters. All five peers stayed blocked through an independent
+commit and returned the expected rows or errors after commit or rollback.
+Replies taking at least 50 ms fell from 640 of 650 to zero. A forced
+busy mutex still exercised the 100 ms fallback in a separate live test.
+
+CPU and RSS ratios are medians across timed batches. Include server work
+for wait confirmation and cleanup in each trial. Exclude client CPU,
+setup and final key reuse checks. All ten candidate pairs used at most 2.39 times
+C CPU and 0.04 times C growth. The growth measure excludes the ready
+image of about 153 MiB. Wait confirmation itself took a median 26–28 ms
+in Lisp with the test driver's polling interval. The full batches still
+took 7.45 and 4.50 times as long as C. Keep request, reply and batch
+times separate.
+
+The drivers, per-transport results, controls, test phases and raw logs
+are in `../pg-ha-artifacts/pg-lisp-p16-cancel.2Pk4YqVZ/`.

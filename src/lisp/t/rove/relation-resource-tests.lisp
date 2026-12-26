@@ -545,6 +545,45 @@
            (release-relation-writer-xid 11))))
      :objects 1 :owners 2))
 
+(rove:deftest cancel-backend-wakes-a-registered-relation-wait
+    ;; Normal relation waits also wake on a 100 ms interrupt poll. A private
+    ;; queue distinguishes an actual notification from that fallback.
+    (let* ((waiter (make-backend :executing t))
+           (mutex (sb-thread:make-mutex))
+           (queue (sb-thread:make-waitqueue))
+           (*relation-lock-mutex* mutex)
+           (*relation-lock-cv* queue)
+           (*relation-lock-waiter-count* 1)
+           (*relation-wait-dependencies* (make-hash-table :test #'eq))
+           (ready (sb-thread:make-semaphore))
+           (release (sb-thread:make-semaphore)))
+      (setf (gethash waiter *relation-wait-dependencies*) '(11))
+      (dolist (busy '(nil t))
+        (let ((worker (sb-thread:make-thread
+                       (lambda ()
+                         (sb-thread:with-mutex (mutex)
+                           (sb-thread:signal-semaphore ready)
+                           (if busy
+                               (when (sb-thread:wait-on-semaphore release :timeout 5) :released)
+                               (when (sb-thread:condition-wait queue mutex :timeout 5) :notified)))))))
+          (unwind-protect
+               (progn
+                 (assert (sb-thread:wait-on-semaphore ready :timeout 5))
+                 ;; Rendezvous after entry into the CV in the first case.
+                 ;; In the second the owner keeps the mutex through cancel.
+                 (unless busy (sb-thread:with-mutex (mutex)))
+                 (cancel-backend waiter)
+                 (when busy (sb-thread:signal-semaphore release))
+                 (rove:ok (eq (if busy :released :notified)
+                              (sb-thread:join-thread worker :timeout 6 :default :timeout)))
+                 (let ((*backend* waiter))
+                   (rove:ok (equal "57014" (pg-error-sqlstate
+                                            (relation-resource-error #'check-for-interrupts))))
+                   (rove:ok (not (backend-cancel-pending waiter)))))
+            (when (sb-thread:thread-alive-p worker)
+              (sb-thread:signal-semaphore release)
+              (sb-thread:join-thread worker :timeout 6 :default nil)))))))
+
 (defun call-with-relation-resource-waiter (function observer)
   (let* ((variables '(*relation-readers* *relation-writers* *relation-builders*
                       *relation-reader-blockers* *relation-build-groups* *relation-maintainers*

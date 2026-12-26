@@ -301,6 +301,17 @@ skipping the broadcast without missing a transition."
   (when (plusp *relation-lock-waiter-count*)
     (sb-thread:condition-broadcast *relation-lock-cv*)))
 
+(defun try-wake-cancelled-relation-waiter (backend)
+  "Try to wake a statement waiting for a relation or a transaction ID.
+Call after releasing the admission and frame locks. Take only the raw
+mutex so a cancel cannot transfer local reader slots. If another thread
+holds it or registration has not finished, the bounded interrupt poll still
+sees the pending flag. The shared queue wakes other waiters too."
+  (sb-thread:with-recursive-lock (*relation-lock-mutex* :wait-p nil)
+    (when (gethash backend *relation-wait-dependencies*)
+      (notify-relation-waiters)))
+  (values))
+
 (defun wait-for-relation-dependencies (blockers)
   "Publish the current wait edges and sleep while BLOCKERS prevent admission."
   (check-for-interrupts)
