@@ -128,7 +128,8 @@
   "Make the reader queue without publishing a change to the saved path."
   (let* ((gate *range-test-gate*)
          (reader (range-test-gate-reader gate))
-         (node (btree-relation-lock-state-node (range-test-gate-state gate))))
+         (state (range-test-gate-state gate))
+         (node (btree-relation-lock-state-node state)))
     (sb-ext:with-timeout 5
       (call-with-btree-relation-write-lock
        node
@@ -137,6 +138,9 @@
          (range-test-release)
          (loop until (eq (backend-activity-wait-event reader) :btree)
                do (sleep 0.001))
+         (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
+           (destructuring-bind (waiter) (btree-relation-lock-state-waiters state)
+             (assert (not (btree-waiter-writer-p waiter)))))
          :queued)))))
 
 (defun range-test-owners ()
@@ -147,7 +151,9 @@
             (hash-table-count (btree-relation-lock-state-reader-owners state))
             (btree-relation-lock-state-writer-owner state)
             (btree-relation-lock-state-writer-depth state)
-            (btree-relation-lock-state-waiting-writers state)))))
+            (btree-relation-lock-state-waiting-writers state)
+            (loop for waiter in (btree-relation-lock-state-waiters state)
+                  collect (if (btree-waiter-writer-p waiter) :write :read))))))
 
 (defun range-test-blocks-ddl-p (pid)
   "Match this DDL backend's live blocker to the reader stopped by our gate."
@@ -168,7 +174,7 @@
                     (gethash node *btree-relation-locks*)))
          (now (btree-split-generation node)))
     (assert (plusp before))
-    (assert (equal '(0 0 nil 0 0) (range-test-owners)))
+    (assert (equal '(0 0 nil 0 0 nil) (range-test-owners)))
     (ecase phase
       ((:unchanged :reloaded)
        (assert (and (eq state current) (= now before)))
@@ -220,7 +226,7 @@
   (let ((gate *range-test-gate*))
     (unwind-protect
          (progn
-           (assert (equal '(0 0 nil 0 0) (range-test-owners)))
+           (assert (equal '(0 0 nil 0 0 nil) (range-test-owners)))
            (format t "~&RANGE=~d ~d ~d ~d ~d~%"
                    (range-test-gate-opened gate) (range-test-gate-pulls gate)
                    (range-test-gate-private gate) (range-test-gate-refills gate)

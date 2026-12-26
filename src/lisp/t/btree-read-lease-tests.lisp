@@ -154,9 +154,9 @@
          (unwind-protect
               (progn
                 (setf (symbol-function 'pg::btree-relation-condition-wait)
-                      (lambda (lock-state)
+                      (lambda (lock-state waitqueue)
                         (sb-thread:signal-semaphore waiting)
-                        (funcall old-wait lock-state)))
+                        (funcall old-wait lock-state waitqueue)))
                 (pg::call-with-btree-relation-write-lock
                  82
                  (lambda ()
@@ -176,6 +176,7 @@
                    (parking-test-join reader)
                    (ok fatal)
                    (ok (not entered))
+                   (ok (null (pg::btree-relation-lock-state-waiters state)))
                    (ok (zerop (pg::btree-relation-lock-state-reader-count state)))
                    (ok (zerop (hash-table-count (pg::btree-relation-lock-state-reader-owners state))))
                    (ok (eq sb-thread:*current-thread*
@@ -208,49 +209,59 @@
               (parking-test-join reader))
             (ok timed-out)
             (ok (not entered))
+            (ok (null (pg::btree-relation-lock-state-waiters state)))
             (ok (zerop (pg::btree-relation-lock-state-reader-count state)))
             (ok (zerop (hash-table-count (pg::btree-relation-lock-state-reader-owners state))))
             (ok (eq sb-thread:*current-thread* (pg::btree-relation-lock-state-writer-owner state)))))
          (ok (null (pg::btree-relation-lock-state-writer-owner state)))))))
 
-(deftest btree-read-lease-deadline-during-release-is-reported-after-discharge
-    (call-with-parking-test-state
-     (lambda ()
-       (let* ((pg::*btree-relation-locks* (make-hash-table :test #'eql))
-              (state (pg::btree-relation-lock 77))
-              (holder-ready (sb-thread:make-semaphore))
-              (release-holder (sb-thread:make-semaphore))
-              (holder nil) (controller nil) (lease nil) (timed-out nil))
+(defun check-btree-deadline-during-release (writer-p)
+  (call-with-parking-test-state
+   (lambda ()
+     (let* ((pg::*btree-relation-locks* (make-hash-table :test #'eql))
+            (state (pg::btree-relation-lock 77))
+            (holder-ready (sb-thread:make-semaphore))
+            (release-holder (sb-thread:make-semaphore))
+            (holder nil) (controller nil) (lease nil) (timed-out nil))
+       (flet ((block-release (&optional token)
+                (setf lease token
+                      holder
+                      (parking-test-spawn
+                       (lambda ()
+                         (sb-thread:with-mutex ((pg::btree-relation-lock-state-mutex state))
+                           (sb-thread:signal-semaphore holder-ready)
+                           (parking-test-wait release-holder)))
+                       "B-tree release mutex holder"))
+                (parking-test-wait holder-ready)
+                (setf controller
+                      (parking-test-spawn
+                       (lambda ()
+                         (sleep 0.3)
+                         (sb-thread:signal-semaphore release-holder))
+                       "B-tree release deadline controller"))))
          (unwind-protect
               (progn
                 (handler-case
                     (sb-sys:with-deadline (:seconds 0.15)
-                      (pg::call-with-btree-relation-read-lease
-                       77
-                       (lambda (token)
-                         (setf lease token
-                               holder
-                               (parking-test-spawn
-                                (lambda ()
-                                  (sb-thread:with-mutex ((pg::btree-relation-lock-state-mutex state))
-                                    (sb-thread:signal-semaphore holder-ready)
-                                    (parking-test-wait release-holder)))
-                                "B-tree release mutex holder"))
-                         (parking-test-wait holder-ready)
-                         (setf controller
-                               (parking-test-spawn
-                                (lambda ()
-                                  (sleep 0.3)
-                                  (sb-thread:signal-semaphore release-holder))
-                                "B-tree release deadline controller")))))
+                      (if writer-p
+                          (pg::call-with-btree-relation-write-lock 77 #'block-release)
+                          (pg::call-with-btree-relation-read-lease 77 #'block-release)))
                   (sb-ext:timeout () (setf timed-out t)))
                 (parking-test-join holder)
                 (parking-test-join controller)
                 (ok timed-out)
-                (ok (not (pg::btree-read-lease-active-p lease)))
+                (unless writer-p (ok (not (pg::btree-read-lease-active-p lease))))
+                (ok (null (pg::btree-relation-lock-state-writer-owner state)))
+                (ok (zerop (pg::btree-relation-lock-state-writer-depth state)))
                 (ok (zerop (pg::btree-relation-lock-state-reader-count state)))
                 (ok (zerop (hash-table-count (pg::btree-relation-lock-state-reader-owners state)))))
-           (sb-thread:signal-semaphore release-holder))))))
+           (sb-thread:signal-semaphore release-holder)))))))
+
+(deftest btree-read-lease-deadline-during-release-is-reported-after-discharge
+    (check-btree-deadline-during-release nil))
+
+(deftest btree-writer-deadline-during-release-is-reported-after-discharge
+    (check-btree-deadline-during-release t))
 
 (deftest btree-read-lease-fatal-body-exit-releases-before-thread-finishes
     (call-with-parking-test-state
@@ -292,7 +303,7 @@
        (let* ((locks (make-hash-table :test #'eql))
               (pg::*btree-relation-locks* locks)
               (state (pg::btree-relation-lock 80))
-              (old-lock (symbol-function 'pg::call-with-btree-read-lease-lock))
+              (old-lock (symbol-function 'pg::call-with-btree-state-lock))
               (start-holder (sb-thread:make-semaphore))
               (holder-ready (sb-thread:make-semaphore))
               (body-ready (sb-thread:make-semaphore))
@@ -303,12 +314,12 @@
               (reader nil) (holder nil) (lease nil) (fatal nil))
          (unwind-protect
               (progn
-                (setf (symbol-function 'pg::call-with-btree-read-lease-lock)
-                      (lambda (lock-state function)
+                (setf (symbol-function 'pg::call-with-btree-state-lock)
+                      (lambda (lock-state function &key cleanup)
                         (when (and (eq reader sb-thread:*current-thread*) lease
                                    (pg::btree-read-lease-active-p lease))
                           (sb-thread:signal-semaphore releasing))
-                        (funcall old-lock lock-state function)))
+                        (funcall old-lock lock-state function :cleanup cleanup)))
                 (setf holder
                       (parking-test-spawn
                        (lambda ()
@@ -350,7 +361,7 @@
                 (ok (not (pg::btree-read-lease-active-p lease)))
                 (ok (zerop (pg::btree-relation-lock-state-reader-count state)))
                 (ok (zerop (hash-table-count (pg::btree-relation-lock-state-reader-owners state)))))
-           (setf (symbol-function 'pg::call-with-btree-read-lease-lock) old-lock)
+           (setf (symbol-function 'pg::call-with-btree-state-lock) old-lock)
            (sb-thread:signal-semaphore start-holder)
            (sb-thread:signal-semaphore start-cleanup)
            (sb-thread:signal-semaphore release-holder))))))

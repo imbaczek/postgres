@@ -17,11 +17,9 @@
   (sb-thread:make-mutex :name "pg btree relation lock map"))
 
 (defstruct btree-relation-lock-state
-  node mutex
-  waitqueue
+  node mutex waiters
   (reader-count 0)
   (reader-owners (make-hash-table :test #'eq))
-  (waiting-writers 0)
   writer-owner
   (writer-depth 0))
 
@@ -32,10 +30,7 @@
               (make-btree-relation-lock-state
                :node relfilenode
                :mutex (sb-thread:make-mutex
-                       :name (format nil "pg btree relation ~a" relfilenode))
-               :waitqueue (sb-thread:make-waitqueue
-                           :name (format nil "pg btree relation ~a waiters"
-                                         relfilenode)))))))
+                       :name (format nil "pg btree relation ~a" relfilenode)))))))
 
 (defmacro with-btree-relation-lock ((relfilenode &key stop-requested-p) &body body)
   (let ((relation (gensym "BTREE-RELATION-")))
@@ -46,11 +41,10 @@
 
 (declaim (notinline btree-relation-condition-wait))
 
-(defun btree-relation-condition-wait (state)
+(defun btree-relation-condition-wait (state waitqueue)
   (check-for-interrupts)
   (with-backend-wait-state (*backend* backend-activity-wait-event :btree)
-    (condition-wait-with-timeout (btree-relation-lock-state-waitqueue state)
-                                 (btree-relation-lock-state-mutex state)))
+    (condition-wait-with-timeout waitqueue (btree-relation-lock-state-mutex state)))
   (check-for-interrupts))
 
 (defstruct btree-read-lease
@@ -68,53 +62,137 @@ only for the lifetime of a shared read lease."
   "Leases in the enclosing dynamic scopes, including leases released early.
 Callers auditing current ownership must select the held leases.")
 
-(defun call-with-btree-read-lease-lock (state function)
-  "Call FUNCTION with STATE's mutex, releasing it only if this thread owns it.
-
-A condition wait can unwind with the mutex either held or released."
-  (let ((mutex (btree-relation-lock-state-mutex state)))
+(defun call-with-btree-state-lock (state function &key cleanup)
+  "Run FUNCTION with STATE's mutex and interrupts masked except at waits.
+A condition wait can unwind with the mutex released. For cleanup, finish
+acquiring the mutex and discharging ownership before reporting a deadline."
+  (declare (dynamic-extent function))
+  (let ((mutex (btree-relation-lock-state-mutex state))
+        (pending nil))
     (sb-sys:without-interrupts
-      (sb-thread:grab-mutex mutex)
+      (if cleanup
+          (loop
+            (handler-case (return (sb-thread:grab-mutex mutex))
+              (sb-ext:timeout (condition) (setf pending condition))))
+          (sb-thread:grab-mutex mutex))
       (unwind-protect
            (sb-sys:allow-with-interrupts (funcall function))
-        (when (eq (sb-thread:mutex-owner mutex) sb-thread:*current-thread*)
-          (sb-thread:release-mutex mutex))))))
+        (when (sb-thread:holding-mutex-p mutex)
+          (sb-thread:release-mutex mutex))
+        (when pending (error pending))))))
+
+(defstruct (btree-waiter (:constructor make-btree-waiter (writer-p)))
+  "One contended acquisition. A private waitqueue lets us wake the next
+writer or the leading readers without also waking all later writers."
+  writer-p
+  (waitqueue (sb-thread:make-waitqueue)))
+
+(defun btree-relation-lock-state-waiting-writers (state)
+  "Count queued writers for diagnostics under the state mutex.
+Derive this from the same list that decides admission so cancellation
+cannot leave a separate count behind."
+  (count-if #'btree-waiter-writer-p (btree-relation-lock-state-waiters state)))
+
+(defun map-ready-btree-waiters (function state)
+  "Visit the first writer or all leading readers under STATE's mutex.
+An active writer excludes both. An active reader excludes a head writer.
+A wakeup only invites a retry. Each thread claims its own lease."
+  (declare (dynamic-extent function))
+  (unless (btree-relation-lock-state-writer-owner state)
+    (loop for waiter in (btree-relation-lock-state-waiters state)
+          for first-p = t then nil
+          for writer-p = (btree-waiter-writer-p waiter)
+          while (or (not writer-p)
+                    (and first-p (zerop (btree-relation-lock-state-reader-count state))))
+          do (funcall function waiter)
+          until writer-p)))
+
+(defun btree-waiter-ready-p (state waiter)
+  (flet ((check-ready (ready)
+           (when (eq ready waiter) (return-from btree-waiter-ready-p t))))
+    (declare (dynamic-extent #'check-ready))
+    (map-ready-btree-waiters #'check-ready state))
+  nil)
+
+(defun notify-btree-waiters (state)
+  (map-ready-btree-waiters
+   (lambda (waiter)
+     (sb-thread:condition-notify (btree-waiter-waitqueue waiter)))
+   state))
+
+(defun call-with-btree-admission (state writer-p grant &optional stop-requested-p)
+  "Call GRANT under the state mutex with writer reentry and actual wait flags.
+Keep a contended request linked until its owner claims the lease or leaves.
+Claiming and withdrawing the request run together with interrupts masked.
+A nested reader can proceed while a writer waits for the outer reader.
+STOP-REQUESTED-P runs under the mutex and must not enter this lock."
+  (declare (dynamic-extent grant))
+  (let ((waiter nil))
+    (labels ((withdraw ()
+               (when waiter
+                 (setf (btree-relation-lock-state-waiters state)
+                       (delete waiter (btree-relation-lock-state-waiters state) :test #'eq :count 1)
+                       waiter nil)))
+             (claim (reentrant waited)
+               (sb-sys:without-interrupts
+                 (multiple-value-prog1 (funcall grant reentrant waited)
+                   (withdraw))))
+             (admit ()
+               (let* ((thread sb-thread:*current-thread*)
+                      (owner (btree-relation-lock-state-writer-owner state))
+                      (reading (gethash thread (btree-relation-lock-state-reader-owners state)))
+                      (waited nil))
+                 (when (eq owner thread)
+                   (return-from admit (claim t nil)))
+                 (when (and writer-p reading)
+                   (error "cannot upgrade a B-tree scan lock to a writer lock"))
+                 (when (and (not reading)
+                            (or owner (btree-relation-lock-state-waiters state)
+                                (and writer-p (plusp (btree-relation-lock-state-reader-count state)))))
+                   (let ((entry (list (make-btree-waiter writer-p))))
+                     (sb-sys:without-interrupts
+                       (setf waiter (first entry)
+                             (btree-relation-lock-state-waiters state)
+                             (nconc (btree-relation-lock-state-waiters state) entry)))))
+                 (loop do (when (and stop-requested-p (funcall stop-requested-p))
+                            (return-from admit :stopped))
+                       while (and waiter (not (btree-waiter-ready-p state waiter)))
+                       do (setf waited t)
+                          (btree-relation-condition-wait state (btree-waiter-waitqueue waiter)))
+                 (claim nil waited)))
+             (abandon ()
+               (withdraw)
+               (notify-btree-waiters state)))
+      (declare (dynamic-extent #'admit #'abandon))
+      (unwind-protect
+           (call-with-btree-state-lock state #'admit)
+        (sb-sys:without-interrupts
+          (when waiter
+            ;; The wait can unwind without the mutex. A cancelled writer
+            ;; between two readers can extend the eligible group.
+            (sb-sys:with-deadline (:seconds nil :override t)
+              (call-with-btree-state-lock state #'abandon))))))))
 
 (defun acquire-btree-read-lease (lease)
-  "Acquire a new lease for its owning thread, respecting waiting writers.
-A thread already reading may nest while a writer waits. Return the lease
-and whether this acquisition waited on a writer or its queue."
+  "Acquire a fresh lease. Return it and whether the caller had to wait."
   (unless (and (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
                (eq (btree-read-lease-status lease) :new))
     (error "B-tree read lease must be new and owned by this thread"))
   (let ((state (btree-read-lease-lock-state lease))
         (thread (btree-read-lease-thread lease)))
-    (call-with-btree-read-lease-lock
-     state
-     (lambda ()
-       (let ((waited nil))
-         (if (eq (btree-relation-lock-state-writer-owner state) thread)
-             (sb-sys:without-interrupts
-               (setf (btree-read-lease-writer-reentrant-p lease) t
-                     (btree-read-lease-status lease) :held))
-             (progn
-               (loop while (or (btree-relation-lock-state-writer-owner state)
-                               (and (zerop (gethash thread
-                                                    (btree-relation-lock-state-reader-owners state) 0))
-                                    (plusp (btree-relation-lock-state-waiting-writers state))))
-                     do (setf waited t)
-                        (btree-relation-condition-wait state))
-               (sb-sys:without-interrupts
-                 (let ((next-count (1+ (btree-relation-lock-state-reader-count state)))
-                       (next-depth (1+ (gethash thread
-                                                (btree-relation-lock-state-reader-owners state) 0))))
-                   (setf (gethash thread (btree-relation-lock-state-reader-owners state)) next-depth
-                         (btree-relation-lock-state-reader-count state) next-count
-                         (btree-read-lease-status lease) :held)))))
-         (values lease waited))))))
+    (flet ((grant (reentrant waited)
+             (if reentrant
+                 (setf (btree-read-lease-writer-reentrant-p lease) t)
+                 (let ((owners (btree-relation-lock-state-reader-owners state)))
+                   (incf (gethash thread owners 0))
+                   (incf (btree-relation-lock-state-reader-count state))))
+             (setf (btree-read-lease-status lease) :held)
+             (values lease waited)))
+      (declare (dynamic-extent #'grant))
+      (call-with-btree-admission state nil #'grant))))
 
 (defun release-btree-read-lease (lease)
-  "Release the owner's lease; repeated release is harmless.
+  "Release the owner's lease. Repeated release is harmless.
 
 A foreign thread cannot release it.  If a deadline interrupts the mutex wait,
 finish removing the reader credit and waking waiters before reporting it."
@@ -130,30 +208,23 @@ finish removing the reader credit and waking waiters before reporting it."
       (setf (btree-read-lease-status lease) :released)
       (return-from release-btree-read-lease nil))
     (let ((state (btree-read-lease-lock-state lease))
-          (thread (btree-read-lease-thread lease))
-          (pending nil))
-      (loop
-        (handler-case
-            (return
-              (call-with-btree-read-lease-lock
-               state
-               (lambda ()
-                 (unless (btree-read-lease-writer-reentrant-p lease)
-                   (let ((depth (gethash thread (btree-relation-lock-state-reader-owners state) 0))
-                         (count (btree-relation-lock-state-reader-count state)))
-                     (unless (and (plusp depth) (plusp count))
-                       (error "B-tree read lease ownership mismatch"))
-                     (if (= depth 1)
-                         (remhash thread (btree-relation-lock-state-reader-owners state))
-                         (setf (gethash thread (btree-relation-lock-state-reader-owners state))
-                               (1- depth)))
-                     (setf (btree-relation-lock-state-reader-count state) (1- count))))
-                 (setf (btree-read-lease-status lease) :released)
-                 (when (and (zerop (btree-relation-lock-state-reader-count state))
-                            (plusp (btree-relation-lock-state-waiting-writers state)))
-                   (sb-thread:condition-broadcast (btree-relation-lock-state-waitqueue state))))))
-          (sb-ext:timeout (condition) (setf pending condition))))
-      (when pending (error pending)))
+          (thread (btree-read-lease-thread lease)))
+      (flet ((release ()
+               (unless (btree-read-lease-writer-reentrant-p lease)
+                 (let* ((owners (btree-relation-lock-state-reader-owners state))
+                        (depth (gethash thread owners 0))
+                        (count (btree-relation-lock-state-reader-count state)))
+                   (unless (and (plusp depth) (plusp count))
+                     (error "B-tree read lease ownership mismatch"))
+                   (if (= depth 1)
+                       (remhash thread owners)
+                       (setf (gethash thread owners) (1- depth)))
+                   (setf (btree-relation-lock-state-reader-count state) (1- count))
+                   (when (and (= count 1) (btree-relation-lock-state-waiters state))
+                     (notify-btree-waiters state))))
+               (setf (btree-read-lease-status lease) :released)))
+        (declare (dynamic-extent #'release))
+        (call-with-btree-state-lock state #'release :cleanup t)))
     t))
 
 (defun call-with-btree-relation-read-lease (relfilenode function)
@@ -173,69 +244,40 @@ The coarse lease protects traversal in this tree, which has no sibling links."
 
 (defun call-with-btree-relation-read-lock (relfilenode function)
   "Call FUNCTION under a shared lease without exposing the lease token."
-  (call-with-btree-relation-read-lease
-   relfilenode
-   (lambda (lease)
-     (declare (ignore lease))
-     (funcall function))))
+  (flet ((run (lease)
+           (declare (ignore lease))
+           (funcall function)))
+    (declare (dynamic-extent #'run))
+    (call-with-btree-relation-read-lease relfilenode #'run)))
 
 (defun call-with-btree-relation-write-lock (relfilenode function &key stop-requested-p)
-  "Call FUNCTION with the writer lock, or return :STOPPED before acquiring it.
-STOP-REQUESTED-P runs under the lock-state mutex and must not enter this lock."
-  (let* ((state (btree-relation-lock relfilenode))
-         (thread sb-thread:*current-thread*)
-         (registered-waiter nil)
-         (writer-held nil))
-    ;; Install release cleanup before acquiring ownership, so an interrupt at
-    ;; the acquisition boundary cannot strand the relation lock.
+  "Call FUNCTION as the writer, or return :STOPPED before taking ownership.
+Reentry adds depth. Only the outermost call records wait and hold time."
+  (let ((state (btree-relation-lock relfilenode))
+        (writer-held nil))
     (with-lock-observation (writer-acquired writer-releasing :btree-write)
-      (unwind-protect
-           (progn
-             (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
-               (if (eq (btree-relation-lock-state-writer-owner state) thread)
-                   (sb-sys:without-interrupts
-                     (incf (btree-relation-lock-state-writer-depth state))
-                     (setf writer-held t))
-                   (progn
-                     (when (plusp (gethash thread
-                                           (btree-relation-lock-state-reader-owners state)
-                                           0))
-                       (error "cannot upgrade a B-tree scan lock to a writer lock"))
-                     (unwind-protect
-                          (progn
-                            ;; Like LWLockDequeueSelf() in
-                            ;; src/backend/storage/lmgr/lwlock.c, every interrupted
-                            ;; wait must remove its waiter registration.
-                            (sb-sys:without-interrupts
-                              (incf (btree-relation-lock-state-waiting-writers state))
-                              (setf registered-waiter t))
-                            (loop do (when (and stop-requested-p (funcall stop-requested-p))
-                                       (return-from call-with-btree-relation-write-lock :stopped))
-                                  while (or (btree-relation-lock-state-writer-owner state)
-                                            (plusp (btree-relation-lock-state-reader-count state)))
-                                  do (btree-relation-condition-wait state))
-                            (sb-sys:without-interrupts
-                              (decf (btree-relation-lock-state-waiting-writers state))
-                              (setf registered-waiter nil
-                                    (btree-relation-lock-state-writer-owner state) thread
-                                    (btree-relation-lock-state-writer-depth state) 1
-                                    writer-held t)
-                              (writer-acquired)))
-                       (when registered-waiter
-                         (sb-sys:without-interrupts
-                           (decf (btree-relation-lock-state-waiting-writers state))
-                           (setf registered-waiter nil)
-                           (sb-thread:condition-broadcast
-                            (btree-relation-lock-state-waitqueue state))))))))
-             (funcall function))
-        (when writer-held
-          (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
-            (decf (btree-relation-lock-state-writer-depth state))
-            (when (zerop (btree-relation-lock-state-writer-depth state))
-              (writer-releasing)
-              (setf (btree-relation-lock-state-writer-owner state) nil)
-              (sb-thread:condition-broadcast
-               (btree-relation-lock-state-waitqueue state)))))))))
+      (flet ((grant (reentrant waited)
+               (declare (ignore waited))
+               (incf (btree-relation-lock-state-writer-depth state))
+               (setf writer-held t)
+               (unless reentrant
+                 (setf (btree-relation-lock-state-writer-owner state) sb-thread:*current-thread*)
+                 (writer-acquired))
+               t)
+             (release ()
+               (when (zerop (decf (btree-relation-lock-state-writer-depth state)))
+                 (writer-releasing)
+                 (setf (btree-relation-lock-state-writer-owner state) nil)
+                 (when (btree-relation-lock-state-waiters state)
+                   (notify-btree-waiters state)))))
+        (declare (dynamic-extent #'grant #'release))
+        (unwind-protect
+             (if (eq :stopped (call-with-btree-admission state t #'grant stop-requested-p))
+                 :stopped
+                 (funcall function))
+          (sb-sys:without-interrupts
+            (when writer-held
+              (call-with-btree-state-lock state #'release :cleanup t))))))))
 
 (defun btree-ordered-relfilenodes (relfilenodes)
   "Return a sorted, duplicate-free copy for read and write lock ordering."

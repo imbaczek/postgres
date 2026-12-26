@@ -144,10 +144,11 @@ concurrent write to an unrelated table can invalidate the proof.
 
 ## Refills that queued behind writers
 
-The first eligible cut always yields. With writer preference, a reader
-that releases on every leaf can wait for a new group of writers on
-each refill. When acquisition actually enters the tree condition wait,
-hold the fresh lease for 15 new leaf frames that deliver candidates.
+The first eligible cut always yields. Each refill makes a new request
+in the [tree's admission queue](LOCKING.md#b-tree-lease-admission).
+Writers already in line can delay each refill. When acquisition enters
+the condition wait, hold the fresh lease for 15 new leaf frames that
+deliver candidates.
 Try the cut on the sixteenth such frame. Empty leaves do not count.
 A restored leaf is already checked. A new descent counts its first
 productive leaf even if it contains only the reserved slot. Each
@@ -156,9 +157,10 @@ uncontended refill returns to checking every new productive leaf.
 This changes only the choice to cut. Continue to pull on demand,
 including LIMIT and cancellation, through the ordinary held cursor.
 Retain one private leaf and the current path. A release always uses
-the same strict boundary check. No reader can pass a waiting writer
-on acquisition. This policy limits the frequency of repeated waits.
-It cannot bound a single wait, the number of pages visited, a duplicate
+the same strict boundary check. Once a refill queues, it waits behind
+earlier writers and takes its turn before later writers. Grouping
+productive leaves limits the frequency of repeated waits. Neither
+rule bounds elapsed time, the number of pages visited, a duplicate
 run or a stalled client.
 
 ## Gates

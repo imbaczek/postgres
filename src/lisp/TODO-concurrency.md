@@ -1103,9 +1103,9 @@ The maximum is the median of three runs of four reads. At eight
 clients, the new reader lets writers commit between leaves. On all
 four payloads and in all three repetitions every one of the 224
 writes completed during a read interval on stages 5 and 6. The cost
-is visible in the slowest read. A reader must let every queued
-writer pass, including writers arriving after it. An initial
-acquisition or a refill can therefore wait for the whole burst.
+was visible in the slowest read. In those stages a reader had to
+let every queued writer pass, including writers arriving after it.
+An initial acquisition or a refill could wait for the whole burst.
 At four clients, int2, date and float8 reader maxima were 47–60 ms
 at stage 6.
 
@@ -1116,8 +1116,8 @@ the int4 maxima was 49 ms at stage 1, 3,204 ms at stage 5 and
 3,197 ms at stage 6. The corresponding int8 times were 52, 3,179
 and 3,170 ms. C took 734 and 737 ms in the stage 6 pairs. Median
 read latency remained near 27 ms on both systems. Writer p99 reached
-70 and 73 ms on Lisp and 10 and 11 ms on C. The reader needs a
-turn even when new writers keep arriving.
+70 and 73 ms on Lisp and 10 and 11 ms on C. The [later queue change](#b-tree-progress-under-sustained-writes)
+gives the reader a turn even when writers keep arriving.
 
 ### Typed holdouts and full scans
 
@@ -1444,3 +1444,82 @@ times separate.
 
 The drivers, per-transport results, controls, test phases and raw logs
 are in `../pg-ha-artifacts/pg-lisp-p16-cancel.2Pk4YqVZ/`.
+
+## B-tree progress under sustained writes
+
+The [admission queue](LOCKING.md#b-tree-lease-admission) changes who can
+acquire a tree lease. Keep the [stage 5 refill policy](BTREE-RANGE.md#refills-that-queued-behind-writers).
+**Restart the Lisp image when upgrading.** An existing lock object has
+the old layout. Stored pages and WAL need no conversion.
+
+Compare with `8a8ebb73be4` on identical data. In separate instrumented
+runs, count writers that first request the same tree after a reader
+begins its condition wait and acquire it before the reader. Each
+build's 39 runs completed 17,760 write transactions, 71,040 outer
+write grants and 372 reads. Later grants fell from 63,783 to zero.
+The worst summed condition-wait time for one reader acquisition
+fell from 3,276 to 24.26 ms. The reader waited on more acquisitions, 1,169
+instead of 416. Calls to the condition wait fell from 62,183 to
+1,169 for the reader and from 288,987 to 69,304 for writer sessions.
+The control on an independent reader tree never waited.
+
+Measure client times separately. One client reads 8,192 ordered rows
+from a 16,384-row table 12 times. Seven writers each commit 96 batches
+of two updates and two inserts. Times in ms are medians of the three
+per-run statistics. With 12 reads, p95 and p99 both select the maximum.
+The C measurements come from the pairs with the queue.
+
+| Key / payload | Parent reader p50 / max | Queue reader p50 / max | C reader p50 / max | Writer p99 parent / queue / C | CPU / C |
+|---|---:|---:|---:|---:|---:|
+| int4 | 27.3 / 3322.5 | 38.3 / 49.7 | 26.8 / 732.6 | 74.9 / 39.2 / 10.2 | 5.30× |
+| int8 | 26.9 / 3272.5 | 39.1 / 55.9 | 26.5 / 732.4 | 70.7 / 41.3 / 10.5 | 5.51× |
+| int4 / uuid | 27.2 / 3315.6 | 38.8 / 51.6 | 26.8 / 730.8 | 71.7 / 40.7 / 10.1 | 5.20× |
+| int4 / ascii127 | 28.1 / 3302.8 | 40.7 / 50.0 | 27.3 / 740.7 | 73.3 / 42.8 / 10.1 | 5.06× |
+| int2 | 27.2 / 3256.1 | 40.2 / 54.7 | 26.6 / 742.0 | 69.0 / 41.6 / 9.9 | 5.39× |
+| int4 / date | 28.4 / 3221.5 | 44.4 / 52.7 | 27.0 / 740.7 | 72.4 / 47.7 / 10.5 | 5.87× |
+| int4 / float8 | 27.7 / 3244.2 | 40.9 / 53.9 | 26.8 / 744.2 | 70.3 / 41.4 / 11.2 | 5.31× |
+
+All 672 writer replies fell inside read intervals in every parent run.
+With the queue, 85–103 did. The parent delayed a read through nearly
+the whole burst and then ran most reads without contention. The queue
+raised median read time but improved the slowest read and writer p99
+on every type. CPU fell 19–28%, allocation fell 6–10% and throughput
+rose 5–12%. WAL per request rose 7–10%.
+
+Separate instrumented runs counted 14,112 eight-client commits per
+build. The queue wrote 3,119 more heap images and 4,198 more index
+images. Together the images account for 99.9% of the extra 60,274,008
+WAL bytes. Summed across runs, both builds touched the same number
+of distinct pages and split 209 times. Pages appeared in more commits.
+[WAL publication](backend/storage/wal-core.lisp) can collect other
+writers' dirty pages. Commits with no dirty images left to encode
+fell from 1,335 to 16. In all 48 runs including the four-client
+control, every committed XID appeared in the contributor tags before
+image encoding. The durable LSN reached the last commit. Separate
+crash tests checked the recovered rows and transaction status.
+
+At the pause after 16 private TIDs on 50,000 rows, writers still
+committed before the reader resumed. The median wait was 0.002 ms.
+All 135 million-row comparisons met both 3× targets. The maximum CPU
+ratio was 2.44× and the maximum growth ratio was 1.15×.
+
+The wider matrix included a repeated heap control. Each of its 108
+groups used three fresh C/Lisp pairs on each build.
+All 324 candidate pairs met the 2× RSS growth goal. Only 23 of the
+108 CPU medians met 3× C. At eight clients on separate tables, the
+main write mutex accounted for 66 ms of summed wait and the WAL page
+lock for 5,981 ms. Independent writers still serialize on WAL.
+
+The [queue tests](t/rove/btree-admission-tests.lisp) use bounded barriers
+and check registration, ownership and withdrawal. Real backend tests also
+exercised SQL and wire cancel, timeout, termination and an interrupt
+queued during a grant. Checks after restart and same-layout reload
+covered index and heap results, uniqueness and rollback. The 42
+qualification checks include pending WAL and CLOG crashes, DDL, standby
+promotion and replication with C in both directions. The first logical
+replication run timed out during a connection to C. Its unchanged repeat
+passed. Retain the failed attempt in the timing record.
+
+Commands, ratios, allocation profiles, per-role latencies, page counts,
+the two replication attempts and test timings are in
+`../pg-ha-artifacts/pg-lisp-p16-btree-queue.KFwmYits/`.

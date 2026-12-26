@@ -38,6 +38,8 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Milestones and qualification](TODO-concurrency.md) · [Final lifecycle checks](TODO-concurrency.md#6-retirement-and-lifecycle) · [Ownership audit](LOCKING.md#current-order-and-retirement-after-stage-6)
 
+[Statement cancellation](TODO-concurrency.md#cancelling-blocked-statements-after-stage-6) · [B-tree progress under sustained writes](TODO-concurrency.md#b-tree-progress-under-sustained-writes)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

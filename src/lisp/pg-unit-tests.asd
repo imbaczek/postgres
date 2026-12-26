@@ -12,6 +12,7 @@
                (:file "t/rove/primitives-tests")
                (:file "t/rove/storage-tests")
                (:file "t/rove/lock-observation-tests")
+               (:file "t/rove/btree-admission-tests")
                (:file "t/smgr-concurrency")
                (:file "t/rove/smgr-tests")
                (:file "t/rove/page-lock-tests")

@@ -606,3 +606,51 @@ registration or find the mutex busy. Keep the pending flag and the
 bounded interrupt poll. A missed notification can still cost about
 100 ms. Cancellation never grants a lock or removes a dependency on
 behalf of another thread.
+
+## B-tree lease admission
+
+The [tree](backend/access/btree/btree.lisp) has no sibling links.
+Readers keep a stable path under a shared lease. Writers own the
+whole tree. C can [continue across splits](../backend/access/nbtree/README#L63)
+with a different page and traversal protocol.
+
+Use a fresh image when upgrading to the queued lock state. Its structure
+layout changed. A reload retains the old per-tree objects. The page and
+WAL formats are unchanged. Reload within the new layout preserves the
+registry and the usual admission rules.
+
+Under the tree's state mutex, new callers enter directly if there is
+no conflict or queue. Otherwise each adds a request with a private
+condition variable. An active writer excludes every new request.
+If the head is a writer, it can enter once all readers drain. If it
+is a reader, all readers up to the first writer can enter together.
+The same test selects whom to notify and who can enter. A wakeup
+invites the waiter to retry.
+Only the requesting thread can claim its lease. It keeps its place
+until it holds the lease or withdraws. Later conflicting requests
+cannot pass it. Progress still depends on earlier holders releasing
+and runnable waiters getting CPU time.
+
+Reentry bypasses the queue. A writer can reenter for either mode.
+A reader can nest a read even with a writer waiting for its outer
+lease. Forbid upgrades from reader to writer. Keep the existing
+ascending relfilenode order when taking leases on multiple trees.
+
+Mask interrupts while linking a request and while recording ownership
+and unlinking it. On cancellation a condition wait may unwind without
+the mutex. After leaving that scope, reacquire the mutex to withdraw
+and notify the newly eligible group. Removing a writer between two
+readers can admit the second while the first still holds its lease.
+When releasing an owner, finish the release and wakeups before reporting
+any deadline that interrupted mutex acquisition.
+
+The targeted cancellation wake above applies to relation and transaction
+waits. A tree waiter checks for interrupts on each wakeup. A statement
+cancellation can wait for the next 100 ms poll plus scheduling time.
+
+The ordering follows the [earlier-conflict rule](../backend/storage/lmgr/README#L383)
+for C heavyweight locks. Those queues also allow deadlock reordering.
+[Lightweight lock wakeup](../backend/storage/lmgr/lwlock.c#L903)
+also lets woken callers retry. It can skip an exclusive waiter and
+wake shared waiters farther back. The tree queue stops at the first
+writer to bound overtaking in both directions.

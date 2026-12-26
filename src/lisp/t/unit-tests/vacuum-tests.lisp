@@ -1072,21 +1072,22 @@
            ;; Keep a read lease while the writer reaches its wait, then force
            ;; that wait to unwind so waiter cleanup is exercised.
            (setf (symbol-function 'btree-relation-condition-wait)
-                 (lambda (state)
-                   (declare (ignore state))
-                   (error "forced B-tree writer wait interrupt")))
+                 (lambda (actual waitqueue)
+                   (assert (and (eq state actual)
+                                (eq waitqueue (btree-waiter-waitqueue
+                                               (first (btree-relation-lock-state-waiters state))))))
+                   (throw 'leave-writer-wait :interrupted)))
            (call-with-btree-relation-read-lock
             relfilenode
             (lambda ()
               (let ((writer
                       (sb-thread:make-thread
                        (lambda ()
-                         (handler-case
-                             (call-with-btree-relation-write-lock relfilenode
-                                                                  (lambda () :writer))
-                           (error ()
-                             (setf writer-interrupted-p t)))))))
-                (sb-thread:join-thread writer))))
+                         (catch 'leave-writer-wait
+                           (call-with-btree-relation-write-lock relfilenode
+                                                                (lambda () :writer)))))))
+                (setf writer-interrupted-p
+                      (eq :interrupted (sb-thread:join-thread writer :timeout 5 :default :timeout))))))
            (check writer-interrupted-p
                   "an interrupted B-tree writer exits its condition wait")
            (check (zerop (btree-relation-lock-state-waiting-writers state))
