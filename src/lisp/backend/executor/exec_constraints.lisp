@@ -241,13 +241,27 @@ those arguments therefore occur before any row execution or sequence effects."
       (list :name name :expression expression :sql sql
             :validated (not (getf raw :not-valid))))))
 
-(defun check-table-constraints (table values &optional (checks (pg-class-checks table)))
+(defun check-row-checks (table values checks)
   "Like ExecCheck, NULL passes. Check names determine evaluation order.
-NOT VALID checks still apply to new row versions, after their NOT NULL checks."
+NOT VALID checks still apply to new row versions."
   (dolist (check (sort (copy-list checks) #'string< :key (lambda (check) (getf check :name))))
     (when (null (eval-expr (getf check :expression) values))
       (ereport "23514" "new row for relation ~s violates check constraint ~s"
                (pg-class-name table) (getf check :name)))))
+
+(defun check-partition-constraint (table values &optional on-conflict-p)
+  "An UPDATE tests the bound before other constraints. For an upsert
+that leaves its partition, report the unsupported move even on a leaf."
+  (let ((bound (pg-class-partition-bound table)))
+    (when (and bound (not (partition-contains-p bound (aref values (1- (partition-bound-attnum bound))))))
+      (when on-conflict-p
+        (ereport "0A000" "ON CONFLICT DO UPDATE cannot move a row to another partition"))
+      (ereport "23514" "new row for relation ~s violates partition constraint" (pg-class-name table)))))
+
+(defun check-table-constraints (table values &optional (checks (pg-class-checks table)))
+  "Check an inserted row after NOT NULL, in the order used by ExecInsert."
+  (check-row-checks table values checks)
+  (check-partition-constraint table values))
 
 (defun install-table-expressions (table column-definitions constraints)
   (loop for column across (pg-class-columns table) for definition in column-definitions

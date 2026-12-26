@@ -792,7 +792,7 @@ before this removal horizon is captured."
             relations
             (remove-duplicates
              (mapcar (lambda (reference)
-                       (let ((class (lookup-sql-user-relation reference))
+                       (let ((class (require-ordinary-table (lookup-sql-user-relation reference) "DROP TABLE"))
                              (name (sql-relation-base-name reference)))
                          (unless (or class if-exists)
                            (ereport "42P01" "table \"~a\" does not exist" name))
@@ -857,6 +857,8 @@ before this removal horizon is captured."
         for index = (cdr entry)
         for table = (when index
                       (funcall table-lookup (pg-index-table-oid index)))
+        when (partition-index-p index)
+          do (ereport "2BP01" "cannot drop index ~s in a partition hierarchy" (pg-index-name index))
         when index
           append (cons (pg-index-relfilenode index)
                        (when table (list (pg-class-relfilenode table))))))

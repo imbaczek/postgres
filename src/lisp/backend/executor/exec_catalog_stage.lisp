@@ -59,7 +59,8 @@
 
 (defun staged-catalog-ddl-p (ast)
   (and (stageable-catalog-ddl-p ast)
-       (or (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function :comment-function :language-acl))
+       (or (getf ast :partition-key) (getf ast :partition-of)
+           (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function :comment-function :language-acl))
            (and (member (getf ast :type) '(:drop-table :drop-index :drop-sequence)) (getf ast :cascade))
            (staged-table-alteration-p ast nil) (foreign-key-create-ddl-p ast) (foreign-key-add-ddl-p ast) (foreign-key-validation-ddl-p ast) (backend-explicit *backend*) (backend-implicit-query-block *backend*))))
 
@@ -327,7 +328,9 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                     (make-index-object (allocate-oid) name table attnums
                                        :unique t :primary primary :constraint t
                                        :nulls-not-distinct (getf constraint :nulls-not-distinct))))))
-          (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
+          (if (pg-class-partitioning table)
+              (prepare-partition-index table index)
+              (catalog-transaction-create-storage (pg-index-relfilenode index) :btree))
           (setf (pg-index-valid-p index) t)
           (with-write-catalog-locks
             (catalog-transaction-stage transaction :index (pg-index-name index) index)))))))

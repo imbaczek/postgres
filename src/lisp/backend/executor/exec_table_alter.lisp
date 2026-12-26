@@ -244,6 +244,7 @@
     (with-write-lock
       (setf db (current-database)
             table (lookup-sql-user-relation name)))
+    (require-ordinary-table table "ALTER TABLE")
     (unless table
       (if (getf ast :if-exists)
           (progn

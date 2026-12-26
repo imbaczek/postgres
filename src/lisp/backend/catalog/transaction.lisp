@@ -33,11 +33,32 @@
       (list transaction entries
             (catalog-transaction-staged-ddl-p transaction)
             (catalog-transaction-capture-ddl-p transaction)
-            (catalog-transaction-deferred-provisional-drops transaction)))))
+            (catalog-transaction-deferred-provisional-drops transaction)
+            (loop for node being the hash-keys of (catalog-transaction-provisional-nodes transaction)
+                  collect node)
+            (loop for key being the hash-keys of (catalog-transaction-dependencies transaction)
+                  collect key)))))
 
 (defun restore-catalog-savepoint (backend checkpoint)
   "Restore savepoint names without consuming the checkpoint on repeated rollback."
-  (destructuring-bind (&optional transaction entries staged-ddl-p capture-ddl-p deferred-drops) checkpoint
+  (destructuring-bind (&optional transaction entries staged-ddl-p capture-ddl-p deferred-drops nodes dependencies)
+      checkpoint
+    ;; Undo row changes while private forks still exist, then discard only
+    ;; the storage allocated after this checkpoint. The overlay itself may
+    ;; have been created after the savepoint.
+    (let ((current (backend-catalog-transaction backend)))
+      (when current
+        (maphash (lambda (node owned)
+                   (declare (ignore owned))
+                   (unless (member node nodes)
+                     (catalog-transaction-drop-provisional-storage node)))
+                 (catalog-transaction-provisional-nodes current))
+        (let ((observed (catalog-transaction-dependencies current)))
+          (maphash (lambda (key value)
+                     (declare (ignore value))
+                     (unless (member key dependencies :test #'equalp)
+                       (remhash key observed)))
+                   observed))))
     (when transaction
       (let ((names (catalog-transaction-names transaction)))
         (clrhash names)
@@ -94,6 +115,10 @@
   (define-class-version
       ((pg-class-relfilenode table))
       ((pg-class-definition-revision table))
+    ((and (pg-class-partitioning table)
+          (partition-descriptor-generation (pg-class-partitioning table))))
+    ((and (pg-class-partition-bound table)
+          (partition-bound-to-sexp (pg-class-partition-bound table))))
     ((pg-class-row-array-name table))
     ((view-definition-to-sexp (pg-class-view-definition table)))
     ((map 'list #'column-to-sexp (pg-class-columns table))
@@ -226,7 +251,7 @@ An older accepted portal map can outlive the database's current name index."
 (defun catalog-relation-storage-nodes (object)
   (etypecase object
     ((or null pg-routine pg-sequence sql-array native-routine-identity-override) nil)
-    (pg-index (list (pg-index-relfilenode object)))
+    (pg-index (when (pg-index-relfilenode object) (list (pg-index-relfilenode object))))
     (pg-class
      (let ((toast (pg-class-toast object)))
        (if toast
@@ -894,6 +919,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
             (catalog-transaction-merged-name-map transaction :native-routine-namespace)))
     (validate-staged-native-routine-identities transaction view)
     (catalog-transaction-adjust-index-membership view transaction)
+    (validate-partition-catalog view)
     (validate-catalog-foreign-key-dependencies view)
     (validate-catalog-sequence-drops transaction view)
     (validate-catalog-regclass-drops transaction view)

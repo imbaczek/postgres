@@ -65,6 +65,27 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   (routine-dependencies nil :read-only t)
   (sequence-dependencies nil :read-only t))
 
+(defstruct partition-bound
+  "One leaf's half-open interval. Only MINVALUE and MAXVALUE are unbounded.
+A name speeds up catalog lookup. The child OID proves the name still refers
+to the same table. Both sides of the link are immutable once staged."
+  (parent-oid nil :read-only t)
+  (attnum nil :read-only t)
+  (oid nil :read-only t)
+  (name nil :read-only t)
+  (lower nil :read-only t)
+  (upper nil :read-only t))
+
+(defstruct (partition-descriptor (:constructor %make-partition-descriptor))
+  "One generation of a RANGE parent's routing table. RANGES contains
+nonoverlapping bounds in ascending order. Publish a new vector for DDL
+so a retained plan never sees part of a change."
+  (parent-oid nil :read-only t)
+  (attnum nil :read-only t)
+  (type nil :read-only t)
+  (generation nil :read-only t)
+  (ranges #() :type simple-vector :read-only t))
+
 (defstruct pg-class
   oid
   row-type-oid
@@ -80,6 +101,8 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   foreign-keys
   toast
   view-definition
+  partitioning      ; storage-free RANGE parent
+  partition-bound   ; membership constraint of one ordinary heap
   autovacuum-options
   (definition-revision 0)
   vacuum-page-estimate  ; (relfilenode unfrozen-fraction frozen-pages visible-pages pages [reltuples])
@@ -90,6 +113,8 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   name
   relfilenode
   table-oid
+  partitioned-p
+  parent-index-oid
   columns           ; ordinary keys as attnums
   expression-keys   ; ordered attnums and analyzed scalar expressions
   key-names         ; definition-time names of index attributes

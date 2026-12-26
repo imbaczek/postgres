@@ -158,7 +158,7 @@ ADMITTED contains arbiters already inferred after this writer registered."
    (mapcar (lambda (assignment)
              (cons (car assignment) (getf (cdr assignment) :expr)))
            (getf conflict :sets))
-   old (concatenate 'vector old excluded)))
+   old (concatenate 'vector old excluded) nil t))
 
 (defun claim-on-conflict-candidate (table values conflict indexes arbiters expression-keys)
   "Arbiter leases exclude rival insertions. A heap DELETE or rollback can

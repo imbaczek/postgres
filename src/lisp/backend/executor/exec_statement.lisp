@@ -253,6 +253,8 @@ without a change; each actual publication captures its own schema precondition."
     (recovery-check-statement ast)
     (when (and (backend-savepoints *backend*)
                (not (foreign-key-rename-ddl-p ast))
+               (not (and (eq type :create-table)
+                         (or (getf ast :partition-key) (getf ast :partition-of))))
                (not (and (member type '(:set :reset))
                          (member (getf ast :name) *session-local-setting-names* :test #'string-equal)))
                (not (member type '(:select :explain :insert :update :delete :merge :copy-to :copy-from

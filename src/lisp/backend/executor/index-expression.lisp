@@ -243,20 +243,6 @@ Binary relabels and I/O coercions contribute no function name."
                                           (eval-expr key row)))
         (index-values index row))))
 
-(defun index-has-expressions-p (index)
-  (or (pg-index-predicate index) (pg-index-expression-keys index)))
-
-(defun usable-plain-index-p (index)
-  "Can this index enumerate a column range without proving a predicate?"
-  (and (pg-index-live-p index)
-       (pg-index-ready-p index)
-       (pg-index-valid-p index)
-       (not (index-has-expressions-p index))))
-
-(defun usable-plain-unique-index-p (index)
-  "True when an equality probe covers the whole column key, including during index DDL."
-  (and (pg-index-unique-p index) (usable-plain-index-p index)))
-
 (defun prepare-expression-index-row-keys (indexes row)
   "Evaluate keys before any heap write and retain them across uniqueness waits."
   (loop for index in indexes

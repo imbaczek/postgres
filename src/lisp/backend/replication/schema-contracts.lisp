@@ -268,6 +268,7 @@ preserve catalog state after a durable save."
        (evenp (length ast))
        (let ((keys (loop for (key value) on ast by #'cddr collect key)))
          (and (member :type keys :test #'eq)
+              (not (intersection keys '(:partition-key :partition-of :partition-bound)))
               (= (count :type keys :test #'eq) 1)
               (= (length keys) (length (remove-duplicates keys :test #'eq)))
               (member (getf ast :type)

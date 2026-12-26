@@ -611,6 +611,7 @@ Compiled expressions can provide the resolved operator to skip string dispatch."
         (ereport "42P01" "table \"~a\" does not exist" name))
       (when (pg-class-view-definition table)
         (ereport "42809" "relation \"~a\" is a view" name))
+      (require-ordinary-table table "logical table export")
       (catalog-table-definition-sql table))))
 
 (defun sql-logical-sequence-state (name)

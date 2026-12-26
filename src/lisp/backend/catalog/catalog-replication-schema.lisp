@@ -845,6 +845,8 @@ the feature boundary in pg_dump.c's schema/data phases. Standalone index entries
 carry their owning table, as pg_index.indrelid does in PostgreSQL's catalog.
 REQUIRE-REPLAYABLE-P checks the exported snapshot for expressions that need
 user-defined routines, which the logical bootstrap cannot restore."
+  (when require-replayable-p
+    (require-unpartitioned-database db "logical bootstrap"))
   (let ((tables (sort (loop for table being the hash-values of
                                                             (database-tables db)
                             unless (pg-class-view-definition table)

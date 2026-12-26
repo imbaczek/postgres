@@ -1178,7 +1178,7 @@ and run before the destination coercion."
                  (eval-subquery-assignment
                   (analyze-subquery-assignment (list :const value :type :int8 :typmod -1) column) #()))))))
 
-(defun subquery-update-values (table sets old &optional (environment old) inline-destination)
+(defun subquery-update-values (table sets old &optional (environment old) inline-destination on-conflict-p)
   "Evaluate typed assignments against one old row, preserving compatible datum origins.
 Assignment evaluation already coerces to the destination typmod and checks origin bytes.
 INLINE-DESTINATION is a private row for origin-free integer batch assignments."
@@ -1204,8 +1204,9 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
           (unless inline-destination
             (setf (aref compressed i) origin
                   (aref descriptors i) descriptor)))))
+    (check-partition-constraint table new on-conflict-p)
     (check-not-null new columns)
-    (check-table-constraints table new)
+    (check-row-checks table new (pg-class-checks table))
     (values new compressed descriptors)))
 
 (defun datum-origin-assignment-compatible-p (source column)
@@ -1238,7 +1239,7 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
   "Check inline insert invariants and return captured ready indexes as a second value."
   (let ((attnums (getf prepared :attnums)))
     (and (not (or (getf prepared :conflict) (getf prepared :returning)
-                  (getf prepared :ctes) (pg-class-checks table)
+                  (getf prepared :ctes) (pg-class-checks table) (partition-table-p table)
                   (logical-capture-xid-needed-p xid)))
          (= (length attnums) (length (pg-class-columns table)))
          (loop for attnum in attnums for expected from 1 always (= attnum expected))
@@ -2344,6 +2345,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
            (and (not row-effects-p)
                 (not (logical-capture-xid-needed-p xid))
                 (not (pg-class-checks table))
+                (not (partition-table-p table))
                 (notany (lambda (key) (getf prepared key))
                         '(:returning :dml-source :dml-source-plan :ctes :sublinks
                           :dml-one-time-quals :correlated-set-subplans))

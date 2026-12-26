@@ -31,6 +31,8 @@ An omitted column list uses the primary key's order."
 
 (defun cook-foreign-key (child parent definition oid &optional (parent-indexes (table-indexes parent)))
   "Bind a parsed constraint to the target index and to physical attribute identities."
+  (require-ordinary-table child "FOREIGN KEY")
+  (require-ordinary-table parent "REFERENCES")
   (let* ((names (getf definition :columns))
          (columns (resolve-attnums child names))
          (base (format nil "~a_~{~a~^_~}_fkey" (pg-class-name child) names))

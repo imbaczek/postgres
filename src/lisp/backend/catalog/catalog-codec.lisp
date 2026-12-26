@@ -301,6 +301,27 @@ Typed leaves use the same encoding as catalog persistence."
   (:routine-dependencies pg-view-definition-routine-dependencies :routine-dependencies)
   (:sequence-dependencies pg-view-definition-sequence-dependencies :sequence-dependencies))
 
+(define-catalog-codec partition-bound make-partition-bound
+  (:parent partition-bound-parent-oid :parent-oid)
+  (:attnum partition-bound-attnum :attnum)
+  (:child partition-bound-oid :oid)
+  (:name partition-bound-name :name)
+  (:lower partition-bound-lower :lower)
+  (:upper partition-bound-upper :upper))
+
+(defun partitioning-to-sexp (descriptor)
+  (list (partition-descriptor-parent-oid descriptor)
+        (partition-descriptor-attnum descriptor)
+        (partition-descriptor-type descriptor)
+        (partition-descriptor-generation descriptor)
+        (map 'list #'partition-bound-to-sexp (partition-descriptor-ranges descriptor))))
+
+(defun partitioning-from-sexp (sexp)
+  (when sexp
+    (destructuring-bind (oid attnum type generation ranges) sexp
+      (build-range-descriptor oid attnum type generation
+                              (mapcar #'partition-bound-from-sexp ranges)))))
+
 (define-catalog-codec (class copy-pg-class) make-pg-class
   (:oid pg-class-oid :oid)
   (:row-type-oid pg-class-row-type-oid :row-type-oid :omit-default t)
@@ -308,6 +329,12 @@ Typed leaves use the same encoding as catalog persistence."
   (:row-array-name pg-class-row-array-name :row-array-name :omit-default t)
   (:name pg-class-name :name)
   (:relfilenode pg-class-relfilenode :relfilenode)
+  (:partitioning pg-class-partitioning :partitioning :omit-default t
+                                                     :encode #'partitioning-to-sexp :decode #'partitioning-from-sexp)
+  (:partition-bound pg-class-partition-bound :partition-bound :omit-default t
+                                                              :encode #'partition-bound-to-sexp
+                                                              :decode (lambda (value)
+                                                                        (and value (partition-bound-from-sexp value))))
   (:heap-generation pg-class-heap-generation :heap-generation :default 0 :omit-default t)
   ;; Preserve the original serialized key for existing catalog images.
   (:reloptions-revision pg-class-definition-revision :definition-revision :default 0 :omit-default t)
@@ -347,6 +374,8 @@ Typed leaves use the same encoding as catalog persistence."
   (:name pg-index-name :name)
   (:relfilenode pg-index-relfilenode :relfilenode)
   (:table-oid pg-index-table-oid :table-oid)
+  (:partitioned pg-index-partitioned-p :partitioned-p :omit-default t)
+  (:parent-index pg-index-parent-index-oid :parent-index-oid :omit-default t)
   (:columns pg-index-columns :columns :snapshot-copy #'copy-list)
   (:key-names pg-index-key-names :key-names :omit-default t :snapshot-copy #'copy-list)
   (:expression-keys pg-index-expression-keys :expression-keys :omit-default t
@@ -488,6 +517,7 @@ Typed leaves use the same encoding as catalog persistence."
                              #'publication-from-sexp #'pg-publication-name)
     (catalog-load-hash-table (database-routines db) (getf s :routines)
                              #'routine-from-sexp #'pg-routine-signature)
+    (validate-partition-catalog db)
     (index-database-routines db)
     (dolist (entry (getf s :language-acls))
       (setf (gethash (car entry) (database-language-acls db))

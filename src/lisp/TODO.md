@@ -40,6 +40,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Statement cancellation](TODO-concurrency.md#cancelling-blocked-statements-after-stage-6) · [B-tree progress under sustained writes](TODO-concurrency.md#b-tree-progress-under-sustained-writes)
 
+## P17 and P18 — Partitioning
+
+[RANGE tables](TODO-partitioning.md#p17-range-partitioning) · [Partition maintenance](TODO-partitioning.md#p18-partition-maintenance)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

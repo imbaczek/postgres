@@ -829,7 +829,7 @@ setting on every use so SET LOCAL and rollback take effect immediately."
                                           ("stxowner" :oid t 5) ("stxkeys" :int2vector t 6)
                                           ("stxstattarget" :int2 nil 7) ("stxkind" :char-array t 8)
                                           ("stxexprs" :pg-node-tree nil 9)))
-   (make-sql-system-relation-descriptor 2611 "pg_inherits" #\r 'sql-empty-feature-catalog-rows
+   (make-sql-system-relation-descriptor 2611 "pg_inherits" #\r 'sql-inherits-rows
                                         '(("inhrelid" :oid t 1) ("inhparent" :oid t 2)
                                           ("inhseqno" :int4 t 3) ("inhdetachpending" :bool t 4)))
    (make-sql-system-relation-descriptor 3256 "pg_policy" #\r 'sql-empty-feature-catalog-rows
@@ -892,7 +892,8 @@ setting on every use so SET LOCAL and rollback take effect immediately."
                                           ("reltuples" :float4 t 11) ("relallfrozen" :int4 t 13)
                                           ("relallvisible" :int4 t 12) ("relpages" :int4 t 10)
                                           ("relfrozenxid" :xid t 30) ("relowner" :oid t 6)
-                                          ("relfilenode" :oid t 8) ("reltype" :oid t 4)))
+                                          ("relfilenode" :oid t 8) ("reltype" :oid t 4)
+                                          ("relhassubclass" :bool t 23)))
    (make-sql-system-relation-descriptor 2620 "pg_trigger" #\r 'sql-trigger-rows
                                         '(("oid" :oid t 1) ("tgrelid" :oid t 2) ("tgparentid" :oid t 3)
                                           ("tgname" :name t 4) ("tgfoid" :oid t 5) ("tgtype" :int2 t 6)
@@ -1580,7 +1581,7 @@ When PUBLIC-P is true, accept the PUBLIC pseudo-role."
       (return-from sql-relation-size-nodes
         (values (catalog-relation-storage-nodes relation)
                 (when (and include-indexes-p (pg-class-p relation))
-                  (mapcar #'pg-index-relfilenode (table-indexes relation)))
+                  (remove nil (mapcar #'pg-index-relfilenode (table-indexes relation))))
                 t)))
     (catalog-map-visible-relations
      (lambda (name table)
@@ -2381,17 +2382,17 @@ handler result type, method description, and handler description.")
                        (sql-regproc-output procedure t))))))))
     +null+))
 
-(defun sql-class-row (oid name kind columns &key (namespace 2200) (toast-oid 0) (filenode 0)
+(defun sql-class-row (oid name kind columns &key (namespace 2200) (toast-oid 0) (filenode 0) partition-p has-children
                                               (identity #\n) has-index has-triggers (check-count 0) (reloptions +null+)
                                               (reltuples -1.0f0) (all-frozen 0) (all-visible 0) (pages 0) (frozen-xid 0) (row-type 0))
-  (vector oid name namespace (char-code kind) columns (char-code identity) toast-oid nil
+  (vector oid name namespace (char-code kind) columns (char-code identity) toast-oid partition-p
           0 (case kind
               ((#\r #\t) +sql-heap-access-method-oid+)
-              (#\i +sql-btree-access-method-oid+)
+              ((#\i #\I) +sql-btree-access-method-oid+)
               (otherwise 0))
           0 has-index (char-code #\p) check-count (char= kind #\v)
           has-triggers nil nil +null+ reloptions reltuples all-frozen all-visible pages (ldb (byte 32 0) (or frozen-xid 0))
-          +bootstrap-role-oid+ filenode row-type))
+          +bootstrap-role-oid+ filenode row-type has-children))
 
 (defun sql-dependency-rows ()
   "Expose normal and internal dependencies of visible catalog objects."
@@ -2521,11 +2522,31 @@ handler result type, method description, and handler description.")
 (defun sql-all-table-analyze-rows ()
   (sql-table-analyze-rows t))
 
+(defun sql-inherits-rows ()
+  "List the immediate table and index links in the caller's catalog view."
+  (with-write-lock
+    (let ((rows nil)
+          (database (current-database)))
+      (flet ((emit (name object)
+               (declare (ignore name))
+               (etypecase object
+                 (pg-class
+                  (let ((bound (pg-class-partition-bound object)))
+                    (when bound
+                      (push (vector (pg-class-oid object) (partition-bound-parent-oid bound) 1 nil) rows))))
+                 (pg-index
+                  (when (pg-index-parent-index-oid object)
+                    (push (vector (pg-index-oid object) (pg-index-parent-index-oid object) 1 nil) rows))))))
+        (catalog-map-visible-relations #'emit database :table)
+        (catalog-map-visible-relations #'emit database :index))
+      rows)))
+
 (defun sql-class-rows ()
   "Snapshot implemented catalog relations and persisted user objects."
   (with-write-lock
     (let ((database (current-database))
           (trigger-tables (make-hash-table :test #'eql))
+          (partitioned-tables (make-hash-table :test #'eql))
           (rows (loop for entry in +sql-system-relations+
                       collect (sql-class-row (sql-system-relation-descriptor-oid entry)
                                              (sql-system-relation-descriptor-name entry)
@@ -2535,6 +2556,9 @@ handler result type, method description, and handler description.")
       (catalog-map-visible-relations
        (lambda (name table)
          (declare (ignore name))
+         (when (and (pg-class-partitioning table)
+                    (plusp (length (partition-descriptor-ranges (pg-class-partitioning table)))))
+           (setf (gethash (pg-class-oid table) partitioned-tables) t))
          (dolist (constraint (pg-class-foreign-keys table))
            (when (pg-foreign-key-trigger-oids constraint)
              (setf (gethash (pg-class-oid table) trigger-tables) t
@@ -2547,8 +2571,10 @@ handler result type, method description, and handler description.")
                 (view-p (pg-class-view-definition table))
                 (reltuples (pg-class-reltuples table))
                 (vacuum-estimate (current-vacuum-page-estimate table)))
-           (push (sql-class-row parent-oid name (if view-p #\v #\r)
+           (push (sql-class-row parent-oid name (table-relation-kind table)
                                 (length (pg-class-columns table))
+                                :partition-p (not (null (pg-class-partition-bound table)))
+                                :has-children (gethash parent-oid partitioned-tables)
                                 :row-type (or (pg-class-row-type-oid table) 0)
                                 :toast-oid (if toast (pg-toast-oid toast) 0)
                                 :filenode (or (pg-class-relfilenode table) 0)
@@ -2582,8 +2608,11 @@ handler result type, method description, and handler description.")
        database :table)
       (catalog-map-visible-relations
        (lambda (name index)
-         (push (sql-class-row (pg-index-oid index) name #\i (length (index-key-specifications index))
-                              :filenode (pg-index-relfilenode index))
+         (push (sql-class-row (pg-index-oid index) name (if (pg-index-partitioned-p index) #\I #\i)
+                              (length (index-key-specifications index))
+                              :partition-p (not (null (pg-index-parent-index-oid index)))
+                              :has-children (gethash (pg-index-table-oid index) partitioned-tables)
+                              :filenode (or (pg-index-relfilenode index) 0))
                rows))
        database :index)
       (maphash (lambda (name sequence)
@@ -3536,7 +3565,7 @@ Ordinary indexes have no predicate and need no table lookup."
                           name (pg-class-name table))))
     table))
 
-(defun lookup-sql-user-relation (name)
+(defun lookup-sql-user-relation (name &optional partitioned-p)
   "Resolve a writable relation, preserving missing-object handling for IF EXISTS."
   (let ((table (if (view-relation-reference-p name)
                    (lookup-bound-routine-target name)
@@ -3546,10 +3575,13 @@ Ordinary indexes have no predicate and need no table lookup."
     (when (and table (pg-class-view-definition table))
       (ereport "42809" "operation on read-only view \"~a\" is not supported"
                (pg-class-name table)))
+    (when (and table (pg-class-partitioning table) (not partitioned-p))
+      (ereport "0A000" "operation requires a physical table, got partitioned table ~s"
+               (pg-class-name table)))
     table))
 
-(defun resolve-table-or-error (name)
-  (or (lookup-sql-user-relation name)
+(defun resolve-table-or-error (name &optional partitioned-p)
+  (or (lookup-sql-user-relation name partitioned-p)
       (missing-sql-relation name)))
 
 (defun resolve-column-or-error (table name)

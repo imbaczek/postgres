@@ -217,6 +217,8 @@
 
 (defun open-select-relation (table)
   "Accept pending changes at a query source open and remember virtual read ownership."
+  (when (and table (pg-class-partitioning table))
+    (ereport "0A000" "partitioned scans are not supported"))
   (unless (and *reuse-prepared-select-relation-locks-p* table
                (transaction-select-relation-held-p table))
     (accept-relation-catalog-changes))

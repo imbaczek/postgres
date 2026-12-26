@@ -114,6 +114,8 @@ old identity before publishing the event and replacement catalog object."
             table (and index (find-table-by-oid (pg-index-table-oid index))))
       (when (and (null index) (relation-name-in-use-p database name))
         (ereport "42809" "\"~a\" is not an index" name)))
+    (when (partition-index-p index)
+      (ereport "0A000" "cannot concurrently drop a partition hierarchy index"))
     (when (and index (null table))
       (error "index has no owning table"))
     (when table
@@ -261,6 +263,8 @@ old identity before publishing the event and replacement catalog object."
       (ereport "42704" "index \"~a\" does not exist" name))
     (unless table
       (ereport "42P01" "table for index \"~a\" does not exist" name))
+    (when (partition-index-p idx)
+      (ereport "0A000" "cannot rename a partition hierarchy index"))
     (with-table-ddl (table :ast ast :indexes (list idx) :wait-readers t)
       (let ((current (refresh-index-ddl-target name idx)))
         (with-catalog-mutation-rollback (db)

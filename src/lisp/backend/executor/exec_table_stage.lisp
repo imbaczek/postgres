@@ -4,6 +4,8 @@
 
 (defun exec-stage-create-table (stream ast)
   "Create table metadata and storage without publishing either before COMMIT."
+  (when (getf ast :partition-of)
+    (return-from exec-stage-create-table (exec-create-partition stream ast)))
   (let* ((name (getf ast :name))
          (columns (getf ast :columns))
          (constraints (getf ast :constraints))
@@ -24,12 +26,18 @@
         (setf class (make-table-definition (catalog-transaction-database transaction) name columns
                                            (getf ast :autovacuum-options)
                                            (table-not-null-reserved-names columns constraints)))
+        (when (getf ast :partition-key)
+          (admit-partition-ddl transaction)
+          (when (or foreign-keys (getf ast :autovacuum-options))
+            (ereport "0A000" "partitioned foreign keys and parent storage options are not supported"))
+          (make-range-parent class (getf ast :partition-key)))
         (install-table-expressions class columns constraints)
         (setf sequence-dependencies
               (nth-value 1 (catalog-transaction-stage transaction :table name class)))))
     (cond (class
-           (catalog-transaction-create-storage (pg-class-relfilenode class) :heap)
-           (create-table-toast-storage class t)
+           (unless (pg-class-partitioning class)
+             (catalog-transaction-create-storage (pg-class-relfilenode class) :heap)
+             (create-table-toast-storage class t))
            (when (or (some (lambda (column) (or (getf column :primary) (getf column :unique))) columns)
                      (some (lambda (constraint) (not (eq :check (getf constraint :kind)))) constraints))
              (stage-new-table-constraint-indexes transaction class columns constraints))
@@ -486,6 +494,7 @@ Complete constraints and TOAST writes before evaluating the next row."
          (source (with-write-lock (lookup-sql-user-relation reference))))
     (cond
       (source
+       (require-ordinary-table source "ALTER COLUMN TYPE")
        (acquire-transaction-relation-locks
         (with-write-lock
           (append (catalog-relation-storage-nodes source)
@@ -576,6 +585,10 @@ Complete constraints and TOAST writes before evaluating the next row."
          (table (with-write-lock (lookup-sql-user-relation reference))))
     (cond
       (table
+       (unless (every (lambda (action) (member (getf action :action)
+                                               '(:set-autovacuum-options :reset-autovacuum-options)))
+                      actions)
+         (require-ordinary-table table "ALTER TABLE"))
        (acquire-transaction-relation-locks
         (with-write-lock (staged-table-alteration-lock-nodes transaction table actions)))
        (multiple-value-bind (descriptor validate skipped metadata-change)
@@ -615,7 +628,7 @@ Complete constraints and TOAST writes before evaluating the next row."
          (database (catalog-transaction-database transaction))
          (targets (with-write-lock
                     (loop for reference in (remove-duplicates (getf ast :names) :test #'equal :from-end t)
-                          for table = (lookup-sql-user-relation reference)
+                          for table = (require-ordinary-table (lookup-sql-user-relation reference) "DROP TABLE")
                           collect (cons reference table)))))
     (dolist (target targets)
       (unless (or (cdr target) (getf ast :if-exists))

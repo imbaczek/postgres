@@ -146,6 +146,10 @@
                    (:file "dependency")
                    (:file "transaction")
                    (:file "namespace")))
+     (:module "partitioning"
+      :serial t
+      :components ((:file "partbounds")
+                   (:file "partdesc")))
      (:file "utils/adt/array-storage")
      (:module "replication"
       :serial t
@@ -240,6 +244,7 @@
                    (:file "exec_catalog_stage")
                    (:file "exec_routine_ddl")
                    (:file "exec_table_stage")
+                   (:file "exec_partition_ddl")
                    (:file "exec_statement")))
      ;; Recovery uses executor temporary storage and supplies the startup
      ;; and physical replay entry points below.
