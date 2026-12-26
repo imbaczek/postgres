@@ -1,0 +1,229 @@
+"""Compare concurrent page access with C PostgreSQL outside Suite v1.
+
+Every pair starts fresh. Ready RSS precedes setup, so its growth includes
+the fixed dataset. Report C session peaks summed, Lisp process peak, and
+cluster CPU for persistent workers on both engines. Collect wait and hold
+histograms in separate runs to isolate the cost of the clocks. Counters
+include WAL and background work while the window is open.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import runpy
+import threading
+import time
+
+bench = runpy.run_path(str(Path(__file__).with_name("autoanalyze-performance.py")))
+reference = bench["reference"]
+check = reference["memory"]["check"]
+TYPES = bench["TYPES"]
+SLOTS = 8
+CASES = ("separate", "shared", "heap", "read", "maintenance")
+
+
+def finish_observation(counters):
+    output = counters.control("""
+        (let ((data (shiftf pg::*lock-observation* nil)))
+          (format t "~&TICKS=~d~%" internal-time-units-per-second)
+          (loop for (kind total waits held holds) in (pg::lock-observation-snapshot data)
+                do (if waits
+                       (format t "~&LOCK=~a ~d ~{~d~^ ~} ~d ~{~d~^ ~}~%"
+                               kind total waits held holds)
+                       (format t "~&EVENT=~a ~d~%" kind total))))""")
+    locks = {}
+    for kind, row in re.findall(r"^LOCK=(\S+) (.+)$", output, re.M):
+        values = list(map(int, row.split()))
+        width = len(values) // 2
+        waits, holds = values[1:width], values[width + 1:]
+        check(len(waits) == len(holds) and waits and sum(waits) == sum(holds), (kind, values))
+        locks[kind.lower()] = dict(wait_ticks=values[0], wait=waits,
+                                   hold_ticks=values[width], hold=holds)
+    events = {key.lower(): int(n) for key, n in re.findall(r"^EVENT=(\S+) (\d+)$", output, re.M)}
+    check("write" in locks and "smgr" in locks and "page-copies" in events, output)
+    return dict(ticks_per_second=int(re.search(r"TICKS=(\d+)", output)[1]), locks=locks, events=events)
+
+
+def owners(counters):
+    """Inspect mutex owners without waiting for any measured mutex."""
+    return counters.control("""
+        (loop for mutex in (list pg::*write-lock* pg::*catalog-lock* pg::*wal-lock* pg::*smgr-lock*)
+              for owner = (sb-thread:mutex-owner mutex)
+              collect (list (sb-thread:mutex-name mutex) (when owner (sb-thread:thread-name owner))
+                            (when owner (sb-thread:thread-os-tid owner))))""")
+
+
+def table(case, slot):
+    return f"work_{slot}" if case in ("separate", "read") else "work_0"
+
+
+def seed(db, case, kind, rows):
+    sql_type, expression = TYPES[kind]
+    key = "" if case == "heap" else " PRIMARY KEY"
+    tables = sorted({table(case, slot) for slot in range(SLOTS)})
+    for slot, name in enumerate(tables):
+        db.query(f"CREATE TABLE {name} (id int{key}, v int, payload {sql_type}) "
+                 "WITH (autovacuum_enabled=false)")
+        width = rows // len(tables)
+        db.query(f"INSERT INTO {name} SELECT i, 0, {expression} FROM "
+                 f"generate_series({slot * width + 1},{(slot + 1) * width}) AS s(i)")
+        check(db.commands == [f"INSERT 0 {width}"], db.commands)
+        db.query(f"ANALYZE {name}")
+        if key:
+            plan = reference["memory"]["explain_text"](db, f"EXPLAIN SELECT id FROM {name} WHERE id=1")
+            check("Index" in plan, plan)
+    db.query("CHECKPOINT")
+    return tables
+
+
+def requests(case, slot, kind, args):
+    """Give each client a disjoint initial range. Inserts exercise the shared tail."""
+    name = table(case, slot)
+    base = slot * (args.rows // SLOTS)
+    for txn in range(args.transactions):
+        if case == "read":
+            key = base + (txn * 131) % (args.rows // SLOTS) + 1
+            yield f"SELECT id FROM {name} WHERE id={key}", ["SELECT 1"], [[str(key)]]
+            continue
+        sql, tags = ["BEGIN"], ["BEGIN"]
+        for n in range(txn * args.batch, (txn + 1) * args.batch):
+            delete = base + n * 2 + 1
+            new = args.rows + delete
+            value = re.sub(r"\bi\b", str(new), TYPES[kind][1])
+            sql.extend((f"UPDATE {name} SET v=v+1 WHERE id={delete + 1}",
+                        f"DELETE FROM {name} WHERE id={delete}",
+                        f"INSERT INTO {name} VALUES ({new},2,{value})"))
+            tags.extend(("UPDATE 1", "DELETE 1", "INSERT 0 1"))
+        yield "; ".join([*sql, "COMMIT"]), [*tags, "COMMIT"], []
+
+
+def verify(db, tables, case, clients, args):
+    expected = dict.fromkeys(range(1, args.rows + 1), 0)
+    if case != "read":
+        for slot in range(clients):
+            base = slot * (args.rows // SLOTS)
+            for n in range(args.batch * args.transactions):
+                key = base + 2 * n + 1
+                del expected[key]
+                expected[key + 1] = 1
+                expected[args.rows + key] = 2
+    rows = []
+    for name in tables:
+        rows.extend(db.query(f"SELECT id,v,payload FROM {name} ORDER BY id"))
+    check(len(rows) == args.rows and {int(i): int(v) for i, v, _ in rows} == expected,
+          (case, clients, len(rows), "unexpected final state"))
+    return rows
+
+
+def run_clients(connections, jobs, counters):
+    """Start all clients together. The optional maintenance backend issues two commands."""
+    start = threading.Barrier(len(connections), timeout=30)
+    first = threading.Event()
+    work = []
+
+    def client(index):
+        db = connections[index]
+        times = []
+        start.wait()
+        if index == len(jobs):
+            check(first.wait(30), "no writer progress before maintenance")
+            for sql in ("VACUUM work_0", "CHECKPOINT"):
+                began = time.monotonic_ns()
+                db.query(sql)
+                work.append((sql, began, time.monotonic_ns() - began))
+            return times
+        for sql, tags, expected in jobs[index]:
+            began = time.monotonic_ns()
+            result = db.query(sql)
+            times.append((began, time.monotonic_ns() - began))
+            check(db.commands == tags and result == expected, (sql, db.commands, result[:2]))
+            if len(times) == 1:
+                first.set()
+        return times
+
+    with ThreadPoolExecutor(max_workers=len(connections)) as pool:
+        futures = [pool.submit(client, i) for i in range(len(connections))]
+        try:
+            results = [f.result(timeout=90) for f in futures]
+        except Exception as error:
+            if counters:
+                error.add_note(owners(counters))
+            raise
+    samples = [item for times in results for item in times]
+    begin = min(when for when, _ in samples)
+    end = max(when + duration for when, duration in samples)
+    latency = bench["latency"](samples, begin, end)
+    for sql, when, duration in work:
+        overlap = any(t < when + duration and when < t + d for t, d in samples)
+        window = (bench["latency"](samples, when, when + duration) if overlap else
+                  dict(queries=0, qps=0, overlapping=0, overlap_ns=0))
+        latency[sql.split()[0].lower()] = dict(wall_ns=duration, **window)
+    return dict(transactions=len(samples), tps=len(samples) * 1e9 / (end - begin),
+                latency=latency, clients=len(jobs))
+
+
+def measure(connections, server, sample, case, kind, clients, args):
+    baseline = reference["ready_processes"](connections, server)
+    leader = server.process.pid if server else int(re.search(
+        r"^PPid:\s+(\d+)", Path(f"/proc/{baseline[0][0]}/status").read_text(), re.M)[1])
+    counters = bench["matrix"]["RangeCounters"](server.control_socket) if server else None
+    for db in connections:
+        db.socket.settimeout(30)
+        if args.async_commit:
+            db.query("SET synchronous_commit=off")
+    tables = seed(connections[0], case, kind, args.rows)
+    jobs = [list(requests(case, slot, kind, args)) for slot in range(clients)]
+    timing = {}
+
+    def execute(_):
+        # Exclude the sampler's LSN queries. A fresh snapshot can settle the
+        # outstanding commit queue after the last asynchronous acknowledgment.
+        if counters and args.observe:
+            counters.control("(progn (setf pg::*lock-observation* (pg::make-lock-observation)) t)")
+        timing.update(run_clients(connections, jobs, counters))
+        if counters and args.observe:
+            timing.update(finish_observation(counters))
+
+    workload = dict(clients=clients, rows=args.rows, transactions=args.transactions, batch=args.batch,
+                    async_commit=args.async_commit, observed=args.observe)
+    record = reference["measure_processes"](connections, counters, baseline, sample, kind, case,
+                                            execute, workload, capture_wal=True, cluster_pid=leader)
+    record.update(timing)
+    return record, verify(connections[0], tables, case, clients, args)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres-bin", type=Path, required=True)
+    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--type", choices=TYPES, action="append")
+    parser.add_argument("--clients", type=int, choices=(1, 2, 4, 8), action="append")
+    parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--first", type=int, default=1)
+    parser.add_argument("--transactions", type=int, default=32)
+    parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument("--rows", type=int, default=8192)
+    parser.add_argument("--async-commit", action="store_true",
+                        help="measure asynchronous acknowledgments through the last client reply")
+    parser.add_argument("--observe", action="store_true")
+    args = parser.parse_args()
+    if min(args.samples, args.first, args.batch, args.rows) <= 0 or args.transactions < 2:
+        parser.error("use positive counts and at least two transactions")
+    if args.rows % SLOTS or args.transactions * args.batch * 2 > args.rows // SLOTS:
+        parser.error("rows must divide evenly into eight slots with space for all updates and deletes")
+    for sample in range(args.first, args.first + args.samples):
+        for kind in args.type or ["int4"]:
+            for case in args.case or CASES:
+                for clients in args.clients or (1, 2, 4, 8):
+                    count = clients + int(case == "maintenance")
+                    with reference["paired_servers"](args.postgres_bin, sample, count) as engines:
+                        pair = [measure(c, s, sample, case, kind, clients, args) for c, s in engines]
+                        check(pair[0][1] == pair[1][1], (sample, case, kind, clients, "payload mismatch"))
+                        for record, _ in pair:
+                            print(json.dumps(record), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -366,4 +366,6 @@ for assignment in 'k=k+1,n=n+1' 'n=n+1'; do
 3|3' ] || fail "partial UPDATE after $expected"
 done
 
+python3 "$BASE/t/concurrency-ownership.py" --port "$PORT" --kind row >"$TMP/row-arbitration.out"
+
 echo "update-concurrency: PASS"

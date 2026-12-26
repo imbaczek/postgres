@@ -1,0 +1,254 @@
+# Relation, page and publication ownership
+
+[Concurrency work](TODO-concurrency.md) · [Storage notes](TODO-performance.md)
+
+## Starting invariants
+
+The tables below describe `62fc2f9ec22`, including automatic maintenance
+and the catalog and visibility changes since the original proposal.
+They are an audit of the starting point. Changes to each boundary belong
+in the [milestone record](TODO-concurrency.md).
+
+| Resource | What ownership guarantees | Acquisition and handoff |
+|---|---|---|
+| Relation lifetime | Registration blocks incompatible DDL and prevents a file being replaced under a scan. | Resolve the complete set, register, then recheck descriptor identity under write exclusion. Maintenance also checks the definition revision. On a stale identity the caller can retry admission, skip maintenance or report a stale relation. |
+| Index traversal | The shared read lease keeps a search path valid across pulls. A writer can change the root, split or recycle a page. | Order distinct index nodes by increasing relfilenode. Obtain leases before the write mutex. Never wait for one under that mutex or upgrade a read lease. A stopped waiter removes its credit. |
+| Write exclusion | Serializes legacy read/modify/write, catalog validation, conflict ownership and publication membership. Also participates in checkpoint and snapshot barriers. | Take before catalog, WAL or storage. Drop before retrying relation admission, acquiring a new index lease or waiting for a conflicting XID. A read-only catalog scope preserves the weak token. |
+| Catalog | Protects edits, reservations and the durable install or rollback of the current definition. | Take after write exclusion. A startup lookup alone drops catalog before entering its create path. Publication can enter WAL and storage. |
+| WAL | Serializes visible page choices, logical extent, spill, dirty and queued maps, contributor sets, terminal records and CLOG completion. | Enter after any required write and catalog locks. An outer page batch already holds WAL. Snapshot capture settles the queue under WAL before acquiring the XID mutex. WAL can enter storage. |
+| Shared streams | A stream's position, read window and length belong to a single file. | Initially one storage mutex protects all files, cache state and I/O. Never call back into WAL while holding a storage mutex. |
+| Cache membership | A clean hit must still name the same page. Replacing a slot invalidates cached metadata and scratch readers. | The storage mutex orders cache edits and registered borrows. `buf-shared-clean-hit` reads immutable directory entries without it after validating the WAL token, directory and incarnation. Borrow accounting permits readers to retain immutable bytes past eviction. Release the handle on all exits, before recycling its vector. |
+| Page content | A borrowed vector stays immutable. No caller may publish a mutable alias of another transaction's queued image. | Initially write exclusion or an index lease spans the edit. The WAL batch publishes complete replacements and merges contributor sets, including marker zero. Physical file length alone cannot choose the next block. |
+
+These are partial orders. Primary snapshots can enter WAL without the write
+or catalog mutex, settle queued writes through storage and then take XID.
+The masks around WAL publication must cover cleanup through
+mutex release. A nonlocal exit after irreversible publication has begun
+poisons the store. A preflight error can still be retried.
+
+PostgreSQL distinguishes [pins and content locks](../backend/storage/buffer/README)
+and [locks the next buffer during traversal](../backend/access/nbtree/nbtsearch.c#L213).
+This tree lacks the sibling links needed to repair a cursor after a split.
+The coarse lease therefore remains the traversal guarantee. C's
+[GetSnapshotData](../backend/storage/ipc/procarray.c#L2178) inspects the process
+array. Our [snapshot capture](backend/access/transam/xact-snapshot-export.lisp)
+also settles pending WAL publications before inspecting active transactions.
+
+## Write, catalog and storage callers
+
+The starting tree has 272 explicit sites in 229 forms across 58 modules.
+Each group gives the acquisition sequence in source order. Repetitions
+can occur in different branches or phases of a function. They do not
+imply simultaneous ownership. Names refer to the direct caller, including
+macros binding ownership for their users.
+
+| Key | Sites | Meaning |
+|---|---:|---|
+| W | 179 | Enter `with-write-lock` and revoke the catalog read token. |
+| C | 50 | Enter `with-write-catalog-locks`, taking write then catalog. |
+| I | 12 | Use `with-write-lock-if-needed`, reusing current ownership when held. |
+| R | 8 | Inspect under `with-catalog-read-lock`, using the write mutex and preserving the token. |
+| L | 1 | Acquire the catalog mutex alone at startup. |
+| S | 22 | Take the storage mutex around shared streams or cache state. |
+
+| Module | Protected state and ordering | Direct callers |
+|---|---|---|
+| [access/heap/heapam](backend/access/heap/heapam.lisp) | Heap rewrite ownership, page edits, CTID changes, tuple claims and savepoint restoration. Relation admission comes first. Release before waiting on a conflicting XID. | **W** `call-with-heap-rewrite-writer`, `heapam-delete-page-candidates`, `heapam-set-ctid`, `undo-heap-to-savepoint`, `heapam-delete-tid` |
+| [access/transam/xact-snapshot-export](backend/access/transam/xact-snapshot-export.lisp) | Snapshot export, consistent slot creation and the live writer barrier. WAL precedes snapshot and XID state. | **W** `%create-standard-logical-slot`, `%create-exported-logical-snapshot-slot`, `%call-with-exported-snapshot` |
+| [access/transam/xact](backend/access/transam/xact.lisp) | Relation invalidation as a backend accepts committed catalog changes. | **W** `accept-relation-catalog-changes` |
+| [access/vacuum/vacuumlazy](backend/access/vacuum/vacuumlazy.lisp) | Recheck and install the heap proposal and map edits. The maintenance gate remains held. Index removal has separate WAL boundaries. | **W** `try-vacuum-page-publication` |
+| [catalog/catalog-codec](backend/catalog/catalog-codec.lisp) | Role descriptors and membership edges at staging and publication. | **C** `stage-role-membership-change`, `stage-catalog-role-change`, `commit-catalog-role-changes` |
+| [catalog/catalog-sequence-publication](backend/catalog/catalog-sequence-publication.lisp) | Sequence values and the matching WAL image. | **W** `sequence-nextval`, `sequence-setval` |
+| [catalog/catalog-storage](backend/catalog/catalog-storage.lisp) | Catalog mutation rollback and the durable generation. | **C** `call-with-catalog-durability-rollback` |
+| [catalog/catalog-toast](backend/catalog/catalog-toast.lisp) | Owned TOAST heap and index identity at creation. | **C** `create-table-toast-storage` |
+| [catalog/namespace](backend/catalog/namespace.lisp) | Catalog projections, regclass and role lookups. Size queries can enter storage. Reused read scopes may run inside another writer. | **W** `publication-table-result-rows`, `sql-database-rows`, `sql-privilege-role-identity`, `sql-has-database-privilege`, `sql-shared-description-rows`, `sql-measure-relation-size`, `sql-relation-filenode`, `sql-filenode-relation`, `sql-database-size`, `sql-replication-slot-rows`, `sql-rewrite-rows`, `sql-get-rule-definition`, `sql-view-rows`, `sql-table-is-visible`, `sql-trigger-rows`, `sql-get-trigger-definition`, `sql-dependency-rows`, `sql-sequence-rows`, `sql-class-rows`, `sql-composite-type-rows`, `sql-procedure-rows`, `sql-attribute-default-rows`, `sql-get-catalog-expression`, `sql-attribute-rows`, `sql-table-constraint-rows`, `sql-get-constraint-definition`, `sql-index-rows`, `sql-get-index-definition`, `sql-replica-identity-index`, `sql-publication-sequence-rows`, `sql-publication-relation-rows`, `sql-publication-rows`<br>**I** `sql-get-view-definition`, `observe-numeric-regclass-oid`, `resolve-sql-regclass-input`, `sql-regclass-output`, `call-with-type-catalog-read-lock`<br>**R** `sql-table-analyze-rows` |
+| [catalog/transaction](backend/catalog/transaction.lisp) | Terminal catalog installation, replacements, WAL and transaction outcome. | **C** `commit-backend-wal` |
+| [commands/vacuum](backend/commands/vacuum.lisp) | Heap, index and TOAST identity checks around maintenance admission, scheduler inventory and freeze horizons. Catalog publication includes the final estimate. FULL uses a separate replacement. | **WW** `call-with-table-maintenance-locks`<br>**C** `vacuum-save-heap-estimate`, `with-current-table-index-set`<br>**WWC** `vacuum-toast-relation`<br>**W** `call-with-table-rewrite-locks`, `vacuum-full-rewrite-values`, `vacuum-full-table`, `mandatory-vacuum-candidate`, `ordinary-vacuum-candidate`, `maintenance-survey-inventory`, `maintenance-target-current-p`, `maintenance-survey-target-current-p`<br>**R** `automatic-maintenance-phases` |
+| [executor/exec_analyze](backend/executor/exec_analyze.lisp) | Relation and definition checks, sampling eligibility and descriptor publication. The sampler releases the mutex before reading the heap. | **C** `publish-analyze-statistics`<br>**R** `autoanalyze-target-ready-p`, `next-autoanalyze-job`<br>**W** `resolve-maintenance-tables`, `current-maintenance-table` |
+| [executor/exec_catalog_stage](backend/executor/exec_catalog_stage.lisp) | Transactional staging, FK identity and dependent DDL. Capture identities before opening relation gates and recheck them at installation. | **W** `foreign-key-rename-ddl-p`, `staged-table-alteration-p`, `foreign-key-validation-ddl-p`<br>**C** `begin-catalog-ddl`, `exec-stage-language-acl`, `exec-stage-create-view`<br>**CC** `stage-new-table-constraint-indexes`<br>**WWCC** `exec-stage-add-foreign-key`, `exec-stage-validate-foreign-key`<br>**WC** `stage-new-table-foreign-keys`<br>**WWC** `exec-stage-drop-view` |
+| [executor/exec_concurrent_index](backend/executor/exec_concurrent_index.lisp) | Concurrent index reservation, flags, detach, publication and cleanup. Acquire index leases outside writer exclusion. | **W** `concurrent-index-identity-changes-p`, `exec-create-index-concurrently`, `exec-alter-index`<br>**C** `publish-concurrent-index-state`, `run-concurrent-index-drop`, `reserve-concurrent-index`, `publish-concurrent-index-definition`, `cleanup-unpublished-concurrent-index`<br>**WW** `exec-drop-index-concurrently` |
+| [executor/exec_constraints](backend/executor/exec_constraints.lisp) | Constraint and expression descriptor changes. | **C** `exec-alter-stored-expression` |
+| [executor/exec_copy](backend/executor/exec_copy.lisp) | COPY target identity and index metadata. | **W** `copy-from-target` |
+| [executor/exec_foreign_keys](backend/executor/exec_foreign_keys.lisp) | Foreign-key metadata, parent and child probe selection and deferred targets. Waits occur outside metadata capture. | **W** `prepare-child-foreign-key-probes`, `check-deferred-foreign-key-event`, `foreign-key-mode-targets`, `referencing-foreign-keys`, `check-foreign-key-parent-changes` |
+| [executor/exec_insert](backend/executor/exec_insert.lisp) | Ready indexes and TOAST ownership, then uniqueness, heap and index mutations and logical capture. Ordered tree writers enclose the mutation step. | **W** `capture-insert-indexes`, `insert-tuple-with-unique`, `publish-indexed-insert-batch` |
+| [executor/exec_joined_dml](backend/executor/exec_joined_dml.lisp) | Join target unique-index metadata. | **W** `dml-unique-equality-index` |
+| [executor/exec_plan](backend/executor/exec_plan.lisp) | Costing inputs, path candidates and join order. | **W** `choose-greedy-select-paths`, `choose-source-order-select-paths`, `select-plan-path-candidates`, `select-two-table-hash-input` |
+| [executor/exec_plan_select](backend/executor/exec_plan_select.lisp) | Inline set function plan dependencies. | **W** `prepare-inline-from-sql-set` |
+| [executor/exec_plpgsql](backend/executor/exec_plpgsql.lisp) | PL/pgSQL compilation dependencies and return-query settings. | **W** `prepare-plpgsql-return-query-setting-targets`, `with-shared-plpgsql-analysis-context` |
+| [executor/exec_relation_access](backend/executor/exec_relation_access.lisp) | Recheck after registering the whole relation set. The query body runs after releasing the mutex. | **R** `with-registered-relation-access` |
+| [executor/exec_routine_ddl](backend/executor/exec_routine_ddl.lisp) | Routine, language, dependency, ACL and sequence metadata, including validation for staged changes. | **W** `prepare-call-statement`<br>**C** `bind-sql-routine-body`, `stage-validated-sql-routine`, `exec-stage-create-function`, `exec-stage-alter-function`, `exec-stage-comment-function`<br>**CWWC** `exec-stage-drop-function`<br>**WWC** `exec-stage-drop-sequence` |
+| [executor/exec_select_prepare](backend/executor/exec_select_prepare.lisp) | SELECT descriptor and path capture. | **W** `prepare-select` |
+| [executor/exec_session_commands](backend/executor/exec_session_commands.lisp) | BEGIN admission against the current catalog. | **W** `command-begin` |
+| [executor/exec_simple](backend/executor/exec_simple.lisp) | DDL staging and publication, TRUNCATE target set, logical apply. | **C** `with-table-ddl`<br>**WWCW** `exec-truncate`<br>**W** `exec-apply-logical-event` |
+| [executor/exec_statement](backend/executor/exec_statement.lisp) | Implicit transaction admission and database identity. | **R** `begin-query-transaction` |
+| [executor/exec_subplan_dml](backend/executor/exec_subplan_dml.lisp) | DML dependencies and foreign keys, inline heap batches, TOAST demand and indexed UPDATE. Writer leases precede the indexed mutation. | **W** `analyze-dml-subqueries`, `dml-foreign-key-readers`, `inline-heap-insert-target-p`, `publish-inline-heap-insert-batch`, `simple-update-toast-demand`, `try-inline-unique-update`<br>**WW** `register-dml-subquery-relations` |
+| [executor/exec_table_alter](backend/executor/exec_table_alter.lisp) | Constraint and replacement-index DDL admission. | **W** `exec-alter-table-using-index`, `exec-alter-table-constraint`, `exec-alter-table-replace-primary`, `exec-alter-table` |
+| [executor/exec_table_index](backend/executor/exec_table_index.lisp) | Table and index identity checks, staging and build state. Release the writer mutex before waiting on a tree. | **W** `validate-concurrent-index-tuple`, `exec-create-table`, `exec-drop-table`, `exec-drop-index`<br>**WCC** `exec-create-index` |
+| [executor/exec_table_stage](backend/executor/exec_table_stage.lisp) | DDL staging and file reservation, detached copy, verification and catalog installation. | **CW** `exec-stage-create-table`<br>**W** `copy-column-type-rewrite-rows`<br>**WWCC** `exec-stage-column-type-rewrite`, `exec-stage-table-alteration`<br>**WWWC** `exec-stage-drop-table`, `exec-stage-drop-index`<br>**WCC** `exec-stage-create-index` |
+| [executor/exec_toast](backend/executor/exec_toast.lisp) | Retire external heap values under the TOAST index writer. | **W** `delete-toast-pointers` |
+| [executor/exec_vacuum](backend/executor/exec_vacuum.lisp) | Revalidate the ANALYZE target after manual VACUUM. | **WW** `analyze-relation-after-vacuum` |
+| [parser/analyze-builtin-calls](backend/parser/analyze-builtin-calls.lisp) | Sequence target validation under a possibly nested read. | **I** `check-sequence-function-relation` |
+| [parser/analyze-builtins](backend/parser/analyze-builtins.lisp) | Catalog description rows. | **W** `sql-description-rows` |
+| [parser/analyze-expressions](backend/parser/analyze-expressions.lisp) | Routine and regproc lookup, visibility and function deparsing. | **I** `sql-stored-routine-by-oid`, `sql-regproc-input`, `sql-regproc-output`<br>**W** `sql-native-function-deparsed-body`, `sql-function-is-visible` |
+| [parser/eval-scalar](backend/parser/eval-scalar.lisp) | Logical schema and replica identity, sequence and routine lookup. | **W** `sql-logical-replica-identity-columns`, `sql-logical-publication-definition`, `sql-logical-table-definition`, `sql-logical-sequence-state`, `sql-logical-replication-bootstrap`<br>**I** `sql-currval`, `sequence-call-target`, `fill-select-stored-routine-cache` |
+| [replication/logical-retention](backend/replication/logical-retention.lisp) | Finish slot recycling after any waits. | **W** `wal-finish-slot-recycling-work` |
+| [replication/physical-backup-lease-allocation-authority](backend/replication/physical-backup-lease-allocation-authority.lisp) | Lease allocation and WAL retention authority. | **W** `physical-backup-lease-allocation-publish` |
+| [replication/physical-backup-lease-allocation-operations](backend/replication/physical-backup-lease-allocation-operations.lisp) | Follow handoff reservation and cancellation. | **W** `physical-backup-lease-follow-prepare`, `physical-backup-lease-follow-cancel` |
+| [replication/physical-backup-lease-allocation-pin-graph](backend/replication/physical-backup-lease-allocation-pin-graph.lisp) | Read allocation records against a stable pin graph. | **W** `physical-backup-lease-load-records-with-pin-preflight` |
+| [replication/physical-backup-lease-allocation-startup](backend/replication/physical-backup-lease-allocation-startup.lisp) | Install startup retention pins. | **W** `physical-backup-lease-load-startup-pins` |
+| [replication/physical-backup-lease-capture-owner](backend/replication/physical-backup-lease-capture-owner.lisp) | Capture ownership, observation and abort. WAL and retention state follow admission. | **W** `physical-backup-lease-status`, `physical-backup-lease-claim-capture`, `physical-backup-lease-start-capture`, `physical-backup-lease-abort`<br>**WW** `call-with-physical-backup-lease-capture` |
+| [replication/physical-backup-lease-capture](backend/replication/physical-backup-lease-capture.lisp) | Acquire, copy and publish a physical backup view. | **W** `physical-backup-lease-capture-active`, `physical-backup-lease-copy-capture`, `physical-backup-lease-publish-capture` |
+| [replication/physical-backup-lease-selected-cleanup](backend/replication/physical-backup-lease-selected-cleanup.lisp) | Select and verify lease cleanup. | **W** `physical-backup-lease-cleanup-selected` |
+| [replication/physical-backup-lease-startup](backend/replication/physical-backup-lease-startup.lisp) | Reconcile startup, finish closing and hand off retention. | **W** `physical-backup-lease-finish-closing`, `physical-backup-lease-handoff`, `physical-backup-lease-reconcile-startup` |
+| [replication/physical-backup-lease-store](backend/replication/physical-backup-lease-store.lisp) | Lease persistence under stable writer and WAL state. | **W** `physical-backup-lease-publish` |
+| [replication/physical-backup-lease-wire](backend/replication/physical-backup-lease-wire.lisp) | Capture follow preparation for the wire. | **W** `physical-backup-lease-follow-prepare-snapshot` |
+| [replication/physical-follow-anchor](backend/replication/physical-follow-anchor.lisp) | Follow anchor ownership and bootstrap release. | **W** `physical-source-follow-reserve`, `physical-source-follow-ready`, `physical-source-follow-release-checked`, `physical-source-bootstrap-release` |
+| [replication/physical-origin-proof](backend/replication/physical-origin-proof.lisp) | Origin proofs and rewind discovery. | **W** `physical-rewind-origin-capture`, `physical-rewind-origin-discovery-row` |
+| [replication/physical-source](backend/replication/physical-source.lisp) | Physical source, manifest and WAL pin ownership. | **W** `physical-source-pin-create`, `physical-source-pin-bind-manifest`, `physical-source-pin-release` |
+| [replication/schema-contracts](backend/replication/schema-contracts.lisp) | Logical schema contracts around DDL. Acquire the catalog lock after writer admission. | **W** `logical-private-metadata-ddl-target-name`, `logical-current-schema-contract`, `logical-validate-schema-contract`<br>**C** `with-logical-ddl-publication` |
+| [storage/bufmgr](backend/storage/bufmgr.lisp) | Lookup, pin and validate clean pages and cached index roots. The WAL path enters storage before borrow accounting. | **S** `buf-read-clean-page`, `buf-clean-source-current-p`, `buf-cached-index-meta` |
+| [storage/smgr](backend/storage/smgr.lisp) | Stream positions, extent and clean slots, scratch generations, deferred images and lifecycle. Reload invalidates derived entries. | **S** `smgr-create`, `smgr-nblocks`, `smgr-read`, `smgr-read-wal-visible`, `eval-when (reload)`, `smgr-clean-room-p`, `smgr-admit-written-clean-page`, `smgr-begin-deferred-pages`, `smgr-defer-resident-record`, `smgr-write`, `smgr-write-page-run`, `smgr-extend`, `smgr-finish-deferred-pages`, `smgr-settle-deferred-pages`, `smgr-reset-fork`, `smgr-fsync`, `smgr-fsync-all`, `smgr-forget`, `smgr-close-all` |
+| [storage/wal-core](backend/storage/wal-core.lisp) | Checkpoint barrier over committed pages, storage synchronization and WAL recycling. | **W** `wal-checkpoint-core` |
+| [tcop/extended-query](backend/tcop/extended-query.lisp) | Extended-query plan, index and descriptor validation around Bind and execution. | **W** `simple-expression-scan-index`, `simple-scan-index`, `literal-scan-source-current-p`<br>**R** `parameter-scan-registration-check`, `registered-parameter-scan-current-p` |
+| [tcop/postgres](backend/tcop/postgres.lisp) | Look up the startup database under catalog exclusion alone. Release it before the create fallback acquires write then catalog. | **LC** `startup-database` |
+
+The table counts a wrapper at its definition. In particular,
+`with-registered-relation-access` covers registered table and multi-table
+scans. `with-current-table-index-set` covers FULL reservation and publication.
+`with-table-ddl` and `with-logical-ddl-publication` cover ALTER and index
+changes, transaction dispatch and logical rollback. Cached PL/pgSQL queries
+use `with-shared-plpgsql-analysis-context`. The buffer mutex has no users.
+
+Several paths inspect ownership directly. Checking only the last call to
+write a buffer would leave earlier reads unprotected.
+
+| Caller | Required ownership or decision |
+|---|---|
+| `heapam-update-page-candidates`, `heapam-set-ctid-unlocked` | Require writer exclusion across the edit. |
+| `accept-relation-catalog-changes` | Choose whether the current thread already owns the writer barrier. |
+| `allocate-detached-index-oid`, `call-with-logical-ddl-publication-under-lock` | Require write and catalog together. |
+| `index-build-toast-reader` | Skip acquiring a new B-tree read lease under write exclusion. |
+| `prepare-simple-sql-routine-expression` | Choose the preparation path according to writer ownership. |
+| `logical-capture-publications` | Hold write exclusion, then take `*catalog-mutex*` while copying publication membership. This is a separate mutex from `*catalog-lock*`. |
+| `physical-backup-lease-require-locks` | Assert write and WAL ownership for backup lease operations. |
+| `wal-slot-recycling-can-wait-p` | Do not wait on a retention owner while holding write exclusion. |
+
+TOAST value ID selection further depends on the index writer and the write
+mutex. The snapshot boundary uses a writer barrier.
+
+## WAL callers at the same revision
+
+This index covers the WAL side of the ordering above. It includes direct
+uses of the WAL mutex and each publication macro, including the three
+logical continuation failure paths that save the mutex for later use.
+For example, the transaction path hands off immutable images and their
+contributing XIDs. Catalog publication orders the same pages before the
+catalog record. Replication callers protect the named slot, retention
+position or origin. A file can appear in both tables.
+
+| Key | Protected operation |
+|---|---|
+| M | Enter the mutex directly, including the primitive inside the macros. |
+| P | Access WAL-visible pages or extent, reusing an existing batch. |
+| B | Prepare a batch and install it atomically under WAL. Nested edits reuse that batch. |
+| K | Publish with interrupts masked after acquisition and fail-stop on damage. |
+| F | Use K with a fence against incomplete publication after the first shared change. |
+
+| Module | Direct callers |
+|---|---|
+| [access/btree/btree](backend/access/btree/btree.lisp) | **B** `btree-init-unlocked`, `btree-insert-unlocked`, `btree-append-rightmost-run`, `btree-fill-checked-leaf`, `btree-try-build-posting`, `btree-build-private-level`, `btree-build-private`, `btree-vacuum-delete-page-tids`<br>**P** `btree-new-branch-cache` |
+| [access/heap/heapam](backend/access/heap/heapam.lisp) | **B** `publish-heap-page`, `acquire-delete-scan-page` |
+| [access/heap/visibilitymap](backend/access/heap/visibilitymap.lisp) | **B** `visibilitymap-clear`, `visibilitymap-set-status`, `with-visibilitymap-page-batch` |
+| [access/transam/clog](backend/access/transam/clog.lisp) | **F** `clog-reset` |
+| [access/transam/snapshot](backend/access/transam/snapshot.lisp) | **M** `finish-snapshot-registration-release` |
+| [access/transam/xact-lifecycle](backend/access/transam/xact-lifecycle.lisp) | **M** `finish-committed-transaction` |
+| [access/transam/xact-snapshot-export](backend/access/transam/xact-snapshot-export.lisp) | **M** `call-with-settled-primary-snapshot`, `wal-publish-captured-replication-slot` |
+| [access/transam/xid-reservation](backend/access/transam/xid-reservation.lisp) | **M** `xid-assign-with-wal-reservation` |
+| [catalog/catalog-storage](backend/catalog/catalog-storage.lisp) | **M** `catalog-capture-mutation-snapshot`, `catalog-restore-mutation-snapshot` |
+| [catalog/namespace](backend/catalog/namespace.lisp) | **M** `sql-replication-slot-rows` |
+| [catalog/transaction](backend/catalog/transaction.lisp) | **M** `validate-index-build-logical-capture` |
+| [commands/vacuum](backend/commands/vacuum.lisp) | **B** `vacuum-full-copy-tuple` |
+| [executor/exec_catalog_stage](backend/executor/exec_catalog_stage.lisp) | **M** `admit-staged-catalog-change` |
+| [executor/exec_constraints](backend/executor/exec_constraints.lisp) | **M** `check-stored-routine-expression-publication` |
+| [parser/eval-scalar](backend/parser/eval-scalar.lisp) | **M** `sql-current-wal-lsn` |
+| [postmaster/postmaster](backend/postmaster/postmaster.lisp) | **M** `unregister-backend`, `prepare-postmaster-shutdown` |
+| [postmaster/walwriter](backend/postmaster/walwriter.lisp) | **M** `require-primary-wal-writer-retired`, `settle-stopped-primary-wal-writer`, `primary-wal-writer-step`, `finish-primary-wal-writer`, `start-primary-wal-writer`, `stop-primary-wal-writer`<br>**F** `primary-wal-writer-background-step` |
+| [replication/logical-retention](backend/replication/logical-retention.lisp) | **M** `wal-request-recycling-owner-termination`, `wal-finish-pending-slot-recycling`, `wal-lost-replication-slots`, `wal-drop-replication-slot`, `wal-release-replication-slot-owner`, `call-with-logical-replication-slot`, `register-exported-logical-snapshot`, `request-lost-slot-owner-termination`, `slot-cleanup-current-backend-p`<br>**K** `wal-finish-slot-recycling-work`, `wal-remove-checkpointed-segments` |
+| [replication/logical-shutdown](backend/replication/logical-shutdown.lisp) | **M** `wal-sender-stream-logical-ready`, `wal-sender-capture-logical-shutdown-target`, `wal-sender-publish-shutdown-target`, `wal-sender-acknowledge-logical-shutdown`, `wal-sender-check-logical-shutdown-completion` |
+| [replication/logical-slot-continuation-active-startup](backend/replication/logical-slot-continuation-active-startup.lisp) | **MMM** `call-with-logical-slot-continuation-local-tail-source` |
+| [replication/logical-slot-continuation-cold-cleanup-scope](backend/replication/logical-slot-continuation-cold-cleanup-scope.lisp) | **M** `logical-slot-continuation-cold-cleanup-check-owner` |
+| [replication/logical-slot-continuation-cold-commit](backend/replication/logical-slot-continuation-cold-commit.lisp) | **MMM** `call-with-logical-slot-continuation-cold-commit` |
+| [replication/logical-slot-continuation-cold-completion](backend/replication/logical-slot-continuation-cold-completion.lisp) | **M** `logical-slot-continuation-cold-completion-check-data`, `call-with-logical-slot-continuation-cold-completion` |
+| [replication/logical-slot-continuation-cold-empty-handoff](backend/replication/logical-slot-continuation-cold-empty-handoff.lisp) | **M** `call-with-logical-slot-continuation-cold-empty-handoff` |
+| [replication/logical-slot-continuation-cold-empty-startup](backend/replication/logical-slot-continuation-cold-empty-startup.lisp) | **MMM** `logical-slot-continuation-restore-empty-publication` |
+| [replication/logical-slot-continuation-cold-preparation](backend/replication/logical-slot-continuation-cold-preparation.lisp) | **M** `logical-slot-continuation-cold-preparation-fail`, `logical-slot-continuation-cold-preparation-check-data`<br>**MM** `logical-slot-continuation-cold-prepare-data` |
+| [replication/logical-slot-continuation-cold-publication-files](backend/replication/logical-slot-continuation-cold-publication-files.lisp) | **MMM** `call-with-logical-slot-continuation-cold-publication-files` |
+| [replication/logical-slot-continuation-cold-publication](backend/replication/logical-slot-continuation-cold-publication.lisp) | **M** `logical-slot-startup-publication-derive-cold`, `logical-slot-startup-publication-finish-cold`, `logical-slot-continuation-cold-publish-startup` |
+| [replication/logical-slot-continuation-cold-reconciliation](backend/replication/logical-slot-continuation-cold-reconciliation.lisp) | **M** `logical-slot-continuation-cold-reconcile-prepared` |
+| [replication/logical-slot-continuation-cold-reservation](backend/replication/logical-slot-continuation-cold-reservation.lisp) | **M** `logical-slot-continuation-ensure-cold-reservation` |
+| [replication/logical-slot-continuation-cold-startup](backend/replication/logical-slot-continuation-cold-startup.lisp) | **M** `call-with-logical-slot-continuation-cold-observation`, `call-with-logical-slot-continuation-cold-context` |
+| [replication/logical-slot-continuation-native-proof](backend/replication/logical-slot-continuation-native-proof.lisp) | **M** `logical-slot-continuation-read-native-proof`<br>**MMM** `call-with-logical-slot-continuation-native-proof` |
+| [replication/logical-slot-continuation-native-writer](backend/replication/logical-slot-continuation-native-writer.lisp) | **MM** `logical-slot-continuation-native-acknowledge` |
+| [replication/logical-slot-continuation-storage](backend/replication/logical-slot-continuation-storage.lisp) | **M** `logical-slot-continuation-storage-scan-limit`, `logical-slot-continuation-storage-startup-origin`, `logical-slot-continuation-storage-host`, `call-with-logical-slot-continuation-storage-context` |
+| [replication/logical-slot-copy-capture](backend/replication/logical-slot-copy-capture.lisp) | **M** `logical-slot-copy-check-capture`, `call-with-logical-slot-copy-capture` |
+| [replication/logical-slot-copy-operation](backend/replication/logical-slot-copy-operation.lisp) | **M** `logical-slot-copy-finalize`, `logical-slot-base-copy` |
+| [replication/logical-slot-copy-source](backend/replication/logical-slot-copy-source.lisp) | **M** `logical-slot-copy-check-identity`, `logical-slot-copy-source-preflight`, `logical-slot-copy-check-paused-writer` |
+| [replication/logical-slot-copy-startup](backend/replication/logical-slot-copy-startup.lisp) | **M** `logical-slot-copy-check-promotion` |
+| [replication/logical-slot-copy-wal](backend/replication/logical-slot-copy-wal.lisp) | **M** `logical-slot-copy-archive-piece`, `logical-slot-copy-captured-start`, `logical-slot-copy-check-piece-source` |
+| [replication/logical-slot-imported-host-origin](backend/replication/logical-slot-imported-host-origin.lisp) | **M** `logical-slot-imported-host-origin-lookup`, `logical-slot-imported-host-origin-record` |
+| [replication/logical-slot-imported-host-startup-owner](backend/replication/logical-slot-imported-host-startup-owner.lisp) | **M** `physical-adoption-check-owner-role`, `call-with-logical-slot-imported-host-startup-owner` |
+| [replication/logical-slot-imported-main-startup](backend/replication/logical-slot-imported-main-startup.lisp) | **M** `logical-slot-imported-check-startup-retained` |
+| [replication/logical-slot-imported-origin-archive](backend/replication/logical-slot-imported-origin-archive.lisp) | **MMM** `call-with-logical-slot-imported-origin-archive`<br>**MM** `call-with-logical-slot-imported-host-origin` |
+| [replication/logical-slot-imported-runtime-source](backend/replication/logical-slot-imported-runtime-source.lisp) | **M** `logical-slot-continuation-check-runtime-snapshot`, `call-with-logical-slot-continuation-runtime-tail-provider`, `call-with-logical-slot-imported-runtime-cursor`, `call-with-logical-slot-imported-runtime-scan`<br>**MM** `call-with-logical-slot-continuation-runtime-pin`, `call-with-logical-slot-continuation-runtime-segments`, `call-with-logical-slot-continuation-runtime-observation` |
+| [replication/logical-slot-imported-source-files](backend/replication/logical-slot-imported-source-files.lisp) | **M** `logical-slot-imported-check-certificate-source` |
+| [replication/logical-slot-imported-source-owner](backend/replication/logical-slot-imported-source-owner.lisp) | **M** `physical-adoption-check-owner-role`, `call-with-logical-slot-imported-scan-owner` |
+| [replication/logical-slot-imported-startup-owner](backend/replication/logical-slot-imported-startup-owner.lisp) | **M** `physical-adoption-check-owner-role`, `call-with-logical-slot-imported-startup-owner` |
+| [replication/logical-slot-imported-startup-principal](backend/replication/logical-slot-imported-startup-principal.lisp) | **MMM** `call-with-logical-slot-imported-startup-principal` |
+| [replication/logical-slot-startup-progress](backend/replication/logical-slot-startup-progress.lisp) | **M** `logical-slot-startup-check-eligibility` |
+| [replication/logical-slot-startup-publication-image](backend/replication/logical-slot-startup-publication-image.lisp) | **M** `logical-slot-publication-fence` |
+| [replication/logical-slot-startup-publication-owner](backend/replication/logical-slot-startup-publication-owner.lisp) | **M** `logical-slot-startup-publication-make-state`, `call-with-logical-slot-startup-publication-owner` |
+| [replication/logical-slot-startup-publication](backend/replication/logical-slot-startup-publication.lisp) | **M** `logical-slot-startup-publication-finish`, `logical-slot-startup-publication-notify` |
+| [replication/logical-slot-startup-source](backend/replication/logical-slot-startup-source.lisp) | **MM** `%call-with-logical-slot-startup-source`<br>**M** `call-with-logical-slot-startup-archive` |
+| [replication/logical-slot-startup](backend/replication/logical-slot-startup.lisp) | **M** `logical-slot-startup-publish`, `logical-slot-startup-restore`, `logical-slot-admit-replayed-standby-entries` |
+| [replication/logical-slot-state](backend/replication/logical-slot-state.lisp) | **M** `logical-slot-check-startup-history` |
+| [replication/logical-stream](backend/replication/logical-stream.lisp) | **M** `wal-acknowledge-standard-replication-slot`, `wal-logical-slot-validate-start-position`, `wal-retained-slot-scan-next`, `wal-logical-slot-read-transactions`<br>**MM** `call-with-wal-retained-slot-scan`, `wal-logical-slot-read-transactions-from-cursor` |
+| [replication/logical-wal-archive](backend/replication/logical-wal-archive.lisp) | **M** `call-with-optional-logical-wal-archive`<br>**MM** `logical-wal-archive-read-object`, `logical-wal-archive-prepare`<br>**MMM** `call-with-logical-wal-archive-core` |
+| [replication/logical-wal-cursor](backend/replication/logical-wal-cursor.lisp) | **M** `call-with-logical-wal-cursor`, `logical-wal-cursor-read-next`, `logical-wal-cursor-next-checked`, `logical-wal-cursor-next`, `call-with-logical-slot-wal-cursor-from-scan`, `call-with-logical-terminal-cursor`<br>**MMM** `logical-wal-cursor-read-provider`<br>**MM** `call-with-logical-slot-terminal-scan` |
+| [replication/logical-wal-lane-provider](backend/replication/logical-wal-lane-provider.lisp) | **MMMMM** `call-with-logical-wal-lane-provider` |
+| [replication/logical-wal-record-provider](backend/replication/logical-wal-record-provider.lisp) | **M** `call-with-logical-wal-record-provider` |
+| [replication/physical-backup-lease-allocation-authority](backend/replication/physical-backup-lease-allocation-authority.lisp) | **F** `physical-backup-lease-allocation-publish` |
+| [replication/physical-backup-lease-allocation-operations](backend/replication/physical-backup-lease-allocation-operations.lisp) | **F** `physical-backup-lease-follow-prepare`, `physical-backup-lease-follow-cancel` |
+| [replication/physical-backup-lease-allocation-pin-graph](backend/replication/physical-backup-lease-allocation-pin-graph.lisp) | **F** `physical-backup-lease-load-records-with-pin-preflight` |
+| [replication/physical-backup-lease-allocation-startup](backend/replication/physical-backup-lease-allocation-startup.lisp) | **F** `physical-backup-lease-load-startup-pins` |
+| [replication/physical-backup-lease-capture-owner](backend/replication/physical-backup-lease-capture-owner.lisp) | **F** `physical-backup-lease-status`, `physical-backup-lease-claim-capture`, `physical-backup-lease-start-capture`, `physical-backup-lease-abort`<br>**FM** `call-with-physical-backup-lease-capture` |
+| [replication/physical-backup-lease-capture](backend/replication/physical-backup-lease-capture.lisp) | **K** `physical-backup-lease-capture-active`, `physical-backup-lease-copy-capture`<br>**F** `physical-backup-lease-publish-capture` |
+| [replication/physical-backup-lease-selected-cleanup](backend/replication/physical-backup-lease-selected-cleanup.lisp) | **F** `physical-backup-lease-cleanup-selected` |
+| [replication/physical-backup-lease-startup](backend/replication/physical-backup-lease-startup.lisp) | **F** `physical-backup-lease-finish-closing`, `physical-backup-lease-handoff`, `physical-backup-lease-reconcile-startup` |
+| [replication/physical-backup-lease-store](backend/replication/physical-backup-lease-store.lisp) | **F** `physical-backup-lease-publish` |
+| [replication/physical-backup-lease-wire](backend/replication/physical-backup-lease-wire.lisp) | **KKK** `physical-backup-lease-wire-preflight`<br>**M** `physical-backup-lease-follow-prepare-snapshot` |
+| [replication/physical-bootstrap](backend/replication/physical-bootstrap.lisp) | **M** `physical-bootstrap-check-export-slot`, `sql-read-logical-slot-state` |
+| [replication/physical-export-origin](backend/replication/physical-export-origin.lisp) | **K** `physical-export-origin-load`, `physical-export-origin-reserve`, `physical-export-origin-note-image`<br>**M** `physical-export-origin-release-reservation`, `physical-export-origin-list`<br>**F** `physical-export-origin-initialize`, `physical-export-origin-forget` |
+| [replication/physical-follow-anchor](backend/replication/physical-follow-anchor.lisp) | **K** `physical-source-follow-reserve`, `physical-source-follow-ready`, `physical-source-follow-release-checked`, `physical-source-bootstrap-release`<br>**M** `physical-follow-pin-proof-digest`, `physical-source-follow-no-eor-anchor`, `physical-source-follow-descendant-anchor`, `physical-source-follow-existing-anchor`<br>**MM** `physical-follow-pin-check-suffix` |
+| [replication/physical-origin-proof](backend/replication/physical-origin-proof.lisp) | **M** `call-with-physical-origin-proof-claim`, `physical-origin-proof-recheck`, `physical-origin-proof-run`, `physical-rewind-origin-capture`, `physical-rewind-origin-discovery-row` |
+| [replication/physical-promotion-online](backend/replication/physical-promotion-online.lisp) | **M** `physical-promotion-try-online` |
+| [replication/physical-promotion-primary](backend/replication/physical-promotion-primary.lisp) | **M** `physical-promotion-adopt-live-child-runtime`, `physical-promotion-finish-child-primary`<br>**MM** `physical-promotion-rebuild-live-logical-slots` |
+| [replication/physical-promotion](backend/replication/physical-promotion.lisp) | **M** `physical-promotion-publish-intent-core` |
+| [replication/physical-row-replay](backend/replication/physical-row-replay.lisp) | **M** `physical-row-replay-prefix` |
+| [replication/physical-slots](backend/replication/physical-slots.lisp) | **M** `physical-slot-check-primary-wal`, `physical-slot-create-standby`, `physical-slot-prepare-retained-catalog-evidence`, `wal-advance-physical-replication-slot`<br>**MM** `wal-create-physical-replication-slot`, `wal-cleanup-backend-physical-slots` |
+| [replication/physical-source](backend/replication/physical-source.lisp) | **F** `physical-source-pin-create`, `physical-source-confirm-receipt`<br>**K** `physical-source-pin-bind-manifest`, `physical-source-pin-release` |
+| [replication/physical-stream](backend/replication/physical-stream.lisp) | **M** `start-native-physical-backup`, `physical-follow-prepare-row`, `physical-source-acquire-sender`, `physical-source-release-sender`, `physical-source-sender-floor`, `physical-source-read-next`, `physical-source-prove-range`<br>**F** `physical-source-confirm-feedback`, `physical-source-confirm-xmin` |
+| [replication/protocol](backend/replication/protocol.lisp) | **M** `identify-replication-system`, `validate-stream-status`, `start-logical-replication` |
+| [replication/standard](backend/replication/standard.lisp) | **M** `standard-stream-check` |
+| [replication/walsender-shutdown](backend/replication/walsender-shutdown.lisp) | **M** `wal-sender-check-shutdown-released` |
+| [storage/bufmgr](backend/storage/bufmgr.lisp) | **P** `call-with-replacement-page-lock`, `buf-acquire-read-page`, `buf-cached-index-meta` |
+| [storage/wal-archive](backend/storage/wal-archive.lisp) | **MM** `wal-archive-attempt`, `wal-archive-clean-retired-status`<br>**M** `wal-archive-refresh-primary-scan`, `wal-archive-next-primary-item` |
+| [storage/wal-catalog-publication](backend/storage/wal-catalog-publication.lisp) | **M** `wal-defer-relation-delete`, `wal-catalog-flush-generation`, `wal-register-logical-catalog-event-interest-under-writer-lock`, `wal-release-logical-catalog-event-interest`, `wal-visibility-batch-p`<br>**KM** `wal-index-reservation-needs-save-p`<br>**F** `wal-publish-catalog`<br>**MM** `wal-commit-catalog` |
+| [storage/wal-core](backend/storage/wal-core.lisp) | **M** `wal-physical-feedback-horizons`, `with-wal-page-state-lock`, `with-wal-page-batch`, `with-wal-critical`<br>**P** `wal-buffer-read`, `wal-buffer-write`, `wal-buffer-nblocks`, `wal-buffer-has-at-least-nblocks-p`, `wal-buffer-extend`, `wal-forget-relation`, `wal-discard-relation-pages`<br>**K** `with-wal-publication-fence`, `wal-checkpoint-core`, `wal-log-clog-reset`<br>**F** `wal-replace-storage-incarnation`<br>**MF** `call-with-wal-deferred-heap-pages`<br>**MK** `wal-init` |
+| [storage/wal-full-page-writes](backend/storage/wal-full-page-writes.lisp) | **F** `wal-report-full-page-writes` |
+| [storage/wal-logical-policy](backend/storage/wal-logical-policy.lisp) | **M** `call-with-logical-info-wal-lock`, `wal-request-logical-disable-after-arm`, `wal-reconcile-configured-logical-policy`<br>**F** `wal-report-logical-decoding-status` |
+| [storage/wal-recovery](backend/storage/wal-recovery.lisp) | **KK** `wal-recover` |
+| [storage/wal-resource-parameters](backend/storage/wal-resource-parameters.lisp) | **M** `wal-report-resource-parameters` |
+| [storage/wal-slot-persistence](backend/storage/wal-slot-persistence.lisp) | **M** `wal-create-replication-slot-file`, `wal-save-replication-slot`, `wal-finalize-replication-slot-copy`, `wal-replication-slot-rows` |
+| [storage/wal-transaction-publication](backend/storage/wal-transaction-publication.lisp) | **MKF** `wal-commit-transaction`<br>**F** `wal-commit-maintenance` |
+| [tcop/postgres](backend/tcop/postgres.lisp) | **M** `startup-check-retired-storage`<br>**K** `initialize-primary-storage` |
+| [utils/control-data](backend/utils/control-data.lisp) | **M** `wal-mark-primary-startup`, `prepare-primary-shutdown`<br>**K** `wal-set-primary-state`<br>**MK** `prepare-primary-shutdown-with-senders` |

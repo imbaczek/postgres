@@ -185,51 +185,54 @@ STOP-REQUESTED-P runs under the lock-state mutex and must not enter this lock."
          (writer-held nil))
     ;; Install release cleanup before acquiring ownership, so an interrupt at
     ;; the acquisition boundary cannot strand the relation lock.
-    (unwind-protect
-         (progn
-           (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
-             (if (eq (btree-relation-lock-state-writer-owner state) thread)
-                 (sb-sys:without-interrupts
-                   (incf (btree-relation-lock-state-writer-depth state))
-                   (setf writer-held t))
-                 (progn
-                   (when (plusp (gethash thread
-                                         (btree-relation-lock-state-reader-owners state)
-                                         0))
-                     (error "cannot upgrade a B-tree scan lock to a writer lock"))
-                   (unwind-protect
-                        (progn
-                          ;; Like LWLockDequeueSelf() in
-                          ;; src/backend/storage/lmgr/lwlock.c, every interrupted
-                          ;; wait must remove its waiter registration.
-                          (sb-sys:without-interrupts
-                            (incf (btree-relation-lock-state-waiting-writers state))
-                            (setf registered-waiter t))
-                          (loop do (when (and stop-requested-p (funcall stop-requested-p))
-                                     (return-from call-with-btree-relation-write-lock :stopped))
-                                while (or (btree-relation-lock-state-writer-owner state)
-                                          (plusp (btree-relation-lock-state-reader-count state)))
-                                do (btree-relation-condition-wait state))
-                          (sb-sys:without-interrupts
-                            (decf (btree-relation-lock-state-waiting-writers state))
-                            (setf registered-waiter nil
-                                  (btree-relation-lock-state-writer-owner state) thread
-                                  (btree-relation-lock-state-writer-depth state) 1
-                                  writer-held t)))
-                     (when registered-waiter
-                       (sb-sys:without-interrupts
-                         (decf (btree-relation-lock-state-waiting-writers state))
-                         (setf registered-waiter nil)
-                         (sb-thread:condition-broadcast
-                          (btree-relation-lock-state-waitqueue state))))))))
-           (funcall function))
-      (when writer-held
-        (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
-          (decf (btree-relation-lock-state-writer-depth state))
-          (when (zerop (btree-relation-lock-state-writer-depth state))
-            (setf (btree-relation-lock-state-writer-owner state) nil)
-            (sb-thread:condition-broadcast
-             (btree-relation-lock-state-waitqueue state))))))))
+    (with-lock-observation (writer-acquired writer-releasing :btree-write)
+      (unwind-protect
+           (progn
+             (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
+               (if (eq (btree-relation-lock-state-writer-owner state) thread)
+                   (sb-sys:without-interrupts
+                     (incf (btree-relation-lock-state-writer-depth state))
+                     (setf writer-held t))
+                   (progn
+                     (when (plusp (gethash thread
+                                           (btree-relation-lock-state-reader-owners state)
+                                           0))
+                       (error "cannot upgrade a B-tree scan lock to a writer lock"))
+                     (unwind-protect
+                          (progn
+                            ;; Like LWLockDequeueSelf() in
+                            ;; src/backend/storage/lmgr/lwlock.c, every interrupted
+                            ;; wait must remove its waiter registration.
+                            (sb-sys:without-interrupts
+                              (incf (btree-relation-lock-state-waiting-writers state))
+                              (setf registered-waiter t))
+                            (loop do (when (and stop-requested-p (funcall stop-requested-p))
+                                       (return-from call-with-btree-relation-write-lock :stopped))
+                                  while (or (btree-relation-lock-state-writer-owner state)
+                                            (plusp (btree-relation-lock-state-reader-count state)))
+                                  do (btree-relation-condition-wait state))
+                            (sb-sys:without-interrupts
+                              (decf (btree-relation-lock-state-waiting-writers state))
+                              (setf registered-waiter nil
+                                    (btree-relation-lock-state-writer-owner state) thread
+                                    (btree-relation-lock-state-writer-depth state) 1
+                                    writer-held t)
+                              (writer-acquired)))
+                       (when registered-waiter
+                         (sb-sys:without-interrupts
+                           (decf (btree-relation-lock-state-waiting-writers state))
+                           (setf registered-waiter nil)
+                           (sb-thread:condition-broadcast
+                            (btree-relation-lock-state-waitqueue state))))))))
+             (funcall function))
+        (when writer-held
+          (sb-thread:with-mutex ((btree-relation-lock-state-mutex state))
+            (decf (btree-relation-lock-state-writer-depth state))
+            (when (zerop (btree-relation-lock-state-writer-depth state))
+              (writer-releasing)
+              (setf (btree-relation-lock-state-writer-owner state) nil)
+              (sb-thread:condition-broadcast
+               (btree-relation-lock-state-waitqueue state)))))))))
 
 (defun btree-ordered-relfilenodes (relfilenodes)
   "Return a sorted, duplicate-free copy for read and write lock ordering."

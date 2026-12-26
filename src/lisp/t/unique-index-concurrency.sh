@@ -796,4 +796,6 @@ sequential=$(run -c "select id from index_snapshot where value = 20")
     exit 1
 }
 
+python3 "$BASE/t/concurrency-ownership.py" --port "$PORT" --kind unique >"$TMP/unique-arbitration.out"
+
 echo "unique-index-concurrency: PASS"

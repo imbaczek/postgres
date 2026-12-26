@@ -34,6 +34,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Automatic statistics refresh and qualification](TODO-analyze.md)
 
+## P16 — Concurrent relation and page access
+
+[Milestones and qualification](TODO-concurrency.md) · [Ownership audit](LOCKING.md)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

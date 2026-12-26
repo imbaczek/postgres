@@ -85,7 +85,7 @@ def ready_processes(connections, server):
     return pids, ready
 
 
-def measure_processes(connections, server, baseline, sample, name, case, operation, workload):
+def measure_processes(connections, server, baseline, sample, name, case, operation, workload, **kwargs):
     """Time one operation on all sessions, keeping each C backend's counters."""
     pids, ready = baseline
     snapshots = []
@@ -101,7 +101,7 @@ def measure_processes(connections, server, baseline, sample, name, case, operati
         return {tid: value for group in cpu for tid, value in group.items()}, sum(peaks), sum(rss)
 
     record = measure_record(connections[0], pids[0], server, sample, name, case, operation,
-                            sum(ready), workload, sample_resources=sample_resources)
+                            sum(ready), workload, sample_resources=sample_resources, **kwargs)
     if len(connections) > 1:
         record["clients"] = len(connections)
         if server is None:

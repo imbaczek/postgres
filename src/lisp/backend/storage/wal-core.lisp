@@ -780,10 +780,19 @@ The low 29 bits of the golden ratio multiplier keep the product of a
 EQUAL still distinguishes colliding keys."
   (make-hash-table :test #'equal :size size :hash-function #'wal-page-key-hash))
 
+(declaim (inline copy-private-page))
+
+(defun copy-private-page (page &optional scratch)
+  "Copy a whole page at the buffer or WAL ownership boundary. Count new
+vectors separately from copies into caller-owned storage."
+  (if scratch
+      (progn (note-storage-event :page-reuse) (replace scratch page))
+      (progn (note-storage-event :page-copies) (copy-seq page))))
+
 (defun wal-prepare-dirty-page (page owned-p)
   "Clear persisted metadata on the vector WAL will own.
 OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
-  (let ((dirty (if owned-p page (copy-seq page))))
+  (let ((dirty (if owned-p page (copy-private-page page))))
     (page-set-u64 dirty +pd-lsn-off+ 0)
     (page-set-u16 dirty +pd-checksum-off+ 0)
     dirty))
@@ -861,7 +870,7 @@ contributor tables after the corresponding transaction has retired."
   "Copy a caller workspace, reusing a retired staging buffer when available."
   (let ((buffer (or (wal-take-recycled-dirty-page)
                     (wal-take-recycled-dirty-page fallback-pool))))
-    (if buffer (replace buffer page) (copy-seq page))))
+    (copy-private-page page buffer)))
 
 (defun wal-recycle-retired-dirty-page (page &optional exclusive-p)
   "Keep a retired page when the pool has room and no reader can hold it.
@@ -1130,7 +1139,7 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
   `(if *wal-page-batch*
        (progn ,@body)
        (handler-case
-           (sb-thread:with-mutex ((briefly-wait-for-mutex *wal-lock*))
+           (with-observed-mutex (:wal-page (briefly-wait-for-mutex *wal-lock*))
              (handler-case (progn (wal-check-healthy) ,@body)
                (wal-dirty-store-error (condition)
                  (setf *wal-poisoned* t)
@@ -1252,7 +1261,7 @@ must be non-signalling. Nested callers must stage a complete replacement."
     `(if *wal-page-batch*
          (progn ,@body)
          (handler-case
-             (sb-thread:with-mutex (*wal-lock*)
+             (with-observed-mutex (:wal-page *wal-lock*)
                (handler-case
                    (let* ((,scratch *wal-page-batch-scratch*)
                           (,pages (or (car ,scratch) (make-wal-page-map 4)))
@@ -1337,7 +1346,7 @@ XID lists while staged and pending versions share immutable contributors."
                  (let ((xids (gethash key *wal-page-cache-xids*)))
                    (push (make-wal-page-image
                           :relfilenode (first key) :fork (second key) :block (third key)
-                          :page (copy-seq (wal-dirty-read-reference key page))
+                          :page (copy-private-page (wal-dirty-read-reference key page))
                           :xids (loop for xid in xids when (>= xid 3) collect xid)
                           :provenance (cond ((member 0 xids :test #'eql) :maintenance)
                                             ((member 1 xids :test #'eql) :row)
@@ -1471,23 +1480,29 @@ flush I/O can themselves call fail-stop while the mutex is held."
   (let ((failure (gensym "FAILURE-"))
         (condition (gensym "CONDITION-"))
         (mutex (gensym "MUTEX-"))
-        (held (gensym "HELD-")))
+        (held (gensym "HELD-"))
+        (acquired (gensym "ACQUIRED-"))
+        (releasing (gensym "RELEASING-")))
     `(let ((,failure nil) (,mutex *wal-lock*) (,held nil))
        (sb-sys:without-interrupts
          (unwind-protect
-              (unwind-protect
-                   (progn
-                     (sb-sys:allow-with-interrupts
-                       (setf ,held (sb-thread:grab-mutex ,mutex)))
-                     (handler-case
-                         (progn (wal-check-healthy) ,@body)
-                       (wal-input-validation-error (,condition)
-                         (when *wal-poisoned* (setf ,failure ,condition))
-                         (error ,condition))
-                       (error (,condition)
-                         (setf ,failure ,condition *wal-poisoned* t)
-                         (error ,condition))))
-                (when ,held (sb-thread:release-mutex ,mutex)))
+              (with-lock-observation (,acquired ,releasing :wal-publish)
+                (unwind-protect
+                     (progn
+                       (sb-sys:allow-with-interrupts
+                         (setf ,held (sb-thread:grab-mutex ,mutex)))
+                       (,acquired)
+                       (handler-case
+                           (progn (wal-check-healthy) ,@body)
+                         (wal-input-validation-error (,condition)
+                           (when *wal-poisoned* (setf ,failure ,condition))
+                           (error ,condition))
+                         (error (,condition)
+                           (setf ,failure ,condition *wal-poisoned* t)
+                           (error ,condition))))
+                  (when ,held
+                    (,releasing)
+                    (sb-thread:release-mutex ,mutex))))
            (when ,failure (signal-wal-publication-failure ,failure)))))))
 
 (defmacro with-wal-publication-fence ((begin-publication) &body body)
@@ -1609,6 +1624,7 @@ short check alone cannot do so."
              (write-sequence payload stream :start payload-start :end payload-end))))
         (setf *wal-end-lsn* (+ start length))
         (charge-statement-resource statement-resource-usage-wal-records)
+        (note-storage-event :wal-bytes length)
         (charge-statement-resource statement-resource-usage-wal-bytes length)
         (values *wal-end-lsn* (wal-u32 record 28)))
     (error (condition)
@@ -1930,7 +1946,7 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
            (page (if encoded-crc-table resident scratch)))
       (unless encoded-crc-table
         (if resident
-            (replace scratch resident)
+            (copy-private-page resident scratch)
             (wal-dirty-fill-spilled-page key reference scratch 0)))
       (let ((lower (page-lower page))
             (upper (page-upper page))
@@ -1941,7 +1957,7 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
         (when (and encoded-crc-table (not (wal-page-gap-zero-p page lower upper)))
           ;; Keep the source bytes in the fallback checksum so the reader can
           ;; detect a certified gap that actually contains data.
-          (replace scratch page)
+          (copy-private-page page scratch)
           (setf page scratch encoded-crc-table nil))
         (unless encoded-crc-table
           (wal-stamp-page page lsn relfilenode block fork))

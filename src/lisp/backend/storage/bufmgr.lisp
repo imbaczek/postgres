@@ -34,9 +34,7 @@ lock because the next write can retire it."
          (let* ((key (wal-page-key (relation-replacement-relfilenode replacement)
                                    block (relation-replacement-fork replacement)))
                 (page (wal-dirty-read-reference key reference nil scratch)))
-           (cond ((null scratch) (copy-seq page))
-                 ((eq page scratch) page)
-                 (t (replace scratch page)))))))))
+           (if (eq page scratch) page (copy-private-page page scratch))))))))
 
 (defun replacement-write-page (replacement block page &optional owned-p)
   (call-with-replacement-page-lock
@@ -210,6 +208,7 @@ staged cache, but does not scan the old physical relation."
       (let ((readers (gethash page *buf-borrowed-pages*)))
         (when (or readers (< (hash-table-count *buf-borrowed-pages*)
                              *buf-borrow-limit-pages*))
+          (note-storage-event :borrows)
           (setf (gethash page *buf-borrowed-pages*) (1+ (or readers 0))
                 (buf-page-handle-page handle) page
                 (buf-page-handle-borrow-registry handle) *buf-borrowed-pages*)
@@ -219,7 +218,7 @@ staged cache, but does not scan the old physical relation."
   "Keep PAGE stable before releasing the WAL or storage lock.
 If the borrow budget is full, install an owned copy in HANDLE instead."
   (or (buf-borrow-page handle page)
-      (setf (buf-page-handle-page handle) (copy-seq page))))
+      (setf (buf-page-handle-page handle) (copy-private-page page))))
 
 (defun buf-borrow-retainable-p (handle)
   "Keep only shared pins and leave half the borrow budget for ordinary reads.
@@ -250,7 +249,7 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
   (values))
 
 (defun buf-read-clean-page (handle relfilenode block fork &optional scratch)
-  (sb-thread:with-mutex (*smgr-lock*)
+  (with-smgr-lock
     (multiple-value-bind (page cached clean-key)
         (smgr-read-clean-page-locked relfilenode block fork *wal-storage-incarnation*
                                      #'buf-verify-page *buf-borrow-lock* *buf-borrowed-pages* scratch
@@ -296,6 +295,7 @@ interval on both sides of lookup so a concurrent write forces a normal read."
                    (not *wal-pending-page-publication*)
                    (not *wal-pending-page-publication-tail*))
           (wal-check-healthy)
+          (note-storage-event :clean-hits)
           (charge-statement-resource statement-resource-usage-clean-cache-hits)
           (wal-check-read-page (cdr entry) node block))))))
 
@@ -352,7 +352,7 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
                                                      scratch))))
                  (reference (values reference t))
                  (t (buf-read-clean-page handle relfilenode block fork clean-scratch)))))))
-      (setf page (if copy-p (copy-seq page) page)
+      (setf page (if copy-p (copy-private-page page) page)
             (buf-page-handle-page handle) page)
       (prog1 (if validated-p page (buf-verify-page page relfilenode block fork))
         (when (and cache spill-reference (eq page scratch))
@@ -369,7 +369,7 @@ The caller's relation maintenance lock excludes dropping or replacing its file."
            (= block (third key))
            (not (current-relation-replacement relfilenode fork))
            (not (wal-visible-page-reference-under-lock key))
-           (sb-thread:with-mutex (*smgr-lock*)
+           (with-smgr-lock
              (and (= *smgr-page-generation* (buf-page-handle-clean-generation handle))
                   (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
                   (eq *relation-streams* *smgr-clean-streams*)
@@ -458,7 +458,7 @@ WAL. The caller must protect the empty handle with BUF-RELEASE-PAGE."
       (let ((key (wal-page-key relfilenode 0)))
         (declare (dynamic-extent key))
         (unless (wal-visible-page-reference-under-lock key)
-          (sb-thread:with-mutex (*smgr-lock*)
+          (with-smgr-lock
             (multiple-value-bind (level root slot)
                 (smgr-cached-index-meta-locked key *wal-storage-incarnation* decode)
               (when (and root-handle slot)
