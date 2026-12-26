@@ -779,6 +779,55 @@
                                                 (pg-error-message condition))))
                                       (list "22003" (format nil "~a out of range" name)))))))
 
+(cl-spec:defproperty reloptions-preserve-only-compatible-readers
+    ((before (member :row-array :reloptions :column))
+     (after (member :row-array :reloptions :column))
+     (reset-p (member nil t))
+     (threshold (range integer 0 1000)))
+  (:about catalog-transaction-stage catalog-transaction-prepare-live-tables catalog-install-live-table-update)
+  (:trials (:normal 100))
+  (let* ((database (make-database :name "postgres" :oid 5))
+         (table (make-pg-class :oid 10001 :name "policy" :relfilenode 73 :columns #()))
+         (version (catalog-class-definition-version table))
+         (transaction (make-catalog-transaction database))
+         (edits (list before :reloptions after))
+         (options (list :autovacuum_analyze_threshold threshold))
+         (reuse-p (not (or reset-p (member :column edits)))))
+    (setf (gethash "policy" (database-tables database)) table)
+    (dolist (edit edits)
+      (let ((changed (copy-pg-class (catalog-transaction-lookup transaction :table "policy"))))
+        (ecase edit
+          (:row-array (setf (pg-class-row-array-name changed) "__policy"))
+          (:reloptions (setf (pg-class-autovacuum-options changed) options))
+          (:column (setf (pg-class-columns changed)
+                         (vector (make-pg-column :name "id" :type :int4 :attnum 1)))))
+        (unless (eq edit :row-array) (incf (pg-class-definition-revision changed)))
+        (catalog-transaction-stage transaction :table "policy" changed
+                                   :metadata-change (unless (eq edit :column) edit))))
+    (let ((view (copy-database database)))
+      (setf (database-tables view) (catalog-transaction-merged-name-map transaction :table))
+      (when reset-p (catalog-invalidate-reset-table-statistics view '(73)))
+      (let* ((updates (catalog-transaction-prepare-live-tables transaction database view))
+             (live (gethash "policy" (database-tables view)))
+             (prepared (or (cdr (assoc table updates)) live)))
+        (and (eq reuse-p (eq table live))
+             (eq reuse-p (not (null updates)))
+             (null (pg-class-autovacuum-options table))
+             (zerop (pg-class-definition-revision table))
+             (equal options (pg-class-autovacuum-options prepared))
+             (= (if reset-p 1 0) (pg-class-heap-generation prepared))
+             (progn
+               (dolist (update updates)
+                 (catalog-install-live-table-update (car update) (cdr update)))
+               (and (equal options (pg-class-autovacuum-options live))
+                    (equal (and (member :row-array edits) "__policy") (pg-class-row-array-name live))
+                    (= (pg-class-definition-revision live) (- (length edits) (count :row-array edits)))
+                    (eq (not reuse-p) (catalog-class-definition-matches-p table version)))))))))
+
+(rove:deftest table-metadata-publication
+    (unit-check-property 'reloptions-preserve-only-compatible-readers
+                         :seed 1516 :profile :normal :expected-trials 100))
+
 (rove:deftest routine-catalog-overlay-keeps-replacement-private
     (let* ((database (make-database :name "postgres" :oid 5))
            (routine (make-pg-routine :oid 10001 :schema "public" :name "answer"

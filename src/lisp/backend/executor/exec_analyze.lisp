@@ -50,11 +50,11 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
        (with-registered-table (table registered-node xid :read)
          (analyze-locked-relation table registered-node))))))
 
-(defun autoanalyze-target-ready-p (database table node generation prior-rows)
-  "Recheck the captured heap and its current activity after conditional admission."
+(defun autoanalyze-target-ready-p (database table node generation prior-rows definition-revision)
+  "Recheck the captured heap, definition revision and activity after conditional admission."
   (with-catalog-read-lock
     (and (autovacuum-enabled-p)
-         (maintenance-target-current-under-lock-p database table node generation)
+         (maintenance-target-current-under-lock-p database table node generation definition-revision)
          (sb-thread:with-mutex (*maintenance-counters-lock*)
            (let ((entry (gethash node *maintenance-counters*)))
              (and entry (autoanalyze-score table entry prior-rows)))))))
@@ -65,7 +65,7 @@ not wait for this snapshot because the scan reads the heap directly."
   (let ((*concurrent-index-snapshot-safe-p* t))
     (begin-statement-snapshot *backend* (backend-command-id *backend*) registration)))
 
-(defun run-autoanalyze-job (database table node generation stop-p prior-rows)
+(defun run-autoanalyze-job (database table node generation stop-p prior-rows definition-revision)
   "Pin the statement horizon before taking the gate so wraparound can run first."
   (wal-test-pause :before-autoanalyze-lock)
   (when (funcall stop-p) (return-from run-autoanalyze-job :stopped))
@@ -74,7 +74,7 @@ not wait for this snapshot because the scan reads the heap directly."
       (call-with-analyze-lock
        node
        (lambda ()
-         (when (autoanalyze-target-ready-p database table node generation prior-rows)
+         (when (autoanalyze-target-ready-p database table node generation prior-rows definition-revision)
            (check-analyze-interrupts)
            (analyze-locked-relation table node t)))
        :automatic-stop-p stop-p))))

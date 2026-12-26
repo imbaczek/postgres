@@ -583,23 +583,25 @@ Use one data removal horizon for the heap rewrite and index builds."
             :on-wal-appended
             (lambda () (setf keep-replacement-files t)))))))))
 
-(defun maintenance-target-current-under-lock-p (database table node generation)
+(defun maintenance-target-current-under-lock-p (database table node generation &optional definition-revision)
   "Check the captured database, relation descriptor and heap generation under the catalog lock."
   (and (eq database (gethash (database-name database) (catalog-databases *catalog*)))
        (eq table (gethash (pg-class-name table) (database-tables database)))
        (eql node (pg-class-relfilenode table))
-       (eql generation (pg-class-heap-generation table))))
+       (eql generation (pg-class-heap-generation table))
+       (or (null definition-revision) (eql definition-revision (pg-class-definition-revision table)))))
 
 (defun vacuum-database-table (database table relfilenode
                               &key forced-horizon after-page-function after-batch-function fsync-function skip-busy-p
-                                autovacuum-age (target :both)
+                                autovacuum-age definition-revision (target :both)
                                 (heap-generation (pg-class-heap-generation table)))
   "Vacuum the heap, its owned TOAST relation, or both for this incarnation.
 Return :BUSY if conditional admission fails for a selected relation.
 Automatic VACUUM reports :STALE if the selected incarnation has gone away."
   (check-type target (member :heap :toast :both))
   (flet ((verify-incarnation ()
-           (unless (maintenance-target-current-under-lock-p database table relfilenode heap-generation)
+           (unless (maintenance-target-current-under-lock-p database table relfilenode heap-generation
+                                                            definition-revision)
              (when autovacuum-age (return-from vacuum-database-table :stale))
              (ereport "42P01" "relation \"~a\" changed before vacuum" (pg-class-name table))))
          (index-relfilenodes ()
@@ -826,8 +828,9 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
     (unwind-protect (funcall function)
       (end-backend-session))))
 
-(defun run-autovacuum-job (job stop-requested-p)
+(defun run-autovacuum-job (job stop-requested-p &optional definition-revision)
   "Run the selected incarnation and target in a dedicated backend context."
+  (wal-test-pause :before-autovacuum-lock)
   (destructuring-bind (database table node key) job
     (call-with-maintenance-backend
      database "autovacuum"
@@ -836,6 +839,7 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
          (catch 'stop-autovacuum
            (vacuum-database-table
             database table node :skip-busy-p t :heap-generation (fourth key)
+            :definition-revision definition-revision
             :autovacuum-age (installed-autovacuum-freeze-max-age) :target (or (fifth key) :both)
             :after-batch-function
             (lambda () (when (funcall stop-requested-p)
@@ -966,7 +970,8 @@ A registered ANALYZE job can also run the VACUUM phase on its heap.")
 (defun automatic-maintenance-phases (job selection retry-after)
   "Recheck the work before either phase can change reltuples, as in table_recheck_autovac.
 The second value is the row estimate used for a qualifying ANALYZE. A mandatory
-vacuum never depends on optional work being enabled or eligible."
+vacuum never depends on optional work being enabled or eligible. Capture the
+definition revision for revalidation by both automatic phases."
   (destructuring-bind (database table node key) job
     (with-catalog-read-lock
       (when (maintenance-target-current-under-lock-p database table node (fourth key))
@@ -986,18 +991,19 @@ vacuum never depends on optional work being enabled or eligible."
             (when (and analyze (not (eq selection :autoanalyze)))
               (setf (maintenance-counters-analyze-retry-at entry)
                     (+ now +maintenance-retry-delay+)))
-            (values vacuum (and analyze (or (pg-class-reltuples table) 0)))))))))
+            (values vacuum (and analyze (or (pg-class-reltuples table) 0))
+                    (pg-class-definition-revision table))))))))
 
 (defun perform-automatic-maintenance (job retry-after stop-p selection)
   "Use a separate backend for VACUUM. Start the ANALYZE snapshot only after
 the vacuum gates are released. A skipped VACUUM also skips ANALYZE."
   (destructuring-bind (database table node key) job
-    (multiple-value-bind (vacuum-p analyze-rows)
+    (multiple-value-bind (vacuum-p analyze-rows definition-revision)
         (automatic-maintenance-phases job selection retry-after)
       (when vacuum-p
         (let ((result (unwind-protect
                            (call-with-autovacuum-status
-                            job (lambda () (run-autovacuum-job job stop-p)))
+                            job (lambda () (run-autovacuum-job job stop-p definition-revision)))
                         (when retry-after
                           (setf (gethash key retry-after)
                                 (+ (get-internal-real-time) +maintenance-retry-delay+))))))
@@ -1005,7 +1011,7 @@ the vacuum gates are released. A skipped VACUUM also skips ANALYZE."
             (return-from perform-automatic-maintenance result))))
       (when (and analyze-rows (not (funcall stop-p)))
         (flet ((analyze ()
-                 (run-autoanalyze-job database table node (fourth key) stop-p analyze-rows)))
+                 (run-autoanalyze-job database table node (fourth key) stop-p analyze-rows definition-revision)))
           ;; Registered jobs already have a backend for the analysis phase.
           (if (eq selection :autoanalyze)
               (analyze)

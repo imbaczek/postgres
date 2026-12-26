@@ -123,19 +123,22 @@
       (multiple-value-bind (vacuum-p rows) (automatic-maintenance-phases job :autoanalyze retry)
         (rove:ok vacuum-p)
         (rove:ok (zerop rows)))
-      (multiple-value-bind (vacuum-p rows) (automatic-maintenance-phases job :autovacuum retry)
+      (multiple-value-bind (vacuum-p rows revision) (automatic-maintenance-phases job :autovacuum retry)
         (rove:ok vacuum-p)
+        (rove:ok (eql revision 0))
         (rove:ok (zerop rows))
         ;; VACUUM has just published a new density and released the gate.
         (setf (pg-class-vacuum-page-estimate table) '(99 1 0 0 1 111))
         (rove:ok (null (autoanalyze-score table entry)))
-        (rove:ok (autoanalyze-target-ready-p db table 99 0 rows))
+        (rove:ok (autoanalyze-target-ready-p db table 99 0 rows revision))
+        (incf (pg-class-definition-revision table))
+        (rove:ok (null (autoanalyze-target-ready-p db table 99 0 rows revision)))
         (setf (pg-class-autovacuum-options table) '(:autovacuum_enabled nil))
-        (rove:ok (null (autoanalyze-target-ready-p db table 99 0 rows)))
+        (rove:ok (null (autoanalyze-target-ready-p db table 99 0 rows 1)))
         (multiple-value-bind (vacuum-p rows) (automatic-maintenance-phases job :autovacuum retry)
           (rove:ok (not (or vacuum-p rows))))
         ;; Mandatory work remains eligible even on a disabled table.
-        (rove:ok (equal '(t nil) (multiple-value-list (automatic-maintenance-phases job :mandatory retry)))))))
+        (rove:ok (equal '(t nil 1) (multiple-value-list (automatic-maintenance-phases job :mandatory retry)))))))
 
 (rove:deftest autoanalyze-failed-turn
     (let* ((*backend* nil)

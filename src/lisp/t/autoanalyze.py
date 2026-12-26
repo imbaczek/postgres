@@ -348,6 +348,20 @@ def paused(server, point):
 
 
 def verify_admission(server, db):
+    db.query("CREATE TABLE policy_vacuum (i int) WITH (autovacuum_vacuum_insert_threshold=0, "
+             "autovacuum_analyze_threshold=0)")
+    with paused(server, "before-autovacuum-lock") as reached:
+        db.query("INSERT INTO policy_vacuum VALUES (1)")
+        reached()
+        db.query("ALTER TABLE policy_vacuum SET (autovacuum_enabled=false)")
+    stale = """(let ((job (getf (pg::autovacuum-status) :last)))
+                 (and (equal (getf job :relation) "policy_vacuum")
+                      (eq (getf job :outcome) :stale)))"""
+    wait_for(lambda: "\nT\n" in server.control(stale), True)
+    assert activity(db, "policy_vacuum") == (1, 0, 0)
+    assert estimate(db, "policy_vacuum") == -1
+    db.query("DROP TABLE policy_vacuum")
+
     # A standalone ANALYZE also keeps its threshold decision if another
     # backend updates reltuples while the worker is preparing to sample.
     db.query("CREATE TABLE remeasured (i int) WITH (autovacuum_analyze_threshold=0, "
@@ -360,6 +374,16 @@ def verify_admission(server, db):
         assert activity(db, "remeasured") == (111, 0, 0)
     wait_for(lambda: activity(db, "remeasured"), (0, 0, 1))
     db.query("DROP TABLE remeasured")
+    # A new scale factor must use the new density. Equality at 111 changes
+    # no longer qualifies once the intervening VACUUM reports 111 rows.
+    db.query("CREATE TABLE policy_changed (i int) WITH (autovacuum_analyze_threshold=0, "
+             "autovacuum_analyze_scale_factor=0, autovacuum_vacuum_insert_threshold=-1)")
+    with paused(server, "before-autoanalyze-lock") as reached:
+        db.query("INSERT INTO policy_changed SELECT generate_series(1,111)")
+        reached()
+        db.query("VACUUM policy_changed")
+        assert estimate(db, "policy_changed") == 111
+        db.query("ALTER TABLE policy_changed SET (autovacuum_analyze_scale_factor=1)")
     create = "CREATE TABLE replaced (i int) WITH (autovacuum_analyze_threshold=0)"
     db.query(create)
     with paused(server, "before-autoanalyze-lock") as reached:
@@ -389,6 +413,8 @@ def verify_admission(server, db):
     assert estimate(db, "replaced") == -1
     assert activity(db, "changed") == (1, 0, 0)
     assert estimate(db, "changed") == -1
+    assert activity(db, "policy_changed") == (111, 0, 0)
+    db.query("DROP TABLE policy_changed")
     db.query("DROP TABLE changed")
     db.query("DROP TABLE replaced")
     db.query("DROP TABLE concurrent")

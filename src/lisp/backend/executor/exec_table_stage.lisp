@@ -276,6 +276,9 @@
               (when cooked (canonical-stored-expression cooked (getf ast :sql) raw nil))))
       replacement)))
 
+(defun autovacuum-option-action-p (action)
+  (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options)))
+
 (defun prepare-staged-autovacuum-options (transaction table ast)
   "Change maintenance policy in a detached descriptor without replacing storage."
   (when (and (getf ast :invalid-toast-option) (pg-class-toast table))
@@ -327,8 +330,10 @@
     replacement))
 
 (defun prepare-staged-table-actions (transaction table actions)
-  "Apply catalog passes to a detached descriptor and collect final scan requirements."
+  "Apply catalog passes to a detached descriptor and collect final scan requirements.
+Classify the result as reloptions only when every effective edit permits reuse."
   (let ((descriptor table)
+        (metadata-change :reloptions)
         (validate nil)
         (skipped nil))
     (dolist (ast actions)
@@ -353,13 +358,16 @@
             ((:set-autovacuum-options :reset-autovacuum-options)
              (prepare-staged-autovacuum-options transaction descriptor ast)))
         (when attnum (pushnew attnum validate))
-        (cond (replacement (setf descriptor replacement))
+        (cond (replacement
+               (unless (or (eq replacement descriptor) (autovacuum-option-action-p ast))
+                 (setf metadata-change nil))
+               (setf descriptor replacement))
               ((eq :add-column (getf ast :action))
                (push (getf (getf ast :column-definition) :name) skipped)))))
     (unless (eq descriptor table)
       (setf (pg-class-definition-revision descriptor)
             (1+ (pg-class-definition-revision table))))
-    (values descriptor (nreverse validate) (nreverse skipped))))
+    (values descriptor (nreverse validate) (nreverse skipped) metadata-change)))
 
 (defun stage-built-index (transaction index routine-bindings)
   "Recheck the build inputs and retain them until the catalog commit."
@@ -570,7 +578,7 @@ Complete constraints and TOAST writes before evaluating the next row."
       (table
        (acquire-transaction-relation-locks
         (with-write-lock (staged-table-alteration-lock-nodes transaction table actions)))
-       (multiple-value-bind (descriptor validate skipped)
+       (multiple-value-bind (descriptor validate skipped metadata-change)
            (with-write-catalog-locks
              (ensure-current-table table)
              (check-truncate-table-not-in-use table)
@@ -584,10 +592,11 @@ Complete constraints and TOAST writes before evaluating the next row."
              (create-table-toast-storage descriptor t))
            (with-write-catalog-locks
              (ensure-current-table table)
-             (catalog-transaction-stage transaction :table (pg-class-name table) descriptor))
+             (catalog-transaction-stage transaction :table (pg-class-name table) descriptor
+                                        :metadata-change metadata-change))
            (dolist (action actions)
              (when (and (getf action :autovacuum-options)
-                        (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options)))
+                        (autovacuum-option-action-p action))
                (capture-staged-transaction-ddl (transaction)
                  (list :type :alter-table :table (pg-class-name table)
                        :action (getf action :action)

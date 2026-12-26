@@ -134,6 +134,76 @@ def wait_for_dependencies(server, connection):
     )
 
 
+def indexed_reader_across_reloptions(server, writer, reader):
+    """Queue an already planned lookup behind the DDL admission gate."""
+    writer.query("CREATE TABLE policy_rows(id int, body text) WITH (autovacuum_enabled=false)")
+    writer.query("INSERT INTO policy_rows SELECT i, 'kept' FROM generate_series(1, 2000) AS s(i)")
+    writer.query("CREATE INDEX policy_id ON policy_rows(id)")
+    writer.query("ANALYZE policy_rows")
+    lookup = "SELECT body FROM policy_rows WHERE id=1"
+    options = "SELECT reloptions FROM pg_class WHERE relname='policy_rows'"
+    assert "Index Scan using policy_id" in explain_text(reader, "EXPLAIN " + lookup)
+
+    def queue_request(*commands, request=frame(b"Q", lookup.encode() + b"\0"), finish="COMMIT"):
+        writer.query("BEGIN")
+        for command in commands:
+            writer.query(command)
+        reader.socket.sendall(request)
+        try:
+            wait_for_dependencies(server, reader)
+        finally:
+            writer.query(finish)
+
+    for action, expected in (("RESET (autovacuum_enabled)", None),
+                             ("SET (autovacuum_enabled=false)", "{autovacuum_enabled=false}")):
+        queue_request("ALTER TABLE policy_rows " + action)
+        frames = utility_frames(reader)
+        assert [kind for kind, _ in frames] == [b"T", b"D", b"C", b"Z"], frames
+        assert reader.data_row(frames[1][1]) == ["kept"]
+        assert reader.query(options) == [[expected]]
+
+    # Warm the named Bind fast path before invalidating its catalog generation.
+    prepared = b"policy_lookup"
+    execute = bind([b"1"], statement=prepared) + frame(b"E", bytes(5)) + frame(b"S", b"")
+    reader.socket.sendall(parse(lookup.replace("id=1", "id=$1"), [23], name=prepared) + execute)
+    parsed = utility_frames(reader)
+    assert [kind for kind, _ in parsed] == [b"1", b"2", b"D", b"C", b"Z"], parsed
+    reader.socket.sendall(execute)
+    assert utility_frames(reader) == parsed[1:]
+    queue_request("ALTER TABLE policy_rows ADD COLUMN IF NOT EXISTS id integer, "
+                  "RESET (autovacuum_enabled)", request=execute)
+    assert utility_frames(reader) == parsed[1:]
+    assert reader.query(options) == [[None]]
+
+    insert = frame(b"Q", b"INSERT INTO policy_rows VALUES (2001, 'added')\0")
+    queue_request("ALTER TABLE policy_rows SET (autovacuum_enabled=false)", request=insert)
+    finish_utility(reader, b"INSERT 0 1")
+    queue_request("ALTER TABLE policy_rows RESET (autovacuum_enabled)", request=execute, finish="ROLLBACK")
+    assert utility_frames(reader) == parsed[1:]
+    assert reader.query(options) == [["{autovacuum_enabled=false}"]]
+    assert reader.query("SELECT body FROM policy_rows WHERE id=2001") == [["added"]]
+
+    writer.query("BEGIN")
+    writer.query("ALTER TABLE policy_rows SET (autovacuum_enabled=false)")
+    writer.query("ALTER TABLE policy_rows ADD COLUMN extra int")
+    writer.query("ALTER TABLE policy_rows RESET (autovacuum_enabled)")
+    writer.query("COMMIT")
+    assert reader.query("SELECT extra FROM policy_rows WHERE id=1") == [[None]]
+
+    queue_request("ALTER TABLE policy_rows SET (autovacuum_enabled=false)",
+                  "ALTER TABLE policy_rows ALTER COLUMN id TYPE bigint")
+    utility_error(reader, "42P01")
+    assert reader.query(lookup) == [["kept"]]
+    queue_request("ALTER TABLE policy_rows RESET (autovacuum_enabled)", "TRUNCATE policy_rows")
+    utility_error(reader, "42P01")
+    assert reader.query(lookup) == []
+
+    queue_request("DROP TABLE policy_rows", "CREATE TABLE policy_rows(id int, body text)",
+                  "INSERT INTO policy_rows VALUES (1, 'new')")
+    utility_error(reader, "42P01")
+    assert reader.query(lookup) == [["new"]]
+
+
 def drop_phases(server, dropper, reader, witness):
     invalid = "after-concurrent-index-invalid"
     dead = "after-concurrent-index-dead"
@@ -1101,6 +1171,7 @@ def run():
         server.start()
         for _ in range(4):
             connections.append(Connection(server.port))
+        indexed_reader_across_reloptions(server, *connections[:2])
         drop_phases(server, *connections[:3])
         expression_create_phases(server, connections[0], connections[2])
         ordinary_routine_index_publication(server, connections[0], connections[2])

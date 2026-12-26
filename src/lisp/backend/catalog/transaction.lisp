@@ -8,7 +8,7 @@
   object
   sequence-dependencies
   index-routine-bindings
-  row-array-only-p)
+  (metadata-change nil :type (member nil :row-array :reloptions)))
 
 (defstruct (catalog-transaction (:constructor make-catalog-transaction (database)))
   (database nil :read-only t)
@@ -299,7 +299,7 @@ An older accepted portal map can outlive the database's current name index."
           (retain-live-slot pg-class-statistics))))))
 
 (defun catalog-transaction-stage (transaction kind name object
-                                  &key (routine-sequence-dependencies nil supplied-p) index-routine-bindings row-array-only-p)
+                                  &key (routine-sequence-dependencies nil supplied-p) index-routine-bindings metadata-change)
   "Stage OBJECT, or NIL for a drop, retaining the first base definition.
 Return OBJECT and its sequence dependency snapshot for logical capture."
   (when (and (eq kind :index) object)
@@ -312,8 +312,12 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
          (key (cons kind name))
          (entry (gethash key names))
          (database (catalog-transaction-database transaction))
-         (array-only-p (and row-array-only-p
-                            (or (null entry) (catalog-transaction-entry-row-array-only-p entry))))
+         (prior-change (and entry (catalog-transaction-entry-metadata-change entry)))
+         ;; A structural edit anywhere in the transaction requires a new descriptor.
+         (change (when (or (null entry) prior-change)
+                   (case metadata-change
+                     (:row-array (or prior-change :row-array))
+                     (:reloptions :reloptions))))
          (sequence-dependencies
            (when object
              (case kind
@@ -326,15 +330,15 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
     (unless entry
       (setf entry (make-catalog-transaction-entry
                    :base previous :base-version (catalog-relation-definition-version previous))))
-    (when (and (eq kind :table) object previous (not row-array-only-p)
+    (when (and (eq kind :table) object previous (not (eq metadata-change :row-array))
                (= (pg-class-oid previous) (pg-class-oid object)))
       (setf (pg-class-row-array-name object) (pg-class-row-array-name previous))
-      (when (catalog-transaction-entry-row-array-only-p entry)
+      (when (eq prior-change :row-array)
         (refresh-promoted-row-array-edit entry previous object)))
     (catalog-transaction-displace-relation transaction previous object)
     (cond ((or object (catalog-transaction-entry-base entry))
            (setf (catalog-transaction-entry-object entry) object
-                 (catalog-transaction-entry-row-array-only-p entry) array-only-p
+                 (catalog-transaction-entry-metadata-change entry) change
                  (catalog-transaction-entry-sequence-dependencies entry) sequence-dependencies
                  (catalog-transaction-entry-index-routine-bindings entry)
                  (or index-routine-bindings
@@ -352,7 +356,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
   (let ((displaced (displace-catalog-row-array-name (catalog-transaction-database transaction)
                                                     relation-name transaction)))
     (when displaced
-      (catalog-transaction-stage transaction :table (pg-class-name displaced) displaced :row-array-only-p t))))
+      (catalog-transaction-stage transaction :table (pg-class-name displaced) displaced :metadata-change :row-array))))
 
 (defun catalog-explicit-publication-table-p (database table)
   "Whether an explicit publication retains this table identity."
@@ -671,7 +675,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                (when (eq (car key) kind)
                  (let ((object (catalog-transaction-entry-object entry))
                        (name (cdr key)))
-                   (when (and object (catalog-transaction-entry-row-array-only-p entry))
+                   (when (and object (eq (catalog-transaction-entry-metadata-change entry) :row-array))
                      (let ((current (gethash name live)))
                        (when current
                          ;; Keep maintenance updates newer than the staged name change.
@@ -947,7 +951,9 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
               view))))
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)
-  "Reuse admitted table descriptors for derived metadata and index membership changes."
+  "Reuse admitted table descriptors for derived metadata and index membership changes.
+Row array changes rebase on the live descriptor. Reloptions retain the relation
+gate and require the prepared heap generation to match before reuse."
   (let ((updates nil)
         (staged (catalog-transaction-names transaction))
         (tables (database-tables view)))
@@ -956,11 +962,29 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
        (let ((prior (gethash name (database-tables database)))
              (entry (gethash (cons :table name) staged)))
          (when (and prior (not (eq prior table))
-                    (or (null entry) (catalog-transaction-entry-row-array-only-p entry)))
+                    (or (null entry)
+                        (case (catalog-transaction-entry-metadata-change entry)
+                          (:row-array t)
+                          (:reloptions
+                           (= (pg-class-heap-generation prior) (pg-class-heap-generation table))))))
            (push (cons prior table) updates)
            (setf (gethash name tables) prior))))
      tables)
     updates))
+
+(defun catalog-install-live-table-update (prior prepared)
+  "Install prepared fields on the retained descriptor at durable publication.
+Until then readers continue to see the committed fields."
+  (setf (pg-class-indexes prior) (pg-class-indexes prepared)
+        (pg-class-row-array-name prior) (pg-class-row-array-name prepared)
+        (pg-class-autovacuum-options prior) (pg-class-autovacuum-options prepared)
+        (pg-class-definition-revision prior) (pg-class-definition-revision prepared)
+        (pg-class-statistics prior) (pg-class-statistics prepared)
+        (pg-class-heap-generation prior) (pg-class-heap-generation prepared)
+        (pg-class-vacuum-page-estimate prior) (pg-class-vacuum-page-estimate prepared))
+  (when (pg-class-toast prior)
+    (setf (pg-toast-vacuum-page-estimate (pg-class-toast prior))
+          (pg-toast-vacuum-page-estimate (pg-class-toast prepared)))))
 
 (defun prepare-catalog-logical-commit (backend transaction database view changes)
   "Check the subscriber contract and attach the publisher contract before sealing WAL."
@@ -1032,15 +1056,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                            ;; existing descriptor identities for admitted waiters.
                            (sb-thread:with-mutex (*xid-lock*)
                              (dolist (update updates)
-                               (let ((prior (car update)) (prepared (cdr update)))
-                                 (setf (pg-class-indexes prior) (pg-class-indexes prepared)
-                                       (pg-class-row-array-name prior) (pg-class-row-array-name prepared)
-                                       (pg-class-statistics prior) (pg-class-statistics prepared)
-                                       (pg-class-heap-generation prior) (pg-class-heap-generation prepared)
-                                       (pg-class-vacuum-page-estimate prior) (pg-class-vacuum-page-estimate prepared))
-                                 (when (pg-class-toast prior)
-                                   (setf (pg-toast-vacuum-page-estimate (pg-class-toast prior))
-                                         (pg-toast-vacuum-page-estimate (pg-class-toast prepared))))))
+                               (catalog-install-live-table-update (car update) (cdr update)))
                              (setf (database-tables database) (database-tables view)
                                    (database-indexes database) (database-indexes view)
                                    (database-routines database) (database-routines view)

@@ -266,6 +266,12 @@
            (rove:ok (eq :busy (vacuum-database-table database table 71 :skip-busy-p t)))
            (rove:ok (= 1 (hash-table-count *relation-maintainers*)))
            (rove:ok (zerop (hash-table-count *relation-resource-requests*))))
+         ;; A policy commit after selection keeps TABLE and its heap generation.
+         (setf (pg-class-autovacuum-options table) '(:autovacuum_enabled nil))
+         (incf (pg-class-definition-revision table))
+         (rove:ok (eq :stale (vacuum-database-table database table 71 :skip-busy-p t
+                                                                      :definition-revision 0
+                                                                      :autovacuum-age +autovacuum-freeze-max-age+)))
          (setf (gethash "job" (database-tables database))
                (make-pg-class :name "job" :oid 22 :relfilenode 72))
          (rove:ok (eq :stale (vacuum-database-table database table 71 :skip-busy-p t
