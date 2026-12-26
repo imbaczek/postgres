@@ -97,24 +97,39 @@ record the rival's exact page so the test cannot pass on a different layout."
       (assert (= expected-retries (second (assoc :page-retries (lock-observation-snapshot samples)))))))
   :clean)
 
+(defun page-test-overflow-files ()
+  "Resolve both heaps and both indexes in the disposable crash fixture."
+  (with-catalog-read-lock
+    (let* ((database (gethash "postgres" (catalog-databases *catalog*)))
+           (table (gethash "shared_overflow" (database-tables database)))
+           (toast (pg-class-toast table)))
+      (list (pg-class-relfilenode table)
+            (pg-index-relfilenode (first (table-indexes table database)))
+            (pg-toast-relfilenode toast)
+            (pg-toast-index-relfilenode toast)))))
+
 (defun page-test-contributors (node index winner other)
-  "Before the crash, require private DELETEs and shared dirty images for
-both heap and primary index. The backend sessions are idle in transactions."
-  (let* ((samples (shiftf *lock-observation* nil))
-         (row (assoc :page-content (lock-observation-snapshot samples))))
-    (assert (>= (reduce #'+ (third row)) 2)))
+  "Before the crash require both XIDs in the heap, primary indexes and
+TOAST index. The backend sessions are idle in transactions."
+  (let ((samples (lock-observation-snapshot (shiftf *lock-observation* nil))))
+    (dolist (kind '(:page-content :heap-extension))
+      (assert (>= (reduce #'+ (third (assoc kind samples))) 2))))
   (assert (with-smgr-lock (null *pinned-page-locks*)))
-  (with-wal-page-state-lock
-    (flet ((shared-p (key)
-             (let ((contributors (gethash key *wal-page-cache-xids*)))
-               (and (member winner contributors) (member other contributors)))))
-      (assert (shared-p (wal-page-key node 0)))
-      (assert (loop for key being the hash-keys of *wal-page-cache*
-                      thereis (and (= index (first key)) (eq :main (second key)) (shared-p key))))))
+  (destructuring-bind (parent primary chunks toast-index) (page-test-overflow-files)
+    (assert (> (buf-nblocks chunks) (smgr-nblocks chunks)))
+    (with-wal-page-state-lock
+      (flet ((shared-p (key)
+               (let ((contributors (gethash key *wal-page-cache-xids*)))
+                 (and (member winner contributors) (member other contributors)))))
+        (assert (shared-p (wal-page-key node 0)))
+        (assert (shared-p (wal-page-key parent 0)))
+        (dolist (file (list index primary toast-index))
+          (assert (loop for key being the hash-keys of *wal-page-cache*
+                          thereis (and (= file (first key)) (eq :main (second key)) (shared-p key))))))))
   :verified)
 
 (defun page-test-recovered (node index winner other committed-p)
-  "Check every stamped heap, visibility map and primary index page on disk.
+  "Check every stamped heap, map, index and TOAST page on disk.
 The transaction without a terminal record must be logically aborted even
 when its physical tuple edits share a durable image with the winner."
   (assert (not *wal-poisoned*))
@@ -134,5 +149,7 @@ when its physical tuple edits share a durable image with the winner."
                  (buf-verify-page page file block fork))))))
     (check node :main)
     (check node :visibility)
-    (check index :main))
+    (check index :main)
+    (dolist (file (page-test-overflow-files))
+      (check file :main)))
   :verified)

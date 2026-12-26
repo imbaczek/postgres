@@ -175,12 +175,12 @@ page cleanup with buffer cleanup locks."
                                      (visibility-status 0) derived-action-bytes compacted-p vm-known-clear-p)
   "Publish a heap/VM edit only if SOURCE-PAGE is still the current page.
 
-Heap and VM publication share one WAL batch.  The global write lock protects
+Heap and VM publication share one WAL batch.  The page content lock protects
 the compare and publication from concurrent heap writers.
 COMPACTED-P certifies that rebuilding this proposal cleared its free space.
 VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
   (unless
-      (with-write-lock
+      (with-heap-page-lock (relfilenode block)
         (with-visibilitymap-page-batch
             (relfilenode block (unless (and vm-known-clear-p (zerop visibility-status))
                                  visibility-status)

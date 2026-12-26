@@ -117,7 +117,7 @@ a max tree over approximate categories instead of these exact-space buckets."
     (heap-fsm-record-page-unlocked fsm block space)))
 
 (defun heap-fsm-take-page (fsm space-needed)
-  "Return and remove a candidate page with at least SPACE-NEEDED bytes."
+  "Remove a candidate and return its block and estimated capacity."
   (sb-thread:with-mutex (*heap-fsm-lock*)
     (let* ((minimum-space (max 0 space-needed))
            (minimum-category (floor minimum-space +heap-fsm-category-size+)))
@@ -132,7 +132,7 @@ a max tree over approximate categories instead of these exact-space buckets."
                        when page
                          do (heap-fsm-unlink-page fsm page)
                             (heap-fsm-drop-page fsm page)
-                            (return-from heap-fsm-take-page (heap-fsm-page-block page)))))))
+                            (return-from heap-fsm-take-page (values (heap-fsm-page-block page) space)))))))
 
 (defun heap-fsm-for-relation (relfilenode)
   (or (sb-thread:with-mutex (*heap-fsm-lock*)
@@ -1070,42 +1070,56 @@ Leave transaction checks to the caller, including uncommitted versions."
 (defun heap-savepoint-recording-p ()
   (and *backend* (backend-savepoints *backend*) (not *heap-savepoint-undoing-p*)))
 
-(defmacro publish-heap-page (relfilenode block page &optional owned-p)
+(defmacro publish-heap-page (relfilenode block page &optional owned-p extending-p)
   "Stage a heap page and its visibility-map clear in the same WAL publication.
-OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
+OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it.
+Expand the ownership mode at the call site so scalar edits can supply local
+buffer and visibility operations. Only insertions can request an EOF check."
   (let ((node (gensym "RELFILENODE-"))
         (number (gensym "BLOCK-")))
     `(let ((,node ,relfilenode)
            (,number ,block))
        (with-wal-page-batch
+         ,@(when extending-p
+             `((when ,extending-p
+                 (current-page-generation (find :extension *held-heap-page-locks* :key #'page-lock-block))
+                 (unless (= ,number (buf-nblocks ,node))
+                   (ereport "40001" "heap length changed during extension")))))
          (buf-write ,node ,number ,page
                     ,@(when owned-p
                         (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
-         (visibilitymap-clear ,node ,number)))))
+         (visibilitymap-clear ,node ,number)
+         t))))
 
-(defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p inserted-count)
+(defmacro with-heap-publication ((node journal &optional inserts) &body body)
+  "Make undo and dirty tracking visible together with a successful edit.
+BODY publishes a prepared page and returns false on a stale proposal.
+Prepare the journal locally before entering this noninterruptible section.
+A canceled private edit must never restore over a later writer."
+  (let ((file (gensym "NODE-")) (undo (gensym "UNDO-")) (count (gensym "INSERTS-")))
+    `(let ((,file ,node) (,undo ,journal) ,@(when inserts `((,count ,inserts))))
+       (sb-sys:without-interrupts
+         (when (progn ,@body)
+           (when ,undo (setf (backend-heap-undo-log *backend*) ,undo))
+           (mark-dirty ,file)
+           ,@(when inserts
+               `((when ,count (note-maintenance-heap-publish ,file ,count))))
+           t)))))
+
+(defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p inserted-count &optional extending-p)
   "Publish a page and tally INSERTED-COUNT for maintenance.
 When a savepoint is active, journal one offset or a newest-first list of offsets."
-  (flet ((publish ()
-           (if (and maintenance-p *maintenance-statement-writes*)
-               (sb-sys:without-interrupts
-                 (publish-heap-page relfilenode block page :recycle)
-                 (note-maintenance-heap-publish relfilenode inserted-count))
-               (publish-heap-page relfilenode block page :recycle))))
-    (if (heap-savepoint-recording-p)
-        (sb-sys:without-interrupts
-          (let* ((xid (xid32-of xmin))
-                 (prior (backend-heap-undo-log *backend*))
-                 (journal
-                   (etypecase offsets
-                     (integer (cons (list :insert relfilenode block offsets xid) prior))
-                     (list (nconc (loop for offnum in offsets
-                                        collect (list :insert relfilenode block offnum xid))
-                                  prior)))))
-            (publish)
-            (setf (backend-heap-undo-log *backend*) journal)))
-        (publish)))
-  (mark-dirty relfilenode))
+  (let ((journal
+          (when (heap-savepoint-recording-p)
+            (let ((xid (xid32-of xmin))
+                  (prior (backend-heap-undo-log *backend*)))
+              (etypecase offsets
+                (integer (cons (list :insert relfilenode block offsets xid) prior))
+                (list (nconc (loop for offnum in offsets
+                                   collect (list :insert relfilenode block offnum xid))
+                             prior)))))))
+    (with-heap-publication (relfilenode journal (and maintenance-p inserted-count))
+      (publish-heap-page relfilenode block page :recycle extending-p))))
 
 (declaim (sb-ext:maybe-inline write-heap-successor))
 
@@ -1129,44 +1143,56 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
   "Space needed for a formed tuple and a new line pointer."
   (+ +size-of-item-id+ (maxalign (length tuple))))
 
-(defun heapam-insert (relfilenode columns values xmin cid &key maintenance-p)
-  "Insert a tuple; return (values block offnum)."
-  (let* ((tuple (form-heap-tuple values columns xmin 0 cid 0 0))
-         (fsm (heap-fsm-for-relation relfilenode))
-         (required (heap-insert-space tuple)))
-    (labels ((add-to-page (page block allow-reuse)
-               (multiple-value-bind (offnum reused-p)
-                   (heap-page-add-tuple page tuple block allow-reuse)
-                 (when offnum
-                   (let ((capacity (if reused-p (heap-page-insert-capacity page)
-                                       (page-free-space page))))
-                     (publish-heap-insert-page relfilenode block page offnum xmin maintenance-p 1)
-                     (heap-fsm-record-page fsm block capacity)))
-                 offnum)))
-      (loop for block = (heap-fsm-take-page fsm required)
-            while block
-            for page = (buf-read relfilenode block)
-            when page
-              do (let ((offnum (add-to-page page block t)))
-                   (if offnum
-                       (return-from heapam-insert (values block offnum))
-                       ;; FSM entries are advisory, like PostgreSQL's. Refresh
-                       ;; one if an intervening page change made it stale.
-                       (heap-fsm-record-page fsm block
-                                             (heap-page-insert-capacity page)))))
-      ;; Tuple TIDs remain stable for concurrent update-chain rechecks. If the
-      ;; FSM has no reusable page with enough space, extend the relation.
-      (let* ((block (buf-nblocks relfilenode))
-             (page (page-init))
-             (offnum (add-to-page page block nil)))
-        (unless offnum
-          (ereport "54000" "row is too large for a heap page"))
-        (values block offnum)))))
-
 (defun init-insert-heap-page ()
   "Initialize a new heap page from a retired private buffer when available."
   (let ((page (wal-take-recycled-dirty-page)))
     (if page (page-init page) (page-init))))
+
+(defun call-with-heap-insert-target (node fsm required function)
+  "Call FUNCTION with an owned page, its block and whether slots can be reused.
+An FSM entry is a hint. Read and test the actual page after taking its lock.
+A busy earlier candidate falls back to extension to preserve lock order.
+For a new block hold extension from the logical EOF lookup through publication.
+Return the chosen block and the callback's non-NIL result."
+  (declare (dynamic-extent function))
+  (when (> required (- +blcksz+ +size-of-page-header+))
+    (ereport "54000" "row is too large for a heap page"))
+  (loop
+    (multiple-value-bind (block capacity) (heap-fsm-take-page fsm required)
+      (unless block (return))
+      (let ((result (call-with-heap-page-lock
+                     node block
+                     (lambda ()
+                       (let ((page (buf-read node block)))
+                         (when page (funcall function page block t))))
+                     t)))
+        (when (eq result :busy)
+          ;; UPDATE has already locked a higher block. Preserve this hint
+          ;; for another inserter but do not select it again in this attempt.
+          (heap-fsm-record-page fsm block capacity)
+          (return))
+        (when result (return-from call-with-heap-insert-target (values block result))))))
+  (with-heap-page-lock (node :extension)
+    (let ((block (buf-nblocks node)))
+      (values block (or (funcall function (init-insert-heap-page) block nil)
+                        (ereport "54000" "row is too large for a heap page"))))))
+
+(defun heapam-insert (relfilenode columns values xmin cid &key maintenance-p)
+  "Insert a tuple and return its block and line pointer."
+  (let ((tuple (form-heap-tuple values columns xmin 0 cid 0 0))
+        (fsm (heap-fsm-for-relation relfilenode)))
+    (call-with-heap-insert-target
+     relfilenode fsm (heap-insert-space tuple)
+     (lambda (page block reuse-p)
+       (multiple-value-bind (offnum reused-p)
+           (heap-page-add-tuple page tuple block reuse-p)
+         (let ((capacity (if (or reused-p (not offnum))
+                             (heap-page-insert-capacity page)
+                             (page-free-space page))))
+           (when offnum
+             (publish-heap-insert-page relfilenode block page offnum xmin maintenance-p 1 (not reuse-p)))
+           (heap-fsm-record-page fsm block capacity))
+         offnum)))))
 
 (defun append-formed-heap-tuples (page block tuples)
   "Fill contiguous space on a private page with no reusable slots.
@@ -1254,7 +1280,7 @@ Copy the supplied tuple before returning so the caller can reuse its bytes."
 (defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell)
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
 When RETURN-TIDS-P is false, report whether any tuples were supplied.
-The caller holds the write lock. Each page remains private until its heap and
+Each page remains private until its heap and
 visibility-map changes publish together. As in C heap_multi_insert, the page
 copy and publication are shared across rows, while each row gets a stable TID.
 Tuple bytes are copied into the private page, so callers may reuse the tuple
@@ -1290,20 +1316,11 @@ reuse a private workspace across batches, allocated only when compaction runs."
                                      (heap-page-insert-capacity page reuse-start-slot)
                                      (page-free-space page))))
                    (when (plusp inserted-count)
-                     (publish-heap-insert-page relfilenode block page offsets xmin t inserted-count))
-                   (heap-fsm-record-page fsm block capacity)))))
+                     (publish-heap-insert-page relfilenode block page offsets xmin t inserted-count (not allow-reuse)))
+                   (heap-fsm-record-page fsm block capacity)
+                   (plusp inserted-count)))))
         (loop while tuples
-              for required = (heap-insert-space (first tuples))
-              for block = (heap-fsm-take-page fsm required)
-              do (if block
-                     (let ((page (buf-read relfilenode block)))
-                       (when page (fill-page page block t)))
-                     (progn
-                       (when (> required (- +blcksz+ +size-of-page-header+))
-                         (ereport "54000" "row is too large for a heap page"))
-                       (let ((new-block (buf-nblocks relfilenode))
-                             (page (init-insert-heap-page)))
-                         (fill-page page new-block nil))))))
+              do (call-with-heap-insert-target relfilenode fsm (heap-insert-space (first tuples)) #'fill-page)))
       (if return-tids-p (nreverse tids) t))))
 
 (defun heap-savepoint-header-entry (relfilenode block offnum page offset)
@@ -1315,10 +1332,13 @@ reuse a private workspace across batches, allocated only when compaction runs."
         (page-u32 page (+ offset +heap-tuple-ctid-block-off+))
         (page-u16 page (+ offset +heap-tuple-ctid-offnum-off+))))
 
-(defun note-heap-savepoint-header (relfilenode block offnum page offset)
-  (when (heap-savepoint-recording-p)
-    (push (heap-savepoint-header-entry relfilenode block offnum page offset)
-          (backend-heap-undo-log *backend*))))
+(defun check-heap-edit-bounds (page offset length)
+  "Check the live item extent before reading or altering a tuple header.
+WITH-LIVE-PAGE-ITEM checks the slot flags but leaves bounds to its caller."
+  (unless (and (>= length +size-of-heap-tuple-header+)
+               (<= +size-of-page-header+ (page-lower page) (page-upper page) offset)
+               (<= (+ offset length) (length page)))
+    (ereport "XX001" "invalid heap tuple bounds")))
 
 (defmacro with-heap-tuple-edit ((page offset relfilenode block offnum &optional owned-p)
                                 &body body)
@@ -1329,23 +1349,27 @@ With OWNED-P, BODY must keep the private page local to the edit."
         (offnum-value (gensym "OFFNUM-"))
         (page-value (gensym "PAGE-"))
         (tuple-offset (gensym "TUPLE-OFFSET-"))
-        (tuple-length (gensym "TUPLE-LENGTH-")))
+        (tuple-length (gensym "TUPLE-LENGTH-"))
+        (journal (gensym "JOURNAL-")))
     `(let* ((,relfilenode-value ,relfilenode)
             (,block-value ,block)
-            (,offnum-value ,offnum)
-            (,page-value (buf-read ,relfilenode-value ,block-value)))
-       (when ,page-value
-         (with-live-page-item (,page-value ,offnum-value
-                                           ,tuple-offset ,tuple-length)
-           (when (< ,tuple-length +size-of-heap-tuple-header+)
-             (ereport "XX001" "heap tuple header is truncated"))
-           (let ((,page ,page-value)
-                 (,offset ,tuple-offset))
-             (note-heap-savepoint-header ,relfilenode-value ,block-value ,offnum-value ,page ,offset)
-             (multiple-value-prog1
-                 (progn ,@body)
-               (publish-heap-page ,relfilenode-value ,block-value ,page-value ,owned-p)
-               (mark-dirty ,relfilenode-value))))))))
+            (,offnum-value ,offnum))
+       (with-heap-page-lock (,relfilenode-value ,block-value)
+         (let ((,page-value (buf-read ,relfilenode-value ,block-value)))
+           (when ,page-value
+             (with-live-page-item (,page-value ,offnum-value
+                                               ,tuple-offset ,tuple-length)
+               (check-heap-edit-bounds ,page-value ,tuple-offset ,tuple-length)
+               (let ((,page ,page-value)
+                     (,offset ,tuple-offset)
+                     (,journal (when (heap-savepoint-recording-p)
+                                 (cons (heap-savepoint-header-entry ,relfilenode-value ,block-value
+                                                                    ,offnum-value ,page-value ,tuple-offset)
+                                       (backend-heap-undo-log *backend*)))))
+                 (multiple-value-prog1
+                     (progn ,@body)
+                   (with-heap-publication (,relfilenode-value ,journal)
+                     (publish-heap-page ,relfilenode-value ,block-value ,page-value ,owned-p)))))))))))
 
 (declaim (inline heap-tuple-inserted-by-p))
 
@@ -1394,15 +1418,12 @@ the claim succeeds. The update path consumes one successor per item."
 (defun install-heap-claims (node block page journal &optional lock generation)
   "Recheck the source under WAL just before staging. Build the map clear
 from its newest bytes so edits to a different heap page survive."
-  (sb-sys:without-interrupts
-    (when (with-visibilitymap-page-batch (node block 0)
-            (when (or (not lock) (= generation (current-page-generation lock)))
-              (buf-write node block page :main
-                         (if *wal-dirty-page-recycle-pool* :recycle :take-ownership))
-              t))
-      (when journal (setf (backend-heap-undo-log *backend*) journal))
-      (mark-dirty node)
-      t)))
+  (with-heap-publication (node journal)
+    (with-visibilitymap-page-batch (node block 0)
+      (when (or (not lock) (= generation (current-page-generation lock)))
+        (buf-write node block page :main
+                   (if *wal-dirty-page-recycle-pool* :recycle :take-ownership))
+        t))))
 
 (defun publish-heap-claims (relfilenode block page items xid cid &optional (successors nil update-p))
   "Publish validated deletions or update links in a single private page edit.
@@ -1415,23 +1436,20 @@ sees page edits that reached the buffer manager."
     (install-heap-claims relfilenode block page journal)
     (if update-p (values t remaining) t)))
 
-(defun heapam-set-page-xmax (relfilenode block offnums xmax cid &optional private-page)
-  "Mark prevalidated tuples under the heap writer lock in one page publication.
-The caller must abort on a missing tuple, including across page boundaries.
-PRIVATE-PAGE is an owned copy of the current block under the caller's
-uninterrupted writer lock. Publication takes ownership of that copy.
-A NIL result leaves ownership with the caller."
-  (let ((page (or private-page (buf-read relfilenode block)))
-        (items nil))
-    (unless page (return-from heapam-set-page-xmax nil))
-    (dolist (offnum offnums)
-      (unless (with-live-page-item (page offnum offset length)
-                (unless (and (>= length +size-of-heap-tuple-header+)
-                             (<= (+ offset length) (length page)))
-                  (ereport "XX001" "invalid heap tuple bounds"))
-                (push (cons offnum offset) items))
-        (return-from heapam-set-page-xmax nil)))
-    (publish-heap-claims relfilenode block page (nreverse items) xmax cid)))
+(defun heapam-set-page-xmax (relfilenode block offnums xmax cid)
+  "Mark prevalidated TOAST chunks in one publication. The parent claim and
+TOAST index lease protect the TIDs. Reread the block under its content lock
+to preserve concurrent changes to neighboring chunks, including undo."
+  (with-heap-page-lock (relfilenode block)
+    (let ((page (buf-read relfilenode block))
+          (items nil))
+      (unless page (return-from heapam-set-page-xmax nil))
+      (dolist (offnum offnums)
+        (unless (with-live-page-item (page offnum offset length)
+                  (check-heap-edit-bounds page offset length)
+                  (push (cons offnum offset) items))
+          (return-from heapam-set-page-xmax nil)))
+      (publish-heap-claims relfilenode block page (nreverse items) xmax cid))))
 
 (declaim (inline heap-page-item-visibility))
 
@@ -1515,9 +1533,7 @@ so preparing the proposal cannot allocate a combo command ID."
           for candidate = (first tail)
           do (let ((offnum (if (integerp candidate) candidate (htup-offnum candidate))))
                (unless (with-live-page-item (page offnum offset length)
-                         (unless (and (>= length +size-of-heap-tuple-header+)
-                                      (<= (+ offset length) (length page)))
-                           (ereport "XX001" "invalid heap tuple bounds"))
+                         (check-heap-edit-bounds page offset length)
                          ;; Leave conflicts, including an aborted xmax, to the scalar
                          ;; path. No candidate is changed if any one needs rechecking.
                          (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
@@ -1530,39 +1546,43 @@ so preparing the proposal cannot allocate a combo command ID."
                  (return-from validate-heap-page-claims nil))))
     (values (nreverse items) page)))
 
+(defun install-heap-updates (relfilenode claims tuples xid cid)
+  "All source pages stay locked. Revalidate any source that also received
+successors because insertion may have compacted it. Once a successor has
+been published, abort on failure instead of retrying these rows."
+  (let* ((tids (heapam-insert-formed-tuples relfilenode tuples xid))
+         (remaining tids))
+    (assert tids)
+    (loop for (block group end items page) in claims
+          do (when (assoc block tids)
+               (multiple-value-setq (items page)
+                 (validate-heap-page-claims relfilenode block group xid end))
+               (unless items
+                 (ereport "XX001" "lost update target during heap insertion")))
+             (setf remaining (nth-value 1 (publish-heap-claims relfilenode block page items xid cid remaining))))
+    (assert (null remaining))
+    tids))
+
 (defun heapam-update-page-candidates (relfilenode candidates tuples xid cid)
-  "Replace a bounded run of scan pages under the uninterrupted writer lock.
-Check every claim before inserting. Like heap_update, install xmax and
-the successor TID together. Insertion can compact any source page, so
-revalidate pages receiving successors. After insertion any failure must
-abort the statement, never retry the rows."
-  (assert (sb-thread:holding-mutex-p *write-lock*))
+  "Lock the bounded set of source pages and validate them all before inserting.
+Hold extension first so the insertion can append without waiting for a
+second writer that holds another source page."
   (assert (= (length candidates) (length tuples)))
-  (let ((claims nil))
-    (loop while candidates
-          for block = (htup-block (first candidates))
-          for end = (member-if (lambda (tuple) (/= block (htup-block tuple))) candidates)
-          do (when end (assert (< block (htup-block (first end)))))
-             (multiple-value-bind (items page) (validate-heap-page-claims relfilenode block candidates xid end)
-               (unless items (return-from heapam-update-page-candidates nil))
-               (push (list block candidates end items page) claims))
-             (setf candidates end))
-    (let* ((tids (heapam-insert-formed-tuples relfilenode tuples xid))
-           (remaining tids))
-      (assert tids)
-      (loop for (block group end items page) in (nreverse claims)
-            do (when (assoc block tids)
-                 (multiple-value-setq (items page)
-                   (validate-heap-page-claims relfilenode block group xid end))
-                 (unless items
-                   (ereport "XX001" "lost update target during heap insertion")))
-               (setf remaining (nth-value 1 (publish-heap-claims relfilenode block page items xid cid remaining))))
-      (assert (null remaining))
-      tids)))
+  (labels ((claim (tail claims)
+             (if tail
+                 (let* ((block (htup-block (first tail)))
+                        (end (member-if (lambda (tuple) (/= block (htup-block tuple))) tail)))
+                   (when end (assert (< block (htup-block (first end)))))
+                   (with-heap-page-lock (relfilenode block)
+                     (multiple-value-bind (items page) (validate-heap-page-claims relfilenode block tail xid end)
+                       (when items (claim end (cons (list block tail end items page) claims))))))
+                 (install-heap-updates relfilenode (nreverse claims) tuples xid cid))))
+    (with-heap-page-lock (relfilenode :extension)
+      (claim candidates nil))))
 
 (defun try-heap-page-delete (lock candidates xid cid)
   "Prepare a DELETE from owned bytes while other writers can proceed.
-Validate conflicts under the legacy writer lock. An ON CONFLICT claim
+Validate conflicts under the page lock. An ON CONFLICT claim
 can acquire a row without changing its page. Return :RETRY only if our
 private copy was superseded before any part of it was published."
   (let ((node (page-lock-node lock))
@@ -1573,13 +1593,14 @@ private copy was superseded before any part of it was published."
       (when items
         (let ((journal (prepare-heap-claims node block page items xid cid)))
           (check-for-interrupts)
-          (with-observed-mutex (:page-content (page-lock-mutex lock))
-            (with-write-lock
-              (check-for-interrupts)
-              (unless (loop for (offnum) in items
-                              thereis (on-conflict-row-lock-owner node block offnum xid))
-                (or (install-heap-claims node block page journal lock generation)
-                    :retry)))))))))
+          (call-with-heap-page-content
+           lock
+           (lambda ()
+             (check-for-interrupts)
+             (unless (loop for (offnum) in items
+                             thereis (on-conflict-row-lock-owner node block offnum xid))
+               (or (install-heap-claims node block page journal lock generation)
+                   :retry)))))))))
 
 (defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns)
   "Delete qualified same-page CANDIDATES in one publication, or return NIL.
@@ -1601,7 +1622,7 @@ may omit attributes needed for cleanup, including dropped columns."
                do (return-from heapam-delete-page-candidates result)
              do (note-storage-event :page-retries)))))
   ;; A hot page falls back to one uninterrupted guarded edit.
-  (with-write-lock
+  (with-heap-page-lock (relfilenode block)
     (multiple-value-bind (items page) (validate-heap-page-claims relfilenode block candidates xid)
       (unless items (return-from heapam-delete-page-candidates nil))
       (let ((pointers
@@ -1616,15 +1637,9 @@ may omit attributes needed for cleanup, including dropped columns."
                                        when (heap-external-varlena-p value) collect value))))))
         (values (publish-heap-claims relfilenode block page items xid cid) pointers)))))
 
-(defun heapam-set-ctid-unlocked (relfilenode block offnum ctid-block ctid-offnum)
-  (unless (sb-thread:holding-mutex-p *write-lock*)
-    (error "heap CTID mutation requires the writer lock"))
+(defun heapam-set-ctid (relfilenode block offnum ctid-block ctid-offnum)
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
     (write-heap-successor page offset ctid-block ctid-offnum)))
-
-(defun heapam-set-ctid (relfilenode block offnum ctid-block ctid-offnum)
-  (with-write-lock
-    (heapam-set-ctid-unlocked relfilenode block offnum ctid-block ctid-offnum)))
 
 (defun undo-heap-savepoint-entry (entry xid)
   "Undo a tuple in place without resetting unrelated edits on the same page."
@@ -1660,15 +1675,14 @@ may omit attributes needed for cleanup, including dropped columns."
       (ereport "XX001" "savepoint rollback lost its heap tuple"))))
 
 (defun undo-heap-to-savepoint (checkpoint)
-  "Replay the undo journal back to CHECKPOINT under the heap writer lock."
+  "Replay the undo journal back to CHECKPOINT in reverse order, one locked page at a time."
   (let ((*heap-savepoint-undoing-p* t)
         (xid (backend-xid *backend*)))
-    (with-write-lock
-      (loop until (eq (backend-heap-undo-log *backend*) checkpoint)
-            do (let ((entry (first (backend-heap-undo-log *backend*))))
-                 (unless entry (error "savepoint checkpoint is outside the heap journal"))
-                 (undo-heap-savepoint-entry entry xid)
-                 (pop (backend-heap-undo-log *backend*))))))
+    (loop until (eq (backend-heap-undo-log *backend*) checkpoint)
+          do (let ((entry (first (backend-heap-undo-log *backend*))))
+               (unless entry (error "savepoint checkpoint is outside the heap journal"))
+               (undo-heap-savepoint-entry entry xid)
+               (pop (backend-heap-undo-log *backend*)))))
   (values))
 
 (defun fresh-delete-snapshot (fallback)
@@ -1691,7 +1705,7 @@ may omit attributes needed for cleanup, including dropped columns."
   (list (htup-block tuple) (htup-offnum tuple)))
 
 (defun heap-delete-committed-action (tuple block offnum &optional report-conflicts-p)
-  "Classify a committed xmax under the writer lock before following an UPDATE."
+  "Classify a committed xmax under the target's page lock before following an UPDATE."
   (let ((updated-p (or (/= (htup-ctid-block tuple) block)
                        (/= (htup-ctid-offnum tuple) offnum))))
     (cond
@@ -1703,6 +1717,31 @@ may omit attributes needed for cleanup, including dropped columns."
       ((and report-conflicts-p (not updated-p)) :concurrent-delete)
       (t :skip))))
 
+(defmacro with-dml-publication-lock ((capture-p) &body body)
+  "Serialize a captured change with historic publication membership.
+Writer admission freezes CAPTURE-P for this XID. Acquire the catalog writer
+lock before any page lock and release both before a transaction wait."
+  (let ((thunk (gensym "MUTATE-")))
+    `(flet ((,thunk () ,@body))
+       (declare (dynamic-extent #',thunk))
+       (if ,capture-p (with-write-lock (,thunk)) (,thunk)))))
+
+(defun heap-delete-version-action (tuple xid snapshot expected-xmin report-conflicts-p)
+  "Classify the target under its content lock. NIL admits qualification
+and a possible claim. The caller has already checked ON CONFLICT owners."
+  (let ((xmin (htup-xmin tuple))
+        (xmax (htup-xmax tuple)))
+    (cond
+      ((and expected-xmin (/= xmin expected-xmin)) :skip)
+      ((= xmax xid) (if report-conflicts-p (list :self-modified tuple) :own))
+      ((and (not (zerop xmax)) (xid-active-p xmax)) (list :wait xmax))
+      ((and (not (zerop xmax)) (xid-committed-p xmax))
+       (heap-delete-committed-action tuple (htup-block tuple) (htup-offnum tuple) report-conflicts-p))
+      ((not (heap-tuple-visible-p xmin xmax (htup-cid tuple) snapshot
+                                  (and *backend* (backend-xid *backend*)) (htup-infomask tuple)))
+       :skip)
+      ((and (not (zerop xmax)) (not (xid-aborted-p xmax))) :skip))))
+
 (defun heapam-delete-tid (relfilenode columns block offnum xid cid
                           &optional (matches-p (constantly t)) on-delete
                             outside-lock-recheck-p qualified-tuple before-claim report-conflicts-p claim-snapshot)
@@ -1712,16 +1751,15 @@ Under READ COMMITTED, follow a committed update's ctid chain and evaluate
 MATCHES-P against the refreshed row before claiming it. Under REPEATABLE READ,
 return a serialization-conflict status when the row changed after the retained
 snapshot. Return T, the tuple whose xmax was set, its physical location, and a
-status keyword. ON-DELETE runs under the successful mutation\'s writer lock;
-when supplied, its result is returned as a sixth value. BEFORE-CLAIM runs
-outside that lock on the qualified version, which is rechecked before writing
-xmax. It requires OUTSIDE-LOCK-RECHECK-P.
+status keyword. ON-DELETE runs under the page and publication locks and
+returns the sixth value. BEFORE-CLAIM runs outside both locks on the
+qualified version, which is rechecked before writing xmax. It requires
+OUTSIDE-LOCK-RECHECK-P.
 REPORT-CONFLICTS-P exposes self-modification, committed deletion and a failed
 qualification of a refreshed target to callers that handle those separately.
 CLAIM-SNAPSHOT can carry the visibility horizon already refreshed by a prior
 claim while the statement continues to evaluate expressions at its original snapshot."
-  ;; OUTSIDE-LOCK-RECHECK-P allows :QUALIFY to evaluate without the writer lock;
-  ;; QUALIFIED-TUPLE identifies an already qualified version for TID revalidation.
+  ;; QUALIFIED-TUPLE identifies the version checked before page acquisition.
   (when before-claim (assert outside-lock-recheck-p))
   (register-relation-writer relfilenode xid)
   (let ((*relation-acquisition-deadlock-check-at* :unarmed)
@@ -1736,47 +1774,26 @@ claim while the statement continues to evaluate expressions at its original snap
       (when (and visited (gethash (cons target-block target-offnum) visited))
         (ereport "XX001" "heap tuple update chain contains a cycle"))
       (let ((action
-              (with-write-lock
-                (let* ((tuple (heapam-get-tuple relfilenode target-block
-                                                target-offnum columns))
-                       (lock-owner (on-conflict-row-lock-owner
-                                    relfilenode target-block target-offnum xid)))
-                  (cond
-                    ((null tuple) :skip)
-                    (lock-owner (list :wait lock-owner))
-                    ((and expected-xmin
-                          (/= (htup-xmin tuple) expected-xmin))
-                     :skip)
-                    ((= (htup-xmax tuple) xid)
-                     (if report-conflicts-p
-                         (list :self-modified tuple)
-                         (list :done tuple (when on-delete (funcall on-delete)))))
-                    ((and (not (zerop (htup-xmax tuple)))
-                          (xid-active-p (htup-xmax tuple))
-                          (/= (htup-xmax tuple) xid))
-                     (list :wait (htup-xmax tuple)))
-                    ((and (not (zerop (htup-xmax tuple)))
-                          (xid-committed-p (htup-xmax tuple)))
-                     (heap-delete-committed-action tuple target-block target-offnum report-conflicts-p))
-                    ((not (heap-tuple-visible-p
-                           (htup-xmin tuple) (htup-xmax tuple) (htup-cid tuple)
-                           snapshot
-                           (and *backend* (backend-xid *backend*)) (htup-infomask tuple)))
-                     :skip)
-                    ((or (zerop (htup-xmax tuple))
-                         (xid-aborted-p (htup-xmax tuple)))
-                     (cond
-                       ((and outside-lock-recheck-p
-                             (not (equal qualified-version (heap-tuple-version-key tuple))))
-                        (list :qualify tuple))
-                       ((and before-claim (not (equal prepared-version qualified-version)))
-                        (list :prepare-claim tuple))
-                       ((or outside-lock-recheck-p (funcall matches-p tuple))
-                        (if (heapam-set-xmax relfilenode target-block target-offnum xid cid)
-                            (list :done tuple (when on-delete (funcall on-delete)))
-                            :skip))
-                       (t :skip)))
-                    (t :skip))))))
+              (with-dml-publication-lock (on-delete)
+                (with-heap-page-lock (relfilenode target-block)
+                  (let* ((tuple (heapam-get-tuple relfilenode target-block target-offnum columns))
+                         (owner (on-conflict-row-lock-owner relfilenode target-block target-offnum xid))
+                         (decision (cond ((null tuple) :skip)
+                                         (owner (list :wait owner))
+                                         (t (heap-delete-version-action
+                                             tuple xid snapshot expected-xmin report-conflicts-p)))))
+                    (cond
+                      ((eq decision :own) (list :done tuple (when on-delete (funcall on-delete))))
+                      (decision decision)
+                      ((and outside-lock-recheck-p
+                            (not (equal qualified-version (heap-tuple-version-key tuple))))
+                       (list :qualify tuple))
+                      ((and before-claim (not (equal prepared-version qualified-version)))
+                       (list :prepare-claim tuple))
+                      ((and (or outside-lock-recheck-p (funcall matches-p tuple))
+                            (heapam-set-xmax relfilenode target-block target-offnum xid cid))
+                       (list :done tuple (when on-delete (funcall on-delete))))
+                      (t :skip)))))))
         (case (if (consp action) (car action) action)
           (:done (return (if on-delete
                              (values t (second action) target-block target-offnum :ok (third action))

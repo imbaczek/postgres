@@ -794,12 +794,16 @@
              (rove:ok (not (eq reference (gethash key *wal-page-cache*))))
              (rove:ok (= 7 (aref held +size-of-page-header+))))
            (rove:ok (= 1 (visibilitymap-status node 0)))
-           (rove:ok (eq :discarded
-                        (catch 'abort-batch
-                          (with-wal-page-batch
-                            (try-vacuum-page-publication node 0 proposal :page source :write-page-p t
-                                                                         :visibility-status 3)
-                            (throw 'abort-batch :discarded)))))
+           ;; Own the page before opening an outer batch that we will abort.
+           (with-heap-page-lock (node 0)
+             (rove:ok (eq :discarded
+                          (catch 'abort-batch
+                            (with-wal-page-batch
+                              (rove:ok (try-vacuum-page-publication
+                                        node 0 proposal :page source :write-page-p t :visibility-status 3))
+                              (rove:ok (equalp source (buf-read node 0)))
+                              (rove:ok (= 3 (visibilitymap-status node 0)))
+                              (throw 'abort-batch :discarded))))))
            (rove:ok (equalp proposal (buf-read node 0)))
            (rove:ok (= 1 (visibilitymap-status node 0))))))))
 

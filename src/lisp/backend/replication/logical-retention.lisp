@@ -48,6 +48,7 @@ checks outside WAL are advisory."
   "Defer cleanup where waiting or parking would retain incompatible resources."
   (and (not (sb-thread:holding-mutex-p *wal-lock*))
        (not (sb-thread:holding-mutex-p *write-lock*))
+       (not *held-heap-page-locks*)
        (not (sb-thread:holding-mutex-p *reload-run-lock*))
        (not (live-operation-lock-owned-p))
        (not (sb-thread:holding-mutex-p *physical-retained-inventory-publish-lock*))

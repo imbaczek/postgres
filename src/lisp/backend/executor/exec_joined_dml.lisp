@@ -652,11 +652,6 @@ for every tuple, including extra conditions and other keys on the page."
                    (lambda (values)
                      (check-for-interrupts)
                      (true-p (funcall qualification values)))))
-         (equality-filter (when qualification (prepared-single-column-heap-filter table where)))
-         (prefix-filter (when (and accept integer-qualification-p (not slot) (not equality-filter))
-                          (prepare-dml-prefix-filter columns where accept)))
-         (raw-filter (or equality-filter prefix-filter))
-         (values-filter (unless prefix-filter accept))
          (prefilter (when (and slot (null qualification))
                       (let ((literal (second equality)))
                         (lambda (values)
@@ -690,20 +685,25 @@ for every tuple, including extra conditions and other keys on the page."
       (unwind-protect
            (multiple-value-bind (candidate handled)
                (unless (or plan decode-through) (probe-dml-target table where))
-             (cond
-               (handled (when candidate (visit candidate nil)))
-               ((and delete-tid-function (null store) prefix-filter)
-                ;; The retained snapshot protects each TID through a batch claim.
-                ;; The prefix filter checked the whole predicate. On rejection
-                ;; heapam-delete-tid fetches the row and rechecks changed versions.
-                (let ((*query-row-presence* target-presence)
-                      (*query-row-origins* nil))
-                  (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
-                               delete-tid-function
-                               :raw-filter prefix-filter :tid-only-p t
-                               :blocks (delete-candidate-blocks table where))))
-               (t (do-table-tuples (tuple table :prefilter prefilter :demand slot
-                                                :values-filter values-filter :raw-filter raw-filter
-                                                :decode-through decode-through)
-                    (visit tuple qualification)))))
+             (if handled
+                 (when candidate (visit candidate nil))
+                 ;; Bind a page predicate only for a heap scan. The prefix
+                 ;; proof excludes expressions that could raise a SQL error
+                 ;; ahead of a row conflict.
+                 (let* ((equality-filter (when qualification (prepared-single-column-heap-filter table where)))
+                        (prefix-filter (when (and (null plan) (not equality-filter) (or accept prefilter))
+                                         (prepare-dml-prefix-filter columns where (or accept prefilter)))))
+                   (if (and delete-tid-function prefix-filter)
+                       ;; The snapshot protects each TID through its claim.
+                       ;; The prefix filter checked the entire predicate.
+                       (let ((*query-row-presence* target-presence)
+                             (*query-row-origins* nil))
+                         (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
+                                      delete-tid-function :raw-filter prefix-filter :tid-only-p t
+                                      :blocks (delete-candidate-blocks table where)))
+                       (do-table-tuples (tuple table :prefilter (unless prefix-filter prefilter) :demand slot
+                                                     :values-filter (unless prefix-filter accept)
+                                                     :raw-filter (or equality-filter prefix-filter)
+                                                     :decode-through decode-through)
+                         (visit tuple qualification))))))
         (when store (close-query-replay-store store))))))

@@ -33,6 +33,31 @@
                                                     (make-pg-column :name "v" :type :int4 :attnum 2)))))
      ,@body))
 
+(rove:deftest dml-rechecks-both-toast-files-after-index-admission
+    (with-joined-dml-test-catalog
+        (let* ((table (gethash "dst" (database-tables database)))
+               (toast (make-pg-toast :relfilenode 9010 :index-relfilenode 9011))
+               (take (symbol-function 'call-with-btree-relation-locks)))
+          (setf (pg-class-toast table) toast)
+          (multiple-value-bind (indexes nodes captured files) (capture-insert-indexes table)
+            (rove:ok (equal nodes '(9011)))
+            (rove:ok (insert-indexes-current-p table indexes :toast captured :toast-nodes files))
+            (setf (pg-toast-relfilenode toast) 9020)
+            (rove:ok (signals-sqlstate-p
+                      "0A000" (insert-indexes-current-p table indexes :toast captured :toast-nodes files)))
+            (setf (pg-toast-relfilenode toast) 9010))
+          (unwind-protect
+               (progn
+                 (setf (symbol-function 'call-with-btree-relation-locks)
+                       (lambda (nodes function)
+                         (assert (equal nodes '(9011)))
+                         (funcall take nodes
+                                  (lambda ()
+                                    (setf (pg-toast-index-relfilenode toast) 9021)
+                                    (funcall function)))))
+                 (rove:ok (signals-sqlstate-p "40001" (delete-toast-pointers table '(:unread) 44 0))))
+            (setf (symbol-function 'call-with-btree-relation-locks) take)))))
+
 (rove:deftest dml-index-probe-requires-complete-unique-coverage
     (with-joined-dml-test-catalog
         (let* ((table (gethash "dst" (database-tables database)))
@@ -188,6 +213,45 @@
 
 (rove:deftest delete-index-blocks-respect-a-bounded-probe
     (unit-check-property 'bounded-delete-blocks-follow-index-tids :profile :normal :seed 2108427 :expected-trials 40))
+
+(rove:deftest scalar-dml-rejects-integer-nonmatches-before-row-decoding
+    (dolist (type '(:int2 :int4 :int8))
+      (dolist (suffix '(:int8 :text))
+        (with-smgr-test-store
+            (with-joined-dml-test-catalog
+                (let* ((*wal-ready* nil)
+                       (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
+                       (table (gethash "dst" (database-tables database)))
+                       (node (pg-class-relfilenode table))
+                       (page (page-init))
+                       (columns (pg-class-columns table))
+                       (text-p (eq suffix :text))
+                       (value (if text-p (make-string 127 :initial-element #\x) 302))
+                       (matches nil)
+                       (decode (symbol-function 'deform-heap-tuple))
+                       (decoded 0))
+                  (setf (pg-column-type (aref columns 0)) type
+                        (pg-column-type (aref columns 1)) suffix
+                        (pg-class-toast table) (and text-p (make-pg-toast)))
+                  (smgr-create node)
+                  (dotimes (id 24)
+                    (heap-page-add-tuple page (form-heap-tuple (vector id value) columns +frozen-xid+ 0 0 0 0)
+                                         0 nil))
+                  (smgr-write node 0 page)
+                  (let ((prepared (prepare-dml-subqueries
+                                   (first (parse-statements "UPDATE dst SET id=0 WHERE id=7 RETURNING v")))))
+                    (unwind-protect
+                         (progn
+                           (setf (symbol-function 'deform-heap-tuple)
+                                 (lambda (&rest args) (incf decoded) (apply decode args)))
+                           (stream-joined-dml-candidates
+                            prepared table
+                            (lambda (tuple source row modified-p)
+                              (declare (ignore source modified-p))
+                              (push (list (htup-offnum tuple) (aref row 0) (aref row 1)) matches))))
+                      (setf (symbol-function 'deform-heap-tuple) decode)))
+                  (rove:ok (equal matches (list (list 8 7 value))))
+                  (rove:ok (= 1 decoded) (format nil "~s then ~s decoded ~d" type suffix decoded))))))))
 
 (rove:deftest delete-requalifies-lossy-index-heap-pages
     (with-smgr-test-store

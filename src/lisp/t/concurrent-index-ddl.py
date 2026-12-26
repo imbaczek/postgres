@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import json
 import os
 import random
 import re
@@ -271,6 +272,44 @@ def create_phases(server, builder, writer, witness):
         assert witness.query(f"SELECT payload FROM build_rows WHERE id={value}") == [
             [str(value * 11)]
         ]
+
+
+def queued_insert_across_ready(server, builder, first, queued, witness):
+    """Make a unique index ready while INSERT waits for an older index."""
+    witness.query("CREATE TABLE ready_rows (id int PRIMARY KEY, n int UNIQUE, extra int)")
+    witness.query("INSERT INTO ready_rows VALUES (1,1,1)")
+    built = "after-concurrent-index-build"
+    ready = "after-concurrent-index-ready"
+    arm_phase(server, built)
+    builder.send(b"Q", b"CREATE UNIQUE INDEX CONCURRENTLY new_key ON ready_rows(extra)\0")
+    wait_for_file(phase_file(server, built, "paused"), server.process)
+    assert index_state(witness, "new_key") == [["f", "f", "t"]]
+    source = json.dumps(str(Path(__file__).with_name("dml-page-concurrency.lisp").resolve()))
+    assert ":ARMED" in server.control(
+        f'(load {source}) (dml-test-arm {first.backend_pid} "ready_rows" :insert)')
+    try:
+        # The first writer already owns its old ready set. The builder will
+        # validate its new key. The second writer still has to recheck its set.
+        first.send(b"Q", b"INSERT INTO ready_rows VALUES (2,2,2)\0")
+        assert ":PAUSED" in server.control("(dml-test-await-pause)")
+        queued.send(b"Q", b"INSERT INTO ready_rows VALUES (3,3,1) ON CONFLICT(id) DO NOTHING\0")
+        wait_for("the older index writer lease",
+                 lambda: ":QUEUED" in server.control("(dml-test-index-waiter)"))
+        arm_phase(server, ready)
+        release_phase(server, built)
+        wait_for_file(phase_file(server, ready, "paused"), server.process)
+        assert index_state(witness, "new_key") == [["f", "t", "t"]]
+    finally:
+        server.control("(dml-test-release t)")
+    finish_utility(first, b"INSERT 0 1")
+    utility_error(queued, "23505")
+    release_phase(server, ready)
+    finish_utility(builder, b"CREATE INDEX")
+    assert index_state(witness, "new_key") == [["t", "t", "t"]]
+    assert witness.query("SELECT id FROM ready_rows ORDER BY id") == [["1"], ["2"]]
+    for key in (1, 2):
+        assert_index_key_entries(server, "new_key", key, 1)
+    witness.query("DROP TABLE ready_rows")
 
 
 def unique_validation_failure(server, builder, witness):
@@ -1179,6 +1218,7 @@ def run():
         routine_index_create_phases(server, connections[0], connections[2])
         expression_create_late_logical_interest(server, connections[0], connections[2])
         create_phases(server, *connections[:3])
+        queued_insert_across_ready(server, *connections)
         unique_validation_failure(server, connections[0], connections[2])
         validation_accepts_replaced_versions(server, connections[0], connections[2])
         validation_reads_late_predicate_columns(server, connections[0], connections[2])

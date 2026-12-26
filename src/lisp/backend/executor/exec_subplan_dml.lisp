@@ -1087,9 +1087,7 @@ and run before the destination coercion."
   (let* ((table (getf prepared :table))
          (relfilenode (pg-class-relfilenode table))
          (target-toast (pg-class-toast table))
-         (target-toast-nodes (when target-toast
-                               (list (pg-toast-relfilenode target-toast)
-                                     (pg-toast-index-relfilenode target-toast))))
+         (target-toast-nodes (toast-storage-nodes target-toast))
          (relations (mapcar #'copy-list
                             (append (when (getf prepared :insert-source-plan)
                                       (getf (query-plan-prepared (getf prepared :insert-source-plan)) :relations))
@@ -1114,11 +1112,7 @@ and run before the destination coercion."
               (ereport "40001" "referenced index changed during write admission"))))))
     (with-write-lock
       (ensure-current-table table)
-      (unless (and (eq target-toast (pg-class-toast table))
-                   (equal target-toast-nodes
-                          (when target-toast
-                            (list (pg-toast-relfilenode target-toast)
-                                  (pg-toast-index-relfilenode target-toast)))))
+      (unless (toast-storage-current-p table target-toast target-toast-nodes)
         (ereport "0A000" "TOAST storage changed during query planning"))
       (unless (eq (getf prepared :columns) (pg-class-columns table))
         (ereport "0A000" "table definition changed during query planning"))
@@ -1247,7 +1241,7 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
                   (logical-capture-xid-needed-p xid)))
          (= (length attnums) (length (pg-class-columns table)))
          (loop for attnum in attnums for expected from 1 always (= attnum expected))
-         (with-write-lock
+         (with-catalog-read-lock
            (ensure-current-table table)
            (let ((indexes (table-indexes table nil #'pg-index-ready-p)))
              (values (or (null indexes)
@@ -1329,11 +1323,9 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
 
 (defun publish-inline-heap-insert-batch (table relfilenode xid tuples &key (return-tids-p t) compaction-scratch-cell)
   "Publish TUPLES while the target remains current and has no ready indexes."
-  (with-write-lock
-    (ensure-current-table table)
-    (unless (table-indexes table nil #'pg-index-ready-p)
-      (heapam-insert-formed-tuples relfilenode tuples xid :return-tids-p return-tids-p
-                                                          :compaction-scratch-cell compaction-scratch-cell))))
+  (when (insert-indexes-current-p table nil)
+    (heapam-insert-formed-tuples relfilenode tuples xid :return-tids-p return-tids-p
+                                                        :compaction-scratch-cell compaction-scratch-cell)))
 
 (defun insert-literal-heap-batches (table relfilenode xid columns rows scalar record-reference indexes)
   "Write bounded literal batches, using SCALAR for any chunk that cannot batch.
@@ -1991,9 +1983,10 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
              (when still-matches-p
                (setf arm (select-merge-when-clause (getf prepared :arms) kind environment))
                (member (getf arm :action) '(:update :delete)))))
-         (lambda ()
-           (when (eq (getf arm :action) :delete)
-             (logical-capture-publications (list table) :delete)))
+         (when (logical-capture-xid-needed-p xid)
+           (lambda ()
+             (when (eq (getf arm :action) :delete)
+               (logical-capture-publications (list table) :delete))))
          t candidate
          (lambda (physical)
            (funcall prepare-change physical arm environment))
@@ -2056,7 +2049,8 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                                   (or (null where)
                                       (true-p (eval-expr
                                                where (concatenate 'vector (htup-values evaluation) source))))))))
-                           (lambda () (logical-capture-publications (list table) :delete))
+                           (when (logical-capture-xid-needed-p xid)
+                             (lambda () (logical-capture-publications (list table) :delete)))
                            t candidate
                            (when (or references crosscheck)
                              (lambda (tuple)
@@ -2195,7 +2189,7 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
          :toast-reuse reuse :compressed-reuse compressed :publication-kind :update :command-id command-id
          :on-success
          (lambda (next-block next-offnum)
-           (unless (heapam-set-ctid-unlocked rel old-block old-offnum next-block next-offnum)
+           (unless (heapam-set-ctid rel old-block old-offnum next-block next-offnum)
              (ereport "XX000" "could not link updated heap tuple"))))
       (logical-note-row-change
        :update table :old-values (htup-values tuple) :new-values new
@@ -2266,7 +2260,7 @@ Scalar replay always reads the original candidates."
         nil))))
 
 (defun update-inline-index-entry (table rel xid node key leaf tid attnum value sets)
-  "Replace the sole candidate under both writer locks. Use the same
+  "Replace the sole candidate under the index lease. Use the same
 heap claim and savepoint journal as a page batch. If the tuple needs
 TOAST, a lock wait or a recheck, leave it untouched for scalar execution."
   (when (heapam-tid-visible-p rel (car tid) (cdr tid) *current-snapshot*)
@@ -2314,33 +2308,31 @@ were already retired at statement start. Return a count or NIL for replay."
       (return-from try-inline-unique-update nil))
     (detach-select-index-scans)
     (with-btree-relation-locks ((list node))
-      (with-write-lock
-        (ensure-current-table table)
-        (unless (and (eql node (pg-index-relfilenode index))
-                     (equal (list index) (table-indexes table nil #'pg-index-ready-p)))
-          (return-from try-inline-unique-update nil))
-        (let ((key (encode-index-key (list value) (list type)))
-              (tid nil)
-              (retained-p nil)
-              (seen 0))
-          ;; Delay heap probes until there is a second entry. Once a TID
-          ;; cannot be skipped, test only its successors. Bound the work
-          ;; under the writer lock like an ordinary DML batch.
-          (labels ((retired-p (block off)
-                     (index-version-retired-before-snapshot-p rel block off xid *current-snapshot*))
-                   (ambiguous-p (block off)
-                     (cond ((> (incf seen) +dml-page-batch-size+) t)
-                           ((null tid) (setf tid (cons block off)) nil)
-                           ((and (not retained-p) (retired-p (car tid) (cdr tid)))
-                            (setf (car tid) block (cdr tid) off) nil)
-                           (t (setf retained-p t)
-                              (not (retired-p block off))))))
-            (multiple-value-bind (fallback-p leaf)
-                (call-with-btree-equal-tid-probe-unlocked
-                 node (lambda (probe) (funcall probe key #'ambiguous-p)))
-              (cond (fallback-p nil)
-                    ((null tid) 0)
-                    (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets))))))))))
+      (unless (and (eql node (pg-index-relfilenode index))
+                   (insert-indexes-current-p table (list index)))
+        (return-from try-inline-unique-update nil))
+      (let ((key (encode-index-key (list value) (list type)))
+            (tid nil)
+            (retained-p nil)
+            (seen 0))
+        ;; Delay heap probes until there is a second entry. Once a TID
+        ;; cannot be skipped, test only its successors. Bound the work
+        ;; under the B-tree lease like an ordinary DML batch.
+        (labels ((retired-p (block off)
+                   (index-version-retired-before-snapshot-p rel block off xid *current-snapshot*))
+                 (ambiguous-p (block off)
+                   (cond ((> (incf seen) +dml-page-batch-size+) t)
+                         ((null tid) (setf tid (cons block off)) nil)
+                         ((and (not retained-p) (retired-p (car tid) (cdr tid)))
+                          (setf (car tid) block (cdr tid) off) nil)
+                         (t (setf retained-p t)
+                            (not (retired-p block off))))))
+          (multiple-value-bind (fallback-p leaf)
+              (call-with-btree-equal-tid-probe-unlocked
+               node (lambda (probe) (funcall probe key #'ambiguous-p)))
+            (cond (fallback-p nil)
+                  ((null tid) 0)
+                  (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
 
 (defun stream-update-candidates (prepared table rel xid scalar toast-demand row-effects-p)
   "Batch independent inline versions. Scalar execution owns any waits, row

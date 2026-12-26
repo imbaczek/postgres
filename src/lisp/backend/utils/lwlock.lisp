@@ -41,7 +41,7 @@ only a hint. Callers still acquire the mutex normally."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun lock-observation-classes ()
-    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write :smgr-io :page-content))
+    '(:write :catalog :smgr :wal-page :wal-publish :wal-snapshot :btree-write :smgr-io :page-content :heap-extension))
 
   (defun storage-observation-events ()
     '(:reads :writes :clean-hits :borrows :page-copies :page-reuse :wal-bytes :page-retries))
@@ -133,7 +133,7 @@ Scopes that do not reach RELEASING produce no sample."
              (record-lock-sample ,samples ,(lock-observation-offset kind)
                                  (- ,entered ,start) (- ,end ,entered))))))))
 
-(defmacro with-observed-mutex ((kind mutex) &body body)
+(defmacro with-observed-mutex ((kind mutex &key (wait-p t)) &body body)
   (let ((acquired (gensym "ACQUIRED"))
         (releasing (gensym "RELEASING"))
         (run (gensym "RUN")))
@@ -141,10 +141,10 @@ Scopes that do not reach RELEASING produce no sample."
        (declare (dynamic-extent #',run))
        (if *lock-observation*
            (with-lock-observation (,acquired ,releasing ,kind)
-             (sb-thread:with-mutex (,mutex)
+             (sb-thread:with-mutex (,mutex :wait-p ,wait-p)
                (,acquired)
                (unwind-protect (,run) (,releasing))))
-           (sb-thread:with-mutex (,mutex) (,run))))))
+           (sb-thread:with-mutex (,mutex :wait-p ,wait-p) (,run))))))
 
 (defmacro with-catalog-read-lock (&body body)
   "Inspect the catalog under writer exclusion without invalidating prior reads.

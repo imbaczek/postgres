@@ -820,7 +820,7 @@ and other dependencies outside the cached scan."
     (and index
          (eql (pg-class-relfilenode table) (first nodes))
          (eql (pg-index-relfilenode index) (second nodes))
-         (select-toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
+         (toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
 
 (defun reusable-parameter-scan-bindings-p (bindings)
   "Limit reuse to primary frontend readers of one plain relation.

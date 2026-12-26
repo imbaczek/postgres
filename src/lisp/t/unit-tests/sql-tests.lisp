@@ -6,7 +6,7 @@
   (let ((original-table-indexes (symbol-function 'table-indexes))
         (first-index (make-pg-index :relfilenode 91001))
         (second-index (make-pg-index :relfilenode 91002))
-        (table (make-pg-class :toast (make-pg-toast :index-relfilenode 91003)))
+        (table (make-pg-class :toast (make-pg-toast :relfilenode 91004 :index-relfilenode 91003)))
         (lock-held nil))
     (unwind-protect
          (progn
@@ -15,7 +15,7 @@
                    (declare (ignore table db predicate))
                    (setf lock-held (sb-thread:holding-mutex-p *write-lock*))
                    (list first-index second-index)))
-           (multiple-value-bind (indexes relfilenodes toast toast-node)
+           (multiple-value-bind (indexes relfilenodes toast toast-nodes)
                (capture-insert-indexes table)
              (check lock-held
                     "INSERT snapshots the shared index catalog under write lock")
@@ -23,8 +23,8 @@
                     "INSERT snapshot preserves the table's index objects")
              (check (equal relfilenodes '(91001 91002 91003))
                     "INSERT snapshot includes the owned TOAST index")
-             (check (and (eq toast (pg-class-toast table)) (= toast-node 91003))
-                    "INSERT captures TOAST identity and node for revalidation")))
+             (check (and (eq toast (pg-class-toast table)) (equal toast-nodes '(91004 91003)))
+                    "INSERT captures TOAST identity and both files for revalidation")))
       (setf (symbol-function 'table-indexes) original-table-indexes))))
 
 (defun test-replication-slots-catalog-view ()

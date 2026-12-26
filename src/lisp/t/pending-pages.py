@@ -3,7 +3,9 @@ from contextlib import closing
 import json
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import random
 import runpy
+import string
 import signal
 import time
 
@@ -154,12 +156,18 @@ def run_mixed_page_crash(phase):
     server = OwnedLisp(parameters=(("autovacuum", "off"),))
     helpers = json.dumps(str(Path(__file__).with_name("page-mutation-concurrency.lisp").resolve()))
     committed = phase != "before-terminal"
+    rng = random.Random(1604)
+    first, second, undone, saved, lost = ("".join(rng.choices(string.ascii_letters, k=10631))
+                                         for _ in range(5))
     try:
         server.start()
         with closing(Connection(server.port)) as other, closing(Connection(server.port)) as actor:
             other.query("CREATE TABLE shared_page (id int PRIMARY KEY, v int)")
             other.query("INSERT INTO shared_page SELECT i,i FROM generate_series(1,1024) s(i)")
             other.query("VACUUM FREEZE shared_page")
+            other.query("CREATE TABLE shared_overflow (id int PRIMARY KEY, payload text)")
+            other.query(f"INSERT INTO shared_overflow VALUES (1,'{first}'),(2,'{second}')")
+            other.query("VACUUM FREEZE shared_overflow")
             other.query("CHECKPOINT")
             node, index = [int(other.query(f"SELECT relfilenode FROM pg_class WHERE relname='{name}'")[0][0])
                            for name in ("shared_page", "shared_page_pkey")]
@@ -174,7 +182,15 @@ def run_mixed_page_crash(phase):
             winner = int(actor.query("SELECT txid_current()")[0][0])
             assert winner != loser
 
+            actor.query("SAVEPOINT keep")
+            actor.query("UPDATE shared_page SET v=-5 WHERE id=5")
+            actor.query(f"UPDATE shared_overflow SET payload='{undone}' WHERE id=1")
             other.query("UPDATE shared_page SET v=-4 WHERE id=4")
+            other.query(f"UPDATE shared_overflow SET payload='{lost}' WHERE id=2")
+            actor.query("ROLLBACK TO keep")
+            assert actor.query("SELECT payload FROM shared_overflow ORDER BY id") == [[first], [second]]
+            assert other.query("SELECT payload FROM shared_overflow ORDER BY id") == [[first], [lost]]
+            actor.query(f"UPDATE shared_overflow SET payload='{saved}' WHERE id=1")
             actor.query("UPDATE shared_page SET v=-3 WHERE id=3")
             other.query("INSERT INTO shared_page VALUES (1026,6)")
             actor.query("INSERT INTO shared_page VALUES (1025,5)")
@@ -207,7 +223,9 @@ def run_mixed_page_crash(phase):
             assert any("Index Scan using shared_page_pkey" in row[0] for row in plan), plan
             rows = reader.query("SELECT id,v FROM shared_page ORDER BY id")
             assert rows == [[str(k), str(v)] for k, v in expected.items()], (phase, rows[:6], rows[-3:])
-            for key in (1, 2, 3, 4, 1025, 1026):
+            payloads = reader.query("SELECT payload FROM shared_overflow ORDER BY id")
+            assert payloads == [[saved if committed else first], [second]], phase
+            for key in (1, 2, 3, 4, 5, 1025, 1026):
                 found = reader.query(f"SELECT v FROM shared_page WHERE id={key}")
                 assert found == ([[str(expected[key])]] if key in expected else []), (phase, key, found)
         print(f"mixed-page: phase={phase} XIDs={winner}/{loser} rows={len(rows)} recovery PASS", flush=True)

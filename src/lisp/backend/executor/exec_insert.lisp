@@ -84,78 +84,86 @@ The caller holds the writer lock for each unique index in INDEXES."
 
 (defun capture-insert-indexes (table)
   "Capture ordinary indexes, their lock nodes, and owned TOAST identity.
-Take *WRITE-LOCK* only for the snapshot; the caller releases it before acquiring
-B-tree relation locks, then reacquires it and checks the TOAST identity."
-  (with-write-lock
+Release the catalog lock before acquiring the sorted B-tree leases.
+The caller rechecks both the ready set and TOAST after acquiring them."
+  (with-catalog-read-lock
     (let* ((indexes (table-indexes table nil #'pg-index-ready-p))
            (toast (pg-class-toast table))
-           (toast-node (and toast (pg-toast-index-relfilenode toast))))
+           (toast-nodes (toast-storage-nodes toast)))
       (values indexes
               (append (mapcar #'pg-index-relfilenode indexes)
-                      (when toast-node (list toast-node)))
-              toast toast-node))))
+                      (rest toast-nodes))
+              toast toast-nodes))))
+
+(defun insert-indexes-current-p (table indexes &key (toast nil check-toast-p) toast-nodes (inline-toast-p t))
+  "Revalidate the target after locking the proposed indexes. Concurrent
+builds can publish a new ready set during lock acquisition. If readiness
+changes later, validation drains this admitted writer before taking its
+reference snapshot."
+  (with-catalog-read-lock
+    (ensure-current-table table)
+    (when (and check-toast-p
+               (not (toast-storage-current-p table toast toast-nodes)))
+      (ereport "0A000" "TOAST storage changed during INSERT"))
+    (and (or inline-toast-p (null (pg-class-toast table)))
+         (equal indexes (table-indexes table nil #'pg-index-ready-p)))))
 
 (defun insert-tuple-with-unique (table values &key exclude-tid on-success publication-kind before-check toast-reuse compressed-reuse command-id)
   "Insert logical VALUES, externalizing them only after uniqueness succeeds.
-Index keys use the logical values; the heap receives the physical tuple. B-tree
-locks precede the write lock, and transaction waits happen after both are released.
-ON-SUCCESS and BEFORE-CHECK run under those locks and must not wait. BEFORE-CHECK
-can claim an ON CONFLICT tuple or ask the released-lock loop to wait."
+Use logical index keys and a physical heap tuple. The sorted B-tree leases
+cover arbitration through index insertion. BEFORE-CHECK can claim an ON
+CONFLICT tuple or request a transaction wait. Drop every lease before a
+wait or a new catalog snapshot. ON-SUCCESS can link a claimed predecessor."
   (let* ((xid (get-current-xid))
          (relfilenode (pg-class-relfilenode table))
-         (indexes nil)
-         (index-relfilenodes nil)
-         (toast nil)
-         (toast-node nil)
-         (expression-keys nil)
          (*relation-acquisition-deadlock-check-at* :unarmed))
     (detach-select-index-scans)
     (register-relation-writer relfilenode xid)
-    (multiple-value-setq (indexes index-relfilenodes toast toast-node)
-      (capture-insert-indexes table))
-    (setf expression-keys (prepare-expression-index-row-keys indexes values))
-    (loop
-      (let ((wait-xid nil))
-        (with-btree-relation-locks (index-relfilenodes)
-          (with-write-lock
-            (ensure-current-table table)
-            (unless (and (eq toast (pg-class-toast table))
-                         (eql toast-node (and toast (pg-toast-index-relfilenode toast))))
-              (ereport "0A000" "TOAST storage changed during INSERT"))
-            (multiple-value-bind (action payload)
-                (when before-check (funcall before-check indexes expression-keys))
-              (when (eq action :conflict)
-                (return-from insert-tuple-with-unique
-                  (values nil nil nil :conflict payload)))
-              (multiple-value-bind (check leaves)
-                  (if (eq action :wait)
-                      (cons :wait payload)
-                      (check-unique-indexes table indexes values exclude-tid expression-keys))
-                (cond
-                  ((eq check :ok)
-                   (let* ((columns (pg-class-columns table))
-                          (cid (or command-id (backend-command-id *backend*)))
-                          (physical (toast-externalize-tuple-unlocked toast values columns xid cid toast-reuse compressed-reuse)))
-                     (multiple-value-bind (block off)
-                         (heapam-insert relfilenode columns physical xid cid :maintenance-p t)
-                       (dolist (idx indexes)
-                         (let ((key-values (index-row-key-values idx values expression-keys)))
-                           (when key-values
-                             (let ((key (index-storage-key idx table key-values physical)))
-                               (btree-insert-unlocked
-                                (pg-index-relfilenode idx) key block off
-                                (cdr (assoc idx leaves :test #'eq)))))))
-                       (when on-success (funcall on-success block off))
-                       (return-from insert-tuple-with-unique
-                         (if publication-kind
-                             (values block off (logical-capture-publications (list table) publication-kind))
-                             (values block off))))))
-                  ((eq (car check) :violation)
-                   (ereport "23505"
-                            "duplicate key value violates unique constraint \"~a\""
-                            (cdr check)))
-                  (t (setf wait-xid (cdr check))))))))
-        (when wait-xid (wait-for-xid wait-xid :recheck-on-wakeup-p t))))))
+    (let ((capture (and publication-kind (logical-capture-xid-needed-p xid))))
+      (flet ((publish (indexes expression-keys toast leaves)
+               (let* ((columns (pg-class-columns table))
+                      (cid (or command-id (backend-command-id *backend*)))
+                      (physical (toast-externalize-tuple-unlocked
+                                 toast values columns xid cid toast-reuse compressed-reuse)))
+                 (with-dml-publication-lock (capture)
+                   (multiple-value-bind (block off)
+                       (heapam-insert relfilenode columns physical xid cid :maintenance-p t)
+                     (dolist (idx indexes)
+                       (let ((key-values (index-row-key-values idx values expression-keys)))
+                         (when key-values
+                           (let ((key (index-storage-key idx table key-values physical)))
+                             (btree-insert-unlocked
+                              (pg-index-relfilenode idx) key block off
+                              (cdr (assoc idx leaves :test #'eq)))))))
+                     (when on-success (funcall on-success block off))
+                     (return-from insert-tuple-with-unique
+                       (values block off
+                               (when capture
+                                 (logical-capture-publications (list table) publication-kind)))))))))
+        (loop
+          (multiple-value-bind (indexes nodes toast toast-nodes) (capture-insert-indexes table)
+            (let ((expression-keys (prepare-expression-index-row-keys indexes values)))
+              (loop
+                (let ((wait-xid nil))
+                  (with-btree-relation-locks (nodes)
+                    (unless (insert-indexes-current-p table indexes :toast toast :toast-nodes toast-nodes)
+                      (return))
+                    (multiple-value-bind (action payload)
+                        (when before-check (funcall before-check indexes expression-keys))
+                      (when (eq action :conflict)
+                        (return-from insert-tuple-with-unique
+                          (values nil nil nil :conflict payload)))
+                      (multiple-value-bind (check leaves)
+                          (if (eq action :wait)
+                              (cons :wait payload)
+                              (check-unique-indexes table indexes values exclude-tid expression-keys))
+                        (cond
+                          ((eq check :ok)
+                           (publish indexes expression-keys toast leaves))
+                          ((eq (car check) :violation)
+                           (ereport "23505" "duplicate key value violates unique constraint \"~a\"" (cdr check)))
+                          (t (setf wait-xid (cdr check)))))))
+                  (wait-for-xid wait-xid :recheck-on-wakeup-p t))))))))))
 
 (defun literal-insert-batch-index-p (index)
   "Recognize index keys that can be prepared before earlier rows publish.
@@ -302,11 +310,11 @@ heap row positions and UPDATE probes need them until all checks finish."
 
 
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates group-leaves-p)
-  "Publish the heap batch, then each index under the writer locks.
+  "Publish the heap batch, then each index under its B-tree lease.
 GROUP-LEAVES-P lets large literal batches reuse leaf positions
 of a single fully checked unique index to group plain writes by leaf.
 All other index writes follow input order. The second value tells the
-literal caller whether every key had an unambiguous leaf. It conveys no page addresses across writer lock releases.
+literal caller whether every key had an unambiguous leaf. It conveys no page addresses across lease releases.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
 BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
@@ -320,45 +328,42 @@ the locks held here have been released."
         (let ((nodes (mapcar #'pg-index-relfilenode indexes))
               (index-count (length indexes)))
           (with-btree-relation-locks (nodes)
-            (with-write-lock
-              (ensure-current-table table)
-              (when (and (or inline-toast-p (null (pg-class-toast table)))
-                         (equal indexes (table-indexes table nil #'pg-index-ready-p)))
-                (let* ((single-p (and (= index-count 1) (null update-candidates)
-                                      (null (pg-index-predicate (car indexes)))))
-                       (groups nil)
-                       (routes
-                         (loop for index in indexes for position from 0
-                               collect
-                               (multiple-value-bind (free-p leaves proof)
-                                   (if (pg-index-unique-p index)
-                                       (insert-batch-unique-keys-free-p
-                                        index position index-count keys uniqueness-checks update-candidates
-                                        (and group-leaves-p single-p))
-                                       t)
-                                 (unless free-p (return-from publish-indexed-insert-batch nil))
-                                 (setf groups proof)
-                                 (make-btree-insert-route :checked-leaves leaves))))
-                       (groupable (or (not (null groups))
-                                      (and single-p
-                                           (let ((leaves (btree-insert-route-checked-leaves (car routes))))
-                                             (and leaves (every #'identity leaves))))))
-                       (tuples (mapcar #'second prepared))
-                       (tids (if update-candidates
-                                 (heapam-update-page-candidates relfilenode update-candidates tuples xid
-                                                                (backend-command-id *backend*))
-                                 (heapam-insert-formed-tuples relfilenode tuples xid))))
-                  (unless tids (return-from publish-indexed-insert-batch nil))
-                  (loop for node in nodes for route in routes for index in indexes for position from 0
-                        for scratches = branch-scratches then (cdr scratches)
-                        for entries = (if (pg-index-predicate index)
-                                          (compact-partial-index-batch route keys position index-count tids)
-                                          tids)
-                        for scratch = (or (car scratches) branch-scratch)
-                        do (if groups
-                               (btree-insert-checked-groups node groups keys entries scratch)
-                               (btree-insert-batch-unlocked node route keys position index-count entries scratch)))
-                  (values tids groupable))))))))))
+            (when (insert-indexes-current-p table indexes :inline-toast-p inline-toast-p)
+              (let* ((single-p (and (= index-count 1) (null update-candidates)
+                                    (null (pg-index-predicate (car indexes)))))
+                     (groups nil)
+                     (routes
+                       (loop for index in indexes for position from 0
+                             collect
+                             (multiple-value-bind (free-p leaves proof)
+                                 (if (pg-index-unique-p index)
+                                     (insert-batch-unique-keys-free-p
+                                      index position index-count keys uniqueness-checks update-candidates
+                                      (and group-leaves-p single-p))
+                                     t)
+                               (unless free-p (return-from publish-indexed-insert-batch nil))
+                               (setf groups proof)
+                               (make-btree-insert-route :checked-leaves leaves))))
+                     (groupable (or (not (null groups))
+                                    (and single-p
+                                         (let ((leaves (btree-insert-route-checked-leaves (car routes))))
+                                           (and leaves (every #'identity leaves))))))
+                     (tuples (mapcar #'second prepared))
+                     (tids (if update-candidates
+                               (heapam-update-page-candidates relfilenode update-candidates tuples xid
+                                                              (backend-command-id *backend*))
+                               (heapam-insert-formed-tuples relfilenode tuples xid))))
+                (unless tids (return-from publish-indexed-insert-batch nil))
+                (loop for node in nodes for route in routes for index in indexes for position from 0
+                      for scratches = branch-scratches then (cdr scratches)
+                      for entries = (if (pg-index-predicate index)
+                                        (compact-partial-index-batch route keys position index-count tids)
+                                        tids)
+                      for scratch = (or (car scratches) branch-scratch)
+                      do (if groups
+                             (btree-insert-checked-groups node groups keys entries scratch)
+                             (btree-insert-batch-unlocked node route keys position index-count entries scratch)))
+                (values tids groupable)))))))))
 
 (defun exec-insert (stream ast)
   (call-with-observed-dml ast (lambda () (exec-insert-subqueries stream ast))))

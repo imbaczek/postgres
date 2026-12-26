@@ -161,21 +161,34 @@ ADMITTED contains arbiters already inferred after this writer registered."
    old (concatenate 'vector old excluded)))
 
 (defun claim-on-conflict-candidate (table values conflict indexes arbiters expression-keys)
-  ;; Claim before WHERE, retaining ownership to transaction end even when WHERE
-  ;; rejects the row. Visibility and cardinality errors also precede WHERE.
-  (multiple-value-bind (status candidate)
-      (find-on-conflict-tuple table values indexes arbiters expression-keys)
-    (when (eq status :conflict)
-      (check-on-conflict-visible candidate)
-      (when (eq (getf conflict :action) :update)
-        (when (and (= (htup-xmin candidate) (backend-xid *backend*))
-                   (>= (htup-cid candidate) (backend-command-id *backend*)))
-          (ereport "21000" "ON CONFLICT DO UPDATE command cannot affect row a second time"))
-        (let ((owner (claim-on-conflict-row-lock
-                      (pg-class-relfilenode table) (htup-block candidate)
-                      (htup-offnum candidate) (backend-xid *backend*))))
-          (when owner (return-from claim-on-conflict-candidate (values :wait owner))))))
-    (values status candidate)))
+  "Arbiter leases exclude rival insertions. A heap DELETE or rollback can
+change the selected row before a DO UPDATE claim. Reread it under the same
+content lock used by xmax writers and restart arbitration if it disappeared.
+The claim lasts until transaction end, even when WHERE rejects the row."
+  (let ((rel (pg-class-relfilenode table))
+        (xid (backend-xid *backend*)))
+    (loop
+      (multiple-value-bind (status candidate)
+          (find-on-conflict-tuple table values indexes arbiters expression-keys)
+        (unless (eq status :conflict)
+          (return (values status candidate)))
+        (unless (eq (getf conflict :action) :update)
+          (check-on-conflict-visible candidate)
+          (return (values status candidate)))
+        (let ((block (htup-block candidate))
+              (offnum (htup-offnum candidate)))
+          (with-heap-page-lock (rel block)
+            (let* ((tuple (heapam-get-tuple rel block offnum (pg-class-columns table)))
+                   (current (when tuple (unique-conflict-status tuple xid))))
+              (cond
+                ((consp current) (return (values :wait (cdr current))))
+                ((eq current :violation)
+                 (check-on-conflict-visible tuple)
+                 (when (and (= (htup-xmin tuple) xid)
+                            (>= (htup-cid tuple) (backend-command-id *backend*)))
+                   (ereport "21000" "ON CONFLICT DO UPDATE command cannot affect row a second time"))
+                 (let ((owner (claim-on-conflict-row-lock rel block offnum xid)))
+                   (return (if owner (values :wait owner) (values :conflict tuple)))))))))))))
 
 (defun insert-tuple-on-conflict (table values conflict state &key compressed-reuse datum-origins parent-references)
   (declare (ignore state))
@@ -186,10 +199,11 @@ ADMITTED contains arbiters already inferred after this writer registered."
            table values :publication-kind :insert :compressed-reuse compressed-reuse
            :before-check
            (when conflict
-             (let ((arbiters :unresolved))
+             (let ((resolved :unresolved) (arbiters nil))
                (lambda (indexes expression-keys)
-                 (when (eq arbiters :unresolved)
-                   (setf arbiters
+                 (unless (eq resolved indexes)
+                   (setf resolved indexes
+                         arbiters
                          (on-conflict-arbiter-oids indexes
                                                    (getf conflict :constraint)
                                                    (getf conflict :inference-p)

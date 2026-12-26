@@ -354,3 +354,73 @@ and includes staged, active and queued pages. Physical append owns
 the fork's I/O mutex. Moving heap append outside the write lock also
 requires a separate logical extension owner through publication.
 Physical file length and an advisory free-space map cannot provide it.
+
+## Ordinary heap writers after stage 4
+
+This replaces the stage 3 page → write lock handoff. No heap content
+owner waits for the write lock. The following order applies to ordinary
+DML on registered tables.
+
+1. Acquire relation admission and decide if the transaction requires
+   logical capture. Detach conflicting scans. Capture the target, TOAST
+   heap and index identities and ready index set under short write
+   exclusion. Prepare keys outside it. Acquire the sorted tree leases,
+   then [recheck the set](backend/executor/exec_insert.lisp). If an
+   index became ready, drop the leases and start over with fresh keys.
+2. Keep the tree leases through the unique probe, TOAST work, heap
+   mutation and index handoff. This preserves the exclusion that
+   [C protects at the first matching leaf](../backend/access/nbtree/nbtinsert.c#L185).
+   [Conflict arbitration](backend/executor/exec_on_conflict.lisp)
+   rereads the candidate under the same heap content guard used for
+   xmax. Claim the row before evaluating the action filter. A filtered
+   row can have an owner without any changed bytes. Release the guards
+   and leases before an XID wait. Run the search again after the wait.
+3. For ordinary writes with no logical event, release write exclusion
+   after checking identity. When the transaction requires capture, keep
+   the final edit and publication selection in one write critical
+   section. The earlier UPDATE claim has no event. Its final link
+   and the capture of the new version share this section. The catalog
+   mutex still protects historic publication selection. Private DDL
+   replacements and catalog publication keep their existing exclusion.
+4. [Heap edits](backend/access/heap/heapam.lisp) use the content or
+   extension mutex, then the WAL page batch. Never acquire a page mutex
+   under WAL. The registry protects pins, retirement and version tests.
+   Reuse a held pin on nested edits. On reset, a new pin uses the same
+   mutex until the last old user leaves. Old waiters fail their identity
+   check with `40001`. A held page also precludes waiting for logical
+   slot space.
+5. Under WAL, publish private replacement bytes and clear the latest
+   visibility map bits together. Preserve contributors to the page
+   and leave queued images immutable. Install local undo entries and
+   dirty bookkeeping after successful publication with interrupts
+   masked through the handoff. A failed private edit must leave no
+   undo entry that could overwrite another transaction's later edit.
+
+[Heap target selection](backend/access/heap/heapam.lisp) checks actual
+free space after locking a suggested page. For append, hold the relation's
+extension mutex from selecting logical EOF through publication. Verify
+EOF again under WAL. Active, queued and private pages can precede their
+home writes. Standalone insertion releases a rejected page before
+waiting for extension.
+
+Batched UPDATE acquires extension first, then source pages in increasing
+block order. It may reuse a held source or wait for a higher target.
+Try an earlier target without waiting. If busy, restore its hint and
+append instead. Revalidate compacted source pages and abort on failure
+once any successor has been installed. This follows the ordering behind
+[C heap buffer selection](../backend/access/heap/hio.c#L438).
+Scalar UPDATE can claim the tuple and release the page before obtaining
+a target, as in [C heap_update](../backend/access/heap/heapam.c#L3860).
+
+A speculative DELETE takes the content mutex for the owner and
+generation recheck through publication. After two failed attempts it
+starts from fresh bytes under the same mutex. Scalar header changes,
+savepoint undo, TOAST chunk deletion and the final lazy vacuum page
+comparison also lock through installation. Vacuum releases the guard
+before index work. TOAST ID allocation uses its index to exclude
+collisions and a short mutex for the shared starting hint. Chunk
+deletion rereads the last page even if validation just visited it.
+
+The new extension observation class changes counter offsets. Restart
+and recompile observers when upgrading from stage 3. No page or WAL
+format changes.

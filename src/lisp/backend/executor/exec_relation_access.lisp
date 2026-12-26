@@ -88,14 +88,16 @@ Otherwise probe the exact catalog key used by PUBLISH-INDEX*."
     (when (eq (select-scan-path-kind path) :index-scan)
       (select-scan-path-index path))))
 
+(defun toast-storage-nodes (toast)
+  "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
+  (when toast (list (pg-toast-relfilenode toast) (pg-toast-index-relfilenode toast))))
+
 (defun select-relation-reader-nodes (spec)
   "Return the reader relfilenodes, TOAST descriptor and TOAST relfilenodes.
 Capture all three before registration without modifying the shared SPEC."
   (let* ((table (getf spec :table))
          (toast (pg-class-toast table))
-         (toast-nodes (when toast
-                        (list (pg-toast-relfilenode toast)
-                              (pg-toast-index-relfilenode toast))))
+         (toast-nodes (toast-storage-nodes toast))
          (index (select-reader-index spec)))
     (values (cons (pg-class-relfilenode table)
                   (append toast-nodes (when index (list (pg-index-relfilenode index)))))
@@ -120,7 +122,7 @@ reader registration."
                 nodes)))
           relations))
 
-(defun select-toast-storage-current-p (table captured-toast nodes)
+(defun toast-storage-current-p (table captured-toast nodes)
   "Compare the captured TOAST identity and both files without building a fresh list."
   (let ((toast (pg-class-toast table)))
     (and (eq toast captured-toast)
@@ -137,7 +139,7 @@ for a stale index so only a private description is downgraded to a sequential sc
   (let* ((table (getf spec :table))
          (index (select-reader-index spec)))
     (ensure-current-table table)
-    (unless (select-toast-storage-current-p table captured-toast toast-nodes)
+    (unless (toast-storage-current-p table captured-toast toast-nodes)
       (ereport "0A000" "TOAST storage changed during query planning"))
     (unless (eq (getf spec :columns) (pg-class-columns table))
       (ereport "0A000" "table definition changed during query planning"))

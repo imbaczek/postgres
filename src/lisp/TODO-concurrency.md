@@ -116,7 +116,7 @@ bytes exclude address gaps.
   and close, reopen, reset and synchronization races.
 - [x] Validate private heap edits against a page generation. Include storage
   identity, a concurrent extension under its existing owner and cancellation.
-- [ ] Convert ordinary INSERT, UPDATE and DELETE. Give unlocked appends a
+- [x] Convert ordinary INSERT, UPDATE and DELETE. Give unlocked appends a
   separate extension owner. Audit uniqueness, conflict waits, TOAST,
   visibility, contributors, checkpoint and replay.
 - [ ] Measure long B-tree reads against writers. Retain the lease unless
@@ -468,3 +468,197 @@ page cases and eight transaction-status cases.
 The full comparisons, lock histories, failed probes, server logs
 and verification timings are in
 `../pg-ha-artifacts/pg-lisp-p16-pages.kPjyuEc8/`.
+
+## 4. Ordinary heap writes by page
+
+[Current order and handoffs](LOCKING.md#ordinary-heap-writers-after-stage-4)
+cover ordinary INSERT, UPDATE, DELETE and savepoint undo. Catalog
+publication, private rewrites, historic logical selection and terminal
+WAL publication retain their existing serialization. An append reserves
+logical EOF. A new index becoming ready between capture and admission
+forces another unique check using the complete set of arbiters.
+
+The [ownership comparison](t/concurrency-ownership.py) has 34 cases.
+Lisp barriers stop a private editor or an actual mutex owner. Separate
+indexed and TOAST writers can finish while the owner is paused. Two
+deletes on different blocks of one unindexed table do the same.
+A contender on the same empty heap waits for extension. Vacuum blocks
+a same-page writer while an independent delete clears a different
+visibility bit. Commit and rollback exercise the transition from
+waiting on a page to waiting on an XID. A cancelled edit followed by
+a committed UPDATE and rollback to savepoint detects a stale undo
+entry. These checks compare SQL outcomes with C. They do not require
+C to use the same internal locks.
+
+The [crash cases](t/pending-pages.py) mix committed and unfinished changes,
+a rolled-back subtransaction and out-of-line data. Stop before terminal
+append, after WAL flush or during home application. Check the heap,
+primary index, TOAST, visibility, checksums and transaction status after
+restart. The queued images still describe every contributor.
+
+### Paired results
+
+The parent is `31599753ac3`. Both versions use identical scripts and
+a pinned runtime. The measured candidate precedes a one-line docstring
+and a test-only fix. Each row gives medians of three fresh pairs. The report
+includes each sample and both versions. All 12 maintenance pairs per
+version overlapped both vacuum and checkpoint on both engines.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| separate | 8 | 2223.6 | 2352.2 | 7.89× | 184 | 847 | 42.34/58.80/65.76 | 102.8 | 82.4 |
+| shared | 8 | 2084.3 | 2189.3 | 8.09× | 195 | 872 | 39.99/56.28/64.10 | 116.2 | 53.0 |
+| heap | 8 | 5849.1 | 4345.8 | 4.89× | 181 | 954 | 43.89/54.51/62.27 | 125.4 | 40.7 |
+| read | 8 | 94.4 | 91.9 | 0.92× | 1878 | 1895 | 4.22/5.55/5.99 | 3.8 | 0.0 |
+| maintenance | 8 | 1980.4 | 2094.3 | 7.59× | 192 | 899 | 39.49/63.06/77.58 | 116.0 | 53.1 |
+| delete | 8 | 900.2 | 852.2 | 4.61× | 227 | 3145 | 31.55/51.18/65.44 | 31.4 | 11.1 |
+| neighbors | 8 | 962.3 | 875.1 | 4.75× | 224 | 3002 | 32.86/55.71/67.97 | 32.5 | 10.4 |
+
+| Case | Clients | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|---:|
+| int4 separate | 8 | 153.07/154.70/1.57 | 108.34/145.79/38.03 | 0.04× | 2.13 |
+| int4 shared | 8 | 153.01/157.30/4.29 | 108.24/144.41/37.29 | 0.12× | 3.16 |
+| int4 heap | 8 | 153.18/154.65/1.47 | 107.89/141.04/33.21 | 0.04× | 7.86 |
+| int4 read | 8 | 153.19/154.68/1.48 | 107.59/129.01/21.87 | 0.07× | 0.00 |
+| int4 maintenance | 8 | 153.21/157.66/4.41 | 120.91/162.52/41.61 | 0.11× | 3.12 |
+| int4 delete | 8 | 153.21/154.41/1.14 | 108.12/139.77/32.19 | 0.04× | 0.00 |
+| int4 neighbors | 8 | 153.15/154.31/1.12 | 108.18/142.38/34.25 | 0.03× | 0.00 |
+
+The unindexed integer predicate now uses the checked prefix filter
+on scalar UPDATE and DELETE. Nonmatching rows avoid full deformation
+while candidate rows still receive the complete SQL test. Across one
+to eight clients, this mixed workload used 54–74% of the parent's
+CPU and 13–14% of its allocation. It met the CPU goal at one and
+two clients. At eight clients the two indexed mixes each gained 6%
+in throughput while using 5–6% more CPU. Disjoint and neighboring
+DELETEs used 5% and 9% less CPU respectively. All eight-client write
+mixes missed the CPU goal. All the above RSS deltas met it.
+
+### Holdouts
+
+A second run with 128 transactions per client confirmed the single-
+and two-client heap improvement at 2.57× and 2.94× C CPU. At four
+or eight clients every tested payload used less CPU (62–76% of
+the parent) and allocated less (3–14%). For ASCII the median fell
+from 3,923 to 130 KiB per transaction. All seven still missed the
+CPU goal. These scans filter an integer column independently of
+the payload's representation.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| heap | 8 | 5870.9 | 4209.2 | 4.74× | 187 | 989 | 41.84/53.70/58.42 | 125.9 | 38.9 |
+| int8 heap | 8 | 5814.7 | 4413.0 | 4.91× | 183 | 929 | 43.61/54.11/62.71 | 126.4 | 40.0 |
+| uuid heap | 8 | 6400.1 | 4362.6 | 4.74× | 189 | 995 | 42.03/53.02/60.72 | 128.9 | 38.6 |
+| ascii127 heap | 8 | 10643.2 | 6894.5 | 6.52× | 170 | 987 | 46.58/57.42/66.05 | 130.4 | 38.5 |
+| int2 heap | 4 | 4930.7 | 3560.7 | 4.13× | 188 | 1474 | 20.84/24.89/31.47 | 119.8 | 32.3 |
+| date heap | 4 | 4591.5 | 2926.5 | 3.45× | 190 | 1676 | 20.54/25.84/28.99 | 117.3 | 31.8 |
+| float8 heap | 4 | 4689.6 | 2929.5 | 3.35× | 190 | 1754 | 20.48/26.55/29.71 | 120.5 | 33.5 |
+
+With 512 reads per client the one-client point lookup cost 59.4 µs
+of CPU against 54.9 µs in the parent and throughput fell 12%. The
+two- and eight-client cases stayed within 2% of the parent on CPU
+and throughput. All three used at most 1.34× C CPU.
+
+A larger one-client control used 4,096 lookups on 65,536 rows to
+fit the driver's disjoint slots. Int4 still used 6% more CPU with
+3% lower throughput. ASCII used 7% more CPU with 2% more throughput.
+Int8 was within 1% on both. All three passed both targets with no
+measured GC. The largest growth ratio was 1.04× C for ASCII, with
+152.27/176.95/24.82 MiB on Lisp and 15.07/39.01/23.93 MiB on C.
+
+With 60 full scans per client at eight clients the CPU ratios were
+1.86× C for int4, 1.90× for int8 and 2.15× for ASCII. Median ready,
+peak and growth RSS values for those runs follow. All three allocated
+about 86 KiB per scan.
+
+| Case | Clients | Lisp ready/peak/growth MiB | C ready/peak/growth MiB | Growth / C | GC ms |
+|---|---:|---:|---:|---:|---:|
+| ascii127 scan | 8 | 153.18/203.71/50.53 | 108.34/217.43/109.29 | 0.46× | 3.17 |
+| int4 scan | 8 | 153.13/221.07/68.01 | 107.99/214.00/106.19 | 0.64× | 1.66 |
+| int8 scan | 8 | 153.19/220.69/67.50 | 107.40/214.73/107.11 | 0.63× | 1.86 |
+
+### Longer write comparisons
+
+At four clients with 128 transactions each, date CPU moved from
+a 19% increase in the short run to a 4% increase. The int4 and
+float8 cells were within 2% of the parent. At two clients with
+96 transactions each, the maintenance mix moved from 17% higher
+CPU to 9% lower. All six longer maintenance pairs per revision
+overlapped both competing operations on both engines.
+
+Eight clients doing 96 transactions each confirmed a CPU cost to
+narrower locking. Separate indexed writers took 12% more CPU,
+shared writers 9% more and shared writers with maintenance 5% more.
+Throughput improved by 4%, 1% and 2% respectively. The CPU gap with
+C remains substantial. Allocation changed by at most 3%. The 3×
+RSS growth goal held, with a maximum median of 0.21× C.
+
+| Workload | Clients | Parent CPU µs | CPU µs | CPU / C | TPS | C TPS | p50/p95/p99 ms | KiB allocated | WAL KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| maintenance | 8 | 1953.0 | 2049.8 | 8.05× | 202 | 881 | 38.64/56.40/68.13 | 114.0 | 57.6 |
+| shared | 8 | 1958.9 | 2128.7 | 8.71× | 199 | 891 | 39.19/56.99/67.51 | 113.7 | 56.7 |
+| separate | 8 | 1827.9 | 2045.7 | 8.44× | 204 | 884 | 38.88/53.47/61.14 | 103.4 | 83.5 |
+
+### Where the writers waited
+
+These are separate instrumented runs. Times sum across threads and can
+overlap. The percentile columns are inclusive histogram bucket ceilings.
+
+With eight independent indexed writers, summed write mutex waits fell
+from 6,571.83 to 57.18 ms. Waits for the WAL mutex from page operations
+rose from 1,651.03 to 5,780.57 ms. Snapshot waits rose from 312.30
+to 975.18 ms. Synchronous publication held WAL for 1,126.84 ms in
+the parent and 1,132.51 ms in the candidate. A page or index owner
+can now spend much of its hold waiting for WAL. The separate table
+case had 0.20 ms of page wait and 0.06 ms of extension wait.
+Independent page ownership permits overlap but cannot make durable
+commits independent of the WAL stream.
+
+| Class | Acquisitions | Wait ms | Hold ms | Wait µs p50/95/99 | Hold µs p50/95/99 |
+|---|---:|---:|---:|---:|---:|
+| write | 9988 | 57.18 | 28.93 | 0/63/127 | 1/31/31 |
+| smgr | 47781 | 9.00 | 21.69 | 0/1/1 | 0/3/3 |
+| wal-page | 10942 | 5780.57 | 69.63 | 1/8191/16383 | 7/31/31 |
+| wal-publish | 262 | 277.25 | 1132.51 | 0/8191/16383 | 8191/8191/8191 |
+| wal-snapshot | 1536 | 975.18 | 4.58 | 1/8191/16383 | 3/7/31 |
+| btree-write | 1024 | 0.37 | 3901.50 | 0/1/1 | 4095/16383/32767 |
+| smgr-io | 8272 | 0.68 | 33.02 | 0/1/1 | 3/15/31 |
+| page-content | 2083 | 0.20 | 2335.09 | 0/1/1 | 63/8191/16383 |
+| heap-extension | 512 | 0.06 | 983.04 | 0/1/1 | 255/16383/16383 |
+
+With an index in common the bottleneck moved to the tree. Eight
+writers spent 4,373.71 ms waiting for index write leases, up from
+1,128.49 ms. With vacuum and checkpoint that wait was 4,284.11 ms.
+Without indexes, WAL page waits reached 7,731.69 ms. The longest
+holds include time blocked on a later lock. They cannot be added
+to obtain wall time.
+
+All four disjoint DELETE payloads had zero retries at eight clients.
+Page waits for int4 took 0.04 ms on disjoint ranges and 46.96 ms
+on neighboring ranges. The neighboring cases retried 42 times for
+int4, 53 for int8, 43 for UUID and 17 for ASCII. The same content
+guard still serializes the final check and installation.
+
+### Final checks
+
+The strict suite exposed a test that opened an outer WAL batch
+before entering a page edit. Both production callers already acquire
+the page first. The rollback test now follows that order and checks
+both staged values before discarding them. The initial failed run
+took 113.314 s. The corrected full unit run passed 2,725 heads and
+61,399 checks, including all 18 in that test. Loading production and
+unit tests took 32.618 and 42.529 s. Execution took 30.184 s.
+
+Eight lifecycle heads passed 394 checks. Their longest setup was the
+48.781 s test-system load. Late streaming cleanup took 19.807 s.
+The 23 pending-page cases, eight transaction-status failures, physical
+replay, logical spill and logical replication with C in both directions
+passed. The 34 concurrency cases agreed with C after excluding timings.
+
+All 25 acceptance commands passed. The first schedule and the
+corrected lane overlapped by 47.775 s. Elapsed time including
+correction was 479.373 s. Successful commands totaled 807.354 s
+and sampled concurrency peaked at 6 SBCL processes.
+The full comparisons, lock histories, failed runs, recovery logs
+and verification timings are in
+`../pg-ha-artifacts/pg-lisp-p16-dml.6zcvrmic/`.

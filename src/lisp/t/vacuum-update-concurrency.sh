@@ -258,4 +258,9 @@ if ! cmp -s "$TMP/indexed-results.out" "$TMP/sequential-results.out"; then
     fail "indexed results differed from sequential results after VACUUM"
 fi
 
+# Hold VACUUM's block-zero content lock. A same-page DELETE must queue
+# while a writer on the last block of the same heap commits.
+python3 "$BASE/t/concurrency-ownership.py" --port "$PORT" --control-port "$CONTROL_PORT" \
+    --kind vacuum > "$TMP/held-vacuum.out" 2>&1 || fail "held VACUUM page race"
+
 echo "vacuum-update-concurrency: PASS"

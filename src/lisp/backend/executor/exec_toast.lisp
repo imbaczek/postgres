@@ -137,20 +137,24 @@ row can carry a physical datum across a concurrent-update recheck."
 
 (defun delete-toast-pointers (table pointers xid cid)
   "Delete external values from versions already claimed by this transaction.
-Detach scan leases before acquiring the TOAST index lock and the write lock."
+Detach scan leases before acquiring the TOAST index lock."
   (when pointers
-    (let ((toast (pg-class-toast table)))
+    (let* ((toast (pg-class-toast table))
+           (nodes (toast-storage-nodes toast))
+           (index (second nodes)))
       (unless toast
         (ereport "XX001" "external value has no owning TOAST relation"))
       (detach-select-index-scans)
-      (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
-        (with-write-lock
+      (with-btree-relation-locks ((list index))
+        (with-catalog-read-lock
           (ensure-current-table table)
-          ;; The locked group changes heap chunks only.
-          (let ((workspace (when (cdr pointers)
-                             (make-btree-prefix-scan-workspace (pg-toast-index-relfilenode toast)))))
-            (dolist (pointer pointers)
-              (toast-delete-value-unlocked toast pointer xid cid workspace))))))))
+          (unless (toast-storage-current-p table toast nodes)
+            (ereport "40001" "TOAST relation changed during deletion")))
+        ;; The locked group changes heap chunks only.
+        (let ((workspace (when (cdr pointers)
+                           (make-btree-prefix-scan-workspace index))))
+          (dolist (pointer pointers)
+            (toast-delete-value-unlocked toast pointer xid cid workspace)))))))
 
 (defconstant +toast-delete-batch-chunks+ 64
   "Estimated chunk budget per TOAST lock acquisition during batched DELETE.")
