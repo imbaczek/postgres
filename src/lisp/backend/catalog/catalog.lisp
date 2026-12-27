@@ -134,6 +134,7 @@ so a retained plan never sees part of a change."
   view-definition
   partitioning      ; storage-free RANGE parent
   partition-maintenance-policy
+  (partition-autoanalyze-pending-p nil) ; survives a crash after automatic leaf creation
   (partition-has-children-hint nil) ; relhassubclass survives last DETACH until ANALYZE
   partition-bound   ; membership constraint of one ordinary heap
   autovacuum-options

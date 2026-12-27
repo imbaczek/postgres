@@ -673,10 +673,12 @@ gets the gate first. Each turn has a five-second statement deadline; errors
 back off per parent, and a policy or descriptor change resets the retry
 basis. Eligible parents rank by last attempt; idle plans pause until a
 structural change or a capped clock recheck, and fast clock cells cannot
-erase an error backoff. Promotion clears the former source's queue and replans from the
-committed catalog. Committed new leaves enter P15's coalesced forced ANALYZE
-marker on the heap maintenance counter, which retains the exact incarnation through admission and
-discards stale or detached leaves.
+erase an error backoff. Name/bound conflicts pause the affected parent;
+removing a conflicting name or changing the policy/descriptor releases the
+pause. Promotion clears the former source's queue and replans from the
+committed catalog. Automatic creation stores a P15 ANALYZE request on each
+new leaf in the same catalog commit. P15 discovers it after a cold start and
+clears it with the statistics publication. Detach clears a pending request.
 
 The RAM-disk integration schedule covers zero extension-worker capacity,
 transactional opt-in rollback, creation and retention, committed-leaf
@@ -687,7 +689,7 @@ inventory includes OID 16012.
 
 The RAM-disk paired C/Lisp workload measures two single-cell CREATE actions
 and two ANALYZE publications after the automatic policy is already enabled.
-Its completion probe reads scheduler/counter state, with SQL catalog checks
+  Its completion probe reads scheduler/durable-leaf state, with SQL catalog checks
 outside the CPU sample. The 8/64/128-leaf bigint, timestamp and
 timestamptz holdouts took 5.5–28.0× C CPU plain and 3.9–25.7× C CPU with
 indexed 127-byte ASCII payload. Ready-state peak RSS growth was
@@ -706,7 +708,46 @@ updates individual catalog tuples. The benchmark keeps the per-action
 transaction contract; grouped manual creation is measured separately in
 P18.2.
 
-### Remaining work
+### 5. Status and restart reconciliation
 
-Add status and restart reconciliation, including recovery of committed
-creation work when the process exits between DDL commit and P15 enqueue.
+`partition_maintenance_status(parent)` (native OID 16013) returns the
+committed policy revision, descriptor generation, key and stride, horizon,
+retention rule, exact next action and bounds, last success/error, retry count,
+next retry time, completed action count, pending P15 requests and queue state.
+The action follows the scheduler's create/retention alternation. Invalid
+plans remain readable with `next_action = 'plan'`, NULL bounds, the SQL error
+in `last_error` and `queue_status = 'invalid'`. A conflict reports its actual
+action and bounds, then remains paused until its basis changes. The scheduler
+carries the last attempted phase separately from the last completed action,
+so a retryable failure cannot starve the other due phase. A paused invalid
+plan is reconsidered when the clock crosses into a new policy grid cell.
+The scheduler
+counters and timestamps describe the current writable source incarnation;
+policy, hierarchy and P15 requests are durable. A cold start reconstructs
+eligibility from the catalog without replaying a volatile queue.
+`queue_status = 'analyze_blocked'` identifies a durable P15 request held by
+global or leaf autovacuum settings.
+
+The RAM-disk restart test pauses after the DDL commit and before job
+acknowledgment, kills the server, and verifies one attached leaf and one
+P15 ANALYZE after restart. A second crash schedule interrupts retention
+after one detach; restart removes the other expired leaf and preserves the
+current leaf and all row witnesses. The status tests cover a name collision,
+pause release when its occupant drops, invalid bigint planning, temporal
+`MINVALUE` retention and both runnable and blocked pending P15 requests at
+the commit boundary. Rove checks phase alternation after a failed attempt and
+invalid-plan recovery at a new clock cell.
+Run `t/partition-automation-restart.py` with `TMPDIR` on a RAM disk.
+
+The post-reconciliation performance pass repeated paired C/Lisp work on
+bigint, timestamp and timestamptz parents with 8 and 128 starting leaves,
+plain and with indexed 127-byte ASCII payload. Across those 12 one-sample
+holdouts, Lisp CPU was 9.5–22.8× C plain and 8.9–23.3× C indexed.
+Ready-state peak RSS growth was 48–1924 KiB plain and 44–9300 KiB
+indexed, against C's 12–732 KiB and 16–648 KiB respectively. Lisp
+allocated 57.1–80.1 MiB plain and 57.3–88.4 MiB indexed. The 3× CPU
+target remains unmet; structural commits and subsequent P15 publications
+each serialize the full catalog image. The benchmark includes the whole
+Lisp server but only C's connection backend, so the ratios are scoped to
+this workload rather than an engine-wide claim. The idle scheduler still
+used about 2–3 ms CPU and 0.13–0.16 MiB allocation per 1.1-second sample.

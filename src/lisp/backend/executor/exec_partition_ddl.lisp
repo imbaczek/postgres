@@ -260,7 +260,8 @@ An independent table keeps every constraint, B-tree and stored row."
     (unless (and bound (eql (partition-bound-parent-oid bound) (pg-class-oid parent)))
       (ereport "42P01" "relation ~s is not a partition of relation ~s"
                (pg-class-name child) (pg-class-name parent))))
-  (stage-partition-membership transaction parent child nil)
+  (setf (pg-class-partition-autoanalyze-pending-p
+         (stage-partition-membership transaction parent child nil)) nil)
   (dolist (index (table-indexes child))
     (when (pg-index-parent-index-oid index)
       (stage-partition-index-link transaction index nil))))

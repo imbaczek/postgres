@@ -7157,8 +7157,37 @@ def verify_native_routine_catalog_inventory(peers):
         seen_native_plans = set()
         seen_native_actions = set()
         seen_retention = set()
+        seen_status = False
         for oid, *values in rows:
             expected = reference.get(oid)
+            if oid == "16013":
+                seen_status = True
+                outputs = (
+                    ("parent_oid", "26"), ("policy_revision", "20"),
+                    ("descriptor_generation", "20"), ("key_type", "25"),
+                    ("origin", "25"), ("stride_kind", "25"), ("stride", "25"),
+                    ("horizon", "23"), ("retention_count", "23"),
+                    ("retention_action", "25"), ("automatic", "16"),
+                    ("enabled", "16"), ("next_action", "25"),
+                    ("next_lower", "25"), ("next_upper", "25"),
+                    ("last_success_at", "1184"), ("last_error", "25"),
+                    ("retry_count", "23"), ("next_retry_at", "1184"),
+                    ("work_performed", "20"), ("pending_analyze", "23"),
+                    ("queue_status", "25"),
+                )
+                for field, wanted in (
+                    ("proname", "partition_maintenance_status"),
+                    ("proargtypes", "2205"), ("prorettype", "2249"),
+                    ("prolang", "12"), ("proretset", "t"),
+                    ("provolatile", "v"), ("proisstrict", "t"),
+                    ("pronargs", "1"), ("prorows", "1"),
+                    ("proallargtypes", "{2205," + ",".join(kind for _, kind in outputs) + "}"),
+                    ("proargmodes", "{" + ",".join(("i",) + ("o",) * len(outputs)) + "}"),
+                    ("proargnames", "{parent," + ",".join(name for name, _ in outputs) + "}"),
+                    ("prosrc", "partition_maintenance_status"),
+                ):
+                    assert values[fields.index(field)] == wanted, (oid, field, values)
+                continue
             if oid in native_retention_runs:
                 seen_retention.add(oid)
                 inputs = native_retention_runs[oid]
@@ -7220,6 +7249,7 @@ def verify_native_routine_catalog_inventory(peers):
         assert seen_native_plans == native_partition_plans.keys(), seen_native_plans
         assert seen_native_actions == native_maintenance_actions.keys(), seen_native_actions
         assert seen_retention == native_retention_runs.keys(), seen_retention
+        assert seen_status, "native partition status OID 16013 is missing"
 
 
 def verify_routine_parallel_metadata(peers):

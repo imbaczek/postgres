@@ -632,22 +632,79 @@
       (rove:ok (= (partition-auto-policy-clock policy 0) 946684800))
       (rove:ok (= (partition-auto-policy-clock policy -946684800000001) -1))))
 
-(rove:deftest forced-partition-analyze-honors-leaf-options-and-incarnation
+(rove:deftest partition-automation-retries-other-due-phase
+    (let* ((database (partition-test-database))
+           (parent (gethash "p" (database-tables database)))
+           (child (gethash "c" (database-tables database)))
+           (bound (make-partition-bound :parent-oid 10 :attnum 1 :oid 11
+                                        :name "c" :lower 0 :upper 10))
+           (policy (make-partition-maintenance-policy
+                    :parent-oid 10 :key-type :int8 :origin 0
+                    :stride-kind :fixed :stride 10 :horizon 0
+                    :retention-count 0 :retention-action :detach))
+           (key (partition-auto-key database parent))
+           (entry (make-partition-auto-entry))
+           (*partition-auto-source-id* :test)
+           (*partition-auto-entries* (make-hash-table :test #'equal)))
+      (setf (pg-class-partitioning parent)
+            (build-range-descriptor 10 1 :int8 4 (list bound))
+            (pg-class-partition-bound child) bound
+            (gethash key *partition-auto-entries*) entry)
+      (rove:ok (eq :create
+                   (partition-auto-phase database parent policy 15 nil)))
+      (partition-auto-record :test key :create 1)
+      (partition-auto-record :test key :retention 0
+                             (make-condition 'simple-error :format-control "retry"))
+      (rove:ok (eq :create (partition-auto-entry-last-phase entry)))
+      (rove:ok (eq :retention
+                   (partition-auto-entry-last-attempted-phase entry)))
+      (rove:ok (eq :create
+                   (partition-auto-phase
+                    database parent policy 15
+                    (partition-auto-entry-last-attempted-phase entry))))))
+
+(rove:deftest partition-automation-invalid-cell-recovers-at-origin
+    (let* ((policy (make-partition-maintenance-policy
+                    :parent-oid 42 :key-type :timestamp :origin 0
+                    :stride-kind :fixed :stride 259200000000000000 :horizon 0))
+           (descriptor (build-range-descriptor 42 1 :timestamp 1 nil))
+           (entry (make-partition-auto-entry))
+           (now (get-internal-real-time)))
+      (partition-auto-refresh-entry entry policy descriptor :test -1 now)
+      (setf (partition-auto-entry-pause-reason entry) "plan"
+            (partition-auto-entry-blocked-action entry) '("plan" nil nil)
+            (partition-auto-entry-failures entry) 1
+            (partition-auto-entry-last-error entry) "bound out of range")
+      (partition-auto-refresh-entry entry policy descriptor :test -1 now)
+      (rove:ok (equal "plan" (partition-auto-entry-pause-reason entry)))
+      (partition-auto-refresh-entry entry policy descriptor :test 0 now)
+      (rove:ok (null (partition-auto-entry-pause-reason entry)))
+      (rove:ok (zerop (partition-auto-entry-failures entry)))
+      (rove:ok (zerop (partition-auto-entry-next-at entry)))))
+
+(rove:deftest durable-partition-analyze-honors-membership-and-options
     (let* ((database (partition-test-database))
            (child (gethash "c" (database-tables database)))
-           (*maintenance-counters* (make-hash-table :test #'eql))
-           (entry (ensure-maintenance-counters-under-lock
-                   (pg-class-relfilenode child))))
-      (setf (maintenance-counters-force-analyze-target entry)
-            (list (database-oid database) (pg-class-oid child)
-                  (pg-class-relfilenode child)
-                  (pg-class-heap-generation child)))
-      (rove:ok (forced-autoanalyze-target-p
-                database child (pg-class-relfilenode child)))
+           (bound (pg-class-partition-bound child)))
+      (setf (pg-class-partition-autoanalyze-pending-p child) t)
+      (rove:ok (forced-autoanalyze-target-p child))
       (setf (pg-class-autovacuum-options child) '(:autovacuum_enabled nil))
-      (rove:ok (null (forced-autoanalyze-target-p
-                      database child (pg-class-relfilenode child))))
-      (setf (pg-class-autovacuum-options child) nil)
-      (incf (pg-class-heap-generation child))
-      (rove:ok (null (forced-autoanalyze-target-p
-                      database child (pg-class-relfilenode child))))))
+      (rove:ok (null (forced-autoanalyze-target-p child)))
+      (setf (pg-class-autovacuum-options child) nil
+            (pg-class-partition-bound child) nil)
+      (rove:ok (null (forced-autoanalyze-target-p child)))
+      (setf (pg-class-partition-bound child) bound)
+      (rove:ok (forced-autoanalyze-target-p child))))
+
+(rove:deftest partition-analyze-marker-survives-catalog-rebase
+    (let* ((live (make-pg-class :relfilenode 123
+                                :partition-autoanalyze-pending-p t))
+           (staged (copy-pg-class live))
+           (promoted (copy-pg-class staged))
+           (entry (make-catalog-transaction-entry :base live)))
+      (setf (pg-class-partition-autoanalyze-pending-p live) nil)
+      (refresh-promoted-row-array-edit entry staged promoted)
+      (rove:ok (null (pg-class-partition-autoanalyze-pending-p promoted)))
+      (setf (pg-class-partition-autoanalyze-pending-p live) t)
+      (catalog-install-live-table-update live promoted)
+      (rove:ok (null (pg-class-partition-autoanalyze-pending-p live)))))

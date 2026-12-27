@@ -10,6 +10,7 @@ The catalog save precedes the activity reset, so a failed save leaves the change
     (ensure-current-table table)
     (save-maintenance-fields-under-lock table
       (pg-class-statistics statistics)
+      (pg-class-partition-autoanalyze-pending-p nil)
       (pg-class-vacuum-page-estimate
        (when (plusp pages)
          (list (pg-class-relfilenode table) (/ (- pages frozen) pages)
@@ -130,45 +131,11 @@ descriptor after those readers and maintenance gates are released."
                    (restore-savepoint-relation-access *backend* checkpoint)))))
         finally (ereport "40001" "partition membership changed repeatedly during ANALYZE")))
 
-(defun forced-autoanalyze-target-p (database table node)
-  "Check an attached request on the current heap incarnation under the counters lock."
-  (let* ((entry (gethash node *maintenance-counters*))
-         (request (and entry (maintenance-counters-force-analyze-target entry))))
-    (and request
-         (eql (first request) (database-oid database))
-         (eql (second request) (pg-class-oid table))
-         (eql (third request) node)
-         (eql (fourth request) (pg-class-heap-generation table))
-         (pg-class-partition-bound table)
-         (getf (pg-class-autovacuum-options table) :autovacuum_enabled t))))
-
-(defun request-forced-autoanalyze (child-oid)
-  "Queue an attached, committed new leaf after its creating transaction ends.
-  The request is keyed by its current heap incarnation and wakes P14's source."
-  (when (autovacuum-enabled-p)
-    (with-catalog-read-lock
-      (let* ((database (current-database))
-             (table (find-table-by-oid child-oid))
-             (node (and table (pg-class-relfilenode table))))
-        (when (and node (pg-class-partition-bound table)
-                   (getf (pg-class-autovacuum-options table) :autovacuum_enabled t))
-          (sb-thread:with-mutex (*maintenance-counters-lock*)
-            (let ((entry (ensure-maintenance-counters-under-lock node)))
-              (setf (maintenance-counters-force-analyze-target entry)
-                    (list (database-oid database) child-oid node
-                          (pg-class-heap-generation table))))))))
-    (sb-thread:with-mutex (*maintenance-scheduler-lock*)
-      (when *maintenance-scheduler*
-        (sb-thread:signal-semaphore
-         (maintenance-scheduler-wake *maintenance-scheduler*)))))
-  (values))
-
-(defun complete-forced-autoanalyze (database table node)
-  (sb-thread:with-mutex (*maintenance-counters-lock*)
-    (when (forced-autoanalyze-target-p database table node)
-      (setf (maintenance-counters-force-analyze-target
-             (gethash node *maintenance-counters*)) nil)))
-  (values))
+(defun forced-autoanalyze-target-p (table)
+  "Check a committed leaf's durable post-creation request under the catalog lock."
+  (and (pg-class-partition-autoanalyze-pending-p table)
+       (pg-class-partition-bound table)
+       (getf (pg-class-autovacuum-options table) :autovacuum_enabled t)))
 
 (defun autoanalyze-target-ready-p (database table node generation prior-rows definition-revision)
   "Recheck the captured heap, definition revision and activity after conditional admission."
@@ -178,7 +145,7 @@ descriptor after those readers and maintenance gates are released."
          (sb-thread:with-mutex (*maintenance-counters-lock*)
            (let ((entry (gethash node *maintenance-counters*)))
              (and entry (or (autoanalyze-score table entry prior-rows)
-                            (forced-autoanalyze-target-p database table node))))))))
+                            (forced-autoanalyze-target-p table))))))))
 
 (defun begin-maintenance-statement-snapshot (registration)
   "Pin a maintenance scan before gate acquisition. Index validation need
@@ -201,8 +168,6 @@ not wait for this snapshot because the scan reads the heap directly."
              (analyze-locked-relation table node t)
              (setf completed t)))
          :automatic-stop-p stop-p)))
-    (when completed
-      (complete-forced-autoanalyze database table node))
     (if completed :completed :stale)))
 
 (defun next-autoanalyze-job ()
@@ -216,17 +181,15 @@ then its highest score. Delay retries even when admission or sampling fails."
           (loop for db being the hash-values of (catalog-databases *catalog*)
                 do (loop for relation being the hash-values of (database-tables db)
                          for node = (pg-class-relfilenode relation)
-                         for entry = (and node (gethash node *maintenance-counters*))
+                         for entry = (and node
+                                          (or (gethash node *maintenance-counters*)
+                                              (and (forced-autoanalyze-target-p relation)
+                                                   (ensure-maintenance-counters-under-lock node))))
                          for retry = (and entry (maintenance-counters-analyze-retry-at entry))
                          for score = (and retry (<= retry earliest)
                                           (or (autoanalyze-score relation entry)
-                                              (and (forced-autoanalyze-target-p
-                                                    db relation node)
+                                              (and (forced-autoanalyze-target-p relation)
                                                    1.0d0)))
-                         do (when (and entry
-                                       (maintenance-counters-force-analyze-target entry)
-                                       (not (forced-autoanalyze-target-p db relation node)))
-                              (setf (maintenance-counters-force-analyze-target entry) nil))
                          when (and score (or (< retry earliest) (> score best)))
                            do (setf database db table relation candidate entry
                                     earliest retry best score)))

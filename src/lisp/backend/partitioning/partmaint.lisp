@@ -130,10 +130,11 @@
                                 (occupant occupant)
                                 (t +null+))))))
 
-(defun partition-maintenance-name-occupant (name database)
+(defun partition-maintenance-name-occupant (name database &optional committed-p)
   "Use the same occupancy rule as staged partition DDL, including a committed
   sequence whose DROP has not committed. Return its OID for the preview."
-  (let* ((transaction (and *backend* (backend-catalog-transaction *backend*)))
+  (let* ((transaction (and (not committed-p) *backend*
+                           (backend-catalog-transaction *backend*)))
          (relation (if transaction
                        (staged-relation-name-in-use-p transaction name)
                        (relation-name-in-use-p database name))))
@@ -144,7 +145,7 @@
       (pg-sequence (pg-sequence-oid relation)))))
 
 (defun partition-maintenance-captured-plan (parent origin stride horizon as-of
-                                            &optional (database (current-database)))
+                                            &optional (database (current-database)) committed-p)
   "Classify a grid using the parent descriptor and namespace from one catalog snapshot."
   (let* ((descriptor (pg-class-partitioning parent))
          (typmod (pg-column-typmod
@@ -154,7 +155,7 @@
          (occupants (make-hash-table :test #'equal)))
     (dolist (target targets)
       (setf (gethash (aref target 2) occupants)
-            (partition-maintenance-name-occupant (aref target 2) database)))
+            (partition-maintenance-name-occupant (aref target 2) database committed-p)))
     (partition-maintenance-diff descriptor targets occupants)))
 
 (defun make-partition-maintenance-plan-iterator (parent-oid origin stride horizon as-of expected-type)
@@ -291,18 +292,18 @@
   (configure-partition-maintenance parent-oid origin stride horizon :timestamptz))
 
 (defun partition-maintenance-policy-plan (parent policy as-of
-                                          &optional (database (current-database)))
+                                          &optional (database (current-database)) committed-p)
   "Classify a durable policy using the shared preview planner."
   (partition-maintenance-captured-plan
    parent (partition-maintenance-policy-origin policy)
    (partition-maintenance-policy-interval policy)
-   (partition-maintenance-policy-horizon policy) as-of database))
+   (partition-maintenance-policy-horizon policy) as-of database committed-p))
 
 (defun run-partition-maintenance (parent-oid as-of max-actions expected-type
                                   &optional expected-auto-revision)
   "Stage at most MAX-ACTIONS missing leaves inside the caller's transaction.
-The parent gate covers planning and all actions. The DDL stager rechecks each
-name and bound; any failure leaves rollback ownership with the caller."
+The parent gate replans descriptor drift after admission, then covers each action.
+The DDL stager rechecks names and bounds; a failure leaves rollback with the caller."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid as-of max-actions))
     (return-from run-partition-maintenance +null+))
@@ -332,10 +333,10 @@ name and bound; any failure leaves rollback ownership with the caller."
             (values (partition-maintenance-policy-plan parent policy as-of)
                     (partition-maintenance-policy-revision policy)
                     (partition-descriptor-generation (pg-class-partitioning parent)))))
-      (let ((created 0) (created-oids nil))
-        (dolist (row plan (values created (nreverse created-oids)))
+      (let ((created 0))
+        (dolist (row plan created)
           (when (= created max-actions)
-            (return (values created (nreverse created-oids))))
+            (return created))
           (let ((action (aref row 3)))
             (cond
               ((string= action "present"))
@@ -351,10 +352,11 @@ name and bound; any failure leaves rollback ownership with the caller."
                             (= revision (partition-maintenance-policy-revision
                                          (pg-class-partition-maintenance-policy parent))))
                  (ereport "40001" "partition maintenance parent changed during execution"))
-               (push (pg-class-oid
-                      (stage-create-partition transaction parent (aref row 2)
-                                              (list (aref row 0) (aref row 1)) :cooked-p t))
-                     created-oids)
+               (let ((child (stage-create-partition
+                             transaction parent (aref row 2)
+                             (list (aref row 0) (aref row 1)) :cooked-p t)))
+                 (when expected-auto-revision
+                   (setf (pg-class-partition-autoanalyze-pending-p child) t)))
                (incf generation)
                (incf created)))))))))
 
@@ -547,7 +549,8 @@ name and bound; any failure leaves rollback ownership with the caller."
 
 (defun run-partition-retention (parent-oid as-of max-actions expected-type
                                 &optional expected-auto-revision)
-  "Stage a bounded retention batch. Return SQL rows and the staged count;
+  "Stage a bounded retention batch. Replan changed bounds after lock admission.
+Return SQL rows and the staged count;
   the scheduler uses the count without consuming the SQL record iterator."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid as-of max-actions))

@@ -351,6 +351,8 @@ Typed leaves use the same encoding as catalog persistence."
    :partition-maintenance-policy :omit-default t
                                  :encode (lambda (policy) (and policy (partition-maintenance-policy-to-sexp policy)))
                                  :decode (lambda (saved) (and saved (partition-maintenance-policy-from-sexp saved))))
+  (:partition-autoanalyze-pending-p pg-class-partition-autoanalyze-pending-p
+   :partition-autoanalyze-pending-p :omit-default t)
   (:partition-has-children-hint pg-class-partition-has-children-hint
    :partition-has-children-hint :omit-default t)
   (:partition-bound pg-class-partition-bound :partition-bound :omit-default t

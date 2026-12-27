@@ -1025,7 +1025,7 @@ definition revision for revalidation by both automatic phases."
                              (and enabled (ordinary-vacuum-score table entry toast-p))))
                  (analyze (and enabled (not toast-p)
                                (or (autoanalyze-score table entry)
-                                   (forced-autoanalyze-target-p database table node)))))
+                                   (forced-autoanalyze-target-p table)))))
             ;; The ANALYZE turn cannot bypass a paired vacuum's retry delay
             ;; or disqualify that vacuum by updating the density first.
             (when (and vacuum (eq selection :autoanalyze) retry-after (> (gethash key retry-after 0) now))

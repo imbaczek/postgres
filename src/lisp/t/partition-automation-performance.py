@@ -109,16 +109,20 @@ def main():
                         resume.touch()
                         def complete():
                             state = l_server.control(
-                                "(and (sb-thread:with-mutex (pg::*partition-auto-lock*) "
-                                "(loop for key being the hash-keys of "
-                                "pg::*partition-auto-entries* using (hash-value entry) "
-                                f"thereis (and (eql (second key) {parent_oid}) "
-                                "(>= (pg::partition-auto-entry-work entry) 2) "
-                                "(null (pg::partition-auto-entry-pending-analyze entry))))) "
-                                "(sb-thread:with-mutex (pg::*maintenance-counters-lock*) "
-                                "(loop for entry being the hash-values of "
-                                "pg::*maintenance-counters* never "
-                                "(pg::maintenance-counters-force-analyze-target entry))))"
+                                  "(pg::with-catalog-read-lock "
+                                  "(let* ((db (gethash \"postgres\" "
+                                  "(pg::catalog-databases pg::*catalog*))) "
+                                  "(parent (loop for table being the hash-values of "
+                                  "(pg::database-tables db) "
+                                  f"when (eql (pg::pg-class-oid table) {parent_oid}) "
+                                  "return table))) "
+                                  "(and parent "
+                                  "(zerop (pg::partition-auto-pending-analyze-count db parent)) "
+                                  "(sb-thread:with-mutex (pg::*partition-auto-lock*) "
+                                  "(loop for key being the hash-keys of "
+                                  "pg::*partition-auto-entries* using (hash-value entry) "
+                                  f"thereis (and (eql (second key) {parent_oid}) "
+                                  "(>= (pg::partition-auto-entry-work entry) 2)))))))"
                             )
                             return "T" in state.splitlines()
                         wait_for(complete)
