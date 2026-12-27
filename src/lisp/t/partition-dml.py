@@ -579,8 +579,24 @@ def verify_batches(db):
     keys = list(range(4097, 12288, 2))
     random.Random(170303).shuffle(keys)
     db("INSERT INTO scatter VALUES" + ",".join(f"({i},{j})" for i, j in enumerate(keys)))
-    db("UPDATE scatter SET k=j WHERE k<4096")
-    assert db("SELECT count(*),sum(k) FROM scatter1") == [["8192", str(sum(range(4096, 12288)))]]
+    # Discard one full move, then repeat against the same B-tree with dirty
+    # pages on disk. A probe must release its borrowed leaf before reuse.
+    move = "UPDATE scatter SET k=j WHERE k<4096"
+    full = [["8192", str(sum(range(4096, 12288)))]]
+    db("BEGIN")
+    db(move)
+    assert db("SELECT count(*),sum(k) FROM scatter1") == full
+    db("ROLLBACK")
+    assert db("SELECT count(*) FROM scatter0") == [["4096"]]
+    control = db.server.control
+    budget = next(int(line) for line in control("*wal-dirty-resident-limit-pages*").splitlines()
+                  if line.isdigit())
+    try:
+        assert "0" in control("(setf *wal-dirty-resident-limit-pages* 0)").splitlines()
+        db(move)
+    finally:
+        control(f"(setf *wal-dirty-resident-limit-pages* {budget})")
+    assert db("SELECT count(*),sum(k) FROM scatter1") == full
     # Probe every index entry. A missing entry lets the duplicate through.
     assert db("INSERT INTO scatter SELECT i,i FROM generate_series(4096,12287) s(i) "
               "ON CONFLICT(k) DO NOTHING RETURNING k") == []

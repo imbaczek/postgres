@@ -2664,7 +2664,10 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
          count)))))
 
 (defun exec-update-subqueries (stream ast &optional crosscheck)
-  (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck))))
+  ;; A move can probe many destination leaves. Reuse the INSERT workspace
+  ;; across the statement. Equality callbacks isolate any nested probes.
+  (let ((*btree-equality-probe-pages* (cons nil nil)))
+    (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck)))))
 
 (defun exec-merge-body (stream ast)
   (let* ((*datum-origin-capture* t)
