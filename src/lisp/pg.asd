@@ -149,7 +149,8 @@
      (:module "partitioning"
       :serial t
       :components ((:file "partbounds")
-                   (:file "partdesc")))
+                   (:file "partdesc")
+                   (:file "partprune")))
      (:file "utils/adt/array-storage")
      (:module "replication"
       :serial t
@@ -204,6 +205,7 @@
                    (:file "exec_toast")
                    (:file "exec_scan")
                    (:file "exec_result")
+                   (:file "exec_partition")
                    (:file "exec_plan")
                    (:file "exec_plan_cost")
                    (:file "exec_plan_select")

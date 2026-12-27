@@ -172,6 +172,7 @@
                             (statement-cte-reference-shape (getf relation :cte)
                                                            (getf relation :cte-worktable)))
                            (subquery (list :subquery (statement-select-shape subquery)))
+                           ((and table (getf relation :only)) (list :only (pg-class-oid table)))
                            (table (pg-class-oid table))
                            (t (throw 'unsupported-statement-fingerprint nil)))))
                  (getf prepared :source-relations))

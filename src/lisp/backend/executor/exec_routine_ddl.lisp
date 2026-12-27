@@ -587,17 +587,14 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
 
 (defun evaluate-scalar-routine-select (statement result-type)
   "Read the first result row and close the plan, including on an early return."
-  (let* ((plan (plan-select-query statement))
-         (targets (getf (query-plan-prepared plan) :targets))
-         (source-type (scalar-routine-source-type targets result-type)))
-    (call-with-admitted-select-plan
-     plan (lambda (relations)
-            (map-query-plan-rows
-             plan relations
-             (lambda (row)
-               (return-from evaluate-scalar-routine-select
-                 (sql-cast-value (copy-subquery-value (aref (car row) 0))
-                                 source-type result-type -1))))))
+  (with-admitted-routine-select (plan targets relations) (plan-select-query statement)
+    (let ((source-type (scalar-routine-source-type targets result-type)))
+      (map-query-plan-rows
+       plan relations
+       (lambda (row)
+         (return-from evaluate-scalar-routine-select
+           (sql-cast-value (copy-subquery-value (aref (car row) 0))
+                           source-type result-type -1)))))
     +null+))
 
 (defun scalar-routine-dml-executor (statement)
@@ -612,7 +609,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
   (declare (dynamic-extent function))
   (if (and *backend* (eq (pg-routine-volatility routine) :volatile))
       (call-with-fresh-routine-snapshot function)
-      (funcall function)))
+      (let ((*fresh-routine-statement-p* nil)) (funcall function))))
 
 (defun call-with-routine-dml-returning (executor statement &key receiver projector retained-rows live-receiver)
   "Deliver RETURNING rows through a sealed spool or a private procedural receiver.
@@ -736,6 +733,16 @@ Leave dynamic counts, invalid ranges and suppressed rows to the iterator."
           (and (integerp value)
                (if (eq key :offset) (zerop value) (<= 1 value +int8-max+)))))))
 
+(defmacro with-sql-routine-analysis ((routine input-collation) &body body)
+  "Analyze a SQL body with its declared parameters, independent of
+the caller's bound parameter values and procedural variables."
+  `(let* ((*plpgsql-execution-p* nil)
+          (*sql-routine-parse-context* ,routine)
+          (*sql-routine-input-collation* ,input-collation)
+          (*query-parameter-types* (coerce (pg-routine-argument-types *sql-routine-parse-context*) 'vector))
+          (*query-parameter-values* nil))
+     ,@body))
+
 (defun prepare-simple-sql-routine-expression (routine &optional input-collation execution-p)
   "Retain the typed expression of one source-free SELECT.
 Execution may ignore literal counts that keep the row. Portal inlining
@@ -749,21 +756,17 @@ still rejects LIMIT and OFFSET to preserve routine replacement behavior."
                      always (or (null value) (member key '(:type :targets))
                                 (and execution-p (scalar-select-keeps-row-p key value))))
                (simple-routine-expression-p (getf (first targets) :expr)))
-      (let* ((*plpgsql-execution-p* nil)
-             (*sql-routine-parse-context* routine)
-             (*sql-routine-input-collation* input-collation)
-             (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
-             (*query-parameter-values* nil)
-             ;; Index validation already holds the writer lock. The admitted
-             ;; SELECT has no sources or plan-dependent expression nodes.
-             (query (if (sb-thread:holding-mutex-p *write-lock*)
-                        (prepare-select-internal statement)
-                        (query-plan-prepared (plan-select-query statement))))
-             (prepared (getf query :targets))
-             (expression (getf (first prepared) :expr)))
-        (when (simple-routine-expression-p expression t)
-          (scalar-routine-source-type prepared (pg-routine-result-type routine))
-          (values expression (or (getf statement :offset) (getf statement :limit))))))))
+      (with-sql-routine-analysis (routine input-collation)
+        ;; Index validation already holds the writer lock. The admitted
+        ;; SELECT has no sources or plan-dependent expression nodes.
+        (let* ((query (if (sb-thread:holding-mutex-p *write-lock*)
+                          (prepare-select-internal statement)
+                          (query-plan-prepared (plan-select-query statement))))
+               (prepared (getf query :targets))
+               (expression (getf (first prepared) :expr)))
+          (when (simple-routine-expression-p expression t)
+            (scalar-routine-source-type prepared (pg-routine-result-type routine))
+            (values expression (or (getf statement :offset) (getf statement :limit)))))))))
 
 (defun cheap-repeated-routine-argument-p (argument)
   "Recognize cheap immutable inputs for portal descriptor retention.
@@ -1434,23 +1437,21 @@ Weak keys allow replaced descriptors to be collected."
      (loop for (statement . rest) on statements while rest
            do (let ((*subquery-execution-active-p* nil))
                 (execute-sql-routine-statement routine statement nil)))
-     (when (eq (pg-routine-volatility routine) :volatile)
-       (let ((outer-snapshot (backend-snapshot *backend*))
-             (*statement-snapshot-override* nil))
-         (unwind-protect
-              (query-execution-owner-acquire-snapshot
-               owner (lambda (registration) (statement-start registration t)))
-           (setf (backend-snapshot *backend*) outer-snapshot))))
-     (let* ((plan (plan-select-query (car (last statements))))
-            (targets (getf (query-plan-prepared plan) :targets))
-            (project (make-routine-set-projector targets routine expected-record-fields))
-            (no-index-leases-p nil))
-       (call-with-admitted-select-plan
-        plan (lambda (relations)
-               (setf (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
-               (retain-query-plan-executor-tables plan relations)
-               (setf no-index-leases-p (null (query-plan-index-relfilenodes plan relations)))))
-       (values plan project no-index-leases-p)))))
+     ;; The owner retains this snapshot across pulls. Prior statements
+     ;; have already taken effect and must never be repeated on retry.
+     (let ((*fresh-routine-statement-p* nil))
+       (with-admitted-routine-select (plan targets relations) (plan-select-query (car (last statements)))
+         (when (eq (pg-routine-volatility routine) :volatile)
+           (let ((outer-snapshot (backend-snapshot *backend*))
+                 (*statement-snapshot-override* nil))
+             (unwind-protect
+                  (query-execution-owner-acquire-snapshot
+                   owner (lambda (registration) (statement-start registration t)))
+               (setf (backend-snapshot *backend*) outer-snapshot))))
+         (setf (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
+         (retain-query-plan-executor-tables plan relations)
+         (values plan (make-routine-set-projector targets routine expected-record-fields)
+                 (null (query-plan-index-relfilenodes plan relations))))))))
 
 (defun call-with-routine-set-scan (owner plan no-index-leases-p suspendable-p function)
   "Run a scan in its body owner; detach only when returning a suspended row."

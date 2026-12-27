@@ -44,6 +44,10 @@
        (let ((join-type (getf (second node) :type)))
          (format stream "~s:~s,~s:~s" "Node Type" "Nested Loop" "Join Type"
                  (if (eq join-type :cross) "Inner" (string-capitalize (symbol-name join-type))))))
+      (:append
+       (write-string "\"Node Type\":\"Append\"" stream)
+       (let ((removed (partition-subplans-removed node)))
+         (when removed (format stream ",\"Subplans Removed\":~d" removed))))
       (:set-op
        (destructuring-bind (operation strategy keys) (second node)
          (declare (ignore keys))
@@ -166,65 +170,69 @@
 
 (defun render-explain (ast &optional before-plan)
   "Render EXPLAIN, calling BEFORE-PLAN after SELECT analysis and before planning."
-  (declare (dynamic-extent before-plan))
-  (let* ((analyze-p (getf ast :analyze-p))
-         (timing-p (getf ast :timing-p t))
-         (descriptor-error (getf ast :descriptor-error))
-         (option-error (getf ast :option-error))
-         (json-p (eq (getf ast :format) :json))
-         (planning-start (when (and analyze-p json-p) (get-internal-real-time)))
-         (resources (when (getf ast :buffers-p) (make-statement-resource-usage)))
-         (query-id nil)
-         (plan (let ((*statement-resource-usage* (if analyze-p *statement-resource-usage* resources))
-                     (*explain-estimates-p* (getf ast :costs-p json-p)))
-                 (multiple-value-bind (prepared routine-map)
-                     (let ((*select-analysis-only-p* (or *select-analysis-only-p*
-                                                         descriptor-error option-error)))
-                       (prepare-select (getf ast :statement) :explain))
-                   (when descriptor-error (apply #'ereport descriptor-error))
-                   (when before-plan (funcall before-plan))
-                   (when option-error (apply #'ereport option-error))
-                   (setf prepared (bind-select-portal-inline-routines prepared routine-map))
-                   (when (and json-p *statement-statistics-store*)
-                     (setf query-id (statement-select-fingerprint prepared)))
-                   (plan-prepared-select prepared))))
-         (planning-time (when planning-start
-                          (internal-time-ticks->milliseconds
-                           (- (get-internal-real-time) planning-start))))
-         (*query-plan-instrumentation-p* (and analyze-p (if timing-p t :rows)))
-         (description nil)
-         (temp-peak nil)
-         (execution-time 0.0d0))
-    (labels ((prepare-explain (registered)
-               (when analyze-p
-                 (let ((started (get-internal-real-time))
-                       (*statement-resource-usage* (or resources *statement-resource-usage*))
-                       (*query-temp-space-sample* (when resources (make-query-temp-space-sample))))
-                   (map-query-plan-rows
-                    plan registered
-                    (lambda (row)
-                      (declare (ignore row))
-                      nil)
-                    :projected-only-p t)
-                   (setf execution-time
-                         (internal-time-ticks->milliseconds
-                          (- (get-internal-real-time) started))
-                         temp-peak (when *query-temp-space-sample*
-                                     (query-temp-space-sample-peak-bytes *query-temp-space-sample*)))))
-               (setf description
-                     (if json-p
-                         (format-query-plan-json plan registered analyze-p timing-p
-                                                 execution-time planning-time resources query-id temp-peak)
-                         (let ((text (format-query-plan plan registered analyze-p execution-time)))
-                           (if resources
-                               (with-output-to-string (output)
-                                 (write-line text output)
-                                 (write-explain-resource-usage output resources nil)
-                                 (when temp-peak
-                                   (format output "~%Native Peak Temp Bytes: ~d" temp-peak)))
-                               text))))))
-      (call-with-admitted-select-plan plan #'prepare-explain))
-    description))
+  (declare (dynamic-extent before-plan) (special *query-execution-owner*))
+  (with-partition-plan-retry (check)
+    (let* ((analyze-p (getf ast :analyze-p))
+           (timing-p (getf ast :timing-p t))
+           (descriptor-error (getf ast :descriptor-error))
+           (option-error (getf ast :option-error))
+           (json-p (eq (getf ast :format) :json))
+           (planning-start (when (and analyze-p json-p) (get-internal-real-time)))
+           (resources (when (getf ast :buffers-p) (make-statement-resource-usage)))
+           (query-id nil)
+           (plan (let ((*statement-resource-usage* (if analyze-p *statement-resource-usage* resources))
+                       (*explain-estimates-p* (getf ast :costs-p json-p)))
+                   (multiple-value-bind (prepared routine-map)
+                       (let ((*select-analysis-only-p* (or *select-analysis-only-p*
+                                                           descriptor-error option-error)))
+                         (prepare-select (getf ast :statement) :explain))
+                     (when descriptor-error (apply #'ereport descriptor-error))
+                     (when before-plan (funcall before-plan))
+                     (when option-error (apply #'ereport option-error))
+                     (setf prepared (bind-select-portal-inline-routines prepared routine-map))
+                     (when (and json-p *statement-statistics-store*)
+                       (setf query-id (statement-select-fingerprint prepared)))
+                     (plan-prepared-select prepared))))
+           (planning-time (when planning-start
+                            (internal-time-ticks->milliseconds
+                             (- (get-internal-real-time) planning-start))))
+           (*query-plan-instrumentation-p* (and analyze-p (if timing-p t :rows)))
+           (description nil)
+           (temp-peak nil)
+           (execution-time 0.0d0))
+      (labels ((prepare-explain (registered)
+                 (when analyze-p
+                   (let ((started (get-internal-real-time))
+                         (*statement-resource-usage* (or resources *statement-resource-usage*))
+                         (*query-temp-space-sample* (when resources (make-query-temp-space-sample))))
+                     (map-query-plan-rows
+                      plan registered
+                      (lambda (row)
+                        (declare (ignore row))
+                        nil)
+                      :projected-only-p t)
+                     (setf execution-time
+                           (internal-time-ticks->milliseconds
+                            (- (get-internal-real-time) started))
+                           temp-peak (when *query-temp-space-sample*
+                                       (query-temp-space-sample-peak-bytes *query-temp-space-sample*)))))
+                 (setf description
+                       (if json-p
+                           (format-query-plan-json plan registered analyze-p timing-p
+                                                   execution-time planning-time resources query-id temp-peak)
+                           (let ((text (format-query-plan plan registered analyze-p execution-time)))
+                             (if resources
+                                 (with-output-to-string (output)
+                                   (write-line text output)
+                                   (write-explain-resource-usage output resources nil)
+                                   (when temp-peak
+                                     (format output "~%Native Peak Temp Bytes: ~d" temp-peak)))
+                                 text))))))
+        (call-with-admitted-select-plan
+         plan #'prepare-explain :partition-check #'check
+         :execution-snapshot-p (and analyze-p (or *fresh-routine-statement-p*
+                                                  (and (not before-plan) (null *query-execution-owner*))))))
+      description)))
 
 (defun explain-output-type (ast)
   (if (eq (getf ast :format) :json) :json :text))

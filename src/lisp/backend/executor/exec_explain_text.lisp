@@ -195,6 +195,8 @@ halfway cases, for larger magnitudes, signed values and other types."
                  (format stream "~a~a"
                          (make-string (* depth 2) :initial-element #\Space)
                          (physical-plan-node-label node relations))
+                 (let ((removed (partition-subplans-removed node)))
+                   (when removed (format stream " (Subplans Removed: ~d)" removed)))
                  (let* ((metadata (gethash node (query-plan-metadata plan)))
                         (estimated (and metadata (plan-node-metadata-estimated-rows metadata))))
                    (when estimated

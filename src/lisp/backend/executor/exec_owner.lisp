@@ -37,6 +37,9 @@ table.  With no query owner there is no persistent executor to record."
                             (let ((child (sql-cte-plan definition)))
                               (when (and child (sql-cte-shared-p definition))
                                 (visit-child child)))))
+                      (:append
+                       (when (fourth node)
+                         (pushnew (fourth node) *query-executor-tables* :test #'eq)))
                       ((:seq-scan :index-scan)
                        (let ((relation (physical-scan-relation node relations)))
                          (unless (getf relation :virtual-p)

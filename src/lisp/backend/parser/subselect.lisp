@@ -273,7 +273,7 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
 (defun visit-prepared-query-expressions (function prepared &optional (depth 0) query-function descend-p expression-leaf-p
                                                              include-window-declarations-p)
   "Visit executable nodes and query scopes, pruning scopes rejected by DESCEND-P.
-EXPRESSION-LEAF-P can stop descent beneath an already visited node.
+EXPRESSION-LEAF-P can stop descent beneath a node, including a subplan.
 INCLUDE-WINDOW-DECLARATIONS-P also visits expressions in unused named windows."
   (labels ((expression (form level)
              (some-local-plan-expression
@@ -283,9 +283,10 @@ INCLUDE-WINDOW-DECLARATIONS-P also visits expressions in unused named windows."
                    (funcall function node level)
                    (values nil t))
                   (:subplan
-                   (let ((descriptor (second node)))
-                     (funcall walk (sql-subplan-test descriptor))
-                     (query (sql-subplan-prepared descriptor) (1+ level)))
+                   (unless (and expression-leaf-p (funcall expression-leaf-p node))
+                     (let ((descriptor (second node)))
+                       (funcall walk (sql-subplan-test descriptor))
+                       (query (sql-subplan-prepared descriptor) (1+ level))))
                    (funcall function node level)
                    (values nil t))
                   (otherwise

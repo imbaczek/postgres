@@ -159,10 +159,10 @@ def check_repeatable_read_select_bind(server, reader, writer):
     try:
         server.control(
             "(setf (symbol-function 'pg::call-with-admitted-select-plan) "
-            "(lambda (plan function) "
+            "(lambda (&rest args) "
             "(assert (pg::backend-transaction-snapshot pg::*backend*)) "
             "(assert (pg::backend-holds-schema-read-lock-p)) "
-            "(funcall pg::*bind-test-admit-plan* plan function)))")
+            "(apply pg::*bind-test-admit-plan* args)))")
         reader.bind("rr_select", "rr_select_portal")
         reader.send(b"H")
         reader.through(b"2")
@@ -191,11 +191,11 @@ def check_read_committed_bind_after_truncate(server, reader, writer):
     try:
         server.control(
             "(setf (symbol-function 'pg::call-with-admitted-select-plan) "
-            "(lambda (plan function) "
+            "(lambda (&rest args) "
             "(assert (null pg::*current-snapshot*)) "
             f'(with-open-file (marker "{marker}" :direction :output '
             ':if-exists :supersede) (write-line "waiting" marker)) '
-            "(funcall pg::*bind-rc-admit-plan* plan function)))")
+            "(apply pg::*bind-rc-admit-plan* args)))")
         reader.bind("rc_select", "rc_select_portal")
         reader.send(b"H")
         wire.wait_for_file(marker, server.process)

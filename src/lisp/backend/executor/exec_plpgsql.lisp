@@ -416,31 +416,25 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (ereport sqlstate "~a" (or message name sqlstate) :detail detail :hint hint))))))
 
 (defun read-plpgsql-select-row (query strict-p &key drain-p found-variable)
-  "Copy the first result and check cardinality; dynamic EXECUTE drains all rows."
-  (let* ((plan (plan-select-query query))
-         (targets (getf (query-plan-prepared plan) :targets))
-         (row nil)
-         (count 0))
-    (call-with-admitted-select-plan
-     plan (lambda (relations)
-            (map-query-plan-rows
-             plan relations
-             (lambda (result)
-               (incf count)
-               (cond (row
-                      (unless drain-p :stop))
-                     (t
-                      (setf row (copy-subquery-value (car result)))
-                      (unless (or strict-p drain-p) :stop)))))))
-    ;; SPI publishes the count before STRICT can transfer to an exception handler.
-    ;; Scalar expression subqueries must leave the preceding statement's count alone.
-    (when (or found-variable drain-p) (setf *plpgsql-row-count* count))
-    (when found-variable
-      (setf (plpgsql-variable-value found-variable) (not (null row))))
-    (when strict-p
-      (cond ((null row) (ereport "P0002" "query returned no rows"))
-            ((> count 1) (ereport "P0003" "query returned more than one row"))))
-    (values row targets)))
+  "Copy the first result and check cardinality. Dynamic EXECUTE drains all rows."
+  (with-admitted-routine-select (plan targets relations) (plan-select-query query)
+    (let ((row nil) (count 0))
+      (map-query-plan-rows
+       plan relations
+       (lambda (result)
+         (incf count)
+         (cond (row (unless drain-p :stop))
+               (t (setf row (copy-subquery-value (car result)))
+                  (unless (or strict-p drain-p) :stop)))))
+      ;; SPI publishes the count before STRICT can transfer to an exception handler.
+      ;; Scalar expression subqueries must leave the preceding statement's count alone.
+      (when (or found-variable drain-p) (setf *plpgsql-row-count* count))
+      (when found-variable
+        (setf (plpgsql-variable-value found-variable) (not (null row))))
+      (when strict-p
+        (cond ((null row) (ereport "P0002" "query returned no rows"))
+              ((> count 1) (ereport "P0003" "query returned more than one row"))))
+      (values row targets))))
 
 (defun assign-plpgsql-select-row (variables row targets)
   (loop for variable in variables for column from 0
@@ -685,6 +679,7 @@ shared raw template when available."
   (declare (dynamic-extent function))
   (let ((saved-snapshot (backend-snapshot *backend*))
         (segment *plpgsql-transaction-segment*)
+        (*fresh-routine-statement-p* t)
         (*statement-snapshot-override* nil))
     (unwind-protect
          (with-statement-snapshot
@@ -1014,22 +1009,20 @@ direct projection."
         (deliver-direct-plpgsql-return-query-row settings fields receive-row
                                                  *query-parameter-values*
                                                  #'eval-plpgsql-return-query-setting-target))))
-  (let* ((prepared (prepare-select (if static-p (own-plpgsql-syntax query) query)))
-         (direct-targets (direct-plpgsql-return-query-targets prepared)))
-    (if direct-targets
-        (deliver-direct-plpgsql-return-query-row direct-targets fields receive-row)
-        (let* ((plan (plan-prepared-select prepared))
-               (targets (getf (query-plan-prepared plan) :targets)))
-          (check-plpgsql-return-query-shape targets fields)
-          (call-with-admitted-select-plan
-           plan
-           (lambda (relations)
-             (let* ((root (query-plan-physical plan))
-                    (*select-wire-text-demand*
-                      ;; A sort may write its own spill before the routine receiver.
-                      (when (and *plpgsql-result-wire-text-slots* (eq (first root) :project))
-                        (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
-               (map-query-plan-rows plan relations receive-row :borrow-row-values-p t))))))))
+  (with-admitted-routine-select (plan targets relations)
+      (let* ((prepared (prepare-select (if static-p (own-plpgsql-syntax query) query)))
+             (direct-targets (direct-plpgsql-return-query-targets prepared)))
+        (when direct-targets
+          (return-from map-plpgsql-return-query-select
+            (deliver-direct-plpgsql-return-query-row direct-targets fields receive-row)))
+        (plan-prepared-select prepared))
+    (check-plpgsql-return-query-shape targets fields)
+    (let* ((root (query-plan-physical plan))
+           (*select-wire-text-demand*
+             ;; A sort may write its own spill before the routine receiver.
+             (when (and *plpgsql-result-wire-text-slots* (eq (first root) :project))
+               (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
+      (map-query-plan-rows plan relations receive-row :borrow-row-values-p t))))
 
 (defvar *select-plpgsql-return-query-call* nil
   "Most recent static CALL analyzed within a SELECT slice.")

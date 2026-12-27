@@ -1223,7 +1223,10 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   "Install one relation domain and metadata map after all child trees are rebased."
   ;; Registration IDs identify relations across local child handles; metadata
   ;; remains tied to each physical node for independent instrumentation.
-  (setf registered (append registered (query-cte-relations prepared))
+  (setf registered (append registered (query-cte-relations prepared)
+                           (loop for parent in (getf prepared :routine-partition-reads)
+                                 collect (list* :path (make-select-scan-path :kind :seq-scan)
+                                                (make-select-relation-spec (pg-class-name parent) nil parent 0))))
         logical (when logical (wrap-query-cte-plan logical prepared))
         physical (wrap-query-cte-plan physical prepared))
   (setf registered

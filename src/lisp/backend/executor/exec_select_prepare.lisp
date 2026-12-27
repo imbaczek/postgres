@@ -148,7 +148,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
                  (or (not (prepared-virtual-relation-reads-held-p bindings))
                      (and relations
                           (loop for observation being the hash-values of relations
-                                thereis (not (transaction-select-relation-held-p (car observation)))))))
+                                  thereis (not (transaction-select-relation-held-p (car observation)))))))
         (accept-relation-catalog-changes))
       (refresh-prepared-routine-bindings)
       (let ((*reuse-prepared-select-relation-locks-p*
@@ -166,7 +166,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
                     (let ((accepted (or (backend-portal-routine-catalog *backend*) committed)))
                       (if (and transaction
                                (loop for key being the hash-keys of (catalog-transaction-names transaction)
-                                     thereis (eq (car key) :routine)))
+                                       thereis (eq (car key) :routine)))
                           (catalog-transaction-merged-name-map transaction :routine accepted)
                           accepted)))))))))
 
@@ -204,7 +204,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
     (when value
       (return-from prepare-select-row-count (if (equal (first sign) "-") (- value) value))))
   (let* ((scope (or scope (when *select-outer-scope*
-                           (make-select-scope :parent *select-outer-scope*))))
+                            (make-select-scope :parent *select-outer-scope*))))
          (frame *select-analysis-frame*)
          (previous-kind (getf frame :kind))
          (*select-set-functions-allowed-p* nil)
@@ -319,7 +319,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
        (case (first expression)
          ((:const :bool :scalar-array-const) t)
          ((:binop :any :all :unary :cast :not :is-null :is-bool :is-json :join-relabel
-                  :and :or :concat :array-length :join-coalesce)
+           :and :or :concat :array-length :join-coalesce)
           (every (lambda (position) (immutable-literal-expression-p (nth position expression)))
                  (local-expression-operand-shape (first expression))))
          ((:array :coalesce)
@@ -408,7 +408,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
               (case (first form)
                 (:col (> (second form) prefix-width))
                 (:whole-row (>= (getf (cdddr form) :source-index) prefix-count))
-                 (:tableoid (>= (getf (cddr form) :source-index) prefix-count))))
+                (:tableoid (>= (getf (cddr form) :source-index) prefix-count))))
             expression))))))
 
 (defun prepare-select-sources (ast)
@@ -429,6 +429,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
          (prefix-width 0)
          (prefix-columns nil)
          (prefix-system-columns nil))
+    (when (getf ast :only) (nconc first-source (list :only t)))
     (dolist (join-ast (getf ast :joins))
       (when (getf join-ast :from-item-start)
         (setf prefix-source-count (length relations)
@@ -459,17 +460,17 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
                        ((eq join-type :cross) '(:bool t))
                        (using-names (using-join-qual pairs))
                        (t (analyze-boolean-operand
-                            (getf join-ast :condition)
-                            (if grouped-p
-                                (make-select-scope
-                                 :relations (nthcdr prefix-source-count (select-scope-relations join-scope))
-                                 :system-column-relations
-                                  (set-difference (select-scope-system-column-relations join-scope)
-                                                  prefix-system-columns :test #'eq)
-                                  :columns (append left-columns right-columns)
-                                 :source-index-base prefix-source-count
-                                 :width (select-scope-width join-scope))
-                                join-scope)
+                           (getf join-ast :condition)
+                           (if grouped-p
+                               (make-select-scope
+                                :relations (nthcdr prefix-source-count (select-scope-relations join-scope))
+                                :system-column-relations
+                                (set-difference (select-scope-system-column-relations join-scope)
+                                                prefix-system-columns :test #'eq)
+                                :columns (append left-columns right-columns)
+                                :source-index-base prefix-source-count
+                                :width (select-scope-width join-scope))
+                               join-scope)
                            "JOIN/ON")))))
              (columns (if using-names
                           (append prefix-columns
@@ -479,16 +480,17 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
         (setf scope (make-select-scope
                      :relations (select-scope-relations join-scope)
                      :system-column-relations (if (getf join-ast :from-item-start)
-                                                   (select-scope-system-column-relations join-scope)
-                                                   prefix-system-columns)
-                      :columns columns
+                                                  (select-scope-system-column-relations join-scope)
+                                                  prefix-system-columns)
+                     :columns columns
                      :width (select-scope-width join-scope)))
         (push (list :type join-type :qual qual :using-names using-names
-                     :from-item-start (getf join-ast :from-item-start)
+                    :from-item-start (getf join-ast :from-item-start)
                     :lateral-dependent (getf source :lateral-dependent)
                     :left-width offset
                     :right-width (select-relation-width relation))
               joins)
+        (when (getf join-ast :only) (nconc source (list :only t)))
         (setf relations
               (append relations
                       (list source)))))
@@ -517,7 +519,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
                    do (setf (getf target :expr) expression
                             (getf target :type) type
                             (getf target :typmod) typmod)
-                   (nconc target (list :values-common-type-p t))))))
+                      (nconc target (list :values-common-type-p t))))))
 
 (defun prepare-multi-row-values (ast)
   "Use the existing append plan for VALUES rows with a common output descriptor.
@@ -629,17 +631,17 @@ Unlike UNION, VALUES resolves types across the whole column at once."
           (require-sort-group-collation (cdr entry) t)
           (require-sql-equality-operator (expr-type (cdr entry))))
         (let* ((hash-p (some (lambda (entry) (member (expr-type (cdr entry)) '(:xid :xid-array)))
-                              remaining))
-                (suffix (loop for entry in remaining
-                            for slot from (length order)
-                            for key = (cdr entry)
-                            do (unless hash-p (require-sql-ordering-operator (expr-type key)))
-                               (push slot indices)
-                            collect (cons key nil))))
+                             remaining))
+               (suffix (loop for entry in remaining
+                             for slot from (length order)
+                             for key = (cdr entry)
+                             do (unless hash-p (require-sql-ordering-operator (expr-type key)))
+                                (push slot indices)
+                             collect (cons key nil))))
           (when (and hash-p (some (lambda (entry) (eq (expr-type (cdr entry)) :record)) keys))
-             (ereport "0A000" "could not implement DISTINCT"
-                      :detail "Some of the datatypes only support hashing, while others only support sorting."))
-           (values (mapcar #'cdr keys) (append order suffix) (nreverse indices)
+            (ereport "0A000" "could not implement DISTINCT"
+                     :detail "Some of the datatypes only support hashing, while others only support sorting."))
+          (values (mapcar #'cdr keys) (append order suffix) (nreverse indices)
                   (nconc (nreverse sort-positions) (mapcar #'car remaining)) (not (null hash-p))))))))
 
 (defun prepare-select-distinct-order (distinct-p targets order)
@@ -667,6 +669,26 @@ Unlike UNION, VALUES resolves types across the whole column at once."
           (nconc target (list :collation-oid oid))))))
   targets)
 
+(defun prepare-select-targets (ast scope)
+  "Identify the target context and the coercion policy before any WHERE analysis."
+  (setf (getf *select-analysis-frame* :kind)
+        (cond ((getf ast :values-query-p) :values)
+              ((getf ast :from-function) :from-function)
+              (t :select-target)))
+  (analyze-aggregate-targets (getf ast :targets) scope nil
+                             (cond ((getf ast :defer-values-coercion) :common-type)
+                                   ((getf ast :values-query-p) :text)
+                                   ((getf ast :defer-set-output) :set-arm)
+                                   ((not (getf ast :from-function)) :text))))
+
+(defun prepare-select-where (ast scope)
+  "Analyze the WHERE condition in its own clause context."
+  (when (getf ast :where)
+    (let ((target-kind (getf *select-analysis-frame* :kind)))
+      (setf (getf *select-analysis-frame* :kind) :where)
+      (unwind-protect (analyze-boolean-operand (getf ast :where) scope "WHERE")
+        (setf (getf *select-analysis-frame* :kind) target-kind)))))
+
 (defun %prepare-select-internal (ast)
   ;; Group rewrites wait for nested analysis; DISTINCT ordering uses output slots.
   (when (getf ast :values-rows)
@@ -674,23 +696,8 @@ Unlike UNION, VALUES resolves types across the whole column at once."
   (when (getf ast :set-operation)
     (return-from %prepare-select-internal (prepare-union-select ast)))
   (multiple-value-bind (first-table scope relations joins) (prepare-select-sources ast)
-    (let* ((aggregate-analysis
-             (progn
-               (setf (getf *select-analysis-frame* :kind) (cond ((getf ast :values-query-p) :values)
-                                                                ((getf ast :from-function) :from-function)
-                                                                (t :select-target)))
-               (multiple-value-list
-                (analyze-aggregate-targets
-                 (getf ast :targets) scope nil
-                 (cond ((getf ast :defer-values-coercion) :common-type)
-                       ((getf ast :values-query-p) :text)
-                       ((getf ast :defer-set-output) :set-arm)
-                       ((not (getf ast :from-function)) :text))))))
-           (where (when (getf ast :where)
-                    (let ((target-kind (getf *select-analysis-frame* :kind)))
-                      (setf (getf *select-analysis-frame* :kind) :where)
-                      (prog1 (analyze-boolean-operand (getf ast :where) scope "WHERE")
-                        (setf (getf *select-analysis-frame* :kind) target-kind)))))
+    (let* ((aggregate-analysis (multiple-value-list (prepare-select-targets ast scope)))
+           (where (prepare-select-where ast scope))
            (where-gate-clauses
              (when (getf ast :having)
                (mapcar #'having-gate-skeleton (where-conjuncts where))))
@@ -770,11 +777,11 @@ Unlike UNION, VALUES resolves types across the whole column at once."
         (ereport "0A000" "set-returning functions are not allowed in VALUES"))
       (list* :window-validation-keys
              (when (or *cte-definition-analysis-p*
-                        (and *select-outer-scope* *select-named-windows*))
+                       (and *select-outer-scope* *select-named-windows*))
                (mapcar (lambda (target) (getf target :expr)) *window-key-targets*))
              :ordinality-call ordinality-call
              :named-windows named-windows
-              :window-keys (third window-analysis)
+             :window-keys (third window-analysis)
              :window-unused-key-indices (fourth window-analysis)
              :windows (coerce *select-window-functions* 'list) :window-input-width width
              :table first-table
@@ -798,6 +805,6 @@ Unlike UNION, VALUES resolves types across the whole column at once."
                        (list :distinct-on-indices (third distinct-on-analysis)
                              :explicit-order-count explicit-order-count))
                      (when (fifth distinct-on-analysis) (list :distinct-on-hash-p t))
-                      (when (getf ast :values-query-p) (list :values-query-p t))
+                     (when (getf ast :values-query-p) (list :values-query-p t))
                      (when qualification-identity
                        (list :qualification-identity qualification-identity)))))))

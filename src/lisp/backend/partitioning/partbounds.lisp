@@ -55,18 +55,27 @@ or a signed bigint. No collation or session state is needed after coercion."
     (%make-partition-descriptor :parent-oid parent-oid :attnum attnum :type type
                                 :generation generation :ranges ranges)))
 
+(declaim (inline range-lower-bounds-through))
+
+(defun range-lower-bounds-through (ranges key)
+  "Count the lower endpoints at or below KEY. Both routing and pruning
+need this insertion point, including when KEY lands in a gap."
+  (declare (type simple-vector ranges))
+  (loop with low = 0
+        with high = (length ranges)
+        while (< low high)
+        for middle = (ash (+ low high) -1)
+        do (if (partition-datum< key (partition-bound-lower (svref ranges middle)))
+               (setf high middle)
+               (setf low (1+ middle)))
+        finally (return low)))
+
 (defun find-range-partition (descriptor key)
   "Find the last lower bound at or below KEY. A gap or SQL NULL has no leaf."
   (unless (eq key +null+)
-    (let ((ranges (partition-descriptor-ranges descriptor)))
-      (loop with low = 0
-            with high = (length ranges)
-            while (< low high)
-            for middle = (ash (+ low high) -1)
-            do (if (partition-datum< key (partition-bound-lower (svref ranges middle)))
-                   (setf high middle)
-                   (setf low (1+ middle)))
-            finally (when (plusp low)
-                      (let ((bound (svref ranges (1- low))))
-                        (when (partition-datum< key (partition-bound-upper bound))
-                          (return bound))))))))
+    (let* ((ranges (partition-descriptor-ranges descriptor))
+           (pos (range-lower-bounds-through ranges key)))
+      (when (plusp pos)
+        (let ((bound (svref ranges (1- pos))))
+          (when (partition-datum< key (partition-bound-upper bound))
+            bound))))))

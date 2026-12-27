@@ -201,14 +201,17 @@ Rows larger than the batch use the ordinary COPY writer."
 
 (defun exec-copy-to (stream ast)
   "Stream a SELECT plan's snapshot rows using C's default text COPY format."
-  (let* ((plan (plan-select-query (getf ast :query)))
-         (targets (getf (query-plan-prepared plan) :targets)))
-    (flet ((copy-plan (registered)
-             (send-copy-out-response stream (length targets))
-             (let ((source (getf (getf ast :query) :from)))
-               (logical-test-failpoint
-                :after-copy-out-response
-                (when (sql-relation-name-p source) (sql-relation-name-name source))))
-             (copy-send-query-rows stream plan registered targets)))
-      (prog1 (call-with-admitted-select-plan plan #'copy-plan)
-        (copy-write-frame stream #\c #())))))
+  ;; COPY opens the current hierarchy using the utility statement's
+  ;; original snapshot, even after it waited for a new leaf to commit.
+  (with-partition-plan-retry (check)
+    (let* ((plan (plan-select-query (getf ast :query)))
+           (targets (getf (query-plan-prepared plan) :targets)))
+      (flet ((copy-plan (registered)
+               (send-copy-out-response stream (length targets))
+               (let ((source (getf (getf ast :query) :from)))
+                 (logical-test-failpoint
+                  :after-copy-out-response
+                  (when (sql-relation-name-p source) (sql-relation-name-name source))))
+               (copy-send-query-rows stream plan registered targets)))
+        (prog1 (call-with-admitted-select-plan plan #'copy-plan :partition-check #'check)
+          (copy-write-frame stream #\c #()))))))

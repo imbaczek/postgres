@@ -51,6 +51,55 @@
                            (make-partition-bound :parent-oid 1 :attnum 2 :oid 3 :name "b" :lower 11 :upper 12)))
         (rove:ok (signals-sqlstate-p "42P17" (build-range-descriptor 1 1 :int8 1 (list first other)))))))
 
+(cl-spec:defproperty range-pruning-preserves-every-witness
+    ((width (range integer 1 11)) (gap (range integer 0 7))
+                                  (count (range integer 1 80)) (pivot (range integer -8 1460)))
+  (:about range-comparison-mask)
+  (:trials (:normal 512))
+  (let ((ranges (coerce (loop for i below count
+                              for lo = (* i (+ width gap))
+                              collect (make-partition-bound :lower lo :upper (+ lo width)))
+                        'simple-vector)))
+    (loop for op in '("=" "<" "<=" ">" ">=")
+          for test in (list #'= #'< #'<= #'> #'>=)
+          for bits = (range-comparison-mask ranges op pivot)
+          always (loop for bound across ranges
+                       for i from 0
+                       for lo = (partition-bound-lower bound)
+                       for hi = (partition-bound-upper bound)
+                       for witness = (loop for k from lo below hi thereis (funcall test k pivot))
+                       ;; At the last integer in an interval, > can keep
+                       ;; one extra leaf. The row filter resolves that case.
+                       always (or (eq (logbitp i bits) witness)
+                                  (and (string= op ">") (= pivot (1- hi))))))))
+
+(rove:deftest range-pruning-respects-qualifiers-and-bindings
+    (let* ((d (build-range-descriptor
+               10 2 :int8 1
+               (loop for lo in '(-10 0 12) for i from 11
+                     collect (make-partition-bound :parent-oid 10 :attnum 2 :oid i
+                                                   :name (write-to-string i) :lower lo :upper (+ lo 10)))))
+           (key '(:col 3 :type :int8))
+           (param '(:parameter 1 :type :int8))
+           (eq-key (list :binop "=" key param :type :bool))
+           (nonkey '(:binop "=" (:col 2 :type :int8) (:const 0 :type :int8) :type :bool))
+           (left (list :binop ">" '(:const 0 :type :int4) key :type :bool)))
+      (flet ((prune (expr &optional *query-parameter-values*)
+               (logand 7 (partition-qual-mask d 1 expr))))
+        (rove:ok (= 7 (prune eq-key)))
+        (rove:ok (= 7 (prune eq-key #())))
+        (rove:ok (= 0 (prune eq-key (vector +null+))))
+        (rove:ok (= 0 (prune eq-key #(11))))
+        (rove:ok (= 2 (prune eq-key #(0))))
+        (rove:ok (= 5 (prune (list :or left eq-key) #(12))))
+        (rove:ok (= 0 (prune (list :and left eq-key) #(12))))
+        (rove:ok (= 7 (prune (list :or left nonkey))))
+        (rove:ok (= 1 (prune (list :and left nonkey))))
+        (rove:ok (= 0 (prune (list :is-null key nil))))
+        (rove:ok (= 7 (prune (list :is-null key t))))
+        (rove:ok (= 7 (prune (list :binop "=" key '(:const 3 :type :numeric)))))
+        (rove:ok (= 7 (prune (list :binop "=" key '(:func "random" nil :type :float8))))))))
+
 (defun partition-test-database ()
   (let* ((database (make-database :oid 1 :name "range_test"))
          (bound (make-partition-bound :parent-oid 10 :attnum 1 :name "c" :oid 11
@@ -69,6 +118,35 @@
           (make-pg-index :oid 21 :name "ci" :table-oid 11 :columns '(1) :unique-p t
                          :parent-index-oid 20 :relfilenode 21 :valid-p t))
     database))
+
+(rove:deftest range-scan-preserves-only-and-plan-identity
+    (let* ((parent (gethash "p" (database-tables (partition-test-database))))
+           (sources (list (list :table parent :only t)))
+           (prepared (list :relations sources :source-relations sources)))
+      (dotimes (i 2)
+        (let* ((scans (expand-partition-scans prepared))
+               (node (getf (first scans) :partition-append)))
+          (rove:ok (= 1 (length scans)))
+          (rove:ok (equal node (list :append nil nil parent t)))
+          (rove:ok (null (partition-subplans-removed node)))))
+      (rove:ok (equal '((:only 10)) (second (statement-select-body-shape prepared))))
+      (setf (getf (first sources) :only) nil)
+      (rove:ok (equal '(10) (second (statement-select-body-shape prepared))))
+      (rove:ok (= 1 (partition-subplans-removed (list :append nil nil parent nil))))))
+
+(rove:deftest range-admission-retries-before-grant
+    (let ((*catalog-durable-generation* 7) (attempts 0) (grants 0))
+      (rove:ok (= 8 (with-partition-plan-retry (recheck generation)
+                      (when (= 1 (incf attempts)) (incf *catalog-durable-generation*))
+                      (recheck)
+                      (incf grants)
+                      generation)))
+      (rove:ok (= 1 grants))
+      (rove:ok (= 2 attempts))
+      (rove:ok (signals-sqlstate-p "40001"
+                                   (with-partition-plan-retry (recheck)
+                                     (incf *catalog-durable-generation*)
+                                     (recheck))))))
 
 (rove:deftest range-catalog-rejects-one-sided-links
     (let* ((image (database-to-sexp (partition-test-database)))

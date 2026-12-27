@@ -48,8 +48,8 @@ published descriptor until commit.
 At this stage, `pg_class` identifies parents and leaves and `pg_inherits`
 reports both table and index links. SQL display of `relpartbound` follows
 in the catalog inspection work. Logical publication and replayable schema
-export reject these hierarchies. Parent queries and routing follow in the
-next two steps.
+export reject these hierarchies. The planner and executor below use the
+same catalog descriptors.
 
 The C references are `DefineRelation`, `transformPartitionBoundValue`,
 `check_new_partition_bound`, `partition_range_datum_bsearch`,
@@ -99,10 +99,84 @@ The local qualification archive `pg-lisp-p17-catalog.32TwHEkG` contains
 the raw measurements, test logs, timings, checksums and runtime identity.
 Process restart and crash tests used a private noswap tmpfs.
 
+### 2. Parent scans and pruning
+
+A parent scan keeps one logical source for column binding, joins, view
+expansion and output metadata. The executor opens a separate sequential
+scan for each selected leaf in bound order. `ONLY events` sees an empty
+relation. `EXPLAIN` lists the scans below Append and reports
+`Subplans Removed` in text and JSON. An explicit ONLY has no pruning count.
+
+```sql
+EXPLAIN (COSTS OFF) SELECT payload FROM events
+    WHERE occurred_at >= '2026-11-03 00:00:00+00'
+      AND occurred_at < '2026-11-04 00:00:00+00';
+SET enable_partition_pruning = off;
+-- Use the same query to compare the rows and all leaf scans.
+RESET enable_partition_pruning;
+```
+
+On a single source, ordered comparisons against a resolved constant or
+a bound parameter use the same search as routing. Each Bind computes a
+fresh selection. AND intersects eligible sets and OR takes their union.
+An unsupported arm keeps all children, as do joins whose null-extended
+rows might change the result. The ordinary filter checks every candidate
+row. The test corpus includes gaps, infinities, outer joins, NULLs, a
+reused Parse, views, nested SQL functions and toasted fields.
+
+[Partition reader admission](LOCKING.md#partition-reader-admission)
+covers the parent even when no leaf qualifies. A concurrent change can
+force replanning before the first grant. A suspended portal retains its
+leaf set and snapshot. The C references include `expand_inherited_rtentry`,
+`match_clause_to_partition_key`, `inline_function`, `DoCopyTo` and
+the cases in `partition_prune.sql`.
+
+```sh
+taskset -c 6 python3 t/partition-performance.py --postgres-bin "$PG_C_BINDIR" \
+    --rows 65536 --counts 8 64 256 --queries 24 --samples 3
+```
+
+### Scan verification
+
+Each of three fresh pairs per case loaded 65,536 rows on one CPU in
+descending leaf order. The query counted a fixed 128-row window with
+pruning on and off, then counted all rows without a filter. The time
+zone case used a 127-byte payload, the others eight bytes. Each phase
+ran 24 timed queries. RSS growth is cumulative since ready, including
+fixture loading and earlier phases. Columns report independent medians.
+
+Across 27 cases at 8, 64 and 256 leaves, query CPU was 0.74–2.24× C,
+wall time 0.75–1.69× and RSS growth 0.55–1.76×. Timed GC cost reached
+10.76 ms in one phase. These are the results at 256 leaves, with CPU
+in milliseconds per query and RSS in MiB.
+
+| Key | Leaves | Scan | C CPU | Lisp CPU | CPU ratio | Wall ratio | C ready / peak / growth | Lisp ready / peak / growth | Lisp KiB/query |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| bigint | 256 | pruned | 0.083 | 0.161 | 1.93 | 1.32 | 14.97 / 36.65 / 21.71 | 152.11 / 168.35 / 16.28 | 22.6 |
+| bigint | 256 | unpruned | 4.264 | 3.427 | 0.80 | 0.81 | 14.97 / 43.96 / 28.98 | 152.11 / 168.38 / 16.31 | 568.5 |
+| bigint | 256 | all | 3.356 | 2.711 | 0.81 | 0.81 | 14.97 / 43.96 / 28.98 | 152.11 / 181.95 / 29.80 | 1190.1 |
+| timestamp | 256 | pruned | 0.080 | 0.179 | 2.23 | 1.36 | 14.97 / 36.71 / 21.74 | 152.04 / 167.88 / 15.79 | 21.3 |
+| timestamp | 256 | unpruned | 4.259 | 3.169 | 0.74 | 0.75 | 14.97 / 44.15 / 29.24 | 152.04 / 168.30 / 16.21 | 569.8 |
+| timestamp | 256 | all | 3.575 | 2.645 | 0.74 | 0.75 | 14.97 / 44.15 / 29.24 | 152.04 / 180.93 / 28.89 | 1189.2 |
+| timestamptz | 256 | pruned | 0.083 | 0.185 | 2.24 | 1.51 | 14.99 / 44.70 / 29.79 | 152.05 / 170.94 / 18.86 | 23.9 |
+| timestamptz | 256 | unpruned | 5.239 | 4.140 | 0.79 | 0.80 | 14.99 / 52.28 / 37.37 | 152.05 / 187.45 / 35.37 | 570.0 |
+| timestamptz | 256 | all | 4.065 | 3.665 | 0.90 | 0.90 | 14.99 / 52.28 / 37.37 | 152.05 / 208.04 / 55.98 | 1186.9 |
+
+A separate JSON EXPLAIN ANALYZE counted leaf scans and their own page
+accesses. Pruning opened one leaf at 256 partitions, touching two pages
+for the short payloads and six for the longer one. Disabling pruning
+opened 256 leaves and touched 512 or 1,536 pages on both engines. For
+timestamp the pruned plan took 0.091 ms to plan and 0.086 ms to execute
+in Lisp, versus 0.043 and 0.021 ms in C. The instrumented path visits
+individual rows for its counters and bypasses the fast COUNT path.
+Instrumented execution took 2.18–8.54× C across this matrix.
+
+The local archive `pg-lisp-p17-scans.c72kEfby` includes the full matrix,
+the separate planning and execution samples, paired results, timings,
+revision and runtime identity. Tests and measurements ran on noswap tmpfs.
+
 ### Next steps
 
-2. Expand parent scans into leaf scans, prune constant and bound parameters,
-   and show selected and removed leaves in EXPLAIN.
 3. Route writes after coercion, track leaf and tuple identity, and make row
    moves atomic under concurrent updates.
 4. Validate ATTACH, support blocking DETACH, and maintain index links through

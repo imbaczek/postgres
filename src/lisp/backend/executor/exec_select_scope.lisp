@@ -213,12 +213,10 @@
   (let ((oid (select-virtual-relation-oid table)))
     (if oid
         (and *backend* (member oid (backend-virtual-relation-reads *backend*) :test #'eql))
-        (transaction-relation-access-held-p (pg-class-relfilenode table)))))
+        (transaction-relation-access-held-p (table-admission-node table)))))
 
 (defun open-select-relation (table)
   "Accept pending changes at a query source open and remember virtual read ownership."
-  (when (and table (pg-class-partitioning table))
-    (ereport "0A000" "partitioned scans are not supported"))
   (unless (and *reuse-prepared-select-relation-locks-p* table
                (transaction-select-relation-held-p table))
     (accept-relation-catalog-changes))
@@ -244,7 +242,7 @@
           :columns (pg-class-columns table)
           :offset offset
           :width (length (pg-class-columns table))
-          :virtual-p (not (null row-source))
+          :virtual-p (not (null (or row-source (pg-class-partitioning table))))
           :row-source row-source)))
 
 (defun prepared-query-lateral-reference-p (prepared &optional (reference-p (constantly t)))

@@ -32,6 +32,7 @@
    (make-startup-setting-descriptor "log_min_duration_statement" :user :disabled-logging "-1")
    (make-startup-setting-descriptor "log_min_error_statement" :user :disabled-logging "error")
    (make-startup-setting-descriptor "check_function_bodies" :user :boolean "on")
+   (make-startup-setting-descriptor "enable_partition_pruning" :user :boolean "on")
    (make-startup-setting-descriptor "statement_timeout" :user :integer 0 0 2147483647 :milliseconds)
    (make-startup-setting-descriptor "work_mem" :user :integer 4096 64 2147483647 :kilobytes)
    (make-startup-setting-descriptor "temp_file_limit" :superuser :integer -1 -1 2147483647 :kilobytes)
@@ -405,8 +406,8 @@ A configuration reload can change the application name even without SET."
 (defun session-application-name-settings-row (&optional configuration)
   (session-setting-descriptor-row (find-session-setting "application_name") configuration))
 
-(defun session-set-resource-setting (name value &optional local-p)
-  "Assign a transaction-aware resource bound using its integer descriptor."
+(defun session-assign-descriptor-setting (name value &optional local-p)
+  "Apply one normalized setting with SET LOCAL and savepoint support."
   (let* ((reset-p (or (eq value :default) (eq value +null+)))
          (setting (unless reset-p (session-normalize-extra-setting name value))))
     (sb-sys:without-interrupts
@@ -417,8 +418,8 @@ A configuration reload can change the application name even without SET."
 (defun session-set-extra-setting (name value)
   "Set or reset a session setting, saving the transaction's settings before changes.
 The saved settings allow an abort to restore the values in effect at transaction start."
-  (when (member name '("work_mem" "temp_file_limit") :test #'string=)
-    (return-from session-set-extra-setting (session-set-resource-setting name value)))
+  (when (member name *session-local-descriptor-names* :test #'string=)
+    (return-from session-set-extra-setting (session-assign-descriptor-setting name value)))
   (when (string= name "application_name")
     (return-from session-set-extra-setting (session-set-application-name value)))
   (when (string= name "synchronous_commit")

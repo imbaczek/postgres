@@ -654,3 +654,35 @@ for C heavyweight locks. Those queues also allow deadlock reordering.
 also lets woken callers retry. It can skip an exclusive waiter and
 wake shared waiters farther back. The tree queue stops at the first
 writer to bound overtaking in both directions.
+
+## Partition reader admission
+
+A [parent scan](backend/executor/exec_partition.lisp) can have no matching
+children. Register the parent OID as a reader even in that case. Its
+catalog entry owns no heap. Child heaps and the other relations in the
+query enter the same grant. A retained portal keeps those readers until
+the owning transaction releases them.
+
+1. Capture the catalog generation before expanding the query. Resolve
+   leaf names against their bound OIDs under the catalog read lock.
+   Release it before queuing any relation request.
+2. [Check the captured generation](backend/access/transam/xact-relation-locks.lisp)
+   while the relation registry still protects the grant, after conflicts
+   drain and before installing any reader. This check can withdraw the
+   request. It must never enter the catalog or take the write lock.
+3. Revalidate physical identities under the catalog read lock after the
+   grant. Keep output, snapshot changes and routine side effects outside
+   the retry path. Repeated publication can exhaust the bounded retries
+   and return `40001`.
+4. Acquire the execution snapshot at the statement's normal boundary.
+   A read-committed SELECT can see a leaf committed while it waited.
+   COPY uses the utility statement's snapshot. A stable routine uses
+   its caller's snapshot, while a volatile routine can take a new one
+   for each SQL command.
+
+An inline candidate with a single SQL query may need parent locks even
+if the body proves too complex to inline. Obtain them with the caller's
+readers. During execution the routine registers the leaves selected by
+its actual parameters. Ignore arms discarded by constant folding before
+probing the routine. Replanning one command inside a routine must never
+repeat a previous command.

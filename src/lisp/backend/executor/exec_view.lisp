@@ -184,6 +184,7 @@
     (cond ((getf source :cte)
            (format stream "~a" (catalog-sql-quote-ident (getf source :name))))
           ((plusp (pg-class-oid table))
+           (when (getf source :only) (write-string "ONLY " stream))
            (format stream "~a.~a"
                    (if (sql-system-relation-p table) "pg_catalog" "public")
                    (catalog-sql-quote-ident (pg-class-name table))))
@@ -853,6 +854,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
          (name (if cte (getf source :name) (pg-class-name table)))
          (reference-name (pretty-view-source-name source)))
     (unless cte
+      (when (getf source :only) (write-string "ONLY " stream))
       (let ((visible (lookup-sql-relation name)))
         (unless (and visible (= (pg-class-oid visible) (pg-class-oid table))
                      (not (member name *pretty-view-cte-names* :test #'equal)))

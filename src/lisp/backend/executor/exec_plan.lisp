@@ -213,6 +213,7 @@ physical two-way nested loop can apply checked integer comparisons at the join."
        (list :subquery-scan relation-index (pg-class-oid table)
              (getf relation (if physical-p :subquery-physical :subquery-logical))))
       ((not physical-p) (list :scan relation-index (pg-class-oid table)))
+      ((getf relation :partition-append))
       ((eq (select-scan-path-kind path) :index-scan)
        (let ((range (select-scan-path-range path)))
          (list* :index-scan relation-index (pg-class-oid table)
@@ -886,7 +887,7 @@ CTE definitions and expression subplans belong to their own plan domains."
 
 (defun flatten-select-subplans (prepared)
   "Splice child trees into a single registration and index-lease domain."
-  (let ((relations (copy-list (getf prepared :relations))))
+  (let ((relations (expand-partition-scans prepared)))
     (dolist (relation (getf prepared :relations))
       (let ((child (getf relation :subquery-plan)))
         (when child

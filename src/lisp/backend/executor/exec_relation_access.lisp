@@ -22,19 +22,22 @@ registrations publish the full set before using the usual shared checks."
                     (try-local-relation-reader *backend* nodes))))
     (when local (accept-relation-catalog-changes) local)))
 
-(defmacro register-query-readers (nodes)
+(defmacro register-query-readers (nodes &optional before-grant)
   "Register a distinct set of files before checking the plan that chose them.
 Expand in the caller's lexical environment, like WITH-REGISTERED-RELATION-ACCESS,
 so scoped reader identity and registration functions apply to both paths."
-  (let ((files (gensym "FILES-")))
-    `(let ((,files ,nodes))
-       (or (try-register-local-query-readers ,files)
+  (let ((files (gensym "FILES-"))
+        (guard (gensym "GUARD-")))
+    `(let ((,files ,nodes) (,guard ,before-grant))
+       (or (and (not ,guard) (try-register-local-query-readers ,files))
            (let ((reader (get-current-reader-xid)))
-             (register-relation-readers ,files reader)
+             (if ,guard
+                 (register-relation-accesses nil ,files reader ,guard)
+                 (register-relation-readers ,files reader))
              reader)))))
 
 (defmacro with-registered-relation-access
-    ((relfilenodes xid mode) relation-expression validation-form &body body)
+    ((relfilenodes xid mode &optional before-read) relation-expression validation-form &body body)
   "Register relation users before validating catalog state under *WRITE-LOCK*.
 
 MODE is the literal :READ or :WRITE.  Readers register the complete set
@@ -46,7 +49,7 @@ Treat RELFILENODES as read-only because it may alias the input list."
     `(let* ((,nodes (relation-access-set ,relation-expression))
             (,relfilenodes ,nodes)
             (,xid ,(ecase mode
-                     (:read `(register-query-readers ,nodes))
+                     (:read `(register-query-readers ,nodes ,before-read))
                      (:write '(get-current-xid)))))
        (declare (ignorable ,relfilenodes ,xid))
        ,@(when (eq mode :write)
@@ -92,6 +95,12 @@ Otherwise probe the exact catalog key used by PUBLISH-INDEX*."
   "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
   (when toast (list (pg-toast-relfilenode toast) (pg-toast-index-relfilenode toast))))
 
+(defun select-relation-needs-gate-p (spec)
+  "A storage-free parent needs reader admission even when all leaves
+were pruned. Other virtual sources retain their existing ownership."
+  (or (not (getf spec :virtual-p))
+      (partition-scan-spec-p spec)))
+
 (defun select-relation-reader-nodes (spec)
   "Return the reader relfilenodes, TOAST descriptor and TOAST relfilenodes.
 Capture all three before registration without modifying the shared SPEC."
@@ -99,7 +108,7 @@ Capture all three before registration without modifying the shared SPEC."
          (toast (pg-class-toast table))
          (toast-nodes (toast-storage-nodes toast))
          (index (select-reader-index spec)))
-    (values (cons (pg-class-relfilenode table)
+    (values (cons (table-admission-node table)
                   (append toast-nodes (when index (list (pg-index-relfilenode index)))))
             toast toast-nodes)))
 
@@ -109,7 +118,7 @@ Include each non-virtual table, its TOAST heap and index when present, and
 its selected scan index.  The captured TOAST identities are revalidated after
 reader registration."
   (mapcan (lambda (spec)
-            (unless (getf spec :virtual-p)
+            (when (select-relation-needs-gate-p spec)
               (multiple-value-bind (nodes toast toast-nodes) (select-relation-reader-nodes spec)
                 ;; Missing fields already mean there was no TOAST storage.
                 ;; Refresh a previously captured pair even after a drop.
@@ -156,13 +165,44 @@ Replace stale index paths in the copied relation specifications with SeqScans."
       (when (and (pg-class-view-definition table)
                  (not (eq table (lookup-table-by-name (pg-class-name table)))))
         (ereport "42P01" "view \"~a\" changed during query planning" (pg-class-name table))))
-    (unless (getf spec :virtual-p)
+    (when (select-relation-needs-gate-p spec)
       (unless (revalidate-select-relation spec (getf spec :registered-toast)
                                           (getf spec :registered-toast-nodes))
         ;; The old index reader remains registered until transaction end.
         (setf (getf spec :path) (make-select-scan-path :kind :seq-scan))))))
 
-(defmacro with-registered-select-relations ((registered-relations relations)
+(defun partition-scan-spec-p (spec)
+  (let ((table (getf spec :table)))
+    (and table (pg-class-partitioning table))))
+
+(defun fresh-partition-snapshot-p (relations)
+  "At READ COMMITTED, a root query can wait for a partition and its
+rows to commit. Like PortalStart, take its execution snapshot after
+admission. Nested statements and retained portals keep their horizon."
+  (and (some #'partition-scan-spec-p relations)
+       *backend* (eq (backend-isolation-level *backend*) :read-committed)
+       (not *statement-snapshot-override*)))
+
+(defmacro with-partition-plan-retry ((check &optional (generation (gensym "GENERATION-"))) &body body)
+  "Repeat root planning if catalog publication overtook a partition scan.
+Pass CHECK only to the initial admission. Its nonlocal exit releases the
+waiter's reservation before ownership or output, including for a plan
+which used to have no children. Bound retries under unrelated DDL churn."
+  (let ((done (gensym "DONE-"))
+        (retry (gensym "RETRY-")))
+    `(block ,done
+       (loop repeat 16
+             do (block ,retry
+                  (let ((,generation *catalog-durable-generation*))
+                    (flet ((,check ()
+                             (unless (eql ,generation *catalog-durable-generation*)
+                               (return-from ,retry))))
+                      (declare (dynamic-extent #',check))
+                      (return-from ,done (progn ,@body)))))
+                (check-for-interrupts)
+             finally (ereport "40001" "catalog changed repeatedly during partition planning")))))
+
+(defmacro with-registered-select-relations ((registered-relations relations &optional check)
                                             &body body)
   "Protect every relation and access path before evaluating BODY.
 
@@ -174,7 +214,8 @@ registration-to-DDL handoff free of a lock-order inversion."
         (registered-relfilenodes (gensym "REGISTERED-RELFILENODES-")))
     `(let ((,relation-list (mapcar #'copy-list ,relations)))
        (with-registered-relation-access
-           (,registered-relfilenodes ,xid :read)
+           (,registered-relfilenodes ,xid :read
+                                     ,@(when check `((when (some #'partition-scan-spec-p ,relation-list) ,check))))
            (select-relation-reader-relfilenodes ,relation-list)
            (revalidate-select-relations ,relation-list)
          (let ((,registered-relations ,relation-list))

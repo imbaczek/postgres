@@ -283,6 +283,64 @@ The state survives transaction boundaries until terminal backend cleanup."
                 (setf ,complete t)))
          (unless ,complete (extended-close-portal ,actual-portal))))))
 
+(defun include-sql-routine-partition-reads (prepared routine input-collation)
+  "Like inline_function, analyze a single SELECT before rejecting a
+nontrivial SQL body. Use the analyzer's private relation bindings for
+subqueries, CTE shadowing and view references. Only parents join this
+portal's reader set. The routine admits matching leaves with its actual
+argument values when it runs."
+  (when (and (eq (pg-routine-language routine) :sql) (not (pg-routine-returns-set-p routine)))
+    (handler-case
+        (let ((body (parsed-stored-routine-body routine)))
+          (when (and (null (rest body)) (eq (getf (first body) :type) :select))
+            (with-sql-routine-analysis (routine input-collation)
+              (let ((*prepared-routine-bindings* (make-prepared-routine-bindings :search-path (effective-sql-search-path)))
+                    (*prepared-coercions* nil)
+                    (*record-prepared-coercions-p* nil)
+                    (*select-analysis-only-p* t))
+                (prepare-select (first body))
+                (let ((reads (prepared-routine-bindings-relations *prepared-routine-bindings*)))
+                  (when reads
+                    (loop for (table) being the hash-values of reads
+                          when (pg-class-partitioning table)
+                            do (pushnew table (getf prepared :routine-partition-reads) :test #'eq))))))))
+      ;; A body installed with check_function_bodies off may only be
+      ;; reachable in a skipped arm. Leave its errors to actual execution.
+      (pg-error (e)
+        (when (or (fatal-error-p e) (equal (pg-error-sqlstate e) "57014")) (error e)))))
+  prepared)
+
+(defun unreachable-portal-operands (node skipped)
+  "Exclude arms a constant test discards before SQL function inlining.
+Keep the analyzed tree intact for execution and statement identity."
+  (flet ((literal (form)
+           (if (immutable-literal-expression-p form)
+               (handler-case (eval-expr form #())
+                 (pg-error (e)
+                   (when (or (fatal-error-p e) (equal (pg-error-sqlstate e) "57014")) (error e))
+                   :unknown))
+               :unknown)))
+    (case (first node)
+      (:case
+          (loop with done
+                for (test value) in (second node)
+                do (if done
+                       (progn (push test skipped) (push value skipped))
+                       (case (literal test)
+                         (:unknown)
+                         ((t) (setf done t))
+                         (otherwise (push value skipped))))
+                finally (when done (push (third node) skipped))))
+      ((:and :or)
+       (when (eq (literal (second node)) (eq (first node) :or))
+         (push (third node) skipped)))
+      (:coalesce
+       (loop for (first . rest) on (second node)
+             for value = (literal first)
+             unless (or (eq value +null+) (eq value :unknown))
+               do (setf skipped (append rest skipped)) (return)))))
+  skipped)
+
 (defun bind-select-portal-inline-routines (prepared routine-map)
   "Attach admitted SQL bodies to analyzed calls owned by this portal plan."
   (when (plusp (hash-table-count routine-map))
@@ -295,6 +353,9 @@ The state survives transaction boundaries until terminal backend cleanup."
                    (multiple-value-bind (admitted-p unused identity-p expression)
                        (portal-inline-sql-routine-p routine (third node)
                                                     (getf (cdddr node) :routine-input-collation))
+                     (unless admitted-p
+                       (setf prepared (include-sql-routine-partition-reads
+                                       prepared routine (getf (cdddr node) :routine-input-collation))))
                      (when admitted-p
                        (setf (getf (cdddr node) :portal-inline-routine) routine)
                        (when (and (zerop unused) (consp (third node)) (null (rest (third node))))
@@ -308,11 +369,15 @@ The state survives transaction boundaries until terminal backend cleanup."
                          (setf (getf (cdddr node) :portal-inline-identity-p) t))
                        (when (plusp unused)
                          (setf (getf (cdddr node) :portal-inline-unused-arguments) unused)))))))))
-      (visit-prepared-query-expressions
-       (lambda (node depth)
-         (declare (ignore depth))
-         (bind-call node))
-       prepared)))
+      (let ((skipped nil))
+        (flet ((skip-p (node) (member node skipped :test #'eq)))
+          (visit-prepared-query-expressions
+           (lambda (node depth)
+             (declare (ignore depth))
+             (unless (skip-p node)
+               (setf skipped (unreachable-portal-operands node skipped))
+               (bind-call node)))
+           prepared 0 nil nil #'skip-p)))))
   prepared)
 
 (defun plain-count-projection-p (ast prepared)
@@ -941,7 +1006,7 @@ portal columns and formats. Keep the first successful binding read-only."
     ;; ANALYZE can publish while readers run. Never label an old plan with
     ;; the generation observed after planning or snapshot acquisition.
     (with-query-execution-owner ((extended-select-execution-owner execution))
-      (let ((generation *catalog-durable-generation*))
+      (with-partition-plan-retry (check generation)
         (multiple-value-bind (plan targets columns simple-plan admitted)
             (prepare-observed-select-result ast execution simple-cache generation)
           ;; A validated literal can reuse the same admission checks
@@ -965,7 +1030,8 @@ portal columns and formats. Keep the first successful binding read-only."
                       (setf (extended-statement-parameter-scan statement)
                             (capture-admitted-parameter-scan plan relations generation bound-columns formats
                                                              (extended-select-execution-queryid execution))))
-                    bound-columns))))))))
+                    bound-columns))
+           :partition-check #'check))))))
 
 (defun extended-bind-scan-columns (statement columns codes cached)
   "Share the checked row description for default text output.
@@ -987,7 +1053,10 @@ for an extended-protocol portal and validate its result against Parse.
 ADMITTED carries a simple lookup that needs the general iterator after
 its reader registration and RowDescription have already completed."
   (assert (or (not admitted) snapshot))
-  (let* ((statement (extended-portal-statement portal))
+  (let* ((root-p (and snapshot (not admitted)
+                      (null *query-execution-owner*) (null *plpgsql-routine*)
+                      (zerop *sql-routine-call-depth*)))
+         (statement (extended-portal-statement portal))
          (owner (make-extended-portal-execution-owner portal :suppress-datum-origins t
                                                              :defer-temp-p (and (null snapshot) (extended-statement-parameter-scan statement))))
          (execution (make-extended-select-execution :owner owner)))
@@ -999,10 +1068,13 @@ its reader registration and RowDescription have already completed."
                (setf (extended-select-execution-plan execution) plan
                      (extended-select-execution-targets execution) targets
                      (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
-               (unless snapshot
-                 ;; Wait for recipe-changing writers before taking the RC snapshot.
+               (when (or (not snapshot) (and root-p (fresh-partition-snapshot-p relations)))
+                 ;; The outer statement still protects the planning snapshot.
+                 (when snapshot
+                   (release-snapshot-registration (query-execution-owner-snapshot-registration owner)))
                  (query-execution-owner-acquire-snapshot
-                  owner (lambda (registration) (statement-start registration nil)))
+                  owner (lambda (registration) (statement-start registration nil))))
+               (unless snapshot
                  (multiple-value-bind (bound-columns formats)
                      (extended-bind-scan-columns statement columns result-format-codes cached)
                    (setf columns bound-columns
@@ -1985,13 +2057,14 @@ SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields
   "Plan result columns and optionally retain relation readers for the transaction."
   (let ((*inline-from-sql-set-routines-p* nil)
         (*use-portal-routine-catalog* t))
-    (multiple-value-bind (plan targets columns) (prepare-select-result ast)
-      (declare (ignore targets))
-      (let ((relations (getf (query-plan-prepared plan) :relations)))
-        (when (and register-p relations)
-          (with-registered-select-relations (registered relations)
-            (declare (ignore registered)))))
-      columns)))
+    (with-partition-plan-retry (check)
+      (multiple-value-bind (plan targets columns) (prepare-select-result ast)
+        (declare (ignore targets))
+        (let ((relations (getf (query-plan-prepared plan) :relations)))
+          (when (and register-p relations)
+            (with-registered-select-relations (registered relations #'check)
+              (declare (ignore registered)))))
+        columns))))
 
 (defun extended-statement-returns-rows-p (statement)
   (let ((ast (extended-statement-ast statement)))

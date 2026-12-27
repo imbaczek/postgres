@@ -307,12 +307,30 @@ exact native binding because only that evaluator accepts their private value."
     (visit (query-plan-physical plan)))
   plan)
 
-(defun call-with-admitted-select-plan (plan function)
+(defun call-with-admitted-select-plan (plan function &key partition-check execution-snapshot-p)
   "Call FUNCTION with the plan's registered relations after reconciling its access paths."
-  (declare (dynamic-extent function))
+  (declare (dynamic-extent function partition-check))
   (let ((relations (getf (query-plan-prepared plan) :relations)))
     (if relations
-        (with-registered-select-relations (registered relations)
+        (with-registered-select-relations (registered relations partition-check)
           (reconcile-query-plan-access-paths plan registered)
-          (funcall function registered))
+          (if (and execution-snapshot-p (fresh-partition-snapshot-p registered))
+              (with-statement-snapshot (snap (lambda (token) (statement-start token nil)))
+                (funcall function registered))
+              (funcall function registered)))
         (funcall function nil))))
+
+(defvar *fresh-routine-statement-p* nil
+  "True while the routine statement owns a fresh command snapshot.
+A stable callee nested inside a volatile routine still retains its caller's horizon.")
+
+(defmacro with-admitted-routine-select ((plan targets relations) plan-form &body body)
+  "Repeat only the current SELECT if its partition descriptor changed.
+The admission check ends before any row, STRICT check or routine effect."
+  (let ((check (gensym "CHECK-")))
+    `(with-partition-plan-retry (,check)
+       (let* ((,plan ,plan-form)
+              (,targets (getf (query-plan-prepared ,plan) :targets)))
+         (call-with-admitted-select-plan
+          ,plan (lambda (,relations) ,@body)
+          :partition-check #',check :execution-snapshot-p *fresh-routine-statement-p*)))))

@@ -1096,10 +1096,10 @@ A true fourth value marks a result-descriptor error that precedes volatility che
                       (parse-target-list p)))
            (into (when (and plpgsql-into-p (match-kw p "into"))
                    (cons (match-plpgsql-into-strict p) (parse-plpgsql-target-list p))))
-           (from nil) (from-alias nil) (joins nil) (where nil) (group-by nil) (having nil))
+           (from nil) (from-alias nil) (only-p nil) (joins nil) (where nil) (group-by nil) (having nil))
       (when (and distinct (null targets)) (syntax-error p))
       (when (match-kw p "from")
-        (multiple-value-setq (from from-alias joins) (parse-from p)))
+        (multiple-value-setq (from from-alias joins only-p) (parse-from p)))
       (when (match-kw p "where") (setf where (parse-expr p)))
       (when (match-kw p "group")
         (expect-kw p "by")
@@ -1110,7 +1110,8 @@ A true fourth value marks a result-descriptor error that precedes volatility che
       (list* :type :select :targets targets :from from :from-alias from-alias
              :joins joins :where where :group-by group-by :having having :distinct distinct
              :windows (when (match-kw p "window") (parse-window-clause p))
-             (append (when distinct-on (list :distinct-on distinct-on))
+             (append (when only-p (list :only t))
+                     (when distinct-on (list :distinct-on distinct-on))
                      (when into (list :plpgsql-into into)))))))
 
 (defun values-row-targets (row)
@@ -1140,13 +1141,14 @@ A true fourth value marks a result-descriptor error that precedes volatility che
 
 (defun parse-table-query (p)
   "Normalize TABLE to the SELECT representation used for a wildcard relation scan."
-  ;; The executor only supports scans of relations without inheritance.
-  (let ((source (if (match-kw p "only")
-                    (if (punct-p p #\()
-                        (with-parens (p) (parse-relation-reference p))
-                        (parse-relation-reference p))
-                    (prog1 (parse-relation-reference p) (match-op p "*")))))
-    (list :type :select :targets (list (list :star t)) :from source)))
+  (let* ((only-p (match-kw p "only"))
+         (source (if only-p
+                     (if (punct-p p #\()
+                         (with-parens (p) (parse-relation-reference p))
+                         (parse-relation-reference p))
+                     (prog1 (parse-relation-reference p) (match-op p "*")))))
+    (list* :type :select :targets (list (list :star t)) :from source
+           (when only-p (list :only t)))))
 
 (defun parse-select-operand (p)
   (cond ((match-punct p #\()
@@ -1355,9 +1357,10 @@ A true fourth value marks a result-descriptor error that precedes volatility che
             (make-sql-derived-relation :query query)))))
     (when (and (not lateral) (match-kw p "only"))
       (return-from parse-from-item
-        (if (punct-p p #\()
-            (with-parens (p) (parse-dml-target p))
-            (parse-dml-target p))))
+        (values (if (punct-p p #\()
+                    (with-parens (p) (parse-dml-target p))
+                    (parse-dml-target p))
+                nil t)))
     (let* ((quoted-p (token-quoted-p (pcur p)))
            (name (pident p))
            (schema (when (match-punct p #\.)
@@ -1390,7 +1393,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
 
 (defun parse-from-relation (p)
   "Parse a FROM source with its alias and optional column definitions."
-  (multiple-value-bind (source default-alias) (parse-from-item p)
+  (multiple-value-bind (source default-alias only-p) (parse-from-item p)
     (let* ((query (when (sql-derived-relation-p source) (sql-derived-relation-query source)))
            (function-target (when (getf query :from-function) (first (getf query :targets))))
            (alias default-alias)
@@ -1419,7 +1422,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
             (setf (getf query :column-aliases)
                   (with-parens (p :opening-consumed t) (parse-ident-list p)))))
       (when query (setf (sql-derived-relation-query source) query))
-      (values source alias))))
+      (values source alias only-p))))
 
 (defun parse-join-clause (p)
   (let ((join-type :inner)
@@ -1442,8 +1445,8 @@ A true fourth value marks a result-descriptor error that precedes volatility che
       (when (member join-type '(:left :right :full))
         (match-kw p "outer"))
       (expect-kw p "join"))
-    (multiple-value-bind (table alias) (parse-from-relation p)
-      (let ((join (list :type join-type :table table :alias alias)))
+    (multiple-value-bind (table alias only-p) (parse-from-relation p)
+      (let ((join (list* :type join-type :table table :alias alias (when only-p (list :only t)))))
         (cond
           ((eq join-type :cross)
            (list* :condition :cross join))
@@ -1456,7 +1459,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
            (syntax-error p "expected ON or USING after JOIN")))))))
 
 (defun parse-from (p)
-  (multiple-value-bind (table alias) (parse-from-relation p)
+  (multiple-value-bind (table alias only-p) (parse-from-relation p)
     (let ((joins nil))
       (loop
         (cond
@@ -1464,10 +1467,11 @@ A true fourth value marks a result-descriptor error that precedes volatility che
                (kw-p p "right") (kw-p p "full") (kw-p p "cross"))
            (push (parse-join-clause p) joins))
           ((match-punct p #\,)
-           (multiple-value-bind (source source-alias) (parse-from-relation p)
-             (push (list :type :cross :table source :alias source-alias :from-item-start t) joins)))
+           (multiple-value-bind (source source-alias source-only-p) (parse-from-relation p)
+             (push (list* :type :cross :table source :alias source-alias :from-item-start t
+                          (when source-only-p (list :only t))) joins)))
           (t (return))))
-      (values table alias (nreverse joins)))))
+      (values table alias (nreverse joins) only-p))))
 
 (defun parse-order-list (p &optional call-order-p)
   (loop collect (let* ((start (sql-parser-pos p))
@@ -1640,8 +1644,9 @@ A cast or subscript can bind more tightly than a leading sign."
 (defun parse-dml-source (p)
   ;; Reuse SELECT source planning while keeping the mutation target separate;
   ;; name analysis later applies the stricter FROM/USING target visibility.
-  (multiple-value-bind (from alias joins) (parse-from p)
-    (list :type :select :from from :from-alias alias :joins joins :targets '((:star t)))))
+  (multiple-value-bind (from alias joins only-p) (parse-from p)
+    (list* :type :select :from from :from-alias alias :joins joins :targets '((:star t))
+           (when only-p (list :only t)))))
 
 (defun parse-dml-set-clauses (p)
   "Read scalar and row assignments in destination order for the shared UPDATE analyzer."

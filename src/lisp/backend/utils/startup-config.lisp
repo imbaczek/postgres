@@ -1256,10 +1256,10 @@ Without an installed root, return session rows."
        (when row (list row)))
      (list (session-timeout-settings-row)
            (session-setting-descriptor-row (find-session-setting "deadlock_timeout") configuration)
-           (session-application-name-settings-row configuration)
-           (session-setting-descriptor-row (find-session-setting "work_mem"))
-           (session-setting-descriptor-row (find-session-setting "temp_file_limit"))
-           (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track"))
+           (session-application-name-settings-row configuration))
+     (loop for name in *session-local-descriptor-names*
+           collect (session-setting-descriptor-row (find-session-setting name)))
+     (list (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track"))
            (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track_planning"))))))
 
 (defun startup-setting-show-value (name &optional (configuration (startup-capture-configuration)))

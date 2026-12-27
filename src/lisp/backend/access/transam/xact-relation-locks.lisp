@@ -53,11 +53,14 @@ used for MVCC or capture maps."
           (member owner (gethash relfilenode (if write-p *relation-writers* *relation-readers*))
                   :test #'eql))))))
 
-(defun register-relation-accesses (write-relfilenodes read-relfilenodes xid)
+(defun register-relation-accesses (write-relfilenodes read-relfilenodes xid &optional before-grant)
   "Admit a mutation and all subquery reads atomically.
 A write covers admission for an overlapping read, but ownership records both modes.
 Check the full quota before granting. Reserve capacity before waiting for a gate.
-Mutation capture uses the real XID. Gates and quotas use the canonical owner."
+Mutation capture uses the real XID. Gates and quotas use the canonical owner.
+BEFORE-GRANT may unwind a stale plan before any ownership change. It runs
+inside the registry and must never wait, enter the catalog or take locks."
+  (declare (dynamic-extent before-grant))
   (let ((*relation-acquisition-deadlock-check-at* :unarmed))
     (when (and write-relfilenodes *backend* (eql xid (backend-xid *backend*)))
       (logical-note-xid-mutation-needs-capture-p xid))
@@ -76,6 +79,7 @@ Mutation capture uses the real XID. Gates and quotas use the canonical owner."
                (grant (writes reads request)
                  (when (and (every (lambda (node) (relation-writer-admissible-p node owner)) writes)
                             (every (lambda (node) (reader-ready-p node writes)) reads))
+                   (when before-grant (funcall before-grant))
                    ;; Transfer a reservation to ownership without an interrupt gap;
                    ;; immediate grants likewise check quota before publishing ownership.
                    (sb-sys:without-interrupts

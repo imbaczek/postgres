@@ -234,19 +234,27 @@ Inline this check in the page predicate to avoid a second scan callback."
     (ereport "XX001" "truncated heap attribute"))
   (funcall reader page offset))
 
+(defun signed-scan-datum-type-p (type)
+  "These fixed-width SQL types use signed integer storage and comparison.
+This is a representation check only. Temporal comparisons still require
+matching SQL types before binding the predicate."
+  (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz)))
+
 (defun scan-integer-column-p (columns slot)
   (and slot (< -1 slot (length columns))
        (member (pg-column-type (aref columns slot)) '(:int2 :int4 :int8))))
 
 (defun fixed-integer-column-offset (columns slot)
   "Locate a signed integer key in a canonical fixed prefix."
-  (let ((prefix (and (scan-integer-column-p columns slot)
+  (let ((prefix (and slot (< -1 slot (length columns))
+                     (signed-scan-datum-type-p (pg-column-type (aref columns slot)))
                      (heap-fixed-prefix-end columns slot))))
     (when prefix (align-up prefix (column-align (aref columns slot))))))
 
 (defun make-inline-integer-reader (columns varlena-slot key-slot)
   "Read an integer in a canonical fixed prefix or after one tested inline varlena field."
-  (when (scan-integer-column-p columns key-slot)
+  (when (and key-slot (< -1 key-slot (length columns))
+             (signed-scan-datum-type-p (pg-column-type (aref columns key-slot))))
     (let* ((column (aref columns key-slot))
            (reader (fixed-heap-column-reader column))
            (width (column-fixed-size column))
@@ -1547,8 +1555,10 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
         :scratch scratch :toast-count-p toast-count-p :pattern-slot pattern-slot
         :ephemeral-slot ephemeral-slot)))))
 
-(defun make-append-sql-iterator (arms relations &optional tagged-p)
-  "Stream coerced append rows. TAGGED-P marks the two SetOp arms as 0 and 1."
+(defun make-append-sql-iterator (arms relations &optional tagged-p partition-parent
+                                                  (open-input #'make-physical-plan-iterator))
+  "Stream Append rows. SetOp tags the coerced inputs as 0 and 1. Partition
+scans already produce the logical row, including TOAST and presence data."
   (let ((remaining arms) (input nil) (coercions nil) (arm-index nil))
     (make-sql-iterator
      (lambda ()
@@ -1558,9 +1568,10 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
            (let ((arm (pop remaining)))
              (setf coercions (first arm)
                    arm-index (when tagged-p (if remaining 0 1))
-                   input (make-physical-plan-iterator (second arm) relations))))
+                   input (funcall open-input (second arm) relations))))
          (multiple-value-bind (row present origins toast presence) (sql-iterator-next input)
-           (declare (ignore toast))
+           (when (and present partition-parent)
+             (return (values row t origins toast presence)))
            (let ((*query-row-presence* presence))
              (if present
                  (multiple-value-bind (projected result-origins)
@@ -4715,11 +4726,9 @@ integer words directly, splitting int8 so neither half needs a bignum."
            (outer (and outer-column (vectorp (caar *subquery-outer-frames*))
                        (<= 1 (second outer-column) (length (caar *subquery-outer-frames*)))
                        (member (expr-type literal) '(:int2 :int4 :int8 :uuid :varchar :text))))
-           (parameter (and (eq (first literal) :parameter)
-                           (member (expr-type column) '(:int2 :int4 :int8))
-                           (member (expr-type literal) '(:int2 :int4 :int8))
-                           (vectorp *query-parameter-values*)
-                           (<= 1 (second literal) (length *query-parameter-values*))))
+           (parameter (and (bound-scan-parameter-p literal)
+                           (signed-scan-datum-type-p (expr-type column))
+                           (signed-scan-datum-type-p (expr-type literal))))
            (compare (scalar-scan-comparator (expr-type column)))
            (accept
              (cond ((string= operator "=") #'zerop)
@@ -4737,7 +4746,7 @@ integer words directly, splitting int8 so neither half needs a bignum."
                (constant (cond (outer (eval-outer-reference literal))
                                (parameter (query-parameter-slot (second literal) *query-parameter-values*))
                                (t (second literal))))
-               (integer-operator (when (member (expr-type column) '(:int2 :int4 :int8))
+               (integer-operator (when (signed-scan-datum-type-p (expr-type column))
                                    (signed-integer-filter-operator operator reversed-p)))
                (accept-value
                  (if integer-operator
@@ -5277,8 +5286,8 @@ raise errors or have side effects. Leave mixed expressions to EVAL-EXPR.
 Return column/literal tests for early rejection and a third value indicating
 whether those bindings cover the whole conjunction."
   (flet ((integer-operand-p (operand)
-           (and (member (first operand) '(:col :const))
-                (member (expr-type operand) '(:int2 :int4 :int8)))))
+           (and (or (member (first operand) '(:col :const)) (bound-scan-parameter-p operand))
+                (signed-scan-datum-type-p (expr-type operand)))))
     (let ((tests nil) (bindings nil) (complete page-tests-p))
       (dolist (term (where-conjuncts qual))
         (multiple-value-bind (test slot accept)
@@ -5316,6 +5325,19 @@ The ordinary comparison evaluates both sides, including checked arithmetic."
          (residual (index-scan-residual-filter qual child relations))
          (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
                         (gethash node (query-plan-metadata *cte-active-plan*)))))
+    ;; Pass the full predicate to each leaf so it can select the same
+    ;; page reader as a direct query. EXPLAIN keeps its original nodes.
+    (when (and (eq (first child) :append) (fourth child)
+               (not *query-plan-instrumentation-p*) (not probe) (not only-slot)
+               (eq make-input #'make-physical-plan-iterator))
+      (return-from make-physical-filter-iterator
+        (make-append-sql-iterator
+         (second child) relations nil (fourth child)
+         (lambda (leaf registered)
+           (let ((filter (list :filter qual leaf)))
+             (if count-only-p
+                 (make-count-input-iterator filter registered)
+                 (make-physical-filter-iterator filter registered)))))))
     (when count-only-p
       (let ((scan (make-count-regex-column-scan qual child relations)))
         (when scan (return-from make-physical-filter-iterator scan))))
@@ -5367,6 +5389,10 @@ The ordinary comparison evaluates both sides, including checked arithmetic."
   (if *query-plan-instrumentation-p*
       (make-physical-plan-iterator node relations)
       (case (first node)
+        (:append (if (fourth node)
+                     (make-append-sql-iterator (second node) relations nil (fourth node)
+                                               #'make-count-input-iterator)
+                     (make-physical-plan-iterator node relations)))
         (:seq-scan (make-select-scan-iterator node relations nil nil t))
         (:filter (or (make-scalar-heap-reduction node relations)
                      (make-physical-filter-iterator node relations t)))
@@ -5496,7 +5522,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             ((eq type :uuid)
              (let ((layout (and span (make-fixed-heap-row-layout columns))))
                (when layout (make-fixed-uuid-page-predicate layout slot span))))
-            ((member type '(:int2 :int4 :int8))
+            ((signed-scan-datum-type-p type)
              (make-integer-column-page-predicate columns slot accept))))))
 
 (defun make-inline-aggregate-reader (columns slot)
@@ -5581,6 +5607,8 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
 
 (defun make-aggregate-value-reader (table slot qual snapshot)
   "Decline unsupported filters before opening the scalar scan."
+  (when (eq (first qual) :and)
+    (return-from make-aggregate-value-reader (make-integer-scalar-reader table slot qual)))
   (if qual
       (multiple-value-bind (test filter-slot accept span) (bind-scan-column-filter qual t)
         (when test (make-scalar-page-reader table slot snapshot test filter-slot accept span)))
@@ -5731,7 +5759,10 @@ any conjunct needs ordinary row evaluation. Noncanonical tuples still
 use the same bound tests on a deformed row."
   (multiple-value-bind (test bindings covered) (bind-integer-scan-conjunction qual t)
     (when (and bindings covered)
-      (let* ((columns (pg-class-columns table))
+      ;; COUNT(*) needs a match marker. The first accepted operand
+      ;; already supplies one, including when its value is zero.
+      (let* ((slot (or slot (caar bindings)))
+             (columns (pg-class-columns table))
              (reader (bind-integer-scalar-page-reader columns slot bindings))
              (last (reduce #'max bindings :key #'car :initial-value slot))
              (scratch nil))
@@ -6240,7 +6271,7 @@ to plain columns so no expression can retain the scan environment."
     (:worktable-scan (make-cte-worktable-iterator (physical-scan-relation node relations)))
     (:recursive-union (make-recursive-union-iterator node relations))
     (:with-ctes (make-with-ctes-iterator (second node) (third node) relations))
-    (:append (make-append-sql-iterator (second node) relations (third node)))
+    (:append (make-append-sql-iterator (second node) relations (third node) (fourth node)))
     (:set-op (make-set-operation-iterator (second node) (make-physical-plan-iterator (third node) relations)))
     (:subquery-scan (make-subquery-scan-iterator node relations))
     (:filter (make-physical-filter-iterator node relations))

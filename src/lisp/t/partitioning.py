@@ -163,11 +163,12 @@ def verify_precision(db):
            "FOR VALUES FROM ('2000-01-01 00:00:01.5') TO ('2000-01-01 00:00:02.49')", "42P17")
 
 
-def wait_on_relation(observer, pid, future):
+def wait_on_relation(observer, pid, future, *, reader_held=False):
     def waiting():
         assert not future.done(), future.result()
-        return observer.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
-                              f"WHERE pid={pid}") == [["Lock", "relation"]]
+        state = observer.query("SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                               f"WHERE pid={pid}")
+        return state == [["Lock", "relation"]] or (reader_held and state == [["Lock", "transactionid"]])
     wait_for("exclusive relation admission", waiting)
 
 
@@ -256,6 +257,343 @@ def verify_catalog(db):
         db("CREATE TABLE clash PARTITION OF rt FOR VALUES FROM (-1) TO (1)", "42P17")
 
 
+def verify_scan_result(db, parent, leaves, where, order="k"):
+    """Build the oracle from direct leaf access, without consulting pg_inherits."""
+    sql = f"SELECT * FROM {parent} WHERE {where} ORDER BY {order}"
+    direct = " UNION ALL ".join(f"SELECT * FROM {name} WHERE {where}" for name in leaves)
+    rows = db(sql)
+    expected = db(direct + f" ORDER BY {order}")
+    assert rows == expected, (sql, rows, expected)
+
+
+def verify_parent_scans(db):
+    from parking_wire import explain_text
+
+    db("CREATE TABLE bare(k bigint, v text) PARTITION BY RANGE(k)")
+    assert db("SELECT * FROM bare") == []
+    assert db("SELECT count(*) FROM bare") == [["0"]]
+    leaves = ("rt_lo", "rt_mid", "rt_hi")
+    for clause, mask in (
+        ("true", 7), ("k IS NULL", 0), ("k IS NOT NULL", 7), ("k = NULL", 0),
+        ("k = 10", 0), ("k=11", 4), ("k = -1", 1), ("0=k", 2),
+        ("k=-9223372036854775808", 1), ("k=9223372036854775807", 4),
+        ("k < 0", 1), ("k <= 0", 3), ("0 <= k", 6), ("10 > k", 3),
+        ("k >= 0 AND k < 10", 2), ("k > 11 AND k < 0", 0),
+        ("k BETWEEN -1 AND 10", 3), ("k = -1 OR k = 11", 5),
+        ("k=1 OR v='max'", 7), ("k=1 OR k+0=-1", 7),
+        ("k>=0 AND (k=0 OR v='gap')", 6), ("k=10 OR k=0", 2),
+        ("k::numeric > -3.1", 7), ("k BETWEEN 0 AND 9 AND v='last'", 2),
+    ):
+        verify_scan_result(db, "rt", leaves, clause)
+        sql = "EXPLAIN (COSTS OFF) SELECT * FROM rt WHERE " + clause
+        plan = explain_text(db.local, sql)
+        selected = sum(1 << i for i, leaf in enumerate(leaves) if leaf in plan)
+        assert selected == mask, (sql, plan, selected, mask)
+        assert f"Subplans Removed: {len(leaves) - mask.bit_count()}" in plan, (sql, plan)
+    for clause in ("k = 'infinity'", "k >= 'infinity'", "k < 'infinity'",
+                   "k = '-infinity'", "k > '2024-02-29 12:00'"):
+        verify_scan_result(db, "ts", ("ts_mid", "ts_end"), clause)
+    verify_scan_result(db, "events", ("march",), "ts='2026-03-01 02:00:00+02'", "ts")
+    db("SELECT v, count(*) FROM rt GROUP BY v ORDER BY v")
+    db("SELECT DISTINCT v FROM rt WHERE k>=0 ORDER BY v LIMIT 2")
+    db("SELECT * FROM (SELECT * FROM rt WHERE k BETWEEN -1 AND 11) s ORDER BY k")
+    db("WITH s AS (SELECT * FROM rt WHERE k < 10) SELECT v FROM s ORDER BY v")
+    db("SELECT v FROM rt WHERE k=0 UNION ALL SELECT v FROM rt WHERE k<0 ORDER BY v")
+    db("SELECT a.k,b.v FROM rt a JOIN rt b ON a.k=b.k WHERE a.k<10 ORDER BY a.k")
+    db("SELECT a.k FROM rt a LEFT JOIN rt b ON a.k=b.k WHERE b.k IS NULL ORDER BY a.k")
+    db("SELECT k FROM rt WHERE k IN (SELECT k FROM rt WHERE k<0) ORDER BY k")
+    db("SELECT count(*),min(k),max(k) FROM rt")
+    db("CREATE VIEW recent AS SELECT * FROM rt WHERE k>=0")
+    db("SELECT v FROM recent ORDER BY k")
+    db("DROP VIEW recent")
+    assert db("TABLE ONLY (rt)") == []
+    assert db("SELECT count(*) FROM ONLY rt") == [["0"]]
+    db("SELECT a.k,b.v FROM rt a LEFT JOIN ONLY rt b ON a.k=b.k ORDER BY a.k")
+    db("SELECT count(*) FROM ONLY rt a CROSS JOIN rt b")
+    db("SELECT count(*) FROM rt a, ONLY rt b")
+    db("CREATE VIEW no_arms AS SELECT k FROM ONLY rt")
+    assert db("SELECT * FROM no_arms") == []
+    db("DROP VIEW no_arms")
+    only = explain_text(db.local, "EXPLAIN (COSTS OFF) SELECT * FROM ONLY rt")
+    assert "Subplans Removed" not in only and not any(leaf in only for leaf in leaves), only
+    assert db("SHOW enable_partition_pruning") == [["on"]]
+    db("BEGIN")
+    db("SET LOCAL enable_partition_pruning = off")
+    db("SAVEPOINT pruning")
+    assert db("SELECT set_config('enable_partition_pruning','on',true)") == [["on"]]
+    db("ROLLBACK TO pruning")
+    assert db("SHOW enable_partition_pruning") == [["off"]]
+    full = explain_text(db.local, "EXPLAIN (COSTS OFF) SELECT * FROM rt WHERE k=0")
+    assert "Subplans Removed: 0" in full and all(leaf in full for leaf in leaves), full
+    verify_scan_result(db, "rt", leaves, "k=0")
+    db("COMMIT")
+    assert db("SHOW enable_partition_pruning") == [["on"]]
+    db("BEGIN")
+    db("SET enable_partition_pruning=off")
+    db("ROLLBACK")
+    assert db("SHOW enable_partition_pruning") == [["on"]]
+    db("SET enable_partition_pruning = nonsense", "22023")
+    db("SELECT name,setting,context,vartype FROM pg_settings "
+       "WHERE name='enable_partition_pruning'")
+
+
+def verify_scan_filters(db):
+    """Cover heap predicates, null bitmaps and layouts with a variable prefix."""
+    db("CREATE TABLE mixed(k bigint,i int,s smallint,d date,t time,u timestamp,z timestamptz,"
+       "v varchar(127)) PARTITION BY RANGE(k)")
+    for i, lo in enumerate((-1, 0)):
+        db(f"CREATE TABLE mixed_{i} PARTITION OF mixed FOR VALUES FROM ({lo}) TO ({lo+1})")
+        db(f"INSERT INTO mixed_{i} VALUES ({lo},NULL,NULL,NULL,NULL,NULL,NULL,NULL),"
+           f"({lo},-2,1,'2024-02-29','08:00','infinity','-infinity','x'),"
+           f"({lo},0,3,'2025-03-01','09:00','2025-01-01','2025-01-01','{'x'*127}')")
+    for clause, count in (
+        ("i>=-3 AND i<0", 2), ("s>1 AND 3>=s", 2), ("k>=-1 AND i<1", 4),
+        ("d>='2024-02-29' AND d<'2024-03-01'", 2), ("t>='07:00' AND t<'09:00'", 2),
+        ("u>='2024-01-01' AND u<'infinity'", 2), ("z>'-infinity' AND z<='infinity'", 2),
+        ("k>=-1 AND s=3 AND i=0", 2), ("k<0 AND i IS NULL", 1),
+        ("k>=-1 AND i/2=0", 2), ("u=z AND k>=0", 1),
+        ("s IS NULL OR k>=0", 4), ("k=0 AND k=0", 3),
+    ):
+        assert db("SELECT count(*) FROM mixed WHERE " + clause) == [[str(count)]]
+        db("SELECT count(*),sum(i),min(k),max(k) FROM mixed WHERE " + clause)
+        db("SELECT k,i,s,d,t,u,z,v FROM mixed WHERE " + clause + " ORDER BY k,i")
+    db("CREATE TABLE late(v text,k bigint) PARTITION BY RANGE(k)")
+    db("CREATE TABLE late_a PARTITION OF late FOR VALUES FROM (0) TO (100)")
+    db("INSERT INTO late_a VALUES ('x',1),(NULL,2),('" + "y"*9000 + "',3)")
+    db("SELECT count(*),min(k),max(k) FROM late WHERE k>=2 AND k<4")
+    db("SELECT count(*) FROM late WHERE k>=2 AND k<4")
+    db("SELECT length(v),k FROM late WHERE k>=2 AND k<4 ORDER BY k")
+
+
+def verify_explain_binds(db):
+    from binary_values import bind, cycle, frame, parse
+
+    name = b"p17_explain"
+    query = "EXPLAIN (COSTS OFF) SELECT v FROM rt WHERE k = $1"
+    for peer in (db.local, db.reference):
+        assert cycle(peer, [parse(query, (20,), name)]) == []
+    for value, expected in ((b"-1", {"rt_lo"}), (b"10", set()), (b"0", {"rt_mid"}),
+                            (None, set()), (b"11", {"rt_hi"})):
+        for peer in (db.local, db.reference):
+            packets = [bind([value], statement=name), frame(b"E", bytes(5))]
+            result = cycle(peer, packets, portal_control=True)
+            assert result[-1] == (b"C", b"EXPLAIN\0"), result
+            plan = "\n".join(peer.data_row(body)[0] for kind, body in result if kind == b"D")
+            actual = {leaf for leaf in ("rt_lo", "rt_mid", "rt_hi") if leaf in plan}
+            assert actual == expected, (value, actual, expected, plan)
+            if peer is db.local:
+                assert f"Subplans Removed: {3-len(expected)}" in plan, plan
+
+
+def verify_binds(db):
+    """Reuse one Parse across values, including an empty plan followed by DDL."""
+    from binary_values import bind, cycle, frame, parse
+
+    peers = (db.reference, db.local)
+    name = b"p17"
+    sql = "SELECT k,v FROM rt WHERE k >= $1 AND k < $2 ORDER BY k"
+    for peer in peers:
+        assert cycle(peer, [parse(sql, (20, 20), name)]) == []
+
+    def fetch(lo, hi):
+        values = [str(x).encode() if x is not None else None for x in (lo, hi)]
+        request = [bind(values, statement=name), frame(b"E", b"\0" * 5)]
+        expected, actual = [cycle(peer, request, portal_control=True) for peer in peers]
+        assert expected == actual, (values, expected, actual)
+        rows = [db.local.data_row(row) for kind, row in actual if kind == b"D"]
+        assert actual[-1] == (b"C", f"SELECT {len(rows)}\0".encode()), actual
+        return rows
+
+    for lo, hi in ((0, 10), (11, 12), (-2, 1), (None, 100), (10, 11)):
+        assert fetch(lo, hi) == db(f"SELECT * FROM rt WHERE k>={lo if lo is not None else 'NULL'} "
+                                   f"AND k<{hi} ORDER BY k")
+    db("CREATE TABLE rt_gap PARTITION OF rt FOR VALUES FROM (10) TO (11)")
+    db("INSERT INTO rt_gap VALUES(10,'new')")
+    assert fetch(10, 11) == [["10", "new"]]
+
+
+def copy_out(conn, sql):
+    conn.send(b"Q", sql.encode() + b"\0")
+    frames = []
+    while True:
+        kind, data = conn.receive()
+        frames.append((kind, data))
+        if kind == b"Z":
+            return frames
+
+
+def verify_scan_admission(port):
+    """The first committed leaf must be visible after reader admission."""
+    from binary_values import bind, cycle, frame, parse
+
+    with ExitStack() as stack:
+        holder, waiter, observer = [stack.enter_context(closing(Connection(port))) for _ in range(3)]
+        pid = waiter.query("SELECT pg_backend_pid()")[0][0]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        for mode in ("select", "rollback", "explain", "parse", "bind", "direct", "query", "declare", "analyze", "cancel"):
+            name = "first_" + mode
+            holder.query(f"CREATE TABLE {name}(k bigint) PARTITION BY RANGE(k)")
+            query = f"SELECT * FROM {name} WHERE k=1"
+            parse_packet = parse(query, name=name.encode())
+            if mode == "bind":
+                assert cycle(waiter, [parse_packet]) == []
+            holder.query("BEGIN")
+            holder.query(f"CREATE TABLE {name}_a PARTITION OF {name} FOR VALUES FROM(0) TO(3)")
+            holder.query(f"INSERT INTO {name}_a VALUES(1)")
+            if mode == "declare":
+                waiter.query("BEGIN")
+                pending = pool.submit(waiter.observe, "DECLARE rc CURSOR FOR " + query)
+            elif mode in ("direct", "query"):
+                source = name if mode == "direct" else f"({query})"
+                pending = pool.submit(copy_out, waiter, f"COPY {source} TO STDOUT")
+            elif mode == "parse":
+                pending = pool.submit(cycle, waiter, [parse_packet])
+            elif mode == "bind":
+                pending = pool.submit(cycle, waiter, [bind(statement=name.encode()), frame(b"E", b"\0" * 5)])
+            else:
+                prefix = {"explain": "EXPLAIN (COSTS OFF) ",
+                          "analyze": "EXPLAIN (ANALYZE, COSTS OFF) "}.get(mode, "")
+                pending = pool.submit(waiter.observe, prefix + query)
+            try:
+                wait_on_relation(observer, pid, pending)
+                if mode == "cancel":
+                    assert observer.query(f"SELECT pg_cancel_backend({pid})") == [["t"]]
+                    assert pending.result(5) == ("error", "57014")
+            finally:
+                holder.query("ROLLBACK" if mode == "rollback" else "COMMIT")
+            outcome = pending.result(5)
+            if mode in ("direct", "query"):
+                # COPY sees the new hierarchy through its original utility snapshot.
+                assert outcome == [(b"H", b"\0\0\1\0\0"), (b"c", b""),
+                                   (b"C", b"COPY 0\0"), (b"Z", b"I")], outcome
+                assert copy_out(waiter, f"COPY {source} TO STDOUT") == [
+                    (b"H", b"\0\0\1\0\0"), (b"d", b"1\n"), (b"c", b""),
+                    (b"C", b"COPY 1\0"), (b"Z", b"I")]
+            elif mode == "declare":
+                assert outcome == ("rows", [], [], ["DECLARE CURSOR"]), outcome
+                holder.query(f"INSERT INTO {name}_a VALUES(1)")
+                assert waiter.query("FETCH ALL FROM rc") == [["1"]]
+                waiter.query("COMMIT")
+                assert waiter.query(query) == [["1"], ["1"]]
+                continue
+            elif mode == "analyze":
+                assert outcome[0] == "rows" and any(name + "_a" in line and "rows=1.00 " in line
+                                                    for [line] in outcome[2]), outcome
+            elif mode == "parse":
+                assert outcome == [], outcome
+            elif mode == "bind":
+                assert [waiter.data_row(row) for kind, row in outcome if kind == b"D"] == [["1"]], outcome
+            elif mode == "explain":
+                assert outcome[0] == "rows" and name + "_a" in str(outcome[2]), outcome
+            elif mode != "cancel":
+                assert outcome[0] == "rows" and outcome[2] == ([] if mode == "rollback" else [["1"]]), outcome
+            assert waiter.query(query) == ([] if mode == "rollback" else [["1"]])
+
+
+def verify_routine_admission(port):
+    """Retry the affected SELECT, preserving volatility and earlier routine effects."""
+    with ExitStack() as stack:
+        holder, waiter, observer = [stack.enter_context(closing(Connection(port))) for _ in range(3)]
+        pid = waiter.query("SELECT pg_backend_pid()")[0][0]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        holder.query("CREATE TABLE side_effect(k bigint)")
+        for mode, language, expected in (("saved", "plpgsql stable", "0"),
+                                         ("fresh", "plpgsql volatile", "1"),
+                                         ("scalar", "sql stable", "1"),
+                                         ("nested", "sql stable", "1"),
+                                         ("cte", "sql stable", "1"),
+                                         ("derived", "sql stable", "1"),
+                                         ("sql", "sql volatile", "1"),
+                                         ("many", "sql volatile", "1"),
+                                         ("plan", "plpgsql volatile", "1.00")):
+            name = "nested_" + mode
+            holder.query(f"CREATE TABLE {name}(k bigint) PARTITION BY RANGE(k)")
+            body = f"SELECT count(*) FROM {name}"
+            result_type, source = "bigint", f"fn_{mode}()"
+            if mode == "nested":
+                body = f"SELECT ({body})"
+            elif mode == "cte":
+                body = f"WITH s AS (SELECT * FROM {name}) SELECT count(*) FROM s"
+            elif mode == "derived":
+                body = f"SELECT count(*) FROM (SELECT * FROM {name}) AS s"
+            elif mode == "many":
+                body = f"INSERT INTO side_effect VALUES(9); {body}"
+                result_type, source = "setof bigint", "* FROM " + source
+            elif mode == "plan":
+                result_type, source = "setof text", "* FROM " + source
+                body = f"BEGIN RETURN QUERY EXPLAIN (ANALYZE, COSTS OFF) SELECT k FROM {name}; END"
+            elif language.startswith("plpgsql"):
+                body = f"DECLARE v bigint; BEGIN SELECT count(*) INTO v FROM {name}; RETURN v; END"
+            holder.query(f"CREATE FUNCTION fn_{mode}() RETURNS {result_type} LANGUAGE {language} AS '{body}'")
+            holder.query("BEGIN")
+            holder.query(f"CREATE TABLE {name}_a PARTITION OF {name} FOR VALUES FROM(0) TO(3)")
+            holder.query(f"INSERT INTO {name}_a VALUES(1)")
+            try:
+                if mode == "scalar":
+                    # The analyzer may see the call, but folding removes it
+                    # before inlining could acquire the parent read lock.
+                    for expr in ("CASE WHEN false THEN fn_scalar() ELSE 0 END",
+                                 "CASE WHEN 1=1 THEN 0 ELSE fn_scalar() END",
+                                 "CASE WHEN null THEN (SELECT fn_scalar()) ELSE 0 END",
+                                 "COALESCE(0, fn_scalar())",
+                                 "CASE WHEN false AND fn_scalar()=1 THEN 1 ELSE 0 END"):
+                        skipped = pool.submit(waiter.query, "SELECT " + expr)
+                        assert skipped.result(3) == [["0"]], expr
+                pending = pool.submit(waiter.observe, "SELECT " + source)
+                wait_on_relation(observer, pid, pending)
+            finally:
+                holder.query("COMMIT")
+            outcome = pending.result(5)
+            if mode == "plan":
+                assert outcome[0] == "rows" and any(
+                    name + "_a" in line and f"rows={expected} " in line for (line,) in outcome[2]), outcome
+            else:
+                assert outcome[0] == "rows" and outcome[2] == [[expected]], (mode, outcome)
+        assert observer.query("SELECT k FROM side_effect") == [["9"]]
+
+
+def verify_scan_lifetime(port):
+    """Hold a reader at each retained stage and prove it blocks creation."""
+    from binary_values import bind, cycle, frame, parse
+    import struct
+
+    with ExitStack() as stack:
+        reader, writer, observer = [stack.enter_context(closing(Connection(port))) for _ in range(3)]
+        pid = writer.query("SELECT pg_backend_pid()")[0][0]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        for mode in ("empty", "bind", "suspended"):
+            name = "portal_" + mode
+            reader.query(f"CREATE TABLE {name}(k bigint) PARTITION BY RANGE(k)")
+            if mode != "empty":
+                reader.query(f"CREATE TABLE {name}_a PARTITION OF {name} FOR VALUES FROM(0) TO(3)")
+                reader.query(f"INSERT INTO {name}_a VALUES(1),(2)")
+            sql = f"SELECT k FROM {name} WHERE k >= $1 ORDER BY k"
+            assert cycle(reader, [parse(sql, (20,), name.encode())]) == []
+            reader.query("BEGIN")
+            execute = frame(b"E", b"active\0" + struct.pack("!I", 1))
+            packets = [bind([b"0"], statement=name.encode(), portal=b"active")]
+            if mode == "suspended":
+                packets.append(execute)
+            data = cycle(reader, packets, portal_control=True)
+            if mode == "suspended":
+                assert data[-1] == (b"s", b"") and reader.data_row(data[0][1]) == ["1"], data
+            else:
+                assert data == [], data
+            pending = pool.submit(writer.observe,
+                                  f"CREATE TABLE {name}_b PARTITION OF {name} FOR VALUES FROM(3) TO(6)")
+            try:
+                wait_on_relation(observer, pid, pending, reader_held=True)
+                rest = cycle(reader, [frame(b"E", b"active\0" + bytes(4))], portal_control=True)
+                rows = [reader.data_row(body) for kind, body in rest if kind == b"D"]
+                assert rows == {"empty": [], "bind": [["1"], ["2"]], "suspended": [["2"]]}[mode], rest
+                assert not pending.done()
+            finally:
+                reader.query("COMMIT")
+            assert pending.result(5) == ("rows", [], [], ["CREATE TABLE"]), pending.result()
+            writer.query(f"INSERT INTO {name}_b VALUES(4)")
+            again = cycle(reader, [bind([b"3"], statement=name.encode()), frame(b"E", bytes(5))])
+            assert [reader.data_row(body) for kind, body in again if kind == b"D"] == [["4"]], again
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -271,9 +609,16 @@ def main():
             verify_precision(db)
             verify_catalog(db)
             verify_unsupported_operations(db)
+            verify_parent_scans(db)
+            verify_scan_filters(db)
+            verify_explain_binds(db)
+            verify_binds(db)
             for target in (port, server.port):
                 verify_creation_locking(target)
-            print("PASS four CREATE races on each engine")
+                verify_scan_admission(target)
+                verify_scan_lifetime(target)
+                verify_routine_admission(target)
+            print("PASS four CREATE, ten reader admission, nine routine and three portal races on each engine")
             print(f"PASS {db.count} paired partition statements including restart")
 
 

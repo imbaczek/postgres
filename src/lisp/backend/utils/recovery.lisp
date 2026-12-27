@@ -7,7 +7,13 @@
 
 (declaim (ftype function session-synchronous-commit-policy))
 
-(defparameter *session-local-setting-names* '("application_name" "synchronous_commit" "work_mem" "temp_file_limit" "search_path" "timezone"))
+(defparameter *session-local-descriptor-names*
+  '("work_mem" "temp_file_limit" "enable_partition_pruning")
+  "Settings for which SET LOCAL can use the descriptor's normalizer.")
+
+(defparameter *session-local-setting-names*
+  (append '("application_name" "synchronous_commit" "search_path" "timezone")
+          *session-local-descriptor-names*))
 
 (declaim (ftype function sync-replication-monitoring-snapshots-under-lock))
 
