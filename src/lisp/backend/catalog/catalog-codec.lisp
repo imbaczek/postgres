@@ -331,21 +331,30 @@ Typed leaves use the same encoding as catalog persistence."
                                                          :encode (lambda (value) (coerce value 'list))
                                                          :decode (lambda (value) (when value (coerce value 'simple-vector)))))
 
-(defun partitioning-to-sexp (descriptor &optional
-                                          (ranges (map 'list #'partition-bound-to-sexp
-                                                       (partition-descriptor-ranges descriptor))))
-  (list (partition-descriptor-parent-oid descriptor)
-        (partition-descriptor-attnum descriptor)
-        (partition-descriptor-type descriptor)
-        (partition-descriptor-generation descriptor)
-        ranges))
+(defmacro define-positional-catalog-snapshot ((encoder matcher) (object old) &body fields)
+  "Keep a positional snapshot and its exact-length matcher in field order.
+Each field gives its encoding and optionally a cheaper check against OLD.
+These lists lack the keys and optional fields of DEFINE-CATALOG-CODEC."
+  (let ((saved (gensym "SAVED")))
+    `(progn
+       (defun ,encoder (,object)
+         (list ,@(mapcar #'first fields)))
+       (defun ,matcher (,object ,saved)
+         (and ,@(loop for (encoding match) in fields
+                      collect `(and (consp ,saved)
+                                    (let ((,old (pop ,saved)))
+                                      ,(or match `(equal ,old ,encoding)))))
+              (null ,saved))))))
 
-(defun partitioning-matches-sexp-p (descriptor saved)
-  "Check the header using the codec, then walk bounds without rebuilding the list."
-  (let ((ranges (fifth saved)))
-    (and (equal (partitioning-to-sexp descriptor ranges) saved)
-         (catalog-vector-matches-sexp-p (partition-descriptor-ranges descriptor)
-                                        ranges #'partition-bound-matches-sexp-p))))
+(define-positional-catalog-snapshot (partitioning-to-sexp partitioning-matches-sexp-p)
+    (descriptor old)
+  ((partition-descriptor-parent-oid descriptor))
+  ((partition-descriptor-attnum descriptor))
+  ((partition-descriptor-type descriptor))
+  ((partition-descriptor-generation descriptor))
+  ((map 'list #'partition-bound-to-sexp (partition-descriptor-ranges descriptor))
+   (catalog-vector-matches-sexp-p (partition-descriptor-ranges descriptor)
+                                  old #'partition-bound-matches-sexp-p)))
 
 (defun partitioning-from-sexp (sexp)
   (when sexp

@@ -3,14 +3,11 @@
 (in-package #:pg)
 
 (defun wal-append-catalog-chunks (payload count)
-  (let ((chunk-size (- +wal-segment-size+ +wal-header-size+
-                       +wal-catalog-chunk-header-size+)))
-    (loop for index from 0 below count
-          for start = (* index chunk-size)
-          for stop = (min (length payload) (+ start chunk-size))
-          do (wal-append-record
-              +wal-record-catalog-chunk+ 0
-              payload start stop nil (wal-encode-catalog-chunk-payload nil index count))))
+  (loop for index from 0 below count
+        for start = (* index +wal-catalog-chunk-size+)
+        for end = (min (length payload) (+ start +wal-catalog-chunk-size+))
+        for prefix = (wal-encode-catalog-chunk-payload nil index count)
+        do (wal-append-record +wal-record-catalog-chunk+ 0 payload start end nil prefix))
   (values))
 
 (defun wal-defer-relation-delete (relfilenode)

@@ -245,6 +245,10 @@ its behavior and allocation.  The record format uses CRC32C (Castagnoli)."
 
 (defconstant +wal-catalog-chunk-header-size+ 8)
 
+(defconstant +wal-catalog-chunk-size+
+  (- +wal-segment-size+ +wal-header-size+ +wal-catalog-chunk-header-size+)
+  "Maximum catalog bytes per record. The count, writer and replay must agree on segment boundaries.")
+
 (defun wal-encode-catalog-payload (bytes deletes)
   (let* ((payload (make-array (+ 8 (* 4 (length deletes)) (length bytes))
                               :element-type '(unsigned-byte 8)
@@ -308,9 +312,7 @@ copying the complete image."
             (when copy-bytes-p (subseq payload +wal-catalog-chunk-header-size+)))))
 
 (defun wal-catalog-chunk-count (payload)
-  (let* ((chunk-size (- +wal-segment-size+ +wal-header-size+
-                        +wal-catalog-chunk-header-size+))
-         (count (ceiling (length payload) chunk-size)))
+  (let ((count (ceiling (length payload) +wal-catalog-chunk-size+)))
     (unless (<= count #xFFFFFFFF)
       (error "WAL catalog image requires too many chunks"))
     count))

@@ -3079,6 +3079,18 @@
       (setf (pg-class-name table) (coerce "stock" '(simple-array character (*))))
       (rove:ok (catalog-image-matches-printer-p))))
 
+(rove:deftest catalog-positional-snapshots-require-every-field
+    (let* ((descriptor (build-range-descriptor 42 1 :int8 7 nil))
+           (parent (make-pg-class :oid 42 :columns #() :partitioning descriptor)))
+      ;; Both encodings end in NIL. A missing field must not match that NIL.
+      (flet ((check (object encode matches)
+               (let ((snapshot (funcall encode object)))
+                 (rove:ok (funcall matches object snapshot))
+                 (rove:ok (not (funcall matches object (butlast snapshot))))
+                 (rove:ok (not (funcall matches object (append snapshot '(nil))))))))
+        (check descriptor #'partitioning-to-sexp #'partitioning-matches-sexp-p)
+        (check parent #'catalog-class-definition-version #'catalog-class-definition-matches-p))))
+
 (rove:deftest catalog-image-partition-descriptors
     (let* ((*catalog* (make-catalog :cluster-identity "test"))
            (*catalog-relation-images* (make-hash-table :test #'eq))
