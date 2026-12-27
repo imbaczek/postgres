@@ -278,7 +278,8 @@
   (unless (member kind '(:insert :update :delete))
     (throw 'unsupported-statement-fingerprint nil))
   (list* kind
-         (pg-class-oid (getf prepared :table))
+         (let ((oid (pg-class-oid (getf prepared :table))))
+           (if (getf prepared :only) (list :only oid) oid))
          (getf prepared :attnums)
          (mapcar (lambda (row) (mapcar #'statement-assignment-shape row)) (getf prepared :rows))
          (statement-update-assignment-shapes (getf prepared :sets))

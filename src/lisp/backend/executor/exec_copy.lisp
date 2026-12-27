@@ -113,7 +113,7 @@
 (defun copy-from-target (ast)
   "Resolve the target and explicit input order without starting COPY."
   (with-write-lock
-    (let* ((table (resolve-table-or-error (getf ast :table)))
+    (let* ((table (resolve-table-or-error (getf ast :table) t))
            (columns (pg-class-columns table))
            (attnums (if (getf ast :columns)
                         (resolve-attnums table (getf ast :columns))
@@ -126,7 +126,7 @@
   "Import text rows under one command and validate references before reporting success."
   (multiple-value-bind (table columns attnums) (copy-from-target ast)
     (let* ((prepared (prepare-dml-column-defaults
-                      (list :dml-type :insert :table table :columns columns :attnums attnums)
+                      (list :dml-type :insert :copy-from-p t :table table :columns columns :attnums attnums)
                       (list :type :insert)))
            (references nil)
            (count 0))
@@ -151,22 +151,23 @@
                                (if (eq value +null+) +null+
                                    (coerce-dml-assignment-value value :text (pg-column-type column)
                                                                 (pg-column-typmod column) t))))
-                (check-not-null row columns)
-                (check-table-constraints table row)
-                (multiple-value-bind (block off publications)
-                    (insert-tuple-with-unique table row :publication-kind :insert)
-                  (logical-note-row-change :insert table :new-values row :publication-selection publications)
-                  (when child-probes
-                    (setf references (nconc (lock-foreign-key-child-references
-                                             table child-probes row (list block off (backend-command-id *backend*)))
-                                            references))))
+                (multiple-value-bind (destination target) (checked-insert-target table row)
+                  (multiple-value-bind (block off) (insert-dml-row destination row nil)
+                    (when target (incf (partition-target-inserted target)))
+                    (when child-probes
+                      (setf references (nconc (lock-foreign-key-child-references
+                                               table child-probes row (list block off (backend-command-id *backend*)))
+                                              references)))))
                 (incf count))))
            (check-foreign-key-child-references table references)
-           (note-maintenance-changes node count 0 0))))
+           (if *partition-routing*
+               (note-partition-changes *partition-routing*)
+               (note-maintenance-changes node count 0 0)))))
       count)))
 
 (defun exec-copy-from (stream ast)
-  (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast))))
+  (with-dml-plan-retry
+    (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast)))))
 
 (defun copy-send-query-rows (stream plan relations targets)
   "Batch complete CopyData frames while keeping one frame per row.
@@ -207,6 +208,12 @@ Rows larger than the batch use the ordinary COPY writer."
     (let* ((plan (plan-select-query (getf ast :query)))
            (targets (getf (query-plan-prepared plan) :targets)))
       (flet ((copy-plan (registered)
+               ;; CopyGetAttnums accepts only declared columns in a table
+               ;; COPY. A query COPY can project system or whole-row values.
+               (loop for name in (getf ast :columns)
+                     for target in targets
+                     when (member (first (getf target :expr)) '(:tableoid :whole-row))
+                       do (ereport "42703" "column ~s does not exist" name))
                (send-copy-out-response stream (length targets))
                (let ((source (getf (getf ast :query) :from)))
                  (logical-test-failpoint

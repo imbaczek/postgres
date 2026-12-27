@@ -83,6 +83,7 @@
   (let* ((definition (getf ast :column-definition))
          (name (getf definition :name))
          (columns (pg-class-columns table)))
+    (check-table-column-name name)
     (when (find name columns :key #'pg-column-name :test #'string=)
       (if (getf ast :column-if-not-exists)
           (return-from prepare-staged-column-addition nil)
@@ -122,6 +123,7 @@
   "Rename the catalog slot and refresh any CHECK definition that names it."
   (let ((original (resolve-column-or-error table (getf ast :column)))
         (new-name (getf ast :new-name)))
+    (check-table-column-name new-name)
     (when (find-column table new-name)
       (ereport "42701" "column ~s already exists" new-name))
     (when (catalog-explicit-publication-table-p (catalog-transaction-database transaction) table)

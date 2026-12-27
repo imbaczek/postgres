@@ -1306,8 +1306,11 @@ reuse a private workspace across batches, allocated only when compaction runs."
                      (multiple-value-bind (rest first end) (append-formed-heap-tuples page block tuples)
                        (setf tuples rest)
                        (record-slots first end)))
-                   ;; Existing pages may have unused slots or reclaimable holes.
-                   (when allow-reuse
+                   ;; Once a contiguous append filled the available space,
+                   ;; continue on another page as heap_multi_insert does.
+                   ;; Retain the compaction path for a rejected first tuple
+                   ;; or a page with reusable slots.
+                   (when (and allow-reuse (zerop inserted-count))
                      (loop while tuples
                            for offnum = (heap-page-add-tuple page (first tuples) block t reuse-start-slot compaction-scratch-cell)
                            while offnum
@@ -1378,8 +1381,19 @@ With OWNED-P, BODY must keep the private page local to the edit."
 A speculative edit must leave transaction-local command IDs untouched."
   (= (page-u32 page (+ offset +heap-tuple-xmin-off+)) (xid32-of xid)))
 
-(defun write-heap-delete-header (page offset xmax cid)
-  "Set a private tuple header's xmax and command ID before page publication."
+;; Like storage/itemptr.h, reserve a CTID outside the heap address
+;; space. It belongs to the deleting XID and has meaning only after
+;; that transaction commits. A reader must never follow it locally.
+(defconstant +moved-partitions-block+ #xffffffff)
+(defconstant +moved-partitions-offset+ #xfffd)
+
+(defun heap-tuple-moved-partitions-p (tuple)
+  (and (eql (htup-ctid-block tuple) +moved-partitions-block+)
+       (eql (htup-ctid-offnum tuple) +moved-partitions-offset+)))
+
+(defun write-heap-delete-header (page offset xmax cid next-block next-offnum &optional moving-p)
+  "Replace xmax, CID and CTID in the same private page edit. A plain
+delete restores the self link, even after an aborted update or move."
   ;; Preserve an own insertion's cmin alongside cmax in the existing CID field.
   ;; The infomask distinguishes the transaction-local combo ID from an ordinary CID.
   (let* ((mask (page-u16 page (+ offset +heap-tuple-infomask-off+)))
@@ -1393,26 +1407,29 @@ A speculative edit must leave transaction-local command IDs untouched."
     (page-set-u16 page (+ offset +heap-tuple-infomask-off+)
                   (if own-insert (logior mask +heap-combo-cid+)
                       (logandc2 mask +heap-combo-cid+)))
-    t))
+    (write-heap-successor page offset (if moving-p +moved-partitions-block+ next-block)
+                          (if moving-p +moved-partitions-offset+ next-offnum))))
 
-(defun heapam-set-xmax (relfilenode block offnum xmax cid)
+(defun heapam-set-xmax (relfilenode block offnum xmax cid &optional moving-p)
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
-    (write-heap-delete-header page offset xmax cid)))
+    (write-heap-delete-header page offset xmax cid block offnum moving-p)))
 
-(defun prepare-heap-claims (relfilenode block page items xid cid &optional successors update-p)
+(defun prepare-heap-claims (relfilenode block page items xid cid &optional successors moving-p)
   "Edit only the owned PAGE and a local undo list. Publish neither until
-the claim succeeds. The update path consumes one successor per item."
-  (let* ((recording (heap-savepoint-recording-p))
+the claim succeeds. An in-place UPDATE consumes one successor per item.
+MOVING-P marks all deletions as moves to another heap."
+  (assert (not (and moving-p successors)))
+  (let* ((update-p (not (null successors)))
+         (recording (heap-savepoint-recording-p))
          (journal (and recording (backend-heap-undo-log *backend*))))
     (dolist (item items)
       (when recording
         (push (heap-savepoint-header-entry relfilenode block (car item) page (cdr item))
               journal))
-      (write-heap-delete-header page (cdr item) xid cid)
-      (when update-p
-        (assert successors)
-        (let ((tid (pop successors)))
-          (write-heap-successor page (cdr item) (car tid) (cdr tid)))))
+      (when update-p (assert successors))
+      (let ((tid (when update-p (pop successors))))
+        (write-heap-delete-header page (cdr item) xid cid
+                                  (if tid (car tid) block) (if tid (cdr tid) (car item)) moving-p)))
     (values journal successors)))
 
 (defun install-heap-claims (node block page journal &optional lock generation)
@@ -1425,16 +1442,16 @@ from its newest bytes so edits to a different heap page survive."
                    (if *wal-dirty-page-recycle-pool* :recycle :take-ownership))
         t))))
 
-(defun publish-heap-claims (relfilenode block page items xid cid &optional (successors nil update-p))
+(defun publish-heap-claims (relfilenode block page items xid cid &optional successors moving-p)
   "Publish validated deletions or update links in a single private page edit.
 For UPDATE, consume one successor TID per item in order and return
 the remaining list tail as the second value.
 Keep undo entries local until publication succeeds so savepoint rollback only
 sees page edits that reached the buffer manager."
   (multiple-value-bind (journal remaining)
-      (prepare-heap-claims relfilenode block page items xid cid successors update-p)
+      (prepare-heap-claims relfilenode block page items xid cid successors moving-p)
     (install-heap-claims relfilenode block page journal)
-    (if update-p (values t remaining) t)))
+    (values t remaining)))
 
 (defun heapam-set-page-xmax (relfilenode block offnums xmax cid)
   "Mark prevalidated TOAST chunks in one publication. The parent claim and
@@ -1469,29 +1486,31 @@ to preserve concurrent changes to neighboring chunks, including undo."
 
 (defstruct (heap-page-visibility
             (:constructor make-heap-page-visibility (&optional (committed-xid-cache (list nil)))))
-  "One page's last reusable insertion and the transaction status cell for MVCC checks.
+  "One page's last reusable visibility result and the transaction status cell for MVCC checks.
 Fixed-width batches supply their existing status cell. Index scans allocate
 state on the first successful heap-page acquisition and reset it before
 reading tuples from each replacement page."
-  committed-xid-cache cached-xmin cached-reference)
+  committed-xid-cache cached-xmin cached-xmax cached-reference)
 
 (defun heap-page-item-visibility (page offset snapshot my-xid state &optional terminal-status-cache)
   "Return visibility, the tuple's infomask and the XID reference used for this check.
-Only reuse a visible insert by another transaction with no deleter.
-Our own inserts require a command ID check even when xmin repeats."
+Within a page and snapshot, remember visible insertions with no deleter
+and versions already hidden by a committed deletion. Our own operations
+always need command ID checks, even when both XIDs repeat."
   (declare (type heap-page-visibility state)
            (type (unsigned-byte 15) offset)
            (inline heap-page-xid-fields page-u16))
-  (with-slots (committed-xid-cache cached-xmin cached-reference) state
+  (with-slots (committed-xid-cache cached-xmin cached-xmax cached-reference) state
     (multiple-value-bind (raw-xmin raw-xmax)
         (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
       (let ((infomask (page-u16 page (+ offset +heap-tuple-infomask-off+)))
             (reference *next-xid*))
         (cond ((logtest +heap-xmin-invalid+ infomask)
                (values nil infomask reference))
-              ((and (zerop raw-xmax) (eql raw-xmin cached-xmin) (eql reference cached-reference)
-                    (or (null my-xid) (/= raw-xmin (xid32-of my-xid))))
-               (values t infomask reference))
+              ((and (eql raw-xmin cached-xmin) (eql raw-xmax cached-xmax)
+                    (eql reference cached-reference)
+                    (or (null my-xid) (and (/= raw-xmin (xid32-of my-xid)) (/= raw-xmax (xid32-of my-xid)))))
+               (values (zerop raw-xmax) infomask reference))
               (t
                (let* ((xmin (full-xid-from-32 raw-xmin reference))
                       (xmax (full-xid-from-32 raw-xmax reference))
@@ -1505,8 +1524,14 @@ Our own inserts require a command ID check even when xmin repeats."
                               (let ((*clog-terminal-status-cache* terminal-status-cache))
                                 (check-visibility))
                               (check-visibility)))))
-                 (when (and visible (zerop raw-xmax) (not (eql xmin my-xid)))
-                   (setf cached-xmin raw-xmin cached-reference reference))
+                 (when (and (not (eql xmin my-xid))
+                            (if (zerop raw-xmax)
+                                visible
+                                (and (not visible) (not (eql xmax my-xid))
+                                     (eql xmax (car committed-xid-cache))
+                                     (< xmax (snapshot-xmax snapshot))
+                                     (not (member xmax (snapshot-xip snapshot) :test #'=)))))
+                   (setf cached-xmin raw-xmin cached-xmax raw-xmax cached-reference reference))
                  (values visible infomask reference))))))))
 
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
@@ -1525,9 +1550,12 @@ Same-page DELETE may supply just the offsets after full qualification.
 The snapshot protects the candidates against reuse. An optimistic DELETE
 checks row locks at publication and leaves own inserts to the scalar path
 so preparing the proposal cannot allocate a combo command ID."
-  (let ((page (buf-read relfilenode block))
-        (items nil)
-        (committed-xid-cache (list nil)))
+  (let* ((page (buf-read relfilenode block))
+         (items nil)
+         (committed-xid-cache (list nil))
+         (state (make-heap-page-visibility committed-xid-cache))
+         (my-xid (and *backend* (backend-xid *backend*))))
+    (declare (dynamic-extent committed-xid-cache state))
     (unless page (return-from validate-heap-page-claims nil))
     (loop for tail on candidates until (eq tail end)
           for candidate = (first tail)
@@ -1540,8 +1568,7 @@ so preparing the proposal cannot allocate a combo command ID."
                                     (if proposal-p
                                         (not (heap-tuple-inserted-by-p page offset xid))
                                         (not (on-conflict-row-lock-owner relfilenode block offnum xid)))
-                                    (heap-page-item-visible-p page offset *current-snapshot*
-                                                              committed-xid-cache))
+                                    (heap-page-item-visibility page offset *current-snapshot* my-xid state))
                            (push (cons offnum offset) items)))
                  (return-from validate-heap-page-claims nil))))
     (values (nreverse items) page)))
@@ -1580,7 +1607,7 @@ second writer that holds another source page."
     (with-heap-page-lock (relfilenode :extension)
       (claim candidates nil))))
 
-(defun try-heap-page-delete (lock candidates xid cid)
+(defun try-heap-page-delete (lock candidates xid cid &optional moving-p)
   "Prepare a DELETE from owned bytes while other writers can proceed.
 Validate conflicts under the page lock. An ON CONFLICT claim
 can acquire a row without changing its page. Return :RETRY only if our
@@ -1591,7 +1618,7 @@ private copy was superseded before any part of it was published."
     (multiple-value-bind (items page)
         (validate-heap-page-claims node block candidates xid nil t)
       (when items
-        (let ((journal (prepare-heap-claims node block page items xid cid)))
+        (let ((journal (prepare-heap-claims node block page items xid cid nil moving-p)))
           (check-for-interrupts)
           (call-with-heap-page-content
            lock
@@ -1602,7 +1629,7 @@ private copy was superseded before any part of it was published."
                (or (install-heap-claims node block page journal lock generation)
                    :retry)))))))))
 
-(defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns)
+(defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns moving-p)
   "Delete qualified same-page CANDIDATES in one publication, or return NIL.
 The statement retains the snapshot that protects candidate TIDs from reuse.
 Its writer admission and logical capture decision must precede this call.
@@ -1617,7 +1644,7 @@ may omit attributes needed for cleanup, including dropped columns."
      relfilenode :main block
      (lambda (lock)
        (loop repeat 2
-             for result = (try-heap-page-delete lock candidates xid cid)
+             for result = (try-heap-page-delete lock candidates xid cid moving-p)
              unless (eq result :retry)
                do (return-from heapam-delete-page-candidates result)
              do (note-storage-event :page-retries)))))
@@ -1635,7 +1662,7 @@ may omit attributes needed for cleanup, including dropped columns."
                                                                                  :start offset :limit limit)))
                                  (loop for value across row
                                        when (heap-external-varlena-p value) collect value))))))
-        (values (publish-heap-claims relfilenode block page items xid cid) pointers)))))
+        (values (publish-heap-claims relfilenode block page items xid cid nil moving-p) pointers)))))
 
 (defun heapam-set-ctid (relfilenode block offnum ctid-block ctid-offnum)
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
@@ -1709,6 +1736,7 @@ may omit attributes needed for cleanup, including dropped columns."
   (let ((updated-p (or (/= (htup-ctid-block tuple) block)
                        (/= (htup-ctid-offnum tuple) offnum))))
     (cond
+      ((heap-tuple-moved-partitions-p tuple) :partition-move-conflict)
       ((repeatable-read-conflict-p (htup-xmax tuple))
        (list (if updated-p :serialization-update-conflict :serialization-delete-conflict)
              (htup-xmax tuple)))
@@ -1733,7 +1761,7 @@ and a possible claim. The caller has already checked ON CONFLICT owners."
         (xmax (htup-xmax tuple)))
     (cond
       ((and expected-xmin (/= xmin expected-xmin)) :skip)
-      ((= xmax xid) (if report-conflicts-p (list :self-modified tuple) :own))
+      ((= xmax xid) (list :self-modified tuple))
       ((and (not (zerop xmax)) (xid-active-p xmax)) (list :wait xmax))
       ((and (not (zerop xmax)) (xid-committed-p xmax))
        (heap-delete-committed-action tuple (htup-block tuple) (htup-offnum tuple) report-conflicts-p))
@@ -1744,7 +1772,8 @@ and a possible claim. The caller has already checked ON CONFLICT owners."
 
 (defun heapam-delete-tid (relfilenode columns block offnum xid cid
                           &optional (matches-p (constantly t)) on-delete
-                            outside-lock-recheck-p qualified-tuple before-claim report-conflicts-p claim-snapshot)
+                            outside-lock-recheck-p qualified-tuple before-claim report-conflicts-p claim-snapshot
+                            moving-p)
   "Delete the latest qualifying version of TID, waiting for a writer.
 
 Under READ COMMITTED, follow a committed update's ctid chain and evaluate
@@ -1755,10 +1784,13 @@ status keyword. ON-DELETE runs under the page and publication locks and
 returns the sixth value. BEFORE-CLAIM runs outside both locks on the
 qualified version, which is rechecked before writing xmax. It requires
 OUTSIDE-LOCK-RECHECK-P.
-REPORT-CONFLICTS-P exposes self-modification, committed deletion and a failed
-qualification of a refreshed target to callers that handle those separately.
+A self-modified row is never claimed twice. Return it to the caller
+for a command ID check. REPORT-CONFLICTS-P also distinguishes committed
+deletion from a failed qualification of a refreshed target.
 CLAIM-SNAPSHOT can carry the visibility horizon already refreshed by a prior
-claim while the statement continues to evaluate expressions at its original snapshot."
+claim while the statement continues to evaluate expressions at its original snapshot.
+MOVING-P reads the routing decision of the last successful qualification.
+It runs under the page lock and must only read private state."
   ;; QUALIFIED-TUPLE identifies the version checked before page acquisition.
   (when before-claim (assert outside-lock-recheck-p))
   (register-relation-writer relfilenode xid)
@@ -1783,7 +1815,6 @@ claim while the statement continues to evaluate expressions at its original snap
                                          (t (heap-delete-version-action
                                              tuple xid snapshot expected-xmin report-conflicts-p)))))
                     (cond
-                      ((eq decision :own) (list :done tuple (when on-delete (funcall on-delete))))
                       (decision decision)
                       ((and outside-lock-recheck-p
                             (not (equal qualified-version (heap-tuple-version-key tuple))))
@@ -1791,7 +1822,8 @@ claim while the statement continues to evaluate expressions at its original snap
                       ((and before-claim (not (equal prepared-version qualified-version)))
                        (list :prepare-claim tuple))
                       ((and (or outside-lock-recheck-p (funcall matches-p tuple))
-                            (heapam-set-xmax relfilenode target-block target-offnum xid cid))
+                            (heapam-set-xmax relfilenode target-block target-offnum xid cid
+                                             (and moving-p (funcall moving-p))))
                        (list :done tuple (when on-delete (funcall on-delete))))
                       (t :skip)))))))
         (case (if (consp action) (car action) action)
@@ -1816,10 +1848,8 @@ claim while the statement continues to evaluate expressions at its original snap
           (:prepare-claim
            (funcall before-claim (second action))
            (setf prepared-version qualified-version))
-          (:serialization-update-conflict
-           (return (values nil nil nil nil :serialization-update-conflict)))
-          (:serialization-delete-conflict
-           (return (values nil nil nil nil :serialization-delete-conflict)))
+          ((:serialization-update-conflict :serialization-delete-conflict :partition-move-conflict)
+           (return (values nil nil nil nil (if (consp action) (car action) action))))
           (:wait
            (wait-for-xid (second action) :recheck-on-wakeup-p t)
            ;; READ COMMITTED rechecks a row after its conflicting writer ends.
@@ -1923,12 +1953,12 @@ Return true for external or compressed values so ordinary deformation qualifies 
                     (when (eq (funcall callback tuple) :stop)
                       (return-from heapam-scan-page :stop)))))))))))
 
-(defun acquire-delete-scan-page (handle relfilenode block)
+(defun acquire-delete-scan-page (handle relfilenode block &optional window)
   "Pin the heap version and check its visibility map bit under one WAL lock.
 Use the same batch boundary as heap writers. The map borrow ends here,
 but the heap handle protects this version through subsequent callbacks."
   (with-wal-page-batch
-    (values (buf-acquire-read-page handle relfilenode block)
+    (values (buf-acquire-scan-page handle relfilenode block window)
             (logtest +vm-all-visible-bit+ (visibilitymap-status relfilenode block)))))
 
 (defun scan-visible-page-tids (page block callback raw-filter)
@@ -1938,7 +1968,7 @@ transaction lookups. Still exclude invalidated subtransaction inserts."
   (do-live-page-items (page offnum off len)
     (let ((infomask (page-u16 page (+ off +heap-tuple-infomask-off+))))
       (when (and (not (logtest +heap-xmin-invalid+ infomask))
-                 (funcall raw-filter page off (+ off len) infomask)
+                 (or (null raw-filter) (funcall raw-filter page off (+ off len) infomask))
                  (eq (funcall callback block offnum) :stop))
         (return-from scan-visible-page-tids :stop)))))
 
@@ -1958,25 +1988,26 @@ BLOCKS may restrict a scan to a sorted list of distinct heap blocks after
 a bounded index probe. An empty list means no matches."
   (when tid-only-p
     (assert (not (or row-buffer prefilter demand values-filter decode-through inline-text-reader))))
-  (let ((nblocks (when (eq blocks :all) (buf-nblocks relfilenode)))
-        (handle (make-buf-page-handle))
-        ;; Only the current writer's retained snapshot can use this shortcut.
-        ;; Newly created map pages can be ignored for the rest of the scan.
-        (mapped (if (and tid-only-p raw-filter *backend* (>= (or (backend-xid *backend*) 0) +first-normal-xid+)
-                         *wal-ready* (null *wal-page-batch*) (not (recovery-in-progress-p))
-                         snapshot (eq snapshot *current-snapshot*)
-                         (eq snapshot (statement-protection-snapshot nil))
-                         (not (current-relation-replacement relfilenode :main))
-                         (not (current-relation-replacement relfilenode :visibility)))
-                    (* +vm-heap-blocks-per-page+ (buf-nblocks relfilenode :visibility))
-                    0))
-        (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
+  (let* ((nblocks (when (eq blocks :all) (buf-nblocks relfilenode)))
+         (handle (make-buf-page-handle))
+         (window (when nblocks (make-sequential-scan-window nblocks)))
+         ;; Only the current writer's retained snapshot can use this shortcut.
+         ;; Newly created map pages can be ignored for the rest of the scan.
+         (mapped (if (and tid-only-p *backend* (>= (or (backend-xid *backend*) 0) +first-normal-xid+)
+                          *wal-ready* (null *wal-page-batch*) (not (recovery-in-progress-p))
+                          snapshot (eq snapshot *current-snapshot*)
+                          (eq snapshot (statement-protection-snapshot nil))
+                          (not (current-relation-replacement relfilenode :main))
+                          (not (current-relation-replacement relfilenode :visibility)))
+                     (* +vm-heap-blocks-per-page+ (buf-nblocks relfilenode :visibility))
+                     0))
+         (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
     (flet ((scan-block (block)
              (unwind-protect
                   (multiple-value-bind (page visible)
                       (if (< block mapped)
-                          (acquire-delete-scan-page handle relfilenode block)
-                          (buf-acquire-read-page handle relfilenode block))
+                          (acquire-delete-scan-page handle relfilenode block window)
+                          (buf-acquire-scan-page handle relfilenode block window))
                     (when (and page
                                (eq :stop
                                    (if visible

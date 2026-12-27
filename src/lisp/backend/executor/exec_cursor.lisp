@@ -211,6 +211,7 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
   (if visibility
       (progn
         (setf (heap-page-visibility-cached-xmin visibility) nil
+              (heap-page-visibility-cached-xmax visibility) nil
               (heap-page-visibility-cached-reference visibility) nil
               (car (heap-page-visibility-committed-xid-cache visibility)) nil)
         visibility)
@@ -1411,7 +1412,7 @@ requires the physical column count to equal the number of decoded slots."
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
-         (presence (vector (ensure-select-source-identity relation)))
+         (presence (table-row-presence (ensure-select-source-identity relation) table))
          (source (getf relation :row-source))
          (placement (make-select-scan-row-placement relations relation))
          (block 0) (nblocks nil) (rows nil) (page-reader nil) (move-reader nil) (initialized nil)

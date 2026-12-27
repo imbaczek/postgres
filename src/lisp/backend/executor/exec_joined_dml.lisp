@@ -87,6 +87,8 @@
 
 (defun dml-row-origins (tuple source-origins environment)
   "Combine target and source metadata in the same slots as ENVIRONMENT."
+  (unless (or (htup-origins tuple) source-origins)
+    (return-from dml-row-origins nil))
   (let* ((target-origins (htup-origins tuple))
          (target-width (length (htup-values tuple)))
          (result (make-array (length environment) :initial-element nil)))
@@ -612,23 +614,41 @@ for every tuple, including extra conditions and other keys on the page."
                                                     (select-index-range-upper range)))))))))
   :all)
 
+(defun map-dml-targets (prepared function table rel xid)
+  "Use one set of one-time qualifications and one source replay for
+all physical targets. Only the target heap changes between scans."
+  (let ((gate (having-input-gate
+               (mapcar #'having-gate-skeleton (where-conjuncts (getf prepared :where))))))
+    (when (and gate (not (true-p (eval-expr gate #()))))
+      (return-from map-dml-targets 0)))
+  (dolist (qualification (getf prepared :dml-one-time-quals))
+    (unless (call-with-dml-expression-evaluation
+             (lambda () (true-p (eval-expr qualification #()))))
+      (return-from map-dml-targets 0)))
+  (let* ((plan (getf prepared :dml-source-plan))
+         (store (when plan (make-dml-source-replay plan)))
+         (prepared (if store (list* :dml-source-replay store prepared) prepared)))
+    (unwind-protect
+         (if *partition-routing*
+             (loop for target in (partition-routing-sources *partition-routing*)
+                   for leaf = (partition-target-table target)
+                   for node = (pg-class-relfilenode leaf)
+                   sum (let ((*partition-target-toast* (partition-target-toast target))
+                             (*smgr-visibility-probe* (make-smgr-visibility-probe node)))
+                         (check-for-interrupts)
+                         (funcall function prepared leaf node xid target)))
+             (funcall function prepared table rel xid nil))
+      (when store (close-query-replay-store store)))))
+
 (defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p delete-tid-function)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
   ;; bit belongs to one target tuple and is set only after an actual mutation, so
   ;; a failed concurrent recheck leaves later source matches eligible.
-  (let ((gate (having-input-gate
-               (mapcar #'having-gate-skeleton (where-conjuncts (getf prepared :where))))))
-    (when (and gate (not (true-p (eval-expr gate #()))))
-      (return-from stream-joined-dml-candidates nil)))
-  (dolist (qualification (getf prepared :dml-one-time-quals))
-    (unless (call-with-dml-expression-evaluation
-             (lambda () (true-p (eval-expr qualification #()))))
-      (return-from stream-joined-dml-candidates nil)))
   (let* ((plan (getf prepared :dml-source-plan))
-         (store (when plan (make-dml-source-replay plan)))
+         (store (getf prepared :dml-source-replay))
          (target (first (select-scope-relations (getf prepared :scope))))
-         (target-presence (vector (select-relation-identity target)))
+         (target-presence (table-row-presence (select-relation-identity target) table))
          (where (or (getf prepared :dml-row-where) (getf prepared :where)))
          ;; A sole built-in integer equality needs no source row, datum origins
          ;; or TOAST. Reject nonmatches before deforming unrelated attributes.
@@ -682,28 +702,27 @@ for every tuple, including extra conditions and other keys on the page."
                        (unwind-protect (map-sql-iterator reader #'offer)
                          (close-sql-iterator reader)))
                      (offer #()))))))
-      (unwind-protect
-           (multiple-value-bind (candidate handled)
-               (unless (or plan decode-through) (probe-dml-target table where))
-             (if handled
-                 (when candidate (visit candidate nil))
-                 ;; Bind a page predicate only for a heap scan. The prefix
-                 ;; proof excludes expressions that could raise a SQL error
-                 ;; ahead of a row conflict.
-                 (let* ((equality-filter (when qualification (prepared-single-column-heap-filter table where)))
-                        (prefix-filter (when (and (null plan) (not equality-filter) (or accept prefilter))
-                                         (prepare-dml-prefix-filter columns where (or accept prefilter)))))
-                   (if (and delete-tid-function prefix-filter)
-                       ;; The snapshot protects each TID through its claim.
-                       ;; The prefix filter checked the entire predicate.
-                       (let ((*query-row-presence* target-presence)
-                             (*query-row-origins* nil))
-                         (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
-                                      delete-tid-function :raw-filter prefix-filter :tid-only-p t
-                                      :blocks (delete-candidate-blocks table where)))
-                       (do-table-tuples (tuple table :prefilter (unless prefix-filter prefilter) :demand slot
-                                                     :values-filter (unless prefix-filter accept)
-                                                     :raw-filter (or equality-filter prefix-filter)
-                                                     :decode-through decode-through)
-                         (visit tuple qualification))))))
-        (when store (close-query-replay-store store))))))
+      (multiple-value-bind (candidate handled)
+          (unless (or plan decode-through) (probe-dml-target table where))
+        (if handled
+            (when candidate (visit candidate nil))
+            ;; Bind a page predicate only for a heap scan. The prefix
+            ;; proof excludes expressions that could raise a SQL error
+            ;; ahead of a row conflict.
+            (let* ((equality-filter (when qualification (prepared-single-column-heap-filter table where)))
+                   (prefix-filter (when (and (null plan) (not equality-filter) (or accept prefilter))
+                                    (prepare-dml-prefix-filter columns where (or accept prefilter)))))
+              (if (and delete-tid-function (null plan) (or (null where) prefix-filter))
+                  ;; No row data is needed when there is no predicate or
+                  ;; the prefix filter checked it all. Keep the snapshot
+                  ;; through each claim, including the scalar retry path.
+                  (let ((*query-row-presence* target-presence)
+                        (*query-row-origins* nil))
+                    (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
+                                 delete-tid-function :raw-filter prefix-filter :tid-only-p t
+                                 :blocks (delete-candidate-blocks table where)))
+                  (do-table-tuples (tuple table :prefilter (unless prefix-filter prefilter) :demand slot
+                                                :values-filter (unless prefix-filter accept)
+                                                :raw-filter (or equality-filter prefix-filter)
+                                                :decode-through decode-through)
+                    (visit tuple qualification)))))))))

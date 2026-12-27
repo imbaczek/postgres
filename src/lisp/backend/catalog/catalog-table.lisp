@@ -95,9 +95,16 @@
               (catalog-row-array-name database relation-name nil transaction))
         replacement))))
 
+(defun check-table-column-name (name)
+  "Reserve the system column exposed by heap scans. Views build their
+own output columns and can use this name."
+  (when (string= name "tableoid")
+    (ereport "42701" "column name ~s conflicts with a system column name" name)))
+
 (defun make-table-definition (database name columns &optional autovacuum-options reserved-names)
   "Reserve a table identity and build its metadata before creating storage."
   (dolist (definition columns)
+    (check-table-column-name (getf definition :name))
     (let ((sequence (getf definition :default-sequence-name)))
       (when sequence
         (unless (gethash sequence (database-sequences database))

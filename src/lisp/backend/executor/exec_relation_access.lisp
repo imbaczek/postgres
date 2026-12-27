@@ -175,11 +175,11 @@ Replace stale index paths in the copied relation specifications with SeqScans."
   (let ((table (getf spec :table)))
     (and table (pg-class-partitioning table))))
 
-(defun fresh-partition-snapshot-p (relations)
+(defun fresh-partition-snapshot-p (relations &optional partition-writer)
   "At READ COMMITTED, a root query can wait for a partition and its
 rows to commit. Like PortalStart, take its execution snapshot after
 admission. Nested statements and retained portals keep their horizon."
-  (and (some #'partition-scan-spec-p relations)
+  (and (or partition-writer (some #'partition-scan-spec-p relations))
        *backend* (eq (backend-isolation-level *backend*) :read-committed)
        (not *statement-snapshot-override*)))
 

@@ -686,3 +686,31 @@ readers. During execution the routine registers the leaves selected by
 its actual parameters. Ignore arms discarded by constant folding before
 probing the routine. Replanning one command inside a routine must never
 repeat a previous command.
+
+## Partition writer admission
+
+A [routed write](backend/executor/exec_partition.lisp) registers the
+logical parent, source readers, possible destination heaps and their
+TOAST relations together. A simple INSERT with a known, already typed key
+can restrict the destinations. A key-changing UPDATE may scan one leaf
+and write any leaf. Resolve a bound portal's destinations again at Execute.
+Its saved source set includes the case where Bind found no leaves.
+
+Retry only a failed initial admission. Once admitted, a writer can call a
+volatile routine, consume a COPY stream or emit RETURNING rows. Repeating
+the statement would repeat those effects. A read-committed write takes its
+execution snapshot after the grant. COPY keeps the utility snapshot.
+An active routing operation blocks changes to its own hierarchy in the
+same session. A dormant Bind can retain its scans across an added leaf.
+
+* Recheck the old tuple under the source heap lock. Mark a successful move
+  in the same page edit as the deleting XID, using PostgreSQL's reserved
+  moved-partitions TID. Ordinary deletes restore the tuple's own TID.
+  Check the marker only after establishing that its XID committed.
+* Release the source page before inserting into the destination. A
+  conflicting writer waits on the transaction. An error in the destination
+  rolls back both changes. A page batch that has already claimed its source
+  can fall back to individual destination inserts without another delete.
+* Grouped probes of a single unique B-tree hold its writer lease through
+  insertion. Slot hints expire at a split. Route any remaining keys from
+  the new root before using leaf hints again.

@@ -124,7 +124,7 @@ Wait for relation users before taking the catalog mutexes."
   (multiple-value-bind (child indexes)
       (with-write-catalog-locks
         (setf parent (current-range-parent parent))
-        (check-truncate-table-not-in-use parent)
+        (check-partition-routing-idle parent)
         (admit-staged-catalog-change transaction)
         (admit-partition-ddl transaction)
         (when (staged-relation-name-in-use-p transaction name)

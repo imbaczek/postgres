@@ -2,11 +2,19 @@
 
 (in-package #:pg)
 
+(defvar *partition-target-toast* nil
+  "TOAST storage of the currently admitted DML leaf. Read its index
+independently so a row move never leases every possible destination.")
+
 (defun select-toast-index-reader (relfilenode function)
   "Run a TOAST lookup under the SELECT domain, or a standalone index lease."
-  (if *select-index-lease-domain*
-      (call-with-current-select-index-domain relfilenode function)
-      (call-with-btree-relation-read-lock relfilenode function)))
+  (cond ((null *select-index-lease-domain*)
+         (call-with-btree-relation-read-lock relfilenode function))
+        ((and *partition-target-toast*
+              (eql relfilenode (pg-toast-index-relfilenode *partition-target-toast*)))
+         (with-detached-select-index-scope
+           (call-with-btree-relation-read-lock relfilenode function)))
+        (t (call-with-current-select-index-domain relfilenode function))))
 
 (defvar *select-toast-demand* nil
   "NIL means full materialization; otherwise a cons of table and needed slots.")

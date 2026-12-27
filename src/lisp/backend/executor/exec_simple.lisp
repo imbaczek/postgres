@@ -67,9 +67,9 @@ but cannot protect a retained executor in this backend from its own TRUNCATE."
   (when (some (lambda (owner)
                 (and (eq *backend* (query-execution-owner-backend owner))
                      (not (query-execution-owner-closed-p owner))
-                     (member table
-                             (query-execution-owner-binding owner '*query-executor-tables*)
-                             :test #'eq)))
+                     (find (pg-class-oid table)
+                           (query-execution-owner-binding owner '*query-executor-tables*)
+                           :key #'pg-class-oid :test #'eql)))
               (query-execution-owner-reload-state))
     (ereport "55006" "cannot TRUNCATE \"~a\" because it is being used by active queries in this session"
              (pg-class-name table))))

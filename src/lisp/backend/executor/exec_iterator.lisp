@@ -126,6 +126,13 @@ iterator into the vacated slot and update its slot index."
   (capture-presence-p nil :read-only t)
   (memory-rows (make-array 0 :adjustable t :fill-pointer 0)))
 
+(defun table-row-presence (identity table)
+  "Source IDs are positive fixnums. Put a leaf OID in a disjoint range
+beside its source so joins, subplans and spill replay retain both."
+  (if (and table (pg-class-partition-bound table))
+      (vector identity (- (pg-class-oid table)))
+      (vector identity)))
+
 (defun combine-query-row-presence (left right)
   (when (and (simple-vector-p left) (simple-vector-p right))
     (concatenate 'simple-vector left right)))

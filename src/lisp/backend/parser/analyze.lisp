@@ -111,12 +111,16 @@
     ((:whole-row :func :set-func :single-record) (getf (cdddr expression) :row-type-oid))
     ((:subplan :col :const :row-constructor) (getf (cddr expression) :row-type-oid))))
 
-(defun select-catalog-tableoid (relation scope)
-  "Build the system attribute for a projected catalog base relation."
-  (let* ((oid (pg-class-oid (select-relation-table relation)))
+(defun select-tableoid (relation scope)
+  "Keep the logical table OID for RowDescription. A partition scan also
+supplies the physical OID at execution, as in TupleTableSlot.tts_tableOid."
+  (let* ((table (select-relation-table relation))
+         (oid (pg-class-oid table))
          (descriptor (sql-system-relation-definition oid)))
-    (when (and descriptor
-               (char= (sql-system-relation-descriptor-kind descriptor) #\r))
+    (when (if descriptor
+              (char= (sql-system-relation-descriptor-kind descriptor) #\r)
+              (or (pg-class-partitioning table)
+                  (plusp (or (pg-class-relfilenode table) 0))))
       (list :tableoid (select-relation-identity relation)
             :type :oid :typmod -1 :table-oid oid :attnum -6
             :source-index (+ (select-scope-source-index-base scope)
@@ -140,10 +144,10 @@
         for system-columns = (when (string= name "tableoid")
                                (if qualifier
                                    (when (and relation (null matches))
-                                     (let ((expression (select-catalog-tableoid relation current)))
+                                     (let ((expression (select-tableoid relation current)))
                                        (when expression (list expression))))
                                    (loop for item in (select-scope-system-column-relations current)
-                                         for expression = (select-catalog-tableoid item current)
+                                         for expression = (select-tableoid item current)
                                          when expression collect expression)))
         do (when (if qualifier
                      (and relation (select-relation-lateral-forbidden-p relation))

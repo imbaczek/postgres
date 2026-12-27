@@ -175,10 +175,102 @@ The local archive `pg-lisp-p17-scans.c72kEfby` includes the full matrix,
 the separate planning and execution samples, paired results, timings,
 revision and runtime identity. Tests and measurements ran on noswap tmpfs.
 
-### Next steps
+### 3. Parent writes and row movement
 
-3. Route writes after coercion, track leaf and tuple identity, and make row
-   moves atomic under concurrent updates.
+```sql
+CREATE TABLE events_2026_12 PARTITION OF events
+    FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
+INSERT INTO events VALUES (1, '2026-11-30 23:00:00+00', '{}');
+UPDATE events SET occurred_at = '2026-12-01 00:00:00+00'
+    WHERE tenant_id = 1
+    RETURNING old.tableoid::regclass, new.tableoid::regclass;
+```
+
+INSERT, INSERT SELECT and COPY FROM use the parent's defaults and coerce
+the row before routing. Missing ranges, including NULL, raise `23514`.
+An explicit ON CONFLICT target resolves to the corresponding child index.
+DO NOTHING without a target checks local unique indexes too. The executor
+checks the destination's constraints, writes its heap and TOAST values and
+updates its indexes. Consecutive simple rows for the same leaf can share
+one insertion batch. Rows with observable expressions use the scalar path.
+
+UPDATE and DELETE scan each selected source heap once. A joined write
+reuses its source across the leaves. Both `ONLY` forms affect zero rows on
+the parent. A move claims the old tuple before checking the destination.
+It deletes the old version and inserts the new version in the same
+transaction. The new leaf can reuse the same block and offset. The
+executor keeps tuple identities, TOAST pointers and uniqueness checks
+local to their heap. RETURNING emits one row and the UPDATE tag counts
+the move once. `tableoid` identifies the physical leaf on either side.
+
+A waiter that finds a committed move gets `40001`. A waiter that finds a
+normal same-leaf update at READ COMMITTED checks the replacement against
+the filter and recomputes its assignments. It can skip the row or route
+to a different destination. A rolled-back move leaves its original row
+usable. See [partition writer admission](LOCKING.md#partition-writer-admission).
+
+The C references include `ExecCrossPartitionUpdate`, `ExecFindPartition`,
+`ExecInitPartitionInfo`, `CopyFrom`, `heap_delete` and
+`heapam_tuple_lock`. The paired cases in `t/partition-dml.py` cover
+`insert.sql`, `update.sql`, `returning.sql`, `copy.sql`,
+`partition-key-update-1.spec`, `partition-key-update-2.spec` and
+`insert-conflict-do-update-4.spec`. They compare row values, tags,
+SQLSTATEs and outcomes after the expected lock wait becomes visible.
+They also probe all 8,192 destination index entries after a shuffled
+move and check suspended portals, nested writers and stable SQL wrappers.
+
+```sh
+python3 t/partition-dml.py --postgres-bin "$PG_C_BINDIR"
+for layout in heap indexed
+do
+    taskset -c 6 python3 t/partition-performance.py --postgres-bin "$PG_C_BINDIR" \
+        --writes "$layout" --rows 65536 --counts 8 64 256 --samples 3
+done
+```
+
+### Write verification
+
+Three fresh pairs per case loaded 65,536 rows on one CPU. Each pair
+timed a routed INSERT SELECT, a payload update, a key update reversing
+the row distribution across leaves, and an unqualified DELETE. Each
+phase checked the result before continuing. The timestamptz case used a
+127-byte varchar and the others an eight-byte payload. The indexed runs
+added a primary key. RSS growth includes setup and all preceding phases
+since each server reported ready. Columns show independent medians.
+
+At 8, 64 and 256 leaves the 36 heap cases took 1.06–3.00× C CPU and
+0.44–2.47× C RSS growth. The 36 indexed cases took 1.32–3.46× C CPU and
+0.82–2.33× C RSS growth. Two exceeded the CPU target. The wide indexed
+moves at 64 and 256 leaves took 3.13× and 3.46× C CPU and 3.11× and
+3.09× C wall time. The table shows row moves in milliseconds of CPU
+and MiB of RSS and allocation.
+
+| Layout | Key | Leaves | C CPU | Lisp CPU | CPU ratio | C ready / peak / growth | Lisp ready / peak / growth | Lisp allocation |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| heap | bigint | 256 | 51.54 | 81.34 | 1.58 | 14.92 / 54.75 / 39.82 | 152.06 / 198.20 / 46.13 | 34.86 |
+| heap | timestamp | 256 | 51.44 | 81.91 | 1.59 | 14.89 / 55.07 / 40.17 | 152.00 / 199.84 / 47.83 | 30.80 |
+| heap | timestamptz | 8 | 59.02 | 163.88 | 2.78 | 14.96 / 68.93 / 54.09 | 152.05 / 246.89 / 94.80 | 41.23 |
+| heap | timestamptz | 64 | 65.09 | 169.79 | 2.61 | 14.93 / 73.84 / 58.85 | 152.13 / 244.52 / 92.38 | 44.07 |
+| heap | timestamptz | 256 | 66.35 | 189.47 | 2.86 | 14.92 / 91.00 / 76.16 | 152.13 / 237.62 / 85.49 | 48.27 |
+| indexed | bigint | 256 | 91.54 | 242.72 | 2.65 | 14.86 / 68.35 / 53.49 | 152.07 / 232.83 / 80.64 | 98.65 |
+| indexed | timestamp | 256 | 89.46 | 246.07 | 2.75 | 14.96 / 68.65 / 53.73 | 152.06 / 231.47 / 79.41 | 95.67 |
+| indexed | timestamptz | 8 | 108.80 | 322.66 | 2.97 | 14.95 / 76.12 / 61.17 | 152.11 / 249.56 / 97.68 | 113.84 |
+| indexed | timestamptz | 64 | 102.59 | 321.19 | 3.13 | 14.88 / 82.14 / 67.20 | 152.07 / 247.89 / 95.84 | 111.38 |
+| indexed | timestamptz | 256 | 104.64 | 361.59 | 3.46 | 14.97 / 103.21 / 88.27 | 152.07 / 261.71 / 109.58 | 127.32 |
+
+Batching preserves input order on failures. A grouped index probe can
+reuse insertion slots while the leaf stays intact. If a split is needed,
+the first remaining key descends from the current root and the following
+keys get fresh leaf hints. In a two-sample trial this brought the 256-leaf
+wide move from 159.90 to 127.32 MiB allocated. A separate heap change
+reused visibility decisions and scan buffers, cutting the eight-leaf
+wide DELETE from 28.20 to 9.26 MiB.
+
+The local archive `pg-lisp-p17-dml.sEmziolf` contains both matrices,
+individual samples, profiles, paired outcomes, timings, checksums and
+runtime identity. Tests and measurements ran on noswap tmpfs.
+
+### Next steps
 4. Validate ATTACH, support blocking DETACH, and maintain index links through
    DDL, TRUNCATE, rollback and cancellation.
 5. Exercise crash cuts and physical replay through promotion. Reject logical

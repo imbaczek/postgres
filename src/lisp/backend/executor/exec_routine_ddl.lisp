@@ -782,47 +782,62 @@ The simple-expression subset excludes calls, subplans and contextual operations.
                           (> (incf operators) 10)))
                    argument))))))
 
+(defun sql-inline-unused-arguments (routine arguments expression)
+  "Return the mask of unused inputs, or NIL if substitution could duplicate
+an expensive input or omit a required evaluation."
+  (unless (and (every #'identity arguments)
+               (not (some-local-plan-expression
+                     (lambda (node walk)
+                       (declare (ignore walk))
+                       (eq (first node) :case-test))
+                     arguments)))
+    (return-from sql-inline-unused-arguments nil))
+  (let ((uses (make-array (length arguments) :initial-element 0)))
+    (some-local-plan-expression
+     (lambda (node walk)
+       (declare (ignore walk))
+       (when (eq (first node) :parameter)
+         (incf (aref uses (1- (second node)))))
+       nil)
+     expression)
+    (loop with unused = 0
+          for argument in arguments for count across uses for index from 0
+          do (cond ((zerop count)
+                    (when (pg-routine-strict-p routine)
+                      (return-from sql-inline-unused-arguments nil))
+                    ;; C folds arguments before inlining. Preserve constant
+                    ;; errors without evaluating volatile or row-dependent work.
+                    (having-gate-value (having-gate-skeleton argument))
+                    (setf unused (logior unused (ash 1 index))))
+                   ((and (> count 1) (not (cheap-repeated-routine-argument-p argument)))
+                    (return-from sql-inline-unused-arguments nil)))
+          finally (return unused))))
+
+(defun routine-planning-fallback (condition &optional fallback)
+  "An optional analysis can defer an ordinary SQL error to execution.
+Never discard a cancellation or a fatal condition during such a probe."
+  (when (or (fatal-error-p condition) (equal (pg-error-sqlstate condition) "57014"))
+    (error condition))
+  fallback)
+
 (defun portal-inline-sql-routine-p (routine arguments &optional input-collation)
   "Recognize source-free SQL bodies whose definition can belong to a portal plan.
 The existing simple-expression compiler admits only immutable, strict operators.
 Retain the descriptor only when repeated inputs meet C PostgreSQL's scalar
 inlining rules for cost and volatility."
   (when (and (eq (pg-routine-language routine) :sql)
-             (not (pg-routine-returns-set-p routine))
-             (every #'identity arguments)
-             (not (some-local-plan-expression
-                   (lambda (node walk)
-                     (declare (ignore walk))
-                     (eq (first node) :case-test))
-                   arguments)))
+             (not (pg-routine-returns-set-p routine)))
     (let ((expression (handler-case (prepare-simple-sql-routine-expression routine input-collation)
-                        (pg-error () nil))))
+                        (pg-error (e) (routine-planning-fallback e)))))
       (when (and expression (eq (expr-type expression) (pg-routine-result-type routine)))
-        (let ((uses (make-array (length arguments) :initial-element 0)))
-          (some-local-plan-expression
-           (lambda (node walk)
-             (declare (ignore walk))
-             (when (eq (first node) :parameter)
-               (incf (aref uses (1- (second node)))))
-             nil)
-           expression)
-          (loop with unused = 0
-                for argument in arguments for count across uses for index from 0
-                do (cond ((zerop count)
-                          (when (pg-routine-strict-p routine)
-                            (return-from portal-inline-sql-routine-p nil))
-                          ;; C folds arguments before inlining. Preserve constant
-                          ;; errors without evaluating volatile or row-dependent work.
-                          (having-gate-value (having-gate-skeleton argument))
-                          (setf unused (logior unused (ash 1 index))))
-                         ((and (> count 1) (not (cheap-repeated-routine-argument-p argument)))
-                          (return-from portal-inline-sql-routine-p nil)))
-                finally (return (values t unused
-                                        (and (null (rest arguments))
-                                             (eq (first expression) :parameter)
-                                             (eql (second expression) 1)
-                                             (eq (pg-routine-volatility routine) :immutable))
-                                        expression))))))))
+        (let ((unused (sql-inline-unused-arguments routine arguments expression)))
+          (when unused
+            (values t unused
+                    (and (null (rest arguments))
+                         (eq (first expression) :parameter)
+                         (eql (second expression) 1)
+                         (eq (pg-routine-volatility routine) :immutable))
+                    expression)))))))
 
 (defvar *planning-bootstrap-routines* nil
   "Bootstrap routine OIDs whose bodies are being considered for inlining.")
@@ -1020,7 +1035,7 @@ always evaluated directly in the caller's snapshot."
                            (every (lambda (type) (member type '(:int2 :int4 :int8 :text :varchar)))
                                   (pg-routine-argument-types routine)))
                   (handler-case (compile-cached-scalar-select routine)
-                    (pg-error () nil)))))
+                    (pg-error (e) (routine-planning-fallback e))))))
           (sb-thread:with-mutex (*parsed-routine-body-lock*)
             (setf (gethash routine table) evaluator))))))
 

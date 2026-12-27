@@ -2581,8 +2581,26 @@ Retry every unconsumed suffix in input order by descending from the root."
                 while (funcall offer (svref keys i) (svref pending i) slot)
                 do (setf (svref pending i) nil)))))
      (btree-insert-groups-heads groups))
-    (loop for tid across pending for key across keys
-          when tid do (btree-insert-unlocked node key (car tid) (cdr tid) nil scratch)))
+    (let ((first (position-if #'identity pending)))
+      (when first
+        ;; The first refusal often needs a split. Finish it before
+        ;; routing the remaining keys from the current root.
+        (let ((tid (svref pending first)))
+          (btree-insert-unlocked node (svref keys first) (car tid) (cdr tid) nil scratch))
+        (let* ((start (1+ first))
+               (count (count-if #'identity pending :start start)))
+          (when (plusp count)
+            (let* ((remaining (make-array count))
+                   (entries (loop with index = 0 for i from start below (length pending)
+                                  for tid = (svref pending i) when tid
+                                  do (setf (svref remaining index) (svref keys i)) (incf index)
+                                  and collect tid))
+                   ;; The previous rank and linkage proofs have expired.
+                   ;; SLOTS now has room for every new leaf hint.
+                   (route (make-btree-insert-route
+                           :checked-leaves (when (> count 1)
+                                             (btree-route-build-leaves node remaining slots 0 scratch)))))
+              (btree-insert-batch-unlocked node route remaining 0 1 entries scratch)))))))
   (values))
 
 (defun btree-insert-batch-unlocked (node route keys position stride tids scratch &optional refresh)
@@ -2651,7 +2669,7 @@ a full leaf. On overlap or segmented keys, finish the entire run individually."
                  (btree-leaf-posting-entries posting) (nthcdr added entries))))
 
 (defun btree-route-build-leaves (node keys leaves start scratch)
-  "Fill LEAVES from START through the end of the sorted build batch.
+  "Fill LEAVES from START through the end of the key batch in input order.
 Restart from the current root even if only a leaf appears to have split.
 All branch borrows end before the caller resumes writes."
   (multiple-value-bind (level root) (btree-read-meta node)

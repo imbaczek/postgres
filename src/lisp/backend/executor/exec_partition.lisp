@@ -13,15 +13,19 @@ gets its own reader registration, physical row descriptor and TOAST files."
           (getf spec :join-order-base) (getf source :join-order-base))
     spec))
 
+(defun enabled-partition-mask (descriptor offset filter)
+  "Use the same pruning setting and full-set default for scans and writes."
+  (if (and filter (not (equal "off" (session-extra-setting-value "enable_partition_pruning"))))
+      (partition-qual-mask descriptor offset filter)
+      -1))
+
 (defun partition-scan-members (parent offset filter)
   "Resolve only possibly matching leaves under one catalog read lock.
 The caller registers the entire set, including the parent, before I/O.
 Admission revalidates the captured identities so a changed parent requires
 planning the leaf set again."
   (let* ((descriptor (pg-class-partitioning parent))
-         (matches (if (and filter (not (equal "off" (session-extra-setting-value "enable_partition_pruning"))))
-                      (partition-qual-mask descriptor offset filter)
-                      -1)))
+         (matches (enabled-partition-mask descriptor offset filter)))
     (with-catalog-read-lock
       ;; A changed parent invalidates this entire provisional plan at
       ;; admission. Avoid looking up names that could already be gone.
@@ -58,3 +62,223 @@ after the join when no scanned row could have satisfied it."
   (when (and (eq (first node) :append) (fourth node) (not (fifth node)))
     (- (length (partition-descriptor-ranges (pg-class-partitioning (fourth node))))
        (length (second node)))))
+
+(defvar *dml-partition-check* nil
+  "Pre-grant generation check for parent writes and their input scans.
+A non-NIL value means that admission can still restart the statement.")
+
+(defmacro with-dml-plan-retry (&body body)
+  "Limit a partition retry to the current mutation's initial admission.
+A bound portal has already acquired its relations. Clear the check
+before evaluating expressions, applying cascades or emitting output."
+  (let ((check (gensym "CHECK-")))
+    `(with-partition-plan-retry (,check)
+       (let ((*dml-partition-check* #',check))
+         ,@body))))
+
+(defstruct partition-target
+  "One physical leaf for a single statement. The counters record heap
+changes, so a move contributes one delete here and one insert elsewhere."
+  table toast toast-nodes conflict-presence
+  (inserted 0) (updated 0) (deleted 0))
+
+(defstruct partition-routing
+  "SOURCES holds the leaves to visit, in scan order. TARGETS includes
+possible destinations outside that set. BY-BOUND borrows keys from the
+parent descriptor held for this statement."
+  parent sources targets
+  (by-bound (make-hash-table :test #'eq)))
+
+(defun known-insert-partitions (prepared descriptor)
+  "Return the exact bounds for simple VALUES, or :ALL for dynamic inputs.
+Only inspect assigned literals and already bound parameters whose stored
+value cannot change during coercion. Defaults, volatile calls and errors
+belong to the ordinary row loop after admission."
+  (declare (special *query-parameter-values*))
+  (let* ((key (partition-descriptor-attnum descriptor))
+         (slot (position key (getf prepared :attnums)))
+         (type (partition-descriptor-type descriptor))
+         (rows (getf prepared :rows))
+         (bounds nil)
+         (seen nil))
+    (unless (and slot rows (not (getf prepared :indirect-input-rows))
+                 (or (eq type :int8)
+                     (member (pg-column-typmod (aref (getf prepared :columns) (1- key))) '(-1 6))))
+      (return-from known-insert-partitions :all))
+    (when (rest rows) (setf seen (make-hash-table :test #'eq)))
+    (dolist (row rows bounds)
+      (let* ((assignment (nth slot row))
+             (item (and (consp assignment)
+                        (if (eq (first assignment) :assignment) (second assignment) assignment)))
+             (value (cond ((eq (first item) :const) (second item))
+                          ((bound-scan-parameter-p item)
+                           (query-parameter-slot (second item) *query-parameter-values*))
+                          (t (return-from known-insert-partitions :all)))))
+        (unless (eq value +null+)
+          (unless (index-key-value-fits-p value (expr-type item) type)
+            (return-from known-insert-partitions :all))
+          (let ((bound (find-range-partition descriptor value)))
+            (when (and bound (not (and seen (gethash bound seen))))
+              (when seen (setf (gethash bound seen) t))
+              (push bound bounds))))))))
+
+(defun update-sets-partition-key-p (descriptor prepared)
+  (find (partition-descriptor-attnum descriptor) (getf prepared :sets)
+        :key (lambda (item) (pg-column-attnum (car item)))))
+
+(defun partition-update-mode (routing prepared)
+  "Classify the target set once. Speculative projection must not run a
+destination CHECK or referential action. Simple moves may claim one
+page at a time, and key-preserving batches can span several pages."
+  (when (update-sets-partition-key-p (pg-class-partitioning (partition-routing-parent routing)) prepared)
+    (if (loop for target in (partition-routing-targets routing)
+              for table = (partition-target-table target)
+                thereis (or (pg-class-checks table) (pg-class-foreign-keys table)))
+        :scalar
+        :move)))
+
+(defun partition-write-bounds (prepared descriptor)
+  "Return the possible write destinations and a mask of scanned leaves.
+UPDATE can read one leaf and insert into any other. DELETE and updates
+that preserve the key need only their possible sources."
+  (when (eq (getf prepared :dml-type) :insert)
+    (return-from partition-write-bounds (values (known-insert-partitions prepared descriptor) 0)))
+  (let* ((where (getf prepared :where))
+         (scan (if (getf prepared :only) 0 (enabled-partition-mask descriptor 0 where)))
+         (move (and (not (zerop scan))
+                    (update-sets-partition-key-p descriptor prepared))))
+    (values (if move :all :scanned) scan)))
+
+(defvar *active-partition-writes* nil
+  "OIDs of RANGE parents with active routing, including enclosing SQL commands.")
+
+(defun check-partition-routing-idle (parent)
+  "An additive change leaves dormant scan plans usable. It cannot change
+the destinations of a write which has already started in this backend."
+  (when (member (pg-class-oid parent) *active-partition-writes*)
+    (ereport "55006" "relation ~s is in use by a partitioned write" (pg-class-name parent))))
+
+(defun bound-partition-table (table)
+  "Resolve a bound portal's logical parent after same-session partition DDL.
+Only the membership may differ. The plan retains its exact leaf scans."
+  (let ((before (pg-class-partitioning table)))
+    (if before
+        (with-catalog-read-lock
+          (let* ((current (current-range-parent table))
+                 (after (pg-class-partitioning current)))
+            (unless (and (eq (pg-class-columns table) (pg-class-columns current))
+                         (eql (pg-class-row-type-oid table) (pg-class-row-type-oid current))
+                         (eql (partition-descriptor-attnum before) (partition-descriptor-attnum after))
+                         (eq (partition-descriptor-type before) (partition-descriptor-type after)))
+              (ereport "0A000" "partitioned table ~s changed after Bind" (pg-class-name table)))
+            current))
+        table)))
+
+(defun prepare-partition-routing (prepared parent)
+  "Capture the target set before attempting one grant for the entire DML.
+The range objects serve as keys only within this immutable descriptor.
+Keep physical TIDs and row counts local to each target."
+  (let ((descriptor (pg-class-partitioning parent)))
+    (when descriptor
+      (multiple-value-bind (destinations scan) (partition-write-bounds prepared descriptor)
+        (let ((routing (make-partition-routing :parent parent)))
+          (flet ((include (bound source-p)
+                   (let* ((table (partition-member-table bound))
+                          (toast (pg-class-toast table))
+                          (target (make-partition-target :table table :toast toast
+                                                         :toast-nodes (toast-storage-nodes toast))))
+                     (setf (gethash bound (partition-routing-by-bound routing)) target)
+                     (push target (partition-routing-targets routing))
+                     (when source-p (push target (partition-routing-sources routing))))))
+            (with-catalog-read-lock
+              (when *dml-partition-check* (funcall *dml-partition-check*))
+              (ensure-current-table parent)
+              (cond
+                ((listp destinations)
+                 (dolist (bound destinations) (include bound nil)))
+                ((getf prepared :bound-dml-sources)
+                 (loop for source across (getf prepared :bound-dml-sources)
+                       do (ensure-current-table source)
+                          (include (pg-class-partition-bound source) t))
+                 (when (eq destinations :all)
+                   (loop for bound across (partition-descriptor-ranges descriptor)
+                         unless (gethash bound (partition-routing-by-bound routing))
+                           do (include bound nil))))
+                (t
+                 (loop for bound across (partition-descriptor-ranges descriptor)
+                       for i from 0
+                       for source-p = (logbitp i scan)
+                       when (or source-p (eq destinations :all))
+                         do (include bound source-p))))))
+          (setf (partition-routing-sources routing) (nreverse (partition-routing-sources routing)))
+          routing)))))
+
+(defun route-partition-row (routing row)
+  "Route a fully assigned row. Report a gap or NULL before checking
+destination constraints, as ExecFindPartition does."
+  (let* ((parent (partition-routing-parent routing))
+         (descriptor (pg-class-partitioning parent))
+         (key (aref row (1- (partition-descriptor-attnum descriptor))))
+         (bound (find-range-partition descriptor key)))
+    (unless bound
+      (ereport "23514" "no partition of relation ~s found for row" (pg-class-name parent)))
+    (or (gethash bound (partition-routing-by-bound routing))
+        (error "partition routing selected an unregistered leaf"))))
+
+(defvar *partition-routing* nil
+  "Target set of the current DML command, NIL for an ordinary heap.")
+
+(defun routine-partition-readers (prepared)
+  "Register logical parents opened during SQL function analysis. The
+function body admits its own leaves with its actual parameter values."
+  (loop for parent in (getf prepared :routine-partition-reads)
+        collect (list* :path (make-select-scan-path :kind :seq-scan)
+                       (make-select-relation-spec (pg-class-name parent) nil parent 0))))
+
+(defun partition-write-readers (targets)
+  "Register leaf TOAST files as readers. Acquire the individual index
+leases on demand so unrelated destinations never enlarge a scan's domain."
+  (loop for target in targets append (partition-target-toast-nodes target)))
+
+(defun validate-partition-targets (targets)
+  (dolist (target targets)
+    (let ((table (ensure-current-table (partition-target-table target))))
+      (unless (toast-storage-current-p table (partition-target-toast target)
+                                       (partition-target-toast-nodes target))
+        (ereport "0A000" "partition TOAST storage changed during query planning")))))
+
+(defun bind-dml-portal-relations (prepared xid)
+  "Retain the scan set, including an empty one, for Execute. Resolve
+destination-only leaves again there. A savepoint may have discarded
+storage created after Bind."
+  (declare (special *query-executor-tables*))
+  (multiple-value-bind (table node reader relations domain routing)
+      (register-dml-subquery-relations prepared xid)
+    (declare (ignore node reader domain))
+    (cond
+      ((or routing (some #'partition-scan-spec-p relations))
+       (let ((sources (map 'vector #'partition-target-table
+                           (when routing (partition-routing-sources routing)))))
+         (push table *query-executor-tables*)
+         (loop for source across sources do (push source *query-executor-tables*))
+         (dolist (spec relations)
+           (when (select-relation-needs-gate-p spec)
+             (push (getf spec :table) *query-executor-tables*)))
+         (list* :bound-dml-sources sources prepared)))
+      (t prepared))))
+
+(defun checked-insert-target (table values)
+  "Route after coercion and defaults. Leaf constraints also apply to rows
+inserted through the parent, including additional checks on attached tables."
+  (let* ((target (when (pg-class-partitioning table) (route-partition-row *partition-routing* values)))
+         (destination (if target (partition-target-table target) table)))
+    (check-not-null values (pg-class-columns destination))
+    (check-table-constraints destination values)
+    (values destination target)))
+
+(defun note-partition-changes (routing)
+  (dolist (target (partition-routing-targets routing))
+    (note-maintenance-changes (pg-class-relfilenode (partition-target-table target))
+                              (partition-target-inserted target)
+                              (partition-target-updated target)
+                              (partition-target-deleted target))))

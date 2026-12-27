@@ -1658,6 +1658,34 @@ DROP VIEW IF EXISTS v, w CASCADE")
           (let ((*next-xid* (1+ *next-xid*)))
             (rove:ok (funcall reader 0 nil)))))))
 
+(rove:deftest page-visibility-reuses-only-committed-deletes
+    (let* ((*next-xid* 80)
+           (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+           (columns (vector (make-pg-column :type :int4)))
+           (snapshot (make-snapshot-struct :xmin 39 :xmax *next-xid* :xip '(39) :curcid 2))
+           (state (make-heap-page-visibility)))
+      ;; Supply two terminal statuses without changing pg_xact.
+      (setf (svref *clog-terminal-status-cache* 0) 37
+            (svref *clog-terminal-status-cache* 1) +clog-committed+
+            (svref *clog-terminal-status-cache* 2) 38
+            (svref *clog-terminal-status-cache* 3) +clog-aborted+)
+      (flet ((visible (xmax cid &optional self)
+               (let ((tuple (form-heap-tuple #(4) columns +frozen-xid+ xmax cid 0 1)))
+                 (heap-page-item-visibility tuple 0 snapshot self state))))
+        (rove:ng (visible 37 0))
+        (rove:ok (eql 37 (heap-page-visibility-cached-xmax state)))
+        (rove:ng (visible 37 3 40))
+        ;; The same raw XIDs require command ID checks for our own delete.
+        (rove:ok (visible 37 2 37))
+        (rove:ng (visible 37 1 37))
+        (rove:ok (visible 38 0))
+        (rove:ok (visible 39 0))
+        (rove:ok (visible 80 0))
+        (rove:ok (visible 0 0))
+        (rove:ok (eql 0 (heap-page-visibility-cached-xmax state)))
+        (rove:ng (visible 37 0))
+        (rove:ng (heap-page-visibility-cached-xmax (reset-heap-page-visibility state))))))
+
 (rove:deftest scan-terminal-status-cache-preserves-page-visibility
     (let* ((*next-xid* 110)
            (columns (vector (make-pg-column :type :int4)))

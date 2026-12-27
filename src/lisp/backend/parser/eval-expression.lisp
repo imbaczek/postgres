@@ -834,6 +834,18 @@ from decimal subtraction, or dates from integers."
                         (error condition))
                       nil)))))))))
 
+(defun eval-tableoid (expr)
+  "An absent source is a null-extended row. A negative OID immediately
+after the positive source ID records the leaf that produced a parent row."
+  (let ((presence *query-row-presence*))
+    (unless (simple-vector-p presence)
+      (ereport "XX000" "tableoid evaluation requires source presence metadata"))
+    (let ((slot (position (second expr) presence)))
+      (cond ((null slot) +null+)
+            ((and (< (1+ slot) (length presence)) (minusp (svref presence (1+ slot))))
+             (- (svref presence (1+ slot))))
+            (t (getf (cddr expr) :table-oid))))))
+
 (defun eval-expr (expr env)
   (case (first expr)
     (:parameter (query-parameter-slot (second expr) *query-parameter-values*))
@@ -860,12 +872,7 @@ from decimal subtraction, or dates from integers."
       :fields (getf (cddr expr) :fields)
       :values (map 'vector (lambda (field) (eval-expr field env)) (second expr))))
     (:whole-row (eval-whole-row-expression expr env))
-    (:tableoid
-     (unless (simple-vector-p *query-row-presence*)
-       (ereport "XX000" "tableoid evaluation requires source presence metadata"))
-     (if (find (second expr) *query-row-presence* :test #'eql)
-         (getf (cddr expr) :table-oid)
-         +null+))
+    (:tableoid (eval-tableoid expr))
     (:array (eval-array-constructor expr env))
     (:array-subscript (eval-array-subscript expr env))
     (:array-slice (eval-array-slice expr env))

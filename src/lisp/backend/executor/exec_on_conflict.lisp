@@ -28,10 +28,15 @@
   ;; an inference scope must not supply identities for this expression scope.
   (let* ((target (make-base-select-scope (pg-class-name table) alias table))
          (width (length (pg-class-columns table)))
-         (excluded (make-select-relation :name "excluded" :alias "excluded" :table table
+         ;; EXCLUDED has the proposed columns but no system attributes.
+         (proposed (make-pg-class :oid (pg-class-oid table) :name "excluded"
+                                  :columns (pg-class-columns table)))
+         (excluded (make-select-relation :name "excluded" :alias "excluded"
+                                         :table proposed :whole-row-table table
                                          :identity (make-select-source-identity)
                                          :offset width :width width)))
-    (make-select-scope :relations (append (select-scope-relations target) (list excluded))
+    (make-select-scope :system-column-relations (select-scope-relations target)
+                       :relations (append (select-scope-relations target) (list excluded))
                        :columns (append (select-scope-columns target) (select-relation-columns excluded))
                        :width (* 2 width))))
 
@@ -160,7 +165,7 @@ ADMITTED contains arbiters already inferred after this writer registered."
            (getf conflict :sets))
    old (concatenate 'vector old excluded) nil t))
 
-(defun claim-on-conflict-candidate (table values conflict indexes arbiters expression-keys)
+(defun claim-on-conflict-candidate (table values conflict indexes arbiters expression-keys cid)
   "Arbiter leases exclude rival insertions. A heap DELETE or rollback can
 change the selected row before a DO UPDATE claim. Reread it under the same
 content lock used by xmax writers and restart arbitration if it disappeared.
@@ -185,18 +190,34 @@ The claim lasts until transaction end, even when WHERE rejects the row."
                 ((eq current :violation)
                  (check-on-conflict-visible tuple)
                  (when (and (= (htup-xmin tuple) xid)
-                            (>= (htup-cid tuple) (backend-command-id *backend*)))
+                            (>= (htup-cid tuple) cid))
                    (ereport "21000" "ON CONFLICT DO UPDATE command cannot affect row a second time"))
                  (let ((owner (claim-on-conflict-row-lock rel block offnum xid)))
                    (return (if owner (values :wait owner) (values :conflict tuple)))))))))))))
 
-(defun insert-tuple-on-conflict (table values conflict state &key compressed-reuse datum-origins parent-references)
-  (declare (ignore state))
-  (let ((*datum-origin-capture* t) (*query-row-origins* nil))
+(defun insertion-arbiter-oids (indexes conflict target)
+  "Map explicit parent arbiters to their physical descendants. A leaf
+can have extra unique indexes. Only targetless DO NOTHING treats every
+one of them as an arbiter."
+  (let ((constraint (getf conflict :constraint))
+        (inference (getf conflict :inference-p))
+        (admitted (when (getf conflict :arbiters-admitted-p) (getf conflict :arbiters))))
+    (if (and target (or constraint inference))
+        (let ((result (loop for index in indexes
+                            when (member (pg-index-parent-index-oid index) admitted)
+                              collect (pg-index-oid index))))
+          (unless (and result (= (length result) (length admitted)))
+            (ereport "40001" "partition conflict arbiters changed during INSERT"))
+          result)
+        (on-conflict-arbiter-oids indexes constraint inference (getf conflict :inference-columns) admitted))))
+
+(defun insert-tuple-on-conflict (table values conflict target cid &key compressed-reuse datum-origins parent-references)
+  (let ((*datum-origin-capture* t) (*query-row-origins* nil)
+                                   (*partition-target-toast* (when target (partition-target-toast target))))
     (loop
       (multiple-value-bind (block off publications action tuple)
           (insert-tuple-with-unique
-           table values :publication-kind :insert :compressed-reuse compressed-reuse
+           table values :publication-kind :insert :compressed-reuse compressed-reuse :command-id cid
            :before-check
            (when conflict
              (let ((resolved :unresolved) (arbiters nil))
@@ -204,13 +225,8 @@ The claim lasts until transaction end, even when WHERE rejects the row."
                  (unless (eq resolved indexes)
                    (setf resolved indexes
                          arbiters
-                         (on-conflict-arbiter-oids indexes
-                                                   (getf conflict :constraint)
-                                                   (getf conflict :inference-p)
-                                                   (getf conflict :inference-columns)
-                                                   (when (getf conflict :arbiters-admitted-p)
-                                                     (getf conflict :arbiters)))))
-                 (claim-on-conflict-candidate table values conflict indexes arbiters expression-keys)))))
+                         (insertion-arbiter-oids indexes conflict target)))
+                 (claim-on-conflict-candidate table values conflict indexes arbiters expression-keys cid)))))
         (unless (eq action :conflict)
           (logical-note-row-change :insert table :new-values values :publication-selection publications)
           (return (values :insert values nil nil block off)))
@@ -220,7 +236,13 @@ The claim lasts until transaction end, even when WHERE rejects the row."
         (materialize-select-tuple table tuple *current-snapshot*)
         (let* ((old (htup-values tuple))
                (environment (concatenate 'vector old values))
-               (*query-row-presence* (getf conflict :source-presence))
+               (*query-row-presence*
+                 (let ((ids (getf conflict :source-presence)))
+                   (if target
+                       (or (partition-target-conflict-presence target)
+                           (setf (partition-target-conflict-presence target)
+                                 (vector (svref ids 0) (- (pg-class-oid table)) (svref ids 1))))
+                       ids)))
                (*query-row-origins*
                  (concatenate 'vector
                               (or (htup-origins tuple) (make-array (length old) :initial-element nil))
@@ -242,12 +264,12 @@ The claim lasts until transaction end, even when WHERE rejects the row."
                                             (fresh-delete-snapshot *current-snapshot*) *current-snapshot*)))
                 (multiple-value-bind (deleted actual old-block old-offnum write-status)
                     (heapam-delete-tid rel (pg-class-columns table) (htup-block tuple) (htup-offnum tuple)
-                                       xid (backend-command-id *backend*))
-                  (check-heapam-write-status write-status)
+                                       xid cid)
+                  (check-heapam-write-status write-status actual xid cid)
                   (when deleted
                     (multiple-value-bind (next-block next-off)
                         (replace-claimed-dml-tuple table actual old-block old-offnum xid new
-                                                   (getf conflict :sets) computed-compressed descriptors protected-snapshot)
+                                                   (getf conflict :sets) computed-compressed descriptors protected-snapshot :command-id cid)
                       (return-from insert-tuple-on-conflict
                         (values :update new (htup-values actual) key-changes next-block next-off
                                 (eql (htup-xmin actual) xid))))))))))))))

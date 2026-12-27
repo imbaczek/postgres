@@ -1526,7 +1526,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
         (ereport "0A000" "COPY options are not supported"))
       (if from-p
           (list :type :copy-from :table table :columns columns)
-          (list :type :copy-to :query
+          (list :type :copy-to :columns columns :query
                 (or query
                     (list :type :select :from table
                           :targets (if columns
@@ -1681,8 +1681,16 @@ A cast or subscript can bind more tightly than a leading sign."
                 (list (append item (list :expr (parse-expr p))))))
           while (match-punct p #\,))))
 
+(defun parse-modification-target (p only-p)
+  "Read ONLY's optional parentheses or a trailing descendant marker."
+  (let ((table (if (and only-p (punct-p p #\())
+                   (with-parens (p) (parse-dml-target p))
+                   (parse-dml-target p))))
+    (values table (and (not only-p) (match-op p "*")))))
+
 (defun parse-update (p)
-  (let* ((table (parse-dml-target p))
+  (let* ((only-p (match-kw p "only"))
+         (table (parse-modification-target p only-p))
          (alias (cond ((match-kw p "as") (pident p))
                       ((and (eq (pkind p) :ident) (not (kw-p p "set"))) (pident p)))))
     (expect-kw p "set")
@@ -1692,12 +1700,13 @@ A cast or subscript can bind more tightly than a leading sign."
       (when (match-kw p "where")
         (setf where (parse-expr p)))
       (multiple-value-bind (returning options) (parse-returning-clause p)
-        (list :type :update :table table :alias alias :sets sets :where where :dml-source source
+        (list :type :update :table table :alias alias :only only-p :sets sets :where where :dml-source source
               :returning returning :returning-options options)))))
 
 (defun parse-delete (p)
   (expect-kw p "from")
-  (let* ((table (parse-dml-target p))
+  (let* ((only-p (match-kw p "only"))
+         (table (parse-modification-target p only-p))
          (alias (cond ((match-kw p "as") (pident p))
                       ((and (eq (pkind p) :ident)
                             (or (token-quoted-p (pcur p))
@@ -1708,7 +1717,7 @@ A cast or subscript can bind more tightly than a leading sign."
     (when (match-kw p "where")
       (setf where (parse-expr p)))
     (multiple-value-bind (returning options) (parse-returning-clause p)
-      (list :type :delete :table table :alias alias :where where :dml-source source
+      (list :type :delete :table table :alias alias :only only-p :where where :dml-source source
             :returning returning :returning-options options))))
 
 (defun parse-merge-insert (p)
@@ -1751,26 +1760,23 @@ A cast or subscript can bind more tightly than a leading sign."
 (defun parse-merge (p)
   "Read MERGE after consuming its leading keyword."
   (expect-kw p "into")
-  (let* ((only-p (match-kw p "only"))
-         (table (if (and only-p (punct-p p #\())
-                    (with-parens (p) (parse-dml-target p))
-                    (parse-dml-target p)))
-         (include-descendants-p (and (not only-p) (match-op p "*")))
-         (alias (unless (kw-p p "using")
-                  (match-kw p "as")
-                  (pident p))))
-    (expect-kw p "using")
-    (let ((source (parse-dml-source p)))
-      (when (find-if (lambda (join) (getf join :from-item-start)) (getf source :joins))
-        (syntax-error p "MERGE USING requires one source table reference"))
-      (expect-kw p "on")
-      (let ((on (parse-expr p)))
-        (expect-kw p "when")
-        (let ((arms (loop collect (parse-merge-when p) while (match-kw p "when"))))
-          (multiple-value-bind (returning options) (parse-returning-clause p)
-            (list :type :merge :table table :only-p only-p :include-descendants-p include-descendants-p
-                  :alias alias :dml-source source :on on :arms arms
-                  :returning returning :returning-options options)))))))
+  (let ((only-p (match-kw p "only")))
+    (multiple-value-bind (table include-descendants-p) (parse-modification-target p only-p)
+      (let ((alias (unless (kw-p p "using")
+                     (match-kw p "as")
+                     (pident p))))
+        (expect-kw p "using")
+        (let ((source (parse-dml-source p)))
+          (when (find-if (lambda (join) (getf join :from-item-start)) (getf source :joins))
+            (syntax-error p "MERGE USING requires one source table reference"))
+          (expect-kw p "on")
+          (let ((on (parse-expr p)))
+            (expect-kw p "when")
+            (let ((arms (loop collect (parse-merge-when p) while (match-kw p "when"))))
+              (multiple-value-bind (returning options) (parse-returning-clause p)
+                (list :type :merge :table table :only-p only-p :include-descendants-p include-descendants-p
+                      :alias alias :dml-source source :on on :arms arms
+                      :returning returning :returning-options options)))))))))
 
 (defun parse-truncate (p)
   (match-kw p "table")

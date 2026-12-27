@@ -1068,7 +1068,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (:column
      (when (and (not (third ast))
                 (not (and (string= (second ast) "tableoid")
-                          (some (lambda (relation) (select-catalog-tableoid relation scope))
+                          (some (lambda (relation) (select-tableoid relation scope))
                                 (select-scope-system-column-relations scope))))
                 (not (find (second ast) (select-scope-columns scope)
                            :key #'select-column-name :test #'string=)))

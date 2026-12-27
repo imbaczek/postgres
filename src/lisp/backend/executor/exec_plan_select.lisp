@@ -135,7 +135,7 @@
                  ((:col :whole-row :tableoid :subplan :set-func) t)))
              expression))))
 
-(defun substitute-inline-from-sql-set-arguments (prepared arguments)
+(defun substitute-inline-sql-arguments (prepared arguments)
   "Replace formal parameters without walking the inserted caller expressions."
   (when arguments
     (let ((slots (coerce arguments 'vector)))
@@ -200,7 +200,7 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                                        (getf prepared :sublinks)))
                               (not (inline-from-sql-set-body-volatile-p prepared)))
                      (clear-query-analysis-contexts
-                      (substitute-inline-from-sql-set-arguments prepared arguments))))))
+                      (substitute-inline-sql-arguments prepared arguments))))))
              (condition
               (unless (typep condition 'pg-error) (error condition))
               nil))))))))

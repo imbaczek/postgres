@@ -807,6 +807,14 @@ Constant target expressions are evaluated during execution rather than folded
 during planning. Consequently, `WHERE false` or `LIMIT 0` can suppress errors
 from constant SELECT targets that PostgreSQL would raise while planning.
 
+[RANGE tables](TODO-partitioning.md#p17-range-partitioning) support a
+single bigint, timestamp or timestamptz key. INSERT, INSERT SELECT and
+COPY FROM route rows after coercion. UPDATE through a parent can move a
+row between leaves. Use `RETURNING old.tableoid::regclass, new.tableoid::regclass`
+to see both relations. A direct leaf update cannot leave its range.
+ON CONFLICT DO UPDATE cannot move a row. A parent has no storage and
+each primary or unique key must include the partition key.
+
 DDL:
 
 ```sql
@@ -814,6 +822,8 @@ CREATE TABLE t (a int, b varchar(20), PRIMARY KEY (a));
 CREATE TABLE t (a int UNIQUE, b varchar(20));
 CREATE TABLE t (id bigint DEFAULT nextval('t_id_seq'));
 CREATE TABLE t (a int DEFAULT 3, CONSTRAINT positive CHECK (a > 0));
+CREATE TABLE events (id bigint PRIMARY KEY, payload text) PARTITION BY RANGE (id);
+CREATE TABLE recent PARTITION OF events FOR VALUES FROM (0) TO (1000);
 DROP TABLE [IF EXISTS] t;
 TRUNCATE TABLE t [, ...];
 CREATE UNIQUE INDEX name ON t (cols);

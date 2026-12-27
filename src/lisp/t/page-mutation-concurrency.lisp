@@ -37,10 +37,10 @@ record the rival's exact page so the test cannot pass on a different layout."
     (setf *page-test-gate* gate
           *lock-observation* (make-lock-observation)
           (symbol-function 'prepare-heap-claims)
-          (lambda (node block page items xid cid &optional successors update-p)
+          (lambda (node block page items xid cid &optional successors moving-p)
             (multiple-value-prog1
-                (funcall prepare node block page items xid cid successors update-p)
-              (unless update-p (page-test-pause gate node block))))))
+                (funcall prepare node block page items xid cid successors moving-p)
+              (unless (or successors moving-p) (page-test-pause gate node block))))))
   :armed)
 
 (defun page-test-map (changes)

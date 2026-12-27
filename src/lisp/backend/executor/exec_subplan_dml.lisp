@@ -322,6 +322,7 @@ and run before the destination coercion."
     (let* ((base (make-base-select-scope (getf ast :table) (getf ast :alias) table whole-row-table))
            (width (length (pg-class-columns table)))
            (scope (extend-dml-source-scope base source (* 3 width)))
+           (system-columns (select-scope-system-column-relations scope))
            (merge-p (eq (getf ast :type) :merge))
            (columns (if merge-p
                         (append (nthcdr (length (select-scope-columns base)) (select-scope-columns scope))
@@ -355,6 +356,7 @@ and run before the destination coercion."
                                  :identity identity :offset offset :width width))))))
       ;; OLD/NEW remain qualified-only; the current row and sources expand bare *.
       (setf (select-scope-columns scope) columns
+            (select-scope-system-column-relations scope) system-columns
             (select-scope-width scope) (+ (* 3 width) (if source (select-scope-width (getf source :scope)) 0)))
       (unwind-protect
            (progn
@@ -417,7 +419,19 @@ and run before the destination coercion."
           (when *dml-returning-spool*
             (close-query-row-spool *dml-returning-spool*)))))))
 
-(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()) action row-identities)
+(defun returning-row-presence (identities old-values old-table new-values new-table)
+  "OLD and NEW may refer to different heaps. Omit an absent row or an
+alias hidden by another name, leaving existing joined sources intact."
+  (flet ((present (index values table)
+           (let ((id (svref identities index)))
+             (if (and values id) (table-row-presence id table) #()))))
+    (concatenate 'simple-vector (or *query-row-presence* #())
+                 (present 0 t (if new-values new-table old-table))
+                 (present 1 old-values old-table)
+                 (present 2 new-values new-table))))
+
+(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #())
+                                                   action row-identities old-table new-table)
   ;; Evaluate against the mutation's row now, while its original snapshot is active.
   ;; Portals buffer until command completion. A procedural receiver keeps rows
   ;; already emitted if the statement later fails and its caller catches the error.
@@ -428,12 +442,7 @@ and run before the destination coercion."
                                      (when action (list action))))
            (*query-row-presence*
              (if row-identities
-                 (combine-query-row-presence
-                  *query-row-presence*
-                  (coerce (remove nil (list (aref row-identities 0)
-                                            (when old-values (aref row-identities 1))
-                                            (when new-values (aref row-identities 2))))
-                          'vector))
+                 (returning-row-presence row-identities old-values old-table new-values new-table)
                  *query-row-presence*))
            (row (call-with-dml-expression-evaluation
                  (lambda () (make-select-result-row environment nil targets)))))
@@ -488,7 +497,7 @@ and run before the destination coercion."
                       (loop for reference being the hash-keys of relations using (hash-value observation)
                             always (if (eql reference target)
                                        (transaction-relation-access-held-p
-                                        (pg-class-relfilenode (car observation)) t)
+                                        (table-admission-node (car observation)) t)
                                        (transaction-select-relation-held-p (car observation)))))))
     (unless held-p (accept-relation-catalog-changes))
     (refresh-prepared-routine-bindings)
@@ -768,6 +777,20 @@ and run before the destination coercion."
                             #'< :key (lambda (item) (pg-column-attnum (car item)))))))
           collect arm)))
 
+(defun disposable-dml-rows (ast table)
+  "Keep syntax intact when a partition admission retry could analyze it
+again. A VALUES list may read a parent through a subquery, a function
+or an omitted column's default, even for an ordinary target."
+  (when (and *disposable-insert-rows*
+             (eq (getf ast :rows) *disposable-insert-rows*)
+             (null (pg-class-partitioning table))
+             (notany (lambda (key) (getf ast key)) '(:with :on-conflict :returning :column-targets))
+             (notany #'pg-column-default-expression (pg-class-columns table))
+             (every (lambda (row)
+                      (every (lambda (item) (and (consp item) (eq (first item) :const))) row))
+                    *disposable-insert-rows*))
+    *disposable-insert-rows*))
+
 (defun analyze-dml-subqueries (ast &key deparse-p)
   (when (eq (getf ast :type) :merge)
     (when (getf ast :with-recursive)
@@ -777,7 +800,8 @@ and run before the destination coercion."
           (with-write-lock
             (let* ((*reuse-prepared-select-relation-locks-p*
                      (unless deparse-p (refresh-dml-catalog-bindings (getf ast :table))))
-                   (table (resolve-table-or-error (getf ast :table)))
+                   (table (resolve-table-or-error (getf ast :table) (not (eq (getf ast :type) :merge))))
+                   (*disposable-insert-rows* (disposable-dml-rows ast table))
                    (scope-table (bound-routine-dml-scope-table (getf ast :table) table))
                    (ast (resolve-bound-routine-dml-targets ast table))
                    (columns (pg-class-columns table))
@@ -806,7 +830,7 @@ and run before the destination coercion."
                    (source nil) (source-assignments nil) (indirect-input-rows nil)
                    (where (when (getf ast :where)
                             (analyze-boolean-operand (getf ast :where) scope "WHERE")))
-                   (returning-identities (when (and merge-p (getf ast :returning)) (make-array 3 :initial-element nil)))
+                   (returning-identities (when (getf ast :returning) (make-array 3 :initial-element nil)))
                    (early-returning (when (or merge-p (eq (getf ast :type) :update))
                                       (prepare-dml-returning ast scope-table dml-source returning-identities table)))
                    (merge-arms (when merge-p
@@ -858,11 +882,11 @@ and run before the destination coercion."
                                         (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias) scope-table))))
                      (returning (if (or merge-p (eq (getf ast :type) :update))
                                     early-returning
-                                    (prepare-dml-returning ast scope-table dml-source))))
+                                    (prepare-dml-returning ast scope-table dml-source returning-identities table))))
                 (list :dml-type (getf ast :type) :ctes definitions :sublinks (nreverse *select-sublinks*) :table table :columns columns :scope scope
                       :source-relations (loop for child in (list source dml-source)
                                               when child collect (list :subquery-prepared child))
-                      :relations nil :where where
+                      :relations nil :where where :only (getf ast :only)
                       :on merge-on :arms merge-arms :returning-identities returning-identities
                       :targets (nreconc targets (append (getf conflict :targets) returning))
                       :returning returning :conflict conflict
@@ -943,6 +967,7 @@ and run before the destination coercion."
 
 (defun plan-dml-subqueries (prepared &aux (*select-planning-depth* (1+ *select-planning-depth*)))
   ;; Joined sources and CTEs can be guarded by the enclosing DML predicate.
+  (setf prepared (include-dml-routine-partition-reads prepared))
   (plan-query-ctes prepared)
   (when (getf prepared :insert-source)
     (setf (getf prepared :insert-source-plan)
@@ -1014,21 +1039,19 @@ and run before the destination coercion."
 (defun call-with-observed-dml (ast function)
   "Share one resolved plan between fingerprinting and ordinary DML execution."
   (declare (dynamic-extent function))
-  (multiple-value-bind (store toplevel) (statement-tracking-store)
-    (cond
-      ;; The extended protocol owns an already prepared RETURNING execution.
-      ((and *dml-bound-preparation* (eq ast (car *dml-bound-preparation*)))
-       (funcall function))
-      ((not (and *backend* *statement-statistics-store*))
-       (let ((*dml-statement-observation* nil))
-         (funcall function)))
-      (t
-       (multiple-value-bind (prepared observation) (prepare-observed-dml ast store toplevel)
-         (let ((*dml-bound-preparation* (cons ast prepared))
-               (*dml-statement-observation* observation))
-           (multiple-value-prog1
-               (call-with-statement-execution-slice observation function)
-             (finish-statement-observation observation :success))))))))
+  (if (and *dml-bound-preparation* (eq ast (car *dml-bound-preparation*)))
+      (funcall function)
+      (with-dml-plan-retry
+        (if (not (and *backend* *statement-statistics-store*))
+            (let ((*dml-statement-observation* nil))
+              (funcall function))
+            (multiple-value-bind (store toplevel) (statement-tracking-store)
+              (multiple-value-bind (prepared observation) (prepare-observed-dml ast store toplevel)
+                (let ((*dml-bound-preparation* (cons ast prepared))
+                      (*dml-statement-observation* observation))
+                  (multiple-value-prog1
+                      (call-with-statement-execution-slice observation function)
+                    (finish-statement-observation observation :success)))))))))
 
 (defvar *simple-dml-cache* nil
   "One literal mutation template per frontend loop, or NIL outside a connection.")
@@ -1085,8 +1108,11 @@ and run before the destination coercion."
     (check-result-column-shape
      (mapcar #'target->result-column (getf prepared :returning))
      *select-expected-result-columns*))
-  (let* ((table (getf prepared :table))
+  (let* ((bound (getf prepared :bound-dml-sources))
+         (table (if bound (bound-partition-table (getf prepared :table)) (getf prepared :table)))
          (relfilenode (pg-class-relfilenode table))
+         (routing (prepare-partition-routing prepared table))
+         (targets (when routing (partition-routing-targets routing)))
          (target-toast (pg-class-toast table))
          (target-toast-nodes (toast-storage-nodes target-toast))
          (relations (mapcar #'copy-list
@@ -1095,72 +1121,92 @@ and run before the destination coercion."
                                     (when (getf prepared :dml-source-plan)
                                       (getf (query-plan-prepared (getf prepared :dml-source-plan)) :relations))
                                     (expression-subquery-relations prepared)
-                                    (query-cte-relations prepared))))
+                                    (query-cte-relations prepared)
+                                    (routine-partition-readers prepared))))
+         (partitioned-p (or routing (some #'partition-scan-spec-p relations)))
          (xid (or xid (get-current-xid))))
+    (when bound
+      (dolist (spec relations)
+        (when (partition-scan-spec-p spec)
+          (setf (getf spec :table) (bound-partition-table (getf spec :table))))))
     (multiple-value-bind (counterparts indexes) (dml-foreign-key-readers table prepared)
       (register-relation-accesses
-       (list relfilenode)
-       (append target-toast-nodes
+       (cons (table-admission-node table)
+             (loop for target in targets collect (pg-class-relfilenode (partition-target-table target))))
+       (append target-toast-nodes (partition-write-readers targets)
                (select-relation-reader-relfilenodes relations)
-               (remove relfilenode (mapcan #'catalog-relation-storage-nodes counterparts) :test #'=)
+               (remove (table-admission-node table) (mapcan #'catalog-relation-storage-nodes counterparts) :test #'=)
                (mapcar #'pg-index-relfilenode indexes))
-       xid)
-      (when (or counterparts indexes)
-        (with-write-lock
-          (dolist (counterpart counterparts) (ensure-current-table counterpart))
-          (dolist (index indexes)
-            (unless (eq index (find-index-by-oid (pg-index-oid index)))
-              (ereport "40001" "referenced index changed during write admission"))))))
-    (with-write-lock
-      (ensure-current-table table)
-      (unless (toast-storage-current-p table target-toast target-toast-nodes)
-        (ereport "0A000" "TOAST storage changed during query planning"))
-      (unless (eq (getf prepared :columns) (pg-class-columns table))
-        (ereport "0A000" "table definition changed during query planning"))
-      (refresh-on-conflict-arbiters table (getf prepared :conflict))
-      (revalidate-subquery-relations relations))
+       xid (when partitioned-p *dml-partition-check*))
+      (with-write-lock
+        (dolist (counterpart counterparts) (ensure-current-table counterpart))
+        (dolist (index indexes)
+          (unless (eq index (find-index-by-oid (pg-index-oid index)))
+            (ereport "40001" "referenced index changed during write admission")))
+        (ensure-current-table table)
+        (validate-partition-targets targets)
+        (unless (toast-storage-current-p table target-toast target-toast-nodes)
+          (ereport "0A000" "TOAST storage changed during query planning"))
+        (unless (eq (getf prepared :columns) (pg-class-columns table))
+          (ereport "0A000" "table definition changed during query planning"))
+        (refresh-on-conflict-arbiters table (getf prepared :conflict))
+        (revalidate-subquery-relations relations)))
     (when (and target-toast-nodes (< (buf-nblocks (second target-toast-nodes)) 2))
       (ereport "XX001" "TOAST index is missing"))
     (values table relfilenode xid relations
             (append (when target-toast-nodes (list (second target-toast-nodes)))
                     (query-plan-index-relfilenodes
-                     (%make-query-plan :physical '(:result)) relations)))))
+                     (%make-query-plan :physical '(:result)) relations))
+            routing)))
 
 (defvar *correlated-set-subplans* nil)
 
+(defun execute-admitted-dml (prepared function table relfilenode xid relations domain)
+  ;; Target scans and unique probes repeatedly check the same XIDs.
+  ;; Keep the cache on the stack even for a single-row statement.
+  (let* ((*dml-partition-check* nil)
+         (*active-partition-writes*
+           (if *partition-routing* (cons (pg-class-oid table) *active-partition-writes*)
+               *active-partition-writes*))
+         (cache (when (and (null *clog-terminal-status-cache*)
+                           (member (getf prepared :dml-type) '(:update :delete :merge)))
+                  (make-clog-terminal-status-cache)))
+         (*clog-terminal-status-cache* (or cache *clog-terminal-status-cache*))
+         ;; Reuse the path while keeping WAL and file existence checks live.
+         (*smgr-visibility-probe* (when relfilenode (make-smgr-visibility-probe relfilenode)))
+         (*dml-column-defaults* (getf prepared :column-defaults))
+         (*subquery-execution-active-p* t)
+         (*subquery-result-cache* :deferred)
+         (*subquery-registered-relations* relations)
+         (*subquery-outer-frames* nil)
+         (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
+         (*iterator-index-scan-domain-p* t)
+         (*select-index-scans* *select-index-scans*))
+    (declare (dynamic-extent cache))
+    (call-with-query-cte-execution
+     (null *query-execution-owner*)
+     (lambda ()
+       (call-with-select-index-lease-domain
+        domain
+        (lambda ()
+          (detach-select-index-scans)
+          (call-with-cte-definitions
+           (getf prepared :ctes)
+           (lambda ()
+             (call-with-dml-returning-spool
+              (getf prepared :returning)
+              (lambda () (funcall function table relfilenode xid)))))))))))
+
 (defun call-with-dml-subqueries (prepared function)
-  (multiple-value-bind (table relfilenode xid relations domain)
+  (multiple-value-bind (table relfilenode xid relations domain *partition-routing*)
       (register-dml-subquery-relations prepared)
-    ;; Target scans and unique probes repeatedly check the same XIDs.
-    ;; Keep the cache on the stack even for a single-row statement.
-    (let* ((cache (when (and (null *clog-terminal-status-cache*)
-                             (member (getf prepared :dml-type) '(:update :delete :merge)))
-                    (make-clog-terminal-status-cache)))
-           (*clog-terminal-status-cache* (or cache *clog-terminal-status-cache*))
-           ;; Reuse the path while keeping WAL and file existence checks live.
-           (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
-           (*dml-column-defaults* (getf prepared :column-defaults))
-           (*subquery-execution-active-p* t)
-           (*subquery-result-cache* :deferred)
-           (*subquery-registered-relations* relations)
-           (*subquery-outer-frames* nil)
-           (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
-           (*iterator-index-scan-domain-p* t)
-           (*select-index-scans* *select-index-scans*))
-      (declare (dynamic-extent cache))
-      (call-with-query-cte-execution
-       (null *query-execution-owner*)
-       (lambda ()
-         (call-with-select-index-lease-domain
-          domain
-          (lambda ()
-            (detach-select-index-scans)
-            (call-with-cte-definitions
-             (getf prepared :ctes)
-             (lambda ()
-               (call-with-dml-returning-spool
-                (getf prepared :returning)
-                (lambda () (funcall function table relfilenode xid))))))))))))
+    (flet ((execute ()
+             (execute-admitted-dml prepared function table relfilenode xid relations domain)))
+      (if (and *dml-partition-check* (not (getf prepared :copy-from-p))
+               (fresh-partition-snapshot-p relations *partition-routing*))
+          (with-statement-snapshot (snap (lambda (token) (statement-start token nil)))
+            (execute))
+          (execute)))))
 
 (defun call-with-dml-expression-evaluation (function)
   ;; Release enclosing leases before evaluation; child plans acquire their own
@@ -1204,10 +1250,17 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
           (unless inline-destination
             (setf (aref compressed i) origin
                   (aref descriptors i) descriptor)))))
-    (check-partition-constraint table new on-conflict-p)
-    (check-not-null new columns)
-    (check-row-checks table new (pg-class-checks table))
-    (values new compressed descriptors)))
+    ;; ExecCrossPartitionUpdate does not look for a destination until
+    ;; ExecDelete has claimed the row. A waiter may skip it or reproject
+    ;; a different result, even if NEW falls in a gap.
+    (let ((moving-p (and *partition-routing* (not on-conflict-p)
+                         (partition-row-outside-bound-p table new))))
+      (unless moving-p
+        (when (or (null *partition-routing*) on-conflict-p)
+          (check-partition-constraint table new on-conflict-p))
+        (check-not-null new columns)
+        (check-row-checks table new (pg-class-checks table)))
+      (values new compressed descriptors moving-p))))
 
 (defun datum-origin-assignment-compatible-p (source column)
   "Whether assignment coercion can pass SOURCE's datum without detoasting."
@@ -1236,19 +1289,35 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
       (values (eval-expr expression environment) nil nil)))
 
 (defun inline-heap-insert-target-p (prepared table xid &optional allow-indexes-p)
-  "Check inline insert invariants and return captured ready indexes as a second value."
+  "Check batch eligibility before evaluating any inputs. The second value
+is a heap's index set. For a parent, the third value maps each admitted
+destination to its own ready indexes. Publication checks readiness again."
   (let ((attnums (getf prepared :attnums)))
-    (and (not (or (getf prepared :conflict) (getf prepared :returning)
-                  (getf prepared :ctes) (pg-class-checks table) (partition-table-p table)
-                  (logical-capture-xid-needed-p xid)))
-         (= (length attnums) (length (pg-class-columns table)))
-         (loop for attnum in attnums for expected from 1 always (= attnum expected))
-         (with-catalog-read-lock
-           (ensure-current-table table)
-           (let ((indexes (table-indexes table nil #'pg-index-ready-p)))
-             (values (or (null indexes)
-                         (and allow-indexes-p (every #'literal-insert-batch-index-p indexes)))
-                     indexes))))))
+    (when (and (not (or (getf prepared :conflict) (getf prepared :returning)
+                        (getf prepared :ctes) (pg-class-checks table)
+                        (pg-class-partition-bound table)
+                        (logical-capture-xid-needed-p xid)))
+               (= (length attnums) (length (pg-class-columns table)))
+               (loop for attnum in attnums for expected from 1 always (= attnum expected)))
+      (flet ((ready (heap)
+               (ensure-current-table heap)
+               (let ((indexes (table-indexes heap nil #'pg-index-ready-p)))
+                 (unless (or (null indexes)
+                             (and allow-indexes-p (every #'literal-insert-batch-index-p indexes)))
+                   (return-from inline-heap-insert-target-p nil))
+                 indexes)))
+        (with-catalog-read-lock
+          (if (pg-class-partitioning table)
+              (let ((by-target (make-hash-table :test #'eq)))
+                (unless (and *partition-routing* (eq table (partition-routing-parent *partition-routing*)))
+                  (return-from inline-heap-insert-target-p nil))
+                (dolist (target (partition-routing-targets *partition-routing*))
+                  (let ((heap (partition-target-table target)))
+                    (when (or (pg-class-checks heap) (pg-class-foreign-keys heap))
+                      (return-from inline-heap-insert-target-p nil))
+                    (setf (gethash target by-target) (ready heap))))
+                (values t nil by-target))
+              (values t (ready table))))))))
 
 (defun literal-heap-insert-p (prepared table xid &optional allow-indexes-p)
   "Batch only literal assignments whose row preparation has no SQL side effects."
@@ -1418,7 +1487,7 @@ Generated inputs and fixed-width projections need no compressed datum origins."
            (and capture-origins-p (simple-datum-origin-plan-p physical relations)))
          (*query-row-origins* nil)
          (*btree-equality-probe-pages* (cons nil nil))
-         (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
+         (*wal-insert-spill-buffer* (when relfilenode (make-wal-insert-spill-buffer :relfilenode relfilenode))))
     (map-query-plan-rows source relations
                          (if borrow-row-values-p
                              (lambda (row) (funcall insert-row expressions row))
@@ -1471,8 +1540,8 @@ can batch with generated rows without invoking a routine or reading a table."
 
 (defun inline-heap-insert-select-source-p (source table)
   "Permit delayed heap publication for a distinct, read-only scan.
-Only built-in arithmetic over fixed-width scalars can run between writes.
-There are no TOAST origins to retain or user calls to observe pending rows."
+Only simple projections and built-in arithmetic over fixed-width scalars
+can run between writes. Capture varlena origins for scalar fallback."
   (let* ((plan (query-plan-physical source))
          (scan (and (eq (first plan) :project) (third plan))))
     (labels ((scalar-p (type)
@@ -1485,11 +1554,22 @@ There are no TOAST origins to retain or user calls to observe pending rows."
                       (:binop (and (member (second expr) '("+" "-" "*" "/") :test #'equal)
                                    (safe-p (third expr)) (safe-p (fourth expr))))))))
       (and (eq (first scan) :seq-scan) (not (fourth plan))
-           (every (lambda (column) (scalar-p (pg-column-type column))) (pg-class-columns table))
-           (every (lambda (target) (safe-p (getf target :expr))) (second plan))
+           (every (lambda (column)
+                    (let ((type (pg-column-type column)))
+                      (or (scalar-p type) (member type '(:bytea :text :varchar :bpchar)))))
+                  (pg-class-columns table))
+           (every (lambda (target)
+                    (let ((expr (getf target :expr)))
+                      (or (safe-p expr)
+                          (and (member (first expr) '(:col :const :parameter))
+                               (member (expr-type expr) '(:bytea :text :varchar :bpchar))))))
+                  (second plan))
            (let ((relation (physical-scan-relation scan (subquery-registered-relations source))))
              (and (not (or (getf relation :virtual-p) (getf relation :row-source)))
-                  (/= (pg-class-oid (getf relation :table)) (pg-class-oid table))))))))
+                  (let* ((from (getf relation :table))
+                         (bound (pg-class-partition-bound from)))
+                    (and (/= (pg-class-oid from) (pg-class-oid table))
+                         (not (and bound (eql (partition-bound-parent-oid bound) (pg-class-oid table))))))))))))
 
 (defun inline-insert-select-p (source prepared table xid)
   "Check that every target value is supplied by a generated source or an independent heap scan."
@@ -1505,7 +1585,7 @@ There are no TOAST origins to retain or user calls to observe pending rows."
                 assignments)
          (let ((generated (inline-insert-select-plan-p (query-plan-physical source))))
            (and (or generated (inline-heap-insert-select-source-p source table))
-                (inline-heap-insert-target-p prepared table xid generated))))))
+                (inline-heap-insert-target-p prepared table xid (or generated (pg-class-partitioning table))))))))
 
 (defun batch-replayable-row-error-p (condition)
   "Recognize the data and NOT NULL errors a speculative row can raise.
@@ -1513,12 +1593,13 @@ The admitted projection has no SQL side effects. Cancellation
 and internal failures propagate immediately."
   (and (literal-insert-replayable-error-p condition)
        (let ((state (pg-error-sqlstate condition)))
-         (or (string= state "23502")
+         (or (string= state "23502") (string= state "23514")
              (and (>= (length state) 2)
                   (string= state "22" :end1 2))))))
 
-(defun insert-inline-select-batches (source prepared table relfilenode xid &optional indexes)
-  "Publish bounded batches from an independent SELECT.
+(defun insert-inline-row-batches (source prepared table relfilenode xid &optional indexes by-target)
+  "Publish bounded batches from an independent SELECT or routed VALUES.
+Flush before changing the target so errors and index probes follow input order.
 Replay rejected batches in input order. A later source error must allow the
 pending prefix to report an earlier scalar error. The publisher copies tuple
 bytes before releasing the batch, so tuple buffers can be reused. Pending
@@ -1526,7 +1607,10 @@ indexed rows are (values tuple) publisher entries. Unindexed batches retain
 value vectors for replay and tuples in a separate list."
   (let* ((columns (pg-class-columns table))
          (readers nil)
-         (branch-scratch (and indexes (make-buf-spill-read-cache)))
+         (target nil)
+         (capture (and source (some (lambda (c) (heap-varlena-type-p (pg-column-type c))) columns)
+                       (not (inline-insert-select-plan-p (query-plan-physical source)))))
+         (branch-scratch (and (or indexes by-target) (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
@@ -1539,10 +1623,12 @@ value vectors for replay and tuples in a separate list."
          (pending 0)
          (batching-p t)
          (count 0))
-    (labels ((insert-scalar (values)
-               ;; The admitted writer is already excluded from logical capture.
-               (insert-tuple-with-unique table values)
-               (incf count))
+    (labels ((record (n)
+               (incf count n)
+               (when target (incf (partition-target-inserted target) n)))
+             (insert-scalar (values &optional compressed)
+               (insert-tuple-with-unique table values :compressed-reuse compressed)
+               (record 1))
              (replay-rows (batch-rows)
                (dolist (entry batch-rows)
                  (insert-scalar (if indexes (first entry) entry))))
@@ -1563,18 +1649,28 @@ value vectors for replay and tuples in a separate list."
                              (publish-inline-heap-insert-batch
                               table relfilenode xid publish-tuples :return-tids-p nil
                               :compaction-scratch-cell compaction-scratch-cell)))
-                       (incf count size)
+                       (record size)
                        (progn
                          (setf batching-p nil)
                          (replay-rows publish-rows))))))
              (append-row (expressions environment)
                (check-for-interrupts)
-               (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))
-               (let ((values (map 'vector (lambda (read-value) (funcall read-value environment))
-                                  readers)))
-                 (check-not-null values columns)
+               (multiple-value-bind (values compressed)
+                   (if (or (null source) (and capture (some #'identity *query-row-origins*)))
+                       (project-insert-row prepared columns expressions environment nil)
+                       (progn
+                         (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))
+                         (map 'vector (lambda (reader) (funcall reader environment)) readers)))
+                 (when by-target
+                   (let ((next (route-partition-row *partition-routing* values)))
+                     (unless (eq target next)
+                       (flush)
+                       (setf target next table (partition-target-table next)
+                             relfilenode (pg-class-relfilenode table)
+                             indexes (gethash target by-target)))))
+                 (check-not-null values (pg-class-columns table))
                  (let ((tuple
-                         (when (and batching-p
+                         (when (and batching-p (null compressed)
                                     (inline-insert-values-p values))
                            (flet ((form-tuple ()
                                     (funcall write-row values (svref tuple-buffers pending))))
@@ -1598,10 +1694,12 @@ value vectors for replay and tuples in a separate list."
                        (progn
                          (when tuple (fill (cdr layout) nil))
                          (flush)
-                         (insert-scalar values)))))))
+                         (insert-scalar values compressed)))))))
       (flet ((produce ()
-               (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p nil)))
-        (if indexes
+               (if source
+                   (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p capture)
+                   (map-insert-values-rows prepared #'append-row))))
+        (if (or indexes by-target)
             (handler-case (produce)
               (pg-error (condition)
                 (when (and pending-rows (batch-replayable-row-error-p condition))
@@ -1647,6 +1745,47 @@ value vectors for replay and tuples in a separate list."
     (multiple-value-bind (block off) (insert-dml-row table values compression command-id)
       (values values block off))))
 
+(defun project-insert-row (prepared columns expressions environment collect-conflict-origins)
+  "Evaluate the input once using the logical target's assignments and defaults."
+  (let ((compressed nil) (datum-origins nil))
+    (flet ((eval-assignment (expression column)
+             (multiple-value-bind (value compression descriptor datum-origin)
+                 (eval-dml-assignment-with-origin expression environment column)
+               (declare (ignore descriptor))
+               (when compression
+                 (unless compressed (setf compressed (make-array (length columns) :initial-element nil)))
+                 (setf (aref compressed (1- (pg-column-attnum column))) compression))
+               (when (and collect-conflict-origins datum-origin)
+                 (unless datum-origins
+                   (setf datum-origins (make-array (length columns) :initial-element nil)))
+                 (setf (aref datum-origins (1- (pg-column-attnum column))) datum-origin))
+               value)))
+      (let ((values (make-array (length columns) :initial-element +null+))
+            ;; Multi-row VALUES evaluates supplied expressions in source order
+            ;; before omitted defaults in physical attribute order.
+            (source-values
+              (when (and (cdr (getf prepared :rows))
+                         (null (getf prepared :indirect-input-rows)))
+                (coerce
+                 (loop for expression in expressions
+                       for attnum in (getf prepared :attnums)
+                       collect (if (eq expression :default)
+                                   (coerce-dml-column-default
+                                    (aref columns (1- attnum)))
+                                   (eval-assignment expression (aref columns (1- attnum)))))
+                 'vector))))
+        (loop for column across columns for attnum from 1
+              for source-position = (position attnum (getf prepared :attnums))
+              for expression = (when source-position
+                                 (nth source-position expressions))
+              do (setf (aref values (1- attnum))
+                       (cond ((and source-values source-position)
+                              (aref source-values source-position))
+                             ((or (null source-position) (eq expression :default))
+                              (coerce-dml-column-default column))
+                             (t (eval-assignment expression column)))))
+        (values values compressed datum-origins)))))
+
 (defun exec-insert-subqueries-body (stream ast)
   (let ((*datum-origin-capture* nil)
         (*query-row-origins* nil)
@@ -1654,10 +1793,10 @@ value vectors for replay and tuples in a separate list."
     (call-with-dml-subqueries
      prepared
      (lambda (table rel xid)
-       (let* ((columns (getf prepared :columns))
+       (let* ((cid (backend-command-id *backend*))
+              (columns (getf prepared :columns))
               (count 0)
               (updated 0)
-              (state (make-hash-table :test #'equal))
               (returning (getf prepared :returning))
               (key-references nil)
               (child-probes (prepare-child-foreign-key-probes table))
@@ -1668,100 +1807,68 @@ value vectors for replay and tuples in a separate list."
          (labels
              ((insert-row (expressions environment)
                 (check-for-interrupts)
-                (let (compressed datum-origins)
-                  (flet ((eval-assignment (expression column)
-                           (multiple-value-bind (value compression descriptor datum-origin)
-                               (eval-dml-assignment-with-origin expression environment column)
-                             (declare (ignore descriptor))
-                             (when compression
-                               (unless compressed (setf compressed (make-array (length columns) :initial-element nil)))
-                               (setf (aref compressed (1- (pg-column-attnum column))) compression))
-                             (when (and collect-conflict-origins datum-origin)
-                               (unless datum-origins
-                                 (setf datum-origins (make-array (length columns) :initial-element nil)))
-                               (setf (aref datum-origins (1- (pg-column-attnum column))) datum-origin))
-                             value)))
-                    (let ((values
-                            (call-with-dml-expression-evaluation
-                             (lambda ()
-                               (let ((values (make-array (length columns) :initial-element +null+))
-                                     ;; Multi-row VALUES evaluates supplied expressions in source order
-                                     ;; before omitted defaults in physical attribute order.
-                                     (source-values
-                                       (when (and (cdr (getf prepared :rows))
-                                                  (null (getf prepared :indirect-input-rows)))
-                                         (coerce
-                                          (loop for expression in expressions
-                                                for attnum in (getf prepared :attnums)
-                                                collect (if (eq expression :default)
-                                                            (coerce-dml-column-default
-                                                             (aref columns (1- attnum)))
-                                                            (eval-assignment expression (aref columns (1- attnum)))))
-                                          'vector))))
-                                 (loop for column across columns for attnum from 1
-                                       for source-position = (position attnum (getf prepared :attnums))
-                                       for expression = (when source-position
-                                                          (nth source-position expressions))
-                                       do (setf (aref values (1- attnum))
-                                                (cond ((and source-values source-position)
-                                                       (aref source-values source-position))
-                                                      ((or (null source-position) (eq expression :default))
-                                                       (coerce-dml-column-default column))
-                                                      (t (eval-assignment expression column)))))
-                                 (check-not-null values columns)
-                                 (check-table-constraints table values)
-                                 values)))))
-                      (detach-select-index-scans)
-                      (multiple-value-bind (action actual old parent-changes block off old-own-p)
-                          (if (getf prepared :conflict)
-                              (insert-tuple-on-conflict table values (getf prepared :conflict) state
-                                                        :compressed-reuse compressed :datum-origins datum-origins
-                                                        :parent-references parent-references)
-                              (multiple-value-bind (block off) (insert-dml-row table values compressed)
-                                (values :insert values nil nil block off)))
-                        (unless (eq action :nothing)
-                          (when (eq action :update) (incf updated))
-                          (setf key-changes (nreconc parent-changes key-changes))
-                          (when child-probes
-                            (setf key-references
-                                  (nconc (lock-foreign-key-child-references
-                                          table child-probes actual (list block off (backend-command-id *backend*))
-                                          old old-own-p)
-                                         key-references)))
-                          (incf count)
-                          (emit-dml-returning stream returning actual :old-values old :new-values actual))))))))
+                (multiple-value-bind (values compressed origins)
+                    (call-with-dml-expression-evaluation
+                     (lambda () (project-insert-row prepared columns expressions environment collect-conflict-origins)))
+                  (multiple-value-bind (destination target) (checked-insert-target table values)
+                    (multiple-value-bind (action actual old parent-changes block off old-own-p)
+                        (if (getf prepared :conflict)
+                            (insert-tuple-on-conflict destination values (getf prepared :conflict) target cid
+                                                      :compressed-reuse compressed :datum-origins origins
+                                                      :parent-references parent-references)
+                            (multiple-value-bind (block off) (insert-dml-row destination values compressed cid)
+                              (values :insert values nil nil block off)))
+                      (unless (eq action :nothing)
+                        (cond ((null target) (when (eq action :update) (incf updated)))
+                              ((eq action :update) (incf (partition-target-updated target)))
+                              (t (incf (partition-target-inserted target))))
+                        (setf key-changes (nreconc parent-changes key-changes))
+                        (when child-probes
+                          (setf key-references
+                                (nconc (lock-foreign-key-child-references
+                                        table child-probes actual (list block off cid)
+                                        old old-own-p)
+                                       key-references)))
+                        (incf count)
+                        (emit-dml-returning stream returning actual :old-values old :new-values actual
+                                                                    :row-identities (getf prepared :returning-identities)
+                                                                    :old-table destination :new-table destination)))))))
            ;; Stream the independent SELECT projection under the original snapshot,
            ;; including when source and target are the same relation.
            (let ((source (getf prepared :insert-source-plan)))
              (if source
-                 (multiple-value-bind (batchable-p indexes)
+                 (multiple-value-bind (batchable-p indexes by-target)
                      (and (null child-probes) (inline-insert-select-p source prepared table xid))
                    (if batchable-p
-                       (incf count (insert-inline-select-batches source prepared table rel xid indexes))
+                       (incf count (insert-inline-row-batches source prepared table rel xid indexes by-target))
                        (map-insert-select-rows source prepared rel #'insert-row)))
                  (let ((*datum-origin-capture* t)
                        ;; Multirow VALUES may fall back to individual uniqueness
                        ;; checks. Reuse private buffers across rows, as for SELECT.
                        (*btree-equality-probe-pages*
                          (when (rest (getf prepared :rows)) (cons nil nil))))
-                   (multiple-value-bind (batchable-p indexes)
+                   (multiple-value-bind (batchable-p indexes by-target)
                        (literal-heap-insert-p prepared table xid (null child-probes))
-                     (if batchable-p
-                         (let* ((record-reference
-                                  (when child-probes
-                                    (lambda (values varlena block offnum cid)
-                                      (setf key-references
-                                            (nconc (lock-foreign-key-child-references
-                                                    table child-probes values (list block offnum cid) nil nil varlena)
-                                                   key-references)))))
-                                (published (insert-literal-heap-batches
-                                            table rel xid columns (getf prepared :rows) #'insert-row
-                                            record-reference indexes)))
-                           (incf count published))
-                         (map-insert-values-rows prepared #'insert-row)))))))
+                     (cond
+                       (by-target (incf count (insert-inline-row-batches nil prepared table rel xid nil by-target)))
+                       (batchable-p
+                        (let* ((record-reference
+                                 (when child-probes
+                                   (lambda (values varlena block offnum cid)
+                                     (setf key-references
+                                           (nconc (lock-foreign-key-child-references
+                                                   table child-probes values (list block offnum cid) nil nil varlena)
+                                                  key-references)))))
+                               (published (insert-literal-heap-batches
+                                           table rel xid columns (getf prepared :rows) #'insert-row
+                                           record-reference indexes)))
+                          (incf count published)))
+                       (t (map-insert-values-rows prepared #'insert-row))))))))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)
-         (note-maintenance-changes rel (- count updated) updated 0)
+         (if *partition-routing*
+             (note-partition-changes *partition-routing*)
+             (note-maintenance-changes rel (- count updated) updated 0))
          (finish-dml-command stream returning (format nil "INSERT 0 ~a" count) count))))))
 
 (defun exec-insert-subqueries (stream ast)
@@ -1957,15 +2064,6 @@ so a private page is never published twice from the same validation."
      toast-demand :delete-tids-p t :decode-through
      (when (< (1+ last-slot) (length (pg-class-columns table))) last-slot))))
 
-(defun check-merge-self-modification (tuple xid cid)
-  (let ((cmax (if (logtest +heap-combo-cid+ (htup-infomask tuple))
-                  (nth-value 1 (combo-command-id-values xid (htup-cid tuple)))
-                  (htup-cid tuple))))
-    (unless (= cmax cid)
-      (ereport "27000" "tuple to be updated or deleted was already modified by an operation triggered by the current command"))
-    (error 'pg-error :sqlstate "21000" :message "MERGE command cannot affect row a second time"
-                     :hint "Ensure that not more than one source row matches any one target row.")))
-
 (defun claim-merge-target (prepared table rel xid cid kind candidate source arm environment prepare-change claim-snapshot)
   "Claim a target for UPDATE or DELETE, selecting the arm again on a newer version.
 Return the claimed row, its TID, selected arm, publications and any unmatched transition."
@@ -1993,9 +2091,11 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
          (lambda (physical)
            (funcall prepare-change physical arm environment))
          t claim-snapshot)
-      (check-heapam-write-status status)
+      (check-heapam-write-status status tuple xid cid)
       (case status
-        (:self-modified (check-merge-self-modification tuple xid cid))
+        (:self-modified
+         (error 'pg-error :sqlstate "21000" :message "MERGE command cannot affect row a second time"
+                          :hint "Ensure that not more than one source row matches any one target row."))
         (:concurrent-delete
          (when (eq kind :matched)
            (values nil nil nil nil nil :not-matched-by-target)))
@@ -2005,20 +2105,48 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
         (otherwise
          (when claimed (values tuple block off arm publications nil)))))))
 
+(defun call-with-changing-targets (stream prepared function)
+  "Report a single UPDATE or DELETE command across every source heap.
+The callback keeps the leaf identity with each tuple and returns the
+number of rows it changed, including moves."
+  (call-with-dml-subqueries
+   prepared
+   (lambda (table rel xid)
+     (let* ((returning (getf prepared :returning))
+            (mode (and *partition-routing* (partition-update-mode *partition-routing* prepared)))
+            (prepared (if mode (list* :partition-update-mode mode prepared) prepared)))
+       (send-dml-returning-description stream returning)
+       (let ((count (map-dml-targets prepared function table rel xid)))
+         (when *partition-routing* (note-partition-changes *partition-routing*))
+         (finish-dml-command stream returning
+                             (format nil "~a ~a" (getf prepared :dml-type) count) count))))))
+
+(defun move-claimed-dml-tuple (table tuple xid cid new)
+  "The source deletion already carries the move marker. Retire its TOAST
+values and insert fully materialized data into the destination. Never
+reuse a source TOAST pointer or exclude its TID from a destination index."
+  (delete-tuple-toast-values table tuple xid cid)
+  (materialize-select-tuple table tuple *current-snapshot*)
+  (multiple-value-bind (destination target)
+      (checked-insert-target (partition-routing-parent *partition-routing*) new)
+    (multiple-value-bind (block off) (insert-dml-row destination new nil cid)
+      (incf (partition-target-inserted target))
+      (values block off destination))))
+
 (defun exec-delete-subqueries (stream ast &optional cascade-p crosscheck)
   (let* ((prepared (dml-execution-preparation ast))
+         (cid (backend-command-id *backend*))
          (where (or (getf prepared :dml-row-where) (getf prepared :where))))
-    (call-with-dml-subqueries
-     prepared
-     (lambda (table rel xid)
-       (let* ((columns (getf prepared :columns))
+    (call-with-changing-targets
+     stream prepared
+     (lambda (prepared table rel xid target)
+       (let* ((columns (pg-class-columns table))
               (count 0)
               (references (referencing-foreign-keys table))
               (toast-demand (unless (or references crosscheck)
                               (simple-delete-toast-demand prepared table where)))
               (prepared-changes nil)
               (key-changes nil))
-         (send-dml-returning-description stream (getf prepared :returning))
          (labels ((evaluation-tuple (tuple)
                     ;; Heap deletion still needs the original physical TOAST pointers.
                     (if (pg-class-toast table)
@@ -2037,8 +2165,7 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                       (setf prepared-changes nil)
                       (multiple-value-bind (deleted tuple block off status publications)
                           (heapam-delete-tid
-                           rel columns (htup-block candidate) (htup-offnum candidate) xid
-                           (backend-command-id *backend*)
+                           rel columns (htup-block candidate) (htup-offnum candidate) xid cid
                            ;; Recheck the latest target with the original matched source, like
                            ;; EPQ's nonlocking source rowmarks.
                            (lambda (tuple)
@@ -2062,17 +2189,18 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                                        (lock-foreign-key-parent-change table references
                                                                        (evaluation-tuple tuple)))))))
                         (declare (ignore block off))
-                        (check-heapam-write-status status)
+                        (check-heapam-write-status status tuple xid cid)
                         (when deleted
                           (setf key-changes (nreconc prepared-changes key-changes))
-                          (delete-tuple-toast-values table tuple xid (backend-command-id *backend*))
+                          (delete-tuple-toast-values table tuple xid cid)
                           (when (or (null toast-demand)
                                     (logical-note-xid-mutation-needs-capture-p xid))
                             (materialize-select-tuple table tuple *current-snapshot*)
                             (logical-note-row-change :delete table :old-values (htup-values tuple)
                                                      :publication-selection publications))
                           (emit-dml-returning stream (getf prepared :returning) (htup-values tuple)
-                                              :old-values (htup-values tuple) :new-values nil :source-values source)
+                                              :old-values (htup-values tuple) :new-values nil :source-values source
+                                              :row-identities (getf prepared :returning-identities) :old-table table)
                           (incf count))
                         deleted))))
            (if (and cascade-p (null crosscheck) (null references) (null (pg-class-toast table))
@@ -2091,8 +2219,10 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                                                     last-slot toast-demand))
                      (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
-         (note-maintenance-changes rel 0 0 count)
-         (finish-dml-command stream (getf prepared :returning) (format nil "DELETE ~a" count) count))))))
+         (if target
+             (incf (partition-target-deleted target) count)
+             (note-maintenance-changes rel 0 0 count))
+         count)))))
 
 (defun simple-update-toast-demand (prepared table xid)
   "Return required slots for a narrow UPDATE, or NIL for full fetch."
@@ -2235,7 +2365,8 @@ require the scalar path to preserve their physical representation.
 Each slot owns its values through index preparation and its tuple bytes
 until heap publication. Entries expire at the next use of WORKSPACE.
 Scalar replay always reads the original candidates."
-  (let ((write-row (car workspace))
+  (let ((destination nil)
+        (write-row (car workspace))
         (buffers (cdr workspace))
         (columns (pg-class-columns table))
         (cid (backend-command-id *backend*))
@@ -2247,7 +2378,18 @@ Scalar replay always reads the original candidates."
               for row = (when buffers
                           (or (svref buffers i)
                               (setf (svref buffers i) (list (make-array (length columns)) nil))))
-              for values = (subquery-update-values table sets old old (first row))
+              for values = (multiple-value-bind (values compressed origins moving-p)
+                               (subquery-update-values table sets old old (first row))
+                             (declare (ignore compressed origins))
+                             ;; Speculate only for pure assignments and constraints.
+                             ;; Any row error replays in scalar claim order below.
+                             (let ((target (when moving-p
+                                             (nth-value 1 (checked-insert-target
+                                                           (partition-routing-parent *partition-routing*) values)))))
+                               (when (and (plusp i) (not (eq destination target)))
+                                 (return nil))
+                               (setf destination target))
+                             values)
               for bytes = (when (inline-insert-values-p values)
                             (if write-row
                                 (funcall write-row values (second row))
@@ -2256,7 +2398,8 @@ Scalar replay always reads the original candidates."
                 do (return nil)
               collect (if row
                           (progn (setf (second row) bytes) row)
-                          (list values bytes)))
+                          (list values bytes)) into rows
+              finally (return (values rows destination)))
       (pg-error (condition)
         (unless (batch-replayable-row-error-p condition) (error condition))
         nil))))
@@ -2336,44 +2479,87 @@ were already retired at statement start. Return a count or NIL for replay."
                   ((null tid) 0)
                   (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
 
-(defun stream-update-candidates (prepared table rel xid scalar toast-demand row-effects-p)
+(defun inline-update-assignment-p (assignment)
+  "Allow pure integer expressions and direct assignments of other inline
+types. Leave typmod errors to scalar replay in the original row order."
+  (or (batch-integer-update-assignment-p assignment)
+      (let* ((expr (cdr assignment))
+             (input (and (consp expr) (eq :assignment (first expr)) (second expr)))
+             (type (pg-column-type (car assignment))))
+        (and (consp input) (member (first input) '(:col :const))
+             (or (and (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea))
+                      (eq type (expr-type input)))
+                 (and (member type '(:text :varchar :bpchar))
+                      (member (expr-type input) '(:text :varchar :bpchar))))))))
+
+(defun publish-inline-partition-moves (rel block xid candidates rows destination scratch)
+  "Move a homogeneous page group. Validate the entire source page first.
+Release its lock before taking any destination lock. After the claim only
+the insert can fall back, since the deletes and their undo are public."
+  (let* ((heap (partition-target-table destination))
+         (node (pg-class-relfilenode heap))
+         (indexes (capture-insert-indexes heap)))
+    (when (and (every #'literal-insert-batch-index-p indexes)
+               (heapam-delete-page-candidates rel block candidates xid
+                                              (backend-command-id *backend*) :moving-p t))
+      (unless (publish-indexed-insert-batch heap node xid indexes rows
+                                            :inline-toast-p t :branch-scratch scratch :group-leaves-p t)
+        (dolist (row rows)
+          (check-for-interrupts)
+          (insert-tuple-with-unique heap (first row))))
+      (incf (partition-target-inserted destination) (length rows))
+      t)))
+
+(defun stream-update-candidates (prepared table rel xid scalar toast-demand row-effects-p &optional target)
   "Batch independent inline versions. Scalar execution owns any waits, row
 rechecks, logical capture, referential actions and RETURNING evaluation."
   (let* ((sets (getf prepared :sets))
+         (mode (getf prepared :partition-update-mode))
+         (moved 0)
          (where (or (getf prepared :dml-row-where) (getf prepared :where)))
          (eligible
            (and (not row-effects-p)
                 (not (logical-capture-xid-needed-p xid))
                 (not (pg-class-checks table))
-                (not (partition-table-p table))
+                (not (eq mode :scalar))
                 (notany (lambda (key) (getf prepared key))
                         '(:returning :dml-source :dml-source-plan :ctes :sublinks
                           :dml-one-time-quals :correlated-set-subplans))
                 (batch-integer-qualification-p where)
-                (every #'batch-integer-update-assignment-p sets)
+                (every #'inline-update-assignment-p sets)
                 (every (lambda (column)
                          (and (not (pg-column-dropped-p column))
                               (inline-batch-column-p column)))
                        (pg-class-columns table))))
          (indexes (when eligible (capture-insert-indexes table))))
     (multiple-value-bind (attnum value) (equality-column-constant where)
-      (when (and attnum indexes (null (rest indexes)))
+      (when (and (null mode) attnum indexes (null (rest indexes)))
         (let ((count (try-inline-unique-update table rel xid (first indexes) attnum value sets)))
-          (when count (return-from stream-update-candidates count))))
+          (when count
+            (when target (incf (partition-target-updated target) count))
+            (return-from stream-update-candidates count))))
       (if (and eligible (not attnum) (every #'literal-insert-batch-index-p indexes))
-          (let ((scratch (when indexes (make-buf-spill-read-cache :spill-only-p t)))
+          (let ((scratch (when (or indexes mode) (make-buf-spill-read-cache :spill-only-p t)))
                 (workspace (make-inline-update-workspace (pg-class-columns table) xid)))
-            (map-dml-page-batches
-             prepared table scalar
-             (lambda (block candidates)
-               (declare (ignore block))
-               (when (rest candidates)
-                 (let ((rows (prepare-inline-update-rows table candidates sets xid workspace)))
-                   (when rows
-                     (publish-indexed-insert-batch table rel xid indexes rows
-                                                   :inline-toast-p t :branch-scratch scratch
-                                                   :update-candidates candidates)))))
-             toast-demand :inline-only-p t :page-limit 8))
+            (flet ((publish (block candidates)
+                     (when (rest candidates)
+                       (multiple-value-bind (rows destination)
+                           (prepare-inline-update-rows table candidates sets xid workspace)
+                         (when rows
+                           (cond ((null destination)
+                                  (publish-indexed-insert-batch table rel xid indexes rows
+                                                                :inline-toast-p t :branch-scratch scratch
+                                                                :update-candidates candidates))
+                                 ((and (eq mode :move)
+                                       (publish-inline-partition-moves
+                                        rel block xid candidates rows destination scratch))
+                                  (incf moved (length rows)))))))))
+              (let ((count (map-dml-page-batches prepared table scalar #'publish toast-demand
+                                                 :inline-only-p t :page-limit (if mode 1 8))))
+                (when target
+                  (incf (partition-target-updated target) (- count moved))
+                  (incf (partition-target-deleted target) moved))
+                count)))
           (progn
             (stream-joined-dml-candidates prepared table scalar toast-demand)
             0)))))
@@ -2382,25 +2568,26 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
   (let* ((*datum-origin-capture* t)
          (*query-row-origins* nil)
          (prepared (dml-execution-preparation ast))
+         (cid (backend-command-id *backend*))
          (where (or (getf prepared :dml-row-where) (getf prepared :where)))
          (sets (getf prepared :sets)))
-    (call-with-dml-subqueries
-     prepared
-     (lambda (table rel xid)
-       (let* ((columns (getf prepared :columns)) (count 0)
-                                                 (references (referencing-foreign-keys table))
-                                                 (child-probes (prepare-child-foreign-key-probes table))
-                                                 (toast-demand (unless (or references child-probes)
-                                                                 (simple-update-toast-demand prepared table xid)))
-                                                 (prepared-changes nil)
-                                                 (key-changes nil)
-                                                 (key-references nil))
-         (send-dml-returning-description stream (getf prepared :returning))
+    (call-with-changing-targets
+     stream prepared
+     (lambda (prepared table rel xid target)
+       (let* ((columns (pg-class-columns table))
+              (count 0)
+              (references (referencing-foreign-keys table))
+              (child-probes (prepare-child-foreign-key-probes table))
+              (toast-demand (unless (or references child-probes *partition-routing*)
+                              (simple-update-toast-demand prepared table xid)))
+              (prepared-changes nil)
+              (key-changes nil)
+              (key-references nil))
          (flet ((update-candidate (candidate source environment modified-p)
                   (check-for-interrupts)
                   ;; Project every qualifying match before suppressing duplicate mutations,
                   ;; as C evaluates the plan output before TM_SelfModified handling.
-                  (multiple-value-bind (new compressed descriptors)
+                  (multiple-value-bind (new compressed descriptors moving-p)
                       (call-with-dml-expression-evaluation
                        (lambda ()
                          (let ((*query-row-origins* (dml-target-row-origins candidate environment)))
@@ -2409,8 +2596,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                       (setf prepared-changes nil)
                       (multiple-value-bind (deleted tuple old-block old-offnum status)
                           (heapam-delete-tid
-                           rel columns (htup-block candidate) (htup-offnum candidate) xid
-                           (backend-command-id *backend*)
+                           rel columns (htup-block candidate) (htup-offnum candidate) xid cid
                            (lambda (tuple)
                              (materialize-select-tuple table tuple *current-snapshot*
                                                        :demand toast-demand :retain-external-p (not (null toast-demand)))
@@ -2421,7 +2607,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                                 (let* ((environment (concatenate 'vector (htup-values tuple) source))
                                        (*query-row-origins* (dml-target-row-origins tuple environment)))
                                   (when (or (null where) (true-p (eval-expr where environment)))
-                                    (multiple-value-setq (new compressed descriptors)
+                                    (multiple-value-setq (new compressed descriptors moving-p)
                                       (subquery-update-values table sets (htup-values tuple) environment))
                                     t)))))
                            nil t candidate
@@ -2430,30 +2616,40 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                                (check-foreign-key-action-snapshot tuple crosscheck)
                                (setf prepared-changes
                                      (when references
-                                       (lock-foreign-key-parent-change table references tuple new))))))
-                        (check-heapam-write-status status)
+                                       (lock-foreign-key-parent-change table references tuple new)))))
+                           nil nil (when target (lambda () moving-p)))
+                        (check-heapam-write-status status tuple xid cid)
                         (when deleted
                           (setf key-changes (nreconc prepared-changes key-changes))
-                          (multiple-value-bind (block off)
-                              (replace-claimed-dml-tuple table tuple old-block old-offnum xid new sets
-                                                         compressed descriptors *current-snapshot* :toast-demand toast-demand)
+                          (multiple-value-bind (block off moved-to)
+                              (if moving-p
+                                  (move-claimed-dml-tuple table tuple xid cid new)
+                                  (replace-claimed-dml-tuple table tuple old-block old-offnum xid new sets
+                                                             compressed descriptors *current-snapshot*
+                                                             :toast-demand toast-demand :command-id cid))
                             (when child-probes
                               (setf key-references
                                     (nconc (lock-foreign-key-child-references
-                                            table child-probes new (list block off (backend-command-id *backend*))
+                                            table child-probes new (list block off cid)
                                             (htup-values tuple) (eql (htup-xmin tuple) xid))
-                                           key-references))))
-                          (emit-dml-returning stream (getf prepared :returning) new
-                                              :old-values (htup-values tuple) :new-values new :source-values source)
+                                           key-references)))
+                            (emit-dml-returning stream (getf prepared :returning) new
+                                                :old-values (htup-values tuple) :new-values new :source-values source
+                                                :row-identities (getf prepared :returning-identities) :old-table table
+                                                :new-table (or moved-to table)))
+                          (when target
+                            (if moving-p
+                                (incf (partition-target-deleted target))
+                                (incf (partition-target-updated target))))
                           (incf count))
                         deleted)))))
            (let ((batched (stream-update-candidates prepared table rel xid #'update-candidate toast-demand
-                                                    (or references child-probes crosscheck))))
+                                                    (or references child-probes crosscheck) target)))
              (incf count batched)))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)
-         (note-maintenance-changes rel 0 count 0)
-         (finish-dml-command stream (getf prepared :returning) (format nil "UPDATE ~a" count) count))))))
+         (unless target (note-maintenance-changes rel 0 count 0))
+         count)))))
 
 (defun exec-update-subqueries (stream ast &optional crosscheck)
   (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck))))
@@ -2566,4 +2762,5 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
            (finish-dml-command stream returning (format nil "MERGE ~a" count) count)))))))
 
 (defun exec-merge (stream ast)
-  (call-with-maintenance-statement (lambda () (exec-merge-body stream ast))))
+  (with-dml-plan-retry
+    (call-with-maintenance-statement (lambda () (exec-merge-body stream ast)))))

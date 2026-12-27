@@ -249,14 +249,17 @@ NOT VALID checks still apply to new row versions."
       (ereport "23514" "new row for relation ~s violates check constraint ~s"
                (pg-class-name table) (getf check :name)))))
 
+(defun partition-row-outside-bound-p (table values)
+  (let ((bound (pg-class-partition-bound table)))
+    (and bound (not (partition-contains-p bound (aref values (1- (partition-bound-attnum bound))))))))
+
 (defun check-partition-constraint (table values &optional on-conflict-p)
   "An UPDATE tests the bound before other constraints. For an upsert
 that leaves its partition, report the unsupported move even on a leaf."
-  (let ((bound (pg-class-partition-bound table)))
-    (when (and bound (not (partition-contains-p bound (aref values (1- (partition-bound-attnum bound))))))
-      (when on-conflict-p
-        (ereport "0A000" "ON CONFLICT DO UPDATE cannot move a row to another partition"))
-      (ereport "23514" "new row for relation ~s violates partition constraint" (pg-class-name table)))))
+  (when (partition-row-outside-bound-p table values)
+    (when on-conflict-p
+      (ereport "0A000" "ON CONFLICT DO UPDATE cannot move a row to another partition"))
+    (ereport "23514" "new row for relation ~s violates partition constraint" (pg-class-name table))))
 
 (defun check-table-constraints (table values &optional (checks (pg-class-checks table)))
   "Check an inserted row after NOT NULL, in the order used by ExecInsert."

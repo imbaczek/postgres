@@ -341,7 +341,7 @@
                            (push (coerce (deform-heap-tuple (second entry) columns) 'list) stored))
                          t))
                  (let ((*subquery-registered-relations* (getf (query-plan-prepared source) :relations)))
-                   (rove:ok (= 130 (insert-inline-select-batches source prepared table 9001 1 '(:index)))))
+                   (rove:ok (= 130 (insert-inline-row-batches source prepared table 9001 1 '(:index)))))
                  (rove:ok (equal (nreverse sizes) '(64 64 2)))
                  (rove:ok (equal (nreverse stored)
                                  (loop for i from -1 to 128
@@ -393,7 +393,7 @@
                      (lambda (target values &rest keys)
                        (declare (ignore target keys))
                        (push (aref values 0) writes)))
-               (rove:ok (= 150 (insert-inline-select-batches source prepared table 9001 1)))
+               (rove:ok (= 150 (insert-inline-row-batches source prepared table 9001 1)))
                (rove:ok (equal batch-sizes '(64 64)))
                (rove:ok (equal (nreverse writes) (loop for i from 1 to 150 collect i))))
           (setf (symbol-function 'publish-inline-heap-insert-batch) original-publish
@@ -414,7 +414,7 @@
                (let* ((prepared (prepare-dml-subqueries (first (parse-statements sql))))
                       (source (getf prepared :insert-source-plan)))
                  (handler-case
-                     (insert-inline-select-batches source prepared table 9001 1 '(:index))
+                     (insert-inline-row-batches source prepared table 9001 1 '(:index))
                    (pg-error (condition) (pg-error-sqlstate condition))))))
         (unwind-protect
              (progn

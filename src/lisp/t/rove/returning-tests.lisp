@@ -552,7 +552,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'register-relation-accesses)
-                   (lambda (writes reads xid)
+                   (lambda (writes reads xid &optional before-grant)
+                     (rove:ok (null before-grant))
                      (push (list writes reads xid) admissions))
                    (symbol-function 'ensure-current-table)
                    (lambda (table) (rove:ok (eq table target)))
