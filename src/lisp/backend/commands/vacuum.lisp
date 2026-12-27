@@ -290,14 +290,25 @@ to the TOAST pass independently of the main relation."
             (pg-toast-relfrozenxid toast)))))))
 
 (defun vacuum-table (table &key freeze-p)
-  "Run manual VACUUM on TABLE and its owned TOAST relation.
-FREEZE-P requests the youngest cutoff that active snapshots permit."
-  (let ((verify (lambda () (ensure-current-table table)))
-        (cutoff (when freeze-p (next-full-xid))))
-    (prog1 (vacuum-catalog-relation
-            table (lambda () (current-table-index-relfilenodes table)) verify
-            :forced-freeze-cutoff cutoff)
-      (vacuum-toast-relation table verify :forced-freeze-cutoff cutoff))))
+  "Vacuum a heap and its TOAST relation. ATTACH and DETACH can change
+an index list and replace the table descriptor during either wait.
+Recollect the affected grant before scanning or publishing statistics."
+  (let ((cutoff (when freeze-p (next-full-xid)))
+        (heap-result nil))
+    (loop repeat 16
+          do (block retry
+               (flet ((verify ()
+                        (let ((current (admitted-partition-table table)))
+                          (unless (eq table current)
+                            (setf table current)
+                            (return-from retry)))))
+                 (unless heap-result
+                   (setf heap-result
+                         (vacuum-catalog-relation table (lambda () (current-table-index-relfilenodes table))
+                                                  #'verify :forced-freeze-cutoff cutoff)))
+                 (vacuum-toast-relation table #'verify :forced-freeze-cutoff cutoff)
+                 (return heap-result)))
+          finally (ereport "40001" "relation changed repeatedly during VACUUM"))))
 
 (defun same-index-object-set-p (left right)
   "Compare index membership and metadata identity without depending on order."
@@ -327,11 +338,12 @@ implementation's replacement metadata transition atomic as well."
          ,@body))))
 
 (defun call-with-table-rewrite-locks (table function)
-  "Hold exclusive build gates for TABLE and its exact current index set."
+  "Pass the post-wait descriptor and its exact index set to FUNCTION
+under their exclusive build gates. ATTACH can replace both as we wait."
   (call-with-revalidated-relation-locks
    (lambda ()
      (with-write-lock
-       (ensure-current-table table)
+       (setf table (admitted-partition-table table))
        (let ((indexes (table-indexes table)))
          (list (pg-class-relfilenode table)
                indexes
@@ -355,7 +367,7 @@ implementation's replacement metadata transition atomic as well."
                      (member relfilenode locked-relations :test #'=))
                    (cons (first current) current-relfilenodes)))))
    (lambda (current)
-     (funcall function (second current)))))
+     (funcall function table (second current)))))
 
 (defun vacuum-full-rewrite-values (source-table target-table tuple xmin xmax)
   "Rewrite TUPLE, retaining eligible compressed physical values without foreign pointers."
@@ -529,12 +541,10 @@ implementation's replacement metadata transition atomic as well."
 (defun vacuum-full-table (table &key freeze-p)
   "Rewrite TABLE and all its indexes under exclusive relation build gates.
 Use one data removal horizon for the heap rewrite and index builds."
-  (let ((db (with-write-lock
-              (ensure-current-table table)
-              (current-database))))
+  (let ((db (with-write-lock (current-database))))
     (call-with-table-rewrite-locks
      table
-     (lambda (indexes)
+     (lambda (table indexes)
        (let* ((*current-snapshot* (refresh-statement-snapshot))
               ;; Keep FULL's original registered snapshot in the removal
               ;; horizon. PostgreSQL does not set PROC_IN_VACUUM for FULL,

@@ -293,6 +293,26 @@ unchanged rows, even when one key has many entries."
                                       (index-key-requires-uniqueness-check-p index values)))
    built-snapshot))
 
+(defun bind-fixed-index-writer (column)
+  "Bind the component width and tag once for a plain index build.
+Inlining the signed conversion here avoids allocating a positive bignum
+for each int8 and timestamp value in FIXED-INDEX-KEY-COMPONENT."
+  (let ((type (pg-column-type column))
+        (width (column-fixed-size column)))
+    (if (signed-scan-datum-type-p type)
+        (let ((tag (fixed-index-key-component 0 type)))
+          (declare (type (unsigned-byte 8) tag) (type (integer 2 8) width))
+          (lambda (key at value)
+            (declare (type (simple-array (unsigned-byte 8) (*)) key)
+                     (type fixnum at) (type (signed-byte 64) value) (optimize (speed 3)))
+            (write-fixed-index-key-component key at tag
+                                             (the (unsigned-byte 64) (signed-index-bits value width))
+                                             width)))
+        (lambda (key at value)
+          (multiple-value-bind (tag bits length) (fixed-index-key-component value type)
+            (when (and tag (= width length))
+              (write-fixed-index-key-component key at tag bits width)))))))
+
 (defun bind-composite-build-key (keys columns layout)
   "Encode plain columns into one retained key. INDEX-STORAGE-KEY also
 handles independently compressed segments. Canonical fixed fields need
@@ -308,29 +328,86 @@ only one tag and the ordered bits per component."
         ;; Exclude fixed heap types without a scalar B-tree component.
         (when (member type '(:name :uuid :timetz :xid))
           (return-from bind-composite-build-key nil))
-        (push (list (aref (cdr layout) slot) type size width) parts)
+        (push (list (aref (cdr layout) slot) (bind-fixed-index-writer column) size) parts)
         (incf size (1+ width))))
     (setf parts (nreverse parts))
     (lambda (page off)
       (let ((key (index-key-buffer size nil)))
-        (loop for (field type position reserved) in parts
+        (loop for (field write position) in parts
               for value = (funcall (cdr field) page (+ off (car field)))
-              do (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
-                   (unless (and tag (= width reserved)) (return nil))
-                   (write-fixed-index-key-component key position tag bits width))
-              finally (return key))))))
+              unless (funcall write key position value) return nil
+                finally (return key))))))
+
+(defun index-build-insert-mask (page off len my-xid)
+  "Recognize a retained insert before bypassing full tuple deformation.
+Any update, delete or uncertain status still needs the pruning check."
+  (when (>= len +size-of-heap-tuple-header+)
+    (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+)))
+          (xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+)))))
+      (when (and (not (logtest +heap-xmin-invalid+ mask))
+                 (zerop (page-u32 page (+ off +heap-tuple-xmax-off+)))
+                 (or (eql my-xid xmin) (xid-committed-p xmin)))
+        mask))))
+
+(defun inline-index-build-reader (keys columns my-xid)
+  "Build a plain key in one allocation from fixed fields and at most
+one inline text attribute. The fixed layout cannot locate fields after
+that attribute. Use the canonical scan decoder to visit an owned row
+buffer and a validated UTF-8 span. Defer compression, escaping and all
+noncanonical rows to INDEX-STORAGE-KEY."
+  (let ((slot (canonical-varlena-slot columns))
+        (row (make-array (length columns)))
+        (fixed 0) (texts 0) (parts nil))
+    (unless (and slot (member (pg-column-type (aref columns slot)) '(:text :varchar)))
+      (return-from inline-index-build-reader nil))
+    (dolist (key keys)
+      (unless (integerp key) (return-from inline-index-build-reader nil))
+      (let* ((position (1- key))
+             (column (aref columns position))
+             (width (column-fixed-size column)))
+        (cond ((= position slot) (incf texts) (push nil parts))
+              (width
+               (incf fixed (1+ width))
+               (push (list position (bind-fixed-index-writer column) width) parts))
+              (t (return-from inline-index-build-reader nil)))))
+    (setf parts (nreverse parts))
+    (flet ((encode (page start end)
+             (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                      (type fixnum start end)
+                      (optimize (speed 3)))
+             ;; The receiver may only borrow PAGE until it returns.
+             (when (and (plusp texts)
+                        (or (> (+ (- end start) 4) +toast-index-target+)
+                            (position 0 page :start start :end end)))
+               (return-from encode :defer))
+             (let* ((size (- end start))
+                    (key (index-key-buffer (+ fixed (* texts (+ size 3))) nil))
+                    (at 0))
+               (declare (type (simple-array (unsigned-byte 8) (*)) key))
+               (dolist (part parts key)
+                 (cond (part
+                        (destructuring-bind (position write width) part
+                          (unless (funcall write key at (svref row position)) (return :defer))
+                          (incf at (1+ width))))
+                       (t
+                        (setf (aref key at) +btree-text-key-tag+)
+                        (replace key page :start1 (1+ at) :start2 start :end2 end)
+                        (incf at (+ size 3))
+                        (setf (aref key (- at 2)) 0 (aref key (1- at)) 0)))))))
+      (let ((decode (make-canonical-heap-row-reader columns nil :varlena-only-p t :wire-text-receiver #'encode)))
+        (when decode
+          (lambda (page off len)
+            (let ((mask (index-build-insert-mask page off len my-xid)))
+              (when (and mask (funcall decode page off (+ off len) mask row))
+                (let ((key (svref row slot)))
+                  (when (typep key '(simple-array (unsigned-byte 8) (*))) key))))))))))
 
 (defun fixed-index-build-reader (layout my-xid filter accept &key composite attribute type evaluate)
   "Bind the precomputed field readers to the retained-version checks."
   (lambda (page off len)
     (block read-key
-      (when (< len +size-of-heap-tuple-header+) (return-from read-key nil))
-      (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+)))
-            (xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+)))))
-        (unless (and (not (logtest +heap-xmin-invalid+ mask))
-                     (zerop (page-u32 page (+ off +heap-tuple-xmax-off+)))
-                     (or (eql my-xid xmin) (xid-committed-p xmin))
-                     (canonical-fixed-heap-row-p page off (+ off len) mask layout))
+      (let ((mask (index-build-insert-mask page off len my-xid)))
+        (unless (and mask (canonical-fixed-heap-row-p page off (+ off len) mask layout))
           (return-from read-key nil)))
       (flet ((read-value (field)
                (funcall (cdr field) page (+ off (car field)))))
@@ -365,9 +442,12 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
       (multiple-value-bind (filter-slot accept) (bind-index-build-predicate predicate)
         (when (and predicate (not accept)) (return-from make-index-build-key-reader nil))
         (let ((layout (make-fixed-heap-row-layout columns)))
-          (unless layout (return-from make-index-build-key-reader nil))
+          (unless layout
+            (return-from make-index-build-key-reader
+              (and (not predicate) (inline-index-build-reader keys columns my-xid))))
           (let ((filter (and accept (aref (cdr layout) filter-slot))))
-            (if (rest keys)
+            (if (or (rest keys)
+                    (and (integerp key) (signed-scan-datum-type-p (pg-column-type (aref columns slot)))))
                 (let ((encode (bind-composite-build-key keys columns layout)))
                   (when encode
                     (fixed-index-build-reader layout my-xid filter accept :composite encode)))
@@ -792,7 +872,7 @@ before this removal horizon is captured."
             relations
             (remove-duplicates
              (mapcar (lambda (reference)
-                       (let ((class (require-ordinary-table (lookup-sql-user-relation reference) "DROP TABLE"))
+                       (let ((class (lookup-sql-user-relation reference t))
                              (name (sql-relation-base-name reference)))
                          (unless (or class if-exists)
                            (ereport "42P01" "table \"~a\" does not exist" name))
@@ -805,7 +885,9 @@ before this removal horizon is captured."
             relfilenodes
             (loop for entry in relations
                   for class = (cdr entry)
-                  when class collect (pg-class-relfilenode class))))
+                  when class collect (pg-class-relfilenode class)))
+      (when (some (lambda (entry) (partition-table-p (cdr entry))) relations)
+        (invoke-restart 'stage-partition-ddl relations)))
     (with-relation-build-locks (relfilenodes t)
       (with-logical-ddl-publication (ast)
         ;; A concurrent DROP/CREATE may have replaced a name while we waited.
@@ -814,6 +896,9 @@ before this removal horizon is captured."
           (let* ((name (car entry))
                  (original (cdr entry))
                  (current (gethash name (database-tables db))))
+            (when (and original (partition-table-p current)
+                       (eql (pg-class-oid original) (pg-class-oid current)))
+              (invoke-restart 'stage-partition-ddl relations))
             (when (and original
                        (not (eq original current))
                        (not if-exists))
@@ -924,7 +1009,7 @@ Release these locks before waiting for commit or sending replies."
         ;; runs. Resolve the columns and reserve the OID only after the gate is
         ;; acquired, using a durable reservation before creating the relfile.
         (with-write-catalog-locks
-          (ensure-current-table table)
+          (setf table (admitted-partition-table table))
           (let ((attnums (unless advanced-p (resolve-attnums table columns))))
             (setf existing (relation-name-in-use-p db name))
             (when existing
@@ -1000,7 +1085,7 @@ Release these locks before waiting for commit or sending replies."
   (let ((current (lookup-index name)))
     (cond
       ((and current (= (pg-index-oid current) (pg-index-oid original))
-            (= (pg-index-relfilenode current) (pg-index-relfilenode original)))
+            (eql (pg-index-relfilenode current) (pg-index-relfilenode original)))
        current)
       (current
        (ereport "55000" "index \"~a\" changed while waiting for lock" name))
@@ -1047,6 +1132,8 @@ Release these locks before waiting for commit or sending replies."
         (dolist (entry entries)
           (when (cdr entry)
             (setf (cdr entry) (refresh-index-ddl-target (car entry) (cdr entry) if-exists))
+            (when (partition-index-p (cdr entry))
+              (ereport "2BP01" "index ~s was attached to a partitioned index" (car entry)))
             (when (cdr entry)
               (check-no-dependent-view (cdr entry) (database-tables database)))))
         ;; Preflight every dependency before changing any part of a multi-index drop.

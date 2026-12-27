@@ -814,6 +814,10 @@ row between leaves. Use `RETURNING old.tableoid::regclass, new.tableoid::regclas
 to see both relations. A direct leaf update cannot leave its range.
 ON CONFLICT DO UPDATE cannot move a row. A parent has no storage and
 each primary or unique key must include the partition key.
+[ATTACH](TODO-partitioning.md#4-attachment-detachment-and-indexes)
+checks the candidate's rows and reuses matching local indexes. Blocking
+DETACH retains the table and indexes. TRUNCATE on the parent reaches
+all current leaves. DROP on the parent removes its attached leaves.
 
 DDL:
 
@@ -824,6 +828,8 @@ CREATE TABLE t (id bigint DEFAULT nextval('t_id_seq'));
 CREATE TABLE t (a int DEFAULT 3, CONSTRAINT positive CHECK (a > 0));
 CREATE TABLE events (id bigint PRIMARY KEY, payload text) PARTITION BY RANGE (id);
 CREATE TABLE recent PARTITION OF events FOR VALUES FROM (0) TO (1000);
+ALTER TABLE events DETACH PARTITION recent;
+ALTER TABLE events ATTACH PARTITION recent FOR VALUES FROM (0) TO (1000);
 DROP TABLE [IF EXISTS] t;
 TRUNCATE TABLE t [, ...];
 CREATE UNIQUE INDEX name ON t (cols);

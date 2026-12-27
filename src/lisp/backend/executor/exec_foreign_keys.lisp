@@ -230,13 +230,6 @@ An omitted column list uses the primary key's order."
             (ereport "23503" "foreign key constraint ~s on table ~s has no referenced row in ~s"
                      name (pg-class-name child) (pg-class-name parent))))))))
 
-(defmacro with-fresh-foreign-key-snapshot ((snapshot command-id) &body body)
-  "Read the current visibility horizon at COMMAND-ID, with registered cleanup."
-  (let ((registration (gensym "REGISTRATION-")))
-    `(with-statement-snapshot
-         (,snapshot (lambda (,registration) (make-snapshot ,command-id :register ,registration)))
-       ,@body)))
-
 (defun run-deferred-foreign-key-checks (&optional constraint-oids)
   "Check surviving references for selected constraints, or all pending checks."
   (let* ((cid (1+ (backend-command-id *backend*)))
@@ -245,7 +238,7 @@ An omitted column list uses the primary key's order."
                      (copy-snapshot base)))
          (remaining nil))
     (when retained (setf (snapshot-curcid retained) cid))
-    (with-fresh-foreign-key-snapshot (latest cid)
+    (with-fresh-command-snapshot (latest cid)
       (dolist (event (backend-deferred-foreign-key-checks *backend*))
         (if (or (null constraint-oids) (member (pg-foreign-key-oid (third event)) constraint-oids))
             (check-deferred-foreign-key-event event latest retained)
@@ -326,7 +319,7 @@ An omitted column list uses the primary key's order."
                       (copy-snapshot *current-snapshot*))))
               (setf checked (make-hash-table :test #'eq))
               (when retained (setf (snapshot-curcid retained) cid))
-              (with-fresh-foreign-key-snapshot (latest cid)
+              (with-fresh-command-snapshot (latest cid)
                 (check-references latest retained))))))))
 
 (defun referencing-foreign-keys-locked (parent)
@@ -431,7 +424,7 @@ An omitted column list uses the primary key's order."
                           (copy-snapshot (backend-transaction-snapshot *backend*)))))
         (when crosscheck
           (setf (snapshot-curcid crosscheck) (backend-command-id *backend*)))
-        (with-fresh-foreign-key-snapshot (snapshot (backend-command-id *backend*))
+        (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
           (note-backend-command-id-used)
           (if delete-p
               (exec-delete-subqueries (make-broadcast-stream) ast t crosscheck)
@@ -444,7 +437,7 @@ An omitted column list uses the primary key's order."
 (defun check-foreign-key-set-default-result (parent child constraint index key)
   "SET DEFAULT can leave an unchanged reference to the removed key."
   (let ((cid (1+ (backend-command-id *backend*))))
-    (with-fresh-foreign-key-snapshot (latest cid)
+    (with-fresh-command-snapshot (latest cid)
       (when (and (not (foreign-key-parent-visible-p parent index key latest))
                  (foreign-key-child-visible-p child parent constraint index key latest))
         (reject-referenced-key-change parent child constraint)))))
@@ -494,7 +487,7 @@ An omitted column list uses the primary key's order."
                     (apply-foreign-key-action parent child constraint action old new additional-old)))
                  (t
                   (when retained (setf (snapshot-curcid retained) cid))
-                  (with-fresh-foreign-key-snapshot (latest cid)
+                  (with-fresh-command-snapshot (latest cid)
                     (when (and (or (not (eq action :no-action))
                                    (not (foreign-key-parent-visible-p parent index key latest)))
                                (foreign-key-child-visible-p child parent constraint index key latest))

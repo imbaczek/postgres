@@ -270,9 +270,108 @@ The local archive `pg-lisp-p17-dml.sEmziolf` contains both matrices,
 individual samples, profiles, paired outcomes, timings, checksums and
 runtime identity. Tests and measurements ran on noswap tmpfs.
 
+### 4. Attachment, detachment and indexes
+
+```sql
+CREATE TABLE jan (occurred_at timestamptz NOT NULL, payload jsonb, tenant_id bigint NOT NULL);
+CREATE UNIQUE INDEX jan_key ON jan (tenant_id, occurred_at);
+ALTER TABLE jan ADD CONSTRAINT jan_pkey PRIMARY KEY USING INDEX jan_key;
+ALTER TABLE events ATTACH PARTITION jan
+    FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+ALTER TABLE events DETACH PARTITION jan;
+```
+
+ATTACH checks live columns by name, type, modifier and collation. The
+child must supply required NOT NULL constraints and matching named
+CHECK constraints. Its defaults and storage settings remain local.
+An attached heap can have a different column order or dropped columns.
+The descriptor records the mapping so scans, writes, RETURNING, conflict
+updates and index matching all address the same logical attributes.
+Redeclaring a column in a different position requires no heap rewrite.
+
+Validation checks every visible row against the half-open interval.
+NULL and out-of-range keys fail with `23514`. The catalog links each
+parent index to an equivalent usable child index, building one if
+needed. The entire change rolls back together on error or cancellation.
+A table with foreign key dependencies or explicit publication membership
+cannot be attached.
+
+Blocking DETACH preserves the table, row type, data, indexes and
+constraints. The table can then accept rows outside the old interval.
+Dropping a leaf removes its range. Dropping the parent removes all its
+current leaves. TRUNCATE expands and deduplicates targets before
+replacing their physical files. `TRUNCATE ONLY` on a parent raises
+`42809`. TRUNCATE supports transaction rollback. Its existing restriction
+on use inside a savepoint still applies.
+
+A parent index on plain columns covers all its leaves. Dropping the
+parent index drops its linked indexes, subject to constraint dependencies.
+Drop inherited primary and unique constraints through their parent.
+Table and index renames preserve links and OIDs. Concurrent detach,
+partial or expression indexes on the parent and arbitrary changes to
+inherited columns are outside this release.
+
+The [admission rules](LOCKING.md#partition-ddl-admission) separate
+ATTACH from blocking DETACH. C references include `ATExecAttachPartition`,
+`MergeConstraintsIntoExisting`, `AttachPartitionEnsureIndexes`,
+`ATExecDetachPartition`, `DefineIndex` and `ExecuteTruncate`.
+The lifecycle suite compares 340 statements and 132 schedules with C,
+including lock waits, retained portals, cancellation, rollback, cold
+restart and index reuse. In two extra races the C reference raises
+`XX000` on index rename during ATTACH and index drop during DETACH.
+The native checks require success and verify the resulting ownership.
+
+```sh
+python3 t/partition-lifecycle.py --postgres-bin "$PG_C_BINDIR"
+python3 t/partition-performance.py --postgres-bin "$PG_C_BINDIR" \
+    --lifecycle --rows 65536 --counts 8 64 256 --samples 3
+```
+
+#### Lifecycle measurements
+
+Three fresh pairs per case used one CPU and 65,536 rows across 8, 64
+and 256 leaves. Half the heaps reversed the column order. Each phase
+ran in one transaction. Build attaches populated heaps to a parent
+with a primary key. Reuse reattaches the same heaps after DETACH and
+checks index OIDs and files. Index builds a second index on payload
+and key. The last two phases truncate and drop the hierarchy.
+
+All 54 cases met the 3× target. Median CPU took 0.28–2.14× C and
+wall time took 0.42–2.03×. RSS growth reached 0.73–2.86× C. CPU met
+2× in 52 cases and RSS growth in 51. The table shows independent
+medians in milliseconds and MiB. Peak RSS includes setup and all
+preceding phases since ready. The long payload is a 127-byte ASCII
+varchar, paired with a time zone key.
+
+| Key | Leaves | Phase | C CPU | Lisp CPU | CPU ratio | Wall ratio | C ready / peak / growth | Lisp ready / peak / growth | Lisp allocation |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| bigint | 256 | build | 220.52 | 109.09 | 0.49 | 0.67 | 14.91 / 40.61 / 25.62 | 152.20 / 186.23 / 33.98 | 49.81 |
+| bigint | 256 | index | 39.36 | 58.47 | 1.49 | 1.42 | 14.91 / 48.74 / 33.86 | 152.20 / 196.01 / 43.83 | 35.84 |
+| bigint | 256 | reuse | 161.59 | 51.16 | 0.32 | 0.42 | 14.91 / 47.23 / 32.23 | 152.20 / 195.46 / 43.24 | 17.74 |
+| timestamp | 256 | build | 220.55 | 109.93 | 0.50 | 0.71 | 14.88 / 40.88 / 26.00 | 152.25 / 184.46 / 32.21 | 49.87 |
+| timestamp | 256 | index | 39.63 | 65.40 | 1.65 | 1.57 | 14.88 / 48.84 / 33.95 | 152.25 / 195.19 / 42.93 | 41.78 |
+| timestamp | 256 | reuse | 164.25 | 53.02 | 0.32 | 0.44 | 14.88 / 47.43 / 32.60 | 152.25 / 194.43 / 42.18 | 17.86 |
+| timestamptz | 256 | build | 223.27 | 136.51 | 0.61 | 0.78 | 14.96 / 48.86 / 33.96 | 152.25 / 217.00 / 64.76 | 58.32 |
+| timestamptz | 256 | index | 67.48 | 94.27 | 1.40 | 1.35 | 14.96 / 56.38 / 41.36 | 152.25 / 219.58 / 67.35 | 55.80 |
+| timestamptz | 8 | index | 29.12 | 62.41 | 2.14 | 2.03 | 15.01 / 37.21 / 22.11 | 152.25 / 215.43 / 63.18 | 26.37 |
+| timestamptz | 256 | reuse | 168.28 | 51.74 | 0.31 | 0.46 | 14.96 / 54.98 / 40.05 | 152.25 / 217.35 / 65.10 | 17.82 |
+
+Checking the mapped key directly in an inline heap tuple reduced
+eight-leaf reattachment allocation from 8.35–17.36 MiB in the initial
+single run to 0.37–0.40 MiB. Reading uncompressed inline strings into
+the index writer reduced the long-payload index build from 69.28 to
+26.37 MiB at eight leaves. Unusual tuple layouts use the general
+decoder.
+
+A separate reader held up DETACH for at least 50 ms after observation
+of the lock wait. Across 27 trials per engine, the time from the
+reader's COMMIT request to the DETACH reply was 0.56–0.93 ms in Lisp
+with a median of 0.68 ms. C took 0.69–1.29 ms with a median of 0.92 ms.
+The local archive `pg-lisp-p17-lifecycle.IHyDVx8t` contains raw samples,
+profiles, timings, startup identities, paired results and checksums.
+All tests and benchmarks ran on noswap tmpfs.
+
 ### Next steps
-4. Validate ATTACH, support blocking DETACH, and maintain index links through
-   DDL, TRUNCATE, rollback and cancellation.
 5. Exercise crash cuts and physical replay through promotion. Reject logical
    configurations that cannot describe the hierarchy.
 6. Qualify reads, writes, plan lifetimes, maintenance and catalog visibility.

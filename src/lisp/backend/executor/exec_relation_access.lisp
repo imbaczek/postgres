@@ -147,7 +147,7 @@ Signal an error for a changed table, columns or TOAST identity. Return NIL
 for a stale index so only a private description is downgraded to a sequential scan."
   (let* ((table (getf spec :table))
          (index (select-reader-index spec)))
-    (ensure-current-table table)
+    (admitted-partition-table table)
     (unless (toast-storage-current-p table captured-toast toast-nodes)
       (ereport "0A000" "TOAST storage changed during query planning"))
     (unless (eq (getf spec :columns) (pg-class-columns table))

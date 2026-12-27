@@ -47,8 +47,9 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
     (call-with-analyze-lock
      node
      (lambda ()
-       (with-registered-table (table registered-node xid :read)
-         (analyze-locked-relation table registered-node))))))
+       (let ((current (with-write-lock (admitted-partition-table table))))
+         (with-registered-table (current registered-node xid :read)
+           (analyze-locked-relation current registered-node)))))))
 
 (defun autoanalyze-target-ready-p (database table node generation prior-rows definition-revision)
   "Recheck the captured heap, definition revision and activity after conditional admission."

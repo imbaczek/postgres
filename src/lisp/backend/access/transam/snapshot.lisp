@@ -372,6 +372,13 @@ is interrupted after publication but before it returns."
                 ,@body))
          (release-snapshot-registration ,registration)))))
 
+(defmacro with-fresh-command-snapshot ((snapshot command-id) &body body)
+  "Read the current visibility horizon at COMMAND-ID, with registered cleanup."
+  (let ((registration (gensym "REGISTRATION-")))
+    `(with-statement-snapshot
+         (,snapshot (lambda (,registration) (make-snapshot ,command-id :register ,registration)))
+       ,@body)))
+
 (defun xid-committed-p (xid)
   (or (= xid +bootstrap-xid+) (= xid +frozen-xid+)
       (eql (clog-get-for-visibility xid) +clog-committed+)))

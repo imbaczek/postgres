@@ -81,18 +81,25 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
                           callback environment))))
 
 (defun make-select-scan-row-placement (relations relation)
-  "Return a row and origin placer for a scan with reordered join inputs."
-  (when (getf relation :join-order-base)
-    (let ((width (or (getf relation :environment-width)
-                     (reduce #'+ relations :key (lambda (spec) (getf spec :width))
-                                           :initial-value 0)))
-          (offset (getf relation :offset)))
-      (lambda (row origins)
-        (let ((environment (make-array width :initial-element +null+))
-              (placed-origins (when origins (make-array width :initial-element nil))))
-          (replace environment row :start1 offset)
-          (when placed-origins (replace placed-origins origins :start1 offset))
-          (values environment placed-origins))))))
+  "Convert a leaf to parent order before placing it in a reordered join.
+Keep TOAST origins in the same positions as the values they describe."
+  (let ((slots (getf relation :partition-slots)))
+    (cond
+      ((getf relation :join-order-base)
+       (let ((width (or (getf relation :environment-width)
+                        (reduce #'+ relations :key (lambda (spec) (getf spec :width))
+                                              :initial-value 0)))
+             (offset (getf relation :offset)))
+         (lambda (row origins)
+           (let ((environment (make-array width :initial-element +null+))
+                 (placed-origins (when origins (make-array width :initial-element nil))))
+             (replace environment (partition-parent-row slots row) :start1 offset)
+             (when placed-origins
+               (replace placed-origins (partition-parent-row slots origins nil) :start1 offset))
+             (values environment placed-origins)))))
+      (slots
+       (lambda (row origins)
+         (values (partition-parent-row slots row) (partition-parent-row slots origins nil)))))))
 
 (defun make-select-result-row (environment where targets)
   "Apply WHERE before projecting ENVIRONMENT, retaining it for ORDER BY."

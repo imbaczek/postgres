@@ -540,7 +540,7 @@
            (spec (list :table source :path (make-select-scan-path :kind :index-scan :index index)))
            (prepared (list :table target :columns (pg-class-columns target)
                            :insert-source-plan (%make-query-plan :prepared (list :relations (list spec)))))
-           (names '(register-relation-accesses ensure-current-table refresh-on-conflict-arbiters
+           (names '(register-relation-accesses admitted-partition-table refresh-on-conflict-arbiters
                     revalidate-subquery-relations buf-nblocks))
            (originals (mapcar #'symbol-function names))
            (admissions nil)
@@ -555,8 +555,11 @@
                    (lambda (writes reads xid &optional before-grant)
                      (rove:ok (null before-grant))
                      (push (list writes reads xid) admissions))
-                   (symbol-function 'ensure-current-table)
-                   (lambda (table) (rove:ok (eq table target)))
+                   (symbol-function 'admitted-partition-table)
+                   (lambda (table)
+                     (rove:ok (= 1 (length admissions)))
+                     (rove:ok (eq table target))
+                     table)
                    (symbol-function 'refresh-on-conflict-arbiters)
                    (lambda (&rest arguments) (declare (ignore arguments)))
                    (symbol-function 'revalidate-subquery-relations)

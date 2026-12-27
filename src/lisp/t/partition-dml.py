@@ -7,7 +7,7 @@ from pathlib import Path
 import random
 import string
 
-from partitioning import Connection, Pair, c_server, owned_server, wait_for, wait_on_relation
+from partitioning import Connection, Pair, c_server, copy_into, owned_server, wait_for, wait_on_relation
 
 
 def verify_writes(db):
@@ -366,23 +366,6 @@ def verify_sources(db):
 
 
 def verify_copy(db):
-    def copy_into(conn, name, data):
-        conn.send(b"Q", f"COPY {name} FROM STDIN".encode() + b"\0")
-        kind, payload = conn.receive()
-        assert kind == b"G", (kind, payload)
-        conn.send(b"d", data)
-        conn.send(b"c", b"")
-        result = None
-        while True:
-            kind, body = conn.receive()
-            if kind == b"C":
-                result = body
-            elif kind == b"E":
-                result = conn.error_fields(body)["C"]
-            elif kind == b"Z":
-                assert body == b"I"
-                return result
-
     db("CREATE TABLE batch(k bigint PRIMARY KEY, v int CHECK(v>=0)) PARTITION BY RANGE(k)")
     db("CREATE TABLE batch0 PARTITION OF batch FOR VALUES FROM(0) TO(10)")
     db("CREATE TABLE batch1 PARTITION OF batch FOR VALUES FROM(10) TO(20)")

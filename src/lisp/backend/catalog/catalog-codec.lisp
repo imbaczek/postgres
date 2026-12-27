@@ -307,7 +307,10 @@ Typed leaves use the same encoding as catalog persistence."
   (:child partition-bound-oid :oid)
   (:name partition-bound-name :name)
   (:lower partition-bound-lower :lower)
-  (:upper partition-bound-upper :upper))
+  (:upper partition-bound-upper :upper)
+  (:child-slots partition-bound-child-slots :child-slots :omit-default t
+                                                         :encode (lambda (value) (coerce value 'list))
+                                                         :decode (lambda (value) (when value (coerce value 'simple-vector)))))
 
 (defun partitioning-to-sexp (descriptor)
   (list (partition-descriptor-parent-oid descriptor)

@@ -151,8 +151,8 @@
                                (if (eq value +null+) +null+
                                    (coerce-dml-assignment-value value :text (pg-column-type column)
                                                                 (pg-column-typmod column) t))))
-                (multiple-value-bind (destination target) (checked-insert-target table row)
-                  (multiple-value-bind (block off) (insert-dml-row destination row nil)
+                (multiple-value-bind (destination target physical) (checked-insert-target table row)
+                  (multiple-value-bind (block off) (insert-dml-row destination physical nil)
                     (when target (incf (partition-target-inserted target)))
                     (when child-probes
                       (setf references (nconc (lock-foreign-key-child-references

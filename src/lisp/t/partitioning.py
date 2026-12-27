@@ -105,8 +105,7 @@ def verify_unsupported_operations(db):
         "SELECT pg_lisp_replication_bootstrap()",
         "SELECT pg_lisp_table_definition('events')",
         "SELECT pg_lisp_table_definition('march')",
-        "ALTER INDEX events_pkey RENAME TO bogus",
-        "ALTER INDEX march_pkey RENAME TO bogus",
+
         "DROP INDEX CONCURRENTLY events_pkey",
     ):
         result = db.local.observe(sql)
@@ -410,6 +409,24 @@ def verify_binds(db):
     db("CREATE TABLE rt_gap PARTITION OF rt FOR VALUES FROM (10) TO (11)")
     db("INSERT INTO rt_gap VALUES(10,'new')")
     assert fetch(10, 11) == [["10", "new"]]
+
+
+def copy_into(conn, name, data):
+    conn.send(b"Q", f"COPY {name} FROM STDIN".encode() + b"\0")
+    kind, payload = conn.receive()
+    assert kind == b"G", (kind, payload)
+    conn.send(b"d", data)
+    conn.send(b"c", b"")
+    result = None
+    while True:
+        kind, body = conn.receive()
+        if kind == b"C":
+            result = body
+        elif kind == b"E":
+            result = conn.error_fields(body)["C"]
+        elif kind == b"Z":
+            assert body == b"I"
+            return result
 
 
 def copy_out(conn, sql):

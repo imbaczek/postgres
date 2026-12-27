@@ -251,7 +251,9 @@ NOT VALID checks still apply to new row versions."
 
 (defun partition-row-outside-bound-p (table values)
   (let ((bound (pg-class-partition-bound table)))
-    (and bound (not (partition-contains-p bound (aref values (1- (partition-bound-attnum bound))))))))
+    (and bound
+         (let ((attnum (partition-child-attnum bound (partition-bound-attnum bound))))
+           (not (partition-contains-p bound (aref values (1- attnum))))))))
 
 (defun check-partition-constraint (table values &optional on-conflict-p)
   "An UPDATE tests the bound before other constraints. For an upsert

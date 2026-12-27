@@ -1780,9 +1780,15 @@ A cast or subscript can bind more tightly than a leading sign."
 
 (defun parse-truncate (p)
   (match-kw p "table")
-  (list :type :truncate
-        :tables (loop collect (parse-mutation-relation-identifier p)
-                      while (match-punct p #\,))))
+  (let ((only nil))
+    (list* :type :truncate
+           :tables (loop for only-p = (match-kw p "only")
+                         for table = (if (and only-p (punct-p p #\())
+                                         (with-parens (p) (parse-public-ddl-relation-name p))
+                                         (parse-public-ddl-relation-name p))
+                         do (if only-p (push table only) (match-op p "*"))
+                         collect table while (match-punct p #\,))
+           (when only (list :only-tables only)))))
 
 ;;; ---- CREATE / DROP / ALTER ----
 
@@ -3055,6 +3061,11 @@ Qualified names use catalog cast syntax, with admission checked against the heap
     (let ((actions (list (parse-alter-table-action p))))
       (loop while (match-punct p #\,)
             do (push (parse-alter-table-action p) actions))
+      (when (and (cdr actions)
+                 (some (lambda (item) (member (getf item :action)
+                                              '(:attach-partition :detach-partition :rename-table)))
+                       actions))
+        (syntax-error p))
       (if (cdr actions)
           (list :type :alter-table :table table :if-exists if-exists
                 :actions (nreverse actions))
@@ -3066,6 +3077,39 @@ Qualified names use catalog cast syntax, with admission checked against the heap
     (list :action :alter-column-type :column column :target-type type :target-typmod typmod
           :using (when (match-kw p "using") (parse-expr p)))))
 
+(defun parse-alter-column-action (p)
+  (match-kw p "column")
+  (let ((column (pident p)))
+    (cond ((match-kw p "type") (parse-alter-column-type p column))
+          ((match-kw p "set")
+           (cond
+             ((match-kw p "data")
+              (expect-kw p "type")
+              (parse-alter-column-type p column))
+             ((match-kw p "storage")
+              (list :action :set-storage :column column :storage (pident p)))
+             ((match-kw p "not")
+              (expect-kw p "null")
+              (list :action :set-not-null :column column))
+             (t
+              (expect-kw p "default")
+              (multiple-value-bind (expression sql) (parse-stored-expression p)
+                (list :action :set-default :column column :expression expression :sql sql)))))
+          ((match-kw p "drop")
+           (if (match-kw p "not")
+               (progn (expect-kw p "null") (list :action :drop-not-null :column column))
+               (progn (expect-kw p "default") (list :action :drop-default :column column))))
+          (t (syntax-error p)))))
+
+(defun parse-partition-action (p attach-p)
+  (expect-kw p "partition")
+  (let ((child (parse-public-ddl-relation p)))
+    (cond (attach-p
+           (list :action :attach-partition :partition child :partition-bound (parse-partition-bound p)))
+          ((or (kw-p p "concurrently") (kw-p p "finalize"))
+           (ereport "0A000" "only blocking DETACH PARTITION is supported"))
+          (t (list :action :detach-partition :partition child)))))
+
 (defun parse-alter-table-action (p)
   (cond
     ((match-kw p "set")
@@ -3075,33 +3119,15 @@ Qualified names use catalog cast syntax, with admission checked against the heap
     ((match-kw p "reset")
      (list :action :reset-autovacuum-options
            :autovacuum-options (parse-autovacuum-table-options p :alter-p t :reset-p t)))
-    ((match-kw p "alter")
-     (match-kw p "column")
-     (let ((column (pident p)))
-       (cond ((match-kw p "type") (parse-alter-column-type p column))
-             ((match-kw p "set")
-              (cond
-                ((match-kw p "data")
-                 (expect-kw p "type")
-                 (parse-alter-column-type p column))
-                ((match-kw p "storage")
-                 (list :action :set-storage :column column :storage (pident p)))
-                ((match-kw p "not")
-                 (expect-kw p "null")
-                 (list :action :set-not-null :column column))
-                (t
-                 (expect-kw p "default")
-                 (multiple-value-bind (expression sql) (parse-stored-expression p)
-                   (list :action :set-default :column column :expression expression :sql sql)))))
-             ((match-kw p "drop")
-              (if (match-kw p "not")
-                  (progn (expect-kw p "null") (list :action :drop-not-null :column column))
-                  (progn (expect-kw p "default") (list :action :drop-default :column column))))
-             (t (syntax-error p)))))
+    ((match-kw p "alter") (parse-alter-column-action p))
+    ((match-kw p "attach") (parse-partition-action p t))
+    ((match-kw p "detach") (parse-partition-action p nil))
     ((match-kw p "validate")
      (expect-kw p "constraint")
      (list :action :validate-constraint :constraint-name (pident p)))
     ((match-kw p "rename")
+     (when (match-kw p "to")
+       (return-from parse-alter-table-action (list :action :rename-table :new-name (pident p))))
      (let ((constraint-p (match-kw p "constraint")))
        (unless constraint-p (match-kw p "column"))
        (let ((name (pident p)))

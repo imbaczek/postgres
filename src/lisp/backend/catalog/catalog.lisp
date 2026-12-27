@@ -68,13 +68,16 @@ The owning PG-CLASS stores the output descriptor in attnum order."
 (defstruct partition-bound
   "One leaf's half-open interval. Only MINVALUE and MAXVALUE are unbounded.
 A name speeds up catalog lookup. The child OID proves the name still refers
-to the same table. Both sides of the link are immutable once staged."
+to the same table. ATTNUM is the parent's key. CHILD-SLOTS, when needed,
+maps parent attributes to leaf positions. Both sides of the link are
+immutable once staged."
   (parent-oid nil :read-only t)
   (attnum nil :read-only t)
   (oid nil :read-only t)
   (name nil :read-only t)
   (lower nil :read-only t)
-  (upper nil :read-only t))
+  (upper nil :read-only t)
+  (child-slots nil :read-only t))
 
 (defstruct (partition-descriptor (:constructor %make-partition-descriptor))
   "One generation of a RANGE parent's routing table. RANGES contains

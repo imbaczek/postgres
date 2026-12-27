@@ -32,7 +32,36 @@
 
 (defvar *simple-query-multiple-statements-p* nil)
 
-(defun execute-in-transaction-body (stream ast &optional require-staged-ddl-p)
+(defun execute-row-change (stream ast)
+  "Start a modifying command before any executor can write heap or WAL pages."
+  (note-backend-command-id-used)
+  (let ((*wal-row-page-write-p* t))
+    (ecase (getf ast :type)
+      (:insert (exec-insert stream ast))
+      (:update (exec-update stream ast))
+      (:delete (exec-delete stream ast))
+      (:merge (exec-merge stream ast)))))
+
+(defun execute-final-ddl (stream ast function)
+  "Collect ordinary DDL responses until commit. If a target joined a
+partition hierarchy before admission, unwind the schema and relation
+gates first. Stage that one change using the original object identities."
+  (restart-case
+      (with-schema-write-lock
+        (nth-value 1
+                   (call-with-logical-ddl-response-collection
+                    (lambda ()
+                      (when *logical-event-schema-contract*
+                        (with-logical-ddl-publication (ast) (values)))
+                      (funcall function)))))
+    (stage-partition-ddl (target &optional index)
+      (ecase (getf ast :type)
+        (:drop-table (exec-stage-drop-table stream ast target))
+        (:alter-table (exec-partition-alter stream ast target index))
+        (:alter-index (exec-partition-index-rename stream ast target)))
+      nil)))
+
+(defun execute-in-transaction-body (stream ast stage-mode require-staged-ddl-p)
   "Execute AST and collect DDL replies through transaction completion.
 Replicated DDL gets a short subscriber preflight even if execution returns
 without a change; each actual publication captures its own schema precondition."
@@ -43,7 +72,6 @@ without a change; each actual publication captures its own schema precondition."
                (not (or (backend-explicit *backend*) *simple-query-multiple-statements-p*))
                (or *procedural-wire-portal* (not (backend-implicit-query-block *backend*)))))
         (*plpgsql-transaction-segment* 0)
-        (stage-ddl-p (staged-catalog-ddl-p ast))
         (logical-ddl-responses nil)
         (copy-row-count nil)
         (*persistent-expression-context*
@@ -56,8 +84,8 @@ without a change; each actual publication captures its own schema precondition."
                                          :drop-table :alter-table))
               (and (eq :truncate (getf ast :type))
                    (eq :read-committed (backend-isolation-level *backend*))))))
-    (check-statement-transaction-admission ast stage-ddl-p)
-    (when (and require-staged-ddl-p (not (or stage-ddl-p (role-change-statement-p ast))))
+    (check-statement-transaction-admission ast stage-mode)
+    (when (and require-staged-ddl-p (not (or stage-mode (role-change-statement-p ast))))
       (ereport "0A000" "this catalog change cannot be staged in an extended query"))
     (with-statement-snapshot (snap #'statement-start)
       (handler-case
@@ -77,19 +105,12 @@ without a change; each actual publication captures its own schema precondition."
                       (setf copy-row-count (exec-copy-from stream ast)))
                      (:explain (exec-explain stream ast))
                      (:analyze (exec-analyze stream ast))
-                     (:insert (note-backend-command-id-used)
-                      (let ((*wal-row-page-write-p* t)) (exec-insert stream ast)))
-                     (:update (note-backend-command-id-used)
-                      (let ((*wal-row-page-write-p* t)) (exec-update stream ast)))
-                     (:delete (note-backend-command-id-used)
-                      (let ((*wal-row-page-write-p* t)) (exec-delete stream ast)))
-                     (:merge (note-backend-command-id-used)
-                      (let ((*wal-row-page-write-p* t)) (exec-merge stream ast)))
+                     ((:insert :update :delete :merge) (execute-row-change stream ast))
                      (:truncate (exec-truncate stream ast))
-                     (:create-table (if stage-ddl-p
+                     (:create-table (if stage-mode
                                         (exec-stage-create-table stream ast)
                                         (exec-create-table stream ast)))
-                     (:drop-table (if stage-ddl-p
+                     (:drop-table (if stage-mode
                                       (exec-stage-drop-table stream ast)
                                       (exec-drop-table stream ast)))
                      (:create-view (exec-stage-create-view stream ast))
@@ -103,36 +124,31 @@ without a change; each actual publication captures its own schema precondition."
                      (:alter-sequence (exec-alter-sequence stream ast))
                      (:apply-sequence-state
                       (exec-apply-sequence-state stream ast))
-                     (:drop-sequence (if stage-ddl-p
+                     (:drop-sequence (if stage-mode
                                          (exec-stage-drop-sequence stream ast)
                                          (exec-drop-sequence stream ast)))
                      (:create-publication (exec-create-publication stream ast))
                      (:alter-publication (exec-alter-publication stream ast))
                      (:drop-publication (exec-drop-publication stream ast))
-                     (:create-index (if stage-ddl-p
+                     (:create-index (if stage-mode
                                         (exec-stage-create-index stream ast)
                                         (exec-create-index stream ast)))
-                     (:drop-index (if stage-ddl-p
+                     (:drop-index (if stage-mode
                                       (exec-stage-drop-index stream ast)
                                       (exec-drop-index stream ast)))
-                     (:alter-index (exec-alter-index stream ast))
+                     (:alter-index (if stage-mode
+                                       (exec-partition-index-rename stream ast)
+                                       (exec-alter-index stream ast)))
                      (:alter-table
-                      (cond ((foreign-key-add-ddl-p ast) (exec-stage-add-foreign-key stream ast))
-                            ((and stage-ddl-p (eq :validate-constraint (getf ast :action)))
+                      (cond ((eq stage-mode :partition) (exec-partition-alter stream ast))
+                            ((foreign-key-add-ddl-p ast) (exec-stage-add-foreign-key stream ast))
+                            ((and stage-mode (eq :validate-constraint (getf ast :action)))
                              (exec-stage-validate-foreign-key stream ast))
-                            (stage-ddl-p (exec-stage-table-alteration stream ast))
+                            (stage-mode (exec-stage-table-alteration stream ast))
                             (t (exec-alter-table stream ast))))
                      (t (ereport "0A000" "unsupported statement")))))
-            (if (and (ddl-p ast) (not stage-ddl-p))
-                (with-schema-write-lock
-                  (multiple-value-bind (result responses)
-                      (call-with-logical-ddl-response-collection
-                       (lambda ()
-                         (when *logical-event-schema-contract*
-                           (with-logical-ddl-publication (ast) (values)))
-                         (execute-body)))
-                    (setf logical-ddl-responses responses)
-                    result))
+            (if (and (ddl-p ast) (not stage-mode))
+                (setf logical-ddl-responses (execute-final-ddl stream ast #'execute-body))
                 (execute-body)))
         (error (e)
           (if (or (fatal-error-p e) (backend-final-ddl-committed-p *backend*))
@@ -190,9 +206,12 @@ without a change; each actual publication captures its own schema precondition."
   "Run a statement in the current transaction or in an ordinary autocommit scope."
   (when (concurrent-index-ddl-p ast)
     (ereport "25001" "concurrent index commands must run as top-level statements"))
-  (if (and (not require-staged-ddl-p) (ddl-p ast) (not (staged-catalog-ddl-p ast)))
-      (call-with-prepared-final-ddl (lambda () (execute-in-transaction-body stream ast)))
-      (execute-in-transaction-body stream ast require-staged-ddl-p)))
+  (let ((stage-mode (catalog-ddl-mode ast)))
+    (flet ((execute ()
+             (execute-in-transaction-body stream ast stage-mode require-staged-ddl-p)))
+      (if (and (not require-staged-ddl-p) (ddl-p ast) (not stage-mode))
+          (call-with-prepared-final-ddl #'execute)
+          (execute)))))
 
 (defun rollback-backend-savepoint (backend checkpoint)
   "Restore the heap, catalog, logical stream, locks and portals to CHECKPOINT."
@@ -253,8 +272,7 @@ without a change; each actual publication captures its own schema precondition."
     (recovery-check-statement ast)
     (when (and (backend-savepoints *backend*)
                (not (foreign-key-rename-ddl-p ast))
-               (not (and (eq type :create-table)
-                         (or (getf ast :partition-key) (getf ast :partition-of))))
+               (not (partition-catalog-ddl-p ast))
                (not (and (member type '(:set :reset))
                          (member (getf ast :name) *session-local-setting-names* :test #'string-equal)))
                (not (member type '(:select :explain :insert :update :delete :merge :copy-to :copy-from

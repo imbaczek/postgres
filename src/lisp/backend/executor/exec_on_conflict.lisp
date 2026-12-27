@@ -157,13 +157,13 @@ ADMITTED contains arbiters already inferred after this writer registered."
              (not (htup-visible-p tuple *current-snapshot*)))
     (ereport "40001" "could not serialize access due to concurrent update")))
 
-(defun on-conflict-update-values (table conflict old excluded)
+(defun on-conflict-update-values (table conflict old environment)
   (subquery-update-values
    table
    (mapcar (lambda (assignment)
              (cons (car assignment) (getf (cdr assignment) :expr)))
            (getf conflict :sets))
-   old (concatenate 'vector old excluded) nil t))
+   old environment nil t))
 
 (defun claim-on-conflict-candidate (table values conflict indexes arbiters expression-keys cid)
   "Arbiter leases exclude rival insertions. A heap DELETE or rollback can
@@ -235,7 +235,12 @@ one of them as an arbiter."
         ;; The claimed row cannot change while WHERE and SET are evaluated.
         (materialize-select-tuple table tuple *current-snapshot*)
         (let* ((old (htup-values tuple))
-               (environment (concatenate 'vector old values))
+               (slots (and target (partition-target-slots target)))
+               (conflict (if slots
+                             (list* :sets (partition-leaf-assignments slots (getf conflict :sets)) conflict)
+                             conflict))
+               (logical (partition-parent-row slots old))
+               (environment (concatenate 'vector logical (partition-parent-row slots values)))
                (*query-row-presence*
                  (let ((ids (getf conflict :source-presence)))
                    (if target
@@ -245,15 +250,16 @@ one of them as an arbiter."
                        ids)))
                (*query-row-origins*
                  (concatenate 'vector
-                              (or (htup-origins tuple) (make-array (length old) :initial-element nil))
-                              (or datum-origins (make-array (length values) :initial-element nil))))
+                              (or (partition-parent-row slots (htup-origins tuple) nil)
+                                  (make-array (length logical) :initial-element nil))
+                              (or datum-origins (make-array (length logical) :initial-element nil))))
                (where (getf (getf conflict :where-target) :expr))
                (accepted (call-with-dml-expression-evaluation
                           (lambda () (or (null where) (true-p (eval-expr where environment)))))))
           (unless accepted (return (values :nothing nil nil)))
           (multiple-value-bind (new computed-compressed descriptors)
               (call-with-dml-expression-evaluation
-               (lambda () (on-conflict-update-values table conflict old values)))
+               (lambda () (on-conflict-update-values table conflict old environment)))
             (let ((key-changes (when parent-references
                                  (lock-foreign-key-parent-change table parent-references tuple new)))
                   (rel (pg-class-relfilenode table))

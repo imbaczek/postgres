@@ -264,7 +264,7 @@ old identity before publishing the event and replacement catalog object."
     (unless table
       (ereport "42P01" "table for index \"~a\" does not exist" name))
     (when (partition-index-p idx)
-      (ereport "0A000" "cannot rename a partition hierarchy index"))
+      (invoke-restart 'stage-partition-ddl idx))
     (with-table-ddl (table :ast ast :indexes (list idx) :wait-readers t)
       (let ((current (refresh-index-ddl-target name idx)))
         (with-catalog-mutation-rollback (db)

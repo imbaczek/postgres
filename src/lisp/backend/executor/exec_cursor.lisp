@@ -1550,11 +1550,19 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
        (unless accept-value
          (make-physical-index-iterator node relations relation :scratch scratch :ephemeral-slot ephemeral-slot)))
       (:seq-scan
-       (make-sequential-select-scan-iterator
-        node relations relation :filter-slot filter-slot :accept-value accept-value
-        :count-only-p count-only-p :span-compare span-compare :key-slot key-slot
-        :scratch scratch :toast-count-p toast-count-p :pattern-slot pattern-slot
-        :ephemeral-slot ephemeral-slot)))))
+       (if (getf relation :partition-slots)
+           (unless accept-value
+             ;; Decode in leaf order before the row placer remaps columns.
+             ;; Projection and slice demands use parent attribute numbers.
+             (let ((*select-toast-demand* nil)
+                   (*select-toast-slice-plan* nil)
+                   (*select-wire-text-demand* nil))
+               (make-sequential-select-scan-iterator node relations relation :count-only-p count-only-p)))
+           (make-sequential-select-scan-iterator
+            node relations relation :filter-slot filter-slot :accept-value accept-value
+                                    :count-only-p count-only-p :span-compare span-compare :key-slot key-slot
+                                    :scratch scratch :toast-count-p toast-count-p :pattern-slot pattern-slot
+                                    :ephemeral-slot ephemeral-slot))))))
 
 (defun make-append-sql-iterator (arms relations &optional tagged-p partition-parent
                                                   (open-input #'make-physical-plan-iterator))
@@ -5330,7 +5338,10 @@ The ordinary comparison evaluates both sides, including checked arithmetic."
     ;; page reader as a direct query. EXPLAIN keeps its original nodes.
     (when (and (eq (first child) :append) (fourth child)
                (not *query-plan-instrumentation-p*) (not probe) (not only-slot)
-               (eq make-input #'make-physical-plan-iterator))
+               (eq make-input #'make-physical-plan-iterator)
+               ;; A parent qualification cannot run against leaf slot numbers.
+               (notany (lambda (arm) (getf (physical-scan-relation (second arm) relations) :partition-slots))
+                       (second child)))
       (return-from make-physical-filter-iterator
         (make-append-sql-iterator
          (second child) relations nil (fourth child)

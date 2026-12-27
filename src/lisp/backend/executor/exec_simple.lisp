@@ -2,6 +2,21 @@
 
 (in-package #:pg)
 
+(defun check-table-ddl-target (table indexes ast)
+  "Recheck the original identities after an ordinary DDL lock wait.
+If ATTACH linked an object, leave the ordinary gates before acquiring
+the entire hierarchy. No catalog changes or notices may precede this."
+  (let ((current (admitted-partition-table table)))
+    (case (getf ast :type)
+      (:alter-table
+       (when (and (partition-table-p current) (partition-constraint-ddl-p ast))
+         (invoke-restart 'stage-partition-ddl current (first indexes))))
+      (:alter-index
+       (let ((index (refresh-index-ddl-target (getf ast :name) (first indexes))))
+         (when (or (not (eq current table)) (partition-index-p index))
+           (invoke-restart 'stage-partition-ddl index)))))
+    (ensure-current-table table)))
+
 (defmacro with-table-ddl ((table &key refresh-snapshot indexes wait-readers ast)
                           &body body)
   "Gate TABLE and INDEXES and revalidate TABLE before publishing BODY.
@@ -12,7 +27,7 @@ precondition under the write and catalog locks, after acquiring the gates."
          (relfilenodes (gensym "RELFILENODES-"))
          (publication
            `(with-write-catalog-locks
-              (ensure-current-table ,table-value)
+              (check-table-ddl-target ,table-value ,index-values ,ast)
               (call-with-logical-ddl-publication-under-lock
                ,ast (lambda () ,@body)))))
     `(with-schema-write-lock
@@ -49,6 +64,82 @@ precondition under the write and catalog locks, after acquiring the gates."
           (when toast (pg-toast-relfilenode toast))
           (when toast (pg-toast-index-relfilenode toast)))))
 
+(defun expand-partition-tables (roots)
+  "Expand named tables in the current catalog under its read lock.
+Follow membership changes after a wait, never a reused table name."
+  (let ((seen (make-hash-table))
+        (tables nil))
+    (flet ((include (table)
+             (unless (gethash (pg-class-oid table) seen)
+               (setf (gethash (pg-class-oid table) seen) t)
+               (push table tables))))
+      (dolist (root roots)
+        (let ((table (lookup-table (pg-class-name root))))
+          (unless (and table (eql (pg-class-oid table) (pg-class-oid root)))
+            (missing-sql-relation (pg-class-name root)))
+          (include table)
+          (when (pg-class-partitioning table)
+            (map nil (lambda (bound) (include (partition-member-table bound)))
+                 (partition-descriptor-ranges (pg-class-partitioning table)))))))
+    (nreverse tables)))
+
+(defun partition-parent-table (leaf)
+  "Resolve the current parent in the transaction's catalog view."
+  (let ((bound (pg-class-partition-bound leaf)))
+    (when bound
+      (or (find-table-by-oid (partition-bound-parent-oid bound))
+          (ereport "XX001" "partition ~s has no parent" (pg-class-name leaf))))))
+
+(defun table-family-state (table)
+  "Capture the table and B-tree identities before waiting. A commit can
+change the index list in place even when the table object stays current."
+  (cons table (truncate-table-storage-state table)))
+
+(defun table-family-current-p (captured)
+  (loop for (table . state) in captured
+        always (and (eq table (lookup-table (pg-class-name table)))
+                    (equal state (truncate-table-storage-state table)))))
+
+(defun table-family-lock-nodes (captured include-parents)
+  "Keep metadata gates separate from physical storage. Only the second
+and third return values are eligible for storage replacement."
+  (let ((gates nil) (heaps nil) (trees nil) (parents (make-hash-table)))
+    (loop for (table . state) in captured
+          do (cond ((pg-class-partitioning table) (setf (gethash (pg-class-oid table) parents) table))
+                   (t
+                    (when (and include-parents (pg-class-partition-bound table))
+                      (let ((oid (partition-bound-parent-oid (pg-class-partition-bound table))))
+                        (unless (gethash oid parents)
+                          (setf (gethash oid parents) (partition-parent-table table)))))
+                    (destructuring-bind (heap indexes toast toast-heap toast-index) state
+                      (push heap heaps)
+                      (dolist (entry indexes) (push (cdr entry) trees))
+                      (when toast (push toast-heap heaps) (push toast-index trees))))))
+    (loop for parent being the hash-values of parents
+          do (setf gates (nconc (partition-ddl-nodes parent) gates)))
+    (values gates heaps trees)))
+
+(defun lock-table-families (roots &key include-parents dependencies)
+  "Retain one gate group for the named tables, descendants and storage.
+DEPENDENCIES may include other gates in that grant and return a private
+plan. If membership changed while waiting, withdraw this attempt's
+registrations and gates before waiting for a different group."
+  (let ((before (capture-savepoint-relation-access *backend*)))
+    (loop repeat 16
+          do (multiple-value-bind (tables captured gates heaps trees extra plan)
+                 (with-write-lock
+                   (let* ((tables (expand-partition-tables roots))
+                          (captured (mapcar #'table-family-state tables)))
+                     (multiple-value-bind (gates heaps trees) (table-family-lock-nodes captured include-parents)
+                       (multiple-value-bind (extra plan) (when dependencies (funcall dependencies tables))
+                         (values tables captured gates heaps trees extra plan)))))
+               (acquire-transaction-relation-locks (append gates extra heaps trees))
+               (when (with-write-lock (table-family-current-p captured))
+                 (return (values tables captured heaps trees plan)))
+               (restore-savepoint-relation-access *backend* before)
+               (check-for-interrupts))
+          finally (ereport "40001" "relation set changed repeatedly during DDL"))))
+
 (defun check-no-pending-foreign-key-events (table)
   "Protect tuple identities in pending events from storage replacement."
   (let ((oid (pg-class-oid table)))
@@ -57,13 +148,11 @@ precondition under the write and catalog locks, after acquiring the gates."
       (ereport "55006" "cannot change storage of table ~s because it has pending foreign key checks"
                (pg-class-name table)))))
 
-(defun check-truncate-table-not-in-use (table)
-  "Reject storage replacement while this backend retains an executor for TABLE.
-
-An initialized portal can retain its executor after execution completes,
-until Close releases it.  Transaction reader registrations alone do not imply
-that an executor is still using the table.  Relation gates exclude other backends,
-but cannot protect a retained executor in this backend from its own TRUNCATE."
+(defun check-table-not-in-use (table command)
+  "Relation gates exclude other backends. Also guard against a retained
+executor or nested DML in this session. A completed portal can keep
+its executor until Close. Reader registrations alone can outlive it."
+  (check-dml-target-idle table)
   (when (some (lambda (owner)
                 (and (eq *backend* (query-execution-owner-backend owner))
                      (not (query-execution-owner-closed-p owner))
@@ -71,95 +160,59 @@ but cannot protect a retained executor in this backend from its own TRUNCATE."
                            (query-execution-owner-binding owner '*query-executor-tables*)
                            :key #'pg-class-oid :test #'eql)))
               (query-execution-owner-reload-state))
-    (ereport "55006" "cannot TRUNCATE \"~a\" because it is being used by active queries in this session"
-             (pg-class-name table))))
+    (ereport "55006" "cannot ~a \"~a\" because it is being used by active queries in this session"
+             command (pg-class-name table))))
 
 (defun exec-truncate (stream ast)
-  "Replace table, index and TOAST storage while retaining gates through transaction end.
-Recheck identities after waiting and under catalog locks before changing storage."
+  "Replace the selected leaf heaps, indexes and TOAST together. Hold
+the logical parent gate through commit even for an empty hierarchy."
   (get-current-xid)
-  ;; TRUNCATE can replace storage covered by our retained snapshot. Give up
-  ;; export eligibility before taking the schema write side.
   (release-backend-transaction-schema-lease *backend*)
   (acquire-transaction-schema-write-lock *backend*)
-  (let ((names nil) (oids nil) (relations nil) (tables nil))
-    (with-schema-write-lock
-      (let* ((captured
-               (with-write-lock
-                 (mapcar
-                  (lambda (name)
-                    (let ((table (resolve-table-or-error name)))
-                      (check-no-pending-foreign-key-events table)
-                      (check-truncate-table-not-in-use table)
-                      (cons table (truncate-table-storage-state table))))
-                  (remove-duplicates (getf ast :tables) :test #'equal :from-end t))))
-             (targets (mapcar #'car captured))
-             (index-nodes
-               (loop for entry in captured
-                     for state = (cdr entry)
-                     append (append (mapcar #'cdr (second state))
-                                    (when (fifth state) (list (fifth state))))))
-             (nodes
-               (append index-nodes
-                       (loop for entry in captured
-                             for state = (cdr entry)
-                             append (cons (first state)
-                                          (when (fourth state) (list (fourth state))))))))
-        (dolist (target targets)
-          (dolist (reference (referencing-foreign-keys target))
-            (unless (member (car reference) targets :test #'eq)
-              (ereport "0A000" "cannot truncate a table referenced in a foreign key constraint"))))
-        (loop
-          (acquire-transaction-relation-locks nodes)
-          (let ((current
-                  (with-write-lock
-                    (mapcar (lambda (table)
-                              (ensure-current-table table)
-                              (cons table (truncate-table-storage-state table)))
-                            targets))))
-            (when (equal captured current) (return))
-            (setf captured current
-                  index-nodes
-                  (loop for entry in captured
-                        for state = (cdr entry)
-                        append (append (mapcar #'cdr (second state))
-                                       (when (fifth state) (list (fifth state)))))
-                  nodes
-                  (append index-nodes
-                          (loop for entry in captured
-                                for state = (cdr entry)
-                                append (cons (first state)
-                                             (when (fourth state) (list (fourth state)))))))))
-        (with-btree-relation-locks (index-nodes)
-          (with-write-catalog-locks
-            (dolist (entry captured)
-              (ensure-current-table (car entry))
-              (unless (equal (cdr entry) (truncate-table-storage-state (car entry)))
-                (ereport "55000" "relation \"~a\" changed while waiting for truncate lock"
-                         (pg-class-name (car entry)))))
-            (dolist (node nodes)
-              (transaction-replace-relation node))
-            (accept-relation-catalog-changes)
-            (dolist (table targets)
+  (let ((names nil) (oids nil) (relations nil) (tables nil)
+                    (roots (with-write-lock
+                             (loop for name in (getf ast :tables)
+                                   for table = (resolve-table-or-error name t)
+                                   when (and (pg-class-partitioning table)
+                                             (member name (getf ast :only-tables) :test #'equal))
+                                     do (ereport "42809" "cannot truncate only a partitioned table")
+                                   collect table))))
+    (multiple-value-bind (targets captured heaps index-nodes) (lock-table-families roots)
+      (dolist (target targets)
+        (check-no-pending-foreign-key-events target)
+        (check-table-not-in-use target "TRUNCATE")
+        (dolist (reference (referencing-foreign-keys target))
+          (unless (member (car reference) targets :test #'eq)
+            (ereport "0A000" "cannot truncate a table referenced in a foreign key constraint"))))
+      (with-btree-relation-locks (index-nodes)
+        (with-write-catalog-locks
+          (unless (table-family-current-p captured)
+            (ereport "55000" "relation changed while waiting for truncate lock"))
+          (dolist (node (append heaps index-nodes))
+            (transaction-replace-relation node))
+          (accept-relation-catalog-changes)
+          (dolist (table targets)
+            (unless (pg-class-partitioning table)
               (note-maintenance-storage-reset (pg-class-relfilenode table) :truncate-p t)
               (dolist (index (table-indexes table))
                 (btree-init (pg-index-relfilenode index)))
               (let* ((toast (pg-class-toast table))
                      (node (and toast (pg-toast-relfilenode toast))))
                 (when toast
-                  ;; C reports TRUNCATE only for the parent. TOAST gets new
-                  ;; storage but retains changes from earlier in this transaction.
+                  ;; TOAST gets new storage but retains changes from earlier
+                  ;; commands in this transaction.
                   (note-maintenance-storage-reset node :rewrite-from node)
                   (btree-init (pg-toast-index-relfilenode toast))))
               (push (copy-seq (pg-class-name table)) names)
               (push (pg-class-oid table) oids)
               (push table tables)
               (push (logical-relation-description table) relations))))))
-    (logical-note-transaction-event
-     :truncate (list :tables (nreverse names) :relation-oids (nreverse oids)
-                     :relations (nreverse relations))
-     :publication-selection
-     (with-write-lock (logical-capture-publications (nreverse tables) :truncate))))
+    (when tables
+      (logical-note-transaction-event
+       :truncate (list :tables (nreverse names) :relation-oids (nreverse oids)
+                       :relations (nreverse relations))
+       :publication-selection
+       (with-write-lock (logical-capture-publications (nreverse tables) :truncate)))))
   (send-command-complete stream "TRUNCATE TABLE"))
 
 (defun exec-apply-sequence-state (stream ast)

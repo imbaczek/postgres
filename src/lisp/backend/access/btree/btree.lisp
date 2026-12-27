@@ -3326,6 +3326,8 @@ the parent, while following a one skips the parent and the zero subtree."
 
 (declaim (inline write-fixed-index-key-component))
 
+(declaim (inline write-fixed-index-key-component))
+
 (defun write-fixed-index-key-component (key start tag bits width)
   "Fill one fixed-width component using the ordered tag and bits."
   (setf (aref key start) tag)

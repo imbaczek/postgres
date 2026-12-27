@@ -40,7 +40,7 @@ Only literal casts are supported. Never run user code under a catalog lock."
          (attnum (partition-descriptor-attnum descriptor))
          (typmod (pg-column-typmod (aref (pg-class-columns parent) (1- attnum)))))
     (make-partition-bound :parent-oid (pg-class-oid parent)
-                          :attnum attnum
+                          :attnum attnum :child-slots (partition-column-map parent child)
                           :oid (pg-class-oid child) :name (pg-class-name child)
                           :lower (cook-range-endpoint (first endpoints) type typmod)
                           :upper (cook-range-endpoint (second endpoints) type typmod))))
@@ -65,7 +65,7 @@ can enforce the parent rule only when its keys determine the partition."
   "Reserve a new index name and constraint identity in the transaction's namespace."
   (let ((database (catalog-transaction-database transaction))
         (name (pg-class-name child))
-        (attnums (pg-index-columns index)))
+        (attnums (partition-index-columns (pg-class-partition-bound child) index)))
     (flet ((used (db candidate)
              (or (staged-relation-name-in-use-p transaction candidate)
                  (and (pg-index-constraint-p index) (table-constraint-name-used-p child candidate db)))))
@@ -84,12 +84,47 @@ can enforce the parent rule only when its keys determine the partition."
         (setf (pg-index-parent-index-oid copy) (pg-index-oid index))
         copy))))
 
-(defun stage-child-index (transaction child parent-index)
-  (let ((index (with-write-catalog-locks (make-child-index transaction child parent-index))))
-    (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
-    (with-write-catalog-locks
-      (setf (pg-index-valid-p index) t)
-      (catalog-transaction-stage transaction :index (pg-index-name index) index))))
+(defun stage-partition-index-link (transaction index parent-oid)
+  "Change index membership without replacing the index, its constraint
+or its physical file. Use NIL to make it an independent local index."
+  (let ((copy (copy-pg-index index)))
+    (setf (pg-index-parent-index-oid copy) parent-oid)
+    (catalog-transaction-stage transaction :index (pg-index-name index) copy)))
+
+(defun stage-child-index (transaction child parent-index &optional populated-p)
+  "Attach an equivalent local B-tree or build the missing one in private
+storage. Only a newly created partition can skip the heap scan."
+  (let ((index
+          (with-write-catalog-locks
+            (when populated-p
+              (let* ((local (table-indexes child))
+                     (matching (find-if
+                                (lambda (item)
+                                  (and (not (pg-index-parent-index-oid item))
+                                       (matching-partition-index-p parent-index item
+                                                                   (pg-class-partition-bound child))))
+                                local)))
+                (when matching
+                  (return-from stage-child-index
+                    (stage-partition-index-link transaction matching (pg-index-oid parent-index))))
+                (when (and (pg-index-primary-p parent-index) (some #'pg-index-primary-p local))
+                  (ereport "42P16" "multiple primary keys for table ~s are not allowed" (pg-class-name child)))))
+            (make-child-index transaction child parent-index))))
+    (stage-physical-index transaction child index populated-p)))
+
+(defun stage-partition-index (transaction parent children index)
+  "Stage a complete hierarchy under the owning tables' grants. No other
+backend can use the parent index until every child link is valid."
+  (with-write-catalog-locks
+    (admit-partition-ddl transaction)
+    (unless (pg-index-partitioned-p index) (prepare-partition-index parent index))
+    (setf (pg-index-valid-p index) t)
+    (catalog-transaction-stage transaction :index (pg-index-name index) index))
+  (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
+    (dolist (child children)
+      (check-dml-target-idle child)
+      (stage-child-index transaction child index t)))
+  (accept-relation-catalog-changes))
 
 (defun inherited-partition-table (transaction name parent options)
   "Copy the parent's cooked defaults and constraints, assigning fresh
@@ -120,11 +155,11 @@ A new relation with the same name must never inherit the request."
 (defun stage-create-partition (transaction parent name endpoints &optional options)
   "Create an empty leaf and update the routing descriptor in the same XID.
 Wait for relation users before taking the catalog mutexes."
-  (acquire-transaction-relation-locks (list (table-admission-node parent)))
+  (acquire-transaction-relation-locks (partition-ddl-nodes parent))
   (multiple-value-bind (child indexes)
       (with-write-catalog-locks
         (setf parent (current-range-parent parent))
-        (check-partition-routing-idle parent)
+        (check-dml-target-idle parent)
         (admit-staged-catalog-change transaction)
         (admit-partition-ddl transaction)
         (when (staged-relation-name-in-use-p transaction name)
@@ -151,3 +186,275 @@ Wait for relation users before taking the catalog mutexes."
                                 (getf ast :autovacuum-options))
         (send-notice stream (format nil "relation ~s already exists, skipping" name) "NOTICE" "42P07")))
   (send-command-complete stream "CREATE TABLE"))
+
+(defun check-partition-inheritance (parent child)
+  "Match inherited checks by name and deparsed definition, as in
+MergeConstraintsIntoExisting. Attribute numbers can differ. The
+column map checks types and required NOT NULL constraints separately."
+  (dolist (check (pg-class-checks parent))
+    (let* ((name (getf check :name))
+           (local (find name (pg-class-checks child) :test #'string= :key (lambda (item) (getf item :name)))))
+      (unless (and local
+                   (string= (catalog-canonical-expression-sql (getf check :expression) parent)
+                            (catalog-canonical-expression-sql (getf local :expression) child)))
+        (ereport "42804" "child table ~s lacks a matching constraint ~s" (pg-class-name child) name))
+      (when (and (getf check :validated) (not (getf local :validated)))
+        (ereport "42P17" "constraint ~s of child table ~s is not valid" name (pg-class-name child))))))
+
+(defun check-partition-attachment (transaction parent child)
+  "Reject configurations whose dependencies cannot be inherited."
+  (when (pg-class-partition-bound child)
+    (ereport "42809" "~s is already a partition" (pg-class-name child)))
+  (when (or (pg-class-foreign-keys child) (referencing-foreign-keys-locked child))
+    (ereport "0A000" "attaching a table with foreign key dependencies is not supported"))
+  (when (catalog-explicit-publication-table-p (catalog-transaction-database transaction) child)
+    (ereport "0A000" "attaching a published table is not supported"))
+  (check-partition-inheritance parent child))
+
+(defun validate-attached-partition (child snapshot)
+  "Check every visible key, including NULL, after older writers drain.
+Reuse the scalar scan reader for the mapped key. Only an out-of-range
+key reaches the error callback, so validation needs neither tuple
+identities nor expanded rows. Keep a bounded fallback for other layouts."
+  (let* ((bound (pg-class-partition-bound child))
+         (slot (1- (partition-child-attnum bound (partition-bound-attnum bound))))
+         (columns (pg-class-columns child))
+         (node (pg-class-relfilenode child)))
+    (flet ((invalid ()
+             (ereport "23514" "partition constraint of relation ~s is violated by some row" (pg-class-name child))))
+      (multiple-value-bind (reader fallback) (make-scalar-page-reader child slot snapshot)
+        (if reader
+            (heapam-scan
+             node columns snapshot
+             (lambda (block offnum) (declare (ignore block offnum)) (invalid))
+             :tid-only-p t
+             :raw-filter (lambda (page start limit infomask)
+                           (check-for-interrupts)
+                           (multiple-value-bind (value handled) (funcall reader page start limit infomask)
+                             (not (partition-contains-p bound (if handled value (funcall fallback page start limit)))))))
+            (heapam-scan node columns snapshot
+                         (lambda (row)
+                           (check-for-interrupts)
+                           (unless (partition-contains-p bound (aref row slot)) (invalid)))
+                         :row-buffer (make-array (length columns)) :decode-through slot))))))
+
+(defun stage-detach-partition (transaction parent child)
+  "Remove membership and index links in the same private catalog.
+An independent table keeps every constraint, B-tree and stored row."
+  (let ((bound (pg-class-partition-bound child)))
+    (unless (and bound (eql (partition-bound-parent-oid bound) (pg-class-oid parent)))
+      (ereport "42P01" "relation ~s is not a partition of relation ~s"
+               (pg-class-name child) (pg-class-name parent))))
+  (stage-partition-membership transaction parent child nil)
+  (dolist (index (table-indexes child))
+    (when (pg-index-parent-index-oid index)
+      (stage-partition-index-link transaction index nil))))
+
+(defun change-partition-membership (transaction parent child endpoints)
+  "Attach an existing heap to PARENT, or detach it for NIL endpoints.
+Keep the candidate exclusive through commit. Resolve both identities
+after the wait. An older transaction snapshot can miss rows committed
+during the wait, so validation and index builds use a fresh snapshot.
+Membership and index changes remain private until the transaction commits."
+  (when (eql (pg-class-oid parent) (pg-class-oid child))
+    (ereport "42P07" "circular inheritance not allowed"))
+  (when (pg-class-partitioning child)
+    (ereport "0A000" "subpartitioning is not supported"))
+  (acquire-transaction-relation-locks
+   (cons (table-admission-node child) (partition-ddl-nodes parent endpoints)))
+  (multiple-value-bind (member indexes)
+      (with-write-catalog-locks
+        (setf parent (current-range-parent parent))
+        (let ((after (lookup-table-by-name (pg-class-name child))))
+          (unless (and after (eql (pg-class-oid child) (pg-class-oid after))
+                       (eql (pg-class-relfilenode child) (pg-class-relfilenode after)))
+            (ereport "40001" "partition candidate ~s changed during admission" (pg-class-name child)))
+          (setf child after))
+        (check-dml-target-idle parent)
+        (check-dml-target-idle child)
+        (admit-staged-catalog-change transaction)
+        (admit-partition-ddl transaction)
+        (unless endpoints
+          (return-from change-partition-membership (stage-detach-partition transaction parent child)))
+        (check-partition-attachment transaction parent child)
+        (values (stage-partition-membership transaction parent child (make-child-bound parent child endpoints))
+                (table-indexes parent)))
+    (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
+      (dolist (index indexes)
+        (stage-child-index transaction member index t))
+      (validate-attached-partition member snapshot))))
+
+(defun stage-renamed-partition-bound (transaction parent bound name)
+  "Keep the fast name lookup consistent with the leaf's durable OID."
+  (let* ((ranges (partition-descriptor-ranges (pg-class-partitioning parent)))
+         (renamed (make-partition-bound :parent-oid (partition-bound-parent-oid bound)
+                                        :attnum (partition-bound-attnum bound)
+                                        :oid (partition-bound-oid bound) :name name
+                                        :lower (partition-bound-lower bound)
+                                        :upper (partition-bound-upper bound)
+                                        :child-slots (partition-bound-child-slots bound))))
+    (stage-partition-ranges transaction parent
+                            (substitute renamed (partition-bound-oid bound) ranges :key #'partition-bound-oid))
+    renamed))
+
+(defun stage-table-rename (transaction table new-name)
+  "A parent rename invalidates work using the old name. A leaf rename
+changes the parent's bound lookup and the leaf's own copy together."
+  (let ((current (first (lock-table-families (list table) :include-parents t))))
+    (with-write-catalog-locks
+      (ensure-current-table current)
+      (check-dml-target-idle current)
+      (admit-staged-catalog-change transaction)
+      (when (or (catalog-transaction-capture-ddl-p transaction)
+                (catalog-explicit-publication-table-p (catalog-transaction-database transaction) current))
+        (ereport "0A000" "table rename is unsupported during logical replication"))
+      (let* ((descriptor (pg-class-partitioning current))
+             (parent (partition-parent-table current))
+             (copy (if descriptor
+                       (partition-parent-with-ranges current (partition-descriptor-ranges descriptor))
+                       (copy-pg-class current))))
+        (when parent
+          (check-dml-target-idle parent)
+          (setf (pg-class-partition-bound copy)
+                (stage-renamed-partition-bound transaction parent (pg-class-partition-bound current) new-name)))
+        (setf (pg-class-name copy) new-name)
+        (catalog-transaction-rename transaction :table (pg-class-name current) new-name copy)))))
+
+(defun stage-partition-index-rename (transaction table index new-name)
+  "A linked index keeps its relation, constraint, and parent OIDs."
+  (let ((current (first (lock-table-families (list table) :include-parents t))))
+    (with-write-catalog-locks
+      (ensure-current-table current)
+      (setf index (refresh-index-ddl-target (pg-index-name index) index))
+      (unless (eql (pg-class-oid current) (pg-index-table-oid index))
+        (ereport "40001" "index owner changed while waiting for lock"))
+      (when (and (pg-index-constraint-p index) (table-constraint-name-used-p current new-name nil))
+        (ereport "42710" "constraint ~s already exists" new-name))
+      (check-dml-target-idle current)
+      (admit-staged-catalog-change transaction)
+      (admit-partition-ddl transaction)
+      (let ((copy (copy-pg-index index)))
+        (setf (pg-index-name copy) new-name)
+        (catalog-transaction-rename transaction :index (pg-index-name index) new-name copy)))))
+
+(defun exec-partition-index-rename (stream ast &optional captured)
+  (let ((transaction (begin-catalog-ddl)))
+    (multiple-value-bind (index table)
+        (with-write-lock
+          (let* ((name (getf ast :name))
+                 (index (or captured (lookup-index name) (ereport "42704" "index ~s does not exist" name))))
+            (values index (find-table-by-oid (pg-index-table-oid index)))))
+      (stage-partition-index-rename transaction table index (getf ast :new-name))))
+  (send-command-complete stream "ALTER INDEX"))
+
+(defun stage-primary-not-null (transaction table attnums &optional parent)
+  "Check only newly required columns. Map the parent's attnums and
+constraint names when recursing into existing partitions."
+  (let* ((bound (and parent (pg-class-partition-bound table)))
+         (columns (pg-class-columns table))
+         (pending (loop for attnum in attnums
+                        for local = (if bound (partition-child-attnum bound attnum) attnum)
+                        unless (pg-column-notnull (aref columns (1- local)))
+                          collect (cons local attnum))))
+    (unless pending (return-from stage-primary-not-null table))
+    (unless (pg-class-partitioning table)
+      (check-not-null-existing table (mapcar #'car pending) nil))
+    (with-write-catalog-locks
+      (let ((copy (copy-pg-class table)))
+        (setf (pg-class-columns copy) (catalog-mutation-copy-columns columns))
+        (loop for (local . attnum) in pending
+              for column = (aref (pg-class-columns copy) (1- local))
+              for inherited = (and parent (aref (pg-class-columns parent) (1- attnum)))
+              do (catalog-set-column-not-null
+                  copy column t (and inherited (getf (pg-column-not-null-constraint inherited) :name)) nil nil))
+        (catalog-transaction-stage transaction :table (pg-class-name table) copy)))))
+
+(defun partition-constraint-index (transaction table ast)
+  "Reserve the root identity before building any physical indexes."
+  (let* ((primary (eq (getf ast :action) :add-primary-key))
+         (attnums (resolve-attnums table (getf ast :columns)))
+         (name (getf ast :constraint-name))
+         (database (catalog-transaction-database transaction))
+         (target (pg-class-name table)))
+    (check-distinct-constraint-columns table attnums primary)
+    (check-index-definition table attnums)
+    (when (and primary (some #'pg-index-primary-p (table-indexes table)))
+      (ereport "42P16" "multiple primary keys for table ~s are not allowed" target))
+    (flet ((used (database candidate)
+             (declare (ignore database))
+             (or (staged-relation-name-in-use-p transaction candidate)
+                 (table-constraint-name-used-p table candidate nil))))
+      (cond ((null name)
+             (setf name (if primary
+                            (generate-index-name database target "pkey" nil #'used)
+                            (generate-unique-index-name database target table attnums nil #'used))))
+            ((staged-relation-name-in-use-p transaction name)
+             (ereport "42P07" "relation ~s already exists" name))
+            ((table-constraint-name-used-p table name nil)
+             (ereport "42710" "constraint ~s for table ~s already exists" name target))))
+    (let ((index (make-index-object (allocate-oid) name table attnums
+                                    :unique t :primary primary :constraint t
+                                    :nulls-not-distinct (getf ast :nulls-not-distinct))))
+      (when (pg-class-partitioning table) (prepare-partition-index table index))
+      index)))
+
+(defun stage-partition-constraint (transaction table ast)
+  "ALTER TABLE ADD PRIMARY KEY or UNIQUE on a parent or a single leaf."
+  (when (getf ast :using-index)
+    (ereport "0A000" "USING INDEX is not supported on a partition hierarchy"))
+  (let* ((members (lock-table-families (list table)))
+         (root (first members))
+         (children (rest members))
+         (index
+           (with-write-catalog-locks
+             (dolist (member members)
+               (check-table-not-in-use member "ALTER TABLE"))
+             (admit-staged-catalog-change transaction)
+             (admit-partition-ddl transaction)
+             (partition-constraint-index transaction root ast))))
+    (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
+      (when (pg-index-primary-p index)
+        (let ((attnums (pg-index-columns index)))
+          (setf root (stage-primary-not-null transaction root attnums)
+                children (mapcar (lambda (child) (stage-primary-not-null transaction child attnums root)) children))))
+      (if (pg-class-partitioning root)
+          (stage-partition-index transaction root children index)
+          (stage-physical-index transaction root index t)))))
+
+(defun alter-partition-constraint (transaction stream table ast captured)
+  "Only the owner of the parent constraint may drop an inherited index."
+  (let* ((name (getf ast :constraint-name))
+         (index (with-write-lock
+                  (let ((index (if captured (refresh-index-ddl-target name captured) (lookup-index name))))
+                    (when (and index (pg-index-constraint-p index)
+                               (eql (pg-class-oid table) (pg-index-table-oid index)))
+                      index)))))
+    (cond (index
+           (cond ((eq :rename-constraint (getf ast :action))
+                  (stage-partition-index-rename transaction table index (getf ast :new-name)))
+                 (t (stage-index-drops transaction (list index) nil index))))
+          ((with-write-lock (table-constraint-name-used-p table name nil))
+           (ereport "0A000" "cannot change an inherited CHECK or NOT NULL constraint"))
+          ((getf ast :constraint-if-exists)
+           (send-notice stream (format nil "constraint ~s does not exist, skipping" name)))
+          (t (ereport "42704" "constraint ~s of relation ~s does not exist" name (pg-class-name table))))))
+
+(defun exec-partition-alter (stream ast &optional captured index)
+  (let* ((transaction (begin-catalog-ddl))
+         (reference (getf ast :table))
+         (parent (or captured (with-write-lock (lookup-sql-user-relation reference t)))))
+    (cond ((and parent (eq (getf ast :action) :rename-table))
+           (stage-table-rename transaction parent (getf ast :new-name)))
+          ((and parent (member (getf ast :action) '(:add-primary-key :add-unique)))
+           (stage-partition-constraint transaction parent ast))
+          ((and parent (member (getf ast :action) '(:drop-constraint :rename-constraint)))
+           (alter-partition-constraint transaction stream parent ast index))
+          (parent
+           (unless (pg-class-partitioning parent)
+             (ereport "42809" "relation ~s is not partitioned" (pg-class-name parent)))
+           (let ((child (with-write-lock (resolve-table-or-error (getf ast :partition) t))))
+             (change-partition-membership transaction parent child (getf ast :partition-bound))))
+          ((getf ast :if-exists)
+           (send-notice stream (format nil "relation ~s does not exist, skipping" reference)))
+          (t (missing-sql-relation reference))))
+  (send-command-complete stream "ALTER TABLE"))

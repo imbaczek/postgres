@@ -714,3 +714,35 @@ same session. A dormant Bind can retain its scans across an added leaf.
 * Grouped probes of a single unique B-tree hold its writer lease through
   insertion. Slot hints expire at a split. Route any remaining keys from
   the new root before using leaf hints again.
+
+## Partition DDL admission
+
+[ATTACH](backend/executor/exec_partition_ddl.lisp) can add an interval
+while readers use the old set. Take the parent's row type OID as a
+metadata gate and the candidate heap's exclusive gate together. The
+allocator gives storage, relation and row type OIDs distinct identities.
+The parent OID stays open for existing scans. Blocking DETACH also takes
+the parent OID exclusively. Neither parent identity is a storage target.
+
+1. Recheck the OIDs and candidate storage after admission. Check bounds
+   against the current parent. Hold the candidate through commit, including
+   the scans that check rows and build missing indexes. Use a fresh
+   snapshot so validation sees writes that committed during the wait.
+2. [Expand a set of tables](backend/executor/exec_simple.lisp) under the
+   write lock for TRUNCATE, DROP or a hierarchy index build. Capture
+   membership and physical file identities there, then leave the lock
+   before requesting the whole group. Include a surviving parent when
+   removing or renaming its child. If the set changes during the wait,
+   restore the transaction's earlier grants before trying again.
+3. An ordinary DROP or ALTER can queue for a standalone table that has
+   since become a leaf. Before any mutation, unwind the ordinary gates
+   and enter transactional DDL with the original identities. A reused
+   name cannot redirect the operation. VACUUM and ANALYZE likewise
+   recheck the descriptor after admission. A rewrite needs the current
+   set of indexes as well as the heap.
+4. A retained portal can still name a leaf detached in its own session.
+   Keep the source mapping captured at Bind. Reserve possible destinations
+   through the original parent at Execute, even when pruning the current
+   ranges would now find no source. A same-session rename preserves the
+   OID. DROP and TRUNCATE must check for active use before removing or
+   replacing storage.

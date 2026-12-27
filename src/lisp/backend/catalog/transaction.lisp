@@ -360,7 +360,8 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
       (setf (pg-class-row-array-name object) (pg-class-row-array-name previous))
       (when (eq prior-change :row-array)
         (refresh-promoted-row-array-edit entry previous object)))
-    (catalog-transaction-displace-relation transaction previous object)
+    (unless (eq metadata-change :rename)
+      (catalog-transaction-displace-relation transaction previous object))
     (cond ((or object (catalog-transaction-entry-base entry))
            (setf (catalog-transaction-entry-object entry) object
                  (catalog-transaction-entry-metadata-change entry) change
@@ -382,6 +383,33 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                                                     relation-name transaction)))
     (when displaced
       (catalog-transaction-stage transaction :table (pg-class-name displaced) displaced :metadata-change :row-array))))
+
+(defun staged-relation-name-in-use-p (transaction name)
+  (or (catalog-transaction-lookup transaction :table name)
+      (catalog-transaction-lookup transaction :index name)
+      (gethash name (database-sequences (catalog-transaction-database transaction)))))
+
+(defun catalog-transaction-rename (transaction kind old new object)
+  "Move a definition without dropping its dependent indexes or private
+forks. Both namespace entries retain their original publication checks."
+  (let* ((entry (gethash (cons kind old) (catalog-transaction-names transaction)))
+         (bindings (when entry (catalog-transaction-entry-index-routine-bindings entry)))
+         (source (catalog-transaction-lookup transaction kind old)))
+    (unless (and source object
+                 (ecase kind
+                   (:table (and (eql (pg-class-oid source) (pg-class-oid object))
+                                (equal new (pg-class-name object))))
+                   (:index (and (eql (pg-index-oid source) (pg-index-oid object))
+                                (equal new (pg-index-name object))))))
+      (ereport "40001" "relation ~s changed during rename" old))
+    (when (staged-relation-name-in-use-p transaction new)
+      (ereport "42P07" "relation ~s already exists" new))
+    (catalog-transaction-stage transaction kind old nil :metadata-change :rename)
+    (when (eq kind :table)
+      (stage-catalog-row-array-displacement transaction new)
+      (setf (pg-class-row-array-name object)
+            (catalog-row-array-name (catalog-transaction-database transaction) new nil transaction)))
+    (catalog-transaction-stage transaction kind new object :index-routine-bindings bindings)))
 
 (defun catalog-explicit-publication-table-p (database table)
   "Whether an explicit publication retains this table identity."
@@ -840,6 +868,12 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                     append (let ((old (identity-oid (catalog-transaction-entry-base entry)))
                                  (new (identity-oid (catalog-transaction-entry-object entry))))
                              (when (and old (not (eql old new))) (list old))))))
+      ;; A rename removes the old name while keeping the OID visible.
+      (when oids
+        (loop for entry being the hash-values of (catalog-transaction-names transaction)
+              for object = (catalog-transaction-entry-object entry)
+              when (or (pg-class-p object) (pg-index-p object))
+                do (setf oids (delete (identity-oid object) oids))))
       (flet ((displaced-p (oid) (member oid oids :test #'eql)))
         (when (and oids
                    (or (loop for routine being the hash-values of (database-routines image)

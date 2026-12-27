@@ -2146,7 +2146,7 @@ The second value is true when a FROM scan receives fixed row vectors."
         (ereport "40001" "index ~s changed during routine cascade planning" name))
       (when (pg-index-constraint-p index)
         (ereport "2BP01" "cannot drop index ~s because a table constraint requires it" name))
-      (check-truncate-table-not-in-use table)
+      (check-table-not-in-use table "DROP INDEX")
       (catalog-transaction-stage transaction :index name nil))))
 
 (defun plan-stored-regclass-cascade (transaction roots &key routine-roots view-roots sequence-names)

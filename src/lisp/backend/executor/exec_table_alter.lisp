@@ -243,7 +243,9 @@
          (table nil))
     (with-write-lock
       (setf db (current-database)
-            table (lookup-sql-user-relation name)))
+            table (lookup-sql-user-relation name t))
+      (when (and (partition-table-p table) (partition-constraint-ddl-p ast))
+        (invoke-restart 'stage-partition-ddl table)))
     (require-ordinary-table table "ALTER TABLE")
     (unless table
       (if (getf ast :if-exists)

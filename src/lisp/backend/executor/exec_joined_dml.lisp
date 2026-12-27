@@ -85,12 +85,12 @@
                     (nreverse rows) :initial-value '(:bool t)))))
   prepared)
 
-(defun dml-row-origins (tuple source-origins environment)
+(defun dml-row-origins (tuple source-origins environment &optional slots)
   "Combine target and source metadata in the same slots as ENVIRONMENT."
   (unless (or (htup-origins tuple) source-origins)
     (return-from dml-row-origins nil))
-  (let* ((target-origins (htup-origins tuple))
-         (target-width (length (htup-values tuple)))
+  (let* ((target-origins (partition-parent-row slots (htup-origins tuple) nil))
+         (target-width (length (or slots (htup-values tuple))))
          (result (make-array (length environment) :initial-element nil)))
     (when target-origins
       (replace result target-origins :end1 (min target-width (length target-origins))))
@@ -633,10 +633,17 @@ all physical targets. Only the target heap changes between scans."
              (loop for target in (partition-routing-sources *partition-routing*)
                    for leaf = (partition-target-table target)
                    for node = (pg-class-relfilenode leaf)
+                   for slots = (partition-target-slots target)
                    sum (let ((*partition-target-toast* (partition-target-toast target))
                              (*smgr-visibility-probe* (make-smgr-visibility-probe node)))
                          (check-for-interrupts)
-                         (funcall function prepared leaf node xid target)))
+                         (funcall function
+                                  (if slots
+                                      (list* :partition-slots slots
+                                             :sets (partition-leaf-assignments slots (getf prepared :sets))
+                                             prepared)
+                                      prepared)
+                                  leaf node xid target)))
              (funcall function prepared table rel xid nil))
       (when store (close-query-replay-store store)))))
 
@@ -647,13 +654,14 @@ all physical targets. Only the target heap changes between scans."
   ;; a failed concurrent recheck leaves later source matches eligible.
   (let* ((plan (getf prepared :dml-source-plan))
          (store (getf prepared :dml-source-replay))
+         (slots (getf prepared :partition-slots))
          (target (first (select-scope-relations (getf prepared :scope))))
-         (target-presence (table-row-presence (select-relation-identity target) table))
+         (target-presence (table-row-presence (select-relation-identity target) table *partition-routing*))
          (where (or (getf prepared :dml-row-where) (getf prepared :where)))
          ;; A sole built-in integer equality needs no source row, datum origins
          ;; or TOAST. Reject nonmatches before deforming unrelated attributes.
          (columns (pg-class-columns table))
-         (equality (when (and (null store)
+         (equality (when (and (null slots) (null store)
                               (some (lambda (column)
                                       (heap-varlena-type-p (pg-column-type column)))
                                     columns))
@@ -665,8 +673,9 @@ all physical targets. Only the target heap changes between scans."
                                     '(:int2 :int4 :int8)))
                    (1- attnum))))
          ;; Proven integer predicates can run before TOAST materialization.
-         (qualification (when (or integer-qualification-p
-                                  (and (null plan) (null (pg-class-toast table))))
+         (qualification (when (and (null slots)
+                                   (or integer-qualification-p
+                                       (and (null plan) (null (pg-class-toast table)))))
                           (prepared-row-qualification where integer-qualification-p)))
          (accept (when qualification
                    (lambda (values)
@@ -680,18 +689,17 @@ all physical targets. Only the target heap changes between scans."
     (flet ((visit (tuple qualified-p)
              (materialize-select-tuple table tuple *current-snapshot*
                                        :demand toast-demand :retain-external-p (not (null toast-demand)))
-             (let ((modified-p nil))
+             (let ((modified-p nil)
+                   (row (partition-parent-row slots (htup-values tuple))))
                (flet ((offer (source)
-                        (let* ((environment (if store
-                                                (concatenate 'vector (htup-values tuple) source)
-                                                (htup-values tuple)))
+                        (let* ((environment (if store (concatenate 'vector row source) row))
                                (*query-row-presence*
                                  (if store
                                      (combine-query-row-presence target-presence *query-row-presence*)
                                      target-presence))
                                (*query-row-origins*
                                  (and *datum-origin-capture*
-                                      (dml-row-origins tuple *query-row-origins* environment))))
+                                      (dml-row-origins tuple *query-row-origins* environment slots))))
                           (when (or qualified-p (null where)
                                     (call-with-dml-expression-evaluation
                                      (lambda () (true-p (eval-expr where environment)))))
@@ -703,7 +711,7 @@ all physical targets. Only the target heap changes between scans."
                          (close-sql-iterator reader)))
                      (offer #()))))))
       (multiple-value-bind (candidate handled)
-          (unless (or plan decode-through) (probe-dml-target table where))
+          (unless (or slots plan decode-through) (probe-dml-target table where))
         (if handled
             (when candidate (visit candidate nil))
             ;; Bind a page predicate only for a heap scan. The prefix

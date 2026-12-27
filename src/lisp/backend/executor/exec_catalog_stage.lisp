@@ -48,8 +48,9 @@
                 (find (getf ast :constraint-name) (pg-class-foreign-keys table)
                       :key #'pg-foreign-key-name :test #'string=))))))
 
-(defun stageable-catalog-ddl-p (ast)
-  (or (and (eq :drop-sequence (getf ast :type)) (getf ast :cascade))
+(defun stageable-catalog-ddl-p (ast &optional (partition-p (partition-catalog-ddl-p ast)))
+  (or partition-p
+      (and (eq :drop-sequence (getf ast :type)) (getf ast :cascade))
       (staged-table-alteration-p ast)
       (foreign-key-add-ddl-p ast)
       (foreign-key-validation-ddl-p ast)
@@ -57,12 +58,43 @@
                                       :create-function :alter-function :drop-function :comment-function :language-acl))
            (not (getf ast :concurrently)))))
 
-(defun staged-catalog-ddl-p (ast)
-  (and (stageable-catalog-ddl-p ast)
-       (or (getf ast :partition-key) (getf ast :partition-of)
-           (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function :comment-function :language-acl))
-           (and (member (getf ast :type) '(:drop-table :drop-index :drop-sequence)) (getf ast :cascade))
-           (staged-table-alteration-p ast nil) (foreign-key-create-ddl-p ast) (foreign-key-add-ddl-p ast) (foreign-key-validation-ddl-p ast) (backend-explicit *backend*) (backend-implicit-query-block *backend*))))
+(defun partition-constraint-ddl-p (ast)
+  (member (getf ast :action) '(:add-primary-key :add-unique :drop-constraint :rename-constraint)))
+
+(defun partition-catalog-ddl-p (ast)
+  "Use the transactional catalog for partition DDL even in autocommit.
+The executor rechecks the affected objects under their relation gates."
+  (flet ((partition-p (name)
+           (let ((table (lookup-sql-relation name)))
+             (and (pg-class-p table) (partition-table-p table)))))
+    (and (not (getf ast :concurrently))
+         (case (getf ast :type)
+           (:alter-table
+            (or (member (getf ast :action) '(:rename-table :attach-partition :detach-partition))
+                (and (partition-constraint-ddl-p ast)
+                     (with-write-lock (partition-p (getf ast :table))))))
+           (:alter-index (with-write-lock (partition-index-p (lookup-index (getf ast :name)))))
+           (:create-table (or (getf ast :partition-key) (getf ast :partition-of)))
+           (:create-index (with-write-lock (partition-p (getf ast :table))))
+           (:drop-table (with-write-lock (some #'partition-p (getf ast :names))))
+           (:drop-index
+            (with-write-lock
+              (some (lambda (name) (partition-index-p (lookup-index name))) (getf ast :names))))))))
+
+(defun catalog-ddl-mode (ast)
+  "Classify once for both statement admission and execution."
+  (cond ((partition-catalog-ddl-p ast) :partition)
+        ((and (stageable-catalog-ddl-p ast nil)
+              (or (member (getf ast :type) '(:create-view :drop-view :create-function :alter-function :drop-function
+                                             :comment-function :language-acl))
+                  (and (member (getf ast :type) '(:drop-table :drop-index :drop-sequence)) (getf ast :cascade))
+                  (staged-table-alteration-p ast nil)
+                  (foreign-key-create-ddl-p ast)
+                  (foreign-key-add-ddl-p ast)
+                  (foreign-key-validation-ddl-p ast)
+                  (backend-explicit *backend*)
+                  (backend-implicit-query-block *backend*)))
+         :staged)))
 
 (defun append-staged-transaction-ddl (transaction ast)
   "Append a cooked operation beside the surrounding row changes."
@@ -279,11 +311,6 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                   (catalog-transaction-stage transaction :language-acl (car edit) (cdr edit)))))))))
     (send-command-complete stream (if revoke-p "REVOKE" "GRANT"))))
 
-(defun staged-relation-name-in-use-p (transaction name)
-  (or (catalog-transaction-lookup transaction :table name)
-      (catalog-transaction-lookup transaction :index name)
-      (gethash name (database-sequences (catalog-transaction-database transaction)))))
-
 (defun stage-new-table-constraint-indexes (transaction table columns constraints)
   "Create private empty B-trees for a newly staged table's key constraints."
   (let* ((database (catalog-transaction-database transaction))
@@ -340,7 +367,7 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
   (let ((demand (cons child (pg-foreign-key-columns constraint)))
         (probe (prepare-child-foreign-key-probe constraint parent index))
         (cid (1+ (backend-command-id *backend*))))
-    (with-fresh-foreign-key-snapshot (snapshot cid)
+    (with-fresh-command-snapshot (snapshot cid)
       (heapam-scan
        (pg-class-relfilenode child) (pg-class-columns child) snapshot
        (lambda (tuple)

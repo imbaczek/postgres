@@ -424,19 +424,22 @@ and run before the destination coercion."
 alias hidden by another name, leaving existing joined sources intact."
   (flet ((present (index values table)
            (let ((id (svref identities index)))
-             (if (and values id) (table-row-presence id table) #()))))
+             (if (and values id) (table-row-presence id table *partition-routing*) #()))))
     (concatenate 'simple-vector (or *query-row-presence* #())
                  (present 0 t (if new-values new-table old-table))
                  (present 1 old-values old-table)
                  (present 2 new-values new-table))))
 
 (defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #())
-                                                   action row-identities old-table new-table)
+                                                   action row-identities old-table new-table partition-slots)
   ;; Evaluate against the mutation's row now, while its original snapshot is active.
   ;; Portals buffer until command completion. A procedural receiver keeps rows
   ;; already emitted if the statement later fails and its caller catches the error.
   (when targets
-    (let* ((width (length values))
+    (let* ((old-values (partition-parent-row partition-slots old-values))
+           (new-values (partition-parent-row partition-slots new-values))
+           (values (if partition-slots (or new-values old-values) values))
+           (width (length values))
            (nulls (make-array width :initial-element +null+))
            (environment (concatenate 'vector values (or old-values nulls) (or new-values nulls) source-values
                                      (when action (list action))))
@@ -1143,7 +1146,11 @@ or an omitted column's default, even for an ordinary target."
         (dolist (index indexes)
           (unless (eq index (find-index-by-oid (pg-index-oid index)))
             (ereport "40001" "referenced index changed during write admission")))
-        (ensure-current-table table)
+        ;; A direct write may have waited for ATTACH to install a new
+        ;; constraint or for DETACH to remove one. Keep the granted scan
+        ;; set for a parent, and refresh a direct target before projecting.
+        (let ((current (admitted-partition-table table)))
+          (unless routing (setf table current)))
         (validate-partition-targets targets)
         (unless (toast-storage-current-p table target-toast target-toast-nodes)
           (ereport "0A000" "TOAST storage changed during query planning"))
@@ -1165,9 +1172,7 @@ or an omitted column's default, even for an ordinary target."
   ;; Target scans and unique probes repeatedly check the same XIDs.
   ;; Keep the cache on the stack even for a single-row statement.
   (let* ((*dml-partition-check* nil)
-         (*active-partition-writes*
-           (if *partition-routing* (cons (pg-class-oid table) *active-partition-writes*)
-               *active-partition-writes*))
+         (*active-dml-target-oids* (cons (pg-class-oid table) *active-dml-target-oids*))
          (cache (when (and (null *clog-terminal-status-cache*)
                            (member (getf prepared :dml-type) '(:update :delete :merge)))
                   (make-clog-terminal-status-cache)))
@@ -1313,7 +1318,7 @@ destination to its own ready indexes. Publication checks readiness again."
                   (return-from inline-heap-insert-target-p nil))
                 (dolist (target (partition-routing-targets *partition-routing*))
                   (let ((heap (partition-target-table target)))
-                    (when (or (pg-class-checks heap) (pg-class-foreign-keys heap))
+                    (when (or (partition-leaf-slots heap) (pg-class-checks heap) (pg-class-foreign-keys heap))
                       (return-from inline-heap-insert-target-p nil))
                     (setf (gethash target by-target) (ready heap))))
                 (values t nil by-target))
@@ -1810,7 +1815,8 @@ value vectors for replay and tuples in a separate list."
                 (multiple-value-bind (values compressed origins)
                     (call-with-dml-expression-evaluation
                      (lambda () (project-insert-row prepared columns expressions environment collect-conflict-origins)))
-                  (multiple-value-bind (destination target) (checked-insert-target table values)
+                  (multiple-value-bind (destination target values compressed)
+                      (checked-insert-target table values compressed)
                     (multiple-value-bind (action actual old parent-changes block off old-own-p)
                         (if (getf prepared :conflict)
                             (insert-tuple-on-conflict destination values (getf prepared :conflict) target cid
@@ -1832,6 +1838,7 @@ value vectors for replay and tuples in a separate list."
                         (incf count)
                         (emit-dml-returning stream returning actual :old-values old :new-values actual
                                                                     :row-identities (getf prepared :returning-identities)
+                                                                    :partition-slots (and target (partition-target-slots target))
                                                                     :old-table destination :new-table destination)))))))
            ;; Stream the independent SELECT projection under the original snapshot,
            ;; including when source and target are the same relation.
@@ -2121,15 +2128,16 @@ number of rows it changed, including moves."
          (finish-dml-command stream returning
                              (format nil "~a ~a" (getf prepared :dml-type) count) count))))))
 
-(defun move-claimed-dml-tuple (table tuple xid cid new)
+(defun move-claimed-dml-tuple (table tuple xid cid new slots)
   "The source deletion already carries the move marker. Retire its TOAST
 values and insert fully materialized data into the destination. Never
 reuse a source TOAST pointer or exclude its TID from a destination index."
   (delete-tuple-toast-values table tuple xid cid)
   (materialize-select-tuple table tuple *current-snapshot*)
-  (multiple-value-bind (destination target)
-      (checked-insert-target (partition-routing-parent *partition-routing*) new)
-    (multiple-value-bind (block off) (insert-dml-row destination new nil cid)
+  (multiple-value-bind (destination target physical)
+      (checked-insert-target (partition-routing-parent *partition-routing*)
+                             (partition-parent-row slots new))
+    (multiple-value-bind (block off) (insert-dml-row destination physical nil cid)
       (incf (partition-target-inserted target))
       (values block off destination))))
 
@@ -2141,9 +2149,10 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
      stream prepared
      (lambda (prepared table rel xid target)
        (let* ((columns (pg-class-columns table))
+              (slots (getf prepared :partition-slots))
               (count 0)
               (references (referencing-foreign-keys table))
-              (toast-demand (unless (or references crosscheck)
+              (toast-demand (unless (or slots references crosscheck)
                               (simple-delete-toast-demand prepared table where)))
               (prepared-changes nil)
               (key-changes nil))
@@ -2177,7 +2186,7 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
                                 (lambda ()
                                   (or (null where)
                                       (true-p (eval-expr
-                                               where (concatenate 'vector (htup-values evaluation) source))))))))
+                                               where (concatenate 'vector (partition-parent-row slots (htup-values evaluation)) source))))))))
                            (when (logical-capture-xid-needed-p xid)
                              (lambda () (logical-capture-publications (list table) :delete)))
                            t candidate
@@ -2200,7 +2209,8 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
                                                      :publication-selection publications))
                           (emit-dml-returning stream (getf prepared :returning) (htup-values tuple)
                                               :old-values (htup-values tuple) :new-values nil :source-values source
-                                              :row-identities (getf prepared :returning-identities) :old-table table)
+                                              :row-identities (getf prepared :returning-identities) :old-table table
+                                              :partition-slots slots)
                           (incf count))
                         deleted))))
            (if (and cascade-p (null crosscheck) (null references) (null (pg-class-toast table))
@@ -2208,7 +2218,7 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
                (multiple-value-bind (batchable-p last-slot)
-                   (and (null crosscheck) (null references)
+                   (and (null slots) (null crosscheck) (null references)
                         (or (null (pg-class-toast table))
                             (and (not cascade-p) toast-demand))
                         (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
@@ -2274,12 +2284,12 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
             (pushnew slot slots))))
       (when (< (length slots) width) (cons table slots)))))
 
-(defun dml-target-row-origins (tuple environment)
+(defun dml-target-row-origins (tuple environment &optional slots)
   "Replace target origins while retaining the matched source row's origins."
-  (let* ((target-width (length (htup-values tuple)))
+  (let* ((target-width (length (or slots (htup-values tuple))))
          (source-origins (and *query-row-origins*
                               (subseq *query-row-origins* target-width))))
-    (dml-row-origins tuple source-origins environment)))
+    (dml-row-origins tuple source-origins environment slots)))
 
 (defun dml-reuse-matching-external-descriptors (table tuple new descriptors reuse snapshot)
   "Reuse only descriptors identical to the attribute of the claimed old tuple."
@@ -2518,7 +2528,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
          (moved 0)
          (where (or (getf prepared :dml-row-where) (getf prepared :where)))
          (eligible
-           (and (not row-effects-p)
+           (and (not row-effects-p) (not (getf prepared :partition-slots))
                 (not (logical-capture-xid-needed-p xid))
                 (not (pg-class-checks table))
                 (not (eq mode :scalar))
@@ -2569,12 +2579,13 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
          (*query-row-origins* nil)
          (prepared (dml-execution-preparation ast))
          (cid (backend-command-id *backend*))
-         (where (or (getf prepared :dml-row-where) (getf prepared :where)))
-         (sets (getf prepared :sets)))
+         (where (or (getf prepared :dml-row-where) (getf prepared :where))))
     (call-with-changing-targets
      stream prepared
      (lambda (prepared table rel xid target)
        (let* ((columns (pg-class-columns table))
+              (slots (getf prepared :partition-slots))
+              (sets (getf prepared :sets))
               (count 0)
               (references (referencing-foreign-keys table))
               (child-probes (prepare-child-foreign-key-probes table))
@@ -2590,7 +2601,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                   (multiple-value-bind (new compressed descriptors moving-p)
                       (call-with-dml-expression-evaluation
                        (lambda ()
-                         (let ((*query-row-origins* (dml-target-row-origins candidate environment)))
+                         (let ((*query-row-origins* (dml-target-row-origins candidate environment slots)))
                            (subquery-update-values table sets (htup-values candidate) environment))))
                     (unless modified-p
                       (setf prepared-changes nil)
@@ -2604,8 +2615,9 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                               (lambda ()
                                 ;; EPQ replaces only the target version; the matched source values
                                 ;; remain those captured by the original candidate.
-                                (let* ((environment (concatenate 'vector (htup-values tuple) source))
-                                       (*query-row-origins* (dml-target-row-origins tuple environment)))
+                                (let* ((row (partition-parent-row slots (htup-values tuple)))
+                                       (environment (concatenate 'vector row source))
+                                       (*query-row-origins* (dml-target-row-origins tuple environment slots)))
                                   (when (or (null where) (true-p (eval-expr where environment)))
                                     (multiple-value-setq (new compressed descriptors moving-p)
                                       (subquery-update-values table sets (htup-values tuple) environment))
@@ -2623,7 +2635,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                           (setf key-changes (nreconc prepared-changes key-changes))
                           (multiple-value-bind (block off moved-to)
                               (if moving-p
-                                  (move-claimed-dml-tuple table tuple xid cid new)
+                                  (move-claimed-dml-tuple table tuple xid cid new slots)
                                   (replace-claimed-dml-tuple table tuple old-block old-offnum xid new sets
                                                              compressed descriptors *current-snapshot*
                                                              :toast-demand toast-demand :command-id cid))
@@ -2636,7 +2648,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                             (emit-dml-returning stream (getf prepared :returning) new
                                                 :old-values (htup-values tuple) :new-values new :source-values source
                                                 :row-identities (getf prepared :returning-identities) :old-table table
-                                                :new-table (or moved-to table)))
+                                                :new-table (or moved-to table) :partition-slots slots))
                           (when target
                             (if moving-p
                                 (incf (partition-target-deleted target))

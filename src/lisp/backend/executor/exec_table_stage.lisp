@@ -386,6 +386,15 @@ Classify the result as reloptions only when every effective edit permits reuse."
   (catalog-transaction-stage transaction :index (pg-index-name index) index
                              :index-routine-bindings routine-bindings))
 
+(defun stage-physical-index (transaction table index &optional populated-p routine-bindings)
+  "Own the new fork before the build. Only an empty new table can skip the scan."
+  (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
+  (if populated-p
+      (build-index-entries index table :unique (pg-index-unique-p index) :name (pg-index-name index))
+      (setf (pg-index-valid-p index) t))
+  (with-write-catalog-locks
+    (stage-built-index transaction index routine-bindings)))
+
 (defun prepare-column-type-rewrite (transaction source ast)
   "Reserve a descriptor and index definitions for the supported conversion matrix."
   (let* ((name (getf ast :column))
@@ -512,7 +521,7 @@ Complete constraints and TOAST writes before evaluating the next row."
              (ensure-current-table source)
              (reject-logical-transaction-ddl-private-table (pg-class-name source))
              (check-no-pending-foreign-key-events source)
-             (check-truncate-table-not-in-use source)
+             (check-table-not-in-use source "ALTER TABLE")
              (stage-dependent-view-drops
               transaction (list source) nil
               (pg-column-attnum (resolve-column-or-error source (getf ast :column))))
@@ -596,7 +605,7 @@ Complete constraints and TOAST writes before evaluating the next row."
        (multiple-value-bind (descriptor validate skipped metadata-change)
            (with-write-catalog-locks
              (ensure-current-table table)
-             (check-truncate-table-not-in-use table)
+             (check-table-not-in-use table "ALTER TABLE")
              (prepare-staged-table-actions transaction table actions))
          (unless (eq descriptor table)
            (when validate
@@ -624,57 +633,89 @@ Complete constraints and TOAST writes before evaluating the next row."
       (t (ereport "42P01" "relation ~s does not exist" reference))))
   (send-command-complete stream "ALTER TABLE"))
 
-(defun exec-stage-drop-table (stream ast)
-  "Stage all drops after retaining the heap and dependent storage gates."
-  (let* ((transaction (begin-catalog-ddl))
-         (database (catalog-transaction-database transaction))
-         (targets (with-write-lock
-                    (loop for reference in (remove-duplicates (getf ast :names) :test #'equal :from-end t)
-                          for table = (require-ordinary-table (lookup-sql-user-relation reference) "DROP TABLE")
-                          collect (cons reference table)))))
-    (dolist (target targets)
-      (unless (or (cdr target) (getf ast :if-exists))
-        (ereport "42P01" "table ~s does not exist" (car target))))
-    (let* ((tables (remove-duplicates (remove nil (mapcar #'cdr targets)) :test #'eq :from-end t))
-           (cascade-p (getf ast :cascade))
-           (cascade (when (and tables cascade-p)
-                      (with-write-lock
-                        (multiple-value-list
-                         (plan-stored-regclass-cascade
-                          transaction
-                          (append tables (loop for table in tables append (table-indexes table)))))))))
-      (acquire-transaction-relation-locks
-       (with-write-lock
-         (append (loop for table in tables
-                       append (append (catalog-relation-storage-nodes table)
-                                      (mapcar #'pg-index-relfilenode (table-indexes table))))
-                 (cascade-index-relation-locks (fourth cascade))
-                 (loop for dependency in (third cascade)
-                       collect (pg-class-relfilenode (first dependency))))))
-      (with-write-catalog-locks
-        (dolist (table tables)
-          (ensure-current-table table)
-          (reject-logical-transaction-ddl-private-table (pg-class-name table))
-          (check-truncate-table-not-in-use table)
+(defun stage-removed-partitions (transaction tables)
+  "Remove dropped leaf bounds from each surviving parent once.
+Dropping the parent itself already owns the complete descendant set."
+  (let ((dropped (make-hash-table))
+        (parents (make-hash-table)))
+    (dolist (table tables)
+      (setf (gethash (pg-class-oid table) dropped) t))
+    (dolist (table tables)
+      (let* ((bound (pg-class-partition-bound table))
+             (oid (when bound (partition-bound-parent-oid bound))))
+        (when (and oid (not (gethash oid dropped)) (not (gethash oid parents)))
+          (setf (gethash oid parents) (partition-parent-table table)))))
+    (loop for parent being the hash-values of parents
+          for ranges = (partition-descriptor-ranges (pg-class-partitioning parent))
+          do (check-dml-target-idle parent)
+             (stage-partition-ranges transaction parent
+                                     (remove-if (lambda (bound) (gethash (partition-bound-oid bound) dropped))
+                                                ranges)))))
 
+(defun object-drop-dependencies (transaction roots)
+  "Include every affected storage gate before starting a cascading drop."
+  (let ((plan (multiple-value-list (plan-stored-regclass-cascade transaction roots))))
+    (values (append (cascade-index-relation-locks (fourth plan))
+                    (loop for dependency in (third plan)
+                          for table = (first dependency)
+                          append (if (pg-class-partitioning table)
+                                     (partition-ddl-nodes table)
+                                     (list (pg-class-relfilenode table)))))
+            plan)))
+
+(defun stage-object-drop-dependencies (transaction objects cascade-p cascade)
+  "Check dependent views and stored expressions before removing any targets."
+  (if cascade-p
+      (apply #'stage-stored-regclass-cascade transaction cascade)
+      (check-stored-regclass-drop-dependencies (catalog-transaction-database transaction) objects))
+  (stage-dependent-view-drops transaction objects cascade-p))
+
+(defun stage-table-drops (transaction roots cascade-p)
+  "Drop each target and owned index in one catalog image. A leaf drop
+also edits its parent, even for an autocommit DROP of one table."
+  (multiple-value-bind (tables captured heaps trees cascade)
+      (lock-table-families roots :include-parents t
+                                 :dependencies (when cascade-p
+                                                 (lambda (tables)
+                                                   (object-drop-dependencies
+                                                    transaction
+                                                    (append tables (loop for table in tables append (table-indexes table)))))))
+    (declare (ignore heaps trees))
+    (let ((database (catalog-transaction-database transaction)))
+      (with-write-catalog-locks
+        (unless (table-family-current-p captured)
+          (ereport "40001" "relation set changed during DROP TABLE"))
+        (dolist (table tables)
+          (reject-logical-transaction-ddl-private-table (pg-class-name table))
+          (check-table-not-in-use table "DROP TABLE")
           (loop for (child . constraint) in (referencing-foreign-keys-locked table)
                 unless (find (pg-class-oid child) tables :key #'pg-class-oid)
                   do (ereport "2BP01" "foreign key ~s on table ~s depends on table ~s"
                               (pg-foreign-key-name constraint) (pg-class-name child) (pg-class-name table)))
           (when (catalog-explicit-publication-table-p database table)
             (ereport "0A000" "transactional DROP TABLE does not yet support explicit publication membership")))
-        (when tables
-          (admit-staged-catalog-change transaction)
-          (let ((roots (append tables (loop for table in tables append (table-indexes table)))))
-            (if cascade-p
-                (apply #'stage-stored-regclass-cascade transaction cascade)
-                (check-stored-regclass-drop-dependencies database roots))
-            (stage-dependent-view-drops transaction roots cascade-p)))
+        (admit-staged-catalog-change transaction)
+        (let ((hierarchy (some #'partition-table-p tables))
+              (objects (append tables (loop for table in tables append (table-indexes table)))))
+          (when hierarchy (admit-partition-ddl transaction))
+          (stage-object-drop-dependencies transaction objects cascade-p cascade)
+          (when hierarchy (stage-removed-partitions transaction tables)))
         (dolist (table tables)
           (catalog-transaction-stage transaction :table (pg-class-name table) nil)))
-      (when tables
-        (capture-staged-transaction-ddl (transaction)
-          (list :type :drop-table :names (mapcar #'pg-class-name tables)))))
+      (capture-staged-transaction-ddl (transaction)
+        (list :type :drop-table :names (mapcar #'pg-class-name tables))))))
+
+(defun exec-stage-drop-table (stream ast &optional captured)
+  (let* ((transaction (begin-catalog-ddl))
+         (targets (or captured
+                      (with-write-lock
+                        (loop for reference in (remove-duplicates (getf ast :names) :test #'equal :from-end t)
+                              collect (cons reference (lookup-sql-user-relation reference t))))))
+         (tables (remove nil (mapcar #'cdr targets))))
+    (dolist (target targets)
+      (unless (or (cdr target) (getf ast :if-exists))
+        (ereport "42P01" "table ~s does not exist" (car target))))
+    (when tables (stage-table-drops transaction tables (getf ast :cascade)))
     (dolist (target targets)
       (unless (cdr target)
         (send-notice stream (format nil "table ~s does not exist, skipping" (car target))))))
@@ -687,16 +728,24 @@ Complete constraints and TOAST writes before evaluating the next row."
     ast))
 
 (defun exec-stage-create-index (stream ast)
-  "Build an ordinary index in private storage with retained relation admission."
+  "Build the index in private storage with retained relation admission."
   (let* ((transaction (begin-catalog-ddl))
-         (table (with-write-lock (resolve-table-or-error (getf ast :table))))
+         (table (with-write-lock (resolve-table-or-error (getf ast :table) t)))
+         (family (when (pg-class-partitioning table) (lock-table-families (list table))))
          (name (getf ast :name))
          (unique (getf ast :unique))
          (index nil)
          (routine-bindings nil))
-    (acquire-transaction-relation-locks (list (pg-class-relfilenode table)))
+    (if family
+        (progn
+          (setf table (first family))
+          (when (expression-index-definition-p ast)
+            (ereport "0A000" "partitioned indexes require plain columns without a predicate")))
+        (acquire-transaction-relation-locks (list (pg-class-relfilenode table))))
     (with-write-catalog-locks
-      (ensure-current-table table)
+      (setf table (admitted-partition-table table))
+      (dolist (owner (or family (list table)))
+        (check-table-not-in-use owner "CREATE INDEX"))
       (reject-logical-transaction-ddl-private-table (pg-class-name table))
       (let* ((expression-p (expression-index-definition-p ast))
              (definition (when expression-p (make-analyzed-index-object nil name table ast)))
@@ -711,13 +760,12 @@ Complete constraints and TOAST writes before evaluating the next row."
                                                                :nulls-not-distinct (getf ast :nulls-not-distinct)))
                  (allocate-oid))
                 routine-bindings (index-build-routine-bindings index)))))
-    (cond (index
-           (let ((*current-snapshot* (refresh-statement-snapshot)))
-             (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
-             (build-index-entries index table :unique unique :name name))
-           (with-write-catalog-locks
-             (stage-built-index transaction index routine-bindings)
-             (accept-relation-catalog-changes))
+    (cond ((and index family)
+           (stage-partition-index transaction table (rest family) index))
+          (index
+           (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
+             (stage-physical-index transaction table index t routine-bindings))
+           (accept-relation-catalog-changes)
            (capture-staged-transaction-ddl (transaction)
              (catalog-index-replay-ast (catalog-standalone-index-definition-sql index table))))
           ((getf ast :if-not-exists)
@@ -725,53 +773,83 @@ Complete constraints and TOAST writes before evaluating the next row."
           (t (ereport "42P07" "relation ~s already exists" name)))
     (send-command-complete stream "CREATE INDEX")))
 
+(defun index-drop-objects (roots tables &optional constraint)
+  "Include indexes attached to the named parent indexes. A local index
+can become attached while DROP waits for the owning table."
+  (let* ((named (loop for index in roots collect (refresh-index-ddl-target (pg-index-name index) index)))
+         (parents (loop for index in named when (pg-index-partitioned-p index) collect (pg-index-oid index))))
+    (dolist (index named)
+      (let ((parent (pg-index-parent-index-oid index)))
+        (when (and parent (not (member parent parents)))
+          (when (and constraint (pg-index-constraint-p (find-index-by-oid parent)))
+            (ereport "42P16" "cannot drop inherited constraint ~s of relation ~s"
+                     (pg-index-name index) (pg-class-name (first tables))))
+          (ereport "2BP01" "cannot drop index ~s because a partitioned index requires it" (pg-index-name index)))))
+    (when parents
+      (dolist (table tables)
+        (dolist (index (table-indexes table))
+          (when (and (member (pg-index-parent-index-oid index) parents)
+                     (not (find (pg-index-oid index) roots :key #'pg-index-oid)))
+            (push index named)))))
+    named))
+
+(defun stage-index-drops (transaction roots cascade-p &optional constraint)
+  "Retain the owning tables and the index hierarchy through publication.
+CONSTRAINT is the constraint index requested by ALTER TABLE, if any."
+  (let ((owners (with-write-lock
+                  (remove-duplicates
+                   (loop for index in roots
+                         collect (or (find-table-by-oid (pg-index-table-oid index))
+                                     (ereport "42704" "index ~s no longer exists" (pg-index-name index))))
+                   :key #'pg-class-oid))))
+    (multiple-value-bind (tables captured heaps trees cascade)
+        (lock-table-families owners
+                             :dependencies
+                             (when cascade-p
+                               (lambda (tables)
+                                 (object-drop-dependencies transaction (index-drop-objects roots tables)))))
+      (declare (ignore heaps trees))
+      (with-write-catalog-locks
+        (unless (table-family-current-p captured)
+          (ereport "40001" "relation set changed during DROP INDEX"))
+        (let ((indexes (index-drop-objects roots tables constraint)))
+          (dolist (table tables)
+            (check-table-not-in-use table "DROP INDEX")
+            (reject-logical-transaction-ddl-private-table (pg-class-name table))
+            (loop for (child . foreign-key) in (referencing-foreign-keys-locked table)
+                  for oid = (pg-foreign-key-referenced-index-oid foreign-key)
+                  for index = (find oid indexes :key #'pg-index-oid)
+                  when index
+                    do (ereport "2BP01" "foreign key ~s on table ~s depends on index ~s"
+                                (pg-foreign-key-name foreign-key) (pg-class-name child) (pg-index-name index))))
+          (dolist (index indexes)
+            (when (and (pg-index-constraint-p index)
+                       (not (and constraint
+                                 (or (eql (pg-index-oid constraint) (pg-index-oid index))
+                                     (eql (pg-index-oid constraint) (pg-index-parent-index-oid index)))))
+                       (not (and cascade-p (pg-index-parent-index-oid index))))
+              (ereport "2BP01" "cannot drop index ~s because a table constraint requires it" (pg-index-name index))))
+          (admit-staged-catalog-change transaction)
+          (when (some #'partition-index-p indexes) (admit-partition-ddl transaction))
+          (stage-object-drop-dependencies transaction indexes cascade-p cascade)
+          (dolist (index indexes)
+            (catalog-transaction-stage transaction :index (pg-index-name index) nil))
+          (accept-relation-catalog-changes))))))
+
 (defun exec-stage-drop-index (stream ast)
   "Retain admission while staging a drop of index metadata and storage."
   (let* ((transaction (begin-catalog-ddl))
          (entries (with-write-lock
                     (loop for name in (remove-duplicates (getf ast :names) :test #'equal :from-end t)
                           collect (cons name (lookup-index name)))))
-         (indexes (remove nil (mapcar #'cdr entries)))
-         (cascade-p (getf ast :cascade))
-         (cascade (when (and indexes cascade-p)
-                    (with-write-lock
-                      (multiple-value-list (plan-stored-regclass-cascade transaction indexes))))))
+         (indexes (remove nil (mapcar #'cdr entries))))
     (dolist (entry entries)
       (unless (or (cdr entry) (getf ast :if-exists))
         (ereport "42704" "index ~s does not exist" (car entry))))
-    (acquire-transaction-relation-locks
-     (with-write-lock
-       (append (drop-index-relation-lock-set entries #'find-table-by-oid)
-               (cascade-index-relation-locks (fourth cascade))
-               (loop for dependency in (third cascade)
-                     collect (pg-class-relfilenode (first dependency))))))
-    (with-write-catalog-locks
-      (loop for (name . index) in entries
-            when index
-              do (refresh-index-ddl-target name index)
-                 (when (pg-index-constraint-p index)
-                   (ereport "2BP01" "cannot drop index ~s because a table constraint requires it" name))
-                 (let ((table (find-table-by-oid (pg-index-table-oid index))))
-                   (reject-logical-transaction-ddl-private-table (pg-class-name table))
-                   (check-truncate-table-not-in-use table)
-                   (loop for (child . constraint) in (referencing-foreign-keys-locked table)
-                         when (eql (pg-index-oid index) (pg-foreign-key-referenced-index-oid constraint))
-                           do (ereport "2BP01" "foreign key ~s on table ~s depends on index ~s"
-                                       (pg-foreign-key-name constraint) (pg-class-name child) name))))
-      (when indexes
-        (admit-staged-catalog-change transaction)
-        (if cascade-p
-            (apply #'stage-stored-regclass-cascade transaction cascade)
-            (check-stored-regclass-drop-dependencies (catalog-transaction-database transaction) indexes))
-        (stage-dependent-view-drops transaction indexes cascade-p))
-      (loop for (nil . index) in entries
-            when index do (catalog-transaction-stage transaction :index (pg-index-name index) nil))
-      (when (some #'cdr entries)
-        (accept-relation-catalog-changes)))
-    (when (some #'cdr entries)
+    (when indexes
+      (stage-index-drops transaction indexes (getf ast :cascade))
       (capture-staged-transaction-ddl (transaction)
-        (list :type :drop-index :names (loop for (nil . index) in entries
-                                             when index collect (pg-index-name index)))))
+        (list :type :drop-index :names (mapcar #'pg-index-name indexes))))
     (loop for (name . index) in entries
           unless index do (send-notice stream (format nil "index ~s does not exist, skipping" name))))
   (send-command-complete stream "DROP INDEX"))
