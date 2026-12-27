@@ -69,6 +69,37 @@ The name is only a lookup key. Never accept a newly created namesake."
                           (pg-class-partition-bound table) (pg-class-view-definition table))))
       (ereport "XX001" "invalid partitioned table ~s" (pg-class-name table)))))
 
+(defun validate-partition-maintenance-policy (parent policy)
+  "Reject a decoded or staged policy that cannot belong to this RANGE parent."
+  (let ((descriptor (pg-class-partitioning parent)))
+    (unless (and descriptor
+                 (eql (partition-maintenance-policy-parent-oid policy)
+                      (pg-class-oid parent))
+                 (eq (partition-maintenance-policy-key-type policy)
+                     (partition-descriptor-type descriptor))
+                 (typep (partition-maintenance-policy-origin policy) '(signed-byte 64))
+                 (or (eq (partition-descriptor-type descriptor) :int8)
+                     (<= -211813488000000000
+                         (partition-maintenance-policy-origin policy)
+                         9223371331199999999))
+                 (typep (partition-maintenance-policy-horizon policy) '(integer 0 128))
+                 (typep (partition-maintenance-policy-revision policy) '(integer 1 *))
+                 (typep (partition-maintenance-policy-stride policy) '(integer 1 *))
+                 (if (eq (partition-descriptor-type descriptor) :int8)
+                     (and (eq (partition-maintenance-policy-stride-kind policy) :fixed)
+                          (typep (partition-maintenance-policy-stride policy) '(signed-byte 64)))
+                     (if (eq (partition-maintenance-policy-stride-kind policy) :months)
+                         (typep (partition-maintenance-policy-stride policy) '(signed-byte 32))
+                         (eq (partition-maintenance-policy-stride-kind policy) :fixed)))
+                 (member (partition-maintenance-policy-enabled-p policy) '(nil t))
+                 (or (null (partition-maintenance-policy-retention-count policy))
+                     (typep (partition-maintenance-policy-retention-count policy)
+                            '(integer 0 *)))
+                 (member (partition-maintenance-policy-retention-action policy)
+                         '(nil :detach :drop)))
+      (ereport "XX001" "invalid partition maintenance policy for ~s"
+               (pg-class-name parent)))))
+
 (defun partition-column-map (parent child &optional (state "42804"))
   "Map each live parent column to a zero-based slot in the leaf, by name.
 NIL means the two physical layouts agree. A dropped position has no
@@ -243,6 +274,9 @@ Return the database and whether the validated image contains a parent."
     (loop for table being the hash-values of (database-tables database)
           for descriptor = (pg-class-partitioning table)
           do (when (pg-class-partition-bound table) (incf members))
+             (when (pg-class-partition-maintenance-policy table)
+               (validate-partition-maintenance-policy
+                table (pg-class-partition-maintenance-policy table)))
              (when descriptor
                (validate-partition-parent table descriptor)
                (push table parents)

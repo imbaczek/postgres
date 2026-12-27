@@ -35,7 +35,9 @@ Only literal casts are supported. Never run user code under a catalog lock."
            (datum (sql-cast-value value source target (if cast (fourth expression) typmod))))
       (if cast (sql-cast-value datum target type typmod) datum))))
 
-(defun make-child-bound (parent child endpoints)
+(defun make-child-bound (parent child endpoints &optional cooked-p)
+  "COOKED-P accepts grid-planner internal datums. The SQL literal cooker would
+  parse them as text and could change timestamp precision or time zone."
   (let* ((descriptor (pg-class-partitioning parent))
          (type (partition-descriptor-type descriptor))
          (attnum (partition-descriptor-attnum descriptor))
@@ -43,8 +45,10 @@ Only literal casts are supported. Never run user code under a catalog lock."
     (make-partition-bound :parent-oid (pg-class-oid parent)
                           :attnum attnum :child-slots (partition-column-map parent child)
                           :oid (pg-class-oid child) :name (pg-class-name child)
-                          :lower (cook-range-endpoint (first endpoints) type typmod)
-                          :upper (cook-range-endpoint (second endpoints) type typmod))))
+                          :lower (if cooked-p (first endpoints)
+                                     (cook-range-endpoint (first endpoints) type typmod))
+                          :upper (if cooked-p (second endpoints)
+                                     (cook-range-endpoint (second endpoints) type typmod)))))
 
 (defun require-range-parent (table)
   (when (pg-class-partition-bound table)
@@ -163,7 +167,7 @@ A new relation with the same name must never inherit the request."
       (missing-sql-relation (pg-class-name parent)))
     (require-range-parent current)))
 
-(defun stage-create-partition (transaction parent name endpoints &optional options)
+(defun stage-create-partition (transaction parent name endpoints &key options cooked-p)
   "Create an empty leaf and update the routing descriptor in the same XID.
 Wait for relation users before taking the catalog mutexes."
   (acquire-transaction-relation-locks (partition-ddl-nodes parent))
@@ -177,7 +181,7 @@ Wait for relation users before taking the catalog mutexes."
           (ereport "42P07" "relation ~s already exists" name))
         (stage-catalog-row-array-displacement transaction name)
         (let* ((table (inherited-partition-table transaction name parent options))
-               (bound (make-child-bound parent table endpoints)))
+               (bound (make-child-bound parent table endpoints cooked-p)))
           (values (stage-partition-membership transaction parent table bound)
                   (table-indexes parent))))
     (catalog-transaction-create-storage (pg-class-relfilenode child) :heap)
@@ -194,7 +198,7 @@ Wait for relation users before taking the catalog mutexes."
                      (require-range-parent (resolve-table-or-error (getf ast :partition-of) t))))))
     (if parent
         (stage-create-partition transaction parent name (getf ast :partition-bound)
-                                (getf ast :autovacuum-options))
+                                :options (getf ast :autovacuum-options))
         (send-notice stream (format nil "relation ~s already exists, skipping" name) "NOTICE" "42P07")))
   (send-command-complete stream "CREATE TABLE"))
 

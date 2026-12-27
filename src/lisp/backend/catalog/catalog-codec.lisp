@@ -325,6 +325,18 @@ Typed leaves use the same encoding as catalog persistence."
       (build-range-descriptor oid attnum type generation
                               (mapcar #'partition-bound-from-sexp ranges)))))
 
+(define-catalog-codec partition-maintenance-policy make-partition-maintenance-policy
+  (:parent-oid partition-maintenance-policy-parent-oid :parent-oid)
+  (:key-type partition-maintenance-policy-key-type :key-type)
+  (:origin partition-maintenance-policy-origin :origin)
+  (:stride-kind partition-maintenance-policy-stride-kind :stride-kind)
+  (:stride partition-maintenance-policy-stride :stride)
+  (:horizon partition-maintenance-policy-horizon :horizon)
+  (:retention-count partition-maintenance-policy-retention-count :retention-count)
+  (:retention-action partition-maintenance-policy-retention-action :retention-action)
+  (:enabled-p partition-maintenance-policy-enabled-p :enabled-p)
+  (:revision partition-maintenance-policy-revision :revision))
+
 (define-catalog-codec (class copy-pg-class) make-pg-class
   (:oid pg-class-oid :oid)
   (:row-type-oid pg-class-row-type-oid :row-type-oid :omit-default t)
@@ -334,6 +346,10 @@ Typed leaves use the same encoding as catalog persistence."
   (:relfilenode pg-class-relfilenode :relfilenode)
   (:partitioning pg-class-partitioning :partitioning :omit-default t
                                                      :encode #'partitioning-to-sexp :decode #'partitioning-from-sexp)
+  (:partition-maintenance-policy pg-class-partition-maintenance-policy
+   :partition-maintenance-policy :omit-default t
+                                 :encode (lambda (policy) (and policy (partition-maintenance-policy-to-sexp policy)))
+                                 :decode (lambda (saved) (and saved (partition-maintenance-policy-from-sexp saved))))
   (:partition-has-children-hint pg-class-partition-has-children-hint
    :partition-has-children-hint :omit-default t)
   (:partition-bound pg-class-partition-bound :partition-bound :omit-default t

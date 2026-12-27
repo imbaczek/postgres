@@ -824,6 +824,11 @@ Preview bounded RANGE maintenance with
 `plan_partition_maintenance(parent, origin, stride, horizon, as_of)`: its typed
 rows identify exact bounds to create, existing matches and conflicts. The
 preview does not change the hierarchy.
+Store the grid with `configure_partition_maintenance(parent, origin, stride,
+horizon)` and create up to `max_actions` missing leaves with
+`run_partition_maintenance(parent, as_of, max_actions)`. The runner stages work
+in the caller's transaction; repeated calls converge. Time policies use UTC
+calendar boundaries. See [policy and runner details](TODO-partitioning.md#2-durable-policy-and-bounded-manual-runner).
 `ANALYZE` on a parent gathers inherited statistics; `VACUUM` visits its
 leaves. `ONLY` limits leaf maintenance. The [first-release matrix and
 maintenance rules](TODO-partitioning.md#6-catalog-inspection-maintenance-and-plan-lifetimes)

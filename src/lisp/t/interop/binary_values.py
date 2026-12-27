@@ -7133,6 +7133,14 @@ def verify_native_routine_catalog_inventory(peers):
         "16000": ("2205 1114 1186 23 1114", "1114,1114,19,25,2205"),
         "16001": ("2205 1184 1186 23 1184", "1184,1184,19,25,2205"),
     }
+    native_maintenance_actions = {
+        "16002": ("configure_partition_maintenance", "2205 20 20 23", "20", "{parent,origin,stride,horizon}", "4"),
+        "16003": ("configure_partition_maintenance", "2205 1114 1186 23", "20", "{parent,origin,stride,horizon}", "4"),
+        "16004": ("configure_partition_maintenance", "2205 1184 1186 23", "20", "{parent,origin,stride,horizon}", "4"),
+        "16005": ("run_partition_maintenance", "2205 20 23", "23", "{parent,as_of,max_actions}", "3"),
+        "16006": ("run_partition_maintenance", "2205 1114 23", "23", "{parent,as_of,max_actions}", "3"),
+        "16007": ("run_partition_maintenance", "2205 1184 23", "23", "{parent,as_of,max_actions}", "3"),
+    }
     proargtypes = fields.index("proargtypes")
     probin = fields.index("probin")
     reference_by_signature = {(values[0], values[proargtypes]): values for values in reference.values()}
@@ -7140,8 +7148,22 @@ def verify_native_routine_catalog_inventory(peers):
         rows = peer.query(query)
         assert rows, "pg_catalog.pg_proc did not expose any routines"
         seen_native_plans = set()
+        seen_native_actions = set()
         for oid, *values in rows:
             expected = reference.get(oid)
+            if oid in native_maintenance_actions:
+                seen_native_actions.add(oid)
+                name, inputs, result, argnames, nargs = native_maintenance_actions[oid]
+                for field, wanted in (
+                    ("proname", name), ("proargtypes", inputs), ("prorettype", result),
+                    ("prolang", "12"), ("proretset", "f"),
+                    ("provolatile", "v"), ("proisstrict", "t"),
+                    ("proargnames", argnames), ("pronargs", nargs),
+                    ("proallargtypes", None), ("proargmodes", None),
+                    ("prosrc", name),
+                ):
+                    assert values[fields.index(field)] == wanted, (oid, field, values)
+                continue
             if oid in native_partition_plans:
                 seen_native_plans.add(oid)
                 # This planner is native to pg-lisp; C has no matching policy API.
@@ -7173,6 +7195,7 @@ def verify_native_routine_catalog_inventory(peers):
             for column, actual, wanted in zip(fields, values, expected, strict=True):
                 assert actual == wanted, (oid, values[0], column, actual, wanted)
         assert seen_native_plans == native_partition_plans.keys(), seen_native_plans
+        assert seen_native_actions == native_maintenance_actions.keys(), seen_native_actions
 
 
 def verify_routine_parallel_metadata(peers):

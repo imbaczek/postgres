@@ -416,3 +416,73 @@
                 "22023"
                 (partition-maintenance-targets descriptor origin (make-sql-interval 1 0 0)
                                                129 origin)))))
+
+(cl-spec:defproperty partition-maintenance-policy-codec-preserves-grid
+    ((origin (range integer -50000 50000))
+     (stride (range integer 1 257))
+     (clock (range integer -50000 50000))
+     (horizon (range integer 0 16)))
+  (:about partition-maintenance-policy-from-sexp)
+  (:trials (:normal 512))
+  (let* ((descriptor (build-range-descriptor 42 1 :int8 1 nil))
+         (policy (make-partition-maintenance-policy
+                  :parent-oid 42 :key-type :int8 :origin origin
+                  :stride-kind :fixed :stride stride :horizon horizon
+                  :revision 7))
+         (restored (partition-maintenance-policy-from-sexp
+                    (partition-maintenance-policy-to-sexp policy))))
+    (and (equal (partition-maintenance-policy-to-sexp policy)
+                (partition-maintenance-policy-to-sexp restored))
+         (equalp (partition-maintenance-targets descriptor origin stride horizon clock)
+                 (partition-maintenance-targets
+                  descriptor (partition-maintenance-policy-origin restored)
+                  (partition-maintenance-policy-interval restored)
+                  (partition-maintenance-policy-horizon restored) clock)))))
+
+(rove:deftest partition-maintenance-generated-contracts
+    (unit-check-property 'partition-maintenance-integer-grid-covers-clock
+                         :seed 270 :profile :normal :expected-trials 512)
+  (unit-check-property 'partition-maintenance-policy-codec-preserves-grid
+                       :seed 271 :profile :normal :expected-trials 512))
+
+(rove:deftest partition-maintenance-policy-validates-binding-and-calendar-codec
+    (let* ((database (partition-test-database))
+           (parent (gethash "p" (database-tables database)))
+           (policy (make-partition-maintenance-policy
+                    :parent-oid 10 :key-type :int8 :origin 0
+                    :stride-kind :fixed :stride 10 :horizon 2 :revision 7)))
+      (setf (pg-class-partition-maintenance-policy parent) policy)
+      (rove:ok (eq database (validate-partition-catalog database)))
+      (setf (pg-class-partition-maintenance-policy parent)
+            (make-partition-maintenance-policy
+             :parent-oid 99 :key-type :int8 :origin 0
+             :stride-kind :fixed :stride 10 :horizon 2))
+      (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database)))
+      (setf (pg-class-partition-maintenance-policy parent)
+            (make-partition-maintenance-policy
+             :parent-oid 10 :key-type :int8 :origin 0
+             :stride-kind :months :stride 1 :horizon 2))
+      (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database)))
+      (setf (pg-class-partition-maintenance-policy parent)
+            (make-partition-maintenance-policy
+             :parent-oid 10 :key-type :int8 :origin 0
+             :stride-kind :fixed :stride (ash 1 63) :horizon 2))
+      (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database))))
+  (let ((origin (sql-timestamp-input "2024-01-31 05:00:00" -1 nil)))
+    (dolist (type '(:timestamp :timestamptz))
+      (dolist (spec '((:months 1) (:fixed 86400000000)))
+        (let* ((descriptor (build-range-descriptor 42 1 type 1 nil))
+               (policy (make-partition-maintenance-policy
+                        :parent-oid 42 :key-type type :origin origin
+                        :stride-kind (first spec) :stride (second spec)
+                        :horizon 2 :enabled-p nil :revision 7))
+               (restored (partition-maintenance-policy-from-sexp
+                          (partition-maintenance-policy-to-sexp policy))))
+          (rove:ok (null (partition-maintenance-policy-enabled-p restored)))
+          (rove:ok (= 7 (partition-maintenance-policy-revision restored)))
+          (rove:ok (equalp (partition-maintenance-targets
+                            descriptor origin (partition-maintenance-policy-interval policy)
+                            2 origin)
+                           (partition-maintenance-targets
+                            descriptor origin (partition-maintenance-policy-interval restored)
+                            2 origin))))))))

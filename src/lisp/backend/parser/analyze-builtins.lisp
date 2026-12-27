@@ -729,6 +729,12 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                ("plan_partition_maintenance" '(:regclass :int8 :int8 :int4 :int8) '(:record . +partition-maintenance-int8-fields+) '(:iterator make-partition-maintenance-int8-plan-iterator) :volatility :volatile :implicit-arguments-p t)
                ("plan_partition_maintenance" '(:regclass :timestamp :interval :int4 :timestamp) '(:record . +partition-maintenance-timestamp-fields+) '(:iterator make-partition-maintenance-timestamp-plan-iterator) :volatility :volatile :implicit-arguments-p t)
                ("plan_partition_maintenance" '(:regclass :timestamptz :interval :int4 :timestamptz) '(:record . +partition-maintenance-timestamptz-fields+) '(:iterator make-partition-maintenance-timestamptz-plan-iterator) :volatility :volatile :implicit-arguments-p t)
+               ("configure_partition_maintenance" '(:regclass :int8 :int8 :int4) :int8 'configure-partition-maintenance-int8 :volatility :volatile :implicit-arguments-p t)
+               ("configure_partition_maintenance" '(:regclass :timestamp :interval :int4) :int8 'configure-partition-maintenance-timestamp :volatility :volatile :implicit-arguments-p t)
+               ("configure_partition_maintenance" '(:regclass :timestamptz :interval :int4) :int8 'configure-partition-maintenance-timestamptz :volatility :volatile :implicit-arguments-p t)
+               ("run_partition_maintenance" '(:regclass :int8 :int4) :int4 'run-partition-maintenance-int8 :volatility :volatile :implicit-arguments-p t)
+               ("run_partition_maintenance" '(:regclass :timestamp :int4) :int4 'run-partition-maintenance-timestamp :volatility :volatile :implicit-arguments-p t)
+               ("run_partition_maintenance" '(:regclass :timestamptz :int4) :int4 'run-partition-maintenance-timestamptz :volatility :volatile :implicit-arguments-p t)
                ("pg_get_partkeydef" '(:oid) :text 'sql-get-partkeydef :volatility :stable :implicit-arguments-p t)
                ("pg_get_triggerdef" '(:oid) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
                ("pg_get_triggerdef" '(:oid :bool) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
@@ -1576,6 +1582,18 @@ These identities let pg_proc expose the support references of admitted routines.
       "plan_partition_maintenance" nil ("parent" "origin" "stride" "horizon" "as_of") nil nil 129.0f0)
      ("plan_partition_maintenance" (:regclass :timestamptz :interval :int4 :timestamptz) 16001
       "plan_partition_maintenance" nil ("parent" "origin" "stride" "horizon" "as_of") nil nil 129.0f0)
+     ("configure_partition_maintenance" (:regclass :int8 :int8 :int4) 16002
+      "configure_partition_maintenance" nil ("parent" "origin" "stride" "horizon"))
+     ("configure_partition_maintenance" (:regclass :timestamp :interval :int4) 16003
+      "configure_partition_maintenance" nil ("parent" "origin" "stride" "horizon"))
+     ("configure_partition_maintenance" (:regclass :timestamptz :interval :int4) 16004
+      "configure_partition_maintenance" nil ("parent" "origin" "stride" "horizon"))
+     ("run_partition_maintenance" (:regclass :int8 :int4) 16005
+      "run_partition_maintenance" nil ("parent" "as_of" "max_actions"))
+     ("run_partition_maintenance" (:regclass :timestamp :int4) 16006
+      "run_partition_maintenance" nil ("parent" "as_of" "max_actions"))
+     ("run_partition_maintenance" (:regclass :timestamptz :int4) 16007
+      "run_partition_maintenance" nil ("parent" "as_of" "max_actions"))
      ("pg_get_partkeydef" (:oid) 3352 "pg_get_partkeydef")
      ("pg_get_publication_tables" (:text-array) 6119 "pg_get_publication_tables_a"
       nil ("pubnames") nil nil 1000.0f0)

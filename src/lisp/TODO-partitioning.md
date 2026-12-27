@@ -561,11 +561,47 @@ ready-state peak RSS growth 0.96× C, worst 1.44×. C ready RSS was
 153.0–153.3 MiB and absolute peak was 162.0–212.2 MiB. Maximum growth
 was 41.3 MiB for C and 58.9 MiB for Lisp. No phase exceeded 3×.
 
+### 2. Durable policy and bounded manual runner
+
+`configure_partition_maintenance(parent, origin, stride, horizon)` stores a
+versioned policy on the RANGE parent for bigint, timestamp or timestamptz. It
+returns the new revision. The policy survives rename and WAL recovery; dropping
+the parent removes it. `run_partition_maintenance(parent, as_of, max_actions)`
+stages 1–129 missing leaves in the caller's transaction and returns the create
+count. It never commits for the caller. A second call skips exact intervals.
+Overlapping ranges and occupied proposed names report conflicts. The limit
+stops traversal before any later interval is inspected.
+
+The runner and P17 DDL use a transaction-owned parent relation gate. After
+waiting, the runner resolves the parent by OID, captures a fresh descriptor,
+and checks its generation and policy revision before each create. The existing
+P17 stager creates child heaps, TOAST, inherited constraints and indexes from
+typed planner bounds. Catalog validation rejects a persisted policy bound to
+the wrong parent or carrying an invalid key or stride. Policy revisions also
+advance the class definition revision used by catalog conflict checks.
+
+`t/partition-maintenance-run.py` checks transaction and savepoint rollback,
+reconfiguration, rename, drop/recreate, bounded conflicts, read-only rejection,
+server-observed relation waits, and recovery after committed and uncommitted
+SIGKILL cuts. The catalog inventory covers native OIDs 16002–16007. Rove and
+cl-spec exercise catalog policy validation and 512 generated codec/grid cases.
+UTC month boundaries are independent of the session time zone; named-zone
+calendar policies remain outside this initial contract.
+
+The RAM-disk paired creation holdout stages 8, 64 and 128 leaves for each key
+type, comparing one Lisp runner call with C's same-transaction CREATE PARTITION
+batch. In the final nine-case pass, median server CPU was 0.58× C and worst
+2.21× C; worst ready-state peak RSS growth was 2.07× C. Lisp allocation ranged
+from 0.45 to 14.99 MiB. All cases stayed below the 3× CPU and RSS growth
+limits. C ready RSS was 15.3–23.8 MiB and its absolute peak was at most
+25.0 MiB; Lisp ready RSS was 153.4–155.8 MiB and its absolute peak was at
+most 158.3 MiB. The benchmark keeps bigint, timestamp and timestamptz with
+both small and larger batches as holdouts.
+
 ### Remaining work
 
-Add durable policies and a bounded manual runner in the caller's transaction;
-then bound-based retention with explicit detach/drop, scheduler integration,
-status and restart reconciliation. Manual and automatic execution must share
-a per-parent lease and revalidate the descriptor and policy revision before
-each action. Retention may select a leaf only when its complete upper bound is
-at or before the cutoff, while protecting active and precreated ranges.
+Add bound-based retention with explicit detach/drop, scheduler integration,
+status and restart reconciliation. Automatic execution will share the manual
+runner's per-parent lease and revalidate the descriptor and policy revision
+before each action. Retention may select a leaf only when its complete upper
+bound is at or before the cutoff, while protecting active and precreated ranges.

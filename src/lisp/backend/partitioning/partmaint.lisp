@@ -134,8 +134,22 @@
       (pg-index (pg-index-oid relation))
       (pg-sequence (pg-sequence-oid relation)))))
 
+(defun partition-maintenance-captured-plan (parent origin stride horizon as-of)
+  "Classify a grid using the parent descriptor and namespace from one catalog snapshot."
+  (let* ((descriptor (pg-class-partitioning parent))
+         (typmod (pg-column-typmod
+                  (aref (pg-class-columns parent)
+                        (1- (partition-descriptor-attnum descriptor)))))
+         (targets (partition-maintenance-targets descriptor origin stride horizon as-of typmod))
+         (occupants (make-hash-table :test #'equal))
+         (database (current-database)))
+    (dolist (target targets)
+      (setf (gethash (aref target 2) occupants)
+            (partition-maintenance-name-occupant (aref target 2) database)))
+    (partition-maintenance-diff descriptor targets occupants)))
+
 (defun make-partition-maintenance-plan-iterator (parent-oid origin stride horizon as-of expected-type)
-  "Preview actions from one catalog snapshot; execution must replan after DDL admission."
+  "Preview actions from one catalog snapshot; execution replans after DDL admission."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid origin stride horizon as-of))
     (return-from make-partition-maintenance-plan-iterator (lambda () (values nil nil))))
@@ -145,26 +159,16 @@
                (descriptor (and parent (pg-class-partitioning parent))))
           (unless descriptor
             (ereport "42P17" "relation is not a RANGE partitioned table"))
-          (let* ((type (partition-descriptor-type descriptor))
-                 (expected (if (eq type :int8) 'integer 'sql-interval))
-                 (typmod (pg-column-typmod
-                          (aref (pg-class-columns parent)
-                                (1- (partition-descriptor-attnum descriptor)))))
-                 (fields (ecase type
-                           (:int8 +partition-maintenance-int8-fields+)
-                           (:timestamp +partition-maintenance-timestamp-fields+)
-                           (:timestamptz +partition-maintenance-timestamptz-fields+))))
-            (unless (and (eq type expected-type) (typep stride expected))
+          (let ((type (partition-descriptor-type descriptor)))
+            (unless (and (eq type expected-type)
+                         (typep stride (if (eq type :int8) 'integer 'sql-interval)))
               (ereport "42804" "partition preview arguments do not match the key type"))
-            (let* ((targets (partition-maintenance-targets
-                             descriptor origin stride horizon as-of typmod))
-                   (occupants (make-hash-table :test #'equal))
-                   (database (current-database)))
-              (dolist (target targets)
-                (setf (gethash (aref target 2) occupants)
-                      (partition-maintenance-name-occupant
-                       (aref target 2) database)))
-              (values fields (partition-maintenance-diff descriptor targets occupants))))))
+            (values (ecase type
+                      (:int8 +partition-maintenance-int8-fields+)
+                      (:timestamp +partition-maintenance-timestamp-fields+)
+                      (:timestamptz +partition-maintenance-timestamptz-fields+))
+                    (partition-maintenance-captured-plan
+                     parent origin stride horizon as-of)))))
     (make-status-record-iterator fields rows)))
 
 (defun make-partition-maintenance-int8-plan-iterator (parent-oid origin stride horizon as-of)
@@ -175,3 +179,140 @@
 
 (defun make-partition-maintenance-timestamptz-plan-iterator (parent-oid origin stride horizon as-of)
   (make-partition-maintenance-plan-iterator parent-oid origin stride horizon as-of :timestamptz))
+
+(defun partition-maintenance-parent (oid expected-type)
+  "Resolve a transaction-visible RANGE parent by OID before or after its DDL gate."
+  (let* ((parent (find-table-by-oid oid))
+         (descriptor (and parent (pg-class-partitioning parent))))
+    (unless descriptor
+      (ereport "42P17" "relation is not a RANGE partitioned table"))
+    (unless (eq (partition-descriptor-type descriptor) expected-type)
+      (ereport "42804" "partition maintenance arguments do not match the key type"))
+    parent))
+
+(defun partition-maintenance-policy-interval (policy)
+  "Rebuild the SQL interval accepted by the shared anchored grid planner."
+  (if (eq (partition-maintenance-policy-key-type policy) :int8)
+      (partition-maintenance-policy-stride policy)
+      (if (eq (partition-maintenance-policy-stride-kind policy) :months)
+          (make-sql-interval (partition-maintenance-policy-stride policy) 0 0)
+          (make-sql-interval 0 0 (partition-maintenance-policy-stride policy)))))
+
+(defun configure-partition-maintenance (parent-oid origin stride horizon expected-type)
+  "Stage one policy revision on the parent. Caller owns commit and rollback."
+  (when (some (lambda (value) (eq value +null+))
+              (list parent-oid origin stride horizon))
+    (return-from configure-partition-maintenance +null+))
+  (when (backend-transaction-read-only-p)
+    (ereport "25006" "cannot configure partition maintenance in a read-only transaction"))
+  (let* ((transaction (begin-catalog-ddl))
+         (parent (with-catalog-read-lock
+                   (partition-maintenance-parent parent-oid expected-type))))
+    (acquire-transaction-relation-locks (partition-ddl-nodes parent))
+    (with-write-catalog-locks
+      (setf parent (partition-maintenance-parent parent-oid expected-type))
+      (let* ((descriptor (pg-class-partitioning parent))
+             (old (pg-class-partition-maintenance-policy parent))
+             (revision (1+ (if old (partition-maintenance-policy-revision old) 0))))
+        (unless (or (and (eq expected-type :int8) (integerp stride))
+                    (and (member expected-type '(:timestamp :timestamptz))
+                         (typep stride 'sql-interval)))
+          (ereport "42804" "partition maintenance stride has the wrong type"))
+        (multiple-value-bind (kind amount)
+            (partition-maintenance-stride expected-type stride)
+          (let ((typmod (pg-column-typmod
+                         (aref (pg-class-columns parent)
+                               (1- (partition-descriptor-attnum descriptor))))))
+            (partition-maintenance-targets descriptor origin stride horizon origin typmod))
+          (admit-staged-catalog-change transaction)
+          (admit-partition-ddl transaction)
+          (let ((replacement (copy-pg-class parent)))
+            (setf (pg-class-definition-revision replacement)
+                  (1+ (pg-class-definition-revision parent))
+                  (pg-class-partition-maintenance-policy replacement)
+                  (make-partition-maintenance-policy
+                   :parent-oid parent-oid :key-type expected-type :origin origin
+                   :stride-kind kind :stride amount :horizon horizon
+                   :retention-count (and old (partition-maintenance-policy-retention-count old))
+                   :retention-action (and old (partition-maintenance-policy-retention-action old))
+                   :enabled-p (if old (partition-maintenance-policy-enabled-p old) t)
+                   :revision revision))
+            (catalog-transaction-stage transaction :table (pg-class-name parent) replacement))
+          revision)))))
+
+(defun configure-partition-maintenance-int8 (parent-oid origin stride horizon)
+  (configure-partition-maintenance parent-oid origin stride horizon :int8))
+
+(defun configure-partition-maintenance-timestamp (parent-oid origin stride horizon)
+  (configure-partition-maintenance parent-oid origin stride horizon :timestamp))
+
+(defun configure-partition-maintenance-timestamptz (parent-oid origin stride horizon)
+  (configure-partition-maintenance parent-oid origin stride horizon :timestamptz))
+
+(defun partition-maintenance-policy-plan (parent policy as-of)
+  "Classify a durable policy using the shared preview planner."
+  (partition-maintenance-captured-plan
+   parent (partition-maintenance-policy-origin policy)
+   (partition-maintenance-policy-interval policy)
+   (partition-maintenance-policy-horizon policy) as-of))
+
+(defun run-partition-maintenance (parent-oid as-of max-actions expected-type)
+  "Stage at most MAX-ACTIONS missing leaves inside the caller's transaction.
+The parent gate covers planning and all actions. The DDL stager rechecks each
+name and bound; any failure leaves rollback ownership with the caller."
+  (when (some (lambda (value) (eq value +null+))
+              (list parent-oid as-of max-actions))
+    (return-from run-partition-maintenance +null+))
+  (when (backend-transaction-read-only-p)
+    (ereport "25006" "cannot run partition maintenance in a read-only transaction"))
+  (unless (typep max-actions '(integer 1 129))
+    (ereport "22023" "partition maintenance max_actions must be between 1 and 129"))
+  (let* ((transaction (begin-catalog-ddl))
+         (parent (with-catalog-read-lock
+                   (partition-maintenance-parent parent-oid expected-type))))
+    (acquire-transaction-relation-locks (partition-ddl-nodes parent))
+    (multiple-value-bind (plan revision generation)
+        (with-catalog-read-lock
+          (setf parent (partition-maintenance-parent parent-oid expected-type))
+          (let ((policy (pg-class-partition-maintenance-policy parent)))
+            (unless (and policy
+                         (= (partition-maintenance-policy-parent-oid policy) parent-oid)
+                         (eq (partition-maintenance-policy-key-type policy) expected-type))
+              (ereport "55000" "partition maintenance policy is not configured"))
+            (unless (partition-maintenance-policy-enabled-p policy)
+              (return-from run-partition-maintenance 0))
+            (values (partition-maintenance-policy-plan parent policy as-of)
+                    (partition-maintenance-policy-revision policy)
+                    (partition-descriptor-generation (pg-class-partitioning parent)))))
+      (let ((created 0))
+        (dolist (row plan created)
+          (when (= created max-actions)
+            (return created))
+          (let ((action (aref row 3)))
+            (cond
+              ((string= action "present"))
+              ((string= action "overlap")
+               (ereport "42P17" "planned partition range overlaps an existing leaf"))
+              ((string= action "name_conflict")
+               (ereport "42P07" "planned partition name ~s is already in use" (aref row 2)))
+              ((string= action "create")
+               (setf parent (with-catalog-read-lock
+                              (partition-maintenance-parent parent-oid expected-type)))
+               (unless (and (= generation (partition-descriptor-generation
+                                           (pg-class-partitioning parent)))
+                            (= revision (partition-maintenance-policy-revision
+                                         (pg-class-partition-maintenance-policy parent))))
+                 (ereport "40001" "partition maintenance parent changed during execution"))
+               (stage-create-partition transaction parent (aref row 2)
+                                       (list (aref row 0) (aref row 1)) :cooked-p t)
+               (incf generation)
+               (incf created)))))))))
+
+(defun run-partition-maintenance-int8 (parent-oid as-of max-actions)
+  (run-partition-maintenance parent-oid as-of max-actions :int8))
+
+(defun run-partition-maintenance-timestamp (parent-oid as-of max-actions)
+  (run-partition-maintenance parent-oid as-of max-actions :timestamp))
+
+(defun run-partition-maintenance-timestamptz (parent-oid as-of max-actions)
+  (run-partition-maintenance parent-oid as-of max-actions :timestamptz))

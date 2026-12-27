@@ -89,6 +89,19 @@ so a retained plan never sees part of a change."
   (generation nil :read-only t)
   (ranges #() :type simple-vector :read-only t))
 
+(defstruct partition-maintenance-policy
+  "Durable RANGE parent policy. All boundaries derive from the original anchor."
+  (parent-oid nil :read-only t)
+  (key-type nil :read-only t)
+  (origin nil :read-only t)
+  (stride-kind nil :read-only t)
+  (stride nil :read-only t)
+  (horizon nil :read-only t)
+  (retention-count nil :read-only t)
+  (retention-action nil :read-only t)
+  (enabled-p t :read-only t)
+  (revision 1 :read-only t))
+
 (defstruct pg-class
   oid
   row-type-oid
@@ -105,6 +118,7 @@ so a retained plan never sees part of a change."
   toast
   view-definition
   partitioning      ; storage-free RANGE parent
+  partition-maintenance-policy
   (partition-has-children-hint nil) ; relhassubclass survives last DETACH until ANALYZE
   partition-bound   ; membership constraint of one ordinary heap
   autovacuum-options
