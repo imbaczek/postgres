@@ -108,7 +108,7 @@
   ((pg-class-row-array-name table))
   ((view-definition-to-sexp (pg-class-view-definition table)))
   ((map 'list #'column-to-sexp (pg-class-columns table))
-   (catalog-columns-match-p (pg-class-columns table) old))
+   (catalog-vector-matches-sexp-p (pg-class-columns table) old #'column-matches-sexp-p))
   ((copy-list (pg-class-indexes table))
    (equal old (pg-class-indexes table)))
   ((catalog-expression-to-sexp (pg-class-checks table))

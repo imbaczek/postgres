@@ -21,7 +21,10 @@ serialization so rollback can preserve live references and catalog identity.
 MATCHER compares an object with a saved encoding without building another plist.
 
 Each FIELD is (SEXP-KEY ACCESSOR CONSTRUCTOR-KEY &key ENCODE DECODE MATCH DEFAULT
-OMIT-DEFAULT SNAPSHOT-COPY). DEFAULT applies only to an absent key.
+OMIT-DEFAULT SNAPSHOT-COPY OPTIONAL-CODEC VECTOR-OF). DEFAULT applies only to
+an absent key. OPTIONAL-CODEC uses a named encoder, decoder and matcher for
+a nullable object. VECTOR-OF uses the three operations for each element of a
+vector stored as a list. Both take the place of ENCODE, DECODE and MATCH.
 MATCH receives the raw field and saved encoding and must agree with
 CATALOG-IMAGE-VALUE-MATCHES-P on the field's encoded value.
 OMIT-DEFAULT leaves fields with their default value out of the image.
@@ -31,6 +34,27 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
            (from-sexp (intern (format nil "~a-FROM-SEXP" name) *package*))
            (object (gensym "OBJECT"))
            (saved (gensym "SAVED"))
+           (fields
+             (loop for field in fields
+                   for options = (cdddr field)
+                   for vector = (getf options :vector-of)
+                   for type = (or vector (getf options :optional-codec))
+                   unless type collect field
+                     else collect
+                          (flet ((operator (suffix) (intern (format nil "~A-~A" type suffix) *package*)))
+                            (assert (not (or (getf options :encode) (getf options :decode)
+                                             (getf options :match) (and vector (getf options :optional-codec)))))
+                            (let ((encode (operator "TO-SEXP"))
+                                  (decode (operator "FROM-SEXP"))
+                                  (match (operator "MATCHES-SEXP-P")))
+                              (append field
+                                      (if vector
+                                          `(:encode (lambda (v) (map 'list #',encode v))
+                                            :decode (lambda (s) (map 'vector #',decode s))
+                                            :match (lambda (v s) (catalog-vector-matches-sexp-p v s #',match)))
+                                          `(:encode (lambda (v) (and v (,encode v)))
+                                            :decode (lambda (s) (and s (,decode s)))
+                                            :match (lambda (v s) (if v (,match v s) (null s))))))))))
            ;; Required fields precede the optional tail in the on-disk plist.
            (entries
              (loop for (key accessor nil . options) in fields
@@ -232,24 +256,18 @@ Typed leaves use the same encoding as catalog persistence."
   (:notnull pg-column-notnull :notnull)
   (:not-null-constraint pg-column-not-null-constraint :not-null-constraint :omit-default t)
   (:default-sequence pg-column-default-sequence-name :default-sequence-name)
-  (:default-expression pg-column-default-expression :default-expression
-                       :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
-                       :match #'catalog-expression-matches-sexp-p)
+  (:default-expression pg-column-default-expression :default-expression :optional-codec catalog-expression)
   (:default-sql pg-column-default-sql :default-sql)
   (:storage pg-column-storage :storage)
   (:collation-oid pg-column-collation-oid :collation-oid :omit-default t)
   (:missing-value pg-column-missing-value :missing-value :default +null+ :omit-default t
-                                                         :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
-                                                         :match #'catalog-expression-matches-sexp-p)
+                                                         :optional-codec catalog-expression)
   (:dropped pg-column-dropped-p :dropped-p :omit-default t))
 
 (defun catalog-vector-matches-sexp-p (objects saved match)
   (dotimes (i (length objects) (null saved))
     (unless (and (consp saved) (funcall match (aref objects i) (pop saved)))
       (return nil))))
-
-(defun catalog-columns-match-p (columns saved)
-  (catalog-vector-matches-sexp-p columns saved #'column-matches-sexp-p))
 
 (defun catalog-mutation-copy-columns (columns)
   (map 'vector
@@ -292,10 +310,8 @@ Typed leaves use the same encoding as catalog persistence."
 (define-catalog-codec (column-statistics nil column-statistics-matches-sexp-p) make-pg-column-statistics
   (:null-fraction pg-column-statistics-null-fraction :null-fraction)
   (:distinct-count pg-column-statistics-distinct-count :distinct-count)
-  (:most-common-values pg-column-statistics-most-common-values
-   :most-common-values :match #'catalog-expression-matches-sexp-p
-                       :encode #'catalog-expression-to-sexp
-                       :decode #'catalog-expression-from-sexp)
+  (:most-common-values pg-column-statistics-most-common-values :most-common-values
+                       :optional-codec catalog-expression)
   (:histogram-bounds pg-column-statistics-histogram-bounds :histogram-bounds :omit-default t)
   (:correlation pg-column-statistics-correlation :correlation :omit-default t))
 
@@ -303,13 +319,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:row-count pg-table-statistics-row-count :row-count)
   (:sample-count pg-table-statistics-sample-count :sample-count)
   (:average-tuple-bytes pg-table-statistics-average-tuple-bytes :average-tuple-bytes :omit-default t)
-  (:columns pg-table-statistics-columns :columns
-            :match (lambda (columns saved)
-                     (catalog-vector-matches-sexp-p columns saved #'column-statistics-matches-sexp-p))
-            :encode (lambda (columns)
-                      (map 'list #'column-statistics-to-sexp columns))
-            :decode (lambda (columns)
-                      (map 'vector #'column-statistics-from-sexp columns))))
+  (:columns pg-table-statistics-columns :columns :vector-of column-statistics))
 
 (define-catalog-codec foreign-key make-pg-foreign-key
   (:oid pg-foreign-key-oid :oid)
@@ -394,10 +404,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:row-array-name pg-class-row-array-name :row-array-name :omit-default t)
   (:name pg-class-name :name)
   (:relfilenode pg-class-relfilenode :relfilenode)
-  (:partitioning pg-class-partitioning :partitioning :omit-default t
-                                                     :encode #'partitioning-to-sexp
-                                                     :match #'partitioning-matches-sexp-p
-                                                     :decode #'partitioning-from-sexp)
+  (:partitioning pg-class-partitioning :partitioning :omit-default t :optional-codec partitioning)
   (:partition-maintenance-policy pg-class-partition-maintenance-policy
    :partition-maintenance-policy :omit-default t
                                  :encode #'partition-maintenance-policy-to-sexp
@@ -406,11 +413,7 @@ Typed leaves use the same encoding as catalog persistence."
    :partition-autoanalyze-pending-p :omit-default t)
   (:partition-has-children-hint pg-class-partition-has-children-hint
    :partition-has-children-hint :omit-default t)
-  (:partition-bound pg-class-partition-bound :partition-bound :omit-default t
-                                                              :encode #'partition-bound-to-sexp
-                                                              :match #'partition-bound-matches-sexp-p
-                                                              :decode (lambda (value)
-                                                                        (and value (partition-bound-from-sexp value))))
+  (:partition-bound pg-class-partition-bound :partition-bound :omit-default t :optional-codec partition-bound)
   (:heap-generation pg-class-heap-generation :heap-generation :default 0 :omit-default t)
   ;; Preserve the original serialized key for existing catalog images.
   (:reloptions-revision pg-class-definition-revision :definition-revision :default 0 :omit-default t)
@@ -423,33 +426,15 @@ Typed leaves use the same encoding as catalog persistence."
   (:relfrozenxid pg-class-relfrozenxid :relfrozenxid
                  :decode (lambda (xid)
                            (or xid (xid-epoch-start *next-xid*))))
-  (:columns pg-class-columns :columns :snapshot-copy #'catalog-mutation-copy-columns
-                                      :match #'catalog-columns-match-p
-                                      :encode (lambda (columns)
-                                                (loop for col across columns collect (column-to-sexp col)))
-                                      :decode (lambda (columns)
-                                                (coerce (mapcar #'column-from-sexp columns) 'vector)))
+  (:columns pg-class-columns :columns :snapshot-copy #'catalog-mutation-copy-columns :vector-of column)
   (:indexes pg-class-indexes :indexes :snapshot-copy #'copy-list)
-  (:toast pg-class-toast :toast :snapshot-copy #'catalog-mutation-copy-toast
-                                :match (lambda (toast saved)
-                                         (if toast (toast-matches-sexp-p toast saved) (null saved)))
-                                :encode (lambda (toast) (and toast (toast-to-sexp toast)))
-                                :decode (lambda (toast) (and toast (toast-from-sexp toast))))
+  (:toast pg-class-toast :toast :snapshot-copy #'catalog-mutation-copy-toast :optional-codec toast)
   (:foreign-keys pg-class-foreign-keys :foreign-keys :omit-default t
                                                      :snapshot-copy #'copy-list
                                                      :encode (lambda (keys) (mapcar #'foreign-key-to-sexp keys))
                                                      :decode (lambda (keys) (mapcar #'foreign-key-from-sexp keys)))
-  (:checks pg-class-checks :checks :snapshot-copy #'copy-tree
-                                   :match #'catalog-expression-matches-sexp-p
-                                   :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
-  (:statistics pg-class-statistics :statistics
-               :match (lambda (stats saved)
-                        (if stats (table-statistics-matches-sexp-p stats saved) (null saved)))
-               :encode (lambda (statistics)
-                         (and statistics (table-statistics-to-sexp statistics)))
-               :decode (lambda (statistics)
-                         (and statistics
-                              (table-statistics-from-sexp statistics)))))
+  (:checks pg-class-checks :checks :snapshot-copy #'copy-tree :optional-codec catalog-expression)
+  (:statistics pg-class-statistics :statistics :optional-codec table-statistics))
 
 (define-catalog-codec (index copy-pg-index index-matches-sexp-p) make-pg-index
   (:oid pg-index-oid :oid)
