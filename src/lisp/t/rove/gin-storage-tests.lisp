@@ -164,3 +164,24 @@
            (rove:ok (equal (list (first tids) (btree-tid-key 3200 2)) (gin-test-read index both)))
            (rove:ok (equal (list (btree-tid-key 3200 2) (car (last tids)))
                            (gin-test-read index tree (first tids)))))))))
+
+(rove:deftest gin-disjoint-postings-honor-cancel-before-first-result
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (query (jsonb-gin-query "?&" #("odd" "even"))))
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked
+            index (loop for token in (gin-query-tokens query)
+                        for start from 1
+                        collect (cons token (loop for i from start below 1600 by 2
+                                                  collect (btree-tid-key i 1))))))
+         (call-with-btree-relation-read-lock
+          node
+          (lambda ()
+            (let ((cursor (gin-open-scan index query)))
+              (setf (backend-cancel-pending *backend*) t)
+              (rove:ok (signals-sqlstate-p "57014" (gin-next-tid cursor)))
+              (rove:ok (not (backend-cancel-pending *backend*)))
+              (rove:ok (every (lambda (input) (plusp (gin-posting-cursor-current input)))
+                              (gin-scan-cursors cursor))))))))))

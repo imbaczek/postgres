@@ -1,0 +1,52 @@
+;;;; Out-of-band measurement on one disposable server, outside timed SQL.
+
+(in-package #:pg)
+
+(defun gin-posting-payload-bytes (node)
+  "Count live physical posting slots, including inline lists. Page
+headers, token bytes and branch separators belong only to index size."
+  (call-with-btree-relation-read-lock
+   node
+   (lambda ()
+     (let ((count 0))
+       (loop for block from 1 below (buf-nblocks node)
+             do (with-buf-read-page (page node block)
+                  (case (gin-page-kind page)
+                    (#.+gin-posting-leaf+ (incf count (gin-posting-count page)))
+                    (#.+gin-entry-leaf+
+                     (loop for i from 1 to (page-lp-count page)
+                           for n = (aref page (gin-item page i))
+                           unless (= n +gin-tree-tag+) do (incf count n))))))
+       (* count +gin-tid-width+)))))
+
+(defvar *candidate-puller-factory* nil)
+(defvar *candidate-page-count* 0)
+(defvar *candidate-row-count* 0)
+
+(defun begin-candidate-measurement ()
+  "Observe the stream for one EXPLAIN ANALYZE. There is only one foreground
+query in this fixture. The timed workload always uses the original factory."
+  (when *candidate-puller-factory* (error "measurement already active"))
+  (setf *candidate-page-count* 0
+        *candidate-row-count* 0
+        *candidate-puller-factory* (symbol-function 'make-lossy-index-puller)
+        (symbol-function 'make-lossy-index-puller)
+        (lambda (path)
+          (multiple-value-bind (next close) (funcall *candidate-puller-factory* path)
+            (let ((last nil))
+              (values (lambda ()
+                        (let ((tid (funcall next)))
+                          (when tid
+                            (incf *candidate-row-count*)
+                            (unless (eql last (ash tid -16))
+                              (incf *candidate-page-count*)
+                              (setf last (ash tid -16))))
+                          tid))
+                      close)))))
+  t)
+
+(defun end-candidate-measurement ()
+  (unless *candidate-puller-factory* (error "no active measurement"))
+  (setf (symbol-function 'make-lossy-index-puller) *candidate-puller-factory*
+        *candidate-puller-factory* nil)
+  (format t "~&CANDIDATES=~d:~d~%" *candidate-row-count* *candidate-page-count*))

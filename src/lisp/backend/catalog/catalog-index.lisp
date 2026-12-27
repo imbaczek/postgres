@@ -465,6 +465,15 @@ defaults to the left input type.")
     (:anyarray "<@" 2752 2751 0 2749 3817 3818 "arraycontained" "arraycontained"))
   "Array predicate signatures shared by pg_operator and scalar function resolution.")
 
+(defparameter +sql-catalog-jsonb-predicates+
+  '((:jsonb "@>" 3246 3250 0 4046 5040 5041 "jsonb_contains" "jsonb_contains" 10462 4036 7)
+    (:jsonb "?" 3247 0 0 4047 5040 5041 "jsonb_exists" "jsonb_exists" 10463 4036 9 nil :text)
+    (:jsonb "?|" 3248 0 0 4048 5040 5041 "jsonb_exists_any" "jsonb_exists_any" 10464 4036 10 nil :text-array)
+    (:jsonb "?&" 3249 0 0 4049 5040 5041 "jsonb_exists_all" "jsonb_exists_all" 10465 4036 11 nil :text-array)
+    (:jsonb "<@" 3250 3246 0 4050 5040 5041 "jsonb_contained" "jsonb_contained"))
+  "pg_operator and pg_amop identities for jsonb_ops. The commutator
+of containment is callable but cannot use the index with a column on the left.")
+
 (defparameter +sql-catalog-binary-operators+
   (append '((:aclitem "=" 974 974 0 1062 101 105 "aclitemeq" "aclitem_eq" nil nil nil t)
             (:aclitem-array "+" 966 0 0 1035 0 0 "aclinsert" "aclinsert" nil nil nil nil :aclitem :aclitem-array)
@@ -478,6 +487,7 @@ defaults to the left input type.")
           +sql-catalog-inet-operators+
           +sql-catalog-bit-binary-operators+
           +sql-catalog-array-predicate-operators+
+          +sql-catalog-jsonb-predicates+
           +sql-catalog-comparison-operators+)
   "Binary operator catalog rows share the comparison metadata layout.
 An optional result type after the right input type overrides the default BOOL.")

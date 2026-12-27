@@ -39,6 +39,15 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
 (defun btree-index-p (index)
   (eq (pg-index-method index) :btree))
 
+(defparameter +gin-jsonb-support+
+  '((1 3480 "gin_compare_jsonb" (:text :text) :int4)
+    (2 3482 "gin_extract_jsonb" (:jsonb :internal :internal) :internal)
+    (3 3483 "gin_extract_jsonb_query" (:jsonb :internal :int2 :internal :internal :internal :internal) :internal)
+    (4 3484 "gin_consistent_jsonb" (:internal :int2 :jsonb :int4 :internal :internal :internal :internal) :bool)
+    (6 3488 "gin_triconsistent_jsonb" (:internal :int2 :jsonb :int4 :internal :internal :internal) :char))
+  "Support numbers and catalog signatures for the GIN jsonb_ops family.
+The native token and consistency routines use Lisp calling conventions.")
+
 (defun valid-pages-per-range-p (value)
   (typep value '(integer 1 131072)))
 

@@ -273,7 +273,7 @@ SUBSCRIPT-P creates missing parents and pads arrays, as jsonb_set_element does."
                            (ereport "22023" "path element at position ~d is out of range: ~d"
                                     (1+ level) index))
                          (jsonb-array-extend-at value actual
-                                               (jsonb-build-missing-path path level new-value)))
+                                                (jsonb-build-missing-path path level new-value)))
                         ((and last-p create-p)
                          (if (minusp actual)
                              (concatenate 'vector (vector new-value) value)
@@ -455,6 +455,14 @@ SUBSCRIPT-P creates missing parents and pads arrays, as jsonb_set_element does."
       (every (lambda (key) (or (eq key +null+) (sql-jsonb-exists-p jsonb key))) keys)
       (some (lambda (key) (and (not (eq key +null+)) (sql-jsonb-exists-p jsonb key))) keys)))
 
+(defun sql-jsonb-predicate (operator left right)
+  "Apply a strict JSONB predicate in either operator or function notation."
+  (cond ((string= operator "@>") (sql-jsonb-contains-p left right))
+        ((string= operator "<@") (sql-jsonb-contains-p right left))
+        ((string= operator "?") (sql-jsonb-exists-p left right))
+        (t (sql-jsonb-exists-keys-p left (if (sql-array-p right) (sql-array-elements right) right)
+                                    (string= operator "?&")))))
+
 (defun sql-jsonb-equality-key (jsonb)
   "Return an EQUAL-comparable key that ignores JSONB numeric display scale.
 Numeric values are compared by value recursively, so 1 and 1.0 are equal even
@@ -478,9 +486,9 @@ though their canonical output retains the display scale."
                (if (and (< left-code 128) (< right-code 128))
                    (- left-code right-code)
                    (let ((left-bytes (sb-ext:string-to-octets left :external-format :utf-8
-                                                              :start mismatch :end (1+ mismatch)))
+                                                                   :start mismatch :end (1+ mismatch)))
                          (right-bytes (sb-ext:string-to-octets right :external-format :utf-8
-                                                               :start mismatch :end (1+ mismatch))))
+                                                                     :start mismatch :end (1+ mismatch))))
                      (loop for x across left-bytes for y across right-bytes
                            unless (= x y) return (- x y)))))))))
 
@@ -498,9 +506,9 @@ also preserves the pinned peer's nonzero byte difference for jsonb_cmp."
                    (t (error "invalid JSONB value"))))
            (order (a b) (cond ((< a b) -1) ((> a b) 1) (t 0)))
            (string-order (a b)
-              (if c-byte-difference-p
-                  (sql-jsonb-c-string-order a b)
-                  (cond ((string< a b) -1) ((string> a b) 1) (t 0))))
+             (if c-byte-difference-p
+                 (sql-jsonb-c-string-order a b)
+                 (cond ((string< a b) -1) ((string> a b) 1) (t 0))))
            (compare-values (a b)
              (let ((ra (rank a)) (rb (rank b)))
                (unless (= ra rb) (return-from compare-values (order ra rb)))

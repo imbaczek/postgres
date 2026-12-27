@@ -2424,19 +2424,23 @@ handler result type, method description, and handler description.")
                          nil nil 0 type-oid type-oid 0 0 function 0 0))))
 
 (defun sql-access-method-operator-rows ()
-  (loop for (type nil operator nil nil nil nil nil nil nil oid family strategy nil right)
-          in +sql-catalog-comparison-operators+
-        for type-oid = (sql-native-signature-type-oid type)
-        when strategy
-          collect (vector oid family type-oid (sql-native-signature-type-oid (or right type)) strategy (char-code #\s)
-                          operator +sql-btree-access-method-oid+ 0)))
+  (nconc
+   (loop for (type nil operator nil nil nil nil nil nil nil oid family strategy nil right)
+           in +sql-catalog-binary-operators+
+         when strategy
+           collect (vector oid family (sql-native-signature-type-oid type)
+                           (sql-native-signature-type-oid (or right type)) strategy (char-code #\s)
+                           operator (if (= family 4036) +sql-gin-access-method-oid+ +sql-btree-access-method-oid+) 0))))
 
 (defun sql-access-method-procedure-rows ()
-  "Project admitted B-tree support functions from pg_amproc.dat."
-  (loop for (oid left right support-number procedure-oid nil family) in +sql-btree-support+
-        collect (vector oid (or family 1976) (sql-native-signature-type-oid left)
-                        (sql-native-signature-type-oid right)
-                        support-number procedure-oid)))
+  "Project support numbers and procedure identities from pg_amproc.dat."
+  (nconc
+   (loop for (oid left right support-number procedure-oid nil family) in +sql-btree-support+
+         collect (vector oid (or family 1976) (sql-native-signature-type-oid left)
+                         (sql-native-signature-type-oid right) support-number procedure-oid))
+   (loop for (number procedure) in +gin-jsonb-support+
+         for oid from 10289
+         collect (vector oid 4036 (type-oid :jsonb) (type-oid :jsonb) number procedure))))
 
 (defun sql-btree-key-storage-description (input-oid)
   "Return the storage OID and length override for an operator class, when present."

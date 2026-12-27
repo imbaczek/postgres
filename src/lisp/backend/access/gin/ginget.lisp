@@ -56,6 +56,7 @@ right links past pages emptied by VACUUM."
              (unless (plusp right)
                (setf (gin-posting-cursor-position cursor) end)
                (return nil))
+             (check-for-interrupts)
              (gin-posting-load cursor
                                (if (and may-jump (< start end))
                                    (gin-descend node (gin-posting-cursor-root cursor) target)
@@ -92,8 +93,11 @@ next call. AND keeps raising the lower bound until every input agrees."
                        (when (and tid (or (null best) (< tid best)))
                          (setf best tid))))))
                 (:and
-                 (loop for start = target
-                       do (dolist (cursor cursors)
+                 (loop for attempt from 1
+                       for start = target
+                       ;; An interleaved but disjoint pair may never emit a TID.
+                       do (when (zerop (logand attempt 127)) (check-for-interrupts))
+                          (dolist (cursor cursors)
                             (let ((tid (gin-posting-seek node cursor target)))
                               (unless tid (return-from gin-next-tid nil))
                               (setf target tid)))

@@ -101,6 +101,43 @@ def corpus():
     return rows, first, second
 
 
+def gin_catalog(db):
+    members = db("SELECT a.oid,a.amopstrategy,o.oid,o.oprname,o.oprleft,o.oprright,p.proname "
+                 "FROM pg_amop a JOIN pg_operator o ON o.oid=a.amopopr "
+                 "JOIN pg_proc p ON p.oid=o.oprcode::oid "
+                 "WHERE a.amopfamily=4036 AND a.amopstrategy<=11 ORDER BY a.oid")
+    assert [int(r[1]) for r in members] == [7, 9, 10, 11], members
+    procedures = db("SELECT a.oid,a.amprocnum,p.oid,p.proname,p.proargtypes::text,p.prorettype "
+                    "FROM pg_amproc a JOIN pg_proc p ON p.oid=a.amproc::oid "
+                    "WHERE a.amprocfamily=4036 ORDER BY a.oid")
+    assert [int(r[1]) for r in procedures] == [1, 2, 3, 4, 6], procedures
+    assert db("""SELECT jsonb_contains('{"a":1}'::jsonb,'{"a":1.0}'::jsonb),
+                 jsonb_exists('["x"]'::jsonb,'x'),jsonb_exists_any('{}'::jsonb,ARRAY['x']),
+                 jsonb_exists_all('{"k":true}'::jsonb,ARRAY['k',NULL]),
+                 jsonb_contained('1'::jsonb,'[1]'::jsonb)""") == [["t", "t", "f", "t", "t"]]
+
+
+def gin_partitions(db):
+    """Cover both existing leaves and late children with reordered columns."""
+    db("CREATE TABLE timeline (id bigint, body jsonb) PARTITION BY RANGE(id)")
+    db("CREATE TABLE early PARTITION OF timeline FOR VALUES FROM (0) TO (5000)")
+    db("CREATE INDEX timeline_gin ON timeline USING gin(body)")
+    db("CREATE TABLE late (body jsonb, id bigint)")
+    db("CREATE INDEX late_gin ON late USING gin(body)")
+    db("ALTER TABLE timeline ATTACH PARTITION late FOR VALUES FROM (5000) TO (10000)")
+    db("""INSERT INTO timeline SELECT i, '{"common":42}'::jsonb FROM generate_series(1,9999) s(i)""")
+    db("""UPDATE timeline SET id=5000+id, body='{"moved":1}' WHERE id=2""")
+    db("VACUUM timeline")
+    check_index_identity(db, "timeline_gin", "gin", "jsonb_ops")
+    check_index_identity(db, "late_gin", "gin", "jsonb_ops")
+    sql = "SELECT id FROM late WHERE body ? 'moved'"
+    access_path(db.local, sql, "late_gin")
+    assert db(sql) == [["5002"]]
+    db.restart()
+    assert db("SELECT id FROM timeline WHERE body ? 'moved'") == [["5002"]]
+    db("DROP TABLE timeline")
+
+
 def gin_checks(db):
     values, first, second = corpus()
     data = "".join(f"{i}\t" + ("\\N" if value is None else value.replace("\\", "\\\\")) + "\n"
@@ -192,7 +229,9 @@ def main():
         parser.error("enable assertions")
     with c_server(args.postgres_bin.resolve()) as port, closing(Connection(port)) as reference:
         with owned_server() as server, closing(Pair(server, reference)) as db:
+            gin_catalog(db)
             gin_checks(db)
+            gin_partitions(db)
             gin_race(db, port)
             print(f"PASS {db.count} paired SQL statements", flush=True)
 

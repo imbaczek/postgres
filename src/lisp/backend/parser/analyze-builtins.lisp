@@ -921,6 +921,13 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                         :result-type :bool :volatility :stable :strict-p t :implicit-arguments-p t
                         :evaluator evaluator)
                        (gethash name registry)))))
+    (loop for (type operator nil nil nil nil nil nil name nil nil nil nil nil right) in +sql-catalog-jsonb-predicates+
+          do (let ((op operator))
+               (push (make-scalar-builtin
+                      :name name :argument-types (list type (or right type)) :result-type :bool
+                      :volatility :immutable :strict-p t :implicit-arguments-p t
+                      :evaluator (lambda (a b) (sql-jsonb-predicate op a b)))
+                     (gethash name registry))))
     (loop for (type operator nil nil nil nil nil nil name) in +sql-catalog-array-predicate-operators+
           do (let ((op operator))
                (push (make-scalar-builtin
@@ -1023,7 +1030,9 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
     (3560 "networksel" nil nil "restriction selectivity for network operators")
     (3561 "networkjoinsel" nil t "join selectivity for network operators")
     (3817 "arraycontsel" nil nil "restriction selectivity for array-containment operators")
-    (3818 "arraycontjoinsel" nil t "join selectivity for array-containment operators"))
+    (3818 "arraycontjoinsel" nil t "join selectivity for array-containment operators")
+    (5040 "matchingsel" nil nil "restriction selectivity for generic match operators")
+    (5041 "matchingjoinsel" nil t "join selectivity for generic match operators"))
   "Bootstrap OIDs and names of the planner estimators linked by pg_operator.")
 
 (defparameter +sql-estimator-catalog-descriptor+
@@ -1201,19 +1210,24 @@ These identities let pg_proc expose the support references of admitted routines.
                                                 :strict-p t)))
   "Catalog identities of the referenced C planner support procedures.")
 
-(defparameter +language-support-procedures+
-  '((2246 "fmgr_internal_validator" (:oid) :void :internal :stable t #\s "(internal)")
-    (2247 "fmgr_c_validator" (:oid) :void :internal :stable t #\s "(internal)")
-    (2248 "fmgr_sql_validator" (:oid) :void :internal :stable t #\s "(internal)")
-    (15996 "plpgsql_call_handler" () :language-handler :c :volatile nil #\u)
-    (15997 "plpgsql_inline_handler" (:internal) :void :c :volatile t #\u)
-    (15998 "plpgsql_validator" (:oid) :void :c :volatile t #\u))
-  "Catalog-only language support routines. PL/pgSQL callbacks use reserved virtual OIDs.")
+(defparameter +catalog-only-procedures+
+  (append
+   '((2246 "fmgr_internal_validator" (:oid) :void :internal :stable t #\s "(internal)")
+     (2247 "fmgr_c_validator" (:oid) :void :internal :stable t #\s "(internal)")
+     (2248 "fmgr_sql_validator" (:oid) :void :internal :stable t #\s "(internal)")
+     (15996 "plpgsql_call_handler" () :language-handler :c :volatile nil #\u)
+     (15997 "plpgsql_inline_handler" (:internal) :void :c :volatile t #\u)
+     (15998 "plpgsql_validator" (:oid) :void :c :volatile t #\u))
+   (loop for (nil oid name types result) in +gin-jsonb-support+
+         collect (list oid name types result :internal :immutable t #\s)))
+  "Catalog-only support routines. PL/pgSQL callbacks use reserved virtual OIDs.")
 
 (defparameter +native-procedure-metadata+
   (append
-   (loop for (oid name types nil language nil nil parallel) in +language-support-procedures+
+   (loop for (oid name types nil language nil nil parallel) in +catalog-only-procedures+
          collect (list name types oid name parallel nil language))
+   (loop for (type nil nil nil nil oid nil nil name source nil nil nil nil right) in +sql-catalog-jsonb-predicates+
+         collect (list name (list type (or right type)) oid source))
    (loop for (oid name) in +sql-ri-trigger-procedures+
          collect (list name nil oid name))
    (loop for (type . oids) in +sql-overlaps-duration-signatures+
@@ -2277,7 +2291,7 @@ supplies callable signatures and result types; this table supplies C catalog ide
   "Look up a visible stored comment or the bootstrap description of a catalog object."
   (or (cond ((and (string= catalog "pg_proc") (sql-native-procedure-by-oid oid))
              (or (cdr (assoc oid +native-procedure-descriptions+))
-                 (ninth (assoc oid +language-support-procedures+))
+                 (ninth (assoc oid +catalog-only-procedures+))
                  (let ((cast (find oid +sql-scalar-cast-functions+ :key #'fourth)))
                    (when cast
                      (or (ninth cast)
@@ -2416,12 +2430,12 @@ use the canonical descriptors; only overload resolution uses these projections."
                                                 :result-type result :volatility :volatile :strict-p t)))
   "Catalog identities for internal access method handlers.")
 
-(defparameter +language-support-descriptors+
-  (loop for (nil name types result nil volatility strict-p) in +language-support-procedures+
+(defparameter +catalog-only-descriptors+
+  (loop for (nil name types result nil volatility strict-p) in +catalog-only-procedures+
         collect (cons name (make-scalar-builtin :name name :argument-types types
                                                 :result-type result :volatility volatility
                                                 :strict-p strict-p)))
-  "Descriptors for language support procedure signatures in pg_proc.")
+  "Descriptors for support procedure signatures in pg_proc.")
 
 (defparameter +ri-trigger-procedure-descriptor+
   (make-scalar-builtin :result-type :trigger :volatility :volatile :strict-p t)
@@ -2431,7 +2445,7 @@ use the canonical descriptors; only overload resolution uses these projections."
   "Look up procedure catalog properties, including internal-only routines."
   (or (find-native-aggregate-window-descriptor name types)
       (find-scalar-builtin-signature name types)
-      (let ((descriptor (cdr (assoc name +language-support-descriptors+ :test #'string=))))
+      (let ((descriptor (cdr (assoc name +catalog-only-descriptors+ :test #'string=))))
         (when (and descriptor (equal types (scalar-builtin-argument-types descriptor)))
           descriptor))
       (and (null types)

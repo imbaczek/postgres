@@ -555,14 +555,8 @@ from decimal subtraction, or dates from integers."
                            ((and (sql-array-p l) (member op '("@>" "<@" "&&") :test #'string=))
                             (sql-array-predicate op l r
                                                  (getf (cddddr expr) :indeterminate-collation-p)))
-                           ((member op '("@>" "<@") :test #'string=)
-                            (if (string= op "@>") (sql-jsonb-contains-p l r)
-                                (sql-jsonb-contains-p r l)))
-                           ((string= op "?") (sql-jsonb-exists-p l r))
-                           ((member op '("?|" "?&") :test #'string=)
-                            (sql-jsonb-exists-keys-p
-                             l (if (sql-array-p r) (sql-array-elements r) r)
-                             (string= op "?&")))
+                           ((member op '("@>" "<@" "?" "?|" "?&") :test #'string=)
+                            (sql-jsonb-predicate op l r))
                            ((string= op "#-") (sql-jsonb-delete-path l r))
                            ((and (string= op "-") (eq (expr-type (third expr)) :jsonb))
                             (sql-jsonb-delete l r (case (expr-type (fourth expr))
