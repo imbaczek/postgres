@@ -1807,6 +1807,10 @@ The original may advance to another leaf and overwrite its buffer."
 (defvar *btree-equality-probe-pages* nil
   "Optional statement workspace for the simultaneously held equality root and leaf.")
 
+(defun make-btree-equality-probe-workspace ()
+  "Reserve private branch and leaf slots. Allocate both buffers at the first probe."
+  (cons nil nil))
+
 (defun btree-equality-probe-workspace ()
   "Provide separate branch and leaf scratch for a statement's non-nested probes."
   (let ((workspace *btree-equality-probe-pages*))

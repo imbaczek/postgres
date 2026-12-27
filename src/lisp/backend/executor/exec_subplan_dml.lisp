@@ -1491,7 +1491,7 @@ Generated inputs and fixed-width projections need no compressed datum origins."
          (*datum-origin-capture*
            (and capture-origins-p (simple-datum-origin-plan-p physical relations)))
          (*query-row-origins* nil)
-         (*btree-equality-probe-pages* (cons nil nil))
+         (*btree-equality-probe-pages* (make-btree-equality-probe-workspace))
          (*wal-insert-spill-buffer* (when relfilenode (make-wal-insert-spill-buffer :relfilenode relfilenode))))
     (map-query-plan-rows source relations
                          (if borrow-row-values-p
@@ -1853,7 +1853,7 @@ value vectors for replay and tuples in a separate list."
                        ;; Multirow VALUES may fall back to individual uniqueness
                        ;; checks. Reuse private buffers across rows, as for SELECT.
                        (*btree-equality-probe-pages*
-                         (when (rest (getf prepared :rows)) (cons nil nil))))
+                         (when (rest (getf prepared :rows)) (make-btree-equality-probe-workspace))))
                    (multiple-value-bind (batchable-p indexes by-target)
                        (literal-heap-insert-p prepared table xid (null child-probes))
                      (cond
@@ -2666,7 +2666,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
 (defun exec-update-subqueries (stream ast &optional crosscheck)
   ;; A move can probe many destination leaves. Reuse the INSERT workspace
   ;; across the statement. Equality callbacks isolate any nested probes.
-  (let ((*btree-equality-probe-pages* (cons nil nil)))
+  (let ((*btree-equality-probe-pages* (make-btree-equality-probe-workspace)))
     (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck)))))
 
 (defun exec-merge-body (stream ast)
