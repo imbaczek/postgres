@@ -1490,13 +1490,13 @@
                        ;; Cross clean leaves before this statement dirties a page.
                        (loop for i from 20 to 1220 by 2
                              do (btree-insert-unlocked node (key i) i 1))
-                       (let ((*btree-equality-probe-pages* (cons nil nil))
+                       (let ((*btree-equality-probe-pages* (make-btree-equality-probe-workspace))
                              (*wal-dirty-store* nil))
                          (rove:ok (plusp (btree-read-meta node)))
                          (rove:ok (free-p 1219 21 601))
-                         (let ((leaf (cdr *btree-equality-probe-pages*)))
+                         (let ((leaf (btree-probe-leaf *btree-equality-probe-pages*)))
                            (rove:ok (not (free-p 601 21 1220)))
-                           (rove:ok (and leaf (eq leaf (cdr *btree-equality-probe-pages*))))))))))
+                           (rove:ok (and leaf (eq leaf (btree-probe-leaf *btree-equality-probe-pages*))))))))))
              (smgr-close-all)
              (btree-forget node)))))))
 

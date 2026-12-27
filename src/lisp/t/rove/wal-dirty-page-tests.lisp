@@ -337,7 +337,7 @@
              (*wal-ready* nil)
              (*wal-control-metadata* nil)
              (*wal-dirty-store* (make-wal-dirty-store))
-             (*btree-equality-probe-pages* (cons nil nil))
+             (*btree-equality-probe-pages* (make-btree-equality-probe-workspace))
              (node 7312))
          (unwind-protect
               (progn
@@ -1054,6 +1054,46 @@
              (smgr-close-all)
              (btree-forget node)))))))
 
+(rove:deftest spilled-btree-meta-follows-root-split
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (with-test-wal-env (:wal-ready t)
+         (let* ((*query-temp-directory* *pgdata*)
+                (*wal-temp-cleanup-domain* nil)
+                (*query-temp-file-limit-bytes* 0)
+                (*wal-dirty-resident-limit-pages* 0)
+                (*wal-control-metadata* nil)
+                (*wal-poisoned* nil)
+                (*wal-insert-spill-buffer* nil)
+                (*btree-equality-probe-pages* (make-btree-equality-probe-workspace))
+                (node 7330)
+                (payload (make-string 500 :initial-element #\x))
+                (fill-page (symbol-function 'wal-dirty-fill-spilled-page))
+                (reads 0))
+           (unwind-protect
+                (progn
+                  (btree-init node)
+                  (setf (symbol-function 'wal-dirty-fill-spilled-page)
+                        (lambda (key reference destination start)
+                          (when (and (eql node (first key)) (zerop (third key))) (incf reads))
+                          (funcall fill-page key reference destination start)))
+                  (with-btree-relation-lock (node)
+                    (dotimes (i 2)
+                      (rove:ok (equal '(0 1) (multiple-value-list (btree-read-meta node)))))
+                    (rove:ok (= 1 reads))
+                    (dotimes (i 20)
+                      (btree-insert-unlocked node (encode-index-key (list i payload) '(:int4 :text)) i 1))
+                    (multiple-value-bind (level root) (btree-read-meta node)
+                      (rove:ok (and (= level 1) (> root 1)))
+                      (let ((after reads))
+                        (rove:ok (equal (list level root) (multiple-value-list (btree-read-meta node))))
+                        (rove:ok (= after reads))))))
+             (setf (symbol-function 'wal-dirty-fill-spilled-page) fill-page)
+             (clear-wal-test-page-cache)
+             (smgr-close-all)
+             (btree-forget node)))))))
+
 (rove:deftest reentrant-equality-probe-keeps-the-outer-spilled-leaf
     (call-with-wal-scan-test-files
      nil 0
@@ -1066,7 +1106,7 @@
                 (*wal-control-metadata* nil)
                 (*wal-poisoned* nil)
                 (*wal-insert-spill-buffer* nil)
-                (*btree-equality-probe-pages* (cons nil nil))
+                (*btree-equality-probe-pages* (make-btree-equality-probe-workspace))
                 (node 7311)
                 (left (encode-index-key '(10) '(:int4)))
                 (right (encode-index-key '(20) '(:int4)))
@@ -1116,8 +1156,13 @@
                   (rove:ok (= 1 (length (remove-duplicates branches :key #'cdr :test #'eq))))
                   (rove:ok (equal (nreverse outer) '((10 . 1) (10 . 2))))
                   (rove:ok (equal nested '((20 . 1))))
-                  (rove:ok (and (car *btree-equality-probe-pages*)
-                                (cdr *btree-equality-probe-pages*))))
+                  (let* ((work *btree-equality-probe-pages*)
+                         (meta (buf-spill-read-cache-page (btree-probe-meta work)))
+                         (root (buf-spill-read-cache-page (btree-probe-branch work)))
+                         (leaf (btree-probe-leaf work)))
+                    (rove:ok (= (btree-page-type meta) +btree-page-meta+))
+                    (rove:ok (= (btree-page-type root) +btree-page-internal+))
+                    (rove:ok (= (btree-page-type leaf) +btree-page-leaf+))))
              (setf (symbol-function 'wal-dirty-fill-spilled-page) fill-page)
              (clear-wal-test-page-cache)
              (smgr-close-all)))))))

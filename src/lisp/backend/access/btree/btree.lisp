@@ -625,12 +625,23 @@ packed TID. Reuse WORKSPACE only for singleton encodings after the copy."
   (when (and meta (= (page-u32 meta 24) +btree-meta-magic+))
     (values (page-u16 meta 28) (page-u32 meta 30))))
 
+(defstruct (btree-equality-probe-workspace (:conc-name btree-probe-))
+  "Keep separate spill caches for the metapage and root. Alternating reads
+would evict each other. Clean pages still use normal buffer admission."
+  (meta (make-buf-spill-read-cache :spill-only-p t) :read-only t)
+  (branch (make-buf-spill-read-cache :spill-only-p t) :read-only t)
+  leaf)
+
+(defvar *btree-equality-probe-pages* nil
+  "Optional statement workspace for B-tree probes and metapage reads.")
+
 (defun btree-read-meta (relfilenode &optional root-handle)
   (multiple-value-bind (level root) (buf-cached-index-meta relfilenode #'btree-decode-meta root-handle)
     (when level (return-from btree-read-meta (values level root))))
   (unless (buf-has-at-least-nblocks-p relfilenode 2)
     (ereport "XX001" "index storage is incomplete for relation ~a" relfilenode))
-  (with-buf-read-page (meta relfilenode 0)
+  (with-buf-read-page (meta relfilenode 0 :main
+                            (and *btree-equality-probe-pages* (btree-probe-meta *btree-equality-probe-pages*)))
     (multiple-value-bind (level root) (btree-decode-meta meta)
       (unless level (ereport "XX000" "index meta page is corrupt"))
       (values level root))))
@@ -1804,33 +1815,22 @@ The original may advance to another leaf and overwrite its buffer."
    (lambda (lease)
      (funcall function (open-btree-equal-cursor-unlocked relfilenode key) lease))))
 
-(defvar *btree-equality-probe-pages* nil
-  "Optional statement workspace for the simultaneously held equality root and leaf.")
-
-(defun make-btree-equality-probe-workspace ()
-  "Reserve private branch and leaf slots. Allocate both buffers at the first probe."
-  (cons nil nil))
-
-(defun btree-equality-probe-workspace ()
-  "Provide separate branch and leaf scratch for a statement's non-nested probes."
-  (let ((workspace *btree-equality-probe-pages*))
-    (when (and workspace (not (car workspace)))
-      ;; Admit reusable clean branches even when leaves use private scratch.
-      (setf (cdr workspace) (make-page)
-            (car workspace) (make-buf-spill-read-cache :spill-only-p t)))
-    workspace))
+(defun btree-probe-leaf-scratch (workspace)
+  "Allocate a private leaf only on first use, separately from the pinned root."
+  (or (btree-probe-leaf workspace)
+      (setf (btree-probe-leaf workspace) (make-page))))
 
 (defun call-with-btree-equal-tid-probe-unlocked (relfilenode function)
   "Call FUNCTION with an equality probe under the caller's index lease.
 A probe also returns the insertion leaf block when no separator is ambiguous."
-  (let* ((scratch (btree-equality-probe-workspace))
-         ;; A callback may run another equality probe before either read ends.
-         (*btree-equality-probe-pages* nil))
-    (with-btree-root-page (root root-level root-block relfilenode (and scratch (car scratch)))
+  (let ((scratch *btree-equality-probe-pages*))
+    (with-btree-root-page (root root-level root-block relfilenode (and scratch (btree-probe-branch scratch)))
       ;; Downlinks are detached block numbers. Release each internal page
       ;; before descending so one spill buffer serves every intermediate level.
       (let ((branch-spill-cache (when (and scratch (> root-level 1))
-                                  (make-buf-spill-read-cache :spill-only-p t))))
+                                  (make-buf-spill-read-cache :spill-only-p t)))
+            ;; A callback may run another probe before either read ends.
+            (*btree-equality-probe-pages* nil))
         (flet ((search-key (key predicate read-leaf)
                  (let ((logical (btree-logical-key key)))
                    (labels ((visit-child (level block)
@@ -1872,7 +1872,7 @@ A probe also returns the insertion leaf block when no separator is ambiguous."
                               (setf probing-p nil)))))
                  (declare (dynamic-extent #'probe))
                  (funcall function #'probe))))
-           (and scratch (cdr scratch))))))))
+           (and scratch (btree-probe-leaf-scratch scratch))))))))
 
 (defun call-with-btree-equal-tid-probe (relfilenode function)
   "Call FUNCTION with an equality probe sharing a read lease."
@@ -2522,7 +2522,7 @@ physical matches need the ordinary visibility-aware path."
            (heads (make-hash-table :size size))
            (links (make-array size))
            (targets (make-array size :initial-element root))
-           (scratch (btree-equality-probe-workspace)))
+           (scratch *btree-equality-probe-pages*))
       (flet ((regroup ()
                (clrhash heads)
                (loop for i downfrom (1- size) to 0
@@ -2549,7 +2549,7 @@ physical matches need the ordinary visibility-aware path."
                                     (return-from btree-probe-insert-groups nil))
                                   (setf (svref targets i) target))))
                      heads))
-                  (if leaf-p (cdr scratch) (car scratch)))
+                  (when scratch (if leaf-p (btree-probe-leaf-scratch scratch) (btree-probe-branch scratch))))
               unless leaf-p do (regroup)))
       (let ((seen (make-hash-table :size size :test #'equalp :hash-function #'wal-crc32)))
         (loop for key across keys
