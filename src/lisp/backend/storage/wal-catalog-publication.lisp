@@ -141,7 +141,7 @@ Keep the no-interest decision under the same WAL lock as publication."
              ;; A standalone single record can borrow the immutable catalog bytes.
              ;; Chunk and commit records share one contiguous payload for their CRCs.
              (prefix (unless chunked-p
-                       (wal-allocate-catalog-payload (length catalog-bytes) deletes :prefix-only t)))
+                       (wal-encode-catalog-prefix (length catalog-bytes) deletes)))
              (catalog-payload (when chunked-p (wal-encode-catalog-payload catalog-bytes deletes)))
              (chunk-count (when chunked-p (wal-catalog-chunk-count catalog-payload)))
              (commit-payload (when chunked-p

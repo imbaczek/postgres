@@ -408,6 +408,36 @@
            (finish-output next-output)
            (rove:ok (= (sql-current-wal-lsn) *wal-end-lsn*)))))))
 
+(rove:deftest standalone-catalog-segment-boundaries
+    (dolist (extra '(0 1))
+      (call-with-queued-clog-test
+       (lambda ()
+         (let* ((*wal-catalog-flush-generation* 0)
+                (*wal-pending-deletes* nil)
+                ;; The count, one node and the image length occupy three uint32 fields.
+                (size (+ extra (- +wal-segment-size+ +wal-header-size+ 12)))
+                (image (make-array size :element-type '(unsigned-byte 8) :initial-element 83))
+                (node 7310)
+                (seen nil)
+                (applied nil)
+                (last-end nil)
+                (terminal nil))
+           (rove:ok (probe-file (relation-file-path node)))
+           (setf terminal (wal-commit-catalog image (lambda (bytes) (setf applied bytes))
+                                              :relation-deletes (list node)))
+           (rove:ok (= size (length applied)))
+           (rove:ok (null (position 83 applied :test-not #'eql)))
+           (rove:ok (not (probe-file (relation-file-path node))))
+           (wal-scan (lambda (record)
+                       (push (wal-record-type record) seen)
+                       (setf last-end (wal-record-end record))))
+           (rove:ok (= terminal *wal-durable-lsn* last-end))
+           (rove:ok (equal seen
+                           (if (zerop extra)
+                               (list +wal-record-catalog+ +wal-record-batch-start+)
+                               (list +wal-record-catalog-commit+ +wal-record-catalog-chunk+
+                                     +wal-record-catalog-chunk+ +wal-record-batch-start+)))))))))
+
 (rove:deftest test-wal-writer-commits-catalog-and-pages-together
     (call-with-queued-clog-test
      (lambda ()

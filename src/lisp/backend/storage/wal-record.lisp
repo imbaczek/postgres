@@ -253,12 +253,12 @@ its behavior and allocation.  The record format uses CRC32C (Castagnoli)."
   "One 32-bit count, each deleted relfilenode and the 32-bit image length."
   (+ 8 (* 4 (length deletes))))
 
-(defun wal-allocate-catalog-payload (image-size deletes &key prefix-only)
-  "Encode the deletion list and image size. Return the payload and image offset.
-For a split WAL append only the prefix is needed. Otherwise the caller fills
-the reserved image area directly, avoiding a second full catalog buffer."
+(defun wal-encode-catalog-prefix (image-size deletes &key reserve-image)
+  "Encode the deletion list and image size. Return the buffer and prefix length.
+RESERVE-IMAGE leaves space after the prefix for the caller to fill directly,
+avoiding a second full catalog buffer. A split append uses just the prefix."
   (let* ((prefix-size (wal-catalog-prefix-size deletes))
-         (payload (make-array (if prefix-only prefix-size (+ prefix-size image-size))
+         (payload (make-array (if reserve-image (+ prefix-size image-size) prefix-size)
                               :element-type '(unsigned-byte 8)))
          (offset 4))
     (wal-set-u32 payload 0 (length deletes))
@@ -270,7 +270,7 @@ the reserved image area directly, avoiding a second full catalog buffer."
 
 (defun wal-encode-catalog-payload (bytes deletes)
   (multiple-value-bind (payload offset)
-      (wal-allocate-catalog-payload (length bytes) deletes)
+      (wal-encode-catalog-prefix (length bytes) deletes :reserve-image t)
     (replace payload bytes :start1 offset)))
 
 (defun wal-decode-catalog-payload (payload &key borrow-image-p)

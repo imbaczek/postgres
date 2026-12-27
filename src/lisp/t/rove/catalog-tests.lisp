@@ -3015,7 +3015,7 @@
          (multiple-value-bind (nodes bytes)
              (wal-decode-catalog-payload
               (catalog-image-bytes view (lambda (size)
-                                          (wal-allocate-catalog-payload size deletes))))
+                                          (wal-encode-catalog-prefix size deletes :reserve-image t))))
            (and (equal deletes nodes) (equalp expected bytes))))))
 
 (cl-spec:defproperty catalog-images-preserve-live-edits
@@ -3052,6 +3052,20 @@
 (rove:deftest catalog-image-printer-contract
     (unit-check-property 'catalog-images-preserve-live-edits
                          :seed 7620 :profile :normal :expected-trials 128))
+
+(rove:deftest catalog-image-requires-exact-buffer
+    (let ((bytes (string->bytes "abc")))
+      (flet ((join (length)
+               (catalog-join-image-chunks
+                (list bytes) (length bytes)
+                (lambda (n)
+                  (declare (ignore n))
+                  (values (make-array length :element-type '(unsigned-byte 8)
+                                             :initial-element 7)
+                          1)))))
+        (rove:ok (equalp (join 4) #(7 97 98 99)))
+        (rove:ok (rove:signals (join 3) 'simple-error))
+        (rove:ok (rove:signals (join 5) 'simple-error)))))
 
 (rove:deftest catalog-image-snapshots-and-rollback
     (let* ((*catalog* (make-catalog :cluster-identity "test"))

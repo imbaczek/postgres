@@ -54,18 +54,22 @@ A failed publication may warm this cache but cannot authorize a later hit."
              (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
              (replace image bytes :start1 offset)
              (incf offset (length bytes))))
-      (dolist (chunk chunks image)
+      (dolist (chunk chunks)
         (if (consp chunk)
             (loop for (bytes . more) on chunk
                   do (put bytes)
                      (when more
                        (setf (aref image offset) 32)
                        (incf offset)))
-            (put chunk))))))
+            (put chunk)))
+      ;; REPLACE can silently truncate the last fragment on a size mismatch.
+      (assert (= offset (length image)))
+      image)))
 
 (defun catalog-image-bytes (&optional database-view allocate)
   "Emit the full readable catalog, optionally substituting one detached database.
-ALLOCATE can return an octet vector and starting offset given the image size.
+Given the image size, ALLOCATE must return a simple octet vector and a starting
+offset that leaves exactly that many bytes through the end of the vector.
 Use the normal codec for field order and the standard printer for every datum.
 Splice relation bytes directly to avoid copying the entire image through a
 character stream and UTF-8 encoder on each DDL and statistics publication."

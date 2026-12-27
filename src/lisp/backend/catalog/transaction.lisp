@@ -996,7 +996,7 @@ forks. Both namespace entries retain their original publication checks."
               catalog-required-p)
       (let ((deletes (catalog-transaction-deferred-deletes transaction view)))
         (values (catalog-image-bytes view (lambda (size)
-                                            (wal-allocate-catalog-payload size deletes)))
+                                            (wal-encode-catalog-prefix size deletes :reserve-image t)))
                 view)))))
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)

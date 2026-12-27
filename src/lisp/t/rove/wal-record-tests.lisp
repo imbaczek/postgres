@@ -1242,7 +1242,7 @@
         (if chunked
             (wal-append-catalog-chunks payload 1)
             (wal-append-record +wal-record-catalog+ 0 payload 0 (length payload) nil
-                               (wal-allocate-catalog-payload (length payload) deletes :prefix-only t)))
+                               (wal-encode-catalog-prefix (length payload) deletes)))
         (finish-output stream)
         (rove:ok (= (length expected) *wal-end-lsn* (file-position stream)))
         (file-position stream 0)
