@@ -1150,6 +1150,67 @@ restart and starts fresh after a crash. Published planner statistics
 survive recovery. See [automatic ANALYZE](TODO-analyze.md) for the worker
 and test coverage.
 
+### RANGE partition maintenance
+
+This branch changes the native catalog format for all tables. Start with
+a fresh cluster and take a new base backup before initializing standbys.
+
+A single bigint, timestamp or timestamptz key can drive a one-level RANGE
+hierarchy. Preview a monthly grid anchored at the end of January, then create
+the current interval and its next two intervals in one transaction.
+
+```sql
+CREATE TABLE readings (observed_at timestamptz, value integer)
+  PARTITION BY RANGE (observed_at);
+SELECT lower_bound, upper_bound, action
+FROM plan_partition_maintenance(
+  'readings'::regclass, timestamptz '2024-01-31 00:00:00+00',
+  interval '1 month', 2, timestamptz '2024-02-29 00:00:00+00');
+
+BEGIN;
+SELECT configure_partition_maintenance(
+  'readings'::regclass, timestamptz '2024-01-31 00:00:00+00', interval '1 month', 2);
+SELECT run_partition_maintenance(
+  'readings'::regclass, timestamptz '2024-02-29 00:00:00+00', 3);
+COMMIT;
+```
+
+The first interval is `[February 29, March 31)` in UTC. Each boundary derives
+from the original anchor. Preview is read-only. The runner checks actual
+bounds under the parent lock, so repeating this call returns zero. Each
+manual batch stages up to 129 actions and follows the caller's transaction.
+A rollback also undoes the batch.
+
+Retention and automatic execution are separately opt-in. The following
+policy keeps six previous grid intervals plus the active and future ranges.
+Older leaves become independent tables when their upper bound reaches or
+precedes the cutoff. Use `drop` only to delete those tables and their data.
+Use `none` to clear retention.
+
+```sql
+SELECT configure_partition_retention('readings'::regclass, 6, 'detach');
+SELECT configure_partition_automation('readings'::regclass, true);
+SELECT queue_status, next_action, next_lower, next_upper, work_performed,
+       pending_analyze, last_completed_phase, failed_action, failed_lower,
+       failed_upper, last_error, next_retry_at
+FROM partition_maintenance_status('readings'::regclass);
+```
+
+The scheduler uses the current UTC clock. For automatic bigint policies
+both the key and origin count **whole Unix seconds** and the stride is in
+seconds. Automatic fixed strides must span at least one minute. A manual
+bigint policy can use any positive integer step with a caller-supplied clock.
+
+Each writable-server turn commits at most one create, detach or drop. New automatic
+leaves carry an ANALYZE request through restart. Conflicts pause that parent,
+and timeouts retry after a delay. The failed action can differ from the
+next action when both creation and retention are due. Disable automatic
+work with `configure_partition_automation('readings'::regclass, false)`.
+For manual retention, `run_partition_retention(parent, as_of, max_actions)`
+returns the affected child OIDs, bounds and actions. See the
+[partitioning guide](TODO-partitioning.md#p18-partition-maintenance) for
+limits, locking, recovery and verification.
+
 ## Logical replication
 
 `./pg-lisp-subscribe` defaults to extension mode between two `pg-lisp` servers. It creates a

@@ -2,7 +2,9 @@
 
 [P17](#p17-range-partitioning) covers table structure, routing, queries and recovery.
 [P18](#p18-partition-maintenance) uses those operations for maintenance policies.
-The catalog format changes in place. Start with a new cluster.
+The native catalog format changed. Initialize a fresh cluster, take a new
+base backup and seed standbys from that backup using the same build.
+Earlier catalogs, backups and WAL are unsupported.
 
 ## P17 RANGE partitioning
 
@@ -233,10 +235,11 @@ done
 Three fresh pairs per case loaded 65,536 rows on one CPU. Each pair
 timed a routed INSERT SELECT, a payload update, a key update reversing
 the row distribution across leaves, and an unqualified DELETE. Each
-phase checked the result before continuing. The timestamptz case used a
-127-byte varchar and the others an eight-byte payload. The indexed runs
-added a primary key. RSS growth includes setup and all preceding phases
-since each server reported ready. Columns show independent medians.
+phase checked the result before continuing. The bigint case used an int4
+payload, timestamp used int8 and timestamptz used a 127-byte ASCII varchar.
+The indexed runs added a primary key. RSS growth includes setup and all
+preceding phases since each server reported ready. Columns show independent
+medians.
 
 At 8, 64 and 256 leaves the 36 heap cases took 1.06–3.00× C CPU and
 0.44–2.47× C RSS growth. The 36 indexed cases took 1.32–3.46× C CPU and
@@ -269,6 +272,33 @@ wide DELETE from 28.20 to 9.26 MiB.
 The local archive `pg-lisp-p17-dml.sEmziolf` contains both matrices,
 individual samples, profiles, paired outcomes, timings, checksums and
 runtime identity. Tests and measurements ran on noswap tmpfs.
+
+#### Write matrix after P18 qualification
+
+The repeat at `d72a625f69b` met the 3× C target in **71 of 72 CPU cases
+and all 72 RSS growth cases**. The only CPU miss was the indexed move
+across 256 leaves with a timestamptz key and 127-byte ASCII payload.
+It took **3.24× C CPU** and 1.16× C RSS growth. The same move at 64 leaves
+took 2.73× C CPU. Across the matrix, heap CPU ranged from 1.39× to 2.88× C,
+indexed CPU from 1.32× to 3.24× C and RSS growth from 0.55× to 2.33× C.
+
+The workload and sample count match the earlier matrix. CPU ratios are
+medians of paired ratios. Durations in milliseconds and memory in MiB
+are independent medians. RSS growth uses each process's own ready value.
+
+| Layout | Key | Leaves | C CPU | Lisp CPU | CPU ratio | C ready / peak / growth | Lisp ready / peak / growth | Lisp allocation |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| heap | timestamptz | 256 | 61.03 | 153.36 | 2.48 | 13.94 / 90.40 / 76.22 | 153.21 / 240.92 / 87.70 | 49.35 |
+| indexed | bigint | 256 | 89.10 | 218.60 | 2.49 | 13.99 / 67.54 / 53.52 | 153.27 / 230.12 / 76.65 | 87.78 |
+| indexed | timestamp | 256 | 89.93 | 226.15 | 2.55 | 14.12 / 67.98 / 53.85 | 153.23 / 228.64 / 75.41 | 84.76 |
+| indexed | timestamptz | 8 | 101.73 | 280.13 | 2.75 | 13.94 / 75.41 / 61.61 | 153.28 / 244.16 / 90.93 | 95.10 |
+| indexed | timestamptz | 64 | 102.19 | 278.80 | 2.73 | 14.00 / 81.39 / 67.57 | 153.21 / 248.04 / 94.81 | 93.21 |
+| indexed | timestamptz | 256 | 100.67 | 325.80 | 3.24 | 14.05 / 102.76 / 88.76 | 153.31 / 256.10 / 102.82 | 108.35 |
+
+UPDATE reuses B-tree probe buffers within a statement. Large WAL page
+maps track the highest visible block per relation and fork. Spilled pages
+use positional I/O. The paired DML tests also roll back a shuffled move,
+then repeat it with dirty pages forced to spill and verify the index.
 
 ### 4. Attachment, detachment and indexes
 
@@ -565,8 +595,8 @@ was 41.3 MiB for C and 58.9 MiB for Lisp. No phase exceeded 3×.
 
 `configure_partition_maintenance(parent, origin, stride, horizon)` stores a
 versioned policy on the RANGE parent for bigint, timestamp or timestamptz. It
-returns the new revision. The policy survives rename and WAL recovery; dropping
-the parent removes it. `run_partition_maintenance(parent, as_of, max_actions)`
+returns the new revision. The policy survives rename and WAL recovery.
+Dropping the parent removes it. `run_partition_maintenance(parent, as_of, max_actions)`
 stages 1–129 missing leaves in the caller's transaction and returns the create
 count. It never commits for the caller. A second call skips exact intervals.
 Overlapping ranges and occupied proposed names report conflicts. The limit
@@ -579,6 +609,12 @@ P17 stager creates child heaps, TOAST, inherited constraints and indexes from
 typed planner bounds. Catalog validation rejects a persisted policy bound to
 the wrong parent or carrying an invalid key or stride. Policy revisions also
 advance the class definition revision used by catalog conflict checks.
+The on-disk policy format has its own version, currently 1. Startup rejects
+a missing or unfamiliar version before dispatch. It recomputes all requested
+bounds at the origin using the key's declared precision. A horizon that
+overflows or a boundary that requires rounding fails catalog validation.
+The SQL policy revision is a separate positive bigint and can change without
+altering the format version.
 
 `t/partition-maintenance-run.py` checks transaction and savepoint rollback,
 reconfiguration, rename, drop/recreate, bounded conflicts, read-only rejection,
@@ -609,8 +645,8 @@ when revised.
 
 `run_partition_retention(parent, as_of, max_actions)` stages at most 129
 oldest eligible leaves in the caller's transaction and returns their exact
-child OIDs, deparsed half-open bounds and actions. Eligibility requires a
-upper bound at or before the anchored cutoff. The active cell,
+child OIDs, deparsed half-open bounds and actions. A leaf qualifies when its
+upper bound is at or before the anchored cutoff. The active cell,
 precreated future cells and MAXVALUE upper bounds remain protected. A cutoff
 before the finite key domain yields no work. Timestamp infinity clocks fail
 with `22023`.
@@ -624,8 +660,8 @@ blocking DETACH or one grouped DROP, so active direct reads and writes finish
 before the change. The reported rows are returned only after the full
 batch stages. SQL tests cover gaps, cutoff equality, MINVALUE, MAXVALUE,
 timestamp month edges, read and write waits, a queued VACUUM FULL rewrite,
-dependency rejection, rollback,
-and committed and uncommitted SIGKILL replay. Rove and cl-spec check the
+dependency rejection, rollback and SIGKILL replay of committed and
+uncommitted batches. Rove and cl-spec check the
 bounded prefix and minimum-domain cases. The native procedure inventory
 covers OIDs 16008–16011. Tests and measurements run on a private ramdisk.
 
@@ -656,57 +692,51 @@ CPU ranged 0.20–2.63× C.
 
 ### 4. Automatic temporal maintenance
 
-`configure_partition_automation(parent, enabled)` opt-ins a configured
-bigint, timestamp or timestamptz RANGE parent. The flag is durable and revises the
-policy; grid and retention changes preserve it. Automatic bigint policy
-keys are Unix seconds since 1970-01-01 00:00:00 UTC. Fixed time and bigint
-strides must be at least one minute in their respective units, so a short
-grid cannot demand unbounded leaf creation from the one-action scheduler.
+Use `configure_partition_automation(parent, enabled)` to opt a configured
+bigint, timestamp or timestamptz RANGE parent into automatic work. The flag
+is durable and changes the policy revision. Grid and retention changes
+preserve it. Automatic bigint keys count whole Unix seconds since
+1970-01-01 00:00:00 UTC. Fixed time and bigint strides must be at least one
+minute in their respective units, so a short grid cannot demand unbounded
+leaf creation from the one-action scheduler.
 
 One P14 source scans writable catalog state for the oldest eligible parent.
 Each turn creates one missing grid cell or performs one retention action in
 a dedicated backend transaction. Creation and retention alternate when both
-are due. The existing parent relation gate serializes manual and automatic
-work. The automatic job rechecks the captured policy revision under that
-gate, so a concurrent disable or reconfiguration wins before staging if it
-gets the gate first. Each turn has a five-second statement deadline; errors
-back off per parent, and a policy or descriptor change resets the retry
-basis. Eligible parents rank by last attempt; idle plans pause until a
-structural change or a capped clock recheck, and fast clock cells cannot
-erase an error backoff. Name/bound conflicts pause the affected parent;
-removing a conflicting name or changing the policy/descriptor releases the
-pause. Promotion clears the former source's queue and replans from the
-committed catalog. Automatic creation stores a P15 ANALYZE request on each
+are due. The parent relation gate serializes manual and automatic work.
+The automatic job rechecks the parent OID, policy revision, descriptor
+generation and clock cell before planning and under the DDL gates. It checks
+the clock cell and writable incarnation again before committing. A clock
+rewind during a reader wait can make an expired leaf current again. The job
+discards its stale work and the next pass replans. A manual call keeps its
+explicit `as_of` throughout the batch.
+
+Each turn has a five-second statement deadline. Failures unwind the
+transaction and release gates before reporting the error. A retryable error
+backs off for 2, 4, 8, 16, 32 and then 60 seconds per parent. A policy or
+descriptor change resets that retry basis. Eligible parents rank by last
+attempt. An idle plan waits for a structural change, a clock-cell transition
+or a 60-second recheck. Fast clock cells cannot erase an error backoff.
+Name and bound conflicts pause the affected parent. Removing a conflicting
+name or changing the policy or descriptor releases the pause. Promotion
+clears the former source's queue and replans from the committed catalog.
+Automatic creation stores a P15 ANALYZE request on each
 new leaf in the same catalog commit. P15 discovers it after a cold start and
 clears it with the statistics publication. Detach clears a pending request.
 
 The RAM-disk integration schedule covers zero extension-worker capacity,
 transactional opt-in rollback, creation and retention, committed-leaf
-ANALYZE for temporal and bigint keys, a long reader lock with bounded retry, concurrent disable at the
-action boundary, two-parent fairness, standby suppression and promotion.
+ANALYZE for temporal and bigint keys, a long reader lock with bounded retry,
+concurrent disable at the action boundary, two-parent fairness, standby
+suppression and promotion.
 Rove covers the policy codec and catalog validation. The native routine
 inventory includes OID 16012.
 
-The RAM-disk paired C/Lisp workload measures two single-cell CREATE actions
-and two ANALYZE publications after the automatic policy is already enabled.
-  Its completion probe reads scheduler/durable-leaf state, with SQL catalog checks
-outside the CPU sample. The 8/64/128-leaf bigint, timestamp and
-timestamptz holdouts took 5.5–28.0× C CPU plain and 3.9–25.7× C CPU with
-indexed 127-byte ASCII payload. Ready-state peak RSS growth was
-32 KiB–1.8 MiB plain and 72 KiB–7.6 MiB indexed; C grew 0–668 KiB
-and 16–648 KiB respectively.
-Lisp allocated 9.5–47.6 MiB plain and 9.7–54.3 MiB indexed. Each case
-used one sample on a cumulatively growing catalog, so the ratios include
-previous cases' objects. C resource samples cover its connection backend;
-Lisp samples cover the server's scheduler, WAL writer and probe thread too.
-The enabled, converged scheduler consumed about
-2–3 ms CPU and 0.13–0.16 MiB allocation per 1.1-second idle sample.
-Both engines produced the same bounds and two analyzed leaves. The CPU
-target is unmet: each of the two one-cell DDL transactions and two P15
-ANALYZE publications serializes a full catalog image in Lisp, whereas C
-updates individual catalog tuples. The benchmark keeps the per-action
-transaction contract; grouped manual creation is measured separately in
-P18.2.
+While idle, the scheduler waits one second between checks. After a
+committed RANGE action or its requested ANALYZE, it checks the shared
+queue again after 5 ms. Each check preserves mandatory freeze
+priority, source rotation and individual retry deadlines. The backend
+releases transaction resources between turns.
 
 ### 5. Status and restart reconciliation
 
@@ -714,17 +744,20 @@ P18.2.
 committed policy revision, descriptor generation, key and stride, horizon,
 retention rule, exact next action and bounds, last success/error, retry count,
 next retry time, completed action count, pending P15 requests and queue state.
-The action follows the scheduler's create/retention alternation. Invalid
-plans remain readable with `next_action = 'plan'`, NULL bounds, the SQL error
-in `last_error` and `queue_status = 'invalid'`. A conflict reports its actual
+The next action follows the scheduler's create/retention alternation.
+`last_completed_phase` records the most recent committed phase. During
+backoff, `failed_action`, `failed_lower` and `failed_upper` identify the
+failed interval independently of the next phase. Invalid plans remain
+readable with `next_action = 'plan'`, NULL bounds, the SQL error in
+`last_error` and `queue_status = 'invalid'`. A conflict reports its actual
 action and bounds, then remains paused until its basis changes. The scheduler
 carries the last attempted phase separately from the last completed action,
 so a retryable failure cannot starve the other due phase. A paused invalid
 plan is reconsidered when the clock crosses into a new policy grid cell.
-The scheduler
-counters and timestamps describe the current writable source incarnation;
-policy, hierarchy and P15 requests are durable. A cold start reconstructs
-eligibility from the catalog without replaying a volatile queue.
+Scheduler counters and timestamps describe the current writable source
+incarnation. The policy, hierarchy and P15 requests are durable. A cold
+start reconstructs eligibility from the catalog without replaying a
+volatile queue.
 `queue_status = 'analyze_blocked'` identifies a durable P15 request held by
 global or leaf autovacuum settings.
 
@@ -739,15 +772,118 @@ the commit boundary. Rove checks phase alternation after a failed attempt and
 invalid-plan recovery at a new clock cell.
 Run `t/partition-automation-restart.py` with `TMPDIR` on a RAM disk.
 
-The post-reconciliation performance pass repeated paired C/Lisp work on
-bigint, timestamp and timestamptz parents with 8 and 128 starting leaves,
-plain and with indexed 127-byte ASCII payload. Across those 12 one-sample
-holdouts, Lisp CPU was 9.5–22.8× C plain and 8.9–23.3× C indexed.
-Ready-state peak RSS growth was 48–1924 KiB plain and 44–9300 KiB
-indexed, against C's 12–732 KiB and 16–648 KiB respectively. Lisp
-allocated 57.1–80.1 MiB plain and 57.3–88.4 MiB indexed. The 3× CPU
-target remains unmet; structural commits and subsequent P15 publications
-each serialize the full catalog image. The benchmark includes the whole
-Lisp server but only C's connection backend, so the ratios are scoped to
-this workload rather than an engine-wide claim. The idle scheduler still
-used about 2–3 ms CPU and 0.13–0.16 MiB allocation per 1.1-second sample.
+The original post-reconciliation performance pass reported 9.5–22.8× C CPU
+plain and 8.9–23.3× C indexed. It repeatedly evaluated control expressions
+while waiting for work, which inflated allocations. The paired qualification
+below replaces that measurement with one compiled wait per case.
+
+### 6. Scheduler and publication qualification
+
+The event test advances a controlled UTC clock over seven positions on
+each of two grids, including a rewind and a forward jump. It checks the
+January 31 month anchor through February 29 and a leap-day daily grid.
+For 56 inserts around the boundaries, it compares parent rows, individual
+leaf rows and detached tables with explicit DDL on C. A second schedule
+holds a reader while a DROP waits, moves the clock back across the cutoff,
+then verifies the newly current row survived.
+
+The ownership test redelivers the same closure, races a manual batch against
+the scheduler in both orders and changes the parent name, OID and policy at
+the selection barrier. It checks the dropped parent's retired entry as well
+as the replacement. SIGHUP drains active work, and a fast shutdown leaves
+an interrupted action for the next writable server. The restart tests
+also kill a server before the DDL terminal and inspect the recovered
+bounds and row witnesses before the first retry. These SIGKILL checks
+cover process crashes on a private RAM disk. They do not model power loss
+or a storage controller that loses acknowledged writes.
+
+The native engine still publishes a complete catalog image. It uses one
+detached table map for conflict checks and commit preparation. Loading a
+catalog checks both ends of each partition link before sharing the immutable
+bound. A weak cache keeps UTF-8 bytes and a detached snapshot for each
+relation whose encoding fits in 64 KiB. Each reuse compares all encoded
+fields, including column definitions, bound links and mutable strings.
+Aborted changes cannot authorize a stale image. Uncacheable objects and
+larger encodings use the catalog printer.
+
+Transactional DDL writes the catalog directly into a payload after its
+file-delete prefix. The encoder checks the exact end offset. Even a small
+transactional catalog goes to WAL as one or more chunks followed by the
+transaction commit record. A displaced view lets synchronous publication
+write just the catalog bytes to disk.
+
+A standalone save, including ANALYZE, uses one WAL record if the header,
+prefix and catalog fit in a 16 MiB segment. The writer computes the checksum
+over the prefix and image slices without joining them. Larger standalone
+saves use chunks and a catalog commit record. The WAL tests check both
+sides of that size boundary with pending file deletes and exercise restart
+after a multi-segment publication.
+
+The relation codecs omit default fields such as empty statistics and the
+usual valid-index flag. The encoder, decoder and snapshot comparison share
+the same defaults. Setting an index invalid stores an explicit NIL, and
+restoring validity removes the field again. This changes the native catalog
+encoding even for ordinary tables.
+
+A writer can reuse one octet buffer up to 1 MiB from assembly through
+local application of the durable image. Each save has an exact-length view.
+WAL sees only that span for the checksum, record length and file write.
+A nested save, an oversized image or a save outside the writer lock uses
+independent storage. Backup and promotion keep their own images.
+
+#### Automatic maintenance measurements
+
+`t/partition-automation-performance.py` compares the P18.5 build
+(`2aa7c47d860`) and the qualified engine (`b45eb410149`) against C
+PostgreSQL 20devel (`0e073152f5f`) on one CPU and private noswap tmpfs.
+Each of three fresh pairs per layout runs the bigint, timestamp and
+timestamptz cases in that order, with 8 then 128 initial leaves per key.
+The catalog accumulates across these six cases. Indexed leaves each start
+with one indexed 127-byte ASCII value. C runs two CREATEs and two ANALYZEs
+directly. Lisp resumes a selected automatic job and waits for both new
+leaves and their P15 ANALYZEs. C has no equivalent scheduler.
+
+Across the 12 cases, the median paired CPU ratio fell from 12.87× to
+2.90× C. Six case medians still exceeded 3×, with a maximum of 3.60×.
+Median Lisp allocation per case fell from 15.04 to 0.83 MiB. The median
+elapsed time including scheduler waits fell from 3.11 s to 126 ms.
+The 18 separate 1.1-second idle samples used a median 2.13 ms of CPU,
+128 KiB of allocation and zero additional peak RSS.
+
+The table shows the last case in each sequence. CPU and allocations cover
+the two creates and two analyses. Memory includes setup and all SQL result
+checks through the final case. Each engine starts at its own ready RSS.
+The harness preserves the high-water mark across resets and samples both
+engines after verification, before the final Lisp-only idle window. The
+earlier 1.64 MiB plain reading ended before the final checks. The matching
+post-verification measurement is 3.98 MiB. The short action windows alone
+had at most 16 KiB of median Lisp growth and give unstable RSS ratios.
+
+| Build | Layout | C / Lisp CPU ms | CPU ratio | C ready / peak / growth MiB | Lisp ready / peak / growth MiB | Lisp allocation MiB |
+| --- | --- | ---: | ---: | --- | --- | ---: |
+| P18.5 | plain | 1.27 / 25.18 | 19.23 | 14.40 / 24.41 / 10.01 | 153.80 / 204.59 / 50.79 | 24.10 |
+| qualified | plain | 1.27 / 4.66 | 3.52 | 14.34 / 24.42 / 10.08 | 154.12 / 158.09 / 3.98 | 0.99 |
+| P18.5 | indexed | 1.53 / 34.76 | 22.42 | 14.15 / 39.51 / 25.37 | 153.36 / 257.69 / 104.23 | 32.34 |
+| qualified | indexed | 1.59 / 5.71 | 3.60 | 14.18 / 39.76 / 25.43 | 154.12 / 189.90 / 35.71 | 1.25 |
+
+#### Queue under load
+
+`t/partition-automation-queue.py` uses one maintenance backend,
+`max_worker_processes = 0`, hourly Unix-second keys, one future interval
+and DETACH with zero past intervals retained. Each parent starts with two
+leaves. A deliberate name conflict blocks one parent until the test removes
+the conflict. Every run committed at most one action per turn. The
+24-parent run completed 48 actions and one failed attempt. The 64-parent
+holdout completed 128 actions and one failed attempt.
+
+| Build | Parents | Elapsed s | First turn p95 / max s | Longest DDL gate ms | Foreground p95 / p99 ms | Catalog before / after bytes |
+| --- | ---: | ---: | --- | ---: | --- | --- |
+| Before scheduler changes (`99ae7c5bb54`) | 24 | 73.00 | 43.89 / 45.89 | 20.12 | 1.37 / 1.61 | 59,786 / 77,573 |
+| Qualified | 24 | 2.36 | 2.10 / 2.11 | 32.72 | 0.79 / 1.11 | 41,754 / 54,029 |
+| Qualified | 64 | 3.11 | 2.42 / 2.45 | 6.69 | 0.78 / 0.92 | 110,754 / 143,870 |
+
+The qualified 24-parent row shows medians of three runs. Its longest
+individual gate hold reached 38.98 ms, above the single baseline run.
+The holdout is one run. The local archive
+`pg-lisp-p18-qualification.efd75c21f93` includes the write and scheduler
+samples, exact commands, runtime identities, failure logs and reruns.
