@@ -9,12 +9,14 @@
 (defstruct index-am
   "The catalog names the method. Only the access method knows what its
 cursor returns. A lossy candidate never supplies order or proves a qual."
-  oid name candidates init build insert insert-batch open next close vacuum-page)
+  oid name candidates init build insert insert-batch open next close vacuum)
 
 (defparameter +index-access-methods+
   (list (make-index-am :oid +sql-btree-access-method-oid+ :name :btree :candidates :ordered-tid)
         (make-index-am :oid +sql-gin-access-method-oid+ :name :gin :candidates :tid
                        :init 'gin-init :build 'build-gin-index
+                       :insert 'gin-insert-unlocked :insert-batch 'gin-insert-batch-unlocked
+                       :vacuum 'gin-vacuum-delete-from-store
                        :open 'gin-open-scan :next 'gin-next-tid :close 'gin-close-scan)
         (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range)))
 
@@ -134,3 +136,14 @@ The catalog and relfile carry independent identities. Check the latter on page a
   (if (btree-index-p index)
       (btree-init (pg-index-relfilenode index))
       (funcall (index-am-init (index-access-method (pg-index-method index))) index)))
+
+(defun index-vacuum-delete-from-store (index dead stop-requested-p write-interval)
+  "TOAST and standalone heap vacuum callers supply a B-tree node.
+Catalog callers pass the descriptor protected by the maintenance grant."
+  (if (or (integerp index) (btree-index-p index))
+      (btree-vacuum-delete-from-store (if (integerp index) index (pg-index-relfilenode index))
+                                      dead :stop-requested-p stop-requested-p
+                                           :maintenance-write-interval write-interval)
+      (let ((method (index-access-method (pg-index-method index))))
+        (unless (eq (index-am-candidates method) :block-range)
+          (funcall (index-am-vacuum method) index dead stop-requested-p write-interval)))))

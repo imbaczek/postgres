@@ -25,30 +25,36 @@ precede scanning. Registration and locking remain the caller's responsibility."
                     ,@(when decode-through `(:decode-through ,decode-through))))))
 
 (defun scan-select-index (table path snapshot callback &optional environment)
-  "Scan matching index TIDs and pass visible heap tuples to CALLBACK.
-
-Evaluate the parameter key once before restoring domain coverage; key evaluation
-can itself park.  A new cursor restores coverage if an earlier park released it."
-  (let* ((idx (select-scan-path-index path))
-         (relfilenode (pg-class-relfilenode table))
-         (key (select-scan-index-key table path environment)))
-    (when key
-      (call-with-current-select-index-domain
-       (pg-index-relfilenode idx)
-       (lambda ()
-         (call-with-select-btree-cursor
-          (pg-index-relfilenode idx) key
-          (lambda (cursor lease)
-            (call-with-select-index-cursor
-             cursor lease
-             (lambda (tid)
-               (check-for-interrupts)
-               (let ((tuple (heapam-get-tuple relfilenode (car tid) (cdr tid)
-                                              (pg-class-columns table))))
-                 (when (and tuple (htup-visible-p tuple snapshot))
-                   (let ((row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
-                     (let ((*select-toast-demand* nil))
-                       (funcall callback row))))))))))))))
+  "Fetch candidates under the registered snapshot. Evaluate a B-tree
+parameter before restoring domain coverage because evaluation can park.
+Only the caller evaluates the full predicate on each visible tuple."
+  (let ((index (select-scan-path-index path))
+        (node (pg-class-relfilenode table)))
+    (flet ((visit (block offset)
+             (check-for-interrupts)
+             (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
+               (when (and tuple (htup-visible-p tuple snapshot))
+                 (let ((row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
+                   (let ((*select-toast-demand* nil))
+                     (funcall callback row)))))))
+      (if (btree-index-p index)
+          (let ((key (select-scan-index-key table path environment)))
+            (when key
+              (call-with-current-select-index-domain
+               (pg-index-relfilenode index)
+               (lambda ()
+                 (call-with-select-btree-cursor
+                  (pg-index-relfilenode index) key
+                  (lambda (cursor lease)
+                    (call-with-select-index-cursor cursor lease
+                                                   (lambda (tid) (visit (car tid) (cdr tid))))))))))
+          (multiple-value-bind (pull retire) (make-lossy-index-puller path)
+            (unwind-protect
+                 (loop for tid = (funcall pull)
+                       while tid
+                       when (eq :stop (visit (ash tid -16) (ldb (byte 16 0) tid)))
+                         return :stop)
+              (funcall retire)))))))
 
 (defun scan-select-path (table relfilenode path snapshot callback
                          &optional environment)

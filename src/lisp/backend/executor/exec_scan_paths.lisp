@@ -242,6 +242,18 @@ B-tree descent CPU follows btcostestimate and is paid on every probe."
     (values (+ startup (* 4.0d0 (/ heap-reads loops)) (* 0.015d0 index-rows))
             index-rows startup)))
 
+(defun gin-scan-cost (query pages candidates levels)
+  "Charge one entry search per token and the packed posting pages.
+Like cost_bitmap_heap_scan, interpolate heap I/O from random to
+sequential as the TID-ordered stream visits more of the heap."
+  (let* ((searches (length (gin-query-tokens query)))
+         (startup (* 4.0d0 levels searches))
+         (postings (ceiling candidates +gin-posting-capacity+))
+         (heap-pages (planner-random-heap-page-estimate pages candidates))
+         (page-cost (- 4.0d0 (* 3.0d0 (sqrt (/ (float heap-pages 1.0d0) pages))))))
+    (values (+ startup (* 4.0d0 postings) (* heap-pages page-cost) (* 0.015d0 candidates))
+            candidates startup)))
+
 (defun select-scan-path-cost (table path)
   "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
 
@@ -260,6 +272,9 @@ than a configurable cost GUC surface."
                (startup-cost (* 4.0d0 levels))
                (range (select-scan-path-range path))
                (ordered (and range (select-index-range-ordered-p range))))
+          (when (eq (pg-index-method index) :gin)
+            (return-from select-scan-path-cost
+              (gin-scan-cost (select-scan-path-key path) pages index-rows levels)))
           (if (and range (not ordered) (> (select-index-range-loop-count range) 1)
                    (<= (+ pages index-pages) *smgr-clean-limit-pages*))
               (repeated-index-scan-cost rows pages index-pages levels selectivity index-rows
@@ -1061,6 +1076,48 @@ exact conjunct match remains a runtime filter."
                  (* rows (or adjustment 1.0d100)))
               rows startup))))
 
+(defun gin-constant-query (qual attnum)
+  "Restrict extraction to analyzed literals. Never run an arbitrary
+SQL expression at plan time or capture a parameter from an earlier Bind."
+  (when (and (eq (first qual) :binop)
+             (member (second qual) '("@>" "?" "?|" "?&") :test #'equal)
+             (eq (first (third qual)) :col)
+             (eql (second (third qual)) attnum)
+             (eq (expr-type (third qual)) :jsonb))
+    (let* ((right (fourth qual))
+           (value (case (first right)
+                    (:const (second right))
+                    (:array
+                     (when (and (eq (expr-type right) :text-array)
+                                (every (lambda (item) (eq (first item) :const)) (second right)))
+                       (map 'vector #'second (second right))))))
+           (query (when value (jsonb-gin-query (second qual) value))))
+      ;; Opening a posting cursor retains up to one page per token.
+      (when (and query (<= (* +blcksz+ (length (gin-query-tokens query))) (effective-query-work-memory-bytes)))
+        query))))
+
+(defun gin-query-selectivity (table attnum query)
+  "Estimate candidate rows, including nested hits. A conjunction needs
+at most its shortest posting. A disjunction may visit every input row."
+  (let* ((stats (table-statistics-column table attnum))
+         (frequencies (and stats (pg-column-statistics-gin-token-frequencies stats))))
+    (flet ((frequency (token)
+             (or (cdr (assoc (postgres-hash-octets token) frequencies)) 0.001d0)))
+      (min 1.0d0 (reduce (if (eq (gin-query-mode query) :and) #'min #'+)
+                         (gin-query-tokens query) :key #'frequency)))))
+
+(defun lossy-index-paths (table indexes conjuncts)
+  "Candidate methods never claim ordering or remove a heap qualification."
+  (loop for index in indexes
+        when (and (eq (pg-index-method index) :gin) (usable-plain-index-p index))
+          append (loop with attnum = (first (pg-index-columns index))
+                       for qual in conjuncts
+                       for query = (gin-constant-query qual attnum)
+                       when query
+                         collect (make-select-scan-path
+                                  :kind :index-scan :index index :qual qual :key query
+                                  :selectivity (gin-query-selectivity table attnum query)))))
+
 (defun choose-filtered-scan-path (table indexes conjuncts comparisons
                                   &key (column-offset 0) join-relation-p outer-relations)
   "Return the best unordered path and its filter cost when already computed."
@@ -1075,7 +1132,8 @@ exact conjunct match remains a runtime filter."
                                                                   (unless join-relation-p conjuncts)))
                                when path collect path))
                        (unless (or join-relation-p (null conjuncts))
-                         (expression-index-equality-paths table conjuncts indexes))))))
+                         (nconc (expression-index-equality-paths table conjuncts indexes)
+                                (lossy-index-paths table indexes conjuncts)))))))
     (when outer-relations
       (dolist (path (rest candidates))
         (let ((range (select-scan-path-range path)))

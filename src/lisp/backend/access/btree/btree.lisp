@@ -3124,24 +3124,26 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
           (btree-vacuum-copy-leaf-with-postings page dead)
           (btree-vacuum-copy-leaf-survivors page dead)))))
 
-(defun btree-vacuum-delete-page-tids (relfilenode block dead handle scratch)
+(defun btree-vacuum-delete-page-tids (relfilenode block dead handle scratch rebuild)
   (let ((replacement
           (with-buf-read-page (page relfilenode block :main scratch handle)
-            (when (and page (= (btree-page-type page) +btree-page-leaf+))
-              (btree-vacuum-rebuild-leaf page dead)))))
+            (if rebuild
+                (funcall rebuild block page dead)
+                (when (and page (= (btree-page-type page) +btree-page-leaf+))
+                  (btree-vacuum-rebuild-leaf page dead))))))
     (when replacement
       ;; The caller's relation gate keeps the leaf stable after the borrow ends.
-      ;; Rebuilding writes into a zeroed page, so the gap has no older data.
+      ;; Only the B-tree rebuild promises a zeroed gap.
       (with-wal-page-batch
         (buf-write relfilenode block replacement :main :recycle nil
-                   (if *wal-certified-page-gaps-p*
+                   (if (and (not rebuild) *wal-certified-page-gaps-p*)
                        (- (page-upper replacement) (page-lower replacement))
                        0))
         (btree-record-mutation relfilenode))
       t)))
 
 (defun btree-vacuum-scan-tids (relfilenode dead nblocks
-                               &key exclusive after-page-function stop-requested-p maintenance-write-interval)
+                               &key exclusive after-page-function stop-requested-p maintenance-write-interval rebuild)
   (let* ((handle (make-buf-page-handle))
          (scratch (make-page))
          (*smgr-read-window* (when (>= nblocks 4) (make-smgr-read-window scratch nblocks)))
@@ -3151,10 +3153,12 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
       (when (and stop-requested-p (funcall stop-requested-p))
         (return-from btree-vacuum-scan-tids :stopped))
       (check-for-interrupts)
-      (let ((result (if exclusive
-                        (btree-vacuum-delete-page-tids relfilenode block dead handle scratch)
-                        (with-btree-relation-lock (relfilenode :stop-requested-p stop-requested-p)
-                          (btree-vacuum-delete-page-tids relfilenode block dead handle scratch)))))
+      (let ((result (flet ((prune ()
+                             (btree-vacuum-delete-page-tids relfilenode block dead handle scratch rebuild)))
+                      (if exclusive
+                          (prune)
+                          (with-btree-relation-lock (relfilenode :stop-requested-p stop-requested-p)
+                            (prune))))))
         (cond ((eq result :stopped) (return-from btree-vacuum-scan-tids :stopped))
               (result
                (incf writes)
@@ -3167,18 +3171,19 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
       (when (and after-page-function (not exclusive))
         (funcall after-page-function relfilenode block)))))
 
-(defun btree-vacuum-delete-from-store (relfilenode dead &key after-page-function stop-requested-p maintenance-write-interval)
+(defun btree-vacuum-delete-from-store (relfilenode dead &key after-page-function stop-requested-p maintenance-write-interval rebuild)
   "Remove index entries in DEAD, retrying before a write-locked final scan.
 Commit accepted index edits before returning, including on cooperative stop.
 A heap batch can reuse the same store for sequential index scans.
 MAINTENANCE-WRITE-INTERVAL allows incremental publication between page locks
-during the retryable scan. The final pass keeps its relation lock until commit."
+during the retryable scan. The final pass keeps its relation lock until commit.
+REBUILD supplies another TID method's (block, borrowed page, dead) callback."
   (when dead
     (let ((retries 0))
       (flet ((scan-and-commit (exclusive)
                (let ((outcome (btree-vacuum-scan-tids
                                relfilenode dead (buf-nblocks relfilenode)
-                               :exclusive exclusive :after-page-function after-page-function
+                               :exclusive exclusive :rebuild rebuild :after-page-function after-page-function
                                :stop-requested-p stop-requested-p
                                :maintenance-write-interval
                                (unless exclusive maintenance-write-interval))))

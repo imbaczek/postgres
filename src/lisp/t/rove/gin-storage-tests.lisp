@@ -96,7 +96,71 @@
          (build-index-entries index table :detached-p t :removal-horizon 3)
          (smgr-close-all)
          (rove:ok (pg-index-valid-p index))
+         (let* ((path (make-select-scan-path :kind :index-scan :index index :key (jsonb-gin-query "?" "x")))
+                (visited 0)
+                (hits 0))
+           (scan-select-path table 1904 path *current-snapshot*
+                             (lambda (tuple)
+                               (incf visited)
+                               (when (sql-jsonb-exists-p (aref (htup-values tuple) 0) "x")
+                                 (incf hits))))
+           (rove:ok (= (length expected) visited))
+           (rove:ok (zerop hits))
+           (rove:ok (eq :stop
+                        (scan-select-path table 1904 path *current-snapshot* (constantly :stop)))))
          (rove:ok (equal (nreverse expected)
                          (gin-test-read index (jsonb-gin-query "?" "a"))))
          (rove:ok (equal (loop for block below 55 collect (btree-tid-key block 10))
                          (gin-test-read index (jsonb-gin-query "@>" (sql-jsonb-input "{\"a\":[10.00]}")))))))))
+
+(rove:deftest gin-posting-branch-splits-reopen-at-any-fence
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (key (jsonb-gin-text-token 1 "deep"))
+              (query (jsonb-gin-query "?" "deep"))
+              (limit 720000))
+         (with-btree-relation-lock (node)
+           (loop for start from 1 to limit by 12000
+                 do (gin-insert-groups-unlocked
+                     index (list (cons key (loop for i from start below (+ start 12000)
+                                                 collect (btree-tid-key i 1)))))))
+         (smgr-close-all)
+         (call-with-btree-relation-read-lock
+          node
+          (lambda ()
+            (let* ((entry (gin-descend node +gin-entry-root+ key))
+                   (root (page-u32 entry (1+ (gin-item entry 1))))
+                   (page (buf-read node root))
+                   (child (buf-read node (page-u32 page (gin-item page 1)))))
+              (rove:ok (= (gin-page-kind page) (gin-page-kind child) +gin-posting-branch+))
+              (let ((cursor (gin-open-scan index query)))
+                (rove:ok (loop for i from 1 to limit
+                               always (eql (gin-next-tid cursor) (btree-tid-key i 1))))
+                (rove:ok (null (gin-next-tid cursor)))))))
+         (rove:ok (equal (gin-test-read index query (btree-tid-key (- limit 3) 2))
+                         (loop for i from (- limit 2) to limit collect (btree-tid-key i 1))))))))
+
+(rove:deftest gin-vacuum-prunes-inline-and-posting-leaves
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (key (jsonb-gin-text-token 1 "tree"))
+              (small (jsonb-gin-text-token 1 "small"))
+              (tree (jsonb-gin-query "?" "tree"))
+              (inline (jsonb-gin-query "?" "small"))
+              (tids (loop for i from 1 to 6000 collect (btree-tid-key i 2)))
+              (dead (make-btree-vacuum-dead-tids (loop for i from 2 to 5999 collect (cons i 2)))))
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked index (list (cons key tids) (cons small (subseq tids 0 18)))))
+         (index-vacuum-delete-from-store index dead nil 2)
+         (smgr-close-all)
+         (rove:ok (equal (list (first tids) (car (last tids))) (gin-test-read index tree)))
+         (rove:ok (equal (list (first tids)) (gin-test-read index inline)))
+         ;; Reuse slots on a completely empty interior leaf and inline list.
+         (with-btree-relation-lock (node)
+           (gin-insert-unlocked index (sql-jsonb-input "[\"tree\",\"small\"]") 3200 2))
+         (let ((both (jsonb-gin-query "?&" #("tree" "small"))))
+           (rove:ok (equal (list (first tids) (btree-tid-key 3200 2)) (gin-test-read index both)))
+           (rove:ok (equal (list (btree-tid-key 3200 2) (car (last tids)))
+                           (gin-test-read index tree (first tids)))))))))

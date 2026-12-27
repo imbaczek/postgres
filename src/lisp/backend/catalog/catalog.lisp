@@ -173,7 +173,8 @@ so a retained plan never sees part of a change."
   distinct-count
   most-common-values
   histogram-bounds
-  correlation)
+  correlation
+  gin-token-frequencies)
 
 (defstruct pg-table-statistics
   row-count

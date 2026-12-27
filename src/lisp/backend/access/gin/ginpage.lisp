@@ -43,13 +43,16 @@ at block one, even when a split adds a level. Both trees use the main fork."
         (btree-record-mutation node))
       (mark-dirty node))))
 
+(defun gin-validate-meta (index page)
+  (unless (and (= (gin-page-kind page) +gin-meta+)
+               (= (page-u32 page 24) +gin-format+)
+               (eql (page-u32 page 28) (pg-index-opclass index)))
+    (ereport "XX001" "invalid GIN metapage for relation ~d" (pg-index-relfilenode index))))
+
 (defun gin-check-meta (index)
   (let ((node (pg-index-relfilenode index)))
     (with-buf-read-page (page node 0)
-      (unless (and (= (gin-page-kind page) +gin-meta+)
-                   (= (page-u32 page 24) +gin-format+)
-                   (eql (page-u32 page 28) (pg-index-opclass index)))
-        (ereport "XX001" "invalid GIN metapage for relation ~d" node)))
+      (gin-validate-meta index page))
     node))
 
 (defstruct (gin-writer (:constructor make-gin-writer (node)))

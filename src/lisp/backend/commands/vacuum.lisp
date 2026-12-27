@@ -2,9 +2,6 @@
 
 (in-package #:pg)
 
-(defun current-table-index-relfilenodes (table)
-  (mapcar #'pg-index-relfilenode (table-indexes table)))
-
 (defun vacuum-data-oldest-xmin (&optional exclude-snapshot)
   "Return the data removal horizon from local activity and physical feedback.
 Exclude EXCLUDE-SNAPSHOT from the local horizon."
@@ -64,7 +61,8 @@ requested relations and an ownership callback, published atomically with gates."
    (lambda ()
      (with-write-lock
        (when verify-function (funcall verify-function))
-       (list (pg-class-relfilenode table) (funcall index-provider))))
+       (let ((indexes (funcall index-provider)))
+         (list (pg-class-relfilenode table) (mapcar #'pg-index-relfilenode indexes) indexes))))
    (lambda (state) (cons (first state) (second state)))
    (lambda (relations publish)
      (unless (acquire-relation-maintenance-locks relations publish nil (not skip-busy-p))
@@ -78,7 +76,7 @@ requested relations and an ownership callback, published atomically with gates."
    (lambda (current)
      (when verify-function
        (with-write-lock (funcall verify-function)))
-     (funcall function (second current)))))
+     (funcall function (third current)))))
 
 (defun count-recovered-dead-tuples (node start end cutoff)
   "Count recovered deaths in a bounded range before vacuum can erase their XIDs."
@@ -171,7 +169,7 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
   "Vacuum one catalog relation and durably advance its relfrozenxid."
   (call-with-table-maintenance-locks
    table index-provider verify-function
-   (lambda (index-relfilenodes)
+   (lambda (indexes)
      (let* ((next-xid (next-full-xid))
             ;; C's PROC_IN_VACUUM flag keeps the vacuum statement's own
             ;; registered snapshot from holding back its removal horizon.
@@ -199,13 +197,13 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
                     (setf estimate-published-p (save-estimate pages frozen visible scanned live scanned-new t)))
                   (scan ()
                     (vacuum-heap-with-counter-feedback
-                     node index-relfilenodes oldest-xmin freeze-cutoff
+                     node indexes oldest-xmin freeze-cutoff
                      after-page-function after-batch-function :relfrozenxid old-relfrozenxid
                      :prior-density-p (and old-live old-pages (plusp old-pages))
                      :try-publish-visibility (when (and ordinary-autovacuum-p (= old-relfrozenxid new-xid))
                                                #'try-publish-visibility))))
            (multiple-value-bind (pages frozen visible scanned live scanned-new)
-               (if index-relfilenodes
+               (if indexes
                    (call-with-wal-deferred-heap-pages node #'scan)
                    (scan))
              (unless estimate-published-p
@@ -305,7 +303,7 @@ Recollect the affected grant before scanning or publishing statistics."
                             (return-from retry)))))
                  (unless heap-result
                    (setf heap-result
-                         (vacuum-catalog-relation table (lambda () (current-table-index-relfilenodes table))
+                         (vacuum-catalog-relation table (lambda () (table-indexes table))
                                                   #'verify :forced-freeze-cutoff cutoff)))
                  (vacuum-toast-relation table #'verify :forced-freeze-cutoff cutoff)
                  (return heap-result)))
@@ -635,12 +633,11 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                                                             definition-revision)
              (when autovacuum-age (return-from vacuum-database-table :stale))
              (ereport "42P01" "relation \"~a\" changed before vacuum" (pg-class-name table))))
-         (index-relfilenodes ()
-           (mapcar #'pg-index-relfilenode (table-indexes table database))))
+         (indexes () (table-indexes table database)))
     (let* ((horizon
              (unless (eq target :toast)
                (vacuum-catalog-relation
-                table #'index-relfilenodes #'verify-incarnation
+                table #'indexes #'verify-incarnation
                 :forced-oldest-xmin forced-horizon :forced-freeze-cutoff forced-horizon
                 :after-page-function after-page-function :after-batch-function after-batch-function
                 :fsync-function fsync-function :autovacuum-age autovacuum-age

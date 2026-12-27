@@ -160,7 +160,8 @@
       :components ((:file "ginpage")
                    (:file "ginbtree")
                    (:file "gininsert")
-                   (:file "ginget")))
+                   (:file "ginget")
+                   (:file "ginvacuum")))
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")

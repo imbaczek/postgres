@@ -425,6 +425,27 @@ NULLs are excluded and equal keys keep physical order, as in analyze.c."
           (/ (float (- (* count xy) sum-squared) 1.0d0)
              (- (* count squares) sum-squared)))))))
 
+(defun analyze-jsonb-token-counts (counts value)
+  "Count document frequencies, including structural false positives.
+Use bounded hash buckets for costing only. A collision can bias the
+planner toward a sequential scan but cannot remove a candidate."
+  (dolist (token (jsonb-gin-tokens value))
+    (let ((key (postgres-hash-octets token)))
+      (when (or (< (hash-table-count counts) 4096) (gethash key counts))
+        (incf (gethash key counts 0))))))
+
+(defun analyze-frequent-tokens (counts sample-size remaining)
+  "Keep repeated tokens under the sample's shared distribution budget."
+  (let ((pairs
+          (loop for key being the hash-keys of counts using (hash-value count)
+                when (> count 1)
+                  collect (cons key (min 1.0d0 (/ (float count 1.0d0) sample-size))))))
+    (loop for pair in (stable-sort pairs #'> :key #'cdr)
+          repeat (* 4 +analyze-mcv-count+)
+          while (>= (car remaining) 48)
+          do (decf (car remaining) 48)
+          collect pair)))
+
 (defun analyze-physical-column-statistics (table sample index row-count snapshot remaining
                                            &key physical-order (value-hash #'analyze-statistics-value-hash)
                                              (buckets (make-hash-table :test #'eql :size (length sample)))
@@ -438,6 +459,7 @@ REMAINING limits decoded distribution values retained across all columns."
                             (analyze-physical-column-value table item index snapshot scratch))))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-p (planner-scalar-range-type-p type))
+         (tokens (when (eq type :jsonb) (make-hash-table)))
          ;; Plain strings and byte vectors are bounded by the raw datum
          ;; cutoff. Reuse them for equality rechecks and MCVs. Decoded
          ;; arrays can be much larger, so keep just their row indexes.
@@ -458,6 +480,7 @@ REMAINING limits decoded distribution values retained across all columns."
                                          (analyze-statistics-value-equal-p
                                           value (value-at (car candidate))))
                                        (gethash key buckets))))
+                          (when tokens (analyze-jsonb-token-counts tokens value))
                           (if entry (incf (cdr entry))
                               (let ((new (cons row-index 1)))
                                 (push new entries)
@@ -478,6 +501,9 @@ REMAINING limits decoded distribution values retained across all columns."
                    (push (cons value (/ (float frequency 1.0d0) (max 1 count))) mcv))
         (setf mcv (nreverse mcv))
         (let ((statistics (analyze-finish-column-statistics row-count count null-count wide-count ordered mcv)))
+          (when tokens
+            (setf (pg-column-statistics-gin-token-frequencies statistics)
+                  (analyze-frequent-tokens tokens count remaining)))
           (when (and scalar-p (zerop wide-count))
             (let* ((bounds (analyze-scalar-histogram ordered #'value-at mcv-entries (- count null-count)))
                    (size (analyze-value-memory-estimate bounds)))

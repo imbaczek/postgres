@@ -317,7 +317,8 @@ Typed leaves use the same encoding as catalog persistence."
   (:most-common-values pg-column-statistics-most-common-values :most-common-values
                        :optional-codec catalog-expression)
   (:histogram-bounds pg-column-statistics-histogram-bounds :histogram-bounds :omit-default t)
-  (:correlation pg-column-statistics-correlation :correlation :omit-default t))
+  (:correlation pg-column-statistics-correlation :correlation :omit-default t)
+  (:gin-tokens pg-column-statistics-gin-token-frequencies :gin-token-frequencies :omit-default t))
 
 (define-catalog-codec (table-statistics nil table-statistics-matches-sexp-p) make-pg-table-statistics
   (:row-count pg-table-statistics-row-count :row-count)

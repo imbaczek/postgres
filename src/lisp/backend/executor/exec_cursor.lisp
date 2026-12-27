@@ -931,6 +931,19 @@ A join can keep the reopener alive through many subsequent memo hits."
     (unregister-select-index-probe state)
     (setf environment nil)))
 
+(defun make-lossy-index-tid-iterator (path)
+  "Use the same visible-tuple reader as a B-tree, with the full filter above it."
+  (multiple-value-bind (pull retire) (make-lossy-index-puller path)
+    (let ((row (vector 0 0)))
+      (make-sql-iterator
+       (lambda ()
+         (let ((tid (funcall pull)))
+           (when tid
+             (setf (svref row 0) (ash tid -16)
+                   (svref row 1) (ldb (byte 16 0) tid))
+             (values row t))))
+       retire))))
+
 (defun make-select-index-tid-iterator (table path environment &optional restart-pair)
   "Pull TIDs under the active index group, or read a detached scan's sealed tail.
 RESTART-PAIR admits only the portal's isolated prefix reader. A pause
@@ -938,6 +951,8 @@ copies an active cursor's tail before releasing the group's lease.
 Closing either scan discards its unread cursor without a copy.
 The iterator may reuse its TID vector. Read both slots before pulling again.
 Return the private TID state as a second value only for a streaming scan."
+  (unless (btree-index-p (select-scan-path-index path))
+    (return-from make-select-index-tid-iterator (make-lossy-index-tid-iterator path)))
   (unless *iterator-index-scan-domain-p*
     (return-from make-select-index-tid-iterator
       (make-buffered-select-index-tid-iterator table path environment)))
@@ -5001,7 +5016,7 @@ The caller must check the actual value against the indexed width."
     (let* ((relation (physical-scan-relation child relations))
            (path (matching-physical-index-path child relation))
            (index (and path (select-scan-path-index path))))
-      (when (and index (eq qual (select-scan-path-qual path))
+      (when (and index (btree-index-p index) (eq qual (select-scan-path-qual path))
                  (not (select-scan-path-range path))
                  (not (index-has-expressions-p index)) (not (pg-index-predicate index))
                  (null (rest (pg-index-columns index))))

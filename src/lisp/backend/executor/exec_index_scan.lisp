@@ -351,6 +351,49 @@ A temporary repair group would release its leases before the next iterator pull.
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 
+(defun make-lossy-index-puller (path)
+  "Return NEXT and CLOSE for heap candidates in physical order.
+Keep a bounded batch of logical positions. Only reuse the cursor while
+its original group lease is active. A park may release the entire group,
+so seek past the last buffered position under the next ordered group.
+The registered snapshot protects every still-visible heap version."
+  (let* ((index (select-scan-path-index path))
+         (node (pg-index-relfilenode index))
+         (method (index-access-method (pg-index-method index)))
+         (items (make-array +select-index-tid-chunk-size+ :element-type '(unsigned-byte 64)))
+         (cursor nil)
+         (lease nil)
+         (after 0)
+         (pos 0)
+         (count 0)
+         (finished nil))
+    (labels ((retire ()
+               (when cursor
+                 (funcall (index-am-close method) cursor)
+                 (setf cursor nil lease nil)))
+             (refill ()
+               (let ((current (borrow-select-index-lease node)))
+                 (unless (and cursor (eq current lease))
+                   (retire)
+                   (setf lease current
+                         cursor (funcall (index-am-open method) index (select-scan-path-key path) after))))
+               (setf pos 0 count 0)
+               (loop repeat (length items)
+                     for tid = (funcall (index-am-next method) cursor)
+                     while tid
+                     do (setf (aref items count) tid after tid)
+                        (incf count))
+               (when (< count (length items))
+                 (setf finished t)
+                 (retire)))
+             (pull ()
+               (when (and (= pos count) (not finished))
+                 (check-for-interrupts)
+                 (call-with-select-index-lease-domain (list node) #'refill))
+               (when (< pos count)
+                 (prog1 (aref items pos) (incf pos)))))
+      (values #'pull #'retire))))
+
 (defun release-select-index-lease-groups ()
   "Release held group leases in descending node order.
 

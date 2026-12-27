@@ -136,3 +136,15 @@ is no persistent pending list. Flush all entries before returning."
       (declare (dynamic-extent #'add))
       (funcall scan #'add))
     (gin-flush-accumulator index groups building-p)))
+
+(defun gin-insert-unlocked (index value block offset)
+  (let ((tid (btree-tid-key block offset)))
+    (gin-insert-groups-unlocked index (loop for token in (jsonb-gin-tokens value) collect (list token tid)))))
+
+(defun gin-insert-batch-unlocked (index keys position stride tids)
+  (call-with-gin-accumulator
+   index
+   (lambda (add)
+     (loop for (block . offset) in tids
+           for i from position by stride
+           do (funcall add (jsonb-gin-tokens (svref keys i)) (btree-tid-key block offset))))))

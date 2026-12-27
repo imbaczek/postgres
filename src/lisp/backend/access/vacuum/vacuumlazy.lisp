@@ -676,12 +676,11 @@ Read ahead only within a consecutive run of affected heap blocks."
   (when blocks
     (when report-phase (funcall report-phase :vacuum-indexes))
     (wal-test-pause :after-vacuum-dead-tids)
-    (loop for index-relfilenode in indexes
+    (loop for index in indexes
           for index-number from 0
           do (when (eq :stopped
-                       (btree-vacuum-delete-from-store index-relfilenode dead
-                                                       :stop-requested-p *vacuum-stop-requested-p*
-                                                       :maintenance-write-interval *vacuum-dirty-page-watermark*))
+                       (index-vacuum-delete-from-store index dead *vacuum-stop-requested-p*
+                                                       *vacuum-dirty-page-watermark*))
                (throw 'stop-autovacuum :stopped))
              (when (zerop index-number)
                (wal-test-pause :after-vacuum-index-cleanup)))
@@ -793,16 +792,17 @@ The catalog fence fail-stops after insertion begins and must never be retried."
       (unless (or returned *wal-poisoned*)
         (vacuum-commit-maintenance)))))
 
-(defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
+(defun heap-vacuum-relation-locked (relfilenode indexes oldest-xmin freeze-cutoff
                                     &key survey-range-function after-page-function after-batch-function
                                       accounting-xmin count-live-p relfrozenxid prior-density-p try-publish-visibility)
-  "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
+  "Lazy-vacuum a locked heap and its indexes, supplied as descriptors or B-tree nodes.
+SURVEY-RANGE-FUNCTION receives [START, END),
 sampled visibility bits, and a read-only source valid during the call, or NIL for a skipped range."
   (call-with-heap-vacuum-workspace
    relfilenode
    (lambda ()
      (let* ((fsm (heap-fsm-for-relation relfilenode))
-            (unindexed-fsm (unless index-relfilenodes fsm))
+            (unindexed-fsm (unless indexes fsm))
             (next-pack-block -1)
             (skip-mask (vacuum-page-skip-mask relfrozenxid freeze-cutoff count-live-p prior-density-p))
             (nblocks (buf-nblocks relfilenode))
@@ -832,7 +832,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                                       try-publish-visibility nblocks all-frozen-pages all-visible-pages
                                       scanned-pages live-tuples scanned-new-pages))))
                   (multiple-value-bind (frozen visible)
-                      (heap-vacuum-finish-batch relfilenode index-relfilenodes pending-blocks
+                      (heap-vacuum-finish-batch relfilenode indexes pending-blocks
                                                 pending-store fsm oldest-xmin freeze-cutoff
                                                 (when *vacuum-progress-function*
                                                   (lambda (phase)
@@ -902,7 +902,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                        (when after-page-function
                          (funcall after-page-function relfilenode block))
                        (incf pages-in-batch))))
-                  (when (or (>= pending-count (if index-relfilenodes +vacuum-max-indexed-dead-tids+ +vacuum-max-dead-tids+))
+                  (when (or (>= pending-count (if indexes +vacuum-max-indexed-dead-tids+ +vacuum-max-dead-tids+))
                             (>= pages-in-batch +vacuum-max-pages-per-batch+))
                     (finish-batch (1+ block))
                     (setf pending-blocks nil

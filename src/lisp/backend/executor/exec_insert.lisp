@@ -108,9 +108,24 @@ reference snapshot."
     (and (or inline-toast-p (null (pg-class-toast table)))
          (equal indexes (table-indexes table nil #'pg-index-ready-p)))))
 
+(defun lossy-index-row-value (index row)
+  "Single-column methods consume the logical column, including SQL NULL.
+B-tree key encoding would lose the type-specific values needed by the method."
+  (aref row (1- (first (pg-index-columns index)))))
+
+(defun insert-index-row-unlocked (index table row physical expression-keys leaves block off)
+  (if (btree-index-p index)
+      (let ((key-values (index-row-key-values index row expression-keys)))
+        (when key-values
+          (btree-insert-unlocked (pg-index-relfilenode index)
+                                 (index-storage-key index table key-values physical)
+                                 block off (cdr (assoc index leaves :test #'eq)))))
+      (funcall (index-am-insert (index-access-method (pg-index-method index)))
+               index (lossy-index-row-value index row) block off)))
+
 (defun insert-tuple-with-unique (table values &key exclude-tid on-success publication-kind before-check toast-reuse compressed-reuse command-id)
   "Insert logical VALUES, externalizing them only after uniqueness succeeds.
-Use logical index keys and a physical heap tuple. The sorted B-tree leases
+Use logical index keys and a physical heap tuple. The sorted index leases
 cover arbitration through index insertion. BEFORE-CHECK can claim an ON
 CONFLICT tuple or request a transaction wait. Drop every lease before a
 wait or a new catalog snapshot. ON-SUCCESS can link a claimed predecessor."
@@ -129,12 +144,7 @@ wait or a new catalog snapshot. ON-SUCCESS can link a claimed predecessor."
                    (multiple-value-bind (block off)
                        (heapam-insert relfilenode columns physical xid cid :maintenance-p t)
                      (dolist (idx indexes)
-                       (let ((key-values (index-row-key-values idx values expression-keys)))
-                         (when key-values
-                           (let ((key (index-storage-key idx table key-values physical)))
-                             (btree-insert-unlocked
-                              (pg-index-relfilenode idx) key block off
-                              (cdr (assoc idx leaves :test #'eq)))))))
+                       (insert-index-row-unlocked idx table values physical expression-keys leaves block off))
                      (when on-success (funcall on-success block off))
                      (return-from insert-tuple-with-unique
                        (values block off
@@ -206,15 +216,18 @@ the entire matrix to replay a rejected chunk."
                (key-offset 0))
           (loop for (row) in prepared
                 do (dolist (index indexes)
-                     (when (index-tuple-qualifies-p index row)
-                       (let* ((values (evaluate-index-key index row))
-                              (key (index-storage-key index table values)))
-                         (when (or (btree-storage-key-p key)
-                                   (not (btree-singleton-entry-fits-p key)))
-                           (return-from prepare-insert-batch-index-keys nil))
-                         (setf (svref keys key-offset) key)
-                         (when (index-key-requires-uniqueness-check-p index values)
-                           (setf (sbit uniqueness-checks key-offset) 1))))
+                     (cond
+                       ((not (btree-index-p index))
+                        (setf (svref keys key-offset) (lossy-index-row-value index row)))
+                       ((index-tuple-qualifies-p index row)
+                        (let* ((values (evaluate-index-key index row))
+                               (key (index-storage-key index table values)))
+                          (when (or (btree-storage-key-p key)
+                                    (not (btree-singleton-entry-fits-p key)))
+                            (return-from prepare-insert-batch-index-keys nil))
+                          (setf (svref keys key-offset) key)
+                          (when (index-key-requires-uniqueness-check-p index values)
+                            (setf (sbit uniqueness-checks key-offset) 1)))))
                      (incf key-offset)))
           (values keys uniqueness-checks)))
     (pg-error (condition)
@@ -310,7 +323,7 @@ heap row positions and UPDATE probes need them until all checks finish."
 
 
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates group-leaves-p)
-  "Publish the heap batch, then each index under its B-tree lease.
+  "Publish the heap batch, then each index under its writer lease.
 GROUP-LEAVES-P lets large literal batches reuse leaf positions
 of a single fully checked unique index to group plain writes by leaf.
 All other index writes follow input order. The second value tells the
@@ -360,9 +373,11 @@ the locks held here have been released."
                                         (compact-partial-index-batch route keys position index-count tids)
                                         tids)
                       for scratch = (or (car scratches) branch-scratch)
-                      do (if groups
-                             (btree-insert-checked-groups node groups keys entries scratch)
-                             (btree-insert-batch-unlocked node route keys position index-count entries scratch)))
+                      do (cond ((not (btree-index-p index))
+                                (funcall (index-am-insert-batch (index-access-method (pg-index-method index)))
+                                         index keys position index-count entries))
+                               (groups (btree-insert-checked-groups node groups keys entries scratch))
+                               (t (btree-insert-batch-unlocked node route keys position index-count entries scratch))))
                 (values tids groupable)))))))))
 
 (defun exec-insert (stream ast)
