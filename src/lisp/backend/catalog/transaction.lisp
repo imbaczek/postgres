@@ -994,9 +994,10 @@ forks. Both namespace entries retain their original publication checks."
   (let ((view (catalog-transaction-prepare-database transaction database)))
     (when (or (catalog-invalidate-reset-table-statistics view reset-nodes)
               catalog-required-p)
-      (values (wal-encode-catalog-payload
-               (catalog-image-bytes view) (catalog-transaction-deferred-deletes transaction view))
-              view))))
+      (let ((deletes (catalog-transaction-deferred-deletes transaction view)))
+        (values (catalog-image-bytes view (lambda (size)
+                                            (wal-allocate-catalog-payload size deletes)))
+                view)))))
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)
   "Reuse admitted table descriptors for derived metadata and index membership changes.

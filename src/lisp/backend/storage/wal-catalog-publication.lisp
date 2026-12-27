@@ -135,8 +135,14 @@ Keep the no-interest decision under the same WAL lock as publication."
                              :test #'eql)
                             #'<))
              (keys (wal-primary-page-keys deletes))
-             (catalog-payload (wal-encode-catalog-payload catalog-bytes deletes))
-             (chunked-p (> (+ +wal-header-size+ (length catalog-payload)) +wal-segment-size+))
+             (chunked-p (> (+ +wal-header-size+ (wal-catalog-prefix-size deletes)
+                              (length catalog-bytes))
+                           +wal-segment-size+))
+             ;; A standalone single record can borrow the immutable catalog bytes.
+             ;; Chunk and commit records share one contiguous payload for their CRCs.
+             (prefix (unless chunked-p
+                       (wal-allocate-catalog-payload (length catalog-bytes) deletes :prefix-only t)))
+             (catalog-payload (when chunked-p (wal-encode-catalog-payload catalog-bytes deletes)))
              (chunk-count (when chunked-p (wal-catalog-chunk-count catalog-payload)))
              (commit-payload (when chunked-p
                                (wal-encode-catalog-commit-payload catalog-payload chunk-count))))
@@ -159,7 +165,8 @@ Keep the no-interest decision under the same WAL lock as publication."
           (setf commit-lsn
                 (if chunked-p
                     (wal-append-record +wal-record-catalog-commit+ 0 commit-payload)
-                    (wal-append-record +wal-record-catalog+ 0 catalog-payload)))
+                    (wal-append-record +wal-record-catalog+ 0 catalog-bytes
+                                       0 (length catalog-bytes) nil prefix)))
           (when on-record-appended (funcall on-record-appended))
           (when (and *wal-vacuum-full-publication*
                      *wal-test-pause-at*

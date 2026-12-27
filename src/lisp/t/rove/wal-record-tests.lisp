@@ -1232,14 +1232,17 @@
              (*wal-writer-defers-fail-stop-p* t)
              (payload (make-array (+ 17 (* 8 +blcksz+)) :element-type '(unsigned-byte 8)
                                                         :initial-element 7))
+             (deletes '(13 178 4294967294))
              (expected (if chunked
                            (wal-encode-record +wal-record-catalog-chunk+ 0 0
                                               (wal-encode-catalog-chunk-payload payload 0 1))
-                           (wal-encode-record +wal-record-catalog+ 0 0 payload)))
+                           (wal-encode-record +wal-record-catalog+ 0 0
+                                              (wal-encode-catalog-payload payload deletes))))
              (actual (make-array (length expected) :element-type '(unsigned-byte 8))))
         (if chunked
             (wal-append-catalog-chunks payload 1)
-            (wal-append-record +wal-record-catalog+ 0 payload))
+            (wal-append-record +wal-record-catalog+ 0 payload 0 (length payload) nil
+                               (wal-allocate-catalog-payload (length payload) deletes :prefix-only t)))
         (finish-output stream)
         (rove:ok (= (length expected) *wal-end-lsn* (file-position stream)))
         (file-position stream 0)

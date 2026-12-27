@@ -42,10 +42,14 @@ A failed publication may warm this cache but cannot authorize a later hit."
                 (prior (remhash object *catalog-relation-images*)))
           bytes))))
 
-(defun catalog-join-image-chunks (chunks size)
+(defun catalog-join-image-chunks (chunks size allocate)
   "Copy text fragments and space-separated relation lists into one octet vector."
-  (let ((image (make-array size :element-type '(unsigned-byte 8)))
-        (offset 0))
+  (multiple-value-bind (image offset)
+      (if allocate
+          (funcall allocate size)
+          (values (make-array size :element-type '(unsigned-byte 8)) 0))
+    (declare (type (simple-array (unsigned-byte 8) (*)) image)
+             (type fixnum offset))
     (flet ((put (bytes)
              (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
              (replace image bytes :start1 offset)
@@ -59,8 +63,9 @@ A failed publication may warm this cache but cannot authorize a later hit."
                        (incf offset)))
             (put chunk))))))
 
-(defun catalog-image-bytes (&optional database-view)
+(defun catalog-image-bytes (&optional database-view allocate)
   "Emit the full readable catalog, optionally substituting one detached database.
+ALLOCATE can return an octet vector and starting offset given the image size.
 Use the normal codec for field order and the standard printer for every datum.
 Splice relation bytes directly to avoid copying the entire image through a
 character stream and UTF-8 encoder on each DDL and statistics publication."
@@ -101,7 +106,7 @@ character stream and UTF-8 encoder on each DDL and statistics publication."
                  (lambda (index) (catalog-relation-image index #'index-to-sexp #'index-matches-sexp-p))))
         (terpri out)
         (flush-text)
-        (catalog-join-image-chunks (nreverse chunks) size)))))
+        (catalog-join-image-chunks (nreverse chunks) size allocate)))))
 
 (defvar *catalog-rename-function* nil)
 

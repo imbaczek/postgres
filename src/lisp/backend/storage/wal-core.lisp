@@ -1633,7 +1633,7 @@ Alternatively, PREFIX supplies the initial payload bytes before the borrowed sli
              (offset (mod start +wal-segment-size+))
              (split-p (or prefix
                           (and (not owned-prefix-p)
-                               (or (= type +wal-record-pages+) (= type +wal-record-catalog+))
+                               (= type +wal-record-pages+)
                                (>= length (* 8 +blcksz+)))))
              (record (cond (owned-prefix-p
                             (assert (and (null prefix) (= payload-start +wal-header-size+)))

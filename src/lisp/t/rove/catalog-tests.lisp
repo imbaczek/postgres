@@ -3004,13 +3004,19 @@
       (rove:ok (equal '(("t")) (pg-publication-tables publication)))))
 
 (defun catalog-image-matches-printer-p (&optional view)
-  "Use the full catalog printer as an independent byte oracle for cached fragments."
-  (equalp (catalog-image-bytes view)
-          (string->bytes
-           (with-output-to-string (out)
-             (with-standard-io-syntax
-               (prin1 (catalog-to-sexp *catalog* view) out)
-               (terpri out))))))
+  "Check standalone and directly assembled WAL images against the full catalog printer."
+  (let ((expected (string->bytes
+                   (with-output-to-string (out)
+                     (with-standard-io-syntax
+                       (prin1 (catalog-to-sexp *catalog* view) out)
+                       (terpri out)))))
+        (deletes '(37 4294967294)))
+    (and (equalp expected (catalog-image-bytes view))
+         (multiple-value-bind (nodes bytes)
+             (wal-decode-catalog-payload
+              (catalog-image-bytes view (lambda (size)
+                                          (wal-allocate-catalog-payload size deletes))))
+           (and (equal deletes nodes) (equalp expected bytes))))))
 
 (cl-spec:defproperty catalog-images-preserve-live-edits
     ((seed (range integer 1 200)) (length (range integer 1 12)))

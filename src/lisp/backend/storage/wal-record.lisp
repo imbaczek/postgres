@@ -249,20 +249,29 @@ its behavior and allocation.  The record format uses CRC32C (Castagnoli)."
   (- +wal-segment-size+ +wal-header-size+ +wal-catalog-chunk-header-size+)
   "Maximum catalog bytes per record. The count, writer and replay must agree on segment boundaries.")
 
-(defun wal-encode-catalog-payload (bytes deletes)
-  (let* ((payload (make-array (+ 8 (* 4 (length deletes)) (length bytes))
-                              :element-type '(unsigned-byte 8)
-                              :initial-element 0))
-         (offset 0))
-    (wal-set-u32 payload offset (length deletes))
-    (incf offset 4)
+(defun wal-catalog-prefix-size (deletes)
+  "One 32-bit count, each deleted relfilenode and the 32-bit image length."
+  (+ 8 (* 4 (length deletes))))
+
+(defun wal-allocate-catalog-payload (image-size deletes &key prefix-only)
+  "Encode the deletion list and image size. Return the payload and image offset.
+For a split WAL append only the prefix is needed. Otherwise the caller fills
+the reserved image area directly, avoiding a second full catalog buffer."
+  (let* ((prefix-size (wal-catalog-prefix-size deletes))
+         (payload (make-array (if prefix-only prefix-size (+ prefix-size image-size))
+                              :element-type '(unsigned-byte 8)))
+         (offset 4))
+    (wal-set-u32 payload 0 (length deletes))
     (dolist (relfilenode deletes)
       (wal-set-u32 payload offset relfilenode)
       (incf offset 4))
-    (wal-set-u32 payload offset (length bytes))
-    (incf offset 4)
-    (replace payload bytes :start1 offset)
-    payload))
+    (wal-set-u32 payload offset image-size)
+    (values payload prefix-size)))
+
+(defun wal-encode-catalog-payload (bytes deletes)
+  (multiple-value-bind (payload offset)
+      (wal-allocate-catalog-payload (length bytes) deletes)
+    (replace payload bytes :start1 offset)))
 
 (defun wal-decode-catalog-payload (payload &key borrow-image-p)
   "Validate PAYLOAD and return deletion IDs and the catalog image.
