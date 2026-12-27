@@ -1008,6 +1008,37 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
 
 (declaim (ftype function wal-note-page-xid-under-lock))
 
+(defvar *wal-page-cache-extents* nil
+  "Active dirty map and its per-relation fork lengths, built under the primary WAL lock.
+Only new keys can extend a fork. Removal and owner handoff discard the index.")
+
+(defun wal-index-page-extent (extents key)
+  "Record the high block of one active page. Sparse writes can skip blocks."
+  (destructuring-bind (node fork block) key
+    (let ((entry (assoc fork (gethash node extents))))
+      (cond ((null entry) (push (cons fork (1+ block)) (gethash node extents)))
+            ((>= block (cdr entry)) (setf (cdr entry) (1+ block)))))))
+
+(defun wal-note-cache-insertion (map key old)
+  (when (and (null old) (eq map (car *wal-page-cache-extents*))
+             (wal-transaction-buffers-under-lock))
+    (wal-index-page-extent (cdr *wal-page-cache-extents*) key)))
+
+(defun wal-active-fork-extent (node fork)
+  "Return the active dirty extent or NIL to scan a small or private map.
+Keep the disk count independent, as in smgrnblocks. A private page batch can
+abort and pending owners can retire, so neither belongs in this index."
+  (when (and (>= (hash-table-count *wal-page-cache*) 64)
+             (wal-transaction-buffers-under-lock))
+    (unless (eq *wal-page-cache* (car *wal-page-cache-extents*))
+      (let ((extents (make-hash-table)))
+        (maphash (lambda (key reference)
+                   (declare (ignore reference))
+                   (wal-index-page-extent extents key))
+                 *wal-page-cache*)
+        (setf *wal-page-cache-extents* (cons *wal-page-cache* extents))))
+    (or (cdr (assoc fork (gethash node (cdr *wal-page-cache-extents*)))) 0)))
+
 (defun wal-dirty-install-page (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
   "Publish a complete reference and transfer its ownership without interruption."
   (sb-sys:without-interrupts
@@ -1023,6 +1054,7 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
                  (wal-note-page-xid-under-lock key)
                  (setf (gethash key map) reference
                        installed t)
+                 (wal-note-cache-insertion map key old)
                  (wal-dirty-release-reference old))
             (unless installed (wal-dirty-release-reference reference))))
       (wal-dirty-store-error (condition) (error condition))
@@ -1034,6 +1066,8 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
 MAPHASH permits removal of its current entry. Retire each reference before
 resetting the empty map so later scans of a reused SBCL hash table do not
 walk the vacant slots left by a bulk build."
+  (when (eq pages (car *wal-page-cache-extents*))
+    (setf *wal-page-cache-extents* nil))
   (when (plusp (hash-table-count pages))
     (maphash (lambda (key reference)
                (when (or (null relfilenodes) (member (first key) relfilenodes :test #'eql))
@@ -1221,7 +1255,8 @@ in the WAL record only. Discard the hint at that boundary."
 (defun wal-install-dirty-cache-replacement-under-lock (pages contributors)
   "Install the prevalidated replacements during the masked publication handoff."
   (wal-revoke-clean-token-under-lock)
-  (setf *wal-page-cache* pages
+  (setf *wal-page-cache-extents* nil
+        *wal-page-cache* pages
         *wal-page-cache-xids* contributors
         *wal-pending-btree-split* nil)
   (values))
@@ -1238,7 +1273,10 @@ in the WAL record only. Discard the hint at that boundary."
                       map))))
     (declare (dynamic-extent #'count-map))
     (pg.wal-publication:wal-map-pending-publication-pages #'count-map)
-    (count-map *wal-page-cache*)
+    (let ((active (wal-active-fork-extent relfilenode fork)))
+      (if active
+          (setf nblocks (max nblocks active))
+          (count-map *wal-page-cache*)))
     (count-map *wal-page-batch*))
   nblocks)
 
@@ -1313,6 +1351,7 @@ must be non-signalling. Nested callers must stage a complete replacement."
                                                ;; keep both old and new handles owned until shutdown.
                                                (setf ,published t
                                                      (gethash key *wal-page-cache*) reference)
+                                               (wal-note-cache-insertion *wal-page-cache* key old)
                                                (multiple-value-bind (xids present) (gethash key *wal-page-batch-xids*)
                                                  (when present (setf (gethash key *wal-page-cache-xids*) xids)))))
                                            *wal-page-batch*)
@@ -2726,6 +2765,7 @@ the checkpoint or scanned WAL contains a policy witness."
             *wal-end-lsn* 0
             *wal-ready* t
             *wal-poisoned* nil
+            *wal-page-cache-extents* nil
             *wal-page-cache* (make-hash-table :test #'equal)
             *wal-page-cache-xids* (make-hash-table :test #'equal)
             *wal-xid-first-lsn* (make-hash-table :test #'eql)

@@ -75,6 +75,81 @@
          (rove:ok (= 1 (wal-buffer-nblocks 7310)))))
      :resident-limit 3))
 
+(cl-spec:defproperty dirty-fork-lengths-match-page-walk
+    ((seed (range integer 0 65535)) (stride (range integer 2 59))
+                                    (disk-blocks (range integer 0 1024)))
+  (:about wal-visible-nblocks-under-lock)
+  (:trials (:normal 64))
+  (call-with-page-publication-test
+   (lambda ()
+     (let ((*wal-page-cache-extents* nil)
+           (page (page-init)))
+       (loop for i below 144
+             for node = (+ 7310 (mod i 3))
+             for fork = (if (logbitp 0 i) :main :visibility)
+             for block = (mod (+ seed (* stride i)) 1031)
+             do (wal-buffer-write node block page fork)
+             always
+             (sb-thread:with-mutex (*wal-lock*)
+               (= (wal-visible-nblocks-under-lock node fork disk-blocks)
+                  (loop with end = disk-blocks
+                        for (n f b) being the hash-keys of *wal-page-cache*
+                        when (and (eq fork f) (= node n))
+                          do (setf end (max end (1+ b)))
+                        finally (return end)))))))
+   :resident-limit 192 :initialize-storage nil))
+
+(rove:deftest dirty-fork-lengths-generated-contract
+    (unit-check-property 'dirty-fork-lengths-match-page-walk
+                         :seed 7622 :profile :normal :expected-trials 64))
+
+(rove:deftest dirty-fork-lengths-follow-batch-and-publication-ownership
+    (call-with-page-publication-test
+     (lambda ()
+       (let ((*wal-page-cache-extents* nil)
+             (page (page-init))
+             (owner nil))
+         (dotimes (block 96) (wal-buffer-write 7310 block page))
+         (rove:ok (= 96 (wal-buffer-nblocks 7310)))
+         (rove:ok (eq *wal-page-cache* (car *wal-page-cache-extents*)))
+         ;; Neither sparse writes nor replacements can shrink another fork.
+         (wal-buffer-write 7311 17 page :visibility)
+         (wal-buffer-write 7310 2 page)
+         (rove:ok (= 18 (wal-buffer-nblocks 7311 :visibility)))
+         (rove:ok (zerop (wal-buffer-nblocks 7311)))
+         (catch 'abandon
+           (with-wal-page-batch
+             (rove:ok (= 96 (wal-buffer-extend 7310 page)))
+             (rove:ok (= 97 (wal-buffer-nblocks 7310)))
+             (throw 'abandon nil)))
+         (rove:ok (= 96 (wal-buffer-nblocks 7310)))
+         (with-wal-page-batch
+           (wal-buffer-write 7311 3 page)
+           (rove:ok (= 96 (wal-buffer-extend 7310 page))))
+         (rove:ok (= 97 (wal-buffer-nblocks 7310)))
+         (rove:ok (= 4 (wal-buffer-nblocks 7311)))
+         (wal-forget-relation 7311)
+         (rove:ok (zerop (wal-buffer-nblocks 7311)))
+         (rove:ok (zerop (wal-buffer-nblocks 7311 :visibility)))
+         (sb-thread:with-mutex (*wal-lock*)
+           (call-with-wal-primary-page-spool
+            (lambda (spool publication)
+              (page-publication-test-spool spool)
+              (wal-prepare-page-publication-under-lock publication 44 nil nil)
+              (page-publication-test-publish publication 140)
+              (setf owner publication))))
+         (rove:ok (null *wal-page-cache-extents*))
+         ;; A new active map can be shorter than the pending owner's fork.
+         (dotimes (block 72) (wal-buffer-write 7310 block page))
+         (rove:ok (= 97 (wal-buffer-nblocks 7310)))
+         (sb-thread:with-mutex (*wal-lock*)
+           (setf *wal-durable-lsn* 140)
+           (wal-drain-page-publication-under-lock owner))
+         (rove:ok (= 97 (smgr-nblocks 7310)))
+         (rove:ok (= 97 (wal-buffer-extend 7310 page)))
+         (rove:ok (= 98 (wal-buffer-nblocks 7310)))))
+     :resident-limit 4))
+
 (defun page-publication-model-result (marker resident-limit fork)
   (call-with-page-publication-test
    (lambda ()
