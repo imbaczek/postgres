@@ -1161,9 +1161,10 @@ Until then readers continue to see the committed fields."
     (unwind-protect
          (progn
            (transaction-replace-relation relfilenode)
-           (ecase kind
-             (:heap nil)
-             (:btree (btree-init relfilenode)))
+           (etypecase kind
+             ((eql :heap) nil)
+             ((eql :btree) (btree-init relfilenode))
+             (pg-index (initialize-index-storage kind)))
            (sb-sys:without-interrupts
              (when (eq kind :heap)
                (note-maintenance-storage-reset relfilenode :rewrite-from rewrite-from))

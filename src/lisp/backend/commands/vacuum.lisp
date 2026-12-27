@@ -586,7 +586,7 @@ Use one data removal horizon for the heap rewrite and index builds."
              (loop for old-index in indexes
                    for new-index in new-indexes
                    for was-valid = (pg-index-valid-p old-index)
-                   do (btree-init (pg-index-relfilenode new-index))
+                   do (initialize-index-storage new-index)
                       (build-index-entries
                        new-index new-table :removal-horizon oldest-xmin
                        :unique (and was-valid

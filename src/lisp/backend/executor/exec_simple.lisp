@@ -195,7 +195,7 @@ the logical parent gate through commit even for an empty hierarchy."
             (unless (pg-class-partitioning table)
               (note-maintenance-storage-reset (pg-class-relfilenode table) :truncate-p t)
               (dolist (index (table-indexes table))
-                (btree-init (pg-index-relfilenode index)))
+                (initialize-index-storage index))
               (let* ((toast (pg-class-toast table))
                      (node (and toast (pg-toast-relfilenode toast))))
                 (when toast

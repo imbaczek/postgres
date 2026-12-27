@@ -133,8 +133,8 @@ BYTEA vectors match the byte-content values stored in the MCV list."
 (defun index-paths-for-column (table attnum qual &key value parameter-expr indexes)
   (when (<= 1 attnum (length (pg-class-columns table)))
     (loop for index in (or indexes (table-indexes table))
-          when (and (pg-index-valid-p index)
-                    (not (index-has-expressions-p index))
+          when (and (btree-index-p index)
+                    (usable-plain-index-p index)
                     (= (length (pg-index-columns index)) 1)
                     (= (first (pg-index-columns index)) attnum))
             append
@@ -751,7 +751,7 @@ back the NULL mass excluded by both comparisons."
       terms))
 
 (defun index-path-for-range (table index comparisons &optional allow-unbounded-p predicate-conjuncts)
-  (when (or (pg-index-expression-keys index)
+  (when (or (not (btree-index-p index)) (pg-index-expression-keys index)
             (not (index-predicate-implied-p (pg-index-predicate index) predicate-conjuncts)))
     (return-from index-path-for-range nil))
   (let ((types (index-types index table))

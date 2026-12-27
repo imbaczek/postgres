@@ -13,6 +13,7 @@
                (:file "t/rove/storage-tests")
                (:file "t/rove/lock-observation-tests")
                (:file "t/rove/btree-admission-tests")
+               (:file "t/rove/indexam-tests")
                (:file "t/rove/partition-tests")
                (:file "t/smgr-concurrency")
                (:file "t/rove/smgr-tests")

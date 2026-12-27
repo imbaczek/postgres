@@ -789,20 +789,30 @@ An explicitly disabled autovacuum option is represented by NIL."
    pretty))
 
 (defun catalog-standalone-index-definition-sql (index table &key display-p qualify-p pretty)
-  "Render bootstrap DDL or the catalog display form of a supported B-tree index."
-  (let ((identifier (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident)))
+  "Spell out the operator class in bootstrap DDL. As in ruleutils.c,
+the display form omits a default class and quotes option values."
+  (let ((identifier (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident))
+        (class (and (not display-p) (pg-index-opclass index)))
+        (pages (pg-index-pages-per-range index)))
     (format nil "CREATE ~aINDEX ~a~a ON ~a~a~a (~{~a~^, ~})~a~@[ WHERE ~a~]"
             (if (pg-index-unique-p index) "UNIQUE " "")
             (if display-p "" "IF NOT EXISTS ")
             (funcall identifier (pg-index-name index))
             (if qualify-p "public." "")
             (funcall identifier (pg-class-name table))
-            (if display-p " USING btree" "")
-            (mapcar (lambda (key) (catalog-index-key-sql key table display-p pretty))
+            (if (or display-p (not (btree-index-p index)))
+                (format nil " USING ~(~a~)" (pg-index-method index)) "")
+            (mapcar (lambda (key)
+                      (let ((sql (catalog-index-key-sql key table display-p pretty)))
+                        (if class
+                            (format nil "~a ~a" sql (second (assoc class +lossy-index-classes+)))
+                            sql)))
                     (index-key-specifications index))
-            (if (and (pg-index-unique-p index)
-                     (pg-index-nulls-not-distinct-p index))
-                " NULLS NOT DISTINCT" "")
+            (cond (pages
+                   (format nil (if display-p " WITH (pages_per_range='~d')" " WITH (pages_per_range=~d)") pages))
+                  ((and (pg-index-unique-p index) (pg-index-nulls-not-distinct-p index))
+                   " NULLS NOT DISTINCT")
+                  (t ""))
             (when (pg-index-predicate index)
               (if display-p
                   (catalog-display-expression-sql (pg-index-predicate index) table pretty)

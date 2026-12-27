@@ -388,7 +388,7 @@ Classify the result as reloptions only when every effective edit permits reuse."
 
 (defun stage-physical-index (transaction table index &optional populated-p routine-bindings)
   "Own the new fork before the build. Only an empty new table can skip the scan."
-  (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
+  (catalog-transaction-create-storage (pg-index-relfilenode index) index)
   (if populated-p
       (build-index-entries index table :unique (pg-index-unique-p index) :name (pg-index-name index))
       (setf (pg-index-valid-p index) t))
@@ -433,6 +433,9 @@ Classify the result as reloptions only when every effective edit permits reuse."
             (pg-column-collation-oid column) nil
             (pg-column-typmod column) (getf ast :target-typmod)
             (pg-column-storage column) nil)
+      (dolist (index indexes)
+        (when (and (not (btree-index-p index)) (member attnum (pg-index-columns index)))
+          (setf (pg-index-opclass index) (lossy-index-class (pg-index-method index) target-type))))
       (loop for copy across columns do (setf (pg-column-missing-value copy) +null+))
       (let ((raw (or using (list :column name))))
         (let ((expression (analyze-stored-expression raw :check source)))
@@ -540,7 +543,7 @@ Complete constraints and TOAST writes before evaluating the next row."
            (let ((*current-snapshot* (copy-snapshot *current-snapshot*)))
              (incf (snapshot-curcid *current-snapshot*))
              (dolist (index indexes)
-               (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
+               (catalog-transaction-create-storage (pg-index-relfilenode index) index)
                (let ((valid-p (pg-index-valid-p index)))
                  (build-index-entries index target :unique (and valid-p (pg-index-unique-p index))
                                                    :name (pg-index-name index))
@@ -733,7 +736,6 @@ also edits its parent, even for an autocommit DROP of one table."
          (table (with-write-lock (resolve-table-or-error (getf ast :table) t)))
          (family (when (pg-class-partitioning table) (lock-table-families (list table))))
          (name (getf ast :name))
-         (unique (getf ast :unique))
          (index nil)
          (routine-bindings nil))
     (if family
@@ -747,18 +749,14 @@ also edits its parent, even for an autocommit DROP of one table."
       (dolist (owner (or family (list table)))
         (check-table-not-in-use owner "CREATE INDEX"))
       (reject-logical-transaction-ddl-private-table (pg-class-name table))
-      (let* ((expression-p (expression-index-definition-p ast))
-             (definition (when expression-p (make-analyzed-index-object nil name table ast)))
-             (attnums (unless expression-p (resolve-attnums table (getf ast :columns)))))
-        (unless expression-p (check-index-definition table attnums))
+      (let ((definition
+              (if (expression-index-definition-p ast)
+                  (make-analyzed-index-object nil name table ast)
+                  (make-plain-index-definition table ast (resolve-attnums table (getf ast :columns))))))
         (unless (staged-relation-name-in-use-p transaction name)
           (admit-staged-catalog-change transaction)
           (setf index
-                (assign-index-definition-identity
-                 (or definition
-                     (make-index-object nil name table attnums :unique unique
-                                                               :nulls-not-distinct (getf ast :nulls-not-distinct)))
-                 (allocate-oid))
+                (assign-index-definition-identity definition (allocate-oid))
                 routine-bindings (index-build-routine-bindings index)))))
     (cond ((and index family)
            (stage-partition-index transaction table (rest family) index))

@@ -1092,13 +1092,14 @@ revalidated by this codec."
               (:create-index
                (let ((columns (getf ast :columns)) (keys (getf ast :index-keys)))
                  (when (and (stringp (getf ast :name)) (stringp (getf ast :table))
+                            (supported-index-options-p ast)
                             (if keys
                                 (and (null columns) (logical-proper-nonempty-list-p keys))
                                 (and (logical-proper-nonempty-list-p columns) (every #'stringp columns)))
                             (member (getf ast :unique) '(nil t))
                             (member (getf ast :nulls-not-distinct) '(nil t)))
                    '(:type :name :table :columns :index-keys :predicate :unique
-                     :if-not-exists :concurrently :nulls-not-distinct))))
+                     :if-not-exists :concurrently :nulls-not-distinct :method :opclass :pages-per-range))))
               (:alter-table (logical-alter-table-replay-fields ast))
               ((:drop-table :drop-index)
                (let ((names (getf ast :names)))

@@ -86,7 +86,10 @@ can enforce the parent rule only when its keys determine the partition."
                                       :primary (pg-index-primary-p index)
                                       :constraint (pg-index-constraint-p index)
                                       :nulls-not-distinct (pg-index-nulls-not-distinct-p index))))
-        (setf (pg-index-parent-index-oid copy) (pg-index-oid index))
+        (setf (pg-index-parent-index-oid copy) (pg-index-oid index)
+              (pg-index-method copy) (pg-index-method index)
+              (pg-index-opclass copy) (pg-index-opclass index)
+              (pg-index-pages-per-range copy) (pg-index-pages-per-range index))
         copy))))
 
 (defun stage-partition-index-link (transaction index parent-oid)

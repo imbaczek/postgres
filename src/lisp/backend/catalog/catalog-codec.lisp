@@ -445,6 +445,9 @@ Typed leaves use the same encoding as catalog persistence."
   (:name pg-index-name :name)
   (:relfilenode pg-index-relfilenode :relfilenode)
   (:table-oid pg-index-table-oid :table-oid)
+  (:method pg-index-method :method :default :btree :omit-default t)
+  (:opclass pg-index-opclass :opclass :omit-default t)
+  (:pages-per-range pg-index-pages-per-range :pages-per-range :omit-default t)
   (:partitioned pg-index-partitioned-p :partitioned-p :omit-default t)
   (:partition-has-children-hint pg-index-partition-has-children-hint
    :partition-has-children-hint :omit-default t)
@@ -591,6 +594,7 @@ Typed leaves use the same encoding as catalog persistence."
                              #'publication-from-sexp #'pg-publication-name)
     (catalog-load-hash-table (database-routines db) (getf s :routines)
                              #'routine-from-sexp #'pg-routine-signature)
+    (validate-restored-index-methods db)
     (validate-partition-catalog db :restoring t)
     (index-database-routines db)
     (dolist (entry (getf s :language-acls))

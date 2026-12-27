@@ -234,6 +234,7 @@ old identity before publishing the event and replacement catalog object."
     (set-concurrent-create-state database table index routine-bindings logical-ast)))
 
 (defun exec-create-index-concurrently (stream ast)
+  (check-index-storage-method ast)
   (let* ((database (current-database))
          (table (with-write-lock (resolve-table-or-error (getf ast :table))))
          (built nil))

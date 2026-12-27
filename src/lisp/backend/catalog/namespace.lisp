@@ -2296,14 +2296,16 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
            +null+)))))
 
 (defconstant +sql-heap-access-method-oid+ 2)
-(defconstant +sql-btree-access-method-oid+ 403)
-
 (defparameter +sql-supported-access-methods+
   `((,+sql-heap-access-method-oid+ "heap" #\t 3 "heap_tableam_handler" :table-am-handler
                                    "heap table access method" "row-oriented heap table access method handler")
     (,+sql-btree-access-method-oid+ "btree" #\i 330 "bthandler" :index-am-handler
-                                    "b-tree index access method" "btree index access method handler"))
-  "Bootstrap access methods implemented by the heap and B-tree storage engines.
+                                    "b-tree index access method" "btree index access method handler")
+    (,+sql-gin-access-method-oid+ "gin" #\i 333 "ginhandler" :index-am-handler
+                                  "GIN index access method" "gin index access method handler")
+    (,+sql-brin-access-method-oid+ "brin" #\i 335 "brinhandler" :index-am-handler
+                                   "block range index (BRIN) access method" "brin index access method handler"))
+  "Bootstrap access methods for native tables and indexes.
 Each entry records the method OID, name, kind, handler OID, handler name,
 handler result type, method description, and handler description.")
 
@@ -2313,11 +2315,12 @@ handler result type, method description, and handler description.")
 
 (defun sql-opclass-is-visible (oid)
   "All supported operator classes are in the implicitly visible pg_catalog."
-  (if (assoc oid +sql-btree-operator-classes+) t +null+))
+  (if (or (assoc oid +sql-btree-operator-classes+) (assoc oid +lossy-index-classes+)) t +null+))
 
 (defun sql-opfamily-is-visible (oid)
   "All supported operator families are in the implicitly visible pg_catalog."
-  (if (find oid +sql-btree-operator-classes+ :key #'third) t +null+))
+  (if (or (find oid +sql-btree-operator-classes+ :key #'third)
+          (find oid +lossy-index-classes+ :key #'third)) t +null+))
 
 (defun sql-catalog-binary-operator (operator left right)
   "Find a built-in binary operator by its exact operand types."
@@ -2442,19 +2445,34 @@ handler result type, method description, and handler description.")
     (values (type-oid :cstring) (sql-expression-type-length :cstring))))
 
 (defun sql-operator-class-rows ()
-  (loop for (oid name family nil type) in +sql-btree-operator-classes+
-        collect (vector oid +sql-btree-access-method-oid+ name 11
-                        +bootstrap-role-oid+ family type t (or (sql-btree-key-storage-description type) 0))))
+  (nconc
+   (loop for (oid name family nil type) in +sql-btree-operator-classes+
+         collect (vector oid +sql-btree-access-method-oid+ name 11
+                         +bootstrap-role-oid+ family type t (or (sql-btree-key-storage-description type) 0)))
+   (loop for (oid name family nil type method storage) in +lossy-index-classes+
+         collect (vector oid (index-am-oid (index-access-method method)) name 11
+                         +bootstrap-role-oid+ family (type-oid type) t (type-oid storage)))))
 
 (defun sql-operator-family-rows ()
-  (loop with seen = (make-hash-table)
-        for (nil nil oid name) in +sql-btree-operator-classes+
-        unless (gethash oid seen)
-          collect (vector oid +sql-btree-access-method-oid+ name 11 +bootstrap-role-oid+)
-          and do (setf (gethash oid seen) t)))
+  (let ((seen (make-hash-table)))
+    (flet ((families (classes method)
+             (loop for (nil nil oid name nil am) in classes
+                   unless (gethash oid seen)
+                     collect (vector oid (or method (index-am-oid (index-access-method am)))
+                                     name 11 +bootstrap-role-oid+)
+                     and do (setf (gethash oid seen) t))))
+      (nconc (families +sql-btree-operator-classes+ +sql-btree-access-method-oid+)
+             (families +lossy-index-classes+ nil)))))
 
 (defun sql-index-operator-class-vector (types)
   (make-sql-oidvector (map 'vector #'sql-btree-operator-class-oid types)))
+
+(defun sql-class-index-reloptions (index)
+  (let ((pages (pg-index-pages-per-range index)))
+    (if pages
+        (make-sql-array :element-type-id :text :elements (vector (format nil "pages_per_range=~d" pages))
+                        :dimensions '(1) :lower-bounds '(1))
+        +null+)))
 
 (defun sql-class-autovacuum-reloptions (table &optional toast-p)
   "Expose explicit heap or owned TOAST policy in pg_class.reloptions."
@@ -2547,11 +2565,11 @@ handler result type, method description, and handler description.")
 (defun sql-class-row (oid name kind columns &key (namespace 2200) (toast-oid 0) (filenode 0) partition-p has-children
                                               (identity #\n) has-index has-triggers (check-count 0) (reloptions +null+)
                                               (reltuples -1.0f0) (all-frozen 0) (all-visible 0) (pages 0) (frozen-xid 0) (row-type 0)
-                                              (bound-sql +null+))
+                                              (bound-sql +null+) (index-method +sql-btree-access-method-oid+))
   (vector oid name namespace (char-code kind) columns (char-code identity) toast-oid partition-p
           0 (case kind
               ((#\r #\t) +sql-heap-access-method-oid+)
-              ((#\i #\I) +sql-btree-access-method-oid+)
+              ((#\i #\I) index-method)
               (otherwise 0))
           0 has-index (char-code #\p) check-count (char= kind #\v)
           has-triggers nil nil bound-sql reloptions reltuples all-frozen all-visible pages (ldb (byte 32 0) (or frozen-xid 0))
@@ -2796,6 +2814,8 @@ handler result type, method description, and handler description.")
        (lambda (name index)
          (push (sql-class-row (pg-index-oid index) name (if (pg-index-partitioned-p index) #\I #\i)
                               (length (index-key-specifications index))
+                              :index-method (index-am-oid (index-access-method (pg-index-method index)))
+                              :reloptions (sql-class-index-reloptions index)
                               :partition-p (not (null (pg-index-parent-index-oid index)))
                               :has-children (pg-index-partition-has-children-hint index)
                               :filenode (or (pg-index-relfilenode index) 0))
@@ -3380,7 +3400,8 @@ Ordinary indexes have no predicate and need no table lookup."
                  for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
                  do (push (if column
                               (sql-attribute-row (pg-index-oid index) (or (car names) (pg-column-name column))
-                                                 (pg-column-type column) number (pg-column-typmod column)
+                                                 (if (eq :gin (pg-index-method index)) :text (pg-column-type column))
+                                                 number (pg-column-typmod column)
                                                  nil (pg-column-effective-storage column) nil nil nil
                                                  (sql-column-collation-oid column) t)
                               (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
@@ -3557,7 +3578,9 @@ Ordinary indexes have no predicate and need no table lookup."
                          count (pg-index-ready-p index) (pg-index-live-p index)
                          nil nil t (pg-index-nulls-not-distinct-p index)
                          (sql-index-predicate-display index)
-                         count (sql-index-operator-class-vector (index-types index table))
+                         count (if (pg-index-opclass index)
+                                   (make-sql-oidvector (vector (pg-index-opclass index)))
+                                   (sql-index-operator-class-vector (index-types index table)))
                          (make-sql-oidvector
                           (map 'vector
                                (lambda (key)

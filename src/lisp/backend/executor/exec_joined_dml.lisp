@@ -605,8 +605,8 @@ for every tuple, including extra conditions and other keys on the page."
       (when terms
         (loop for index in (with-catalog-read-lock (table-indexes table nil #'usable-plain-index-p))
               do (let* ((path (index-path-for-range table index terms t))
-                        (range (select-scan-path-range path)))
-                   (when (and (not (select-index-range-runtime-terms range))
+                        (range (and path (select-scan-path-range path))))
+                   (when (and range (not (select-index-range-runtime-terms range))
                               (select-index-range-lower range) (select-index-range-upper range))
                      (return-from delete-candidate-blocks
                        (bounded-delete-index-blocks (pg-index-relfilenode index)

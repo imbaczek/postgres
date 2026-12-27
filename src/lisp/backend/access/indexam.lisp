@@ -1,0 +1,130 @@
+;;;; indexam.lisp -- Native index methods and their SQL operator classes.
+
+(in-package #:pg)
+
+(defconstant +sql-btree-access-method-oid+ 403)
+(defconstant +sql-gin-access-method-oid+ 2742)
+(defconstant +sql-brin-access-method-oid+ 3580)
+
+(defstruct index-am
+  "The catalog names the method. Only the access method knows what its
+cursor returns. A lossy candidate never supplies order or proves a qual."
+  oid name candidates)
+
+(defparameter +index-access-methods+
+  (list (make-index-am :oid +sql-btree-access-method-oid+ :name :btree :candidates :ordered-tid)
+        (make-index-am :oid +sql-gin-access-method-oid+ :name :gin :candidates :tid)
+        (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range)))
+
+(defun index-access-method (method)
+  (or (find method +index-access-methods+ :key #'index-am-name)
+      (ereport "XX001" "unknown index access method ~s" method)))
+
+(defparameter +lossy-index-classes+
+  '((10091 "jsonb_ops" 4036 "jsonb_ops" :jsonb :gin :text)
+    (10099 "int8_minmax_ops" 4054 "integer_minmax_ops" :int8 :brin :int8)
+    (10102 "int2_minmax_ops" 4054 "integer_minmax_ops" :int2 :brin :int2)
+    (10105 "int4_minmax_ops" 4054 "integer_minmax_ops" :int4 :brin :int4)
+    (10137 "date_minmax_ops" 4059 "datetime_minmax_ops" :date :brin :date)
+    (10140 "timestamp_minmax_ops" 4059 "datetime_minmax_ops" :timestamp :brin :timestamp)
+    (10143 "timestamptz_minmax_ops" 4059 "datetime_minmax_ops" :timestamptz :brin :timestamptz))
+  "Default class and family OIDs and names, input type, method and stored key type.")
+
+(declaim (inline btree-index-p))
+
+(defun btree-index-p (index)
+  (eq (pg-index-method index) :btree))
+
+(defun valid-pages-per-range-p (value)
+  (typep value '(integer 1 131072)))
+
+(defun named-lossy-index-class (method name)
+  (find-if (lambda (entry) (and (eq (sixth entry) method) (string= name (second entry))))
+           +lossy-index-classes+))
+
+(defun supported-index-options-p (ast)
+  "Check the method-specific part of a parsed or replicated CREATE INDEX."
+  (let ((method (getf ast :method :btree))
+        (class (getf ast :opclass))
+        (pages (getf ast :pages-per-range)))
+    (case method
+      (:btree (not (or class pages)))
+      ((:gin :brin)
+       (and (not (or (getf ast :unique) (getf ast :concurrently)
+                     (getf ast :nulls-not-distinct) (getf ast :index-keys) (getf ast :predicate)))
+            (let ((cols (getf ast :columns)))
+              (and (consp cols) (stringp (first cols)) (null (rest cols))))
+            (or (null class)
+                (and (stringp class)
+                     (named-lossy-index-class method class)))
+            (or (null pages) (and (eq method :brin) (valid-pages-per-range-p pages))))))))
+
+(defun lossy-index-class (method type &optional name)
+  "Resolve a default or explicitly named class for a single attribute."
+  (let ((entry (if name
+                   (named-lossy-index-class method name)
+                   (find-if (lambda (entry) (and (eq (sixth entry) method) (eq type (fifth entry))))
+                            +lossy-index-classes+))))
+    (unless entry
+      (if name
+          (ereport "42704" "operator class ~s does not exist for access method ~a"
+                   name (string-downcase method))
+          (ereport "42704" "data type ~a has no default operator class for access method ~a"
+                   (string-downcase type) (string-downcase method))))
+    (unless (eq (fifth entry) type)
+      (ereport "42804" "operator class ~s does not accept data type ~a" name (string-downcase type)))
+    (first entry)))
+
+(defun plain-index-opclass (table columns ast)
+  "Check the columns even for an IF NOT EXISTS command that skips creation."
+  (let ((method (getf ast :method :btree)))
+    (if (eq method :btree)
+        (progn (check-index-definition table columns) nil)
+        (lossy-index-class method
+                           (pg-column-type (aref (pg-class-columns table) (1- (first columns))))
+                           (getf ast :opclass)))))
+
+(defun make-plain-index-definition (table ast columns)
+  (let ((index (make-index-object nil (getf ast :name) table columns
+                                  :unique (getf ast :unique)
+                                  :nulls-not-distinct (getf ast :nulls-not-distinct))))
+    (setf (pg-index-method index) (getf ast :method :btree)
+          (pg-index-opclass index) (plain-index-opclass table columns ast)
+          (pg-index-pages-per-range index) (getf ast :pages-per-range))
+    index))
+
+(defun validate-restored-index-methods (database)
+  "Check class identity against the heap type before any restored index can be opened.
+The catalog and relfile carry independent identities. Check the latter on page access."
+  (let ((tables nil))
+    (loop for index being the hash-values of (database-indexes database)
+          for method = (pg-index-method index)
+          for pages = (pg-index-pages-per-range index)
+          for class = (pg-index-opclass index)
+          unless (and (eq method :btree) (not pages) (not class))
+            do (unless tables
+                 (setf tables (make-hash-table))
+                 (loop for table being the hash-values of (database-tables database)
+                       do (setf (gethash (pg-class-oid table) tables) table)))
+               (let ((owner (gethash (pg-index-table-oid index) tables))
+                     (entry (assoc class +lossy-index-classes+)))
+                 (unless (and entry (eq method (sixth entry))
+                              (or (not pages) (and (eq method :brin) (valid-pages-per-range-p pages)))
+                              (not (or (pg-index-unique-p index) (pg-index-constraint-p index)
+                                       (pg-index-primary-p index) (pg-index-nulls-not-distinct-p index)
+                                       (index-has-expressions-p index)))
+                              (consp (pg-index-columns index)) (null (rest (pg-index-columns index)))
+                              (catalog-index-owner-compatible-p index owner)
+                              (eq (fifth entry) (first (index-types index owner))))
+                   (ereport "XX001" "invalid access method or operator class for index ~s"
+                            (pg-index-name index)))))))
+
+(defun check-index-storage-method (ast)
+  "Reject a missing storage implementation before reserving an identity."
+  (unless (and (supported-index-options-p ast) (eq :btree (getf ast :method :btree)))
+    (ereport "0A000" "unsupported index definition for access method ~a"
+             (string-downcase (getf ast :method :btree)))))
+
+(defun initialize-index-storage (index)
+  (ecase (pg-index-method index)
+    (:btree (btree-init (pg-index-relfilenode index)))))

@@ -40,7 +40,7 @@
   (or (pg-index-predicate index) (pg-index-expression-keys index)))
 
 (defun usable-plain-index-p (index)
-  "Can this index enumerate a column range without proving a predicate?"
+  "Is this a live, ready and valid index on unmodified columns without a predicate?"
   (and (pg-index-live-p index)
        (pg-index-ready-p index)
        (pg-index-valid-p index)

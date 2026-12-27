@@ -85,6 +85,7 @@ without a change; each actual publication captures its own schema precondition."
               (and (eq :truncate (getf ast :type))
                    (eq :read-committed (backend-isolation-level *backend*))))))
     (check-statement-transaction-admission ast stage-mode)
+    (when (eq (getf ast :type) :create-index) (check-index-storage-method ast))
     (when (and require-staged-ddl-p (not (or stage-mode (role-change-statement-p ast))))
       (ereport "0A000" "this catalog change cannot be staged in an extended query"))
     (with-statement-snapshot (snap #'statement-start)

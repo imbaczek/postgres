@@ -952,20 +952,18 @@ before this removal horizon is captured."
   (or (getf ast :index-keys) (getf ast :predicate)))
 
 (defun assign-index-definition-identity (definition oid)
-  "Give a detached index and its provisional B-tree the same identity."
+  "Give a detached index and its provisional storage the same identity."
   (setf (pg-index-oid definition) oid
         (pg-index-relfilenode definition) oid)
   definition)
 
 (defun allocate-index-definition (table ast columns)
   "Analyze a detached index before allocating its persistent storage identity."
-  (let ((name (getf ast :name)))
-    (assign-index-definition-identity
-     (if (expression-index-definition-p ast)
-         (make-analyzed-index-object nil name table ast)
-         (make-index-object nil name table columns :unique (getf ast :unique)
-                                                   :nulls-not-distinct (getf ast :nulls-not-distinct)))
-     (allocate-detached-index-oid))))
+  (assign-index-definition-identity
+   (if (expression-index-definition-p ast)
+       (make-analyzed-index-object nil (getf ast :name) table ast)
+       (make-plain-index-definition table ast columns))
+   (allocate-detached-index-oid)))
 
 (defun exec-create-index (stream ast)
   "Build privately while holding the table gate, then publish the index.
@@ -990,7 +988,7 @@ Release these locks before waiting for commit or sending replies."
       (setf existing (relation-name-in-use-p db name))
       (when (and existing (not advanced-p))
         (let ((attnums (resolve-attnums table columns)))
-          (when if-not-exists (check-index-definition table attnums)))))
+          (when if-not-exists (plain-index-opclass table attnums ast)))))
     (when existing
       (if if-not-exists
           (progn
@@ -1016,14 +1014,14 @@ Release these locks before waiting for commit or sending replies."
               (if if-not-exists
                   (setf skipped t)
                   (ereport "42P07" "relation \"~a\" already exists" name)))
-            (unless advanced-p (check-index-definition table attnums))
+            (when (and skipped (not advanced-p)) (plain-index-opclass table attnums ast))
             (unless skipped
               (setf idx (allocate-index-definition table ast attnums)
                     routine-bindings (index-build-routine-bindings idx)))))
         (unless skipped
           (handler-case
               (progn
-                (btree-init (pg-index-relfilenode idx))
+                (initialize-index-storage idx)
                 (build-index-entries idx table :detached-p t :unique (pg-index-unique-p idx) :name name)
                 (fsync-index idx)
                 (wal-test-pause :after-ordinary-index-build)

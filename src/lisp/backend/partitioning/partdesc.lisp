@@ -197,9 +197,12 @@ keys necessarily route to the same leaf."
   (and index (or (pg-index-partitioned-p index) (pg-index-parent-index-oid index))))
 
 (defun matching-partition-index-p (parent child bound)
-  "Each plain parent key needs one equivalent, usable B-tree per leaf.
+  "Each plain parent key needs one equivalent, usable index per leaf.
 Local indexes with different definitions remain independent."
   (and (usable-plain-index-p child)
+       (eq (pg-index-method parent) (pg-index-method child))
+       (eql (pg-index-opclass parent) (pg-index-opclass child))
+       (eql (pg-index-pages-per-range parent) (pg-index-pages-per-range child))
        (not (pg-index-partitioned-p child)) (pg-index-relfilenode child)
        (equal (partition-index-columns bound parent) (pg-index-columns child))
        (eq (pg-index-unique-p parent) (pg-index-unique-p child))

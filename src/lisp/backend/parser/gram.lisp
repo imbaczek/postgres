@@ -2854,6 +2854,55 @@ Qualified names use catalog cast syntax, with admission checked against the heap
                (parse-function-call p name nil nil t quoted-p))
               (t name)))))
 
+(defun parse-index-method (p)
+  (if (match-kw p "using")
+      (let* ((name (pident p))
+             (method (find-if (lambda (am) (string= name (string-downcase (index-am-name am))))
+                              +index-access-methods+)))
+        (unless method (ereport "42704" "access method ~s does not exist" name))
+        (index-am-name method))
+      :btree))
+
+(defun parse-brin-pages-per-range (p)
+  "Read the single supported BRIN option, including the quoted pg_get_indexdef form."
+  (with-parens (p)
+    (let ((name (pident p)))
+      (unless (string= name "pages_per_range")
+        (ereport "22023" "unrecognized parameter ~s" name))
+      (expect-op p "=")
+      (let ((value (if (eq (pkind p) :string)
+                       (let ((text (parse-string-literal p)))
+                         (when (and (plusp (length text)) (every #'digit-char-p text))
+                           (parse-integer text)))
+                       (parse-signed-integer-literal p))))
+        (unless (valid-pages-per-range-p value)
+          (ereport "22023" "pages_per_range must be between 1 and 131072"))
+        value))))
+
+(defun parse-lossy-index-definition (p ast method)
+  (when (or (getf ast :unique) (getf ast :concurrently))
+    (ereport "0A000" "only ordinary nonunique indexes are supported for ~a" (string-downcase method)))
+  (setf (getf ast :method) method)
+  (with-parens (p)
+    (let ((key (parse-index-key p)))
+      (unless (stringp key)
+        (ereport "0A000" "this access method requires a plain column"))
+      (setf (getf ast :columns) (list key)))
+    (when (and (eq (pkind p) :ident) (not (or (kw-p p "asc") (kw-p p "desc"))))
+      (let ((class (pident p)))
+        (unless (named-lossy-index-class method class)
+          (ereport "42704" "operator class ~s does not exist for access method ~a"
+                   class (string-downcase method)))
+        (setf (getf ast :opclass) class)))
+    (when (or (kw-p p "asc") (kw-p p "desc") (punct-p p #\,))
+      (ereport "0A000" "only a single unordered column is supported by this access method")))
+  (when (match-kw p "with")
+    (unless (eq method :brin) (ereport "0A000" "GIN options are not supported"))
+    (setf (getf ast :pages-per-range) (parse-brin-pages-per-range p)))
+  (when (kw-p p "where")
+    (ereport "0A000" "partial indexes are only supported with btree"))
+  ast)
+
 (defun parse-create-index (p unique)
   (let ((concurrently (match-kw p "concurrently"))
         (if-not-exists
@@ -2863,42 +2912,29 @@ Qualified names use catalog cast syntax, with admission checked against the heap
             t))
         (name (parse-mutation-relation-identifier p)))
     (expect-kw p "on")
-    (let ((table (parse-public-ddl-relation p)))
-      (when (match-kw p "using")
-        (unless (match-kw p "btree")
-          (ereport "0A000" "only btree indexes are supported")))
-      (expect-punct p #\()
-      (let ((cols '()))
-        (loop
-          (push (parse-index-key p) cols)
-          (when (match-kw p "asc") nil)
-          (when (match-kw p "desc")
-            (ereport "0A000" "DESC indexes are not supported"))
-          (unless (match-punct p #\,)
-            (return)))
-        (expect-punct p #\))
-        (let ((nulls-not-distinct
-                (if unique
-                    (parse-unique-null-treatment p)
-                    (when (kw-p p "nulls")
-                      (ereport "0A000"
-                               "NULLS NOT DISTINCT requires a unique index")))))
-          (let* ((keys (nreverse cols))
-                 (expression-keys-p (some #'consp keys))
-                 (predicate (when (match-kw p "where") (parse-expr p)))
-                 (ast (list :type :create-index
-                            :name name
-                            :concurrently concurrently
-                            :table table
-                            :columns (unless expression-keys-p keys)
-                            :unique unique
-                            :nulls-not-distinct nulls-not-distinct
-                            :if-not-exists if-not-exists)))
-            (when expression-keys-p
-              (setf (getf ast :index-keys) keys))
-            (when predicate
-              (setf (getf ast :predicate) predicate))
-            ast))))))
+    (let* ((table (parse-public-ddl-relation p))
+           (method (parse-index-method p))
+           (ast (list :type :create-index :name name :concurrently concurrently
+                      :table table :columns nil :unique unique :nulls-not-distinct nil
+                      :if-not-exists if-not-exists)))
+      (unless (eq method :btree)
+        (return-from parse-create-index (parse-lossy-index-definition p ast method)))
+      (let ((keys (with-parens (p)
+                    (loop collect (parse-index-key p)
+                          do (match-kw p "asc")
+                             (when (match-kw p "desc")
+                               (ereport "0A000" "DESC indexes are not supported"))
+                          while (match-punct p #\,)))))
+        (if (some #'consp keys)
+            (setf (getf ast :index-keys) keys)
+            (setf (getf ast :columns) keys)))
+      (if unique
+          (setf (getf ast :nulls-not-distinct) (parse-unique-null-treatment p))
+          (when (kw-p p "nulls")
+            (ereport "0A000" "NULLS NOT DISTINCT requires a unique index")))
+      (when (match-kw p "where")
+        (setf (getf ast :predicate) (parse-expr p)))
+      ast)))
 
 (defun parse-drop (p)
   (cond
