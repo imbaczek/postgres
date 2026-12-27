@@ -120,7 +120,11 @@
     ("next_retry_at" :timestamptz)
     ("work_performed" :int8)
     ("pending_analyze" :int4)
-    ("queue_status" :text)))
+    ("queue_status" :text)
+    ("last_completed_phase" :text)
+    ("failed_action" :text)
+    ("failed_lower" :text)
+    ("failed_upper" :text)))
 
 (defun partition-auto-bound-text (value type)
   "Render sentinel bounds without passing them through a datum formatter."
@@ -179,6 +183,9 @@
       (partition-auto-next-action database parent policy clock entry basis-current-p)
     (let* ((ready (partition-auto-ready-p (startup-current-source-incarnation)))
            (pending (partition-auto-pending-analyze-count database parent))
+           (failed (and (null plan-error) basis-current-p entry
+                        (partition-auto-entry-blocked-action entry)))
+           (phase (and entry (partition-auto-entry-last-phase entry)))
            (next (and basis-current-p entry
                       (partition-auto-entry-next-at entry)))
            (retry (and basis-current-p entry
@@ -229,7 +236,11 @@
                   +null+)
               (if entry (partition-auto-entry-work entry) 0)
               pending
-              state))))
+              state
+              (if phase (string-downcase (symbol-name phase)) +null+)
+              (if plan-error "plan" (or (first failed) +null+))
+              (or (second failed) +null+)
+              (or (third failed) +null+)))))
 
 (defun make-partition-auto-status-iterator (parent-oid)
   "Show committed policy and live queue state; an empty runtime state replans after restart."
@@ -269,93 +280,111 @@
 (defun partition-auto-delay (seconds)
   (* seconds internal-time-units-per-second))
 
+(defun partition-auto-conflict-sqlstate (condition)
+  "Only persistent catalog conflicts pause the parent and need a fresh conflict lookup."
+  (when (typep condition 'pg-error)
+    (let ((state (pg-error-sqlstate condition)))
+      (when (member state '("42P07" "42P17" "55000") :test #'string=) state))))
+
+(defun partition-auto-failure-candidate (phase candidate conflict)
+  "Use the attempted operation and captured interval, even if a name conflict
+disappeared before admission. Only a duplicate-name error needs an occupant
+lookup. Do that after abort and before taking the scheduler mutex."
+  (cond ((or (not candidate) (eq phase :retention)) candidate)
+        ((equal conflict "42P07")
+         (let* ((name (fourth candidate))
+                (occupant (handler-case-noninterrupt
+                           (with-catalog-read-lock
+                             (partition-maintenance-name-occupant name (current-database) t))
+                           (condition nil))))
+           (list "name_conflict" (second candidate) (third candidate) name occupant)))
+        (t (list (if (equal conflict "42P17") "overlap" "create")
+                 (second candidate) (third candidate)))))
+
 (defun partition-auto-record (source-id key phase count &optional condition candidate)
   "Track attempted phases for fairness and completed phases for operator history."
-  (sb-thread:with-mutex (*partition-auto-lock*)
-    (when (equal source-id *partition-auto-source-id*)
-      (let ((entry (gethash key *partition-auto-entries*))
-            (now (get-internal-real-time)))
-        (when entry
-          (setf (partition-auto-entry-last-attempt-at entry) now
-                (partition-auto-entry-last-attempted-phase entry) phase)
-          (if condition
-              (let* ((failures (1+ (partition-auto-entry-failures entry)))
-                     (conflict (and (typep condition 'pg-error)
-                                    (member (pg-error-sqlstate condition)
-                                            '("42P07" "42P17" "55000")
-                                            :test #'string=))))
-                (setf (partition-auto-entry-failures entry) failures
-                      (partition-auto-entry-pause-reason entry)
-                      (and conflict (pg-error-sqlstate condition))
-                      (partition-auto-entry-blocked-action entry)
-                      (and conflict candidate)
-                      (partition-auto-entry-last-error entry) (princ-to-string condition)
-                      (partition-auto-entry-next-at entry)
-                      (if conflict 0
-                          (+ now (partition-auto-delay
-                                  (min 60 (ash 1 (min failures 6))))))))
-              (progn
-                (setf (partition-auto-entry-failures entry) 0
-                      (partition-auto-entry-pause-reason entry) nil
-                      (partition-auto-entry-blocked-action entry) nil
-                      (partition-auto-entry-last-error entry) nil
-                      (partition-auto-entry-next-at entry)
-                      (if (plusp count) now
-                          (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
-                (when (plusp count)
-                  (setf (partition-auto-entry-last-phase entry) phase
-                        (partition-auto-entry-last-success-at entry)
-                        (postgres-current-timestamp)
-                        (partition-auto-entry-work entry)
-                        (+ (partition-auto-entry-work entry) count)))))))))
+  (let* ((conflict (partition-auto-conflict-sqlstate condition))
+         (failed (when condition
+                   (partition-auto-failure-candidate phase candidate conflict))))
+    (sb-thread:with-mutex (*partition-auto-lock*)
+      (when (equal source-id *partition-auto-source-id*)
+        (let ((entry (gethash key *partition-auto-entries*))
+              (now (get-internal-real-time)))
+          (when entry
+            (setf (partition-auto-entry-last-attempt-at entry) now
+                  (partition-auto-entry-last-attempted-phase entry) phase)
+            (if condition
+                (let ((failures (1+ (partition-auto-entry-failures entry))))
+                  (setf (partition-auto-entry-failures entry) failures
+                        (partition-auto-entry-pause-reason entry) conflict
+                        (partition-auto-entry-blocked-action entry) failed
+                        (partition-auto-entry-last-error entry) (princ-to-string condition)
+                        (partition-auto-entry-next-at entry)
+                        (if conflict 0
+                            (+ now (partition-auto-delay
+                                    (min 60 (ash 1 (min failures 6))))))))
+                (progn
+                  (setf (partition-auto-entry-failures entry) 0
+                        (partition-auto-entry-pause-reason entry) nil
+                        (partition-auto-entry-blocked-action entry) nil
+                        (partition-auto-entry-last-error entry) nil
+                        (partition-auto-entry-next-at entry)
+                        (if (plusp count) now
+                            (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
+                  (when (plusp count)
+                    (setf (partition-auto-entry-last-phase entry) phase
+                          (partition-auto-entry-last-success-at entry)
+                          (postgres-current-timestamp)
+                          (partition-auto-entry-work entry)
+                          (+ (partition-auto-entry-work entry) count))))))))))
   (values))
 
-(defun partition-auto-current-policy-p (parent-oid basis)
-  (with-catalog-read-lock
-    (let* ((parent (find-table-by-oid parent-oid))
-           (policy (and parent (pg-class-partition-maintenance-policy parent))))
-      (and policy
-           (partition-maintenance-policy-enabled-p policy)
-           (partition-maintenance-policy-automatic-p policy)
-           (= (partition-maintenance-policy-revision policy) (second basis))
-           (= (partition-descriptor-generation (pg-class-partitioning parent))
-              (third basis))))))
+(defun partition-auto-current-policy (parent basis)
+  "Return the matching policy under catalog protection, or NIL for a stale delivery."
+  (let ((policy (and parent (pg-class-partition-maintenance-policy parent))))
+    (and policy
+         (partition-maintenance-policy-enabled-p policy)
+         (partition-maintenance-policy-automatic-p policy)
+         (= (partition-maintenance-policy-revision policy) (second basis))
+         (= (partition-descriptor-generation (pg-class-partitioning parent)) (third basis))
+         policy)))
 
-(defun partition-auto-failure-candidate (parent-oid clock phase fallback)
-  "Reclassify a failed action against committed bounds after DDL admission."
-  (handler-case-noninterrupt
-   (with-catalog-read-lock
-     (let* ((database (current-database))
-            (parent (find-table-by-oid parent-oid))
-            (policy (and parent
-                         (pg-class-partition-maintenance-policy parent))))
-       (if (not policy)
-           fallback
-           (or (case phase
-                 (:create
-                  (let ((row (find-if
-                              (lambda (item)
-                                (not (string= (aref item 3) "present")))
-                              (partition-maintenance-policy-plan
-                               parent policy clock database t))))
-                    (when row
-                      (partition-auto-action-details policy :create row nil))))
-                 (:retention
-                  (let ((bound (and (partition-maintenance-policy-retention-count policy)
-                                    (first (partition-retention-targets
-                                            (pg-class-partitioning parent)
-                                            policy clock 1)))))
-                    (when bound
-                      (partition-auto-action-details
-                       policy :retention nil bound)))))
-               fallback))))
-   (condition fallback)))
+(defun execute-partition-auto-action (parent-oid key-type clock phase source-id basis stop-p)
+  "Return a committed action count, or NIL for stale work. Unlike a manual
+AS OF, the scheduler clock can cross a policy boundary during admission.
+Check it under the DDL gates and again before committing any staged change."
+  (let (policy)
+    (labels ((same-cell-p ()
+               (= (partition-auto-grid-cell policy clock)
+                  (partition-auto-grid-cell
+                   policy (partition-auto-policy-clock policy (postgres-current-timestamp)))))
+             (admit (parent)
+               (setf policy (partition-auto-current-policy parent basis))
+               (unless (and policy (same-cell-p))
+                 (return-from execute-partition-auto-action nil))))
+      (unwind-protect
+           (let ((count (with-statement-snapshot (snapshot #'statement-start)
+                          (ecase phase
+                            (:create
+                             (run-partition-maintenance parent-oid clock 1 key-type #'admit))
+                            (:retention
+                             (nth-value 1 (run-partition-retention
+                                           parent-oid clock 1 key-type #'admit)))))))
+             (check-for-interrupts)
+             (when (and (not (funcall stop-p)) (partition-auto-ready-p source-id)
+                        (same-cell-p))
+               (when (plusp count)
+                 (commit-transaction)
+                 (wal-test-pause :after-partition-auto-commit))
+               count))
+        (unless (eq (backend-state *backend*) :idle)
+          (abort-transaction))))))
 
 (defun run-partition-auto-job (parent-oid key-type clock phase source-id key basis candidate stop-p)
-  "Run one action in the dedicated backend. Start a statement before DDL so
-failure aborts and releases its gates before recording an outcome or replanning."
+  "Record each outcome after the dedicated backend has released its DDL gates."
   (unless (and (not (funcall stop-p)) (partition-auto-ready-p source-id)
-               (partition-auto-current-policy-p parent-oid basis))
+               (with-catalog-read-lock
+                 (partition-auto-current-policy (find-table-by-oid parent-oid) basis)))
     (return-from run-partition-auto-job :stale))
   (wal-test-pause :before-partition-auto-action)
   (setf (backend-statement-deadline *backend*)
@@ -363,38 +392,14 @@ failure aborts and releases its gates before recording an outcome or replanning.
            (ceiling (* +partition-auto-turn-ms+ internal-time-units-per-second) 1000)))
   (unwind-protect
        (handler-case
-           (let ((count
-                   (with-statement-snapshot (snapshot #'statement-start)
-                     (ecase phase
-                       (:create
-                        (run-partition-maintenance parent-oid clock 1 key-type
-                                                   (second basis)))
-                       (:retention
-                        (nth-value 1
-                                   (run-partition-retention
-                                    parent-oid clock 1 key-type (second basis))))))))
-             (check-for-interrupts)
-             (unless (and (not (funcall stop-p)) (partition-auto-ready-p source-id))
-               (abort-transaction)
-               (return-from run-partition-auto-job :stale))
-             (if (plusp count)
-                 (progn
-                   (commit-transaction)
-                   (wal-test-pause :after-partition-auto-commit))
-                 (abort-transaction))
+           (let ((count (execute-partition-auto-action
+                         parent-oid key-type clock phase source-id basis stop-p)))
+             (unless count (return-from run-partition-auto-job :stale))
              (partition-auto-record source-id key phase count)
              (when (plusp count) (request-maintenance-follow-up))
              :completed)
          (error (condition)
-           (unless (eq (backend-state *backend*) :idle)
-             (abort-transaction))
-           (partition-auto-record
-            source-id key phase 0 condition
-            (when (and (typep condition 'pg-error)
-                       (member (pg-error-sqlstate condition)
-                               '("42P07" "42P17" "55000") :test #'string=))
-              (partition-auto-failure-candidate
-               parent-oid clock phase candidate)))
+           (partition-auto-record source-id key phase 0 condition candidate)
            (when (or (fatal-error-p condition)
                      (and (typep condition 'pg-error)
                           (string= "57014" (pg-error-sqlstate condition))))

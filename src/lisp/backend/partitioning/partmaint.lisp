@@ -190,10 +190,12 @@
 (defun make-partition-maintenance-timestamptz-plan-iterator (parent-oid origin stride horizon as-of)
   (make-partition-maintenance-plan-iterator parent-oid origin stride horizon as-of :timestamptz))
 
-(defun partition-maintenance-parent (oid expected-type)
-  "Resolve a transaction-visible RANGE parent by OID before or after its DDL gate."
+(defun partition-maintenance-parent (oid expected-type &optional admit-automatic)
+  "Resolve a transaction-visible RANGE parent by OID before or after its DDL gate.
+Let an automatic delivery discard a missing or changed parent before validation."
   (let* ((parent (find-table-by-oid oid))
          (descriptor (and parent (pg-class-partitioning parent))))
+    (when admit-automatic (funcall admit-automatic parent))
     (unless descriptor
       (ereport "42P17" "relation is not a RANGE partitioned table"))
     (when (and expected-type
@@ -300,10 +302,10 @@
    (partition-maintenance-policy-horizon policy) as-of database committed-p))
 
 (defun run-partition-maintenance (parent-oid as-of max-actions expected-type
-                                  &optional expected-auto-revision)
+                                  &optional admit-automatic)
   "Stage at most MAX-ACTIONS missing leaves inside the caller's transaction.
-The parent gate replans descriptor drift after admission, then covers each action.
-The DDL stager rechecks names and bounds; a failure leaves rollback with the caller."
+ADMIT-AUTOMATIC rechecks the scheduler's captured basis under the parent gate.
+Manual calls replan under the same gate. A failure leaves rollback with the caller."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid as-of max-actions))
     (return-from run-partition-maintenance +null+))
@@ -313,21 +315,16 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
     (ereport "22023" "partition maintenance max_actions must be between 1 and 129"))
   (let* ((transaction (begin-catalog-ddl))
          (parent (with-catalog-read-lock
-                   (partition-maintenance-parent parent-oid expected-type))))
+                   (partition-maintenance-parent parent-oid expected-type admit-automatic))))
     (acquire-transaction-relation-locks (partition-ddl-nodes parent))
     (multiple-value-bind (plan revision generation)
         (with-catalog-read-lock
-          (setf parent (partition-maintenance-parent parent-oid expected-type))
+          (setf parent (partition-maintenance-parent parent-oid expected-type admit-automatic))
           (let ((policy (pg-class-partition-maintenance-policy parent)))
             (unless (and policy
                          (= (partition-maintenance-policy-parent-oid policy) parent-oid)
                          (eq (partition-maintenance-policy-key-type policy) expected-type))
               (ereport "55000" "partition maintenance policy is not configured"))
-            (when (and expected-auto-revision
-                       (not (and (partition-maintenance-policy-automatic-p policy)
-                                 (= expected-auto-revision
-                                    (partition-maintenance-policy-revision policy)))))
-              (ereport "40001" "automatic partition maintenance policy changed"))
             (unless (partition-maintenance-policy-enabled-p policy)
               (return-from run-partition-maintenance 0))
             (values (partition-maintenance-policy-plan parent policy as-of)
@@ -346,7 +343,7 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
                (ereport "42P07" "planned partition name ~s is already in use" (aref row 2)))
               ((string= action "create")
                (setf parent (with-catalog-read-lock
-                              (partition-maintenance-parent parent-oid expected-type)))
+                              (partition-maintenance-parent parent-oid expected-type admit-automatic)))
                (unless (and (= generation (partition-descriptor-generation
                                            (pg-class-partitioning parent)))
                             (= revision (partition-maintenance-policy-revision
@@ -355,7 +352,7 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
                (let ((child (stage-create-partition
                              transaction parent (aref row 2)
                              (list (aref row 0) (aref row 1)) :cooked-p t)))
-                 (when expected-auto-revision
+                 (when admit-automatic
                    (setf (pg-class-partition-autoanalyze-pending-p child) t)))
                (incf generation)
                (incf created)))))))))
@@ -473,9 +470,9 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
               repeat max-actions
               collect bound)))))
 
-(defun partition-retention-snapshot (parent-oid as-of max-actions expected-type)
+(defun partition-retention-snapshot (parent-oid as-of max-actions expected-type admit-automatic)
   "Capture a bounded policy plan and its child identities under one catalog lock."
-  (let* ((parent (partition-maintenance-parent parent-oid expected-type))
+  (let* ((parent (partition-maintenance-parent parent-oid expected-type admit-automatic))
          (policy (pg-class-partition-maintenance-policy parent))
          (descriptor (pg-class-partitioning parent)))
     (unless (partition-maintenance-finite-datum-p expected-type as-of)
@@ -493,7 +490,7 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
               (mapcar #'partition-member-table bounds)))))
 
 (defun admit-partition-retention-batch (parent-oid as-of max-actions expected-type
-                                        &optional expected-auto-revision)
+                                        &optional admit-automatic)
   "Retry stale child identities while granting parent and leaf locks together.
   A concurrent batch can remove a captured child before admission; withdrawing
   this attempt's gates lets the next capture choose the remaining bounds."
@@ -503,7 +500,7 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
                (multiple-value-bind (bounds revision generation action children)
                    (with-catalog-read-lock
                      (partition-retention-snapshot
-                      parent-oid as-of max-actions expected-type))
+                      parent-oid as-of max-actions expected-type admit-automatic))
                  (handler-case
                      (if children
                          (let ((tables (lock-table-families children :include-parents t)))
@@ -516,7 +513,7 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
                          (acquire-transaction-relation-locks
                           (with-catalog-read-lock
                             (partition-ddl-nodes
-                             (partition-maintenance-parent parent-oid expected-type)))))
+                             (partition-maintenance-parent parent-oid expected-type admit-automatic)))))
                    (pg-error (condition)
                      (unless (member (pg-error-sqlstate condition)
                                      '("42P01" "40001") :test #'string=)
@@ -524,31 +521,21 @@ The DDL stager rechecks names and bounds; a failure leaves rollback with the cal
                      (restore-savepoint-relation-access *backend* checkpoint)
                      (check-for-interrupts)
                      (return-from retry nil)))
-                 (multiple-value-bind (parent current-p)
-                     (with-catalog-read-lock
-                       (let* ((parent (partition-maintenance-parent parent-oid expected-type))
-                              (policy (pg-class-partition-maintenance-policy parent)))
-                         (values parent
-                                 (and policy
-                                      (= revision (partition-maintenance-policy-revision policy))
-                                      (= generation (partition-descriptor-generation
-                                                     (pg-class-partitioning parent)))))))
-                   (when (and current-p expected-auto-revision
-                              (not (with-catalog-read-lock
-                                     (let ((policy (pg-class-partition-maintenance-policy parent)))
-                                       (and (partition-maintenance-policy-automatic-p policy)
-                                            (= expected-auto-revision
-                                               (partition-maintenance-policy-revision policy)))))))
-                     (ereport "40001" "automatic partition retention policy changed"))
-                   (when current-p
-                     (return-from admit-partition-retention-batch
-                       (values parent bounds action children))))
+                 (with-catalog-read-lock
+                   (let* ((parent (partition-maintenance-parent parent-oid expected-type admit-automatic))
+                          (policy (pg-class-partition-maintenance-policy parent)))
+                     (when (and policy
+                                (= revision (partition-maintenance-policy-revision policy))
+                                (= generation (partition-descriptor-generation
+                                               (pg-class-partitioning parent))))
+                       (return-from admit-partition-retention-batch
+                         (values parent bounds action children)))))
                  (restore-savepoint-relation-access *backend* checkpoint)
                  (check-for-interrupts)))
           finally (ereport "40001" "partition retention plan changed repeatedly during admission"))))
 
 (defun run-partition-retention (parent-oid as-of max-actions expected-type
-                                &optional expected-auto-revision)
+                                &optional admit-automatic)
   "Stage a bounded retention batch. Replan changed bounds after lock admission.
 Return SQL rows and the staged count;
   the scheduler uses the count without consuming the SQL record iterator."
@@ -562,7 +549,7 @@ Return SQL rows and the staged count;
   (let ((transaction (begin-catalog-ddl)))
     (multiple-value-bind (parent bounds action children)
         (admit-partition-retention-batch parent-oid as-of max-actions expected-type
-                                         expected-auto-revision)
+                                         admit-automatic)
       (let ((rows (loop for bound in bounds
                         collect (vector
                                  (partition-bound-oid bound)

@@ -7,6 +7,8 @@ from pathlib import Path
 import runpy
 import shutil
 
+from interop.control_client import ControlClient
+
 
 HERE = Path(__file__).resolve().parent
 fixture = runpy.run_path(str(HERE / "command-complete.py"))
@@ -30,6 +32,32 @@ def owned_server(parameters=()):
         shutil.rmtree(server.root)
     finally:
         server.stop()
+
+
+PARTITION_ACTION_PAUSE = "before-partition-auto-action"
+
+
+@contextmanager
+def selected_partition_job(server, db, name):
+    """Enable a policy and stop the scheduler after selection, before DDL admission.
+    Disarm the one-shot pause before yielding so a test can arm a later WAL boundary.
+    """
+    control = ControlClient(server.control_socket).control
+    marker = server.data / "pg_wal" / f"test-paused-{PARTITION_ACTION_PAUSE}"
+    resume = server.data / "pg_wal" / f"test-resume-{PARTITION_ACTION_PAUSE}"
+    assert not marker.exists() and not resume.exists()
+    control(f'(setf *wal-test-pause-at* "{PARTITION_ACTION_PAUSE}")')
+    try:
+        try:
+            db.query(f"SELECT configure_partition_automation('{name}'::regclass, true)")
+            wait_for(f"{name} job selection", marker.exists, timeout=30)
+        finally:
+            control("(setf *wal-test-pause-at* nil)")
+        yield control
+    finally:
+        if marker.exists():
+            resume.touch()
+    wait_for(f"{name} release", lambda: not marker.exists() or server.process.poll() is not None)
 
 
 class Pair:

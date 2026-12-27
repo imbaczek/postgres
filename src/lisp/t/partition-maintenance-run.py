@@ -50,9 +50,20 @@ def main():
                 "0::bigint, 10::bigint, 5)"
             ) == [["2"]]
             db.query("ROLLBACK")
+            db.query("CREATE TABLE caller_witness (id integer)")
             db.query("BEGIN")
+            db.query("INSERT INTO caller_witness VALUES (1)")
             assert run(db, "events", "45::bigint", 1) == [["1"]]
             db.query("ROLLBACK")
+            assert db.query("SELECT id FROM caller_witness") == []
+            assert len(leaves(db, "events")) == 4
+            db.query("BEGIN")
+            db.query("INSERT INTO caller_witness VALUES (2)")
+            db.query("SAVEPOINT before_maintenance")
+            assert run(db, "events", "45::bigint", 1) == [["1"]]
+            db.query("ROLLBACK TO SAVEPOINT before_maintenance")
+            db.query("COMMIT")
+            assert db.query("SELECT id FROM caller_witness") == [["2"]]
             assert len(leaves(db, "events")) == 4
             db.query("BEGIN")
             db.query("SAVEPOINT policy_edit")

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import shutil
 import time
 
-from partitioning import Connection, OwnedLisp, owned_server
+from partitioning import Connection, OwnedLisp, owned_server, selected_partition_job
 
 
 def wait_for(predicate, timeout=20):
@@ -115,48 +115,45 @@ def verify_scheduler():
             "SELECT configure_partition_maintenance('auto_wait'::regclass, "
             f"timestamptz '{clock(0)}', interval '1 day', 1)"
         )
-        point = "before-partition-auto-action"
-        marker = server.data / "pg_wal" / f"test-paused-{point}"
-        resume = server.data / "pg_wal" / f"test-resume-{point}"
-        marker.unlink(missing_ok=True)
-        resume.unlink(missing_ok=True)
-        server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-        db.query("SELECT configure_partition_automation('auto_wait'::regclass, true)")
-        wait_for(marker.exists)
+        db.query("CREATE TABLE auto_wait_old PARTITION OF auto_wait "
+                 f"FOR VALUES FROM ('{clock(-1)}') TO ('{clock(0)}')")
+        db.query("SELECT configure_partition_retention('auto_wait'::regclass, 0, 'detach')")
+        [[occupied]] = db.query(
+            "SELECT partition_name FROM plan_partition_maintenance('auto_wait'::regclass, "
+            f"timestamptz '{clock(0)}', interval '1 day', 1, timestamptz '{clock(0)}') "
+            "WHERE action='create'"
+        )
+        db.query(f'CREATE TABLE "{occupied}"(k bigint)')
         with closing(Connection(server.port)) as holder:
-            holder.query("BEGIN")
-            assert holder.query("SELECT k FROM auto_wait") == []
-            server.control("(setf pg::*wal-test-pause-at* nil)")
-            resume.touch()
-            assert db.query(
-                "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
-            ) == [["1"]]
-            try:
-                def retry():
-                    [row] = db.query(
-                        "SELECT queue_status, retry_count, next_retry_at, last_error, "
-                        "next_action, next_lower, next_upper, work_performed "
-                        "FROM partition_maintenance_status('auto_wait'::regclass)"
-                    )
-                    return row if row[0] == "backoff" else None
+            with selected_partition_job(server, db, "auto_wait"):
+                # The selection-time name conflict has gone by the time CREATE waits.
+                db.query(f'DROP TABLE "{occupied}"')
+                holder.query("BEGIN")
+                assert holder.query("SELECT k FROM auto_wait") == []
 
-                blocked = wait_for(retry, timeout=10)
-                assert blocked[1] == "1" and blocked[2] is not None, blocked
-                assert "57014" in blocked[3], blocked
-                assert blocked[4:] == ["create", clock(1), clock(2), "0"], blocked
-                assert db.query(
-                    "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
-                ) == [["1"]]
-            finally:
-                resume.touch()
-                holder.query("COMMIT")
+            def retry():
+                [row] = db.query(
+                    "SELECT queue_status, retry_count, next_retry_at, last_error, "
+                    "failed_action, failed_lower, failed_upper, next_action, next_lower, "
+                    "next_upper, work_performed, last_completed_phase "
+                    "FROM partition_maintenance_status('auto_wait'::regclass)"
+                )
+                return row if row[0] == "backoff" else None
+
+            blocked = wait_for(retry, timeout=10)
+            assert blocked[1] == "1" and blocked[2] is not None, blocked
+            assert "57014" in blocked[3], blocked
+            # The retry alternates phases. Keep the failed CREATE visible independently.
+            assert blocked[4:] == ["create", clock(1), clock(2), "detach",
+                                   clock(-1), clock(0), "0", None], blocked
+            holder.query("COMMIT")
         wait_for(lambda: db.query(
-            "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
-        ) == [["2"]])
-        wait_for(lambda: db.query(
-            "SELECT retry_count, next_retry_at, last_error, work_performed, queue_status "
+            "SELECT retry_count, next_retry_at, last_error, work_performed, queue_status, "
+            "failed_action, failed_lower, failed_upper, last_completed_phase "
             "FROM partition_maintenance_status('auto_wait'::regclass)"
-        ) == [["0", None, None, "1", "idle"]])
+        ) == [["0", None, None, "2", "idle", None, None, None, "create"]])
+        assert db.query("SELECT count(*) FROM pg_inherits "
+                        "WHERE inhparent='auto_wait'::regclass") == [["2"]]
         db.query("SELECT configure_partition_automation('auto_wait'::regclass, false)")
 
         db.query("CREATE TABLE auto_disabled (k timestamptz) PARTITION BY RANGE(k)")
@@ -164,20 +161,8 @@ def verify_scheduler():
             "SELECT configure_partition_maintenance('auto_disabled'::regclass, "
             f"timestamptz '{clock(0)}', interval '1 day', 1)"
         )
-        point = "before-partition-auto-action"
-        marker = server.data / "pg_wal" / f"test-paused-{point}"
-        resume = server.data / "pg_wal" / f"test-resume-{point}"
-        marker.unlink(missing_ok=True)
-        resume.unlink(missing_ok=True)
-        server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-        try:
-            db.query("SELECT configure_partition_automation('auto_disabled'::regclass, true)")
-            wait_for(marker.exists)
+        with selected_partition_job(server, db, "auto_disabled"):
             db.query("SELECT configure_partition_automation('auto_disabled'::regclass, false)")
-        finally:
-            server.control("(setf pg::*wal-test-pause-at* nil)")
-            resume.touch()
-        wait_for(lambda: not marker.exists())
         time.sleep(1.2)
         assert db.query(
             "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_disabled'::regclass"
@@ -199,16 +184,8 @@ def verify_scheduler():
             "SELECT configure_partition_maintenance('auto_peer'::regclass, "
             f"timestamptz '{clock(0)}', interval '1 day', 0)"
         )
-        marker.unlink(missing_ok=True)
-        resume.unlink(missing_ok=True)
-        server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-        try:
-            db.query("SELECT configure_partition_automation('auto_backlog'::regclass, true)")
-            wait_for(marker.exists)
+        with selected_partition_job(server, db, "auto_backlog"):
             db.query("SELECT configure_partition_automation('auto_peer'::regclass, true)")
-        finally:
-            server.control("(setf pg::*wal-test-pause-at* nil)")
-            resume.touch()
         wait_for(lambda: db.query(
             "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_peer'::regclass"
         ) == [["1"]])

@@ -1,12 +1,15 @@
-"""Exercise durable post-commit ANALYZE delivery and operator status."""
+"""Exercise both sides of DDL commit, durable ANALYZE delivery and operator status."""
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import partial
-import shutil
+import os
+import signal
 import time
+from unittest.mock import patch
 
-from partitioning import Connection, OwnedLisp, wait_for as wait_for_event
+from partitioning import (Connection, PARTITION_ACTION_PAUSE, owned_server,
+                          selected_partition_job, wait_for as wait_for_event)
 
 
 wait_for = partial(wait_for_event, "partition restart", timeout=20)
@@ -22,11 +25,53 @@ def status(db, parent):
     return rows[0]
 
 
+def verify_precommit_recovery():
+    """Crash after WAL catalog chunks, then inspect recovery before any retry can commit."""
+    with owned_server((("max_worker_processes", "0"),)) as server:
+        origin = int(time.time()) - 60
+        wal = server.data / "pg_wal"
+        selected = PARTITION_ACTION_PAUSE
+        marker = wal / f"test-paused-{selected}"
+        resume = wal / f"test-resume-{selected}"
+        with closing(Connection(server.port)) as db:
+            db.query("CREATE TABLE precommit(k bigint, witness integer) PARTITION BY RANGE(k)")
+            db.query("CREATE TABLE active PARTITION OF precommit "
+                     f"FOR VALUES FROM ({origin}) TO ({origin + 3600})")
+            db.query(f"INSERT INTO precommit VALUES ({origin}, 7)")
+            db.query("SELECT configure_partition_maintenance('precommit'::regclass, "
+                     f"{origin}::bigint, 3600::bigint, 1)")
+            with selected_partition_job(server, db, "precommit") as control:
+                control('(setf *wal-test-pause-at* "after-page-images")')
+            wait_for((wal / "test-paused-after-page-images").exists)
+            process = server.process
+            server.stop(immediate=True)
+            assert process.returncode == -signal.SIGKILL, process.returncode
+        assert not marker.exists() and not resume.exists()
+        with patch.dict(os.environ, PG_WAL_TEST_PAUSE_AT=selected):
+            server.start()
+        with closing(Connection(server.port)) as db:
+            try:
+                wait_for(marker.exists)
+                assert db.query("SELECT inhrelid::regclass::text FROM pg_inherits "
+                                "WHERE inhparent='precommit'::regclass") == [["active"]]
+                assert db.query("SELECT witness FROM precommit") == [["7"]]
+                assert status(db, "precommit")[1:4] == [
+                    "create", str(origin + 3600), str(origin + 7200)]
+            finally:
+                server.control("(setf pg::*wal-test-pause-at* nil)")
+                resume.touch()
+            wait_for(lambda: status(db, "precommit")[-1] == "idle")
+            assert db.query("SELECT work_performed, pending_analyze "
+                            "FROM partition_maintenance_status('precommit'::regclass)") == [["1", "0"]]
+            assert db.query("SELECT count(*) FROM pg_inherits "
+                            "WHERE inhparent='precommit'::regclass") == [["2"]]
+            db.query(f"INSERT INTO precommit VALUES ({origin + 3600}, 8)")
+            assert db.query("SELECT witness FROM precommit ORDER BY k") == [["7"], ["8"]]
+    print("partition automation: uncommitted catalog discarded and retried once")
+
+
 def verify_retention_recovery():
-    server = OwnedLisp(parameters=(("max_worker_processes", "0"),))
-    complete = False
-    try:
-        server.start()
+    with owned_server((("max_worker_processes", "0"),)) as server:
         origin = int(time.time()) - 60
         with closing(Connection(server.port)) as db:
             db.query("CREATE TABLE retained_range(k bigint, witness integer) PARTITION BY RANGE(k)")
@@ -63,20 +108,11 @@ def verify_retention_recovery():
             assert db.query("SELECT witness FROM retained_2") == [["-2"]]
             assert db.query("SELECT witness FROM retained_1") == [["-1"]]
             assert status(db, "retained_range")[-1] == "idle"
-        complete = True
-    finally:
-        server.stop()
-        if complete:
-            shutil.rmtree(server.root)
-        else:
-            print(f"Retained partition retention server in {server.root}", flush=True)
+    print("partition automation: post-commit retention resumed and preserved detached rows")
 
 
-def main():
-    server = OwnedLisp(parameters=(("max_worker_processes", "0"),))
-    complete = False
-    try:
-        server.start()
+def verify_status_and_recovery():
+    with owned_server((("max_worker_processes", "0"),)) as server:
         with closing(Connection(server.port)) as db:
             db.query("CREATE TABLE restart_range(k bigint, witness integer) PARTITION BY RANGE(k)")
             now = int(time.time())
@@ -100,10 +136,11 @@ def main():
             committed = status(db, "restart_range")
             assert committed[1] is None, committed
             assert committed[-2:] == ["1", "analyze"], committed
-            child = db.query(
-                "SELECT inhrelid::regclass::text FROM pg_inherits "
+            db.query(f"INSERT INTO restart_range VALUES ({origin}, 23)")
+            child_oid, child = db.query(
+                "SELECT inhrelid::oid, inhrelid::regclass::text FROM pg_inherits "
                 "WHERE inhparent='restart_range'::regclass"
-            )[0][0]
+            )[0]
             db.query(f'ALTER TABLE "{child}" SET (autovacuum_enabled=false)')
             assert status(db, "restart_range")[-1] == "analyze_blocked"
             db.query(f'ALTER TABLE "{child}" SET (autovacuum_enabled=true)')
@@ -122,6 +159,11 @@ def main():
             recovered = status(db, "restart_range")
             assert recovered[1] is None, recovered
             assert recovered[-2:] == ["0", "idle"], recovered
+            assert db.query("SELECT witness FROM restart_range") == [["23"]]
+            assert db.query("SELECT inhrelid::oid, inhrelid::regclass::text FROM pg_inherits "
+                            "WHERE inhparent='restart_range'::regclass") == [[child_oid, child]]
+            assert db.query("SELECT work_performed FROM "
+                            "partition_maintenance_status('restart_range'::regclass)") == [["0"]]
             db.query("SELECT configure_partition_automation('restart_range'::regclass, false)")
 
             db.query("CREATE TABLE blocked_range(k bigint) PARTITION BY RANGE(k)")
@@ -206,19 +248,8 @@ def main():
                 f"'admission_race'::regclass, {origin}::bigint, 3600::bigint, "
                 f"0, {int(time.time())}::bigint)"
             )[0][0]
-            point = "before-partition-auto-action"
-            marker = server.data / "pg_wal" / f"test-paused-{point}"
-            resume = server.data / "pg_wal" / f"test-resume-{point}"
-            marker.unlink(missing_ok=True)
-            resume.unlink(missing_ok=True)
-            server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-            try:
-                db.query("SELECT configure_partition_automation('admission_race'::regclass, true)")
-                wait_for(marker.exists)
+            with selected_partition_job(server, db, "admission_race"):
                 db.query(f'CREATE TABLE "{name}"(k bigint)')
-            finally:
-                server.control("(setf pg::*wal-test-pause-at* nil)")
-                resume.touch()
             wait_for(lambda: status(db, "admission_race")[-1] == "paused")
             assert status(db, "admission_race")[1] == "name_conflict"
             db.query(f'DROP TABLE "{name}"')
@@ -232,6 +263,9 @@ def main():
             invalid = status(db, "extreme_range")
             assert invalid[1] == "plan" and invalid[-1] == "invalid", invalid
             assert invalid[4] is not None, invalid
+            assert db.query("SELECT failed_action, failed_lower, failed_upper "
+                            "FROM partition_maintenance_status('extreme_range'::regclass)") == [
+                                ["plan", None, None]]
             db.query("SELECT configure_partition_automation('extreme_range'::regclass, true)")
             wait_for(lambda: int(status(db, "extreme_range")[5]) >= 1)
             retry_count = status(db, "extreme_range")[5]
@@ -269,16 +303,10 @@ def main():
             db.query("SELECT configure_partition_retention('minbound_range'::regclass, 0, 'detach')")
             bounds = status(db, "minbound_range")
             assert bounds[1:3] == ["detach", "MINVALUE"], bounds
-        complete = True
-    finally:
-        server.stop()
-        if complete:
-            shutil.rmtree(server.root)
-        else:
-            print(f"Retained partition restart server in {server.root}", flush=True)
     print("partition automation: post-commit restart, durable ANALYZE and status passed")
 
 
 if __name__ == "__main__":
-    main()
+    verify_precommit_recovery()
+    verify_status_and_recovery()
     verify_retention_recovery()
