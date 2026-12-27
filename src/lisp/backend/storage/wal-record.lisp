@@ -187,10 +187,11 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
     (replace record payload :start1 +wal-header-size+ :start2 payload-start :end2 payload-end)
     (wal-seal-record record type xid start length)))
 
-(defun wal-encode-record-header (type xid start length payload payload-start &optional (payload-end (length payload)))
-  "Encode a complete WAL header for a payload that will be written separately."
-  (let ((header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+(defun wal-encode-record-header (type xid start length payload payload-start &optional (payload-end (length payload)) prefix)
+  "Checksum the header, optional payload prefix and borrowed slice in wire order."
+  (let ((header (make-array (+ +wal-header-size+ (length prefix)) :element-type '(unsigned-byte 8))))
     (wal-put-record-header header type xid start length)
+    (when prefix (replace header prefix :start1 +wal-header-size+))
     (wal-set-u32 header 28
                  (wal-crc32 payload payload-start payload-end
                             (logxor #xffffffff (wal-crc32 header))))
@@ -286,6 +287,7 @@ copying the complete image."
                     (subseq payload offset)))))))
 
 (defun wal-encode-catalog-chunk-payload (bytes index count)
+  "Encode just the chunk prefix when BYTES is NIL for a split append."
   (let ((payload (make-array (+ +wal-catalog-chunk-header-size+
                                 (length bytes))
                              :element-type '(unsigned-byte 8)

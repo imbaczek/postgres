@@ -1205,6 +1205,77 @@
                    (rove:ok (= (read-sequence actual stream) length))
                    (rove:ok (equalp actual expected)))))))
 
+(cl-spec:defproperty wal-catalog-slices-match-contiguous-record
+    ((start (range integer 1 32)) (n (range integer 1 131072)))
+  (:about wal-encode-record-header)
+  (:trials (:normal 64))
+  (let* ((end (+ start n))
+         (payload (make-array (+ end 8) :element-type '(unsigned-byte 8) :initial-element #xa5))
+         (prefix (wal-encode-catalog-chunk-payload nil 1 3)))
+    (fill payload #x6a :start start :end end)
+    (let* ((expected (wal-encode-record +wal-record-catalog-chunk+ 0 42
+                                        (wal-encode-catalog-chunk-payload (subseq payload start end) 1 3)))
+           (header (wal-encode-record-header +wal-record-catalog-chunk+ 0 42 (length expected)
+                                             payload start end prefix)))
+      (and (= (length header) (+ +wal-header-size+ +wal-catalog-chunk-header-size+))
+           (null (mismatch header expected :end2 (length header)))))))
+
+(rove:deftest wal-catalog-slice-encoding
+    (unit-check-property 'wal-catalog-slices-match-contiguous-record
+                         :seed 7621 :profile :normal :expected-trials 64)
+  (dolist (chunked '(nil t))
+    (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+      (let* ((*wal-output-stream* stream)
+             (*wal-output-segment* 0)
+             (*wal-end-lsn* 0)
+             (*wal-poisoned* nil)
+             (*wal-writer-defers-fail-stop-p* t)
+             (payload (make-array (+ 17 (* 8 +blcksz+)) :element-type '(unsigned-byte 8)
+                                                        :initial-element 7))
+             (expected (if chunked
+                           (wal-encode-record +wal-record-catalog-chunk+ 0 0
+                                              (wal-encode-catalog-chunk-payload payload 0 1))
+                           (wal-encode-record +wal-record-catalog+ 0 0 payload)))
+             (actual (make-array (length expected) :element-type '(unsigned-byte 8))))
+        (if chunked
+            (wal-append-catalog-chunks payload 1)
+            (wal-append-record +wal-record-catalog+ 0 payload))
+        (finish-output stream)
+        (rove:ok (= (length expected) *wal-end-lsn* (file-position stream)))
+        (file-position stream 0)
+        (rove:ok (= (length actual) (read-sequence actual stream)))
+        (rove:ok (equalp expected actual))))))
+
+(defclass catalog-write-test-stream (sb-gray:fundamental-binary-output-stream)
+  ((header :initform nil :accessor test-catalog-header)
+   (failure :initarg :failure :reader test-catalog-failure)))
+
+(defmethod sb-gray:stream-file-position ((stream catalog-write-test-stream) &optional position)
+  (declare (ignore position))
+  (length (test-catalog-header stream)))
+
+(defmethod sb-gray:stream-write-sequence ((stream catalog-write-test-stream) sequence
+                                          &optional (start 0) end)
+  (when (test-catalog-header stream)
+    (error (test-catalog-failure stream)))
+  (setf (test-catalog-header stream) (subseq sequence start end))
+  sequence)
+
+(rove:deftest wal-catalog-slice-failure-does-not-publish
+    (let* ((failure (make-condition 'simple-error :format-control "catalog slice write failed"))
+           (*wal-output-stream* (make-instance 'catalog-write-test-stream :failure failure))
+           (*wal-output-segment* 0)
+           (*wal-end-lsn* 0)
+           (*wal-poisoned* nil)
+           (*wal-writer-defers-fail-stop-p* t)
+           (payload (make-array 1024 :element-type '(unsigned-byte 8)))
+           (caught (handler-case (wal-append-catalog-chunks payload 1) (error (e) e))))
+      (rove:ok (eq caught failure))
+      (rove:ok (= (length (test-catalog-header *wal-output-stream*))
+                  (+ +wal-header-size+ +wal-catalog-chunk-header-size+)))
+      (rove:ok *wal-poisoned*)
+      (rove:ok (zerop *wal-end-lsn*))))
+
 (rove:deftest wal-control-byte-boundaries
     (let* ((maximum #xffffffffffffffff)
            (metadata (list :system-id maximum :db-state 6 :state-time (- (ash 1 63))

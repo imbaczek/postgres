@@ -8,10 +8,9 @@
     (loop for index from 0 below count
           for start = (* index chunk-size)
           for stop = (min (length payload) (+ start chunk-size))
-          for chunk = (subseq payload start stop)
           do (wal-append-record
               +wal-record-catalog-chunk+ 0
-              (wal-encode-catalog-chunk-payload chunk index count))))
+              payload start stop nil (wal-encode-catalog-chunk-payload nil index count))))
   (values))
 
 (defun wal-defer-relation-delete (relfilenode)

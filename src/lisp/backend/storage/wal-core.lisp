@@ -1618,23 +1618,28 @@ short check alone cannot do so."
       (when newp (pushnew segment *wal-new-segments* :test #'eql))))
   *wal-output-stream*)
 
-(defun wal-append-record (type xid payload &optional (payload-start 0) (payload-end (length payload)) owned-prefix-p)
-  "OWNED-PREFIX-P grants the encoder the header-sized prefix of PAYLOAD until append returns."
+(defun wal-append-record (type xid payload &optional (payload-start 0) (payload-end (length payload))
+                                             owned-prefix-p prefix)
+  "OWNED-PREFIX-P grants the encoder the header-sized prefix of PAYLOAD until append returns.
+Alternatively, PREFIX supplies the initial payload bytes before the borrowed slice."
   (declare (ftype function call-with-backend-io-wait))
   (pg.wal-publication:wal-check-publication-append)
   (wal-require-ordinary-record-type type)
   (wal-check-healthy)
   (handler-case
-      (let* ((length (+ +wal-header-size+ (- payload-end payload-start)))
+      (let* ((length (+ +wal-header-size+ (length prefix) (- payload-end payload-start)))
              (start (wal-next-record-start length))
              (segment (floor start +wal-segment-size+))
              (offset (mod start +wal-segment-size+))
-             (split-p (and (not owned-prefix-p) (= type +wal-record-pages+) (>= length (* 8 +blcksz+))))
+             (split-p (or prefix
+                          (and (not owned-prefix-p)
+                               (or (= type +wal-record-pages+) (= type +wal-record-catalog+))
+                               (>= length (* 8 +blcksz+)))))
              (record (cond (owned-prefix-p
-                            (assert (= payload-start +wal-header-size+))
+                            (assert (and (null prefix) (= payload-start +wal-header-size+)))
                             (wal-seal-record payload type xid start length))
                            (split-p
-                            (wal-encode-record-header type xid start length payload payload-start payload-end))
+                            (wal-encode-record-header type xid start length payload payload-start payload-end prefix))
                            (t (wal-encode-record type xid start payload payload-start payload-end))))
              (stream (wal-open-output segment)))
         (unless (= (or (file-position stream) offset) offset)
@@ -1642,7 +1647,7 @@ short check alone cannot do so."
         (call-with-backend-io-wait
          :wal-write
          (lambda ()
-           (write-sequence record stream :end (if split-p +wal-header-size+ length))
+           (write-sequence record stream :end (if split-p (length record) length))
            (when split-p
              (write-sequence payload stream :start payload-start :end payload-end))))
         (setf *wal-end-lsn* (+ start length))
