@@ -3109,6 +3109,52 @@
       (setf (pg-class-name table) (coerce "stock" '(simple-array character (*))))
       (rove:ok (catalog-image-matches-printer-p))))
 
+(rove:deftest catalog-image-rechecks-analyzed-leaves
+    (let* ((*catalog* (make-catalog :cluster-identity "stats"))
+           (db (make-database :name "primary" :oid 1))
+           (item (cons (copy-seq "red") 0.5d0))
+           (column (make-pg-column-statistics :distinct-count 2 :most-common-values (list item)
+                                              :histogram-bounds (list 1 4)))
+           (stats (make-pg-table-statistics :row-count 50 :sample-count 50 :columns (vector column)))
+           (table (make-pg-class :oid 10 :name "leaf" :columns #() :statistics stats
+                                 :toast (make-pg-toast :oid 11 :relfrozenxid 20))))
+      (setf (gethash "primary" (catalog-databases *catalog*)) db
+            (gethash "leaf" (database-tables db)) table)
+      (rove:ok (catalog-image-matches-printer-p))
+      (flet ((edit (change)
+               (let ((saved (car (gethash table *catalog-relation-images*))))
+                 (rove:ok (class-matches-sexp-p table saved))
+                 (funcall change)
+                 (rove:ok (not (class-matches-sexp-p table saved)))
+                 (rove:ok (catalog-image-matches-printer-p)))))
+        (edit (lambda () (setf (char (car item) 0) #\R)))
+        (edit (lambda () (setf (cdr item) 0.5f0)))
+        (edit (lambda () (setf (cdr item) 0.25f0)))
+        (edit (lambda () (setf (second (pg-column-statistics-histogram-bounds column)) 5)))
+        (edit (lambda () (setf (pg-column-statistics-correlation column) -0.0d0)))
+        (edit (lambda () (setf (pg-table-statistics-columns stats) #())))
+        (edit (lambda () (setf (pg-class-statistics table) nil)))
+        (edit (lambda () (setf (pg-class-toast table) nil))))))
+
+(cl-spec:defproperty catalog-float-snapshot-compares-bits
+    ((hi (range integer 0 #xffffffff)) (lo (range integer 0 #xffffffff)))
+  (:about catalog-float-matches-sexp-p)
+  (:trials (:normal 256))
+  (flet ((check (bits type)
+           (let* ((value (sql-float-from-bits bits type))
+                  (saved (list :pg-catalog-float type bits)))
+             (and (equal saved (catalog-expression-to-sexp value))
+                  (catalog-expression-matches-sexp-p value saved)
+                  (not (catalog-expression-matches-sexp-p
+                        (sql-float-from-bits (logxor 1 bits) type) saved))))))
+    (and (check lo :float4) (check (logior (ash hi 32) lo) :float8))))
+
+(rove:deftest catalog-float-snapshot-contract
+    (unit-check-property 'catalog-float-snapshot-compares-bits
+                         :seed 7621 :profile :normal :expected-trials 256)
+  (rove:ok (not (catalog-expression-matches-sexp-p -0.0d0 (catalog-expression-to-sexp 0.0d0))))
+  (rove:ok (not (catalog-expression-matches-sexp-p 0.0f0 (catalog-expression-to-sexp 0.0d0)))))
+
 (rove:deftest catalog-positional-snapshots-require-every-field
     (let* ((descriptor (build-range-descriptor 42 1 :int8 7 nil))
            (parent (make-pg-class :oid 42 :columns #() :partitioning descriptor)))

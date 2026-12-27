@@ -114,6 +114,30 @@ Both encoder and decoder return NIL for NIL input."
 
 (declaim (notinline sql-oidvector-p))
 
+(defmacro define-positional-catalog-snapshot ((encoder matcher) (object old) &body fields)
+  "Keep a positional snapshot and its exact-length matcher in field order.
+Each field gives its encoding and optionally a cheaper check against OLD.
+These lists lack the keys and optional fields of DEFINE-CATALOG-CODEC."
+  (let ((saved (gensym "SAVED")))
+    `(progn
+       (defun ,encoder (,object)
+         (list ,@(mapcar #'first fields)))
+       (defun ,matcher (,object ,saved)
+         (and ,@(loop for (encoding match) in fields
+                      collect `(and (consp ,saved)
+                                    (let ((,old (pop ,saved)))
+                                      ,(or match `(equal ,old ,encoding)))))
+              (null ,saved))))))
+
+(defun catalog-float-type (value)
+  (if (typep value 'single-float) :float4 :float8))
+
+(define-positional-catalog-snapshot (catalog-float-to-sexp catalog-float-matches-sexp-p)
+    (value old)
+  (:pg-catalog-float)
+  ((catalog-float-type value))
+  ((sql-float-bits value (catalog-float-type value))))
+
 (defun catalog-expression-to-sexp (expression)
   ;; Encode decimals explicitly so persisted expression trees round-trip without
   ;; relying on a Lisp structure reader or losing their display scale.
@@ -143,9 +167,7 @@ Both encoder and decoder return NIL for NIL input."
         ((sql-interval-p expression)
          (list :pg-catalog-interval (sql-interval-months expression)
                (sql-interval-days expression) (sql-interval-microseconds expression)))
-        ((floatp expression)
-         (let ((type (if (typep expression 'single-float) :float4 :float8)))
-           (list :pg-catalog-float type (sql-float-bits expression type))))
+        ((floatp expression) (catalog-float-to-sexp expression))
         ((sql-decimal-p expression)
          (list :pg-catalog-numeric (sql-decimal-coefficient expression) (sql-decimal-scale expression)))
         ((and (vectorp expression) (not (stringp expression)))
@@ -163,6 +185,7 @@ Typed leaves use the same encoding as catalog persistence."
               (catalog-expression-matches-sexp-p (car expression) (car saved))
               (catalog-expression-matches-sexp-p (cdr expression) (cdr saved))))
         ((or (symbolp expression) (integerp expression)) (eql expression saved))
+        ((floatp expression) (catalog-float-matches-sexp-p expression saved))
         (t (catalog-image-value-matches-p (catalog-expression-to-sexp expression) saved))))
 
 (defun catalog-expression-from-sexp (expression)
@@ -266,20 +289,23 @@ Typed leaves use the same encoding as catalog persistence."
   (:publish-actions pg-publication-publish-actions :publish-actions
                     :default '(:insert :update :delete :truncate)))
 
-(define-catalog-codec column-statistics make-pg-column-statistics
+(define-catalog-codec (column-statistics nil column-statistics-matches-sexp-p) make-pg-column-statistics
   (:null-fraction pg-column-statistics-null-fraction :null-fraction)
   (:distinct-count pg-column-statistics-distinct-count :distinct-count)
   (:most-common-values pg-column-statistics-most-common-values
-   :most-common-values :encode #'catalog-expression-to-sexp
+   :most-common-values :match #'catalog-expression-matches-sexp-p
+                       :encode #'catalog-expression-to-sexp
                        :decode #'catalog-expression-from-sexp)
   (:histogram-bounds pg-column-statistics-histogram-bounds :histogram-bounds :omit-default t)
   (:correlation pg-column-statistics-correlation :correlation :omit-default t))
 
-(define-catalog-codec table-statistics make-pg-table-statistics
+(define-catalog-codec (table-statistics nil table-statistics-matches-sexp-p) make-pg-table-statistics
   (:row-count pg-table-statistics-row-count :row-count)
   (:sample-count pg-table-statistics-sample-count :sample-count)
   (:average-tuple-bytes pg-table-statistics-average-tuple-bytes :average-tuple-bytes :omit-default t)
   (:columns pg-table-statistics-columns :columns
+            :match (lambda (columns saved)
+                     (catalog-vector-matches-sexp-p columns saved #'column-statistics-matches-sexp-p))
             :encode (lambda (columns)
                       (map 'list #'column-statistics-to-sexp columns))
             :decode (lambda (columns)
@@ -300,7 +326,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:validated pg-foreign-key-validated-p :validated-p)
   (:trigger-oids pg-foreign-key-trigger-oids :trigger-oids))
 
-(define-catalog-codec toast make-pg-toast
+(define-catalog-codec (toast nil toast-matches-sexp-p) make-pg-toast
   (:oid pg-toast-oid :oid)
   (:relfilenode pg-toast-relfilenode :relfilenode)
   (:index-oid pg-toast-index-oid :index-oid)
@@ -330,21 +356,6 @@ Typed leaves use the same encoding as catalog persistence."
   (:child-slots partition-bound-child-slots :child-slots :omit-default t
                                                          :encode (lambda (value) (coerce value 'list))
                                                          :decode (lambda (value) (when value (coerce value 'simple-vector)))))
-
-(defmacro define-positional-catalog-snapshot ((encoder matcher) (object old) &body fields)
-  "Keep a positional snapshot and its exact-length matcher in field order.
-Each field gives its encoding and optionally a cheaper check against OLD.
-These lists lack the keys and optional fields of DEFINE-CATALOG-CODEC."
-  (let ((saved (gensym "SAVED")))
-    `(progn
-       (defun ,encoder (,object)
-         (list ,@(mapcar #'first fields)))
-       (defun ,matcher (,object ,saved)
-         (and ,@(loop for (encoding match) in fields
-                      collect `(and (consp ,saved)
-                                    (let ((,old (pop ,saved)))
-                                      ,(or match `(equal ,old ,encoding)))))
-              (null ,saved))))))
 
 (define-positional-catalog-snapshot (partitioning-to-sexp partitioning-matches-sexp-p)
     (descriptor old)
@@ -419,6 +430,8 @@ These lists lack the keys and optional fields of DEFINE-CATALOG-CODEC."
                                                 (coerce (mapcar #'column-from-sexp columns) 'vector)))
   (:indexes pg-class-indexes :indexes :snapshot-copy #'copy-list)
   (:toast pg-class-toast :toast :snapshot-copy #'catalog-mutation-copy-toast
+                                :match (lambda (toast saved)
+                                         (if toast (toast-matches-sexp-p toast saved) (null saved)))
                                 :encode (lambda (toast) (and toast (toast-to-sexp toast)))
                                 :decode (lambda (toast) (and toast (toast-from-sexp toast))))
   (:foreign-keys pg-class-foreign-keys :foreign-keys :omit-default t
@@ -429,6 +442,8 @@ These lists lack the keys and optional fields of DEFINE-CATALOG-CODEC."
                                    :match #'catalog-expression-matches-sexp-p
                                    :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:statistics pg-class-statistics :statistics
+               :match (lambda (stats saved)
+                        (if stats (table-statistics-matches-sexp-p stats saved) (null saved)))
                :encode (lambda (statistics)
                          (and statistics (table-statistics-to-sexp statistics)))
                :decode (lambda (statistics)
