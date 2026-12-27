@@ -154,6 +154,7 @@
                    (:file "partmaint")
                    (:file "partprune")))
      (:file "utils/adt/array-storage")
+     (:file "utils/adt/jsonb-gin")
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")
