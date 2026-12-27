@@ -1342,8 +1342,8 @@ destination to its own ready indexes. Publication checks readiness again."
                 rows)
          (inline-heap-insert-target-p prepared table xid allow-indexes-p))))
 
-(defun inline-insert-values-p (values)
-  "Check datum sizes and representations before forming an inline batch tuple."
+(defun inline-insert-values-p (values &optional inline-writer-p)
+  "An inline writer also checks the encoded size of nested JSONB values."
   (every (lambda (value)
            (typecase value
              (sql-array
@@ -1353,24 +1353,45 @@ destination to its own ready indexes. Publication checks readiness again."
                      (width (if (eq type :inet) 24 (sql-array-fixed-element-width type))))
                 (and width (<= (* width (length (sql-array-elements value)))
                                +toast-tuple-target+))))
-             (sql-jsonb nil)
+             (sql-jsonb inline-writer-p)
              (vector (<= (length value) +toast-tuple-target+))
              (t (not (or (heap-external-varlena-p value)
                          (heap-compressed-varlena-p value))))))
          values))
 
+(defun make-inline-jsonb-writer (columns xid cid layout scratch slots)
+  "Bound encoding before tuple formation, even for nested values. Each
+JSONB column can reuse its last immutable constant or parameter until the
+writer returns. A declined row takes the ordinary TOAST path."
+  (let* ((width (length columns))
+         (previous (make-array width :initial-element nil))
+         (payloads (make-array width :initial-element nil)))
+    (lambda (values destination)
+      (block encode
+        (dolist (i slots)
+          (let ((value (aref values i)))
+            (unless (eq value (svref previous i))
+              (let ((bytes (unless (eq value +null+)
+                             (or (sql-jsonb-to-octets value +toast-tuple-target+)
+                                 (return-from encode nil)))))
+                (setf (svref payloads i) bytes
+                      (svref previous i) value)))))
+        (form-heap-tuple values columns xid 0 cid 0 0 (null layout) layout destination scratch payloads)))))
+
 (defun make-inline-insert-writer (columns xid cid layout)
   "Share the heap batch writer across VALUES, INSERT SELECT and UPDATE.
 With no layout scratch, foreign key probes need private varlena payloads
 after publication. The batch writer only returns tuple bytes."
-  (if layout
-      (make-heap-batch-writer columns xid cid layout
-                              (when (some (lambda (column)
-                                            (member (pg-column-type column) '(:text :varchar)))
-                                          columns)
-                                (make-array (length columns) :initial-element nil)))
-      (lambda (values destination)
-        (form-heap-tuple values columns xid 0 cid 0 0 t nil destination))))
+  (let ((jsonb (loop for column across columns for i from 0
+                     when (eq (pg-column-type column) :jsonb) collect i))
+        (scratch (when (and layout (some (lambda (column)
+                                           (member (pg-column-type column) '(:text :varchar)))
+                                         columns))
+                   (make-array (length columns) :initial-element nil))))
+    (cond (jsonb (make-inline-jsonb-writer columns xid cid layout scratch jsonb))
+          (layout (make-heap-batch-writer columns xid cid layout scratch))
+          (t (lambda (values destination)
+               (form-heap-tuple values columns xid 0 cid 0 0 t nil destination))))))
 
 (defun prepare-literal-heap-insert (expressions columns write-row &optional values-buffer destination)
   "Prepare one inline row without publishing it.
@@ -1386,10 +1407,10 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
                          (map-into values-buffer evaluate expressions)
                          (map 'vector evaluate expressions))))
         (check-not-null values columns)
-        (when (inline-insert-values-p values)
+        (when (inline-insert-values-p values t)
           (multiple-value-bind (tuple varlena)
               (funcall write-row values destination)
-            (when (<= (length tuple) +toast-tuple-target+)
+            (when (and tuple (<= (length tuple) +toast-tuple-target+))
               (if values-buffer tuple (list values tuple varlena))))))
     (pg-error (condition)
       ;; Interrupt delivery may already have consumed the pending request.
@@ -1538,10 +1559,10 @@ can batch with generated rows without invoking a routine or reading a table."
                            (inline-insert-select-plan-p (fourth node)))))))
 
 (defun inline-batch-column-p (column)
-  "Exclude compound varlena values whose outer size cannot bound speculative encoding."
+  "Admit only values whose speculative encoding is bounded by the inline writer."
   (let ((type (pg-column-type column)))
     (or (not (heap-varlena-type-p type))
-        (member type '(:bytea :text :varchar :bpchar)))))
+        (member type '(:bytea :text :varchar :bpchar :jsonb)))))
 
 (defun inline-heap-insert-select-source-p (source table)
   "Permit delayed heap publication for a distinct, read-only scan.
@@ -1676,7 +1697,7 @@ value vectors for replay and tuples in a separate list."
                  (check-not-null values (pg-class-columns table))
                  (let ((tuple
                          (when (and batching-p (null compressed)
-                                    (inline-insert-values-p values))
+                                    (inline-insert-values-p values t))
                            (flet ((form-tuple ()
                                     (funcall write-row values (svref tuple-buffers pending))))
                              (if indexes
@@ -2400,7 +2421,7 @@ Scalar replay always reads the original candidates."
                                  (return nil))
                                (setf destination target))
                              values)
-              for bytes = (when (inline-insert-values-p values)
+              for bytes = (when (inline-insert-values-p values write-row)
                             (if write-row
                                 (funcall write-row values (second row))
                                 (form-heap-tuple values columns xid 0 cid 0 0 nil)))
@@ -2497,7 +2518,7 @@ types. Leave typmod errors to scalar replay in the original row order."
              (input (and (consp expr) (eq :assignment (first expr)) (second expr)))
              (type (pg-column-type (car assignment))))
         (and (consp input) (member (first input) '(:col :const))
-             (or (and (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea))
+             (or (and (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea :jsonb))
                       (eq type (expr-type input)))
                  (and (member type '(:text :varchar :bpchar))
                       (member (expr-type input) '(:text :varchar :bpchar))))))))

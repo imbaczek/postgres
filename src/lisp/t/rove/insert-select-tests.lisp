@@ -524,6 +524,32 @@
           (rove:ok (not (inline-insert-values-p (vector wide))))
           (rove:ok (null (prepare wide)))))))
 
+(rove:deftest inline-jsonb-writer-bounds-encoding-and-replays-rows
+    (let* ((columns (vector (make-pg-column :name "body" :attnum 1 :type :jsonb)
+                            (make-pg-column :name "tag" :attnum 2 :type :varchar)))
+           (one (sql-jsonb-input "{\"a\":[1.10,true]}"))
+           (two (sql-jsonb-input "{\"a\":[1.1,null]}"))
+           (large (make-sql-jsonb (vector (make-string +toast-tuple-target+ :initial-element #\é))))
+           (many (make-sql-jsonb (make-array +toast-tuple-target+ :initial-element :json-null)))
+           (bytes (sql-jsonb-to-octets one)))
+      (rove:ok (null (sql-jsonb-to-octets one (1- (length bytes)))))
+      (rove:ok (equalp bytes (sql-jsonb-to-octets one (length bytes))))
+      (dolist (layout (list nil (cons (make-array 2) (make-array 2))))
+        (let ((writer (make-inline-insert-writer columns 3 0 layout)))
+          (dolist (value (list one one two large one many +null+ one))
+            (let* ((row (vector value "é"))
+                   (prepared (prepare-literal-heap-insert
+                              (list (list :const value :type :jsonb) '(:const "é" :type :varchar))
+                              columns writer)))
+              (if (or (eq value large) (eq value many))
+                  (rove:ok (null prepared))
+                  (progn
+                    (rove:ok (equalp (form-heap-tuple row columns 3 0 0 0 0)
+                                     (second prepared)))
+                    (unless layout
+                      (rove:ok (equalp (nth-value 1 (form-heap-tuple row columns 3 0 0 0 0 t))
+                                       (third prepared))))))))))))
+
 (rove:deftest literal-heap-text-foreign-key-keeps-index-encoding
     (dolist (text (list (make-string 127 :initial-element #\a)
                         "café" (concatenate 'string "a" (string (code-char 0)) "b")))

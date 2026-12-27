@@ -335,7 +335,8 @@ Its encoded payloads are valid until the caller reuses that scratch."
          (hoff (heap-tuple-header-size values))
          (offsets (if scratch (fill (car scratch) nil)
                       (make-array natts :initial-element nil)))
-         (varlena-data (cond (cached-varlena (copy-seq cached-varlena))
+         (varlena-data (cond ((and scratch cached-varlena) (replace (cdr scratch) cached-varlena))
+                             (cached-varlena (copy-seq cached-varlena))
                              (scratch (fill (cdr scratch) nil))
                              (t (make-array natts :initial-element nil))))
          (cursor hoff)
@@ -466,7 +467,7 @@ Its encoded payloads are valid until the caller reuses that scratch."
                          (replace bytes data :start1 (+ off 4))))))))))
   bytes)
 
-(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch)
+(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch cached-varlena)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
 Inline :bytea values are octet vectors copied into the returned tuple; callers
 must keep them stable during this call. :varchar, :text, :json, :jsonb, :bytea and :numeric may instead be
@@ -476,9 +477,10 @@ the encoded varlena payloads for reuse within this row. A caller supplying
 LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads.
 An octet DESTINATION must be private and disjoint from the input payloads.
 Reuse it when its size matches exactly, or allocate without changing it.
-TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are returned."
+TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are returned.
+CACHED-VARLENA follows the same contract as in HEAP-TUPLE-LAYOUT."
   (multiple-value-bind (cursor offsets varlena-data infomask hoff)
-      (heap-tuple-layout values columns nil layout-scratch (unless return-varlena-p text-scratch))
+      (heap-tuple-layout values columns cached-varlena layout-scratch (unless return-varlena-p text-scratch))
     (let ((bytes (if (and destination (= (length destination) cursor))
                      (fill destination 0)
                      (make-array cursor :element-type '(unsigned-byte 8) :initial-element 0))))

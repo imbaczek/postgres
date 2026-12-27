@@ -101,19 +101,36 @@ def gin_seed(rows):
           FROM generate_series(0,{rows-1}) AS s(i)"""
 
 
+def varied_seed(rows):
+    # Every document has a unique number. Vary UTF-8 keys, nesting, the
+    # position of the JSONB attribute and the ratio of false positives.
+    return f"""INSERT INTO events
+        SELECT i, 'v' || i::text,
+            CASE WHEN i%1000=0 THEN jsonb_build_object('serial',i,'é',null,'common',true,'kind',3)
+                 WHEN i%500=1 THEN jsonb_build_object('serial',i,'common',true,'labels','["é"]'::jsonb)
+                 WHEN i%1000=2 THEN jsonb_build_object('serial',i,'common',true,'path','{{"x":[6.00]}}'::jsonb)
+                 WHEN i%1000=3 THEN jsonb_build_object('serial',i,'common',true,'items','[2,0,9]'::jsonb)
+                 ELSE jsonb_build_object('serial',i,'common',true,'kind',4,'items','[2,4,0]'::jsonb) END
+          FROM generate_series(0,{rows-1}) AS s(i)"""
+
+
 def gin_performance(work, runs):
     rows = work.config["rows"]
-    rare = rows // 10000
-    work.db.query("CREATE TABLE events(id integer, body jsonb) WITH (autovacuum_enabled=false)")
-    yield work.measure("load", gin_seed(rows), operations=rows, write=True)
+    varied = work.case == "P19.varied"
+    key = "é" if varied else "ticket"
+    rare = rows // (1000 if varied else 10000)
+    columns = "id bigint, tag varchar(127), body jsonb" if varied else "id integer, body jsonb"
+    work.db.query(f"CREATE TABLE events({columns}) WITH (autovacuum_enabled=false)")
+    yield work.measure("load", (varied_seed if varied else gin_seed)(rows), operations=rows, write=True)
     assert work.db.query("SELECT count(*) FROM events") == [[str(rows)]]
     work.db.query("ANALYZE events")
     conditions = [
-        ("rare", "body ? 'ticket'", rare),
-        ("deep", """body @> '{"path":{"a":{"b":{"rate":42}}}}'""", rare),
-        ("array", """body @> '{"items":[999999]}'""", rare),
-        ("union", "body ?| ARRAY['ticket','path']", rare * 2),
-        ("intersection", "body ?& ARRAY['kind','ticket']", rare),
+        ("rare", f"body ? '{key}'", rare),
+        ("deep", """body @> '{"path":{"x":[6]}}'""" if varied else
+                 """body @> '{"path":{"a":{"b":{"rate":42}}}}'""", rare),
+        ("array", """body @> '{"items":[9]}'""" if varied else """body @> '{"items":[999999]}'""", rare),
+        ("union", f"body ?| ARRAY['{key}','path']", rare * 2),
+        ("intersection", f"body ?& ARRAY['kind','{key}']", rare),
         ("common", "body ? 'common'", rows),
         ("empty", "body @> '{}'", rows),
     ]
@@ -139,7 +156,7 @@ def gin_performance(work, runs):
     # Churn different rows in each command, leaving deleted postings until VACUUM.
     count = rows // 100
     changes = [
-        ("insert", f"""INSERT INTO events SELECT i,'{{"added":true,"ids":[1,2,3]}}'::jsonb
+        ("insert", f"""INSERT INTO events(id,body) SELECT i,'{{"added":true,"ids":[1,2,3]}}'::jsonb
                          FROM generate_series({rows},{rows+count-1}) s(i)"""),
         ("update", f"""UPDATE events SET body='{{"changed":true,"ids":[1,3]}}'
                          WHERE id<{rows} AND id%100=0"""),
@@ -151,15 +168,16 @@ def gin_performance(work, runs):
         record["index_bytes"] = work.size("events_idx")
         yield record
     assert work.db.query("SELECT count(*) FROM events") == [[str(rows)]]
-    for key in ("added", "changed"):
-        assert work.db.query(f"SELECT count(*) FROM events WHERE body ? '{key}'") == [[str(count)]]
-    assert work.db.query("SELECT count(*) FROM events WHERE body ? 'ticket'") == [["0"]]
+    for changed in ("added", "changed"):
+        assert work.db.query(f"SELECT count(*) FROM events WHERE body ? '{changed}'") == [[str(count)]]
+    assert work.db.query(f"SELECT count(*) FROM events WHERE body ? '{key}'") == [["0"]]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=1_000_000)
+    parser.add_argument("--workload", choices=("jsonb", "varied"), default="jsonb")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--queries", type=int, default=25)
     args = parser.parse_args()
@@ -170,7 +188,7 @@ def main():
     for sample in range(1, args.samples + 1):
         with reference["paired_servers"](args.postgres_bin.resolve(), sample) as engines:
             for connections, server in engines:
-                work = Workload(connections, server, sample, "P19.jsonb", dict(rows=args.rows))
+                work = Workload(connections, server, sample, "P19." + args.workload, dict(rows=args.rows))
                 for record in gin_performance(work, args.queries):
                     print(json.dumps(record, sort_keys=True), flush=True)
 
