@@ -38,45 +38,38 @@
                    (sql-timestamp-add-interval
                     origin (make-sql-interval (* index stride) 0 0) nil)
                    (+ origin (* index stride)))))
-    (unless (and (typep value '(signed-byte 64))
-                 (or (eq type :int8)
-                     (<= -211813488000000000 value 9223371331199999999)))
+    (unless (partition-maintenance-finite-datum-p type value)
       (ereport "22008" "partition boundary out of range"))
     value))
+
+(defun partition-month-number (timestamp)
+  "Count UTC calendar months so a clamped day never shifts the origin."
+  (multiple-value-bind (year month)
+      (sql-julian-to-date (+ (sql-timestamp-to-date timestamp) +postgres-epoch-julian-day+))
+    (+ (* year 12) month)))
 
 (defun partition-maintenance-index (type origin kind stride as-of)
   "Find AS-OF's cell with floor division or anchored calendar months.
   C timestamp_bin defines fixed-span rounding but rejects month strides."
   (if (eq kind :fixed)
       (floor (- as-of origin) stride)
-      (flet ((month-number (timestamp)
-               (multiple-value-bind (year month)
-                   (sql-julian-to-date
-                    (+ (sql-timestamp-to-date timestamp)
-                       +postgres-epoch-julian-day+))
-                 (+ (* year 12) month))))
-        (let ((guess (floor (- (month-number as-of) (month-number origin)) stride)))
-          ;; A month boundary outside the finite domain is still ordered
-          ;; relative to every finite AS-OF value.
-          (if (handler-case
-                  (< as-of (partition-maintenance-boundary
-                            type origin kind stride guess))
-                (pg-error (condition)
-                  (if (string= (pg-error-sqlstate condition) "22008")
-                      (plusp guess)
-                      (error condition))))
-              (1- guess)
-              guess)))))
+      (let ((guess (floor (- (partition-month-number as-of) (partition-month-number origin))
+                          stride)))
+        ;; A month boundary outside the finite domain is still ordered
+        ;; relative to every finite AS-OF value.
+        (if (handler-case
+                (< as-of (partition-maintenance-boundary
+                          type origin kind stride guess))
+              (pg-error (condition)
+                (if (string= (pg-error-sqlstate condition) "22008")
+                    (plusp guess)
+                    (error condition))))
+            (1- guess)
+            guess))))
 
 (defun partition-maintenance-name (parent-oid lower)
   "Name a missing interval from immutable identities, independent of parent rename."
   (format nil "p~d_~a~d" parent-oid (if (minusp lower) "n" "p") (abs lower)))
-
-(defun partition-maintenance-finite-datum-p (type datum)
-  "Recognize a RANGE key value, excluding SQL timestamp infinities."
-  (and (typep datum '(signed-byte 64))
-       (or (eq type :int8)
-           (<= -211813488000000000 datum 9223371331199999999))))
 
 (defun partition-maintenance-targets (descriptor origin stride horizon as-of &optional (typmod -1))
   "Return the current half-open grid cell and HORIZON following cells.
@@ -442,26 +435,16 @@ Manual calls replan under the same gate. A failure leaves rollback with the call
   "Return NIL when a historical cutoff precedes the key type's domain."
   (if (eq kind :fixed)
       (let ((value (+ origin (* index stride))))
-        (when (<= (if (eq type :int8) +int8-min+ -211813488000000000)
-                  value
-                  (if (eq type :int8) +int8-max+ 9223371331199999999))
-          value))
-      (flet ((month-number (timestamp)
-               (multiple-value-bind (year month)
-                   (sql-julian-to-date
-                    (+ (sql-timestamp-to-date timestamp)
-                       +postgres-epoch-julian-day+))
-                 (+ (* year 12) month))))
-        ;; A calendar month before the finite domain cannot own a child
-        ;; upper bound, so no timestamp arithmetic is needed for it.
-        (when (>= (+ (month-number origin) (* index stride))
-                  (month-number -211813488000000000))
-          (handler-case
-              (partition-maintenance-boundary type origin kind stride index)
-            (pg-error (condition)
-              (if (string= (pg-error-sqlstate condition) "22008")
-                  nil
-                  (error condition))))))))
+        (when (partition-maintenance-finite-datum-p type value) value))
+      ;; Avoid calendar arithmetic before the first representable month.
+      (when (>= (+ (partition-month-number origin) (* index stride))
+                (partition-month-number +partition-min-timestamp+))
+        (handler-case
+            (partition-maintenance-boundary type origin kind stride index)
+          (pg-error (condition)
+            (if (string= (pg-error-sqlstate condition) "22008")
+                nil
+                (error condition)))))))
 
 (defun partition-retention-targets (descriptor policy as-of max-actions)
   "Select complete historical bounds by anchored grid cutoff, oldest first."

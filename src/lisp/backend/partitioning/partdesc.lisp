@@ -69,6 +69,16 @@ The name is only a lookup key. Never accept a newly created namesake."
                           (pg-class-partition-bound table) (pg-class-view-definition table))))
       (ereport "XX001" "invalid partitioned table ~s" (pg-class-name table)))))
 
+(defconstant +partition-min-timestamp+ -211813488000000000
+  "First finite timestamp allowed by MIN_TIMESTAMP in datatype/timestamp.h.")
+
+(defun partition-maintenance-finite-datum-p (type datum)
+  "Recognize a maintenance grid value. SQL timestamp infinities cannot anchor a grid."
+  (and (typep datum '(signed-byte 64))
+       (or (eq type :int8)
+           (and (<= +partition-min-timestamp+ datum)
+                (< datum 9223371331200000000)))))
+
 (defun validate-partition-maintenance-policy (parent policy)
   "Reject a decoded or staged policy that cannot belong to this RANGE parent."
   (let ((descriptor (pg-class-partitioning parent)))
@@ -77,11 +87,8 @@ The name is only a lookup key. Never accept a newly created namesake."
                       (pg-class-oid parent))
                  (eq (partition-maintenance-policy-key-type policy)
                      (partition-descriptor-type descriptor))
-                 (typep (partition-maintenance-policy-origin policy) '(signed-byte 64))
-                 (or (eq (partition-descriptor-type descriptor) :int8)
-                     (<= -211813488000000000
-                         (partition-maintenance-policy-origin policy)
-                         9223371331199999999))
+                 (partition-maintenance-finite-datum-p
+                  (partition-descriptor-type descriptor) (partition-maintenance-policy-origin policy))
                  (typep (partition-maintenance-policy-horizon policy) '(integer 0 128))
                  (typep (partition-maintenance-policy-revision policy) '(integer 1 9223372036854775807))
                  (typep (partition-maintenance-policy-stride policy) '(integer 1 *))

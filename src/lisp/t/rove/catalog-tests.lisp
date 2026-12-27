@@ -3109,6 +3109,13 @@
       (rove:ok (absent (index-to-sexp index)
                        '(:unique :primary :constraint :nulls-not-distinct :valid))))))
 
+(rove:deftest catalog-codec-rejects-shadowed-operations
+    (dolist (options '((:encode nil) (:decode nil) (:match nil) (:optional-codec column)))
+      (rove:ok (rove:signals
+                (macroexpand-1 `(define-catalog-codec (class nil class-matches-sexp-p) make-pg-class
+                                  (:columns pg-class-columns :columns :vector-of column ,@options)))
+                'simple-error))))
+
 (rove:deftest catalog-image-requires-exact-buffer
     (let ((bytes (string->bytes "abc")))
       (flet ((join (length)

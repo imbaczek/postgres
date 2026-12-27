@@ -13,6 +13,30 @@ SBCL prints base strings with an explicit array type in readable images."
            (eq (typep value 'base-string) (typep saved 'base-string))
            (string= value saved))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun expand-catalog-codec-field (field)
+    "Derive all three nested operations together. NIL overrides would shadow a generated function in GETF."
+    (let ((options (cdddr field))
+          (kinds '(:vector-of :optional-codec)))
+      (multiple-value-bind (kind type rest) (get-properties options kinds)
+        (unless kind (return-from expand-catalog-codec-field field))
+        (unless (and type (symbolp type)
+                     (not (get-properties options '(:encode :decode :match)))
+                     (not (get-properties (cddr rest) kinds)))
+          (error "Invalid nested catalog codec field ~s" field))
+        (flet ((operator (suffix) (intern (format nil "~A-~A" type suffix) *package*)))
+          (let ((encode (operator "TO-SEXP"))
+                (decode (operator "FROM-SEXP"))
+                (match (operator "MATCHES-SEXP-P")))
+            (append field
+                    (if (eq kind :vector-of)
+                        `(:encode (lambda (v) (map 'list #',encode v))
+                          :decode (lambda (s) (map 'vector #',decode s))
+                          :match (lambda (v s) (catalog-vector-matches-sexp-p v s #',match)))
+                        `(:encode (lambda (v) (and v (,encode v)))
+                          :decode (lambda (s) (and s (,decode s)))
+                          :match (lambda (v s) (if v (,match v s) (null s))))))))))))
+
 (defmacro define-catalog-codec (name constructor &body fields)
   "Define catalog serialization from explicit field mappings.
 NAME can be (NAME SHALLOW-COPY MATCHER). SHALLOW-COPY adds a mutation snapshot and an
@@ -34,27 +58,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
            (from-sexp (intern (format nil "~a-FROM-SEXP" name) *package*))
            (object (gensym "OBJECT"))
            (saved (gensym "SAVED"))
-           (fields
-             (loop for field in fields
-                   for options = (cdddr field)
-                   for vector = (getf options :vector-of)
-                   for type = (or vector (getf options :optional-codec))
-                   unless type collect field
-                     else collect
-                          (flet ((operator (suffix) (intern (format nil "~A-~A" type suffix) *package*)))
-                            (assert (not (or (getf options :encode) (getf options :decode)
-                                             (getf options :match) (and vector (getf options :optional-codec)))))
-                            (let ((encode (operator "TO-SEXP"))
-                                  (decode (operator "FROM-SEXP"))
-                                  (match (operator "MATCHES-SEXP-P")))
-                              (append field
-                                      (if vector
-                                          `(:encode (lambda (v) (map 'list #',encode v))
-                                            :decode (lambda (s) (map 'vector #',decode s))
-                                            :match (lambda (v s) (catalog-vector-matches-sexp-p v s #',match)))
-                                          `(:encode (lambda (v) (and v (,encode v)))
-                                            :decode (lambda (s) (and s (,decode s)))
-                                            :match (lambda (v s) (if v (,match v s) (null s))))))))))
+           (fields (mapcar #'expand-catalog-codec-field fields))
            ;; Required fields precede the optional tail in the on-disk plist.
            (entries
              (loop for (key accessor nil . options) in fields
