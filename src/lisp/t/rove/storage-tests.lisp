@@ -631,6 +631,33 @@
            (setf (symbol-function 'btree-record-mutation) record)
            (smgr-close-all))))))
 
+(cl-spec:defproperty ordered-probes-find-only-empty-gaps
+    ((start (range integer -8 136)) (step (range integer 1 72)))
+  (:about btree-absent-key-slot)
+  (:trials (:normal 64))
+  ;; The previous odd key is absent. Try its own gap, physical matches,
+  ;; both page ends and jumps beyond the bounded neighbor search.
+  (let* ((values (loop for i from 0 below 256 by 4 collect i))
+         (page (btree-page-build
+                (loop for i in values collect (list (encode-index-key (list i) '(:int4)) i 1)) nil))
+         (count (page-lp-count page))
+         (from (1+ (* 2 start)))
+         (gap (1+ (count-if (lambda (k) (< k from)) values))))
+    (dolist (direction '(1 -1) t)
+      (dolist (distance (list 1 2 3 12 step 300))
+        (let* ((to (+ from (* direction distance)))
+               (target (encode-index-key (list to) '(:int4)))
+               (expected (unless (member to values) (1+ (count-if (lambda (k) (< k to)) values)))))
+          (assert (eql expected (btree-absent-key-slot page count target gap direction))))))))
+
+(rove:deftest test-ordered-unique-probes
+    (unit-check-property 'ordered-probes-find-only-empty-gaps)
+  (flet ((key (i) (encode-index-key (list i) '(:int4))))
+    (let ((page (btree-page-build (loop for i in '(0 8 16) collect (list (key i) i 1)) nil)))
+      (page-mark-unused page 2)
+      (rove:ok (null (btree-absent-key-slot page 3 (key 6) 2 1)))
+      (rove:ok (null (btree-absent-key-slot page 3 (key 10) 3 -1))))))
+
 (cl-spec:defproperty checked-groups-match-scalar-splits
     ((seed (range integer 0 65535)))
   (:about btree-insert-checked-groups)
@@ -654,7 +681,11 @@
                 (let ((key (encode-index-key (list -1 payload) '(:int4 :text))))
                   (btree-insert-unlocked scalar key 5 1)
                   (btree-insert-unlocked grouped key 5 1)
-                  (assert (null (btree-probe-insert-groups grouped (vector key)))))
+                  (assert (null (btree-probe-insert-groups grouped (vector key))))
+                  ;; A previous gap must never hide a tuple in either direction.
+                  (dolist (i '(-4 2))
+                    (let ((other (encode-index-key (list i payload) '(:int4 :text))))
+                      (assert (null (btree-probe-insert-groups grouped (vector other key)))))))
                 ;; Interleave disjoint key sets. Wide entries force multiple
                 ;; old leaves to split while retrying the pending suffixes.
                 (dotimes (batch 4)
@@ -662,7 +693,11 @@
                          (keys (make-array size))
                          (step (1+ (random (1- size) state)))
                          (tids (loop for i below size
-                                     for k = (+ batch (* 4 (mod (* step i) size)))
+                                     for rank = (case batch
+                                                  (0 i)
+                                                  (1 (- size 1 i))
+                                                  (t (mod (* step i) size)))
+                                     for k = (+ batch (* 4 rank))
                                      for tid = (cons batch (1+ i))
                                      do (setf (svref keys i) (encode-index-key (list k payload) '(:int4 :text)))
                                         (btree-insert-unlocked scalar (svref keys i) (car tid) (cdr tid))
@@ -673,6 +708,8 @@
                         (assert (> (hash-table-count (btree-insert-groups-heads groups)) 1)))
                       (let ((key (svref keys 0)))
                         (assert (null (btree-probe-insert-groups grouped (vector key (copy-seq key)))))
+                        (assert (null (btree-probe-insert-groups
+                                       grouped (vector key (svref keys 1) (copy-seq key)))))
                         (btree-insert-checked-groups grouped groups keys tids nil)
                         (assert (null (btree-probe-insert-groups grouped (vector key))))))))
                 (let ((start (+ +pd-checksum-off+ 2)))

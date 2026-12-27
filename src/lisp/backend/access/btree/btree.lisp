@@ -2506,9 +2506,31 @@ item shapes and the routes to other leaves."
 (defstruct btree-insert-groups
   heads links slots)
 
-(defun btree-absent-key-slot (page count key)
-  "Return the insertion gap only if binary search proved absence.
-A physical match or an inconclusive search across unused slots declines."
+(defun btree-key-batch-direction (keys)
+  "Return 1 or -1 only for strict key order, which also proves distinctness."
+  (loop with order = nil
+        for i from 1 below (length keys)
+        for step = (key-compare (svref keys i) (svref keys (1- i)))
+        do (when (or (zerop step) (and order (/= step order))) (return nil))
+           (setf order step)
+        finally (return order)))
+
+(defun btree-absent-key-slot (page count key gap direction)
+  "Return the insertion gap only for a physically absent key.
+On an unchanged leaf, the next key in strict order can start at the last
+gap. Check up to three neighbors for dense runs before binary search.
+A physical match or an unused slot makes the proof inconclusive."
+  (declare (inline btree-compare-page-key)
+           (type (or null fixnum) gap)
+           (type (member nil 1 -1) direction))
+  (when (and gap direction)
+    (loop repeat 3
+          for slot = (if (plusp direction) gap (1- gap))
+          do (unless (<= 1 slot count) (return-from btree-absent-key-slot gap))
+             (let ((order (btree-compare-page-key page slot key 6 count)))
+               (cond ((or (null order) (zerop order)) (return-from btree-absent-key-slot nil))
+                     ((/= order direction) (return-from btree-absent-key-slot gap))
+                     (t (incf gap direction))))))
   (multiple-value-bind (slot match) (btree-page-key-lower-bound page count key 1 (1+ count) 6)
     (unless match slot)))
 
@@ -2519,6 +2541,7 @@ row links and original lower bounds. Ambiguous routes, repeated keys and
 physical matches need the ordinary visibility-aware path."
   (multiple-value-bind (level root) (btree-read-meta node)
     (let* ((size (length keys))
+           (direction (btree-key-batch-direction keys))
            (heads (make-hash-table :size size))
            (links (make-array size))
            (targets (make-array size :initial-element root))
@@ -2539,11 +2562,13 @@ physical matches need the ordinary visibility-aware path."
                      (lambda (block first)
                        (let ((page (funcall read-page block)))
                          (unless page (ereport "XX000" "index page ~a is missing" block))
-                         (loop with count = (and leaf-p (page-lp-count page))
+                         ;; REGROUP preserves input order on each page.
+                         (loop with gap = nil
+                               with count = (and leaf-p (page-lp-count page))
                                for i = first then (svref links i) while i
                                for key = (svref keys i)
                                for target = (if leaf-p
-                                                (btree-absent-key-slot page count key)
+                                                (setf gap (btree-absent-key-slot page count key gap direction))
                                                 (btree-equal-page-children page key))
                                do (unless (integerp target)
                                     (return-from btree-probe-insert-groups nil))
@@ -2551,10 +2576,11 @@ physical matches need the ordinary visibility-aware path."
                      heads))
                   (when scratch (if leaf-p (btree-probe-leaf-scratch scratch) (btree-probe-branch scratch))))
               unless leaf-p do (regroup)))
-      (let ((seen (make-hash-table :size size :test #'equalp :hash-function #'wal-crc32)))
-        (loop for key across keys
-              do (when (gethash key seen) (return-from btree-probe-insert-groups nil))
-                 (setf (gethash key seen) t)))
+      (unless direction
+        (let ((seen (make-hash-table :size size :test #'equalp :hash-function #'wal-crc32)))
+          (loop for key across keys
+                do (when (gethash key seen) (return-from btree-probe-insert-groups nil))
+                   (setf (gethash key seen) t))))
       (make-btree-insert-groups :heads heads :links links :slots targets))))
 
 (defun btree-adjusted-insert-slot (keys slots links start i)
