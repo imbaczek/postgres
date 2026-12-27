@@ -7173,7 +7173,9 @@ def verify_native_routine_catalog_inventory(peers):
                     ("last_success_at", "1184"), ("last_error", "25"),
                     ("retry_count", "23"), ("next_retry_at", "1184"),
                     ("work_performed", "20"), ("pending_analyze", "23"),
-                    ("queue_status", "25"),
+                    ("queue_status", "25"), ("last_completed_phase", "25"),
+                    ("failed_action", "25"), ("failed_lower", "25"),
+                    ("failed_upper", "25"),
                 )
                 for field, wanted in (
                     ("proname", "partition_maintenance_status"),
