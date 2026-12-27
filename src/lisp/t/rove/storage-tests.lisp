@@ -569,6 +569,7 @@
      nil 0
      (lambda ()
        (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*btree-split-generations* (make-hash-table))
              (*wal-ready* nil)
              (*backend* (make-backend :xid 44))
              (scalar 8813)
@@ -1118,6 +1119,7 @@
      nil 0
      (lambda ()
        (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*btree-split-generations* (make-hash-table))
              (*wal-ready* nil)
              (*backend* (make-backend :xid 44))
              (node 8813)
