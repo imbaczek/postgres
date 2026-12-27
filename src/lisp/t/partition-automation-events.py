@@ -122,7 +122,7 @@ def play(local, reference, advance, kind, day, stride):
 
 
 def rewind_during_drop(server, db, advance):
-    """Move the active cell back while automatic DROP waits for a leaf reader."""
+    """Rewind during admission and again after staging, before publication."""
     current = datetime(2024, 3, 1, tzinfo=timezone.utc)
     previous = current - timedelta(days=1)
     advance(current)
@@ -150,14 +150,34 @@ def rewind_during_drop(server, db, advance):
         advance(previous)
         reader.query("COMMIT")
         wait_for("DROP releasing the old leaf", lambda: not gated())
-    rows = db.query("SELECT witness FROM reversing ORDER BY witness")
-    assert rows == [["1"], ["2"]], ("rewind lost active witness", rows)
-    assert db.query("SELECT work_performed, retry_count, queue_status "
-                    "FROM partition_maintenance_status('reversing'::regclass)") == [["0", "0", "idle"]]
+
+    def unchanged():
+        rows = db.query("SELECT witness FROM reversing ORDER BY witness")
+        assert rows == [["1"], ["2"]], ("rewind lost active witness", rows)
+        assert db.query("SELECT work_performed, retry_count, queue_status, last_error "
+                        "FROM partition_maintenance_status('reversing'::regclass)") == [
+                            ["0", "0", "idle", None]]
+
+    unchanged()
+    point = "after-partition-auto-staging"
+    marker = server.data / "pg_wal" / f"test-paused-{point}"
+    resume = server.data / "pg_wal" / f"test-resume-{point}"
+    control(f'(setf *wal-test-pause-at* "{point}")')
+    try:
+        advance(current)
+        wait_for("DROP staged before commit", marker.exists)
+        assert gated()
+        advance(previous)
+    finally:
+        control("(setf *wal-test-pause-at* nil)")
+        if marker.exists():
+            resume.touch()
+    wait_for("rollback of staged DROP", lambda: not gated())
+    unchanged()
     advance(current)
     wait_for("eligible DROP", lambda: db.query("SELECT to_regclass('rewind_old')") == [[None]])
     assert db.query("SELECT witness FROM reversing") == [["2"]]
-    print("automatic DROP rechecked the active cell after waiting for a reader")
+    print("automatic DROP rechecked the clock after a reader wait and after staging")
 
 
 def main():

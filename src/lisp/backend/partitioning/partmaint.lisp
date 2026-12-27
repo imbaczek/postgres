@@ -304,7 +304,8 @@ Let an automatic delivery discard a missing or changed parent before validation.
 (defun run-partition-maintenance (parent-oid as-of max-actions expected-type
                                   &optional admit-automatic)
   "Stage at most MAX-ACTIONS missing leaves inside the caller's transaction.
-ADMIT-AUTOMATIC rechecks the scheduler's captured basis under the parent gate.
+ADMIT-AUTOMATIC can run repeatedly with the catalog read lock held. It checks
+the captured basis before and after the parent gate, even for a missing parent.
 Manual calls replan under the same gate. A failure leaves rollback with the caller."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid as-of max-actions))

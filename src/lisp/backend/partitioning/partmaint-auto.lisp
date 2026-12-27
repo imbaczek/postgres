@@ -53,6 +53,13 @@
    (partition-maintenance-policy-stride policy)
    clock))
 
+(defun clear-partition-auto-failure (entry)
+  "Clear a failed attempt as a unit. The caller chooses the next eligible time."
+  (setf (partition-auto-entry-failures entry) 0
+        (partition-auto-entry-pause-reason entry) nil
+        (partition-auto-entry-blocked-action entry) nil
+        (partition-auto-entry-last-error entry) nil))
+
 (defun partition-auto-refresh-entry (entry policy descriptor source-id clock now)
   "Keep retries across clock cells; a structural change clears their stale basis."
   (let ((basis (partition-auto-basis policy descriptor source-id)))
@@ -61,20 +68,14 @@
                 (> (partition-auto-entry-next-at entry)
                    (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
         (setf (partition-auto-entry-next-at entry) 0))
-      (setf (partition-auto-entry-basis entry) basis
-            (partition-auto-entry-failures entry) 0
-            (partition-auto-entry-pause-reason entry) nil
-            (partition-auto-entry-blocked-action entry) nil
-            (partition-auto-entry-last-error entry) nil))
+      (setf (partition-auto-entry-basis entry) basis)
+      (clear-partition-auto-failure entry))
     (let ((cell (partition-auto-grid-cell policy clock)))
       (unless (eql cell (partition-auto-entry-cell entry))
         (setf (partition-auto-entry-cell entry) cell)
         (when (equal (partition-auto-entry-pause-reason entry) "plan")
-          (setf (partition-auto-entry-pause-reason entry) nil
-                (partition-auto-entry-blocked-action entry) nil
-                (partition-auto-entry-failures entry) 0
-                (partition-auto-entry-last-error entry) nil
-                (partition-auto-entry-next-at entry) 0))
+          (clear-partition-auto-failure entry)
+          (setf (partition-auto-entry-next-at entry) 0))
         (when (and (zerop (partition-auto-entry-failures entry))
                    (> (partition-auto-entry-next-at entry)
                       (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
@@ -98,33 +99,20 @@
                   (retain :retention))
             create retain)))
 
-(defparameter +partition-auto-status-fields+
-  '(("parent_oid" :oid)
-    ("policy_revision" :int8)
-    ("descriptor_generation" :int8)
-    ("key_type" :text)
-    ("origin" :text)
-    ("stride_kind" :text)
-    ("stride" :text)
-    ("horizon" :int4)
-    ("retention_count" :int4)
-    ("retention_action" :text)
-    ("automatic" :bool)
-    ("enabled" :bool)
-    ("next_action" :text)
-    ("next_lower" :text)
-    ("next_upper" :text)
-    ("last_success_at" :timestamptz)
-    ("last_error" :text)
-    ("retry_count" :int4)
-    ("next_retry_at" :timestamptz)
-    ("work_performed" :int8)
-    ("pending_analyze" :int4)
-    ("queue_status" :text)
-    ("last_completed_phase" :text)
-    ("failed_action" :text)
-    ("failed_lower" :text)
-    ("failed_upper" :text)))
+(defmacro define-partition-auto-status (arguments (variables source) bindings &body columns)
+  "Keep the ordered SQL field list and its row vector in one declaration.
+MAKE-STATUS-RECORD-ITERATOR accepts positional rows, so separate definitions
+can silently label a value with the wrong column when the interface grows."
+  (loop for (name type expression) in columns
+        collect (list name type) into fields
+        collect expression into values
+        finally (return
+                  `(progn
+                     (defparameter +partition-auto-status-fields+ ',fields)
+                     (defun partition-auto-status-row ,arguments
+                       "Combine a committed policy snapshot with the live scheduler observation."
+                       (multiple-value-bind ,variables ,source
+                         (let* ,bindings (vector ,@values))))))))
 
 (defun partition-auto-bound-text (value type)
   "Render sentinel bounds without passing them through a datum formatter."
@@ -177,70 +165,76 @@
                thereis (forced-autoanalyze-target-p
                         (partition-member-table bound database)))))
 
-(defun partition-auto-status-row (database parent policy entry now clock basis-current-p)
-  "Combine one committed policy snapshot with the current scheduler observation."
-  (multiple-value-bind (action lower upper plan-error)
-      (partition-auto-next-action database parent policy clock entry basis-current-p)
-    (let* ((ready (partition-auto-ready-p (startup-current-source-incarnation)))
-           (pending (partition-auto-pending-analyze-count database parent))
-           (failed (and (null plan-error) basis-current-p entry
-                        (partition-auto-entry-blocked-action entry)))
-           (phase (and entry (partition-auto-entry-last-phase entry)))
-           (next (and basis-current-p entry
-                      (partition-auto-entry-next-at entry)))
-           (retry (and basis-current-p entry
-                       (null (partition-auto-entry-pause-reason entry))
-                       (plusp (partition-auto-entry-failures entry))
-                       next (> next now)))
-           (state (cond (plan-error "invalid")
-                        ((not (partition-maintenance-policy-enabled-p policy)) "disabled")
-                        ((not (partition-maintenance-policy-automatic-p policy)) "manual")
-                        ((not ready) "standby")
-                        ((and basis-current-p entry
-                              (equal (partition-auto-entry-pause-reason entry) "plan"))
-                         "invalid")
-                        ((and basis-current-p entry
-                              (partition-auto-entry-pause-reason entry)) "paused")
-                        (retry "backoff")
-                        ((plusp pending)
-                         (if (partition-auto-analyze-ready-p database parent)
-                             "analyze" "analyze_blocked"))
-                        (action "ready")
-                        (t "idle"))))
-      (vector (pg-class-oid parent)
-              (partition-maintenance-policy-revision policy)
-              (partition-descriptor-generation (pg-class-partitioning parent))
-              (string-downcase (symbol-name (partition-maintenance-policy-key-type policy)))
-              (value->text (partition-maintenance-policy-origin policy)
-                           (partition-maintenance-policy-key-type policy))
-              (string-downcase (symbol-name (partition-maintenance-policy-stride-kind policy)))
-              (princ-to-string (partition-maintenance-policy-stride policy))
-              (partition-maintenance-policy-horizon policy)
-              (or (partition-maintenance-policy-retention-count policy) +null+)
-              (if (partition-maintenance-policy-retention-action policy)
-                  (string-downcase
-                   (symbol-name (partition-maintenance-policy-retention-action policy)))
-                  +null+)
-              (partition-maintenance-policy-automatic-p policy)
-              (partition-maintenance-policy-enabled-p policy)
-              (or action +null+) (or lower +null+) (or upper +null+)
-              (or (and entry (partition-auto-entry-last-success-at entry)) +null+)
-              (or plan-error (and basis-current-p entry
-                                  (partition-auto-entry-last-error entry)) +null+)
-              (if (and basis-current-p entry)
-                  (partition-auto-entry-failures entry) 0)
-              (if retry
-                  (+ (postgres-current-timestamp)
-                     (ceiling (* (- next now) 1000000)
-                              internal-time-units-per-second))
-                  +null+)
-              (if entry (partition-auto-entry-work entry) 0)
-              pending
-              state
-              (if phase (string-downcase (symbol-name phase)) +null+)
-              (if plan-error "plan" (or (first failed) +null+))
-              (or (second failed) +null+)
-              (or (third failed) +null+)))))
+(define-partition-auto-status (database parent policy entry now clock basis-current-p)
+    ((action lower upper plan-error)
+     (partition-auto-next-action database parent policy clock entry basis-current-p))
+    ((ready (partition-auto-ready-p (startup-current-source-incarnation)))
+     (pending (partition-auto-pending-analyze-count database parent))
+     (failed (and (null plan-error) basis-current-p entry
+                  (partition-auto-entry-blocked-action entry)))
+     (phase (and entry (partition-auto-entry-last-phase entry)))
+     (next (and basis-current-p entry
+                (partition-auto-entry-next-at entry)))
+     (retry (and basis-current-p entry
+                 (null (partition-auto-entry-pause-reason entry))
+                 (plusp (partition-auto-entry-failures entry))
+                 next (> next now)))
+     (state (cond (plan-error "invalid")
+                  ((not (partition-maintenance-policy-enabled-p policy)) "disabled")
+                  ((not (partition-maintenance-policy-automatic-p policy)) "manual")
+                  ((not ready) "standby")
+                  ((and basis-current-p entry
+                        (equal (partition-auto-entry-pause-reason entry) "plan"))
+                   "invalid")
+                  ((and basis-current-p entry
+                        (partition-auto-entry-pause-reason entry)) "paused")
+                  (retry "backoff")
+                  ((plusp pending)
+                   (if (partition-auto-analyze-ready-p database parent)
+                       "analyze" "analyze_blocked"))
+                  (action "ready")
+                  (t "idle"))))
+  ("parent_oid" :oid (pg-class-oid parent))
+  ("policy_revision" :int8 (partition-maintenance-policy-revision policy))
+  ("descriptor_generation" :int8 (partition-descriptor-generation (pg-class-partitioning parent)))
+  ("key_type" :text (string-downcase (symbol-name (partition-maintenance-policy-key-type policy))))
+  ("origin" :text
+            (value->text (partition-maintenance-policy-origin policy)
+                         (partition-maintenance-policy-key-type policy)))
+  ("stride_kind" :text (string-downcase (symbol-name (partition-maintenance-policy-stride-kind policy))))
+  ("stride" :text (princ-to-string (partition-maintenance-policy-stride policy)))
+  ("horizon" :int4 (partition-maintenance-policy-horizon policy))
+  ("retention_count" :int4 (or (partition-maintenance-policy-retention-count policy) +null+))
+  ("retention_action" :text
+                      (if (partition-maintenance-policy-retention-action policy)
+                          (string-downcase
+                           (symbol-name (partition-maintenance-policy-retention-action policy)))
+                          +null+))
+  ("automatic" :bool (partition-maintenance-policy-automatic-p policy))
+  ("enabled" :bool (partition-maintenance-policy-enabled-p policy))
+  ("next_action" :text (or action +null+))
+  ("next_lower" :text (or lower +null+))
+  ("next_upper" :text (or upper +null+))
+  ("last_success_at" :timestamptz (or (and entry (partition-auto-entry-last-success-at entry)) +null+))
+  ("last_error" :text
+                (or plan-error (and basis-current-p entry
+                                    (partition-auto-entry-last-error entry)) +null+))
+  ("retry_count" :int4
+                 (if (and basis-current-p entry)
+                     (partition-auto-entry-failures entry) 0))
+  ("next_retry_at" :timestamptz
+                   (if retry
+                       (+ (postgres-current-timestamp)
+                          (ceiling (* (- next now) 1000000)
+                                   internal-time-units-per-second))
+                       +null+))
+  ("work_performed" :int8 (if entry (partition-auto-entry-work entry) 0))
+  ("pending_analyze" :int4 pending)
+  ("queue_status" :text state)
+  ("last_completed_phase" :text (if phase (string-downcase (symbol-name phase)) +null+))
+  ("failed_action" :text (if plan-error "plan" (or (first failed) +null+)))
+  ("failed_lower" :text (or (second failed) +null+))
+  ("failed_upper" :text (or (third failed) +null+)))
 
 (defun make-partition-auto-status-iterator (parent-oid)
   "Show committed policy and live queue state; an empty runtime state replans after restart."
@@ -324,11 +318,8 @@ lookup. Do that after abort and before taking the scheduler mutex."
                             (+ now (partition-auto-delay
                                     (min 60 (ash 1 (min failures 6))))))))
                 (progn
-                  (setf (partition-auto-entry-failures entry) 0
-                        (partition-auto-entry-pause-reason entry) nil
-                        (partition-auto-entry-blocked-action entry) nil
-                        (partition-auto-entry-last-error entry) nil
-                        (partition-auto-entry-next-at entry)
+                  (clear-partition-auto-failure entry)
+                  (setf (partition-auto-entry-next-at entry)
                         (if (plusp count) now
                             (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
                   (when (plusp count)
@@ -370,6 +361,7 @@ Check it under the DDL gates and again before committing any staged change."
                             (:retention
                              (nth-value 1 (run-partition-retention
                                            parent-oid clock 1 key-type #'admit)))))))
+             (when (plusp count) (wal-test-pause :after-partition-auto-staging))
              (check-for-interrupts)
              (when (and (not (funcall stop-p)) (partition-auto-ready-p source-id)
                         (same-cell-p))
@@ -415,11 +407,8 @@ Check it under the DDL gates and again before committing any staged change."
                    (eql (fifth blocked)
                         (partition-maintenance-name-occupant
                          (fourth blocked) database t)))
-        (setf (partition-auto-entry-pause-reason entry) nil
-              (partition-auto-entry-blocked-action entry) nil
-              (partition-auto-entry-failures entry) 0
-              (partition-auto-entry-last-error entry) nil
-              (partition-auto-entry-next-at entry) 0)))))
+        (clear-partition-auto-failure entry)
+        (setf (partition-auto-entry-next-at entry) 0)))))
 
 (defun next-partition-auto-job ()
   "Select the oldest ready managed parent for one P14 scheduler turn."
