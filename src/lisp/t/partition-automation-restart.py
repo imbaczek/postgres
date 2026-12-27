@@ -25,6 +25,40 @@ def status(db, parent):
     return rows[0]
 
 
+def verify_policy_format():
+    """Reject an unknown durable policy format before the scheduler can use it."""
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            db.query("CREATE TABLE policy_format(k bigint) PARTITION BY RANGE(k)")
+            db.query("SELECT configure_partition_maintenance('policy_format'::regclass, "
+                     "0::bigint, 3600::bigint, 1)")
+            db.query("CHECKPOINT")
+        server.stop()
+        catalog = server.data / "global" / "pg_catalog.dat"
+        saved = catalog.read_bytes()
+        tag = b":PARTITION-MAINTENANCE-POLICY (:VERSION 1 "
+        assert saved.count(tag) == 1
+        log = server.root / "server.log"
+        before = log.stat().st_size
+        try:
+            catalog.write_bytes(saved.replace(tag, tag.replace(b" 1 ", b" 2 ")))
+            try:
+                server.start()
+            except RuntimeError as error:
+                assert "test server exited" in str(error), error
+                failure = log.read_bytes()[before:]
+                assert b"Unsupported partition maintenance policy version 2" in failure, failure[-2000:]
+            else:
+                raise AssertionError("startup accepted an unknown policy format")
+        finally:
+            server.stop()
+            catalog.write_bytes(saved)
+        server.start()
+        with closing(Connection(server.port)) as db:
+            assert status(db, "policy_format")[0] == "1"
+    print("partition automation: cold-start policy format check passed")
+
+
 def verify_precommit_recovery():
     """Crash after WAL catalog chunks, then inspect recovery before any retry can commit."""
     with owned_server((("max_worker_processes", "0"),)) as server:
@@ -307,6 +341,7 @@ def verify_status_and_recovery():
 
 
 if __name__ == "__main__":
+    verify_policy_format()
     verify_precommit_recovery()
     verify_status_and_recovery()
     verify_retention_recovery()

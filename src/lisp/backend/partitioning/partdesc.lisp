@@ -83,7 +83,7 @@ The name is only a lookup key. Never accept a newly created namesake."
                          (partition-maintenance-policy-origin policy)
                          9223371331199999999))
                  (typep (partition-maintenance-policy-horizon policy) '(integer 0 128))
-                 (typep (partition-maintenance-policy-revision policy) '(integer 1 *))
+                 (typep (partition-maintenance-policy-revision policy) '(integer 1 9223372036854775807))
                  (typep (partition-maintenance-policy-stride policy) '(integer 1 *))
                  (if (eq (partition-descriptor-type descriptor) :int8)
                      (and (eq (partition-maintenance-policy-stride-kind policy) :fixed)

@@ -552,6 +552,26 @@
                     :retention-count 2147483647 :retention-action :drop)))
       (rove:ok (null (partition-retention-targets descriptor policy origin 1))))))
 
+(rove:deftest partition-policy-format-is-independent-of-revision
+    (let* ((policy (make-partition-maintenance-policy
+                    :parent-oid 10 :key-type :int8 :origin 0
+                    :stride-kind :fixed :stride 3600 :horizon 2 :revision 7))
+           (encoded (partition-maintenance-policy-to-sexp policy)))
+      (rove:ok (eql 1 (getf encoded :version)))
+      (rove:ok (= 7 (partition-maintenance-policy-revision
+                     (partition-maintenance-policy-from-sexp encoded))))
+      (remf encoded :version)
+      (rove:ok (rove:signals (partition-maintenance-policy-from-sexp encoded) 'simple-error))
+      (setf (getf encoded :version) 2)
+      (rove:ok (rove:signals (partition-maintenance-policy-from-sexp encoded) 'simple-error)))
+  (let* ((database (partition-test-database))
+         (parent (gethash "p" (database-tables database))))
+    (dolist (revision (list 0 (ash 1 63)))
+      (let ((policy (make-partition-maintenance-policy
+                     :parent-oid 10 :key-type :int8 :origin 0
+                     :stride-kind :fixed :stride 3600 :horizon 2 :revision revision)))
+        (rove:ok (signals-sqlstate-p "XX001" (validate-partition-maintenance-policy parent policy)))))))
+
 (rove:deftest partition-maintenance-policy-validates-binding-and-calendar-codec
     (let* ((database (partition-test-database))
            (parent (gethash "p" (database-tables database)))

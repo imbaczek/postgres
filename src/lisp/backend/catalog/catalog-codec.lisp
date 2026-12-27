@@ -373,7 +373,8 @@ Typed leaves use the same encoding as catalog persistence."
       (build-range-descriptor oid attnum type generation
                               (mapcar #'partition-bound-from-sexp ranges)))))
 
-(define-catalog-codec partition-maintenance-policy make-partition-maintenance-policy
+(define-versioned-catalog-codec partition-maintenance-policy make-partition-maintenance-policy
+    1 "Unsupported partition maintenance policy version ~s"
   (:parent-oid partition-maintenance-policy-parent-oid :parent-oid)
   (:key-type partition-maintenance-policy-key-type :key-type)
   (:origin partition-maintenance-policy-origin :origin)
@@ -399,8 +400,8 @@ Typed leaves use the same encoding as catalog persistence."
                                                      :decode #'partitioning-from-sexp)
   (:partition-maintenance-policy pg-class-partition-maintenance-policy
    :partition-maintenance-policy :omit-default t
-                                 :encode (lambda (policy) (and policy (partition-maintenance-policy-to-sexp policy)))
-                                 :decode (lambda (saved) (and saved (partition-maintenance-policy-from-sexp saved))))
+                                 :encode #'partition-maintenance-policy-to-sexp
+                                 :decode #'partition-maintenance-policy-from-sexp)
   (:partition-autoanalyze-pending-p pg-class-partition-autoanalyze-pending-p
    :partition-autoanalyze-pending-p :omit-default t)
   (:partition-has-children-hint pg-class-partition-has-children-hint
