@@ -92,11 +92,21 @@ or its physical file. Use NIL to make it an independent local index."
     (setf (pg-index-parent-index-oid copy) parent-oid)
     (catalog-transaction-stage transaction :index (pg-index-name index) copy)))
 
+(defun stage-partition-index-has-children (transaction parent-index)
+  "Persist this index's own relhassubclass history when its first child links."
+  (let ((current (catalog-transaction-find-by-oid
+                  transaction :index (pg-index-oid parent-index))))
+    (unless (pg-index-partition-has-children-hint current)
+      (let ((copy (copy-pg-index current)))
+        (setf (pg-index-partition-has-children-hint copy) t)
+        (catalog-transaction-stage transaction :index (pg-index-name copy) copy)))))
+
 (defun stage-child-index (transaction child parent-index &optional populated-p)
   "Attach an equivalent local B-tree or build the missing one in private
 storage. Only a newly created partition can skip the heap scan."
   (let ((index
           (with-write-catalog-locks
+            (stage-partition-index-has-children transaction parent-index)
             (when populated-p
               (let* ((local (table-indexes child))
                      (matching (find-if

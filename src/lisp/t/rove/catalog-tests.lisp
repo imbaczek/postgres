@@ -3788,6 +3788,64 @@
       (rove:ok (= (cdar (pg-column-statistics-most-common-values stats)) 0.5d0))
       (rove:ok (string= (caar (pg-column-statistics-most-common-values stats)) narrow))))
 
+(rove:deftest test-analyze-partition-sample-column-mapped-statistics
+    (let* ((parent-columns (vector (make-pg-column :name "k" :type :int4)
+                                   (make-pg-column :name "v" :type :text)))
+           (reordered-columns (vector (make-pg-column :name "v" :type :text)
+                                      (make-pg-column :name "k" :type :int4)))
+           (parent (make-pg-class :columns parent-columns))
+           (plain (make-pg-class :columns parent-columns))
+           (reordered (make-pg-class
+                       :columns reordered-columns
+                       :partition-bound (make-partition-bound :child-slots #(1 0))))
+           (sample (vector
+                    (cons plain (form-heap-tuple (vector 1 "one") parent-columns 1 0 0 0 1))
+                    (cons reordered (form-heap-tuple (vector "two" 2) reordered-columns 1 0 0 0 1))
+                    (cons plain (form-heap-tuple (vector 3 "three") parent-columns 1 0 0 0 1))
+                    (cons reordered (form-heap-tuple (vector "four" 4) reordered-columns 1 0 0 0 1))))
+           (stats (analyze-physical-column-statistics
+                   parent sample 0 4 nil (list +analyze-sample-memory-bytes+)
+                   :physical-order #(0 1 2 3) :scratch-size 2
+                   :value-fn (lambda (item scratch)
+                               (analyze-partition-sample-column item 0 nil scratch)))))
+      (rove:ok (equal (map 'list
+                           (lambda (item)
+                             (analyze-partition-sample-column item 0 nil (make-array 2)))
+                           sample)
+                      '(1 2 3 4)))
+      (rove:ok (= (pg-column-statistics-distinct-count stats) 4))
+      (rove:ok (equal (pg-column-statistics-histogram-bounds stats) '(1 2 3 4)))
+      (rove:ok (= (pg-column-statistics-correlation stats) 1.0d0))))
+
+(rove:deftest test-analyze-partition-json-null-bitmap
+    (let* ((columns (vector (make-pg-column :name "doc" :type :json)))
+           (child (make-pg-class
+                   :columns columns
+                   :partition-bound (make-partition-bound :child-slots #(0))))
+           (pointer (make-heap-external-varlena
+                     :raw-size 1100004 :external-info 1100000
+                     :value-id 1 :relation-id 1 :id-width 4))
+           (value (form-heap-tuple (vector pointer) columns 1 0 0 0 1))
+           (null-value (form-heap-tuple (vector +null+) columns 1 0 0 0 1)))
+      (rove:ok (not (analyze-partition-sample-column-null-p (cons child value) 0)))
+      (rove:ok (analyze-partition-sample-column-null-p (cons child null-value) 0))))
+
+(rove:deftest test-sql-partition-bound-token-roundtrip
+    (dolist (type '(:int8 :timestamp :timestamptz))
+      (dolist (limits '((:minvalue . 0) (-1000 . 1000) (0 . :maxvalue)))
+        (let* ((value (make-sql-partition-bound
+                       :type type :lower (car limits) :upper (cdr limits)))
+               (encoded (sql-partition-bound-encode value))
+               (decoded (sql-partition-bound-decode encoded)))
+          (rove:ok (stringp encoded))
+          (rove:ok (eq (sql-partition-bound-type decoded) type))
+          (rove:ok (eql (sql-partition-bound-lower decoded) (car limits)))
+          (rove:ok (eql (sql-partition-bound-upper decoded) (cdr limits)))
+          (rove:ok (equal (sql-partition-bound-output decoded)
+                          (sql-partition-bound-output value)))
+          (rove:ok (null (sql-partition-bound-decode
+                          (concatenate 'string encoded "|extra"))))))))
+
 (rove:deftest test-analyze-wide-external-keeps-other-column
     (let* ((columns (vector (make-pg-column :name "id" :type :int4)
                             (make-pg-column :name "v" :type :text)))

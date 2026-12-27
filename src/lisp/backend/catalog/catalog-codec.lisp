@@ -334,6 +334,8 @@ Typed leaves use the same encoding as catalog persistence."
   (:relfilenode pg-class-relfilenode :relfilenode)
   (:partitioning pg-class-partitioning :partitioning :omit-default t
                                                      :encode #'partitioning-to-sexp :decode #'partitioning-from-sexp)
+  (:partition-has-children-hint pg-class-partition-has-children-hint
+   :partition-has-children-hint :omit-default t)
   (:partition-bound pg-class-partition-bound :partition-bound :omit-default t
                                                               :encode #'partition-bound-to-sexp
                                                               :decode (lambda (value)
@@ -378,6 +380,8 @@ Typed leaves use the same encoding as catalog persistence."
   (:relfilenode pg-index-relfilenode :relfilenode)
   (:table-oid pg-index-table-oid :table-oid)
   (:partitioned pg-index-partitioned-p :partitioned-p :omit-default t)
+  (:partition-has-children-hint pg-index-partition-has-children-hint
+   :partition-has-children-hint :omit-default t)
   (:parent-index pg-index-parent-index-oid :parent-index-oid :omit-default t)
   (:columns pg-index-columns :columns :snapshot-copy #'copy-list)
   (:key-names pg-index-key-names :key-names :omit-default t :snapshot-copy #'copy-list)

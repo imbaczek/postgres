@@ -140,6 +140,9 @@
   (cond
     ((eq v +null+) nil)
     ((eq type :void) "")
+    ((eq type :pg-node-tree)
+     (let ((bound (pg::sql-partition-bound-decode v)))
+       (if bound (pg::sql-partition-bound-output bound) v)))
     ((eq type :oid8) (format nil "~d" v))
     ((eq type :regtype) (or (pg::sql-catalog-pseudotype-display-name v)
                             (pg::sql-named-row-type-output v)

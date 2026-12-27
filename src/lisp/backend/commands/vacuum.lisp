@@ -283,9 +283,10 @@ to the TOAST pass independently of the main relation."
                                                       pages frozen visible scanned live scanned-new)))
                     (unless (and (eql previous-xid new-xid)
                                  (equal previous-estimate new-estimate))
-                      (save-maintenance-fields-under-lock toast
-                        (pg-toast-relfrozenxid new-xid)
-                        (pg-toast-vacuum-page-estimate new-estimate)))))))
+                      (let ((*maintenance-field-owner* table))
+                        (save-maintenance-fields-under-lock toast
+                          (pg-toast-relfrozenxid new-xid)
+                          (pg-toast-vacuum-page-estimate new-estimate))))))))
             (when fsync-function (funcall fsync-function heap-node))
             (pg-toast-relfrozenxid toast)))))))
 
@@ -791,6 +792,9 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                        (toast (pg-class-toast table))
                        (toast-node (and toast (pg-toast-relfilenode toast))))
                   (when toast-node (setf (gethash toast-node live) t))
+                  ;; Parent counters use a catalog identity and never become heap jobs.
+                  (when (pg-class-partitioning table)
+                    (setf (gethash (pg-class-oid table) live) t))
                   (when counters (setf (gethash node live) t))
                   (flet ((consider (entry target)
                            (when (and enabled-p entry)
@@ -885,8 +889,8 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
   incarnation
   pending deferred)
 
-(defun maintenance-survey-inventory ()
-  "Capture relation identities under the catalog lock without reading their heaps."
+(defun maintenance-survey-inventory (&key include-partition-parents-p)
+  "Capture physical targets, optionally adding storage-free parent counters."
   (with-write-lock
     (loop for database being the hash-values of (catalog-databases *catalog*)
           append (loop for table being the hash-values of (database-tables database)
@@ -900,6 +904,12 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                          collect (make-maintenance-survey-target
                                   :database database :table table :node (pg-toast-relfilenode toast)
                                   :toast-oid (pg-toast-oid toast)
+                                  :generation (pg-class-heap-generation table))
+                       when (and include-partition-parents-p
+                                 (pg-class-partitioning table))
+                         collect (make-maintenance-survey-target
+                                  :database database :table table
+                                  :node (table-admission-node table)
                                   :generation (pg-class-heap-generation table))))))
 
 (defun maintenance-survey-counter-entry (target)

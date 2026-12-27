@@ -17,9 +17,13 @@
                       (maintenance-survey-target-node target)
                       (maintenance-survey-target-toast-oid target)))
 
+(defun analyze-statistics-targets ()
+  "Persist counters for physical heaps and storage-free RANGE parents."
+  (maintenance-survey-inventory :include-partition-parents-p t))
+
 (defun analyze-statistics-records ()
   "The postmaster has drained clients and joined the maintenance worker."
-  (loop for target in (maintenance-survey-inventory)
+  (loop for target in (analyze-statistics-targets)
         for node = (maintenance-survey-target-node target)
         for entry = (gethash node *maintenance-counters*)
         for stats = (and entry (maintenance-counters-analyze entry))
@@ -58,7 +62,7 @@ estimates are rebuilt by the startup survey, including for restored heaps."
       (error "stale analysis statistics"))
     (let ((live (make-hash-table :test #'equal))
           (restored (make-hash-table :test #'eql)))
-      (dolist (target (maintenance-survey-inventory))
+      (dolist (target (analyze-statistics-targets))
         (setf (gethash (analyze-target-key target) live) (maintenance-survey-target-node target)))
       (dolist (record records)
         (destructuring-bind (identity changes count last total-ms auto-count last-auto auto-ms) record

@@ -13,7 +13,11 @@ The catalog save precedes the activity reset, so a failed save leaves the change
       (pg-class-vacuum-page-estimate
        (when (plusp pages)
          (list (pg-class-relfilenode table) (/ (- pages frozen) pages)
-               frozen visible pages)))))
+               frozen visible pages)))
+      (pg-class-partition-has-children-hint
+       (if (pg-class-partitioning table)
+           (plusp (length (partition-descriptor-ranges (pg-class-partitioning table))))
+           (pg-class-partition-has-children-hint table)))))
   (values))
 
 (defun analyze-locked-relation (table node &optional automatic-p)
@@ -25,7 +29,7 @@ The catalog save precedes the activity reset, so a failed save leaves the change
         (when automatic-p (wal-test-pause :before-autoanalyze-publish))
         (check-analyze-interrupts)
         (publish-analyze-statistics table statistics pages visible frozen)
-        (report-analyze node automatic-p start)))))
+        (report-analyze-after-maintenance-save table node automatic-p start)))))
 
 (defun call-with-analyze-lock (node function &key automatic-stop-p)
   "Serialize samples under the heap maintenance gate. Only the automatic
@@ -50,6 +54,81 @@ worker skips busy heaps and yields to a waiter after deadlock_timeout."
        (let ((current (with-write-lock (admitted-partition-table table))))
          (with-registered-table (current registered-node xid :read)
            (analyze-locked-relation current registered-node)))))))
+
+(defun partition-analyze-capture (oid)
+  "Capture one catalog generation and all heap/TOAST reader identities."
+  (with-catalog-read-lock
+    (let ((parent (find-table-by-oid oid)))
+      (when (and parent (pg-class-partitioning parent))
+        (let* ((children (partition-children parent))
+               (dependencies (mapcar #'capture-maintenance-owner children))
+               (readers (loop for child in children
+                              for toast = (pg-class-toast child)
+                              append (cons (pg-class-relfilenode child)
+                                           (toast-storage-nodes toast))))
+               (gates (remove-duplicates
+                       (remove-if (lambda (node)
+                                    (transaction-held-relation-lock-p node *backend*))
+                                  (append (partition-ddl-nodes parent) readers))
+                       :test #'=)))
+          (values parent children gates readers dependencies))))))
+
+(defun partition-analyze-capture-current-p (parent children dependencies)
+  "Check every captured descriptor and storage owner after an admission wait."
+  (and (eq parent (lookup-table-by-name (pg-class-name parent)))
+       (every (lambda (child)
+                (eq child (lookup-table-by-name (pg-class-name child))))
+              children)
+       (every #'maintenance-owner-token-current-p dependencies)))
+
+(defun partition-parent-analyze-needed-p (parent children)
+  "Honor a pending clear when the same empty parent appears twice in one batch."
+  (or children
+      (let* ((target (and *maintenance-field-batch*
+                          (gethash parent
+                                   (maintenance-field-batch-targets *maintenance-field-batch*))))
+             (change (and target
+                          (gethash 'pg-class-partition-has-children-hint
+                                   (maintenance-field-target-fields target)))))
+        (if (and change (maintenance-field-target-current-p target))
+            (maintenance-field-change-new change)
+            (pg-class-partition-has-children-hint parent)))))
+
+(defun analyze-partitioned-relation (original)
+  "Publish inherited statistics while holding the parent's DDL identities.
+The parent has no storage; each leaf's physical and TOAST readers stay
+registered until its sample has been decoded. Publication revalidates the
+descriptor after those readers and maintenance gates are released."
+  (loop repeat 16
+        do (block retry
+             (multiple-value-bind (parent children gates readers dependencies)
+                 (partition-analyze-capture (pg-class-oid original))
+               (unless parent (return-from analyze-partitioned-relation nil))
+               (unless (with-catalog-read-lock
+                         (partition-parent-analyze-needed-p parent children))
+                 (return-from analyze-partitioned-relation nil))
+               (wal-test-pause :after-partition-analyze-capture)
+               (let ((checkpoint (capture-savepoint-relation-access *backend*)))
+                 (unwind-protect
+                      (with-relation-maintenance-locks (gates :kind :analyze)
+                        (with-registered-relation-access
+                            (registered xid :read) readers
+                            (unless (partition-analyze-capture-current-p
+                                     parent children dependencies)
+                              (return-from retry))
+                          (unless (with-catalog-read-lock
+                                    (partition-parent-analyze-needed-p parent children))
+                            (return-from analyze-partitioned-relation nil))
+                          (let* ((start (postgres-current-timestamp))
+                                 (statistics (analyze-partitioned-table-statistics
+                                              parent children *current-snapshot*)))
+                            (let ((*maintenance-field-dependencies* dependencies))
+                              (publish-analyze-statistics parent statistics 0 0 0)
+                              (report-analyze-after-maintenance-save
+                               parent (table-admission-node parent) nil start))
+                            (return-from analyze-partitioned-relation nil))))
+                   (restore-savepoint-relation-access *backend* checkpoint)))))
+        finally (ereport "40001" "partition membership changed repeatedly during ANALYZE")))
 
 (defun autoanalyze-target-ready-p (database table node generation prior-rows definition-revision)
   "Recheck the captured heap, definition revision and activity after conditional admission."
@@ -110,10 +189,21 @@ then its highest score. Delay retries even when admission or sampling fails."
 (register-maintenance-job-source :autoanalyze #'next-autoanalyze-job)
 
 (defun resolve-maintenance-tables (ast)
-  "Validate every named target before publishing any maintenance changes."
+  "Validate targets and return named ONLY parents separately for VACUUM warnings."
   (with-write-lock
-    (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
-          collect (resolve-table-or-error reference))))
+    (let ((targets nil)
+          (only-partitions nil))
+      (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
+            for only-p in (getf ast :only-flags)
+            for table = (resolve-table-or-error reference t)
+            do (when (and only-p (pg-class-partitioning table))
+                 (push (pg-class-name table) only-partitions))
+               (setf targets
+                     (nconc targets
+                            (if (and (pg-class-partitioning table) (not only-p))
+                                (cons table (partition-children table))
+                                (list table)))))
+      (values targets (nreverse only-partitions)))))
 
 (defun current-maintenance-table (original)
   "Refresh the descriptor by identity after an earlier target or concurrent DDL."
@@ -131,9 +221,12 @@ then its highest score. Delay retries even when admission or sampling fails."
                "WARNING" "42P01"))
 
 (defun exec-analyze (stream ast)
-  (dolist (original (resolve-maintenance-tables ast))
-    (let ((table (current-maintenance-table original)))
-      (if table
-          (analyze-relation table)
-          (warn-vanished-maintenance-table stream original "analyze"))))
+  (with-maintenance-field-batch
+    (dolist (original (resolve-maintenance-tables ast))
+      (let ((table (current-maintenance-table original)))
+        (if table
+            (if (pg-class-partitioning table)
+                (analyze-partitioned-relation table)
+                (analyze-relation table))
+            (warn-vanished-maintenance-table stream original "analyze")))))
   (send-command-complete stream "ANALYZE"))

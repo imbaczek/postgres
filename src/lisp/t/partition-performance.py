@@ -254,7 +254,26 @@ def measure_lifecycle(connection, pid, counters, sample, key_type, count, rows, 
         yield record
 
 
-def measure_case(connections, server, sample, key_type, count, rows, queries, writes, lifecycle=False):
+def measure_maintenance(connection, pid, counters, sample, key_type, count, rows, ready):
+    """Measure parent maintenance over fixed rows and increasing leaf counts."""
+    seed_scans(connection, key_type, count, rows)
+    for phase, sql in (("vacuum", "VACUUM events"),
+                       ("analyze", "ANALYZE events"),
+                       ("vacuum_analyze", "VACUUM (ANALYZE) events"),
+                       ("analyze_only", "ANALYZE ONLY events")):
+        record = reference["measure_record"](
+            connection, pid, counters, sample, "P17." + key_type,
+            f"{phase}_{count}", lambda c: c.query(sql), ready,
+            dict(key_type=key_type, partitions=count, rows=rows, sql=sql,
+                 payload=127 if key_type == "timestamptz" else 8))
+        if phase != "vacuum":
+            assert connection.query("SELECT reltuples::bigint FROM pg_class "
+                                    "WHERE oid='events'::regclass") == [[str(rows)]]
+        yield record
+
+
+def measure_case(connections, server, sample, key_type, count, rows, queries, writes,
+                 lifecycle=False, maintenance=False):
     counters = matrix["RangeCounters"](server.control_socket) if server else None
     [pid], _ = reference["ready_processes"](connections, server)
     # Discard the compiler/startup high-water mark on this owned process.
@@ -263,6 +282,9 @@ def measure_case(connections, server, sample, key_type, count, rows, queries, wr
     ready = reference["support"]["rss_status"](pid)[1]
     connection, = connections
     connection.query("SET TIME ZONE 'UTC'")
+    if maintenance:
+        yield from measure_maintenance(connection, pid, counters, sample, key_type, count, rows, ready)
+        return
     if lifecycle:
         yield from measure_lifecycle(connection, pid, counters, sample, key_type, count, rows, ready)
         return
@@ -295,14 +317,18 @@ def main():
                         help="Measure bulk INSERT, UPDATE, move and DELETE over --rows rows.")
     parser.add_argument("--lifecycle", action="store_true",
                         help="Measure ATTACH, DETACH, reuse, CREATE INDEX, TRUNCATE and DROP.")
+    parser.add_argument("--maintenance", action="store_true",
+                        help="Measure VACUUM and inherited ANALYZE over --rows rows.")
     parser.add_argument("--queries", type=int, default=16)
     args = parser.parse_args()
     if not __debug__ or len(os.sched_getaffinity(0)) != 1:
         parser.error("pin to one CPU and enable assertions")
     if min(*args.counts, args.samples, args.queries) < 1:
         parser.error("counts, samples and query repetitions must be positive")
-    if args.lifecycle and (args.writes or not args.rows):
+    if args.lifecycle and (args.writes or args.maintenance or not args.rows):
         parser.error("lifecycle needs --rows and excludes --writes")
+    if args.maintenance and (args.writes or not args.rows):
+        parser.error("maintenance needs --rows and excludes --writes")
     if args.writes and (not args.rows or any(n % 2 for n in args.counts)):
         parser.error("writes require --rows and even partition counts for moves")
     if args.rows and (args.rows < 512 or any(args.rows % n for n in args.counts)):
@@ -313,7 +339,8 @@ def main():
                 with reference["paired_servers"](args.postgres_bin.resolve(), sample) as engines:
                     records = [row for connections, server in engines
                                for row in measure_case(connections, server, sample, key_type, count,
-                                                         args.rows, args.queries, args.writes, args.lifecycle)]
+                                                          args.rows, args.queries, args.writes,
+                                                          args.lifecycle, args.maintenance)]
                 for record in records:
                     print(json.dumps(record), flush=True)
 

@@ -801,7 +801,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                               :name (or name (format nil "column~d" (1+ position)))
                               :type type :typmod typmod :table-oid 0 :attnum 0)))
         (progn
-          (when (and stored-set-p (caar declared-fields))
+          (when (caar declared-fields)
             (setf (getf analyzed :name) (caar declared-fields)))
           (setf (getf analyzed :scalar-function-p) t
                 (getf analyzed :table-oid) 0

@@ -818,6 +818,12 @@ each primary or unique key must include the partition key.
 checks the candidate's rows and reuses matching local indexes. Blocking
 DETACH retains the table and indexes. TRUNCATE on the parent reaches
 all current leaves. DROP on the parent removes its attached leaves.
+Inspect the hierarchy with `pg_partition_tree`, `pg_partition_ancestors`,
+`pg_partition_root`, `pg_get_partkeydef` and `pg_partitioned_table`.
+`ANALYZE` on a parent gathers inherited statistics; `VACUUM` visits its
+leaves. `ONLY` limits leaf maintenance. The [first-release matrix and
+maintenance rules](TODO-partitioning.md#6-catalog-inspection-maintenance-and-plan-lifetimes)
+cover supported operations and replication limits.
 
 DDL:
 

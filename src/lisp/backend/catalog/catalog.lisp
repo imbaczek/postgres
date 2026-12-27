@@ -105,6 +105,7 @@ so a retained plan never sees part of a change."
   toast
   view-definition
   partitioning      ; storage-free RANGE parent
+  (partition-has-children-hint nil) ; relhassubclass survives last DETACH until ANALYZE
   partition-bound   ; membership constraint of one ordinary heap
   autovacuum-options
   (definition-revision 0)
@@ -117,6 +118,7 @@ so a retained plan never sees part of a change."
   relfilenode
   table-oid
   partitioned-p
+  (partition-has-children-hint nil) ; index-specific relhassubclass history
   parent-index-oid
   columns           ; ordinary keys as attnums
   expression-keys   ; ordered attnums and analyzed scalar expressions

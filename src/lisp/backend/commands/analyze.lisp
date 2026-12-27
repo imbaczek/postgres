@@ -147,8 +147,8 @@ the same width can overwrite its predecessor without retaining a page."
                     (subseq page offset (+ offset length)))))
     (if append-p (vector-push tuple sample)
         (setf (aref sample slot) tuple))
-    (when positions (setf (aref positions slot) ordinal)))
-  sample)
+    (when positions (setf (aref positions slot) ordinal))
+    (values sample slot)))
 
 (defconstant +analyze-wide-value+ :analyze-wide-value
   "Marker for a non-NULL datum exceeding PostgreSQL's ANALYZE width cutoff.")
@@ -163,64 +163,76 @@ the same width can overwrite its predecessor without retaining a page."
              (funcall *autoanalyze-stop-requested-p*))
     (throw 'stop-autoanalyze :stopped)))
 
-(defun analyze-sample-visible-rows (table relfilenode snapshot)
-  "Count visible rows and keep a uniform sample of owned physical tuples.
-Use the last row estimate to reduce copying while filling the reservoir.
-Always visit every visible tuple for the row count and average width."
-  (let* ((nblocks (buf-nblocks relfilenode))
-         (scratch (make-sequential-scan-page nblocks))
+(defun analyze-sample-visible-sources (sources snapshot &key track-sources-p)
+  "Use one Algorithm L reservoir across physical heaps. SOURCE pairs name the
+leaf descriptor and node, so inherited samples stay uniform across unequal
+leaves while retaining just one origin per sampled tuple."
+  (let* ((blocks (mapcar (lambda (source)
+                           (list (car source) (cdr source) (buf-nblocks (cdr source))))
+                         sources))
+         (total-blocks (loop for (nil nil count) in blocks sum count))
+         (scratch (make-sequential-scan-page total-blocks))
          (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (my-xid (and *backend* (backend-xid *backend*)))
-         (estimate (or (pg-class-reltuples table) 0))
+         (estimate (loop for (table) in blocks sum (or (pg-class-reltuples table) 0)))
          (target (* 2 +analyze-sample-size+))
          (sample (make-array +analyze-sample-size+ :fill-pointer 0))
-         (positions (when (some (lambda (column)
-                                  (and (not (pg-column-dropped-p column))
-                                       (member (pg-column-type column) '(:int2 :int4 :int8 :uuid))))
-                                (pg-class-columns table))
-                      (make-array +analyze-sample-size+))))
-    ;; Give each visible tuple an independent uniform priority. The first
-    ;; K priorities below P are independent uniforms on (0,P). Algorithm L
-    ;; can therefore start at their maximum, using P as its initial weight.
+         (owners (when track-sources-p (make-array +analyze-sample-size+)))
+         (positions
+           (when (some (lambda (source)
+                         (some (lambda (column)
+                                 (and (not (pg-column-dropped-p column))
+                                      (member (pg-column-type column)
+                                              '(:int2 :int4 :int8 :uuid))))
+                               (pg-class-columns (car source))))
+                       sources)
+             (make-array +analyze-sample-size+))))
     (flet ((scan (weight)
              (declare (type double-float weight) (optimize (speed 3)))
              (setf (fill-pointer sample) 0)
              (let ((row-count 0)
                    (tuple-bytes 0)
                    (next (analyze-next-candidate 0 weight)))
-               ;; Even 2^32 heap blocks of 8 KiB fit in a 64-bit build's fixnum.
-               ;; NEXT can skip past the relation by an arbitrary number of rows.
                #+64-bit (declare (type fixnum row-count tuple-bytes))
-               (dotimes (block nblocks)
-                 (check-analyze-interrupts block)
-                 (with-buf-read-page (page relfilenode block :main scratch)
-                   (when page
-                     (let ((state (make-heap-page-visibility)))
-                       (declare (dynamic-extent state))
-                       (do-live-page-items (page offnum off len t)
-                         (when (heap-page-item-visibility page off snapshot my-xid state)
-                           (incf row-count)
-                           (incf tuple-bytes len)
-                           (when (eql row-count next)
-                             (analyze-add-reservoir-tuple page off len row-count sample positions)
-                             (if (< (length sample) +analyze-sample-size+)
-                                 (setf next (analyze-next-candidate row-count weight))
-                                 (multiple-value-setq (next weight) (analyze-next-selection row-count weight))))))))))
+               (dolist (source blocks)
+                 (destructuring-bind (table node nblocks) source
+                   (dotimes (block nblocks)
+                     (check-analyze-interrupts block)
+                     (with-buf-read-page (page node block :main scratch)
+                       (when page
+                         (let ((state (make-heap-page-visibility)))
+                           (declare (dynamic-extent state))
+                           (do-live-page-items (page offnum off len t)
+                             (when (heap-page-item-visibility page off snapshot my-xid state)
+                               (incf row-count)
+                               (incf tuple-bytes len)
+                               (when (eql row-count next)
+                                 (multiple-value-bind (retained slot)
+                                     (analyze-add-reservoir-tuple
+                                      page off len row-count sample positions)
+                                   (declare (ignore retained))
+                                   (when owners (setf (aref owners slot) table)))
+                                 (if (< (length sample) +analyze-sample-size+)
+                                     (setf next (analyze-next-candidate row-count weight))
+                                     (multiple-value-setq (next weight)
+                                       (analyze-next-selection row-count weight))))))))))))
                (values row-count tuple-bytes))))
-      ;; Aim for twice the required hits. If the estimate was too large or
-      ;; the draw unlucky, start over on the same snapshot with P=1. The
-      ;; underfill event is symmetric in the rows, so this introduces no bias.
       (multiple-value-bind (row-count tuple-bytes)
           (scan (if (> estimate target) (/ (float target 1d0) estimate) 1d0))
         (when (< (length sample) (min row-count +analyze-sample-size+))
           (multiple-value-setq (row-count tuple-bytes) (scan 1d0)))
-        (values row-count sample tuple-bytes nblocks
+        (values row-count sample tuple-bytes total-blocks
                 (when positions
                   (let ((order (make-array (length sample))))
                     (dotimes (index (length sample))
                       (setf (svref order index) index))
                     (sort order (lambda (left right)
-                                  (< (svref positions left) (svref positions right)))))))))))
+                                  (< (svref positions left) (svref positions right))))))
+                owners)))))
+
+(defun analyze-sample-visible-rows (table relfilenode snapshot)
+  "Count and sample one heap through the shared physical-source reservoir."
+  (analyze-sample-visible-sources (list (cons table relfilenode)) snapshot))
 
 (defun analyze-estimate-distinct-count (row-count sample-count observed
                                         singleton-count doubleton-count)
@@ -415,11 +427,15 @@ NULLs are excluded and equal keys keep physical order, as in analyze.c."
 
 (defun analyze-physical-column-statistics (table sample index row-count snapshot remaining
                                            &key physical-order (value-hash #'analyze-statistics-value-hash)
-                                             (buckets (make-hash-table :test #'eql :size (length sample))))
+                                             (buckets (make-hash-table :test #'eql :size (length sample)))
+                                             value-fn scratch-size)
   "Count values using physical tuple references for representatives.
 REMAINING limits decoded distribution values retained across all columns."
   (let* ((type (pg-column-type (aref (pg-class-columns table) index)))
-         (scratch (make-array (length (pg-class-columns table))))
+         (scratch (make-array (or scratch-size (length (pg-class-columns table)))))
+         (fetch-value (or value-fn
+                          (lambda (item scratch)
+                            (analyze-physical-column-value table item index snapshot scratch))))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-p (planner-scalar-range-type-p type))
          ;; Plain strings and byte vectors are bounded by the raw datum
@@ -429,9 +445,9 @@ REMAINING limits decoded distribution values retained across all columns."
                        (make-array (length sample)))))
     (flet ((value-at (row-index)
              (if key-sample (aref key-sample row-index)
-                 (analyze-physical-column-value table (aref sample row-index) index snapshot scratch))))
+                 (funcall fetch-value (aref sample row-index) scratch))))
       (loop for bytes across sample for row-index from 0
-            for value = (analyze-physical-column-value table bytes index snapshot scratch)
+            for value = (funcall fetch-value bytes scratch)
             do (check-analyze-interrupts row-index)
                (when key-sample (setf (aref key-sample row-index) value))
                (cond ((eq value +null+) (incf null-count))
@@ -473,41 +489,101 @@ REMAINING limits decoded distribution values retained across all columns."
                   (analyze-key-correlation key-sample physical-order type)))
           statistics)))))
 
+(defun analyze-partition-sample (children snapshot)
+  "Use the shared reservoir once for all attached physical leaves."
+  (multiple-value-bind (rows sample tuple-bytes blocks order owners)
+      (analyze-sample-visible-sources
+       (mapcar (lambda (child) (cons child (pg-class-relfilenode child))) children)
+       snapshot :track-sources-p t)
+    (declare (ignore blocks))
+    (values rows tuple-bytes (map 'vector #'cons owners sample) order)))
+
+(defun analyze-partition-sample-column (item index snapshot scratch)
+  "Read one inherited column through its leaf descriptor and physical slot."
+  (let* ((child (car item))
+         (slots (partition-leaf-slots child))
+         (slot (if slots (svref slots index) index)))
+    (if slot
+        (analyze-physical-column-value child (cdr item) slot snapshot scratch)
+        +null+)))
+
+(defun analyze-partition-sample-column-null-p (item index)
+  "Check one inherited column's physical null bitmap without decoding JSON."
+  (let* ((child (car item))
+         (slots (partition-leaf-slots child))
+         (slot (if slots (svref slots index) index)))
+    (or (null slot)
+        (analyze-physical-column-null-p child (cdr item) slot))))
+
+(defun analyze-partitioned-table-statistics (parent children snapshot)
+  "Derive inherited statistics from one uniform leaf reservoir, decoding one column at a time."
+  (multiple-value-bind (row-count tuple-bytes selected physical-order)
+      (analyze-partition-sample children snapshot)
+    (make-pg-table-statistics
+     :row-count row-count :sample-count (length selected)
+     :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
+     :columns
+     (analyze-columns-statistics
+      parent selected row-count snapshot physical-order
+      #'analyze-partition-sample-column-null-p
+      :scratch-size (or (loop for child in children
+                              maximize (length (pg-class-columns child)))
+                        (length (pg-class-columns parent)))
+      :value-fn (lambda (item index snapshot scratch)
+                  (analyze-partition-sample-column item index snapshot scratch))))))
+
+(defun analyze-physical-column-null-p (table bytes index)
+  "Check the tuple null bitmap or an absent column's catalog missing value."
+  (if (>= index (page-u16 bytes +heap-tuple-natts-off+))
+      (eq (pg-column-missing-value (aref (pg-class-columns table) index)) +null+)
+      (and (logtest (page-u16 bytes +heap-tuple-infomask-off+) +heap-hasnull+)
+           (logbitp (mod index 8)
+                    (aref bytes (+ +size-of-heap-tuple-header+ (floor index 8)))))))
+
+(defun analyze-columns-statistics (table sample row-count snapshot physical-order null-p
+                                   &key value-fn scratch-size)
+  "Apply one dropped/JSON/physical-column policy to heap and inherited samples.
+Both paths share the distribution memory budget and reuse the per-column
+frequency hash; only tuple decoding differs."
+  (let* ((columns (pg-class-columns table))
+         (statistics (make-array (length columns)))
+         (buckets (make-hash-table :test #'eql :size (length sample)))
+         (remaining (list +analyze-sample-memory-bytes+)))
+    (loop for column across columns for index from 0
+          do (check-analyze-interrupts index)
+             (setf (aref statistics index)
+                   (cond
+                     ((pg-column-dropped-p column)
+                      (make-pg-column-statistics :null-fraction 1.0d0 :distinct-count 0))
+                     ((member (pg-column-type column) '(:json :json-array))
+                      (let ((null-count
+                              (count-if (lambda (item)
+                                          (funcall null-p item index))
+                                        sample)))
+                        (make-pg-column-statistics
+                         :null-fraction (if (zerop (length sample)) 0.0d0
+                                            (/ (float null-count 1.0d0) (length sample)))
+                         :distinct-count 0 :most-common-values nil)))
+                     (t
+                      (analyze-physical-column-statistics
+                       table sample index row-count snapshot remaining
+                       :physical-order physical-order
+                       :buckets (clrhash buckets) :scratch-size scratch-size
+                       :value-fn (when value-fn
+                                   (lambda (item scratch)
+                                     (funcall value-fn item index snapshot scratch))))))))
+    statistics))
+
 (defun analyze-table-statistics (table relfilenode snapshot)
   "Sample owned physical tuples and derive each column independently."
   (multiple-value-bind (row-count sample tuple-bytes nblocks physical-order)
       (analyze-sample-visible-rows table relfilenode snapshot)
-    (let* ((columns (pg-class-columns table))
-           (statistics (make-array (length columns)))
-           ;; At most one key per sample row. Reuse the backing storage across
-           ;; columns, even when their cardinalities differ greatly.
-           (buckets (make-hash-table :test #'eql :size (length sample)))
-           (remaining (list +analyze-sample-memory-bytes+)))
-      (loop for column across columns for index from 0
-            do (check-analyze-interrupts)
-               (setf (aref statistics index)
-                     (cond
-                       ((pg-column-dropped-p column)
-                        (make-pg-column-statistics :null-fraction 1.0d0 :distinct-count 0))
-                       ((member (pg-column-type column) '(:json :json-array))
-                        (let ((null-count
-                                (count-if
-                                 (lambda (bytes)
-                                   (if (>= index (page-u16 bytes +heap-tuple-natts-off+))
-                                       (eq (pg-column-missing-value column) +null+)
-                                       (and (logtest (page-u16 bytes +heap-tuple-infomask-off+) +heap-hasnull+)
-                                            (logbitp (mod index 8)
-                                                     (aref bytes (+ +size-of-heap-tuple-header+
-                                                                    (floor index 8)))))))
-                                 sample)))
-                          (make-pg-column-statistics
-                           :null-fraction (if (zerop (length sample)) 0.0d0
-                                              (/ (float null-count 1.0d0) (length sample)))
-                           :distinct-count 0 :most-common-values nil)))
-                       (t (analyze-physical-column-statistics table sample index row-count snapshot remaining
-                                                              :physical-order physical-order
-                                                              :buckets (clrhash buckets))))))
-      (values (make-pg-table-statistics :row-count row-count :sample-count (length sample)
-                                        :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
-                                        :columns statistics)
-              nblocks))))
+    (values
+     (make-pg-table-statistics
+      :row-count row-count :sample-count (length sample)
+      :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
+      :columns (analyze-columns-statistics
+                table sample row-count snapshot physical-order
+                (lambda (item index)
+                  (analyze-physical-column-null-p table item index))))
+     nblocks)))

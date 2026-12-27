@@ -477,6 +477,10 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
 (defstruct analyze-counters
   "Cumulative analysis statistics follow the table across heap rewrites."
   (changes 0)
+  ;; Runtime watermark: committed changes acknowledged by completed ANALYZE.
+  ;; Keeping it with the counters lets a delayed catalog batch leave later DML
+  ;; pending, even when another ANALYZE has already advanced the baseline.
+  (analyzed-through 0)
   (count 0)
   last
   (total-ms 0)
@@ -609,28 +613,44 @@ the committed counters and surviving changes. FULL transfers them directly."
     (unless (eql previous node)
       (remhash previous *maintenance-counters*))))
 
-(defun report-analyze (node automatic-p start)
-  "Report a completed whole-table analysis after its catalog save succeeds.
-Like pgstat_report_analyze, clear all modifications reported through completion.
-Changes still held by active transactions enter the count only if they commit."
+(defun capture-analyze-report-watermark (node)
+  "Capture the committed DML watermark and completion time for a deferred report."
+  (sb-thread:with-mutex (*maintenance-counters-lock*)
+    (let* ((entry (ensure-maintenance-counters-under-lock node))
+           (stats (maintenance-counters-analyze entry)))
+      (values (+ (analyze-counters-analyzed-through stats)
+                 (analyze-counters-changes stats))
+              (postgres-current-timestamp)))))
+
+(defun report-analyze (node automatic-p start &key completed-at through)
+  "Report successful analysis without erasing DML committed after its sample.
+THROUGH is captured when a deferred catalog target finishes. Its runtime
+watermark advances monotonically, so overlapping reports acknowledge each
+committed change at most once."
   (sb-thread:with-mutex (*maintenance-counters-lock*)
     (let* ((entry (ensure-maintenance-counters-under-lock node))
            (stats (maintenance-counters-analyze entry))
-           (now (postgres-current-timestamp))
+           (now (or completed-at (postgres-current-timestamp)))
+           (baseline (analyze-counters-analyzed-through stats))
+           (watermark (or through (+ baseline (analyze-counters-changes stats))))
+           (advance (max 0 (- watermark baseline)))
            ;; TimestampDifferenceMilliseconds rounds up and caps at INT_MAX.
            (elapsed (min #x7fffffff (max 0 (ceiling (- now start) 1000)))))
-      (setf (analyze-counters-changes stats) 0)
+      (decf (analyze-counters-changes stats)
+            (min advance (analyze-counters-changes stats)))
+      (setf (analyze-counters-analyzed-through stats) (max baseline watermark))
       (if automatic-p
           (progn
             (incf (analyze-counters-auto-count stats))
             (incf (analyze-counters-total-auto-ms stats) elapsed)
-            ;; Keep the attempt order but release the failure backoff.
-            (setf (analyze-counters-last-auto stats) now
+            (setf (analyze-counters-last-auto stats)
+                  (max now (or (analyze-counters-last-auto stats) now))
                   (maintenance-counters-analyze-retry-at entry) (get-internal-real-time)))
           (progn
             (incf (analyze-counters-count stats))
             (incf (analyze-counters-total-ms stats) elapsed)
-            (setf (analyze-counters-last stats) now)))))
+            (setf (analyze-counters-last stats)
+                  (max now (or (analyze-counters-last stats) now)))))))
   (values))
 
 (defun note-maintenance-created-heaps (heap &optional toast-heap)

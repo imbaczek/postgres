@@ -137,12 +137,14 @@ a max tree over approximate categories instead of these exact-space buckets."
 (defun heap-fsm-for-relation (relfilenode)
   (or (sb-thread:with-mutex (*heap-fsm-lock*)
         (gethash relfilenode *heap-fsms*))
-      (let ((fsm (make-heap-fsm)))
-        ;; Build a private candidate without taking the global write lock or
-        ;; holding the FSM lock across page reads. Concurrent builders install
-        ;; only one candidate and all other callers use that shared FSM.
-        (dotimes (block (buf-nblocks relfilenode))
-          (let ((page (buf-read relfilenode block)))
+      (let* ((fsm (make-heap-fsm))
+             (nblocks (buf-nblocks relfilenode))
+             (scratch (when (> nblocks 3) (make-page))))
+        ;; The initial inventory needs only each page's free-space capacity.
+        ;; One private miss buffer avoids an owned 8 KiB copy per page while
+        ;; preserving WAL-visible page selection and borrow cleanup.
+        (dotimes (block nblocks)
+          (with-buf-read-page (page relfilenode block :main scratch)
             (when page
               (heap-fsm-record-page-unlocked
                fsm block (heap-page-insert-capacity page)))))

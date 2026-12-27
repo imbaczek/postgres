@@ -295,6 +295,8 @@ scans proceed. Destructive changes must also drain the parent itself."
           (build-range-descriptor (pg-class-oid parent) (partition-descriptor-attnum descriptor)
                                   (partition-descriptor-type descriptor)
                                   (1+ (partition-descriptor-generation descriptor)) ranges))
+    (when (plusp (length ranges))
+      (setf (pg-class-partition-has-children-hint replacement) t))
     replacement))
 
 (defun stage-partition-ranges (transaction parent ranges)

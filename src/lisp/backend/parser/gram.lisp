@@ -975,9 +975,14 @@ source text or type resolution. A miss always uses the normal grammar."
           :event-lsn event-lsn :payload payload)))
 
 (defun parse-maintenance-targets (p)
-  (let ((first (parse-dml-target p))
-        (rest (loop while (match-punct p #\,) collect (parse-dml-target p))))
-    (list* :table first (when rest (list :other-tables rest)))))
+  "Keep each ONLY marker with its named VACUUM or ANALYZE target."
+  (flet ((target ()
+           (let ((only-p (match-kw p "only")))
+             (cons (parse-dml-target p) only-p))))
+    (let* ((first (target))
+           (rest (loop while (match-punct p #\,) collect (target))))
+      (list* :table (car first) :other-tables (mapcar #'car rest)
+             :only-flags (mapcar #'cdr (cons first rest)) nil))))
 
 (defun parse-vacuum (p)
   (let ((full-p nil) (freeze-p nil) (analyze-p nil))

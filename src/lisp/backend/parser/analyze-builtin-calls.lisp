@@ -204,7 +204,8 @@
                     inputs))
                  (inherit-expression-collation
                   (list :set-func name inputs :type result :typmod -1
-                                              :builtin-argument-types signature) inputs))))
+                                              :builtin-argument-types signature
+                                              :fields (scalar-builtin-catalog-output-fields builtin)) inputs))))
         ((eq (scalar-builtin-implicit-arguments-p builtin) :array-comparison)
          (list :func name inputs :type result :typmod -1 :builtin-argument-types signature
                                  :indeterminate-collation-p

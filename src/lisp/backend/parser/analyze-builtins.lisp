@@ -725,6 +725,8 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                ("pg_relation_is_publishable" '(:regclass) :bool 'sql-relation-is-publishable :volatility :stable :implicit-arguments-p t)
                ("pg_partition_root" '(:regclass) :regclass 'sql-partition-root :implicit-arguments-p t)
                ("pg_partition_ancestors" '(:regclass) :regclass '(:iterator make-partition-ancestors-iterator) :volatility :volatile :catalog-output-fields '(("relid" :regclass)) :implicit-arguments-p t)
+               ("pg_partition_tree" '(:regclass) '(:record . +partition-tree-result-fields+) '(:iterator make-partition-tree-iterator) :volatility :volatile :catalog-output-fields '(("relid" :regclass) ("parentrelid" :regclass) ("isleaf" :bool) ("level" :int4)) :implicit-arguments-p t)
+               ("pg_get_partkeydef" '(:oid) :text 'sql-get-partkeydef :volatility :stable :implicit-arguments-p t)
                ("pg_get_triggerdef" '(:oid) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
                ("pg_get_triggerdef" '(:oid :bool) :text 'sql-get-trigger-definition :volatility :stable :implicit-arguments-p t)
                ("pg_get_constraintdef" '(:oid) :text 'sql-get-constraint-definition :volatility :stable :implicit-arguments-p t)
@@ -1562,6 +1564,9 @@ These identities let pg_proc expose the support references of admitted routines.
      ("pg_partition_root" (:regclass) 3424 "pg_partition_root")
      ("pg_partition_ancestors" (:regclass) 3425 "pg_partition_ancestors"
       nil ("partitionid") nil nil 10.0f0)
+     ("pg_partition_tree" (:regclass) 3423 "pg_partition_tree"
+      nil ("rootrelid") nil nil 1000.0f0)
+     ("pg_get_partkeydef" (:oid) 3352 "pg_get_partkeydef")
      ("pg_get_publication_tables" (:text-array) 6119 "pg_get_publication_tables_a"
       nil ("pubnames") nil nil 1000.0f0)
      ("pg_get_publication_tables" (:text-array :oid) 6435 "pg_get_publication_tables_b"

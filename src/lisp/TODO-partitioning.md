@@ -447,8 +447,74 @@ live-fork inventory cut replay allocations without specializing to one key
 type. The three key types and three leaf counts were held out together during
 the tuning pass.
 
-### Next steps
-6. Qualify reads, writes, plan lifetimes, maintenance and catalog visibility.
+### 6. Catalog inspection, maintenance and plan lifetimes
+
+`pg_partitioned_table` reports a parent's RANGE key and operator metadata.
+`pg_class` distinguishes storage-free parents from leaves and exposes each
+leaf's captured bound through `pg_get_expr(relpartbound, oid)` or with relation
+OID zero. Partitioned indexes retain their own child-history hint. The
+`pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` and
+`pg_get_partkeydef` functions inspect the same committed links used for
+routing. A detached table no longer has a partition bound or parent link.
+
+`ANALYZE parent` gathers inherited statistics from a shared sample of its
+current leaves, then analyzes each leaf. `ANALYZE ONLY parent` updates only
+the inherited parent statistics. Each sampled tuple retains its origin, so
+an attached leaf with a different physical column order is decoded through
+its own descriptor. The sample is uniform over visible rows. C PostgreSQL
+allocates its inherited sample by leaf block counts, so the exact estimates
+can differ when row density varies among leaves. Both paths calculate scalar
+histograms and correlation; JSON columns retain only null fraction.
+`VACUUM parent` expands to the current leaves. `VACUUM ONLY parent` warns
+that the storage-free parent has no heap to vacuum. `VACUUM (ANALYZE) ONLY`
+still updates its inherited statistics. Parent ANALYZE counters appear in
+`pg_stat_all_tables` and survive restart; the background heap worker does
+not schedule a parent as a physical heap.
+
+One manual non-FULL maintenance statement batches its leaf and parent catalog
+field changes into one durable image. A queued target retains its descriptor,
+heap and TOAST storage generation, old fields, and any sampled leaf identities.
+Publication drops a stale target, including an inherited sample made before
+leaf TRUNCATE. Completed ANALYZE reports retain DML committed after their
+completion watermark while catalog publication is deferred. A failure before
+catalog WAL publication leaves the old estimates; replay after its flush
+restores the new estimates. FULL VACUUM and automatic
+maintenance keep their existing publication paths.
+
+Retained Bind and suspended portals keep the admitted child set and snapshot
+until completion. A later Bind resolves the parent descriptor and pruning
+selection again, so ATTACH or DETACH changes its leaf set. Partition parents
+do not enter the cached single-heap scan or index-plan path. This limits
+invalidation to descriptors actually used by partition scans; unrelated
+catalog changes do not replace a retained portal's child set. The paired
+Bind, portal, ATTACH and DETACH schedules are in `t/partition-lifecycle.py`.
+
+| Area | First-release behavior |
+| --- | --- |
+| Defaults | Parent defaults apply to parent-directed writes; an attached child's local defaults remain local. No DEFAULT partition. |
+| Row moves | Parent UPDATE can move a row between leaves in one transaction. A direct leaf update cannot leave its interval. |
+| ON CONFLICT | DO NOTHING and matching child indexes work; DO UPDATE cannot move a row to another leaf. Parent unique keys include the partition key. |
+| Child DDL | Blocking ATTACH and DETACH, compatible local indexes, leaf rename and DROP work. Arbitrary inherited-column changes and concurrent DETACH are unsupported. |
+| Replication | Native physical replay includes hierarchy catalog and leaf files. Logical publication, schema export, initial copy and apply reject RANGE hierarchies. |
+| Shapes | One-level RANGE with one bigint, timestamp or timestamptz key. Multi-key, multilevel, DEFAULT, LIST and HASH are unsupported. |
+
+`t/partition-catalog.py` compares inspection, metadata, counters, `ONLY`
+warnings and restart with the pinned C server. The Rove catalog tests cover
+reordered sampled columns, histogram/correlation and wide external JSON null
+checks. `t/partition-maintenance-races.py` covers membership changes, a
+post-sample TRUNCATE, a later DML commit, and heap/TOAST freeze horizons. The
+recovery fixture exercises ANALYZE and VACUUM crash cuts before the manual
+batch save and after its WAL flush, with two restarts per cut and a toasted
+payload checked after recovery.
+`t/partition-performance.py --maintenance` holds 65,536 rows fixed across
+8, 64 and 256 leaves for bigint, timestamp and timestamptz; the last case
+uses a 127-byte ASCII payload. It measures VACUUM, ANALYZE, VACUUM ANALYZE
+and ANALYZE ONLY on one CPU against C, reporting ready RSS, peak RSS,
+allocation and CPU from the ready state.
+In three fresh paired samples (108 phases), median CPU was 1.29× C and the
+worst phase was 2.72× C; median peak RSS growth from ready was 0.97× C and
+the worst was 1.46× C. All bigint, timestamp and 127-byte timestamptz
+payload holdouts stayed below the 3× CPU and RSS growth limits.
 
 ## P18 Partition maintenance
 
