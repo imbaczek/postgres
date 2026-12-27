@@ -2504,15 +2504,23 @@ item shapes and the routes to other leaves."
         0)))
 
 (defstruct btree-insert-groups
-  heads links slots)
+  heads links slots
+  (direction nil :type (member nil -1 1) :read-only t))
+
+(declaim (inline btree-extend-key-order))
+
+(defun btree-extend-key-order (order before after)
+  "Return 1 or -1 while keys stay strictly ordered. Start with NIL.
+A tie or reversal ends the ordered prefix and returns zero."
+  (let ((step (key-compare after before)))
+    (if (or (null order) (= step order)) step 0)))
 
 (defun btree-key-batch-direction (keys)
   "Return 1 or -1 only for strict key order, which also proves distinctness."
   (loop with order = nil
         for i from 1 below (length keys)
-        for step = (key-compare (svref keys i) (svref keys (1- i)))
-        do (when (or (zerop step) (and order (/= step order))) (return nil))
-           (setf order step)
+        do (setf order (btree-extend-key-order order (svref keys (1- i)) (svref keys i)))
+           (when (zerop order) (return nil))
         finally (return order)))
 
 (defun btree-absent-key-slot (page count key gap direction)
@@ -2536,9 +2544,9 @@ A physical match or an unused slot makes the proof inconclusive."
 
 (defun btree-probe-insert-groups (node keys)
   "Check a batch of unique octet keys while holding the index writer lock.
-Group by downlink at each level to borrow each page once. Keep only the
-row links and original lower bounds. Ambiguous routes, repeated keys and
-physical matches need the ordinary visibility-aware path."
+Group by downlink at each level to borrow each page once. Retain strict
+order, row links and original lower bounds. Ambiguous routes, repeated
+keys and physical matches need the ordinary visibility-aware path."
   (multiple-value-bind (level root) (btree-read-meta node)
     (let* ((size (length keys))
            (direction (btree-key-batch-direction keys))
@@ -2581,7 +2589,7 @@ physical matches need the ordinary visibility-aware path."
           (loop for key across keys
                 do (when (gethash key seen) (return-from btree-probe-insert-groups nil))
                    (setf (gethash key seen) t))))
-      (make-btree-insert-groups :heads heads :links links :slots targets))))
+      (make-btree-insert-groups :heads heads :links links :slots targets :direction direction))))
 
 (defun btree-adjusted-insert-slot (keys slots links start i)
   "Shift the original gap by earlier plain inserts on this leaf.
@@ -2594,26 +2602,26 @@ Keys in the same gap are distinct and must be compared directly."
 
 (defun btree-offer-checked-group (keys groups start pending offer)
   "Reuse the original insertion gaps for distinct, physically absent keys.
-In descending order none of the earlier inserts shifts this gap. In
-ascending order all of them do. After a turn, count the earlier inserts
-only for a short prefix, then let OFFER search the current page."
+Regrouping preserves strict batch order. Otherwise track this leaf's
+ordered prefix. Earlier inserts shift every ascending gap and no descending
+gap. After a turn, adjust only short prefixes before searching the page."
   (let ((links (btree-insert-groups-links groups))
-        (slots (btree-insert-groups-slots groups)))
-    (loop with ascending = t with descending = t
+        (slots (btree-insert-groups-slots groups))
+        (direction (btree-insert-groups-direction groups)))
+    (loop with order = direction
           for i = start then next while i
           for rank from 0
           for next = (svref links i)
           for key = (svref keys i)
           for gap = (svref slots i)
-          for slot = (cond (descending gap)
-                           (ascending (+ gap rank))
-                           ((< rank 16) (btree-adjusted-insert-slot keys slots links start i)))
+          for slot = (case order
+                       ((nil -1) gap)
+                       (1 (+ gap rank))
+                       (0 (when (< rank 16) (btree-adjusted-insert-slot keys slots links start i))))
           while (funcall offer key (svref pending i) slot)
           do (setf (svref pending i) nil)
-             (when (and next (or ascending descending))
-               (if (key< key (svref keys next))
-                   (setf descending nil)
-                   (setf ascending nil))))))
+             (when (and next (null direction) (not (eql order 0)))
+               (setf order (btree-extend-key-order order key (svref keys next)))))))
 
 (defun btree-insert-checked-groups (node groups keys tids scratch)
   "Consume GROUPS before releasing the writer lock or splitting a leaf.
@@ -2649,8 +2657,8 @@ Retry every unconsumed suffix in input order by descending from the root."
 (defun btree-insert-batch-unlocked (node route keys position stride tids scratch &optional refresh)
   "Insert one index's column of the prepared key matrix in input order.
 The writer lock protects ROUTE through every page batch and split.
-REFRESH may reroute the unwritten suffix after a scalar split. Reuse
-no checked downlinks across that split, even if the root did not change."
+REFRESH may reroute the unwritten suffix when a scalar write invalidates
+the checked downlinks, even if the root did not change."
   (loop with row = 0
         while tids
         for leaves = (btree-insert-route-checked-leaves route)

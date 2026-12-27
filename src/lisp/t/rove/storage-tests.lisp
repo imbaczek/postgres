@@ -691,7 +691,7 @@
                 (dotimes (batch 4)
                   (let* ((size 257)
                          (keys (make-array size))
-                         (step (1+ (random (1- size) state)))
+                         (step (+ 2 (random (- size 2) state)))
                          (tids (loop for i below size
                                      for rank = (case batch
                                                   (0 i)
@@ -704,6 +704,8 @@
                                      collect tid)))
                     (let ((groups (btree-probe-insert-groups grouped keys)))
                       (assert groups)
+                      (assert (eql (case batch (0 1) (1 -1))
+                                   (btree-insert-groups-direction groups)))
                       (when (plusp batch)
                         (assert (> (hash-table-count (btree-insert-groups-heads groups)) 1)))
                       (let ((key (svref keys 0)))
