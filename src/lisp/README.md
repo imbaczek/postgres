@@ -820,6 +820,10 @@ DETACH retains the table and indexes. TRUNCATE on the parent reaches
 all current leaves. DROP on the parent removes its attached leaves.
 Inspect the hierarchy with `pg_partition_tree`, `pg_partition_ancestors`,
 `pg_partition_root`, `pg_get_partkeydef` and `pg_partitioned_table`.
+Preview bounded RANGE maintenance with
+`plan_partition_maintenance(parent, origin, stride, horizon, as_of)`: its typed
+rows identify exact bounds to create, existing matches and conflicts. The
+preview does not change the hierarchy.
 `ANALYZE` on a parent gathers inherited statistics; `VACUUM` visits its
 leaves. `ONLY` limits leaf maintenance. The [first-release matrix and
 maintenance rules](TODO-partitioning.md#6-catalog-inspection-maintenance-and-plan-lifetimes)

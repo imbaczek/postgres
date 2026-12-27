@@ -518,5 +518,54 @@ payload holdouts stayed below the 3× CPU and RSS growth limits.
 
 ## P18 Partition maintenance
 
-Implement UTC calendar and integer boundary planning, then durable policies,
-manual batches, explicit retention, managed scheduling and restart reconciliation.
+### 1. Pure planner and SQL preview
+
+The first slice provides `plan_partition_maintenance(parent, origin, stride,
+horizon, as_of)` for bigint, timestamp and timestamptz RANGE keys. Its typed
+rows include exact half-open bounds, a stable proposed name, an action
+(`create`, `present`, `overlap` or `name_conflict`) and the related relation OID.
+The current cell and up to 128 future cells are returned. The caller supplies
+`as_of`, so repeated previews are deterministic and clock changes are explicit.
+
+Integer cells use floor division, including negative values. UTC month cells
+are calculated from the original anchor for each index, preserving month-end
+clamping without repeated-addition drift. Fixed UTC intervals use elapsed
+microseconds. The initial contract excludes mixed month/fixed intervals and
+named time zones. It rejects boundaries outside the key domain or its declared
+timestamp precision. A captured immutable descriptor and keyed namespace
+occupancy determine actions; exact bounds count as present regardless of the
+leaf name. Preview never performs DDL. Execution must capture a fresh
+descriptor and replan after relation admission.
+
+The paired SQL fixture checks the resulting timestamp and timestamptz bounds
+against the pinned C server across leap years, month lengths, negative offsets,
+days and 36-hour strides. A DST-crossing test verifies that UTC day cells are
+independent of the session time zone. The three overloads have reserved native
+procedure OIDs 15999–16001 and appear in `pg_proc`; the full C-referenced
+native routine inventory checks the additional Lisp-only entries. Rove and
+cl-spec check overlap/name precedence, precision rejection and 512 generated
+signed integer grids. All fixtures run on a private ramdisk.
+
+The P18.1 preview holdout measured 32 calls returning 129 rows for each of
+bigint, timestamp and timestamptz on 8, 64 and 256 leaves. The nine cases
+used a pinned CPU: median server CPU was 690 µs per call, worst 923 µs;
+median allocation was 282 KiB per call and worst ready-state peak RSS growth
+was 0.24 MiB across 32 calls. Lisp ready RSS ranged from 153.3 to 279.9 MiB
+as the same image accumulated the nine hierarchies; absolute peak RSS ranged
+from 153.6 to 280.0 MiB. PostgreSQL core has no equivalent policy preview,
+so these are absolute measurements. The paired P17 maintenance holdout on the
+same code revision and ramdisk measured 36 phases at 65,536 rows across all
+nine type/count combinations: median CPU 1.30× C, worst 2.69×; median
+ready-state peak RSS growth 0.96× C, worst 1.44×. C ready RSS was
+13.9–14.3 MiB and absolute peak was 24.8–55.2 MiB; Lisp ready RSS was
+153.0–153.3 MiB and absolute peak was 162.0–212.2 MiB. Maximum growth
+was 41.3 MiB for C and 58.9 MiB for Lisp. No phase exceeded 3×.
+
+### Remaining work
+
+Add durable policies and a bounded manual runner in the caller's transaction;
+then bound-based retention with explicit detach/drop, scheduler integration,
+status and restart reconciliation. Manual and automatic execution must share
+a per-parent lease and revalidate the descriptor and policy revision before
+each action. Retention may select a leaf only when its complete upper bound is
+at or before the cutoff, while protecting active and precreated ranges.

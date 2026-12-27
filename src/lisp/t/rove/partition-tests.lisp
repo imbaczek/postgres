@@ -332,3 +332,87 @@
             (gethash "orphan" (database-indexes db))
             (make-pg-index :oid 22 :name "orphan" :table-oid 10 :partitioned-p t :valid-p t :columns '(1)))
       (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog db)))))
+
+(cl-spec:defproperty partition-maintenance-integer-grid-covers-clock
+    ((origin (range integer -50000 50000))
+     (stride (range integer 1 257))
+     (clock (range integer -50000 50000))
+     (horizon (range integer 0 16)))
+  (:about partition-maintenance-targets)
+  (:trials (:normal 512))
+  (let* ((descriptor (build-range-descriptor 42 1 :int8 1 nil))
+         (targets (partition-maintenance-targets descriptor origin stride horizon clock)))
+    (and (= (length targets) (1+ horizon))
+         (loop for target in targets
+               for position from 0
+               for lower = (aref target 0)
+               for upper = (aref target 1)
+               always (and (< lower upper)
+                           (zerop (mod (- lower origin) stride))
+                           (= (- upper lower) stride)
+                           (or (plusp position) (<= lower clock (1- upper)))
+                           (or (zerop position)
+                               (= lower (aref (nth (1- position) targets) 1))))))))
+
+(rove:deftest partition-maintenance-month-grid-anchors-at-origin
+    (let* ((descriptor (build-range-descriptor 42 1 :timestamp 1 nil))
+           (origin (sql-timestamp-input "2024-01-31 00:00:00" -1 nil))
+           (clock (sql-timestamp-input "2024-02-29 12:00:00" -1 nil))
+           (month (make-sql-interval 1 0 0))
+           (targets (partition-maintenance-targets descriptor origin month 2 clock))
+           (before (partition-maintenance-targets descriptor origin month 1
+                                                  (sql-timestamp-input "2023-12-30" -1 nil))))
+      (rove:ok (equal '("2024-02-29 00:00:00" "2024-03-31 00:00:00"
+                        "2024-04-30 00:00:00")
+                      (mapcar (lambda (target) (sql-timestamp-output (aref target 0) nil))
+                              targets)))
+      (rove:ok (equal '("2023-11-30 00:00:00" "2023-12-31 00:00:00")
+                      (mapcar (lambda (target) (sql-timestamp-output (aref target 0) nil))
+                              before)))
+      (rove:ok (equalp targets
+                       (partition-maintenance-targets descriptor origin month 2 clock)))))
+
+(rove:deftest partition-maintenance-diff-uses-bounds-before-names
+    (let* ((exact (make-partition-bound :parent-oid 42 :attnum 1 :oid 43
+                                        :name "renamed" :lower 0 :upper 10))
+           (partial (make-partition-bound :parent-oid 42 :attnum 1 :oid 44
+                                          :name "partial" :lower 10 :upper 15))
+           (descriptor (build-range-descriptor 42 1 :int8 7 (list partial exact)))
+           (targets (partition-maintenance-targets descriptor 0 10 2 0))
+           (occupants (make-hash-table :test #'equal)))
+      (setf (gethash (aref (first targets) 2) occupants) 46
+            (gethash (aref (second targets) 2) occupants) 47
+            (gethash (aref (third targets) 2) occupants) 45)
+      (let ((rows (partition-maintenance-diff descriptor targets occupants)))
+        (rove:ok (equal '("present" "overlap" "name_conflict")
+                        (mapcar (lambda (row) (aref row 3)) rows)))
+        (rove:ok (equal '("renamed" "p42_p10" "p42_p20")
+                        (mapcar (lambda (row) (aref row 2)) rows)))
+        (rove:ok (equal '(43 44 45)
+                        (mapcar (lambda (row) (aref row 4)) rows)))
+        (rove:ok (= 7 (partition-descriptor-generation descriptor))))))
+
+(rove:deftest partition-maintenance-rejects-unrepresentable-grids
+    (let* ((descriptor (build-range-descriptor 42 1 :timestamp 1 nil))
+           (origin (sql-timestamp-input "2024-01-01 00:00:00.5" -1 nil)))
+      (rove:ok (signals-sqlstate-p
+                "22008"
+                (partition-maintenance-targets descriptor origin (make-sql-interval 0 0 1000000)
+                                               0 origin 0)))
+      (rove:ok (signals-sqlstate-p
+                "22023"
+                (partition-maintenance-targets descriptor origin (make-sql-interval 1 1 0)
+                                               0 origin)))
+      (rove:ok (signals-sqlstate-p
+                "22023"
+                (partition-maintenance-targets
+                 descriptor origin
+                 (make-sql-interval 1 1 (- +sql-microseconds-per-day+)) 0 origin)))
+      (rove:ok (signals-sqlstate-p
+                "22023"
+                (partition-maintenance-targets descriptor origin (make-sql-interval 0 0 0)
+                                               0 origin)))
+      (rove:ok (signals-sqlstate-p
+                "22023"
+                (partition-maintenance-targets descriptor origin (make-sql-interval 1 0 0)
+                                               129 origin)))))

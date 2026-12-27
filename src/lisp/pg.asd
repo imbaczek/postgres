@@ -150,6 +150,7 @@
       :serial t
       :components ((:file "partbounds")
                    (:file "partdesc")
+                   (:file "partmaint")
                    (:file "partprune")))
      (:file "utils/adt/array-storage")
      (:module "replication"

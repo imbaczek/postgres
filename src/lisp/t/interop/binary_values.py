@@ -7128,14 +7128,40 @@ def verify_native_routine_catalog_inventory(peers):
         "15997": ("plpgsql_inline_handler", "2281"),
         "15998": ("plpgsql_validator", "26"),
     }
+    native_partition_plans = {
+        "15999": ("2205 20 20 23 20", "20,20,19,25,2205"),
+        "16000": ("2205 1114 1186 23 1114", "1114,1114,19,25,2205"),
+        "16001": ("2205 1184 1186 23 1184", "1184,1184,19,25,2205"),
+    }
     proargtypes = fields.index("proargtypes")
     probin = fields.index("probin")
     reference_by_signature = {(values[0], values[proargtypes]): values for values in reference.values()}
     for peer in peers[1:]:
         rows = peer.query(query)
         assert rows, "pg_catalog.pg_proc did not expose any routines"
+        seen_native_plans = set()
         for oid, *values in rows:
             expected = reference.get(oid)
+            if oid in native_partition_plans:
+                seen_native_plans.add(oid)
+                # This planner is native to pg-lisp; C has no matching policy API.
+                assert values[0] == "plan_partition_maintenance", (oid, values)
+                inputs, outputs = native_partition_plans[oid]
+                assert values[proargtypes] == inputs, (oid, values)
+                assert values[fields.index("proallargtypes")] == (
+                    "{" + inputs.replace(" ", ",") + "," + outputs + "}"
+                ), (oid, values)
+                assert values[fields.index("proargmodes")] == "{i,i,i,i,i,o,o,o,o,o}", (oid, values)
+                assert values[fields.index("proargnames")] == (
+                    "{parent,origin,stride,horizon,as_of,lower_bound,upper_bound,"
+                    "partition_name,action,related_relation}"
+                ), (oid, values)
+                for field, wanted in (
+                    ("prolang", "12"), ("prorettype", "2249"),
+                    ("proretset", "t"), ("provolatile", "v"), ("proisstrict", "t"),
+                ):
+                    assert values[fields.index(field)] == wanted, (oid, field, values)
+                continue
             if oid in plpgsql_signatures:
                 # The Lisp runtime supplies these callbacks without a loadable module.
                 signature = plpgsql_signatures[oid]
@@ -7146,6 +7172,7 @@ def verify_native_routine_catalog_inventory(peers):
             assert expected is not None, (oid, values[0])
             for column, actual, wanted in zip(fields, values, expected, strict=True):
                 assert actual == wanted, (oid, values[0], column, actual, wanted)
+        assert seen_native_plans == native_partition_plans.keys(), seen_native_plans
 
 
 def verify_routine_parallel_metadata(peers):
