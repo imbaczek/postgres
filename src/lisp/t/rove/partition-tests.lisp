@@ -237,6 +237,14 @@
       (rove:ok (equal '(10) (second (statement-select-body-shape prepared))))
       (rove:ok (= 1 (partition-subplans-removed (list :append nil nil parent nil))))))
 
+(rove:deftest range-maintenance-keeps-only-with-each-target
+    (dolist (sql '("ANALYZE ONLY sales, events, ONLY history"
+                   "VACUUM (ANALYZE) ONLY sales, events, ONLY history"))
+      (let ((stmt (first (parse-statements sql))))
+        (rove:ok (equal (cons (getf stmt :table) (getf stmt :other-tables))
+                        '("sales" "events" "history")))
+        (rove:ok (equal (getf stmt :only-flags) '(t nil t))))))
+
 (rove:deftest range-admission-retries-before-grant
     (let ((*catalog-durable-generation* 7) (attempts 0) (grants 0))
       (rove:ok (= 8 (with-partition-plan-retry (recheck generation)

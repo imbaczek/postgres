@@ -104,8 +104,8 @@
 
 (defun test-analyze-parser-and-costed-join-order ()
   (check (equal (first (parse-statements "ANALYZE events"))
-                '(:type :analyze :table "events"))
-         "ANALYZE parses as a table statistics command")
+                '(:type :analyze :table "events" :other-tables nil :only-flags (nil)))
+         "ANALYZE includes descendants of its named target by default")
   (check (and (catalog-change-p (first (parse-statements "ANALYZE events")))
               (not (ddl-p (first (parse-statements "ANALYZE events")))))
          "ANALYZE is non-transactional catalog work, not schema DDL")
