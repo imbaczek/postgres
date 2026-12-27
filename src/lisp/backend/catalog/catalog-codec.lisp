@@ -251,14 +251,14 @@ Typed leaves use the same encoding as catalog persistence."
 (define-catalog-codec (column nil column-matches-sexp-p) make-pg-column
   (:name pg-column-name :name)
   (:type pg-column-type :type)
-  (:typmod pg-column-typmod :typmod)
+  (:typmod pg-column-typmod :typmod :default -1 :omit-default t)
   (:attnum pg-column-attnum :attnum)
-  (:notnull pg-column-notnull :notnull)
+  (:notnull pg-column-notnull :notnull :omit-default t)
   (:not-null-constraint pg-column-not-null-constraint :not-null-constraint :omit-default t)
-  (:default-sequence pg-column-default-sequence-name :default-sequence-name)
-  (:default-expression pg-column-default-expression :default-expression :optional-codec catalog-expression)
-  (:default-sql pg-column-default-sql :default-sql)
-  (:storage pg-column-storage :storage)
+  (:default-sequence pg-column-default-sequence-name :default-sequence-name :omit-default t)
+  (:default-expression pg-column-default-expression :default-expression :omit-default t :optional-codec catalog-expression)
+  (:default-sql pg-column-default-sql :default-sql :omit-default t)
+  (:storage pg-column-storage :storage :omit-default t)
   (:collation-oid pg-column-collation-oid :collation-oid :omit-default t)
   (:missing-value pg-column-missing-value :missing-value :default +null+ :omit-default t
                                                          :optional-codec catalog-expression)
@@ -427,14 +427,14 @@ Typed leaves use the same encoding as catalog persistence."
                  :decode (lambda (xid)
                            (or xid (xid-epoch-start *next-xid*))))
   (:columns pg-class-columns :columns :snapshot-copy #'catalog-mutation-copy-columns :vector-of column)
-  (:indexes pg-class-indexes :indexes :snapshot-copy #'copy-list)
-  (:toast pg-class-toast :toast :snapshot-copy #'catalog-mutation-copy-toast :optional-codec toast)
+  (:indexes pg-class-indexes :indexes :omit-default t :snapshot-copy #'copy-list)
+  (:toast pg-class-toast :toast :omit-default t :snapshot-copy #'catalog-mutation-copy-toast :optional-codec toast)
   (:foreign-keys pg-class-foreign-keys :foreign-keys :omit-default t
                                                      :snapshot-copy #'copy-list
                                                      :encode (lambda (keys) (mapcar #'foreign-key-to-sexp keys))
                                                      :decode (lambda (keys) (mapcar #'foreign-key-from-sexp keys)))
-  (:checks pg-class-checks :checks :snapshot-copy #'copy-tree :optional-codec catalog-expression)
-  (:statistics pg-class-statistics :statistics :optional-codec table-statistics))
+  (:checks pg-class-checks :checks :omit-default t :snapshot-copy #'copy-tree :optional-codec catalog-expression)
+  (:statistics pg-class-statistics :statistics :omit-default t :optional-codec table-statistics))
 
 (define-catalog-codec (index copy-pg-index index-matches-sexp-p) make-pg-index
   (:oid pg-index-oid :oid)
@@ -455,12 +455,12 @@ Typed leaves use the same encoding as catalog persistence."
                                             :snapshot-copy #'copy-tree)
   (:referenced-columns pg-index-referenced-columns :referenced-columns :omit-default t
                                                                        :snapshot-copy #'copy-list)
-  (:unique pg-index-unique-p :unique-p)
-  (:primary pg-index-primary-p :primary-p)
-  (:constraint pg-index-constraint-p :constraint-p)
+  (:unique pg-index-unique-p :unique-p :omit-default t)
+  (:primary pg-index-primary-p :primary-p :omit-default t)
+  (:constraint pg-index-constraint-p :constraint-p :omit-default t)
   (:constraint-oid pg-index-constraint-oid :constraint-oid :omit-default t)
-  (:nulls-not-distinct pg-index-nulls-not-distinct-p :nulls-not-distinct-p)
-  (:valid pg-index-valid-p :valid-p)
+  (:nulls-not-distinct pg-index-nulls-not-distinct-p :nulls-not-distinct-p :omit-default t)
+  (:valid pg-index-valid-p :valid-p :default t :omit-default t)
   ;; Only nondefault index build states need explicit flags in the image.
   (:ready pg-index-ready-p :ready-p :default t :omit-default t)
   (:live pg-index-live-p :live-p :default t :omit-default t)

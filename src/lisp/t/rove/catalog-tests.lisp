@@ -3063,6 +3063,52 @@
     (unit-check-property 'catalog-images-preserve-live-edits
                          :seed 7620 :profile :normal :expected-trials 128))
 
+(cl-spec:defproperty catalog-default-fields-round-trip
+    ((mask (range integer 0 32767)))
+  (:about class-from-sexp)
+  (:trials (:normal 256))
+  (flet ((on (bit) (logbitp bit mask)))
+    (let* ((column (make-pg-column
+                    :name "k" :type :varchar :attnum 1 :typmod (if (on 0) 131 -1)
+                    :notnull (on 1) :default-sequence-name (and (on 2) "seq")
+                    :default-expression (and (on 3) (list :const mask))
+                    :default-sql (and (on 4) "'default'") :storage (and (on 5) :plain)))
+           (table (make-pg-class
+                   :oid 10 :name "leaf" :relfilenode 10 :relfrozenxid 3 :columns (vector column)
+                   :indexes (and (on 6) (list 21))
+                   :toast (and (on 7) (make-pg-toast :oid 11 :relfrozenxid 3))
+                   :checks (and (on 8) (list (list :const mask)))
+                   :statistics (and (on 9) (make-pg-table-statistics :row-count mask :columns #()))))
+           (index (make-pg-index
+                   :name "idx" :oid 21 :table-oid 10 :columns (list 1)
+                   :unique-p (on 10) :primary-p (on 11) :constraint-p (on 12)
+                   :nulls-not-distinct-p (on 13) :valid-p (not (on 14))))
+           (saved (class-to-sexp table))
+           (saved-index (index-to-sexp index)))
+      (and (class-matches-sexp-p table saved)
+           (index-matches-sexp-p index saved-index)
+           (equalp table (class-from-sexp saved))
+           (equalp index (index-from-sexp saved-index))
+           ;; Dropping an optional key and adding one both invalidate a cached image.
+           (progn (setf (pg-column-typmod column) (if (on 0) -1 131)
+                        (pg-index-valid-p index) (on 14))
+                  (not (class-matches-sexp-p table saved)))
+           (not (index-matches-sexp-p index saved-index))))))
+
+(rove:deftest catalog-default-field-encoding
+    (unit-check-property 'catalog-default-fields-round-trip
+                         :seed 7623 :profile :normal :expected-trials 256)
+  (let* ((column (make-pg-column :attnum 1 :name "k" :type :int8 :typmod -1))
+         (table (make-pg-class :oid 10 :name "leaf" :relfilenode 10 :columns (vector column)))
+         (index (make-pg-index :name "idx" :oid 21 :table-oid 10 :columns (list 1) :valid-p t)))
+    (flet ((absent (image keys)
+             (every (lambda (key) (eq :absent (getf image key :absent))) keys)))
+      (rove:ok (absent (column-to-sexp column)
+                       '(:typmod :notnull :default-sequence :default-expression :default-sql :storage)))
+      (rove:ok (absent (class-to-sexp table) '(:indexes :toast :checks :statistics)))
+      (rove:ok (absent (index-to-sexp index)
+                       '(:unique :primary :constraint :nulls-not-distinct :valid))))))
+
 (rove:deftest catalog-image-requires-exact-buffer
     (let ((bytes (string->bytes "abc")))
       (flet ((join (length)
@@ -3433,9 +3479,8 @@
          (copy (index-from-sexp sexp)))
     (rove:ok (equal sexp
                     '(:oid 42 :name "nnd" :relfilenode 42 :table-oid 41
-                      :columns (1) :unique t :primary nil :constraint t
-                      :nulls-not-distinct t :valid t))
-             "index catalog encoding is the compatible flat plist")
+                      :columns (1) :unique t :constraint t :nulls-not-distinct t))
+             "index catalog encoding omits default flags")
     (rove:ok (pg-index-nulls-not-distinct-p copy)
              "NULLS NOT DISTINCT survives catalog serialization")
     (rove:ok (pg-index-constraint-p copy)
@@ -3453,12 +3498,9 @@
     (rove:ok (equal sexp
                     `(:oid 50 :name "codec" :relfilenode 51
                       :relfrozenxid ,+first-normal-xid+
-                      :columns ((:name "value" :type :int4 :typmod -1
-                                 :attnum 1 :notnull t :default-sequence nil
-                                 :default-expression nil :default-sql nil :storage nil))
-                      :indexes (52) :toast nil :checks nil
-                      :statistics nil))
-             "class and column codecs use compatible flat plists")
+                      :columns ((:name "value" :type :int4 :attnum 1 :notnull t))
+                      :indexes (52)))
+             "class and column codecs omit default fields")
     (rove:ok (vectorp (pg-class-columns copy))
              "class codec restores columns as a vector")
     (rove:ok (string= (pg-column-name (aref (pg-class-columns copy) 0)) "value")
