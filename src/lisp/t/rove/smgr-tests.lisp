@@ -2,6 +2,33 @@
 
 (in-package #:pg)
 
+(cl-spec:defproperty displaced-octets-preserve-file-slices
+    ((start (range integer 1 32)) (n (range integer 1 32768)))
+  (:about port-transfer-file-bytes)
+  (:trials (:normal 64))
+  (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+    (let* ((fd (sb-sys:fd-stream-fd stream))
+           (source (make-array (+ start n 17) :element-type '(unsigned-byte 8) :initial-element 7))
+           (span (make-array (+ n 17) :element-type '(unsigned-byte 8)
+                                      :displaced-to source :displaced-index-offset start))
+           (part (make-array (+ n 8) :element-type '(unsigned-byte 8) :fill-pointer n
+                                     :displaced-to span :displaced-index-offset 3))
+           (target (make-array (+ n 4) :element-type '(unsigned-byte 8) :initial-element 19))
+           (sink (make-array (+ n 2) :element-type '(unsigned-byte 8)
+                                     :displaced-to target :displaced-index-offset 2)))
+      (fill part 23)
+      (and (= n (port-transfer-file-bytes fd part n 5 t))
+           (zerop (file-position stream))
+           (= n (port-transfer-file-bytes fd sink (+ n 2) 5 nil))
+           (zerop (file-position stream))
+           (null (mismatch part target :start2 2 :end2 (+ n 2)))
+           (every (lambda (index) (= 19 (aref target index)))
+                  (list 0 1 (+ n 2) (+ n 3)))))))
+
+(rove:deftest displaced-octet-file-io
+    (unit-check-property 'displaced-octets-preserve-file-slices
+                         :seed 7622 :profile :normal :expected-trials 64))
+
 (cl-spec:defproperty smgr-fork-reopen-preserves-images
     ((seed (range integer 1 2147483647)))
   (:about smgr-reset-fork)
