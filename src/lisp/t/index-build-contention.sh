@@ -130,15 +130,15 @@ install_output=$(control <<EOF
                          (format nil "$TMP/~a.release" *index-build-test-label*))
                   do (sleep 0.01)))
         (apply *index-build-test-original-entries* args))))
-  (setf (symbol-function 'register-relation-accesses)
-        (lambda (writes reads xid)
+(setf (symbol-function 'register-relation-accesses)
+      (lambda (writes reads xid &optional before-grant)
         (when (and *index-build-test-writer-heap*
                      (member *index-build-test-writer-heap* writes :test #'=))
           (setf *index-build-test-writer-xid* xid)
           (with-open-file (out "$TMP/same-writer-attempting"
                                :direction :output :if-exists :supersede)
             (write-string "attempting" out)))
-          (funcall *index-build-test-original-writer* writes reads xid)))
+        (funcall *index-build-test-original-writer* writes reads xid before-grant)))
 (setf (symbol-function 'condition-wait-with-timeout)
         (lambda (waitqueue mutex &optional deadline)
         (when (and *backend* *index-build-test-writer-xid*
