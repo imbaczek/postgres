@@ -1200,7 +1200,7 @@ At the round boundary let ordinary sources take one dispatch pass."
   "Recheck the rotating queue promptly after a committed action.
 Keep a short nap between turns to bound wakeups during a sustained backlog."
   (when *maintenance-poll-delay*
-    (setf *maintenance-poll-delay* 0.05)))
+    (setf *maintenance-poll-delay* 0.005)))
 
 (defun maintenance-scheduler-main (scheduler)
   (let ((retry-after (make-hash-table :test #'equal))
