@@ -56,9 +56,15 @@
                        +postgres-epoch-julian-day+))
                  (+ (* year 12) month))))
         (let ((guess (floor (- (month-number as-of) (month-number origin)) stride)))
-          ;; The next grid boundary is in a later calendar month. Only a
-          ;; clamped boundary in the current month can require correction.
-          (if (< as-of (partition-maintenance-boundary type origin kind stride guess))
+          ;; A month boundary outside the finite domain is still ordered
+          ;; relative to every finite AS-OF value.
+          (if (handler-case
+                  (< as-of (partition-maintenance-boundary
+                            type origin kind stride guess))
+                (pg-error (condition)
+                  (if (string= (pg-error-sqlstate condition) "22008")
+                      (plusp guess)
+                      (error condition))))
               (1- guess)
               guess)))))
 
@@ -66,16 +72,19 @@
   "Name a missing interval from immutable identities, independent of parent rename."
   (format nil "p~d_~a~d" parent-oid (if (minusp lower) "n" "p") (abs lower)))
 
+(defun partition-maintenance-finite-datum-p (type datum)
+  "Recognize a RANGE key value, excluding SQL timestamp infinities."
+  (and (typep datum '(signed-byte 64))
+       (or (eq type :int8)
+           (<= -211813488000000000 datum 9223371331199999999))))
+
 (defun partition-maintenance-targets (descriptor origin stride horizon as-of &optional (typmod -1))
   "Return the current half-open grid cell and HORIZON following cells.
   The source descriptor is immutable; no catalog access or wall clock is used."
   (let ((type (partition-descriptor-type descriptor)))
     (unless (and (typep horizon '(integer 0 128))
-                 (typep origin '(signed-byte 64))
-                 (typep as-of '(signed-byte 64))
-                 (or (eq type :int8)
-                     (and (<= -211813488000000000 origin 9223371331199999999)
-                          (<= -211813488000000000 as-of 9223371331199999999))))
+                 (partition-maintenance-finite-datum-p type origin)
+                 (partition-maintenance-finite-datum-p type as-of))
       (ereport "22023" "invalid partition maintenance origin, clock or horizon"))
     (multiple-value-bind (kind amount) (partition-maintenance-stride type stride)
       (let* ((first (partition-maintenance-index type origin kind amount as-of))
@@ -186,7 +195,8 @@
          (descriptor (and parent (pg-class-partitioning parent))))
     (unless descriptor
       (ereport "42P17" "relation is not a RANGE partitioned table"))
-    (unless (eq (partition-descriptor-type descriptor) expected-type)
+    (when (and expected-type
+               (not (eq (partition-descriptor-type descriptor) expected-type)))
       (ereport "42804" "partition maintenance arguments do not match the key type"))
     parent))
 
@@ -197,6 +207,19 @@
       (if (eq (partition-maintenance-policy-stride-kind policy) :months)
           (make-sql-interval (partition-maintenance-policy-stride policy) 0 0)
           (make-sql-interval 0 0 (partition-maintenance-policy-stride policy)))))
+
+(defun stage-partition-maintenance-policy (transaction parent policy)
+  "Publish one immutable policy revision in the caller's catalog transaction.
+  The caller holds the parent relation gate and catalog write lock, so the class
+  definition revision and policy revision enter one replacement descriptor."
+  (admit-staged-catalog-change transaction)
+  (admit-partition-ddl transaction)
+  (let ((replacement (copy-pg-class parent)))
+    (setf (pg-class-definition-revision replacement)
+          (1+ (pg-class-definition-revision parent))
+          (pg-class-partition-maintenance-policy replacement) policy)
+    (catalog-transaction-stage transaction :table (pg-class-name parent) replacement))
+  (partition-maintenance-policy-revision policy))
 
 (defun configure-partition-maintenance (parent-oid origin stride horizon expected-type)
   "Stage one policy revision on the parent. Caller owns commit and rollback."
@@ -224,21 +247,15 @@
                          (aref (pg-class-columns parent)
                                (1- (partition-descriptor-attnum descriptor))))))
             (partition-maintenance-targets descriptor origin stride horizon origin typmod))
-          (admit-staged-catalog-change transaction)
-          (admit-partition-ddl transaction)
-          (let ((replacement (copy-pg-class parent)))
-            (setf (pg-class-definition-revision replacement)
-                  (1+ (pg-class-definition-revision parent))
-                  (pg-class-partition-maintenance-policy replacement)
-                  (make-partition-maintenance-policy
-                   :parent-oid parent-oid :key-type expected-type :origin origin
-                   :stride-kind kind :stride amount :horizon horizon
-                   :retention-count (and old (partition-maintenance-policy-retention-count old))
-                   :retention-action (and old (partition-maintenance-policy-retention-action old))
-                   :enabled-p (if old (partition-maintenance-policy-enabled-p old) t)
-                   :revision revision))
-            (catalog-transaction-stage transaction :table (pg-class-name parent) replacement))
-          revision)))))
+          (stage-partition-maintenance-policy
+           transaction parent
+           (make-partition-maintenance-policy
+            :parent-oid parent-oid :key-type expected-type :origin origin
+            :stride-kind kind :stride amount :horizon horizon
+            :retention-count (and old (partition-maintenance-policy-retention-count old))
+            :retention-action (and old (partition-maintenance-policy-retention-action old))
+            :enabled-p (if old (partition-maintenance-policy-enabled-p old) t)
+            :revision revision)))))))
 
 (defun configure-partition-maintenance-int8 (parent-oid origin stride horizon)
   (configure-partition-maintenance parent-oid origin stride horizon :int8))
@@ -316,3 +333,190 @@ name and bound; any failure leaves rollback ownership with the caller."
 
 (defun run-partition-maintenance-timestamptz (parent-oid as-of max-actions)
   (run-partition-maintenance parent-oid as-of max-actions :timestamptz))
+
+(defparameter +partition-retention-result-fields+
+  '(("child_oid" :oid) ("bound" :text) ("action" :text)))
+
+(defun configure-partition-retention (parent-oid keep-previous action)
+  "Stage a retention revision; NONE clears retention without changing the grid."
+  (when (some (lambda (value) (eq value +null+))
+              (list parent-oid keep-previous action))
+    (return-from configure-partition-retention +null+))
+  (when (backend-transaction-read-only-p)
+    (ereport "25006" "cannot configure partition retention in a read-only transaction"))
+  (unless (and (typep keep-previous '(integer 0 2147483647))
+               (stringp action)
+               (member (string-downcase action) '("detach" "drop" "none") :test #'string=))
+    (ereport "22023" "retention requires nonnegative keep_previous and detach, drop or none"))
+  (let* ((transaction (begin-catalog-ddl))
+         (parent (with-catalog-read-lock
+                   (partition-maintenance-parent parent-oid nil)))
+         (mode (string-downcase action)))
+    (acquire-transaction-relation-locks (partition-ddl-nodes parent))
+    (with-write-catalog-locks
+      (setf parent (partition-maintenance-parent parent-oid nil))
+      (let ((old (pg-class-partition-maintenance-policy parent)))
+        (unless old
+          (ereport "55000" "partition maintenance policy is not configured"))
+        (stage-partition-maintenance-policy
+         transaction parent
+         (make-partition-maintenance-policy
+          :parent-oid parent-oid
+          :key-type (partition-maintenance-policy-key-type old)
+          :origin (partition-maintenance-policy-origin old)
+          :stride-kind (partition-maintenance-policy-stride-kind old)
+          :stride (partition-maintenance-policy-stride old)
+          :horizon (partition-maintenance-policy-horizon old)
+          :retention-count (unless (string= mode "none") keep-previous)
+          :retention-action (cond ((string= mode "detach") :detach)
+                                  ((string= mode "drop") :drop))
+          :enabled-p (partition-maintenance-policy-enabled-p old)
+          :revision (1+ (partition-maintenance-policy-revision old))))))))
+
+(defun partition-retention-cutoff (type origin kind stride index)
+  "Return NIL when a historical cutoff precedes the key type's domain."
+  (if (eq kind :fixed)
+      (let ((value (+ origin (* index stride))))
+        (when (<= (if (eq type :int8) +int8-min+ -211813488000000000)
+                  value
+                  (if (eq type :int8) +int8-max+ 9223371331199999999))
+          value))
+      (flet ((month-number (timestamp)
+               (multiple-value-bind (year month)
+                   (sql-julian-to-date
+                    (+ (sql-timestamp-to-date timestamp)
+                       +postgres-epoch-julian-day+))
+                 (+ (* year 12) month))))
+        ;; A calendar month before the finite domain cannot own a child
+        ;; upper bound, so no timestamp arithmetic is needed for it.
+        (when (>= (+ (month-number origin) (* index stride))
+                  (month-number -211813488000000000))
+          (handler-case
+              (partition-maintenance-boundary type origin kind stride index)
+            (pg-error (condition)
+              (if (string= (pg-error-sqlstate condition) "22008")
+                  nil
+                  (error condition))))))))
+
+(defun partition-retention-targets (descriptor policy as-of max-actions)
+  "Select complete historical bounds by anchored grid cutoff, oldest first."
+  (let* ((type (partition-descriptor-type descriptor))
+         (origin (partition-maintenance-policy-origin policy))
+         (kind (partition-maintenance-policy-stride-kind policy))
+         (stride (partition-maintenance-policy-stride policy)))
+    (unless (partition-maintenance-finite-datum-p type as-of)
+      (ereport "22023" "partition retention clock must be finite"))
+    (let* ((index (partition-maintenance-index type origin kind stride as-of))
+           (cutoff (partition-retention-cutoff
+                    type origin kind stride
+                    (- index (partition-maintenance-policy-retention-count policy)))))
+      (when cutoff
+        (loop for bound across (partition-descriptor-ranges descriptor)
+              for upper = (partition-bound-upper bound)
+              while (and (integerp upper) (<= upper cutoff))
+              repeat max-actions
+              collect bound)))))
+
+(defun partition-retention-snapshot (parent-oid as-of max-actions expected-type)
+  "Capture a bounded policy plan and its child identities under one catalog lock."
+  (let* ((parent (partition-maintenance-parent parent-oid expected-type))
+         (policy (pg-class-partition-maintenance-policy parent))
+         (descriptor (pg-class-partitioning parent)))
+    (unless (partition-maintenance-finite-datum-p expected-type as-of)
+      (ereport "22023" "partition retention clock must be finite"))
+    (unless (and policy
+                 (= (partition-maintenance-policy-parent-oid policy) parent-oid))
+      (ereport "55000" "partition maintenance policy is not configured"))
+    (let ((bounds (when (and (partition-maintenance-policy-enabled-p policy)
+                             (partition-maintenance-policy-retention-count policy))
+                    (partition-retention-targets descriptor policy as-of max-actions))))
+      (values bounds
+              (partition-maintenance-policy-revision policy)
+              (partition-descriptor-generation descriptor)
+              (partition-maintenance-policy-retention-action policy)
+              (mapcar #'partition-member-table bounds)))))
+
+(defun admit-partition-retention-batch (parent-oid as-of max-actions expected-type)
+  "Retry stale child identities while granting parent and leaf locks together.
+  A concurrent batch can remove a captured child before admission; withdrawing
+  this attempt's gates lets the next capture choose the remaining bounds."
+  (let ((checkpoint (capture-savepoint-relation-access *backend*)))
+    (loop repeat 16
+          do (block retry
+               (multiple-value-bind (bounds revision generation action children)
+                   (with-catalog-read-lock
+                     (partition-retention-snapshot
+                      parent-oid as-of max-actions expected-type))
+                 (handler-case
+                     (if children
+                         (let ((tables (lock-table-families children :include-parents t)))
+                           (setf children
+                                 (mapcar (lambda (child)
+                                           (or (find (pg-class-oid child) tables
+                                                     :key #'pg-class-oid)
+                                               (ereport "40001" "partition child changed during admission")))
+                                         children)))
+                         (acquire-transaction-relation-locks
+                          (with-catalog-read-lock
+                            (partition-ddl-nodes
+                             (partition-maintenance-parent parent-oid expected-type)))))
+                   (pg-error (condition)
+                     (unless (member (pg-error-sqlstate condition)
+                                     '("42P01" "40001") :test #'string=)
+                       (error condition))
+                     (restore-savepoint-relation-access *backend* checkpoint)
+                     (check-for-interrupts)
+                     (return-from retry nil)))
+                 (multiple-value-bind (parent current-p)
+                     (with-catalog-read-lock
+                       (let* ((parent (partition-maintenance-parent parent-oid expected-type))
+                              (policy (pg-class-partition-maintenance-policy parent)))
+                         (values parent
+                                 (and policy
+                                      (= revision (partition-maintenance-policy-revision policy))
+                                      (= generation (partition-descriptor-generation
+                                                     (pg-class-partitioning parent)))))))
+                   (when current-p
+                     (return-from admit-partition-retention-batch
+                       (values parent bounds action children))))
+                 (restore-savepoint-relation-access *backend* checkpoint)
+                 (check-for-interrupts)))
+          finally (ereport "40001" "partition retention plan changed repeatedly during admission"))))
+
+(defun run-partition-retention (parent-oid as-of max-actions expected-type)
+  "Stage one bounded retention batch and return its exact captured identities."
+  (when (some (lambda (value) (eq value +null+))
+              (list parent-oid as-of max-actions))
+    (return-from run-partition-retention (lambda () (values nil nil))))
+  (when (backend-transaction-read-only-p)
+    (ereport "25006" "cannot run partition retention in a read-only transaction"))
+  (unless (typep max-actions '(integer 1 129))
+    (ereport "22023" "partition retention max_actions must be between 1 and 129"))
+  (let ((transaction (begin-catalog-ddl)))
+    (multiple-value-bind (parent bounds action children)
+        (admit-partition-retention-batch parent-oid as-of max-actions expected-type)
+      (let ((rows (loop for bound in bounds
+                        collect (vector
+                                 (partition-bound-oid bound)
+                                 (sql-partition-bound-output
+                                  (make-sql-partition-bound
+                                   :lower (partition-bound-lower bound)
+                                   :upper (partition-bound-upper bound)
+                                   :type expected-type))
+                                 (string-downcase (symbol-name action))))))
+        (when children
+          (ecase action
+            (:detach
+             (loop for child in children
+                   do (change-partition-membership transaction parent child nil)))
+            (:drop (stage-table-drops transaction children nil))))
+        (make-status-record-iterator +partition-retention-result-fields+ rows)))))
+
+(defun run-partition-retention-int8 (parent-oid as-of max-actions)
+  (run-partition-retention parent-oid as-of max-actions :int8))
+
+(defun run-partition-retention-timestamp (parent-oid as-of max-actions)
+  (run-partition-retention parent-oid as-of max-actions :timestamp))
+
+(defun run-partition-retention-timestamptz (parent-oid as-of max-actions)
+  (run-partition-retention parent-oid as-of max-actions :timestamptz))

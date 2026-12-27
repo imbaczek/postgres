@@ -92,11 +92,12 @@ The name is only a lookup key. Never accept a newly created namesake."
                          (typep (partition-maintenance-policy-stride policy) '(signed-byte 32))
                          (eq (partition-maintenance-policy-stride-kind policy) :fixed)))
                  (member (partition-maintenance-policy-enabled-p policy) '(nil t))
-                 (or (null (partition-maintenance-policy-retention-count policy))
-                     (typep (partition-maintenance-policy-retention-count policy)
-                            '(integer 0 *)))
-                 (member (partition-maintenance-policy-retention-action policy)
-                         '(nil :detach :drop)))
+                 (if (null (partition-maintenance-policy-retention-count policy))
+                     (null (partition-maintenance-policy-retention-action policy))
+                     (and (typep (partition-maintenance-policy-retention-count policy)
+                                 '(integer 0 2147483647))
+                          (member (partition-maintenance-policy-retention-action policy)
+                                  '(:detach :drop)))))
       (ereport "XX001" "invalid partition maintenance policy for ~s"
                (pg-class-name parent)))))
 

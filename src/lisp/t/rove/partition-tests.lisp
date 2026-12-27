@@ -445,6 +445,97 @@
   (unit-check-property 'partition-maintenance-policy-codec-preserves-grid
                        :seed 271 :profile :normal :expected-trials 512))
 
+(cl-spec:defproperty partition-retention-selects-complete-prefix
+    ((origin (range integer -500 500))
+     (stride (range integer 1 32))
+     (clock (range integer -500 500))
+     (keep (range integer 0 8))
+     (limit (range integer 1 12)))
+  (:about partition-retention-targets)
+  (:trials (:normal 512))
+  (let* ((bounds (loop for index from -10 to 10
+                       unless (zerop (mod index 3))
+                         collect (make-partition-bound
+                                  :parent-oid 42 :attnum 1 :oid (+ index 100)
+                                  :name (write-to-string index)
+                                  :lower (+ origin (* index stride))
+                                  :upper (+ origin (* (1+ index) stride)))))
+         (descriptor (build-range-descriptor 42 1 :int8 1 bounds))
+         (policy (make-partition-maintenance-policy
+                  :parent-oid 42 :key-type :int8 :origin origin
+                  :stride-kind :fixed :stride stride :horizon 0
+                  :retention-count keep :retention-action :detach))
+         (cutoff (+ origin (* stride (- (floor (- clock origin) stride) keep))))
+         (expected (loop for bound in bounds
+                         while (<= (partition-bound-upper bound) cutoff)
+                         repeat limit collect bound)))
+    (equal expected (partition-retention-targets descriptor policy clock limit))))
+
+(rove:deftest partition-retention-cutoff-and-unbounded
+    (let* ((bounds (list
+                    (make-partition-bound :parent-oid 42 :attnum 1 :oid 1
+                                          :name "old" :lower :minvalue :upper 0)
+                    (make-partition-bound :parent-oid 42 :attnum 1 :oid 2
+                                          :name "misaligned" :lower 0 :upper 9)
+                    (make-partition-bound :parent-oid 42 :attnum 1 :oid 3
+                                          :name "active" :lower 9 :upper 20)
+                    (make-partition-bound :parent-oid 42 :attnum 1 :oid 4
+                                          :name "future" :lower 20 :upper :maxvalue)))
+           (descriptor (build-range-descriptor 42 1 :int8 1 bounds))
+           (policy (make-partition-maintenance-policy
+                    :parent-oid 42 :key-type :int8 :origin 0
+                    :stride-kind :fixed :stride 10 :horizon 0
+                    :retention-count 0 :retention-action :drop)))
+      (rove:ok (equal (subseq bounds 0 2)
+                      (partition-retention-targets descriptor policy 15 2)))
+      (rove:ok (equal (subseq bounds 0 1)
+                      (partition-retention-targets descriptor policy 15 1)))
+      (rove:ok (equal (subseq bounds 0 3)
+                      (partition-retention-targets descriptor policy 25 4)))
+      (rove:ok (equal (subseq bounds 0 3)
+                      (partition-retention-targets descriptor policy 100 4)))
+      (unit-check-property 'partition-retention-selects-complete-prefix
+                           :seed 272 :profile :normal :expected-trials 512)))
+
+(rove:deftest partition-retention-policy-pair-validates
+    (let* ((database (partition-test-database))
+           (parent (gethash "p" (database-tables database))))
+      (flet ((policy (count action)
+               (make-partition-maintenance-policy
+                :parent-oid 10 :key-type :int8 :origin 0
+                :stride-kind :fixed :stride 10 :horizon 2
+                :retention-count count :retention-action action)))
+        (setf (pg-class-partition-maintenance-policy parent) (policy nil :detach))
+        (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database)))
+        (setf (pg-class-partition-maintenance-policy parent) (policy 1 nil))
+        (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database)))
+        (setf (pg-class-partition-maintenance-policy parent) (policy 2147483648 :drop))
+        (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database)))
+        (setf (pg-class-partition-maintenance-policy parent) (policy 0 :drop))
+        (rove:ok (eq database (validate-partition-catalog database))))))
+
+(rove:deftest partition-retention-before-domain-is-empty
+    (dolist (type '(:int8 :timestamp :timestamptz))
+      (let* ((origin (if (eq type :int8) +int8-min+ -211813488000000000))
+             (bound (make-partition-bound :parent-oid 42 :attnum 1 :oid 1
+                                          :name "first" :lower :minvalue :upper (1+ origin)))
+             (descriptor (build-range-descriptor 42 1 type 1 (list bound)))
+             (policy (make-partition-maintenance-policy
+                      :parent-oid 42 :key-type type :origin origin
+                      :stride-kind :fixed :stride 1 :horizon 0
+                      :retention-count 1 :retention-action :detach)))
+        (rove:ok (null (partition-retention-targets descriptor policy origin 1)))))
+  (dolist (type '(:timestamp :timestamptz))
+    (let* ((origin -211813488000000000)
+           (bound (make-partition-bound :parent-oid 42 :attnum 1 :oid 1
+                                        :name "first" :lower :minvalue :upper (1+ origin)))
+           (descriptor (build-range-descriptor 42 1 type 1 (list bound)))
+           (policy (make-partition-maintenance-policy
+                    :parent-oid 42 :key-type type :origin origin
+                    :stride-kind :months :stride 1 :horizon 0
+                    :retention-count 2147483647 :retention-action :drop)))
+      (rove:ok (null (partition-retention-targets descriptor policy origin 1))))))
+
 (rove:deftest partition-maintenance-policy-validates-binding-and-calendar-codec
     (let* ((database (partition-test-database))
            (parent (gethash "p" (database-tables database)))

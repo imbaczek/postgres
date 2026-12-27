@@ -7140,6 +7140,12 @@ def verify_native_routine_catalog_inventory(peers):
         "16005": ("run_partition_maintenance", "2205 20 23", "23", "{parent,as_of,max_actions}", "3"),
         "16006": ("run_partition_maintenance", "2205 1114 23", "23", "{parent,as_of,max_actions}", "3"),
         "16007": ("run_partition_maintenance", "2205 1184 23", "23", "{parent,as_of,max_actions}", "3"),
+        "16008": ("configure_partition_retention", "2205 23 25", "20", "{parent,keep_previous,action}", "3"),
+    }
+    native_retention_runs = {
+        "16009": "2205 20 23",
+        "16010": "2205 1114 23",
+        "16011": "2205 1184 23",
     }
     proargtypes = fields.index("proargtypes")
     probin = fields.index("probin")
@@ -7149,8 +7155,24 @@ def verify_native_routine_catalog_inventory(peers):
         assert rows, "pg_catalog.pg_proc did not expose any routines"
         seen_native_plans = set()
         seen_native_actions = set()
+        seen_retention = set()
         for oid, *values in rows:
             expected = reference.get(oid)
+            if oid in native_retention_runs:
+                seen_retention.add(oid)
+                inputs = native_retention_runs[oid]
+                for field, wanted in (
+                    ("proname", "run_partition_retention"), ("proargtypes", inputs),
+                    ("prorettype", "2249"), ("prolang", "12"),
+                    ("proretset", "t"), ("provolatile", "v"),
+                    ("proisstrict", "t"), ("pronargs", "3"), ("prorows", "129"),
+                    ("proallargtypes", "{" + inputs.replace(" ", ",") + ",26,25,25}"),
+                    ("proargmodes", "{i,i,i,o,o,o}"),
+                    ("proargnames", "{parent,as_of,max_actions,child_oid,bound,action}"),
+                    ("prosrc", "run_partition_retention"),
+                ):
+                    assert values[fields.index(field)] == wanted, (oid, field, values)
+                continue
             if oid in native_maintenance_actions:
                 seen_native_actions.add(oid)
                 name, inputs, result, argnames, nargs = native_maintenance_actions[oid]
@@ -7196,6 +7218,7 @@ def verify_native_routine_catalog_inventory(peers):
                 assert actual == wanted, (oid, values[0], column, actual, wanted)
         assert seen_native_plans == native_partition_plans.keys(), seen_native_plans
         assert seen_native_actions == native_maintenance_actions.keys(), seen_native_actions
+        assert seen_retention == native_retention_runs.keys(), seen_retention
 
 
 def verify_routine_parallel_metadata(peers):

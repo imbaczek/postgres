@@ -829,6 +829,14 @@ horizon)` and create up to `max_actions` missing leaves with
 `run_partition_maintenance(parent, as_of, max_actions)`. The runner stages work
 in the caller's transaction; repeated calls converge. Time policies use UTC
 calendar boundaries. See [policy and runner details](TODO-partitioning.md#2-durable-policy-and-bounded-manual-runner).
+
+Set retention with `configure_partition_retention(parent, keep_previous, action)`,
+where action is `detach`, `drop` or `none`. Run one bounded batch with
+`run_partition_retention(parent, as_of, max_actions)`; each returned row names
+the affected child OID, exact bound and action. The cutoff is the start of the
+current grid cell minus `keep_previous` cells. The command stages changes in
+the caller's transaction. See [retention details](TODO-partitioning.md#3-bound-based-retention).
+
 `ANALYZE` on a parent gathers inherited statistics; `VACUUM` visits its
 leaves. `ONLY` limits leaf maintenance. The [first-release matrix and
 maintenance rules](TODO-partitioning.md#6-catalog-inspection-maintenance-and-plan-lifetimes)

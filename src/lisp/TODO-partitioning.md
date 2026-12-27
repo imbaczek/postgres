@@ -598,10 +598,64 @@ limits. C ready RSS was 15.3–23.8 MiB and its absolute peak was at most
 most 158.3 MiB. The benchmark keeps bigint, timestamp and timestamptz with
 both small and larger batches as holdouts.
 
+### 3. Bound-based retention
+
+`configure_partition_retention(parent, keep_previous, action)` returns a new
+policy revision. `keep_previous` counts grid cells before the active cell,
+including gaps. `detach` keeps each selected child and its data as an
+ordinary table; `drop` uses transactional RESTRICT dependency checks.
+`none` clears retention. The existing grid configuration preserves this pair
+when revised.
+
+`run_partition_retention(parent, as_of, max_actions)` stages at most 129
+oldest eligible leaves in the caller's transaction and returns their exact
+child OIDs, deparsed half-open bounds and actions. Eligibility requires a
+upper bound at or before the anchored cutoff. The active cell,
+precreated future cells and MAXVALUE upper bounds remain protected. A cutoff
+before the finite key domain yields no work. Timestamp infinity clocks fail
+with `22023`.
+
+The runner captures bounded child identities under one catalog read lock,
+acquires their heap, index and TOAST gates with the parent gate as one grant,
+and then checks policy revision and descriptor generation. If a concurrent
+runner removed a captured child during the wait, it releases that attempt's
+gates and replans the remaining children. It uses P17
+blocking DETACH or one grouped DROP, so active direct reads and writes finish
+before the change. The reported rows are returned only after the full
+batch stages. SQL tests cover gaps, cutoff equality, MINVALUE, MAXVALUE,
+timestamp month edges, read and write waits, a queued VACUUM FULL rewrite,
+dependency rejection, rollback,
+and committed and uncommitted SIGKILL replay. Rove and cl-spec check the
+bounded prefix and minimum-domain cases. The native procedure inventory
+covers OIDs 16008–16011. Tests and measurements run on a private ramdisk.
+
+Three paired C/Lisp runs of the 8/64/128-leaf bigint, timestamp and
+timestamptz DETACH/DROP matrix measured 0.15–4.55× C CPU and at most
+10.13 MB Lisp allocation per batch. With one indexed 127-byte ASCII value
+per leaf, the 8/64-leaf holdout measured 0.17–3.02× C CPU and at most
+5.67 MB allocation. Most batches met the 3× CPU target; the crowded
+catalog's timestamp and timestamptz eight-leaf DROP batches took about
+3.4× and 4.6× C. The indexed timestamptz eight-leaf case was near 3×.
+Ready-state peak RSS growth was usually below C's, but a few small batches
+exceeded 3× when C grew by only 40–84 KiB and Lisp by 236–512 KiB. A
+per-case ready/peak RSS record was taken immediately around each batch:
+across the unindexed matrix C ready/peak ranged 16.57–29.47 /
+16.64–29.55 MiB, with 0–1.16 MiB growth; Lisp ranged
+153.22–280.07 / 153.45–280.56 MiB, with 0–0.71 MiB growth.
+Across the indexed holdout C ready/peak ranged 18.11–39.00 /
+18.15–39.11 MiB, with 0–1.08 MiB growth; Lisp ranged
+153.18–205.67 / 153.41–205.68 MiB, with 0–1.10 MiB growth.
+These intervals describe different cases rather than a single process.
+A separate crowded-catalog probe placed most of the small DROP cost in
+full-catalog validation and serialization at commit, not action staging.
+Incremental catalog WAL is separate work requiring versioned replay and
+checkpoint design; this milestone retains full-image publication.
+The final post-review revision repeated both matrices: unindexed CPU ranged
+0.15–4.72× C with the same two crowded eight-leaf DROP outliers; indexed
+CPU ranged 0.20–2.63× C.
+
 ### Remaining work
 
-Add bound-based retention with explicit detach/drop, scheduler integration,
-status and restart reconciliation. Automatic execution will share the manual
-runner's per-parent lease and revalidate the descriptor and policy revision
-before each action. Retention may select a leaf only when its complete upper
-bound is at or before the cutoff, while protecting active and precreated ranges.
+Add scheduler integration, status and restart reconciliation. Automatic
+execution will share the manual runner's per-parent lease and revalidate the
+descriptor and policy revision before each action.
