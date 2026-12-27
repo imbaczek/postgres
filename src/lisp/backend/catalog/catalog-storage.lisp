@@ -5,13 +5,103 @@
 (defun catalog-path ()
   (pgdata-path "global/pg_catalog.dat"))
 
+(defparameter *catalog-relation-images*
+  (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Last printed form per live relation. Reload discards the cache.
+The key is only a hint. In-place changes and prepared views can share identity.")
+
+(defun catalog-image-snapshot (form)
+  "Detach the printable subset used for image reuse. COPY-TREE aliases strings.
+Leave unusual arrays and package-dependent objects to the standard printer."
+  (labels ((snapshot (value)
+             (typecase value
+               (cons
+                (loop with result
+                      while (consp value) do (push (snapshot (pop value)) result)
+                      finally (return (nreconc result (snapshot value)))))
+               (simple-string (copy-seq value))
+               ((or number character keyword boolean) value)
+               (t (return-from catalog-image-snapshot nil)))))
+    (snapshot form)))
+
+(defconstant +catalog-relation-image-limit+ (* 64 1024)
+  "Skip large expressions and statistics so their full trees do not stay live for the catalog lifetime.")
+
+(defun catalog-relation-image (object encoder matcher)
+  "Reuse private UTF-8 bytes only after matching the complete encoded relation.
+A failed publication may warm this cache but cannot authorize a later hit."
+  (let ((prior (gethash object *catalog-relation-images*)))
+    (if (and prior (funcall matcher object (car prior)))
+        (cdr prior)
+        (let* ((form (funcall encoder object))
+               (bytes (string->bytes (prin1-to-string form)))
+               (snapshot (and (<= (length bytes) +catalog-relation-image-limit+)
+                              (catalog-image-snapshot form))))
+          (cond (snapshot
+                 (setf (gethash object *catalog-relation-images*) (cons snapshot bytes)))
+                (prior (remhash object *catalog-relation-images*)))
+          bytes))))
+
+(defun catalog-join-image-chunks (chunks size)
+  "Copy text fragments and space-separated relation lists into one octet vector."
+  (let ((image (make-array size :element-type '(unsigned-byte 8)))
+        (offset 0))
+    (flet ((put (bytes)
+             (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
+             (replace image bytes :start1 offset)
+             (incf offset (length bytes))))
+      (dolist (chunk chunks image)
+        (if (consp chunk)
+            (loop for (bytes . more) on chunk
+                  do (put bytes)
+                     (when more
+                       (setf (aref image offset) 32)
+                       (incf offset)))
+            (put chunk))))))
+
 (defun catalog-image-bytes (&optional database-view)
-  "Serialize the committed cluster, optionally substituting one detached database."
-  (string->bytes
-   (with-output-to-string (out)
-     (with-standard-io-syntax
-       (prin1 (catalog-to-sexp *catalog* database-view) out)
-       (terpri out)))))
+  "Emit the full readable catalog, optionally substituting one detached database.
+Use the normal codec for field order and the standard printer for every datum.
+Splice relation bytes directly to avoid copying the entire image through a
+character stream and UTF-8 encoder on each DDL and statistics publication."
+  (with-standard-io-syntax
+    (let ((out (make-string-output-stream))
+          (chunks nil)
+          (size 0))
+      (labels ((emit (bytes)
+                 (push bytes chunks)
+                 (incf size (length bytes)))
+               (flush-text ()
+                 (emit (string->bytes (get-output-stream-string out))))
+               (relations (images)
+                 (write-char #\( out)
+                 (flush-text)
+                 (push images chunks)
+                 (incf size (loop for (image . more) on images
+                                  sum (+ (length image) (if more 1 0))))
+                 (write-char #\) out))
+               (fields (plist)
+                 (write-char #\( out)
+                 (loop for (key value . more) on plist by #'cddr
+                       do (prin1 key out)
+                          (write-char #\Space out)
+                          (cond ((null value) (prin1 nil out))
+                                ((eq key :databases)
+                                 (write-char #\( out)
+                                 (loop for (db . rest) on value
+                                       do (fields db) (when rest (write-char #\Space out)))
+                                 (write-char #\) out))
+                                ((member key '(:tables :indexes)) (relations value))
+                                (t (prin1 value out)))
+                          (when more (write-char #\Space out)))
+                 (write-char #\) out)))
+        (fields (catalog-to-sexp
+                 *catalog* database-view
+                 (lambda (table) (catalog-relation-image table #'class-to-sexp #'class-matches-sexp-p))
+                 (lambda (index) (catalog-relation-image index #'index-to-sexp #'index-matches-sexp-p))))
+        (terpri out)
+        (flush-text)
+        (catalog-join-image-chunks (nreverse chunks) size)))))
 
 (defvar *catalog-rename-function* nil)
 

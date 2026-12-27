@@ -94,7 +94,7 @@
            (progn
              (setf (symbol-function 'catalog-compute-oldest-relfrozenxid)
                    (lambda () (values 25 100025))
-                   (symbol-function 'catalog-image-bytes) (constantly #()))
+                   (symbol-function 'catalog-image-bytes) (constantly (string->bytes "")))
              (dolist (durable-p '(nil t))
                (setf (symbol-function 'wal-commit-catalog)
                      (lambda (&rest args)

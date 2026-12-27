@@ -97,11 +97,6 @@
     (list (pg-toast-oid toast) (pg-toast-relfilenode toast)
           (pg-toast-index-oid toast) (pg-toast-index-relfilenode toast))))
 
-(defun catalog-columns-match-p (columns saved)
-  (dotimes (i (length columns) (null saved))
-    (unless (and (consp saved) (column-matches-sexp-p (aref columns i) (pop saved)))
-      (return nil))))
-
 (macrolet ((define-class-version (&rest fields)
              ;; Keep the positional snapshot and its Bind check in lockstep.
              `(progn

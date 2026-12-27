@@ -3003,6 +3003,113 @@
       (rove:ok (= 9 (pg-sequence-last-value sequence)))
       (rove:ok (equal '(("t")) (pg-publication-tables publication)))))
 
+(defun catalog-image-matches-printer-p (&optional view)
+  "Use the full catalog printer as an independent byte oracle for cached fragments."
+  (equalp (catalog-image-bytes view)
+          (string->bytes
+           (with-output-to-string (out)
+             (with-standard-io-syntax
+               (prin1 (catalog-to-sexp *catalog* view) out)
+               (terpri out))))))
+
+(cl-spec:defproperty catalog-images-preserve-live-edits
+    ((seed (range integer 1 200)) (length (range integer 1 12)))
+  (:about catalog-image-bytes)
+  (:trials (:normal 128))
+  (let* ((*catalog* (make-catalog :cluster-identity "catalog-test"))
+         (db (make-database :name "main" :oid 1))
+         (column (make-pg-column :attnum 1 :name (make-string length :initial-element #\x)
+                                 :type :int8 :default-expression (list :const seed)))
+         (table (make-pg-class :oid 10 :name "Ω\\\"" :relfilenode 10 :columns (vector column)
+                               :indexes (list 21) :toast (make-pg-toast :relfrozenxid seed)))
+         (index (make-pg-index :name "idx" :oid 21 :table-oid 10 :columns (list 1)
+                               :predicate (list :const seed) :valid-p t)))
+    (setf (gethash "main" (catalog-databases *catalog*)) db
+          (gethash (pg-class-name table) (database-tables db)) table
+          (gethash (pg-index-name index) (database-indexes db)) index)
+    (and (catalog-image-matches-printer-p)
+         (loop repeat length for i from 0
+               ;; Warm the cache between edits so one field cannot mask a stale hit on another.
+               always (and (progn (setf (char (pg-column-name column) i) #\λ)
+                                  (catalog-image-matches-printer-p))
+                           (progn (setf (second (pg-column-default-expression column)) (+ 10 seed i))
+                                  (catalog-image-matches-printer-p))
+                           (progn (setf (pg-toast-relfrozenxid (pg-class-toast table)) (+ 20 seed i))
+                                  (catalog-image-matches-printer-p))
+                           (progn (setf (pg-class-partition-autoanalyze-pending-p table) (evenp i))
+                                  (catalog-image-matches-printer-p))
+                           (progn (setf (pg-index-ready-p index) (oddp i))
+                                  (catalog-image-matches-printer-p))
+                           (progn (setf (second (pg-index-predicate index)) (- i seed))
+                                  (catalog-image-matches-printer-p)))))))
+
+(rove:deftest catalog-image-printer-contract
+    (unit-check-property 'catalog-images-preserve-live-edits
+                         :seed 7620 :profile :normal :expected-trials 128))
+
+(rove:deftest catalog-image-snapshots-and-rollback
+    (let* ((*catalog* (make-catalog :cluster-identity "test"))
+           (db (make-database :name "primary" :oid 1))
+           (other (make-database :name "other" :oid 2))
+           (table (make-pg-class :oid 10 :name "stock" :columns #() :indexes (list 11)))
+           (index (make-pg-index :name "stock_i" :oid 11 :table-oid 10 :columns (list 1)))
+           (view (make-database :name "primary" :oid 1))
+           (replacement (copy-pg-class table)))
+      (setf (gethash "primary" (catalog-databases *catalog*)) db
+            (gethash "other" (catalog-databases *catalog*)) other
+            (gethash "stock" (database-tables db)) table
+            (gethash "stock_i" (database-indexes db)) index
+            (gethash "stock" (database-tables view)) replacement
+            (pg-class-indexes replacement) nil
+            (gethash "counter" (database-sequences other))
+            (make-pg-sequence :name "counter" :oid 20 :last-value 17))
+      (rove:ok (catalog-image-matches-printer-p))
+      (let ((original (catalog-image-bytes))
+            (snapshot (catalog-capture-mutation-snapshot db)))
+        (rove:ok (catalog-image-matches-printer-p view))
+        (rove:ok (not (equalp original (catalog-image-bytes view))))
+        (setf (car (pg-class-indexes table)) 12
+              (pg-class-statistics table) (make-pg-table-statistics :row-count 21 :columns #())
+              (pg-index-valid-p index) t)
+        (rove:ok (catalog-image-matches-printer-p))
+        (catalog-restore-mutation-snapshot snapshot)
+        (rove:ok (equalp original (catalog-image-bytes))))
+      (setf (pg-class-name table) (coerce "stock" 'simple-base-string))
+      (rove:ok (catalog-image-matches-printer-p))
+      (setf (pg-class-name table) (coerce "stock" '(simple-array character (*))))
+      (rove:ok (catalog-image-matches-printer-p))))
+
+(rove:deftest catalog-image-partition-descriptors
+    (let* ((*catalog* (make-catalog :cluster-identity "test"))
+           (*catalog-relation-images* (make-hash-table :test #'eq))
+           (db (partition-test-database))
+           (parent (gethash "p" (database-tables db)))
+           (child (gethash "c" (database-tables db))))
+      (setf (gethash (database-name db) (catalog-databases *catalog*)) db)
+      (rove:ok (catalog-image-matches-printer-p))
+      (rove:ok (gethash parent *catalog-relation-images*))
+      ;; Replace descriptors with identical headers. Each changed bound or slot
+      ;; map must invalidate the parent image as well as the leaf image.
+      (dolist (lower '(5 6))
+        (dolist (slots (list nil #(1 0) #(0 1)))
+          (let ((bound (make-partition-bound :parent-oid 10 :attnum 1 :name "c" :oid 11
+                                             :lower lower :upper :maxvalue :child-slots slots)))
+            (setf (pg-class-partitioning parent) (build-range-descriptor 10 1 :int8 3 (list bound))
+                  (pg-class-partition-bound child) bound)
+            (rove:ok (catalog-image-matches-printer-p)))))
+      (setf (pg-class-partitioning parent) (build-range-descriptor 10 1 :int8 4 nil)
+            (pg-class-partition-bound child) nil)
+      (rove:ok (catalog-image-matches-printer-p))
+      (dolist (horizon '(2 3))
+        (setf (pg-class-partition-maintenance-policy parent)
+              (make-partition-maintenance-policy :parent-oid 10 :key-type :int8 :origin 0
+                                                 :stride-kind :fixed :stride 60 :horizon horizon))
+        (rove:ok (catalog-image-matches-printer-p)))
+      (setf (pg-column-default-expression (aref (pg-class-columns child) 0))
+            (list :const (make-string +catalog-relation-image-limit+ :initial-element #\x)))
+      (rove:ok (catalog-image-matches-printer-p))
+      (rove:ok (not (gethash child *catalog-relation-images*)))))
+
 (rove:deftest type-modifier-widths-preserve-coercion-and-origin-rules
     (rove:ok (null (sql-varchar-typmod-length -1)))
   (rove:ok (null (sql-varchar-typmod-length 3)))

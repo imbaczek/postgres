@@ -2,6 +2,17 @@
 
 (in-package #:pg)
 
+(defun catalog-image-value-matches-p (value saved)
+  "Check encoded values, including string element types ignored by EQUAL.
+SBCL prints base strings with an explicit array type in readable images."
+  (loop while (and (consp value) (consp saved))
+        unless (catalog-image-value-matches-p (pop value) (pop saved))
+          do (return-from catalog-image-value-matches-p nil))
+  (or (eql value saved)
+      (and (typep value 'simple-string) (typep saved 'simple-string)
+           (eq (typep value 'base-string) (typep saved 'base-string))
+           (string= value saved))))
+
 (defmacro define-catalog-codec (name constructor &body fields)
   "Define catalog serialization from explicit field mappings.
 NAME can be (NAME SHALLOW-COPY MATCHER). SHALLOW-COPY adds a mutation snapshot and an
@@ -11,8 +22,8 @@ MATCHER compares an object with a saved encoding without building another plist.
 
 Each FIELD is (SEXP-KEY ACCESSOR CONSTRUCTOR-KEY &key ENCODE DECODE MATCH DEFAULT
 OMIT-DEFAULT SNAPSHOT-COPY). DEFAULT applies only to an absent key.
-MATCH receives the raw field and saved encoding and must agree with EQUAL
-on the field's encoded value.
+MATCH receives the raw field and saved encoding and must agree with
+CATALOG-IMAGE-VALUE-MATCHES-P on the field's encoded value.
 OMIT-DEFAULT leaves fields with their default value out of the image.
 SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (destructuring-bind (name &optional shallow-copy matcher) (if (consp name) name (list name))
@@ -33,7 +44,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                                       (if match
                                           `(funcall ,match ,raw (pop ,saved))
                                           `(let ((old (pop ,saved)) (new ,value))
-                                             (or (eq old new) (equal old new)))))
+                                             (or (eq old new) (catalog-image-value-matches-p new old)))))
                    collect (list key value omit comparison))))
       `(progn
          (defun ,to-sexp (,object)
@@ -152,7 +163,7 @@ Typed leaves use the same encoding as catalog persistence."
               (catalog-expression-matches-sexp-p (car expression) (car saved))
               (catalog-expression-matches-sexp-p (cdr expression) (cdr saved))))
         ((or (symbolp expression) (integerp expression)) (eql expression saved))
-        (t (equal (catalog-expression-to-sexp expression) saved))))
+        (t (catalog-image-value-matches-p (catalog-expression-to-sexp expression) saved))))
 
 (defun catalog-expression-from-sexp (expression)
   (cond ((and (consp expression) (eq (first expression) :pg-catalog-view-relation))
@@ -208,6 +219,14 @@ Typed leaves use the same encoding as catalog persistence."
                                                          :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
                                                          :match #'catalog-expression-matches-sexp-p)
   (:dropped pg-column-dropped-p :dropped-p :omit-default t))
+
+(defun catalog-vector-matches-sexp-p (objects saved match)
+  (dotimes (i (length objects) (null saved))
+    (unless (and (consp saved) (funcall match (aref objects i) (pop saved)))
+      (return nil))))
+
+(defun catalog-columns-match-p (columns saved)
+  (catalog-vector-matches-sexp-p columns saved #'column-matches-sexp-p))
 
 (defun catalog-mutation-copy-columns (columns)
   (map 'vector
@@ -301,7 +320,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:routine-dependencies pg-view-definition-routine-dependencies :routine-dependencies)
   (:sequence-dependencies pg-view-definition-sequence-dependencies :sequence-dependencies))
 
-(define-catalog-codec partition-bound make-partition-bound
+(define-catalog-codec (partition-bound nil partition-bound-matches-sexp-p) make-partition-bound
   (:parent partition-bound-parent-oid :parent-oid)
   (:attnum partition-bound-attnum :attnum)
   (:child partition-bound-oid :oid)
@@ -312,12 +331,21 @@ Typed leaves use the same encoding as catalog persistence."
                                                          :encode (lambda (value) (coerce value 'list))
                                                          :decode (lambda (value) (when value (coerce value 'simple-vector)))))
 
-(defun partitioning-to-sexp (descriptor)
+(defun partitioning-to-sexp (descriptor &optional
+                                          (ranges (map 'list #'partition-bound-to-sexp
+                                                       (partition-descriptor-ranges descriptor))))
   (list (partition-descriptor-parent-oid descriptor)
         (partition-descriptor-attnum descriptor)
         (partition-descriptor-type descriptor)
         (partition-descriptor-generation descriptor)
-        (map 'list #'partition-bound-to-sexp (partition-descriptor-ranges descriptor))))
+        ranges))
+
+(defun partitioning-matches-sexp-p (descriptor saved)
+  "Check the header using the codec, then walk bounds without rebuilding the list."
+  (let ((ranges (fifth saved)))
+    (and (equal (partitioning-to-sexp descriptor ranges) saved)
+         (catalog-vector-matches-sexp-p (partition-descriptor-ranges descriptor)
+                                        ranges #'partition-bound-matches-sexp-p))))
 
 (defun partitioning-from-sexp (sexp)
   (when sexp
@@ -338,7 +366,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:enabled-p partition-maintenance-policy-enabled-p :enabled-p)
   (:revision partition-maintenance-policy-revision :revision))
 
-(define-catalog-codec (class copy-pg-class) make-pg-class
+(define-catalog-codec (class copy-pg-class class-matches-sexp-p) make-pg-class
   (:oid pg-class-oid :oid)
   (:row-type-oid pg-class-row-type-oid :row-type-oid :omit-default t)
   (:row-array-type-oid pg-class-row-array-type-oid :row-array-type-oid :omit-default t)
@@ -346,7 +374,9 @@ Typed leaves use the same encoding as catalog persistence."
   (:name pg-class-name :name)
   (:relfilenode pg-class-relfilenode :relfilenode)
   (:partitioning pg-class-partitioning :partitioning :omit-default t
-                                                     :encode #'partitioning-to-sexp :decode #'partitioning-from-sexp)
+                                                     :encode #'partitioning-to-sexp
+                                                     :match #'partitioning-matches-sexp-p
+                                                     :decode #'partitioning-from-sexp)
   (:partition-maintenance-policy pg-class-partition-maintenance-policy
    :partition-maintenance-policy :omit-default t
                                  :encode (lambda (policy) (and policy (partition-maintenance-policy-to-sexp policy)))
@@ -357,6 +387,7 @@ Typed leaves use the same encoding as catalog persistence."
    :partition-has-children-hint :omit-default t)
   (:partition-bound pg-class-partition-bound :partition-bound :omit-default t
                                                               :encode #'partition-bound-to-sexp
+                                                              :match #'partition-bound-matches-sexp-p
                                                               :decode (lambda (value)
                                                                         (and value (partition-bound-from-sexp value))))
   (:heap-generation pg-class-heap-generation :heap-generation :default 0 :omit-default t)
@@ -372,6 +403,7 @@ Typed leaves use the same encoding as catalog persistence."
                  :decode (lambda (xid)
                            (or xid (xid-epoch-start *next-xid*))))
   (:columns pg-class-columns :columns :snapshot-copy #'catalog-mutation-copy-columns
+                                      :match #'catalog-columns-match-p
                                       :encode (lambda (columns)
                                                 (loop for col across columns collect (column-to-sexp col)))
                                       :decode (lambda (columns)
@@ -385,6 +417,7 @@ Typed leaves use the same encoding as catalog persistence."
                                                      :encode (lambda (keys) (mapcar #'foreign-key-to-sexp keys))
                                                      :decode (lambda (keys) (mapcar #'foreign-key-from-sexp keys)))
   (:checks pg-class-checks :checks :snapshot-copy #'copy-tree
+                                   :match #'catalog-expression-matches-sexp-p
                                    :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:statistics pg-class-statistics :statistics
                :encode (lambda (statistics)
@@ -393,7 +426,7 @@ Typed leaves use the same encoding as catalog persistence."
                          (and statistics
                               (table-statistics-from-sexp statistics)))))
 
-(define-catalog-codec (index copy-pg-index) make-pg-index
+(define-catalog-codec (index copy-pg-index index-matches-sexp-p) make-pg-index
   (:oid pg-index-oid :oid)
   (:name pg-index-name :name)
   (:relfilenode pg-index-relfilenode :relfilenode)
@@ -498,11 +531,12 @@ Typed leaves use the same encoding as catalog persistence."
     (let ((item (funcall decoder encoded)))
       (setf (gethash (funcall key-fn item) table) item))))
 
-(defun database-to-sexp (db)
+(defun database-to-sexp (db &optional (table-encoder #'class-to-sexp)
+                              (index-encoder #'index-to-sexp))
   `(:name ,(database-name db)
     :oid ,(database-oid db)
-    :tables ,(catalog-hash-values-to-sexp (database-tables db) #'class-to-sexp)
-    :indexes ,(catalog-hash-values-to-sexp (database-indexes db) #'index-to-sexp)
+    :tables ,(catalog-hash-values-to-sexp (database-tables db) table-encoder)
+    :indexes ,(catalog-hash-values-to-sexp (database-indexes db) index-encoder)
     :sequences ,(catalog-hash-values-to-sexp (database-sequences db) #'sequence-to-sexp)
     :publications ,(catalog-hash-values-to-sexp (database-publications db) #'publication-to-sexp)
     ,@(when (plusp (hash-table-count (database-routines db)))
@@ -791,12 +825,14 @@ replacement. The caller holds the catalog writer lock through publication."
         (setf (gethash (pg-role-name role) roles) role
               (gethash (pg-role-oid role) oids) t)))))
 
-(defun catalog-to-sexp (cat &optional view)
+(defun catalog-to-sexp (cat &optional view (table-encoder #'class-to-sexp)
+                              (index-encoder #'index-to-sexp))
   `(:cluster-identity ,(catalog-cluster-identity cat)
     :next-oid ,(catalog-next-oid cat)
     :databases ,(loop for db being the hash-values of (catalog-databases cat)
                       collect (database-to-sexp
-                               (if (and view (eql (database-oid db) (database-oid view))) view db)))
+                               (if (and view (eql (database-oid db) (database-oid view))) view db)
+                               table-encoder index-encoder))
     ,@(when (plusp (hash-table-count (catalog-roles cat)))
         (list :roles (loop for role being the hash-values of (catalog-roles cat)
                            collect (catalog-role-to-sexp role))))))
