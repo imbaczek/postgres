@@ -624,7 +624,7 @@ forks. Both namespace entries retain their original publication checks."
                      (check-object (catalog-transaction-entry-object entry)))
                    entries)))))
 
-(defun catalog-transaction-validate-row-type-names (transaction database)
+(defun catalog-transaction-validate-row-type-names (transaction tables)
   "Reject catalog races that give two table row types the same public name."
   (when (loop for key being the hash-keys of (catalog-transaction-names transaction) using (hash-value entry)
               for table = (catalog-transaction-entry-object entry)
@@ -633,20 +633,20 @@ forks. Both namespace entries retain their original publication checks."
                              (or (null base)
                                  (not (equal (pg-class-row-array-name table)
                                              (pg-class-row-array-name base))))))
-    (let ((used (make-hash-table :test #'equal)))
+    (let ((used (make-hash-table :test #'equal :size (* 2 (hash-table-count tables)))))
       (flet ((note-name (name)
                (when name
                  (when (gethash name used)
                    (ereport "40001" "catalog type name ~a conflicts with another type" name))
                  (setf (gethash name used) t))))
-        (catalog-map-visible-relations
+        (maphash
          (lambda (name table)
            (note-name name)
            (note-name (pg-class-row-array-name table)))
-         database :table nil transaction)))))
+         tables)))))
 
 (defun catalog-transaction-validate (transaction database)
-  "Reject conflicts under the catalog lock before publishing any WAL."
+  "Reject conflicts under the catalog lock and return the validated merged table map."
   (unless (eq database (catalog-transaction-database transaction))
     (ereport "40001" "database catalog changed during transaction"))
   (maphash (lambda (name edit)
@@ -697,19 +697,25 @@ forks. Both namespace entries retain their original publication checks."
                                                                           (pg-index-table-oid object)))))
                    (ereport "40001" "catalog index ~a has an incompatible owning table" name)))))
            (catalog-transaction-names transaction))
-  (when (plusp (hash-table-count (catalog-transaction-names transaction)))
-    (catalog-transaction-validate-row-type-names transaction database)
-    (validate-catalog-bound-query-dependencies transaction)
-    (validate-catalog-routine-dependencies transaction))
-  (loop for (name . dependencies) in (catalog-transaction-logical-sequence-dependencies transaction)
-        do (validate-catalog-sequence-dependencies database name dependencies))
-  (values))
+  (let ((tables (catalog-transaction-merged-name-map transaction :table)))
+    (when (plusp (hash-table-count (catalog-transaction-names transaction)))
+      (catalog-transaction-validate-row-type-names transaction tables)
+      (validate-catalog-bound-query-dependencies transaction)
+      (validate-catalog-routine-dependencies transaction))
+    (loop for (name . dependencies) in (catalog-transaction-logical-sequence-dependencies transaction)
+          do (validate-catalog-sequence-dependencies database name dependencies))
+    tables))
 
 (defun catalog-transaction-merged-name-map (transaction kind &optional committed)
   "Overlay private changes on COMMITTED, or on the live map for a commit image."
   (let* ((database (catalog-transaction-database transaction))
          (live (or committed (catalog-transaction-name-map database kind)))
-         (merged (make-hash-table :test (hash-table-test live) :size (hash-table-count live))))
+         (extra (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                        using (hash-value entry)
+                      count (and (eq (car key) kind)
+                                 (catalog-transaction-entry-object entry)
+                                 (null (catalog-transaction-entry-base entry)))))
+         (merged (make-hash-table :test (hash-table-test live) :size (+ (hash-table-count live) extra))))
     (maphash (lambda (name object) (setf (gethash name merged) object)) live)
     (maphash (lambda (key entry)
                (when (eq (car key) kind)
@@ -919,9 +925,9 @@ forks. Both namespace entries retain their original publication checks."
 
 (defun catalog-transaction-prepare-database (transaction database)
   "Prepare a detached catalog image while holding the catalog and write locks."
-  (catalog-transaction-validate transaction database)
-  (let ((view (copy-database database)))
-    (setf (database-tables view) (catalog-transaction-merged-name-map transaction :table)
+  (let ((tables (catalog-transaction-validate transaction database))
+        (view (copy-database database)))
+    (setf (database-tables view) tables
           (database-indexes view) (catalog-transaction-merged-name-map transaction :index)
           (database-publications view) (catalog-transaction-publications transaction database))
     (when (loop for key being the hash-keys of (catalog-transaction-names transaction)
@@ -1008,16 +1014,16 @@ gate and require the prepared heap generation to match before reuse."
         (tables (database-tables view)))
     (maphash
      (lambda (name table)
-       (let ((prior (gethash name (database-tables database)))
-             (entry (gethash (cons :table name) staged)))
-         (when (and prior (not (eq prior table))
-                    (or (null entry)
-                        (case (catalog-transaction-entry-metadata-change entry)
-                          (:row-array t)
-                          (:reloptions
-                           (= (pg-class-heap-generation prior) (pg-class-heap-generation table))))))
-           (push (cons prior table) updates)
-           (setf (gethash name tables) prior))))
+       (let ((prior (gethash name (database-tables database))))
+         (when (and prior (not (eq prior table)))
+           (let ((entry (gethash (cons :table name) staged)))
+             (when (or (null entry)
+                       (case (catalog-transaction-entry-metadata-change entry)
+                         (:row-array t)
+                         (:reloptions
+                          (= (pg-class-heap-generation prior) (pg-class-heap-generation table)))))
+               (push (cons prior table) updates)
+               (setf (gethash name tables) prior))))))
      tables)
     updates))
 

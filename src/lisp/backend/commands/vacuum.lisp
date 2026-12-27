@@ -780,7 +780,8 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
   (with-write-lock
     (sb-thread:with-mutex (*maintenance-counters-lock*)
       (when (plusp (hash-table-count *maintenance-counters*))
-        (let ((live (make-hash-table :test #'eql)) (selected nil) (best 0))
+        (let ((live (make-hash-table :test #'eql :size (hash-table-count *maintenance-counters*)))
+              (selected nil) (best 0))
           (maphash
            (lambda (name database)
              (declare (ignore name))
@@ -790,10 +791,12 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                 (let* ((node (pg-class-relfilenode table))
                        (counters (when node (gethash node *maintenance-counters*)))
                        (toast (pg-class-toast table))
-                       (toast-node (and toast (pg-toast-relfilenode toast))))
-                  (when toast-node (setf (gethash toast-node live) t))
+                       (toast-node (and toast (pg-toast-relfilenode toast)))
+                       (toast-counters (and toast-node (gethash toast-node *maintenance-counters*))))
+                  (when toast-counters (setf (gethash toast-node live) t))
                   ;; Parent counters use a catalog identity and never become heap jobs.
-                  (when (pg-class-partitioning table)
+                  (when (and (pg-class-partitioning table)
+                             (gethash (pg-class-oid table) *maintenance-counters*))
                     (setf (gethash (pg-class-oid table) live) t))
                   (when counters (setf (gethash node live) t))
                   (flet ((consider (entry target)
@@ -804,8 +807,7 @@ Automatic VACUUM reports :STALE if the selected incarnation has gone away."
                                    (when (<= (gethash key retry-after 0) now)
                                      (setf best score selected (list database table node key)))))))))
                     (consider counters :heap)
-                    (when toast-node
-                      (consider (gethash toast-node *maintenance-counters*) :toast)))))
+                    (consider toast-counters :toast))))
               (database-tables database)))
            (catalog-databases *catalog*))
           (maphash (lambda (node counters)

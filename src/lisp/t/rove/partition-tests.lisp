@@ -307,6 +307,8 @@
            (descriptor (pg-class-partitioning parent)))
       (rove:ok (= 3 (partition-descriptor-generation descriptor)))
       (rove:ok (= 11 (partition-bound-oid (find-range-partition descriptor 4))))
+      (rove:ok (eq (find-range-partition descriptor 4)
+                   (pg-class-partition-bound (gethash "c" (database-tables copy)))))
       (rove:ok (null (find-range-partition descriptor 3)))
       (rove:ok (null (pg-class-relfilenode parent)))
       (rove:ok (= 20 (pg-index-parent-index-oid (gethash "ci" (database-indexes copy))))))
@@ -319,6 +321,12 @@
     (rove:ok (invalid-p (lambda (p c i) (declare (ignore c i)) (setf (pg-class-relfilenode p) 10))))
     (rove:ok (invalid-p (lambda (p c i) (declare (ignore c i)) (setf (pg-class-partitioning p) nil))))
     (rove:ok (invalid-p (lambda (p c i) (declare (ignore p i)) (setf (pg-class-partition-bound c) nil))))
+    ;; Canonicalizing a decoded link must never repair a mismatched child constraint.
+    (rove:ok (invalid-p (lambda (p c i)
+                          (declare (ignore p i))
+                          (setf (pg-class-partition-bound c)
+                                (make-partition-bound :parent-oid 10 :attnum 1 :name "c"
+                                                      :oid 11 :lower 5 :upper :maxvalue)))))
     (rove:ok (invalid-p (lambda (p c i)
                           (declare (ignore p i))
                           (setf (pg-column-type (aref (pg-class-columns c) 0)) :timestamp))))

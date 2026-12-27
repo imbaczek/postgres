@@ -33,8 +33,8 @@ or a signed bigint. No collation or session state is needed after coercion."
   (unless (and (typep parent-oid '(integer 1 *)) (typep attnum '(integer 1 *))
                (typep generation '(integer 1 *)) (member type '(:int8 :timestamp :timestamptz)))
     (ereport "42P17" "invalid RANGE partition descriptor"))
-  (let ((ranges (map 'simple-vector #'identity bounds))
-        (seen (make-hash-table :test #'equal)))
+  (let* ((ranges (map 'simple-vector #'identity bounds))
+         (seen (make-hash-table :test #'equal :size (* 2 (length ranges)))))
     (loop for bound across ranges
           for oid = (partition-bound-oid bound)
           for name = (partition-bound-name bound)

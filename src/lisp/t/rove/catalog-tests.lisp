@@ -1130,7 +1130,7 @@
            (transaction (make-catalog-transaction database)))
       (setf (gethash signature (database-routines database)) callee)
       (catalog-transaction-stage transaction :routine (pg-routine-signature caller) caller)
-      (rove:ok (null (catalog-transaction-validate transaction database)))
+      (rove:ok (zerop (hash-table-count (catalog-transaction-validate transaction database))))
       (catalog-transaction-stage transaction :routine signature nil)
       (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))))
 
@@ -1151,7 +1151,7 @@
         (setf (gethash signature (database-routines database)) callee
               (gethash "source" (database-tables database)) table)
         (catalog-transaction-stage creation :index "dependent" index)
-        (rove:ok (null (catalog-transaction-validate creation database)))
+        (rove:ok (eq table (gethash "source" (catalog-transaction-validate creation database))))
         ;; A concurrently dropped callee invalidates an index staged earlier.
         (remhash signature (database-routines database))
         (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate creation database)))
@@ -1160,7 +1160,7 @@
         (catalog-transaction-stage drop :routine signature nil)
         (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate drop database)))
         (catalog-transaction-stage drop :index "dependent" nil)
-        (rove:ok (null (catalog-transaction-validate drop database))))))
+        (rove:ok (eq table (gethash "source" (catalog-transaction-validate drop database)))))))
 
 (rove:deftest routine-index-cascade-follows-bound-oids
     (let* ((*backend* nil)
@@ -1225,7 +1225,8 @@
         (rove:ok (equal (routine-dependents transaction (list callee)) (list restored)))
         (remhash caller-signature (database-routines database))
         (catalog-transaction-stage transaction :routine caller-signature restored))
-      (rove:ok (null (catalog-transaction-validate transaction database)))
+      (rove:ok (eq (gethash "source" (database-tables database))
+                   (gethash "source" (catalog-transaction-validate transaction database))))
       (catalog-transaction-stage transaction :routine signature nil)
       (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))))
 
@@ -1268,12 +1269,12 @@
         (catalog-transaction-stage rename :table "source" nil)
         (catalog-transaction-stage rename :table "renamed" renamed)
         (catalog-transaction-stage change-type :table "source" changed-table)
-        (rove:ok (null (catalog-transaction-validate create database)))
+        (rove:ok (eq table (gethash "source" (catalog-transaction-validate create database))))
         (setf (gethash signature (database-routines database)) routine)
         (rove:ok (rejected drop-table "relation with OID 10001 referenced by function reader"))
         (rove:ok (rejected drop-column "column of relation with OID 10001 referenced by function reader"))
         (rove:ok (rejected drop-sequence "sequence with OID 10002 referenced by function reader"))
-        (rove:ok (null (catalog-transaction-validate rename database)))
+        (rove:ok (eq renamed (gethash "renamed" (catalog-transaction-validate rename database))))
         (rove:ok (rejected change-type "type of column of relation with OID 10001 referenced by function reader"))
         (remhash signature (database-routines database))
         (setf (gethash "source" (database-tables database)) changed-table)
@@ -1301,7 +1302,7 @@
         (rove:ok (equal '(("seed" . 10001)) dependencies))
         (catalog-transaction-stage transaction :routine (pg-routine-signature routine) routine
                                    :routine-sequence-dependencies dependencies)
-        (rove:ok (null (catalog-transaction-validate transaction database)))
+        (rove:ok (zerop (hash-table-count (catalog-transaction-validate transaction database))))
         (remhash "seed" (database-sequences database))
         (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate transaction database)))
         (setf (gethash "seed" (database-sequences database))
@@ -1684,19 +1685,16 @@
                                                                   :default-expression call))))
            (create (make-catalog-transaction database))
            (drop (make-catalog-transaction database)))
-      (flet ((rejected (transaction)
-               (handler-case (catalog-transaction-validate transaction database)
-                 (pg-error (condition) (string= "40001" (pg-error-sqlstate condition))))))
-        (setf (gethash signature (database-routines database)) routine)
-        (catalog-transaction-stage create :table "dependent" table)
-        (catalog-transaction-stage drop :routine signature nil)
-        (rove:ok (null (catalog-transaction-validate create database)))
-        (rove:ok (null (catalog-transaction-validate drop database)))
-        (remhash signature (database-routines database))
-        (rove:ok (rejected create))
-        (setf (gethash signature (database-routines database)) routine
-              (gethash "dependent" (database-tables database)) table)
-        (rove:ok (rejected drop)))))
+      (setf (gethash signature (database-routines database)) routine)
+      (catalog-transaction-stage create :table "dependent" table)
+      (catalog-transaction-stage drop :routine signature nil)
+      (rove:ok (eq table (gethash "dependent" (catalog-transaction-validate create database))))
+      (rove:ok (zerop (hash-table-count (catalog-transaction-validate drop database))))
+      (remhash signature (database-routines database))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate create database)))
+      (setf (gethash signature (database-routines database)) routine
+            (gethash "dependent" (database-tables database)) table)
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate drop database)))))
 
 (rove:deftest routine-ddl-staging-retains-oid-and-input-metadata
     (let* ((*backend* nil)
@@ -2069,6 +2067,21 @@
         (rove:ok (eq old (gethash "rel" live))))
       (setf (pg-class-indexes old) (list 91))
       (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate writer database)))))
+
+(rove:deftest catalog-transaction-validates-row-array-namespace
+    (let* ((*backend* nil)
+           (database (make-database :name "postgres" :oid 5))
+           (writer (make-catalog-transaction database))
+           (table (make-pg-class :oid 11 :name "p" :columns #()
+                                 :row-type-oid 12 :row-array-name "_p")))
+      (catalog-transaction-stage writer :table "p" table)
+      (rove:ok (eq table (gethash "p" (catalog-transaction-validate writer database))))
+      (rove:ok (null (gethash "p" (database-tables database))))
+      ;; A concurrent commit used the proposed array name for a new table.
+      (setf (gethash "_p" (database-tables database))
+            (make-pg-class :oid 13 :name "_p" :columns #()))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate writer database)))
+      (rove:ok (null (gethash "p" (database-tables database))))))
 
 (defun check-typed-point-index (column-type parameter-types key &optional (typmod -1))
   (let* ((database (make-database :oid 5 :name "point_probe"))
@@ -2879,19 +2892,16 @@
                                                   :routine-dependencies '(10001))))
            (create (make-catalog-transaction database))
            (drop (make-catalog-transaction database)))
-      (flet ((rejected (transaction)
-               (handler-case (catalog-transaction-validate transaction database)
-                 (pg-error (condition) (string= "40001" (pg-error-sqlstate condition))))))
-        (setf (gethash signature (database-routines database)) routine)
-        (catalog-transaction-stage create :table "dependent" view)
-        (catalog-transaction-stage drop :routine signature nil)
-        (rove:ok (null (catalog-transaction-validate create database)))
-        (rove:ok (null (catalog-transaction-validate drop database)))
-        (remhash signature (database-routines database))
-        (rove:ok (rejected create))
-        (setf (gethash signature (database-routines database)) routine
-              (gethash "dependent" (database-tables database)) view)
-        (rove:ok (rejected drop)))))
+      (setf (gethash signature (database-routines database)) routine)
+      (catalog-transaction-stage create :table "dependent" view)
+      (catalog-transaction-stage drop :routine signature nil)
+      (rove:ok (eq view (gethash "dependent" (catalog-transaction-validate create database))))
+      (rove:ok (zerop (hash-table-count (catalog-transaction-validate drop database))))
+      (remhash signature (database-routines database))
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate create database)))
+      (setf (gethash signature (database-routines database)) routine
+            (gethash "dependent" (database-tables database)) view)
+      (rove:ok (signals-sqlstate-p "40001" (catalog-transaction-validate drop database)))))
 
 (rove:deftest test-toast-catalog-ownership-roundtrip
     (let* ((toast (make-pg-toast :oid 100 :relfilenode 101 :index-oid 102
