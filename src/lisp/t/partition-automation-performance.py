@@ -40,6 +40,28 @@ def reset_peak(pid):
     return reference["support"]["rss_status"](pid)[1]
 
 
+class WorkloadMeasurement:
+    """Track action windows and growth from ready through each verified result."""
+
+    def __init__(self, client, pid, counters):
+        self.client, self.pid, self.counters = client, pid, counters
+        self.ready = self.peak = reset_peak(pid)
+
+    def measure(self, name, phase, operation, workload):
+        # Keep setup and the preceding idle interval before resetting this window.
+        self.peak = max(self.peak, reference["support"]["rss_status"](self.pid)[0])
+        return reference["measure_record"](self.client, self.pid, self.counters, 1, name,
+                                           phase, operation, reset_peak(self.pid), workload)
+
+    def report(self, record):
+        # Close paired records after SQL verification and before the Lisp-only idle sample.
+        self.peak = max(self.peak, record["peak_after_kib"],
+                        reference["support"]["rss_status"](self.pid)[0])
+        record.update(cumulative_ready_rss_kib=self.ready, cumulative_peak_kib=self.peak,
+                      cumulative_peak_growth_kib=self.peak - self.ready)
+        print(json.dumps(record), flush=True)
+
+
 def catalog_bounds(client, parent):
     return sorted(client.query(
         "SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c "
@@ -66,6 +88,8 @@ def main():
             [l_pid], _ = reference["ready_processes"]([l], l_server)
             counters = ControlClient(l_server.control_socket)
             counters.control(f'(load "{HERE / "partition-automation-observe.lisp"}")')
+            c_run = WorkloadMeasurement(c, c_pid, None)
+            lisp_run = WorkloadMeasurement(l, l_pid, counters)
             for kind in ("bigint", "timestamp", "timestamptz"):
                 for count in args.counts:
                     suffix = "idx" if args.indexed_payload else "plain"
@@ -105,15 +129,10 @@ def main():
 
                     workload = dict(key_type=kind, leaves=count, create=2,
                                     analyze=2, indexed_ascii127=args.indexed_payload)
+                    phase = f"{kind}_{count}_{suffix}"
                     with selected_partition_job(l_server, l, l_parent):
-                        c_result = reference["measure_record"](
-                            c, c_pid, None, 1, "P18.automation", f"{kind}_{count}_{suffix}",
-                            c_batch, reset_peak(c_pid), workload,
-                        )
-                        l_result = reference["measure_record"](
-                            l, l_pid, counters, 1, "P18.automation", f"{kind}_{count}_{suffix}",
-                            l_batch, reset_peak(l_pid), workload,
-                        )
+                        c_result = c_run.measure("P18.automation", phase, c_batch, workload)
+                        l_result = lisp_run.measure("P18.automation", phase, l_batch, workload)
                     expected = catalog_bounds(c, c_parent)
                     assert len(expected) == count + 2
                     assert catalog_bounds(l, l_parent) == expected
@@ -127,18 +146,15 @@ def main():
                         f"WHERE i.inhparent='{l_parent}'::regclass "
                         "AND s.autoanalyze_count > 0"
                     ) == [["2"]]
-                    print(json.dumps(c_result), flush=True)
-                    print(json.dumps(l_result), flush=True)
+                    c_run.report(c_result)
+                    lisp_run.report(l_result)
                     if count == args.counts[-1]:
-                        idle = reference["measure_record"](
-                            l, l_pid, counters, 1, "P18.automation.idle",
-                            f"{kind}_{count}_{suffix}",
-                            lambda client: time.sleep(1.1),
-                            reset_peak(l_pid),
+                        idle = lisp_run.measure(
+                            "P18.automation.idle", phase, lambda client: time.sleep(1.1),
                             dict(key_type=kind, leaves=count,
                                  indexed_ascii127=args.indexed_payload),
                         )
-                        print(json.dumps(idle), flush=True)
+                        lisp_run.report(idle)
                     l.query(
                         f"SELECT configure_partition_automation('{l_parent}'::regclass, false)"
                     )
