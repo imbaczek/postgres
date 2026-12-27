@@ -685,6 +685,41 @@
          (btree-forget scalar)
          (btree-forget grouped))))))
 
+(cl-spec:defproperty checked-group-insertion-gaps
+    ((turn (range integer 1 63)) (stride (range integer 1 16)) (limit (range integer 0 64)))
+  (:about btree-offer-checked-group)
+  (:trials (:normal 64))
+  ;; Odd incoming keys occupy gaps between the existing even keys.
+  ;; Test a direction change, including keys in the same original gap.
+  (dolist (descending '(nil t) t)
+    (let* ((keys (make-array 64))
+           (pending (make-array 64))
+           (links (make-array 64 :initial-element nil))
+           (slots (make-array 64))
+           (present (loop for i from 1 to 64 by stride collect (* 2 i)))
+           (offered 0))
+      (dotimes (i 64)
+        (let* ((rank (if (< i turn) i (+ turn (- 63 i))))
+               (value (1+ (* 2 (if descending (- 63 rank) rank)))))
+          (setf (svref keys i) (encode-index-key (list value) '(:int4))
+                (svref pending i) value
+                (svref slots i) (1+ (count-if (lambda (k) (< k value)) present)))
+          (when (< i 63) (setf (svref links i) (1+ i)))))
+      (btree-offer-checked-group
+       keys (make-btree-insert-groups :links links :slots slots) 0 pending
+       (lambda (key value slot)
+         (assert (eq key (svref keys offered)))
+         (when (<= offered turn) (assert slot))
+         (when slot (assert (= slot (1+ (count-if (lambda (k) (< k value)) present)))))
+         (prog1 (< offered limit)
+           (push value present)
+           (incf offered))))
+      (assert (= offered (min 64 (1+ limit))))
+      (assert (loop for i below 64 always (eq (< i limit) (null (svref pending i))))))))
+
+(rove:deftest test-checked-group-gaps
+    (unit-check-property 'checked-group-insertion-gaps))
+
 (rove:deftest test-checked-groups
     (unit-check-property 'checked-groups-match-scalar-splits))
 
@@ -733,52 +768,70 @@
 (rove:deftest test-grouped-build-order
     (unit-check-property 'grouped-build-retains-physical-order))
 
-(rove:deftest grouped-build-refreshes-after-split
-    (call-with-wal-scan-test-files
-     nil 0
-     (lambda ()
-       (let* ((*relation-streams* (make-hash-table :test #'equal))
-              (*wal-ready* nil)
-              (*backend* (make-backend :xid 44))
-              (node 8819)
-              (count 256)
-              (keys (make-array count))
-              (payload (make-string 200 :initial-element #\x))
-              (tids (loop for i downfrom (1- count) to 0
-                          do (setf (svref keys (- count 1 i))
-                                   (encode-index-key (list (1+ (* 2 i)) payload) '(:int4 :text)))
-                          collect (cons (1+ (* 2 i)) 1)))
-              (route (symbol-function 'btree-route-build-leaves))
-              (starts nil))
-         (unwind-protect
-              (progn
-                (btree-init node)
-                ;; Seed multiple leaves with even keys, then interleave
-                ;; odd keys so a split leaves a scattered suffix.
+(defun check-btree-batch-refresh (node mode)
+  "Check the rerouting budget for builds and a descending unique batch."
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*relation-streams* (make-hash-table :test #'equal))
+            (*wal-ready* nil)
+            (*backend* (make-backend :xid 44))
+            (scattered-p (eq mode :scattered))
+            (count 256)
+            (keys (make-array count))
+            (payload (make-string 200 :initial-element #\x))
+            (tids (loop for i downfrom (1- count) to 0
+                        do (setf (svref keys (- count 1 i))
+                                 (encode-index-key (list (1+ (* 2 i)) payload) '(:int4 :text)))
+                        collect (cons (1+ (* 2 i)) 1)))
+            (route (symbol-function 'btree-route-batch-leaves))
+            (starts nil))
+       (unwind-protect
+            (progn
+              (btree-init node)
+              ;; Seeding even keys forces a build to scatter across old leaves.
+              ;; Otherwise both writers see only one old leaf. The sorted build
+              ;; can append to the right edge, the descending batch cannot.
+              (when scattered-p
                 (with-btree-relation-lock (node)
                   (loop for i below (* 2 count) by 2
                         do (btree-insert-unlocked node
                                                   (encode-index-key (list i payload) '(:int4 :text))
-                                                  i 1)))
-                (setf (symbol-function 'btree-route-build-leaves)
-                      (lambda (target keys leaves start scratch)
-                        (prog1 (funcall route target keys leaves start scratch)
-                          (when (= node target)
-                            (push (list start (svref leaves start)) starts)))))
-                (with-btree-relation-lock (node)
-                  (let ((before (buf-nblocks node)))
-                    (btree-insert-build-batch node keys count tids nil 49152)
-                    (rove:ok (> (buf-nblocks node) before)))
-                  (rove:ok (zerop (first (car (last starts)))))
-                  (rove:ok (some (lambda (entry) (plusp (first entry))) starts))
-                  (rove:ok (<= (loop for (start) in starts sum (- count start)) (* 2 count)))
-                  (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
-                    (rove:ok (loop for i below (* 2 count)
-                                   always (equal (cons i 1) (btree-scan-next-tid cursor))))
-                    (rove:ok (null (btree-scan-next-tid cursor))))))
-           (setf (symbol-function 'btree-route-build-leaves) route)
-           (smgr-close-all)
-           (btree-forget node))))))
+                                                  i 1))))
+              (setf (symbol-function 'btree-route-batch-leaves)
+                    (lambda (target keys leaves start scratch)
+                      (prog1 (funcall route target keys leaves start scratch)
+                        (when (= node target)
+                          (push (cons start (length keys)) starts)))))
+              (with-btree-relation-lock (node)
+                (let ((before (buf-nblocks node)))
+                  (if (eq mode :checked)
+                      (let ((groups (btree-probe-insert-groups node keys)))
+                        (assert groups)
+                        (btree-insert-checked-groups node groups keys tids nil))
+                      (btree-insert-build-batch node keys count tids nil 49152))
+                  (rove:ok (> (buf-nblocks node) before)))
+                (let ((initial (car (last starts))))
+                  (rove:ok (zerop (car initial)))
+                  (if (eq mode :rightmost)
+                      (rove:ok (= 1 (length starts)))
+                      (rove:ok (some (lambda (entry) (plusp (car entry))) starts)))
+                  (rove:ok (<= (loop for (start . n) in starts sum (- n start))
+                               (* 2 (cdr initial)))))
+                (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                  (rove:ok (loop for i from (if scattered-p 0 1) below (* 2 count) by (if scattered-p 1 2)
+                                 always (equal (cons i 1) (btree-scan-next-tid cursor))))
+                  (rove:ok (null (btree-scan-next-tid cursor))))))
+         (setf (symbol-function 'btree-route-batch-leaves) route)
+         (smgr-close-all)
+         (btree-forget node))))))
+
+(rove:deftest grouped-build-refreshes-after-split
+    (check-btree-batch-refresh 8819 :scattered)
+  (check-btree-batch-refresh 8824 :rightmost))
+
+(rove:deftest checked-group-refreshes-after-split
+    (check-btree-batch-refresh 8823 :checked))
 
 (cl-spec:defproperty private-postings-match-ordinary-packing
     ((seed (range integer 0 65535)) (groups (range integer 1 32)))

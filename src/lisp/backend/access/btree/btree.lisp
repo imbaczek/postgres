@@ -2566,24 +2566,40 @@ Keys in the same gap are distinct and must be compared directly."
                 count (or (< other at)
                           (and (= other at) (key< (svref keys j) (svref keys i))))))))
 
+(defun btree-offer-checked-group (keys groups start pending offer)
+  "Reuse the original insertion gaps for distinct, physically absent keys.
+In descending order none of the earlier inserts shifts this gap. In
+ascending order all of them do. After a turn, count the earlier inserts
+only for a short prefix, then let OFFER search the current page."
+  (let ((links (btree-insert-groups-links groups))
+        (slots (btree-insert-groups-slots groups)))
+    (loop with ascending = t with descending = t
+          for i = start then next while i
+          for rank from 0
+          for next = (svref links i)
+          for key = (svref keys i)
+          for gap = (svref slots i)
+          for slot = (cond (descending gap)
+                           (ascending (+ gap rank))
+                           ((< rank 16) (btree-adjusted-insert-slot keys slots links start i)))
+          while (funcall offer key (svref pending i) slot)
+          do (setf (svref pending i) nil)
+             (when (and next (or ascending descending))
+               (if (key< key (svref keys next))
+                   (setf descending nil)
+                   (setf ascending nil))))))
+
 (defun btree-insert-checked-groups (node groups keys tids scratch)
   "Consume GROUPS before releasing the writer lock or splitting a leaf.
 Retry every unconsumed suffix in input order by descending from the root."
-  (let ((links (btree-insert-groups-links groups))
-        (slots (btree-insert-groups-slots groups))
+  (let ((slots (btree-insert-groups-slots groups))
         (pending (coerce tids 'simple-vector)))
     (maphash
      (lambda (target start)
        (btree-fill-checked-leaf
         node target (svref keys start)
         (lambda (offer)
-          ;; Bound the adjustment work on dense leaves. After a short
-          ;; prefix it is cheaper to search the current page directly.
-          (loop for i = start then (svref links i) while i
-                for rank from 0
-                for slot = (and (< rank 16) (btree-adjusted-insert-slot keys slots links start i))
-                while (funcall offer (svref keys i) (svref pending i) slot)
-                do (setf (svref pending i) nil)))))
+          (btree-offer-checked-group keys groups start pending offer))))
      (btree-insert-groups-heads groups))
     (let ((first (position-if #'identity pending)))
       (when first
@@ -2598,20 +2614,17 @@ Retry every unconsumed suffix in input order by descending from the root."
                    (entries (loop with index = 0 for i from start below (length pending)
                                   for tid = (svref pending i) when tid
                                   do (setf (svref remaining index) (svref keys i)) (incf index)
-                                  and collect tid))
-                   ;; The previous rank and linkage proofs have expired.
-                   ;; SLOTS now has room for every new leaf hint.
-                   (route (make-btree-insert-route
-                           :checked-leaves (when (> count 1)
-                                             (btree-route-build-leaves node remaining slots 0 scratch)))))
-              (btree-insert-batch-unlocked node route remaining 0 1 entries scratch)))))))
+                                  and collect tid)))
+              ;; After the first scalar write the old lower bounds are unusable.
+              ;; Reuse their vector only as storage for fresh downlinks.
+              (btree-insert-routed-batch node remaining entries scratch slots)))))))
   (values))
 
 (defun btree-insert-batch-unlocked (node route keys position stride tids scratch &optional refresh)
   "Insert one index's column of the prepared key matrix in input order.
 The writer lock protects ROUTE through every page batch and split.
-Only sorted builds supply REFRESH. It may repopulate invalidated hints
-starting at the first unwritten row, after the scalar write completes."
+REFRESH may reroute the unwritten suffix after a scalar split. Reuse
+no checked downlinks across that split, even if the root did not change."
   (loop with row = 0
         while tids
         for leaves = (btree-insert-route-checked-leaves route)
@@ -2672,12 +2685,12 @@ a full leaf. On overlap or segmented keys, finish the entire run individually."
            (setf (btree-leaf-posting-count posting) (- left added)
                  (btree-leaf-posting-entries posting) (nthcdr added entries))))
 
-(defun btree-route-build-leaves (node keys leaves start scratch)
+(defun btree-route-batch-leaves (node keys leaves start scratch)
   "Fill LEAVES from START through the end of the key batch in input order.
 Restart from the current root even if only a leaf appears to have split.
 All branch borrows end before the caller resumes writes."
   (multiple-value-bind (level root) (btree-read-meta node)
-    (fill leaves root :start start)
+    (fill leaves root :start start :end (length keys))
     (loop repeat level do
       (call-with-buf-read-page-cache
        node
@@ -2689,13 +2702,32 @@ All branch borrows end before the caller resumes writes."
        scratch)))
   leaves)
 
+(defun btree-insert-routed-batch (node keys tids scratch leaves &key sorted-p)
+  "Route a dense batch from the current root under the index writer lock.
+After a split recompute at most one batch worth of downlinks in total.
+Only sorted builds can use matching old endpoints to predict a single
+leaf run and let the rightmost append path handle it. Unordered inserts
+can cross many leaves or run backwards even within one old leaf."
+  (let* ((count (length keys))
+         (route (make-btree-insert-route
+                 :checked-leaves (when (> count 1)
+                                   (btree-route-batch-leaves node keys leaves 0 scratch))))
+         (budget count))
+    (flet ((refresh (start)
+             (let ((remaining (- count start)))
+               (when (and (<= 2 remaining budget)
+                          (or (not sorted-p)
+                              (/= (svref leaves start) (svref leaves (1- count)))))
+                 (decf budget remaining)
+                 (setf (btree-insert-route-checked-leaves route)
+                       (btree-route-batch-leaves node keys leaves start scratch))))))
+      (declare (dynamic-extent #'refresh))
+      (btree-insert-batch-unlocked node route keys 0 1 tids scratch #'refresh))))
+
 (defun btree-insert-grouped-build-batch (node keys count tids)
   "Order a nonunique build batch by key and route one level at a time.
 Equal keys retain physical TID order. Ordered probes share a branch
-page until the next downlink, including when dirty pages have spilled.
-After a split invalidates the hints, reroute at most COUNT keys
-in total. Leave single-leaf suffixes to the ordinary writer, which
-already handles runs of rightmost appends without probing every key."
+page until the next downlink, including when dirty pages have spilled."
   (let* ((rows (loop for tid in tids for i from 0 collect (cons (svref keys i) tid)))
          (ordered (stable-sort rows #'key< :key #'car))
          (grouped (make-array count))
@@ -2704,21 +2736,7 @@ already handles runs of rightmost appends without probing every key."
     (loop for cell on ordered for i from 0
           do (setf (svref grouped i) (caar cell)
                    (car cell) (cdar cell)))
-    (let* ((leaves (make-array count))
-           (route (make-btree-insert-route
-                   :checked-leaves (btree-route-build-leaves node grouped leaves 0 scratch)))
-           (reroute-budget count))
-      (flet ((refresh (start)
-               (let ((remaining (- count start)))
-                 ;; The old endpoints estimate locality only. Never write
-                 ;; through a downlink from before the split.
-                 (when (and (<= 2 remaining reroute-budget)
-                            (/= (svref leaves start) (svref leaves (1- count))))
-                   (decf reroute-budget remaining)
-                   (setf (btree-insert-route-checked-leaves route)
-                         (btree-route-build-leaves node grouped leaves start scratch))))))
-        (declare (dynamic-extent #'refresh))
-        (btree-insert-batch-unlocked node route grouped 0 1 ordered scratch #'refresh)))))
+    (btree-insert-routed-batch node grouped ordered scratch (make-array count) :sorted-p t)))
 
 (defun btree-insert-build-batch (node keys count tids unique remaining)
   "Pack dense duplicates in a bounded nonunique build batch under the writer lock.
