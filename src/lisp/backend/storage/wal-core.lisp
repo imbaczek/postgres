@@ -896,6 +896,21 @@ EXCLUSIVE-P is for a private vector whose bytes already went to spill storage."
 (defvar *wal-insert-spill-buffer* nil
   "Private last spilled heap page for an INSERT SELECT target.")
 
+(defun wal-transfer-dirty-slot (spool slot bytes operation &optional (start 0))
+  "Transfer one dirty page in its owner's accounting domain.
+Slot reuse incurs no growth charge. Use positional I/O throughout this spool
+so a page can go directly into a WAL payload without resetting a stream cursor."
+  (call-with-wal-spool-owner
+   spool
+   (lambda ()
+     (let ((write-p (ecase operation
+                      (:read nil)
+                      (:rewrite t)
+                      (:extend (query-temp-account-space (logical-spool-path spool) +blcksz+) t))))
+       (unless (= +blcksz+ (port-transfer-file-bytes (sb-sys:fd-stream-fd (logical-spool-stream spool))
+                                                     bytes +blcksz+ (* slot +blcksz+) write-p start))
+         (error "truncated dirty page scratch"))))))
+
 (defun wal-dirty-new-reference (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
   "Own PAGE in memory or an immutable scratch slot before publishing it.
 T copies the workspace for a resident reference. :RECYCLE transfers a page
@@ -930,15 +945,7 @@ directly and permits recycling. NIL transfers it without recycling."
                                (prog1 (wal-dirty-store-next-slot store)
                                  (incf (wal-dirty-store-next-slot store)))))
                      (checksum (wal-dirty-checksum key page)))
-                (call-with-wal-spool-owner
-                 spool
-                 (lambda ()
-                   (unless free
-                     (query-temp-account-space (logical-spool-path spool) +blcksz+))
-                   (unless (file-position (logical-spool-stream spool) (* slot +blcksz+))
-                     (error "cannot seek dirty page scratch"))
-                   (write-sequence page (logical-spool-stream spool))
-                   (finish-output (logical-spool-stream spool))))
+                (wal-transfer-dirty-slot spool slot page (if free :rewrite :extend))
                 (incf (wal-dirty-store-disk-refs store))
                 (let ((reference (make-wal-dirty-reference :store store :key key :backing slot :checksum checksum
                                                            :leaf-base-lsn leaf-base-lsn
@@ -959,18 +966,8 @@ directly and permits recycling. NIL transfers it without recycling."
 (defun wal-dirty-fill-spilled-page (key reference destination start)
   "Read and validate the spill slot directly into a private destination span."
   (handler-case
-      (let* ((store (wal-dirty-reference-store reference))
-             (spool (wal-dirty-store-spool store))
-             (end (+ start +blcksz+)))
-        (call-with-wal-spool-owner
-         spool
-         (lambda ()
-           (unless (file-position (logical-spool-stream spool)
-                                  (* (wal-dirty-reference-slot reference) +blcksz+))
-             (error "cannot seek dirty page scratch"))
-           (unless (= end (read-sequence destination (logical-spool-stream spool)
-                                         :start start :end end))
-             (error "truncated dirty page scratch"))))
+      (let ((spool (wal-dirty-store-spool (wal-dirty-reference-store reference))))
+        (wal-transfer-dirty-slot spool (wal-dirty-reference-slot reference) destination :read start)
         (unless (= (wal-dirty-checksum key destination start) (wal-dirty-reference-checksum reference))
           (error "dirty page scratch checksum mismatch"))
         destination)

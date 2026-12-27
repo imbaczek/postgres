@@ -112,6 +112,16 @@
          (dotimes (block 96) (wal-buffer-write 7310 block page))
          (rove:ok (= 96 (wal-buffer-nblocks 7310)))
          (rove:ok (eq *wal-page-cache* (car *wal-page-cache-extents*)))
+         ;; A private reader has a different WAL lock. Even a large map
+         ;; must leave the primary's extent index untouched.
+         (let ((primary *wal-page-cache-extents*)
+               (*wal-lock* (sb-thread:make-mutex))
+               (*wal-page-cache* (make-wal-page-map 96)))
+           (dotimes (i 96)
+             (setf (gethash (wal-page-key 7310 (+ 7 i)) *wal-page-cache*) page))
+           (sb-thread:with-mutex (*wal-lock*)
+             (rove:ok (= 103 (wal-visible-nblocks-under-lock 7310 :main 0)))
+             (rove:ok (eq primary *wal-page-cache-extents*))))
          ;; Neither sparse writes nor replacements can shrink another fork.
          (wal-buffer-write 7311 17 page :visibility)
          (wal-buffer-write 7310 2 page)

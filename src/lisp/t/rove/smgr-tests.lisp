@@ -16,18 +16,56 @@
            (target (make-array (+ n 4) :element-type '(unsigned-byte 8) :initial-element 19))
            (sink (make-array (+ n 2) :element-type '(unsigned-byte 8)
                                      :displaced-to target :displaced-index-offset 2)))
-      (fill part 23)
+      (dotimes (i n)
+        (setf (aref part i) (mod (+ start i) 256)))
       (and (= n (port-transfer-file-bytes fd part n 5 t))
            (zerop (file-position stream))
            (= n (port-transfer-file-bytes fd sink (+ n 2) 5 nil))
            (zerop (file-position stream))
            (null (mismatch part target :start2 2 :end2 (+ n 2)))
            (every (lambda (index) (= 19 (aref target index)))
-                  (list 0 1 (+ n 2) (+ n 3)))))))
+                  (list 0 1 (+ n 2) (+ n 3)))
+           ;; START is relative to each view, including the nested backing offset.
+           (progn (fill target 19)
+                  (= n (port-transfer-file-bytes fd span n 7 t 3)))
+           (= n (port-transfer-file-bytes fd sink (1+ n) 7 nil 1))
+           (null (mismatch part target :start2 3 :end2 (+ n 3)))
+           (every (lambda (index) (= 19 (aref target index)))
+                  (list 0 1 2 (+ n 3)))
+           (zerop (file-position stream))))))
 
 (rove:deftest displaced-octet-file-io
     (unit-check-property 'displaced-octets-preserve-file-slices
                          :seed 7622 :profile :normal :expected-trials 64))
+
+(rove:deftest positional-scalar-transfer-retries-and-fails-at-the-current-byte
+    (let ((bytes (make-array 20 :element-type '(unsigned-byte 8)))
+          (calls nil))
+      (sb-sys:with-pinned-objects (bytes)
+        (let ((base (sb-sys:vector-sap bytes)))
+          (flet ((transfer (address count position)
+                   (push (list (sb-sys:sap- address base) count position) calls)
+                   (case (length calls)
+                     (1 3)
+                     (2 (sb-alien:set-errno sb-posix:eintr) -1)
+                     (3 5)
+                     (otherwise count))))
+            (rove:ok (= 16 (port-transfer-file-span (sb-sys:sap+ base 2) 16 101 t #'transfer)))
+            (rove:ok (equal (reverse calls) '((2 16 101) (5 13 104) (5 13 104) (10 8 109)))))
+          (flet ((failure (address count position)
+                   (declare (ignore address count))
+                   (if (= position 101)
+                       3
+                       (progn (sb-alien:set-errno sb-posix:eio) -1)))
+                 (no-progress (address count position)
+                   (declare (ignore address count))
+                   (if (= position 101) 3 0)))
+            (let ((message (handler-case (port-transfer-file-span base 16 101 t #'failure)
+                             (simple-error (e) (princ-to-string e)))))
+              (rove:ok (equal message (format nil "positional file write failed at byte 104 (errno ~d)"
+                                              sb-posix:eio))))
+            (rove:ok (rove:signals (port-transfer-file-span base 16 101 t #'no-progress) 'simple-error))
+            (rove:ok (= 3 (port-transfer-file-span base 16 101 nil #'no-progress))))))))
 
 (cl-spec:defproperty smgr-fork-reopen-preserves-images
     ((seed (range integer 1 2147483647)))

@@ -255,6 +255,34 @@
            (setf (symbol-function 'wal-dirty-fill-spilled-page) original)
            (clear-wal-test-page-cache))))))
 
+(rove:deftest dirty-spill-uses-exact-positioned-spans
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((key (wal-page-key 7311 3))
+              (source (page-init))
+              (result (make-array (+ +blcksz+ 24) :element-type '(unsigned-byte 8)
+                                                  :initial-element 71)))
+         (wal-buffer-write 7310 0 source)
+         (let ((file (logical-spool-stream (wal-dirty-store-spool *wal-dirty-store*))))
+           (file-position file 17)
+           (setf (aref source 100) 123)
+           (wal-buffer-write 7311 3 source)
+           (rove:ok (= 17 (file-position file)))
+           (sb-thread:with-mutex (*wal-lock*)
+             (let* ((reference (gethash key *wal-page-cache*))
+                    (end (+ 12 +blcksz+)))
+               (wal-dirty-fill-spilled-page key reference result 12)
+               (rove:ok (null (mismatch source result :start2 12 :end2 end)))
+               (rove:ok (= 71 (aref result 11) (aref result end)))
+               (rove:ok (= 17 (file-position file)))
+               ;; The destination already contains the missing byte and could
+               ;; pass the checksum if the reader failed to check its count.
+               (sb-posix:ftruncate (sb-sys:fd-stream-fd file)
+                                   (1- (* (1+ (wal-dirty-reference-slot reference)) +blcksz+)))
+               (rove:ok (rove:signals (wal-dirty-fill-spilled-page key reference result 12)
+                                      'wal-dirty-store-error)))))))
+     :resident-limit 0))
+
 (rove:deftest spilled-wal-reads-reuse-only-the-callers-private-page
     (call-with-wal-scan-test-files
      nil 0

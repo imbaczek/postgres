@@ -367,39 +367,55 @@ callers needing a coherent view across publications must compare control images.
   (fd sb-alien:int) (buffer sb-alien:system-area-pointer)
   (length sb-alien:unsigned-long) (offset sb-alien:long))
 
-(defun port-transfer-file-bytes (fd bytes size offset write-p)
-  "Transfer up to SIZE bytes at OFFSET without changing the descriptor position.
+(declaim (inline port-transfer-file-span))
+
+(defun port-transfer-file-span (address size offset write-p transfer)
+  "Retry interrupted and partial transfers, advancing both byte offsets.
+Inline TRANSFER so the pinned address stays unboxed across system calls."
+  (loop with done = 0
+        while (< done size)
+        for position = (+ offset done)
+        for count = (funcall transfer (sb-sys:sap+ address done) (- size done) position)
+        do (cond ((plusp count) (incf done count))
+                 ((zerop count)
+                  (when write-p (error "short positional file write"))
+                  (return done))
+                 (t
+                  (let ((errno (sb-alien:get-errno)))
+                    (unless (= errno sb-posix:eintr)
+                      (error "positional file ~a failed at byte ~d (errno ~d)"
+                             (if write-p "write" "read") position errno)))))
+        finally (return done)))
+
+(defun port-transfer-file-bytes (fd bytes size offset write-p &optional (start 0))
+  "Transfer up to SIZE bytes between BYTES at START and the file at OFFSET.
+Leave the file position unchanged so a spilled page can be read directly
+into a WAL record without a seek, a temporary array or a second copy.
 Borrow displaced octet storage for writes. Stage non-simple reads until the
 transfer finishes so an error cannot partially change the caller's buffer."
-  (unless (<= 0 size (length bytes)) (error "invalid positional I/O length ~d" size))
-  (let ((buffer (if (or (typep bytes '(simple-array (unsigned-byte 8) (*)))
-                        (and write-p (typep bytes '(vector (unsigned-byte 8)))))
-                    bytes
-                    (make-array size :element-type '(unsigned-byte 8))))
-        (done 0))
+  (unless (and (typep start 'fixnum) (typep size 'fixnum)
+               (<= 0 start (+ start size) (length bytes)))
+    (error "invalid positional I/O span at ~s for ~s bytes" start size))
+  (let* ((buffer (if (or (typep bytes '(simple-array (unsigned-byte 8) (*)))
+                         (and write-p (typep bytes '(vector (unsigned-byte 8)))))
+                     bytes
+                     (make-array size :element-type '(unsigned-byte 8))))
+         (buffer-start (if (eq bytes buffer) start 0))
+         (done 0))
     (when (and write-p (not (eq buffer bytes)))
-      (replace buffer bytes :end2 size))
-    (sb-kernel:with-array-data ((storage buffer) (base 0) (end size))
+      (replace buffer bytes :start2 start :end2 (+ start size)))
+    (sb-kernel:with-array-data ((storage buffer) (base buffer-start) (end (+ buffer-start size)))
       (declare (ignore end))
       (sb-sys:with-pinned-objects (storage)
-        (let ((address (sb-sys:sap+ (sb-sys:vector-sap storage) base)))
-          (loop while (< done size)
-                for count = (if write-p
-                                (%port-relation-pwrite fd (sb-sys:sap+ address done)
-                                                       (- size done) (+ offset done))
-                                (%port-relation-pread fd (sb-sys:sap+ address done)
-                                                      (- size done) (+ offset done)))
-                do (cond ((plusp count) (incf done count))
-                         ((zerop count)
-                          (when write-p (error "short positional file write"))
-                          (return))
-                         (t
-                          (let ((errno (sb-alien:get-errno)))
-                            (unless (= errno sb-posix:eintr)
-                              (error "positional file ~a failed at byte ~d (errno ~d)"
-                                     (if write-p "write" "read") (+ offset done) errno)))))))))
+        (setf done
+              (port-transfer-file-span
+               (sb-sys:sap+ (sb-sys:vector-sap storage) base) size offset write-p
+               (lambda (address count position)
+                 (if write-p
+                     (%port-relation-pwrite fd address count position)
+                     (%port-relation-pread fd address count position)))))))
     (when (and (not write-p) (not (eq buffer bytes)))
-      (replace bytes buffer :end2 done))
+      (replace bytes buffer :start1 start :end2 done))
     done))
 
 (sb-alien:define-alien-type port-relation-iovec
