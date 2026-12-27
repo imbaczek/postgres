@@ -351,7 +351,8 @@
    (condition fallback)))
 
 (defun run-partition-auto-job (parent-oid key-type clock phase source-id key basis candidate stop-p)
-  "Run one action in the dedicated backend; a later pass replans after commit."
+  "Run one action in the dedicated backend. Start a statement before DDL so
+failure aborts and releases its gates before recording an outcome or replanning."
   (unless (and (not (funcall stop-p)) (partition-auto-ready-p source-id)
                (partition-auto-current-policy-p parent-oid basis))
     (return-from run-partition-auto-job :stale))
@@ -362,14 +363,15 @@
   (unwind-protect
        (handler-case
            (let ((count
-                   (ecase phase
-                     (:create
-                      (run-partition-maintenance parent-oid clock 1 key-type
-                                                 (second basis)))
-                     (:retention
-                      (nth-value 1
-                                 (run-partition-retention
-                                  parent-oid clock 1 key-type (second basis)))))))
+                   (with-statement-snapshot (snapshot #'statement-start)
+                     (ecase phase
+                       (:create
+                        (run-partition-maintenance parent-oid clock 1 key-type
+                                                   (second basis)))
+                       (:retention
+                        (nth-value 1
+                                   (run-partition-retention
+                                    parent-oid clock 1 key-type (second basis))))))))
              (check-for-interrupts)
              (unless (and (not (funcall stop-p)) (partition-auto-ready-p source-id))
                (abort-transaction)
@@ -383,7 +385,7 @@
              :completed)
          (error (condition)
            (unless (eq (backend-state *backend*) :idle)
-             (ignore-errors (abort-transaction)))
+             (abort-transaction))
            (partition-auto-record
             source-id key phase 0 condition
             (when (and (typep condition 'pg-error)
