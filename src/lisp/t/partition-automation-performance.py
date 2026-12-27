@@ -1,4 +1,4 @@
-"""Compare automatic temporal RANGE creation with C DDL and ANALYZE on RAM."""
+"""Compare automatic RANGE creation with C DDL and ANALYZE on RAM."""
 
 import argparse
 from contextlib import closing
@@ -9,7 +9,8 @@ import runpy
 import time
 
 from interop.control_client import ControlClient
-from partitioning import Connection, c_server, owned_server
+from partitioning import (Connection, PARTITION_ACTION_PAUSE, c_server, owned_server,
+                          selected_partition_job)
 
 
 HERE = Path(__file__).resolve().parent
@@ -33,13 +34,18 @@ def create_leaf(client, parent, index, kind, day):
     )
 
 
-def wait_for(predicate, timeout=30):
-    deadline = time.monotonic() + timeout
-    while True:
-        if predicate():
-            return
-        assert time.monotonic() < deadline, "automatic partition work did not finish"
-        time.sleep(0.1)
+def reset_peak(pid):
+    """Use a fresh high-water mark for each workload, including idle samples."""
+    Path(f"/proc/{pid}/clear_refs").write_text("5")
+    return reference["support"]["rss_status"](pid)[1]
+
+
+def catalog_bounds(client, parent):
+    return sorted(client.query(
+        "SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c "
+        "JOIN pg_inherits i ON i.inhrelid=c.oid "
+        f"WHERE i.inhparent='{parent}'::regclass"
+    ))
 
 
 def main():
@@ -59,6 +65,7 @@ def main():
             [c_pid], _ = reference["ready_processes"]([c], None)
             [l_pid], _ = reference["ready_processes"]([l], l_server)
             counters = ControlClient(l_server.control_socket)
+            counters.control(f'(load "{HERE / "partition-automation-observe.lisp"}")')
             for kind in ("bigint", "timestamp", "timestamptz"):
                 for count in args.counts:
                     suffix = "idx" if args.indexed_payload else "plain"
@@ -82,22 +89,7 @@ def main():
                         f"SELECT configure_partition_maintenance('{l_parent}'::regclass, "
                         f"{bound(kind, day, 0)}::{kind}, {stride}, 1)"
                     )
-                    point = "before-partition-auto-action"
-                    marker = l_server.data / "pg_wal" / f"test-paused-{point}"
-                    resume = l_server.data / "pg_wal" / f"test-resume-{point}"
-                    l_server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-                    l.query(
-                        f"SELECT configure_partition_automation('{l_parent}'::regclass, true)"
-                    )
-                    wait_for(marker.exists)
-                    l_server.control("(setf pg::*wal-test-pause-at* nil)")
-                    parent_oid = int(l.query(
-                        f"SELECT oid FROM pg_class WHERE relname='{l_parent}'"
-                    )[0][0])
-                    c_ready = reference["support"]["rss_status"](c_pid)[1]
-                    l_ready = reference["support"]["rss_status"](l_pid)[1]
-                    Path(f"/proc/{c_pid}/clear_refs").write_text("5")
-                    Path(f"/proc/{l_pid}/clear_refs").write_text("5")
+                    resume = l_server.data / "pg_wal" / f"test-resume-{PARTITION_ACTION_PAUSE}"
 
                     def c_batch(client):
                         for index in (0, 1):
@@ -107,41 +99,28 @@ def main():
 
                     def l_batch(client):
                         resume.touch()
-                        def complete():
-                            state = l_server.control(
-                                  "(pg::with-catalog-read-lock "
-                                  "(let* ((db (gethash \"postgres\" "
-                                  "(pg::catalog-databases pg::*catalog*))) "
-                                  "(parent (loop for table being the hash-values of "
-                                  "(pg::database-tables db) "
-                                  f"when (eql (pg::pg-class-oid table) {parent_oid}) "
-                                  "return table))) "
-                                  "(and parent "
-                                  "(zerop (pg::partition-auto-pending-analyze-count db parent)) "
-                                  "(sb-thread:with-mutex (pg::*partition-auto-lock*) "
-                                  "(loop for key being the hash-keys of "
-                                  "pg::*partition-auto-entries* using (hash-value entry) "
-                                  f"thereis (and (eql (second key) {parent_oid}) "
-                                  "(>= (pg::partition-auto-entry-work entry) 2)))))))"
-                            )
-                            return "T" in state.splitlines()
-                        wait_for(complete)
+                        reply = counters.control(
+                            f'(wait-for-partition-work "{l_parent}" {count} 2)', timeout=35)
+                        assert "T" in reply.splitlines(), reply
 
                     workload = dict(key_type=kind, leaves=count, create=2,
                                     analyze=2, indexed_ascii127=args.indexed_payload)
-                    c_result = reference["measure_record"](
-                        c, c_pid, None, 1, "P18.automation", f"{kind}_{count}_{suffix}",
-                        c_batch, c_ready, workload,
-                    )
-                    l_result = reference["measure_record"](
-                        l, l_pid, counters, 1, "P18.automation", f"{kind}_{count}_{suffix}",
-                        l_batch, l_ready, workload,
-                    )
-                    for client, parent in ((c, c_parent), (l, l_parent)):
-                        assert client.query(
-                            "SELECT count(*) FROM pg_inherits "
-                            f"WHERE inhparent='{parent}'::regclass"
-                        ) == [[str(count + 2)]]
+                    with selected_partition_job(l_server, l, l_parent):
+                        c_result = reference["measure_record"](
+                            c, c_pid, None, 1, "P18.automation", f"{kind}_{count}_{suffix}",
+                            c_batch, reset_peak(c_pid), workload,
+                        )
+                        l_result = reference["measure_record"](
+                            l, l_pid, counters, 1, "P18.automation", f"{kind}_{count}_{suffix}",
+                            l_batch, reset_peak(l_pid), workload,
+                        )
+                    expected = catalog_bounds(c, c_parent)
+                    assert len(expected) == count + 2
+                    assert catalog_bounds(l, l_parent) == expected
+                    assert l.query(
+                        "SELECT work_performed, pending_analyze "
+                        f"FROM partition_maintenance_status('{l_parent}'::regclass)"
+                    ) == [["2", "0"]]
                     assert l.query(
                         "SELECT count(*) FROM pg_stat_user_tables s "
                         "JOIN pg_inherits i ON s.relid=i.inhrelid "
@@ -155,7 +134,7 @@ def main():
                             l, l_pid, counters, 1, "P18.automation.idle",
                             f"{kind}_{count}_{suffix}",
                             lambda client: time.sleep(1.1),
-                            reference["support"]["rss_status"](l_pid)[1],
+                            reset_peak(l_pid),
                             dict(key_type=kind, leaves=count,
                                  indexed_ascii127=args.indexed_payload),
                         )
