@@ -1230,8 +1230,13 @@
              (*wal-end-lsn* 0)
              (*wal-poisoned* nil)
              (*wal-writer-defers-fail-stop-p* t)
-             (payload (make-array (+ 17 (* 8 +blcksz+)) :element-type '(unsigned-byte 8)
-                                                        :initial-element 7))
+             (size (+ 17 (* 8 +blcksz+)))
+             (storage (make-array (+ 55 size) :element-type '(unsigned-byte 8) :initial-element 239))
+             (window (make-array (+ 23 size) :element-type '(unsigned-byte 8)
+                                             :displaced-to storage :displaced-index-offset 13))
+             (payload (fill (make-array size :element-type '(unsigned-byte 8)
+                                             :displaced-to window :displaced-index-offset 7)
+                            7))
              (deletes '(13 178 4294967294))
              (expected (if chunked
                            (wal-encode-record +wal-record-catalog-chunk+ 0 0
@@ -1241,8 +1246,8 @@
              (actual (make-array (length expected) :element-type '(unsigned-byte 8))))
         (if chunked
             (wal-append-catalog-chunks payload 1)
-            (wal-append-record +wal-record-catalog+ 0 payload 0 (length payload) nil
-                               (wal-encode-catalog-prefix (length payload) deletes)))
+            (wal-append-catalog-slice +wal-record-catalog+ payload
+                                      (wal-encode-catalog-prefix (length payload) deletes)))
         (finish-output stream)
         (rove:ok (= (length expected) *wal-end-lsn* (file-position stream)))
         (file-position stream 0)

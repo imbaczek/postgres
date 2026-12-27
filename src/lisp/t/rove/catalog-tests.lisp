@@ -3025,7 +3025,7 @@
          (multiple-value-bind (nodes bytes)
              (wal-decode-catalog-payload
               (catalog-image-bytes view (lambda (size)
-                                          (wal-encode-catalog-prefix size deletes :reserve-image t))))
+                                          (wal-encode-catalog-prefix size deletes :allocate-payload #'make-catalog-octets))))
            (and (equal deletes nodes) (equalp expected bytes))))))
 
 (cl-spec:defproperty catalog-images-preserve-live-edits
@@ -3122,6 +3122,47 @@
         (rove:ok (equalp (join 4) #(7 97 98 99)))
         (rove:ok (rove:signals (join 3) 'simple-error))
         (rove:ok (rove:signals (join 5) 'simple-error)))))
+
+(rove:deftest catalog-publication-buffer-ownership
+    (let ((*catalog-publication-buffer* nil))
+      (flet ((private-p (v) (typep v '(simple-array (unsigned-byte 8) (*)))))
+        (with-catalog-publication-buffer (allocate)
+          (rove:ok (private-p (allocate 17))))
+        (rove:ok (null *catalog-publication-buffer*))
+        (with-write-lock
+          (with-catalog-publication-buffer (outer)
+            (let ((bytes (outer 37)))
+              (rove:ok (eq (array-displacement bytes) *catalog-publication-buffer*))
+              (fill bytes 19)
+              (with-catalog-publication-buffer (nested)
+                (let ((other (nested 73)))
+                  (rove:ok (private-p other))
+                  (fill other 23)))
+              (rove:ok (private-p (outer 5)))
+              (rove:ok (every (lambda (byte) (= byte 19)) bytes))))
+          (let ((original *catalog-publication-buffer*))
+            (with-catalog-publication-buffer (allocate)
+              (rove:ok (private-p (allocate (1+ +catalog-publication-buffer-limit+)))))
+            (rove:ok (eq original *catalog-publication-buffer*))
+            (rove:ok (rove:signals
+                      (with-catalog-publication-buffer (allocate)
+                        (fill (allocate 777) 31)
+                        (error "interrupted catalog write"))
+                      'simple-error))
+            (rove:ok (> (length *catalog-publication-buffer*) (length original))))
+          (let ((backing *catalog-publication-buffer*)
+                (part (string->bytes "short"))
+                (deletes '(37 42)))
+            (with-catalog-publication-buffer (allocate)
+              (let ((payload (catalog-join-image-chunks
+                              (list part) (length part)
+                              (lambda (n) (wal-encode-catalog-prefix n deletes :allocate-payload #'allocate)))))
+                (rove:ok (eq backing (array-displacement payload)))
+                (rove:ok (equalp payload (wal-encode-catalog-payload part deletes)))
+                (rove:ok (= 31 (aref backing (length payload))))
+                (multiple-value-bind (nodes bytes) (wal-decode-catalog-payload payload :borrow-image-p t)
+                  (rove:ok (equal nodes deletes))
+                  (rove:ok (equalp bytes part))))))))))
 
 (rove:deftest catalog-image-snapshots-and-rollback
     (let* ((*catalog* (make-catalog :cluster-identity "test"))

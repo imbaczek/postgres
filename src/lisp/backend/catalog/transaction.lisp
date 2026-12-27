@@ -995,14 +995,14 @@ forks. Both namespace entries retain their original publication checks."
     changed))
 
 (defun catalog-transaction-prepare-wal
-    (transaction database &key reset-nodes (catalog-required-p t))
+    (transaction database &key reset-nodes (catalog-required-p t) (allocate #'make-catalog-octets))
   "Return a validated catalog WAL payload and its detached database."
   (let ((view (catalog-transaction-prepare-database transaction database)))
     (when (or (catalog-invalidate-reset-table-statistics view reset-nodes)
               catalog-required-p)
       (let ((deletes (catalog-transaction-deferred-deletes transaction view)))
         (values (catalog-image-bytes view (lambda (size)
-                                            (wal-encode-catalog-prefix size deletes :reserve-image t)))
+                                            (wal-encode-catalog-prefix size deletes :allocate-payload allocate)))
                 view)))))
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)
@@ -1093,50 +1093,52 @@ Until then readers continue to see the committed fields."
                                      thereis (reset-table-storage-p table reset-nodes)))
                      (or transaction (make-catalog-transaction database)))))
             (unless view-transaction (return-from prepare-catalog))
-            (multiple-value-bind (payload view)
-                (catalog-transaction-prepare-wal view-transaction database
-                                                 :reset-nodes reset-nodes
-                                                 :catalog-required-p catalog-required-p)
-              (when payload
-                (let ((changes (prepare-catalog-logical-commit backend view-transaction database view changes))
-                      (freeze-horizons (multiple-value-list (catalog-compute-oldest-relfrozenxid view)))
-                      (updates (catalog-transaction-prepare-live-tables view-transaction database view))
-                      (fresh-nodes (loop for node being the hash-keys of
-                                                                      (catalog-transaction-provisional-nodes view-transaction)
-                                         collect node)))
-                  (return-from commit-backend-wal
-                    (multiple-value-prog1
-                        (wal-commit-transaction
-                         xid
-                         (lambda (end)
-                           ;; Publish the durable image with XIP removal, keeping
-                           ;; existing descriptor identities for admitted waiters.
-                           (sb-thread:with-mutex (*xid-lock*)
-                             (dolist (update updates)
-                               (catalog-install-live-table-update (car update) (cdr update)))
-                             (setf (database-tables database) (database-tables view)
-                                   (database-indexes database) (database-indexes view)
-                                   (database-routines database) (database-routines view)
-                                   (database-routine-oid-index database) (database-routine-oid-index view)
-                                   (database-routine-name-index database) (database-routine-name-index view)
-                                   (database-sequences database) (database-sequences view)
-                                   (database-publications database) (database-publications view)
-                                   (database-language-acls database) (database-language-acls view)
-                                   (database-native-routine-namespaces database)
-                                   (database-native-routine-namespaces view)
-                                   *catalog-oldest-relfrozenxid* (first freeze-horizons)
-                                   *catalog-earliest-table-freeze-deadline* (second freeze-horizons)
-                                   *active-xids* (delete xid *active-xids* :test #'eql))
-                             (incf *catalog-durable-generation*))
-                           (funcall completion end))
-                         :logical-changes changes :source-id source :local-durability :flush
-                         :terminal-durable-function on-durable :accepted-function on-accepted
-                         :catalog-payload payload :catalog-create-nodes fresh-nodes
-                         :catalog-database-oid catalog-database-oid
-                         :catalog-logical-ddl (catalog-transaction-logical-ddl-p view-transaction))
-                      ;; Expose replacement counters with their descriptors. The
-                      ;; normal postcommit path finds the journal consumed.
-                      (publish-maintenance-changes backend t))))))))))
+            (with-catalog-publication-buffer (allocate)
+              (multiple-value-bind (payload view)
+                  (catalog-transaction-prepare-wal view-transaction database
+                                                   :allocate #'allocate
+                                                   :reset-nodes reset-nodes
+                                                   :catalog-required-p catalog-required-p)
+                (when payload
+                  (let ((changes (prepare-catalog-logical-commit backend view-transaction database view changes))
+                        (freeze-horizons (multiple-value-list (catalog-compute-oldest-relfrozenxid view)))
+                        (updates (catalog-transaction-prepare-live-tables view-transaction database view))
+                        (fresh-nodes (loop for node being the hash-keys of
+                                                                        (catalog-transaction-provisional-nodes view-transaction)
+                                           collect node)))
+                    (return-from commit-backend-wal
+                      (multiple-value-prog1
+                          (wal-commit-transaction
+                           xid
+                           (lambda (end)
+                             ;; Publish the durable image with XIP removal, keeping
+                             ;; existing descriptor identities for admitted waiters.
+                             (sb-thread:with-mutex (*xid-lock*)
+                               (dolist (update updates)
+                                 (catalog-install-live-table-update (car update) (cdr update)))
+                               (setf (database-tables database) (database-tables view)
+                                     (database-indexes database) (database-indexes view)
+                                     (database-routines database) (database-routines view)
+                                     (database-routine-oid-index database) (database-routine-oid-index view)
+                                     (database-routine-name-index database) (database-routine-name-index view)
+                                     (database-sequences database) (database-sequences view)
+                                     (database-publications database) (database-publications view)
+                                     (database-language-acls database) (database-language-acls view)
+                                     (database-native-routine-namespaces database)
+                                     (database-native-routine-namespaces view)
+                                     *catalog-oldest-relfrozenxid* (first freeze-horizons)
+                                     *catalog-earliest-table-freeze-deadline* (second freeze-horizons)
+                                     *active-xids* (delete xid *active-xids* :test #'eql))
+                               (incf *catalog-durable-generation*))
+                             (funcall completion end))
+                           :logical-changes changes :source-id source :local-durability :flush
+                           :terminal-durable-function on-durable :accepted-function on-accepted
+                           :catalog-payload payload :catalog-create-nodes fresh-nodes
+                           :catalog-database-oid catalog-database-oid
+                           :catalog-logical-ddl (catalog-transaction-logical-ddl-p view-transaction))
+                        ;; Expose replacement counters with their descriptors. The
+                        ;; normal postcommit path finds the journal consumed.
+                        (publish-maintenance-changes backend t)))))))))))
     (macrolet ((publish-rows (&rest admission)
                  `(wal-commit-transaction xid completion :logical-changes changes :source-id source
                                                          :local-durability local-durability

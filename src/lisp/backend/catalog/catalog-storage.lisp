@@ -42,33 +42,65 @@ A failed publication may warm this cache but cannot authorize a later hit."
                 (prior (remhash object *catalog-relation-images*)))
           bytes))))
 
+(defconstant +catalog-publication-buffer-limit+ (* 1024 1024)
+  "Retain at most one MiB of catalog scratch between writes.")
+
+(defvar *catalog-publication-buffer* nil)
+(defvar *catalog-publication-buffer-in-use* nil)
+
+(defun catalog-publication-backing (size)
+  "Return writer-owned storage for one synchronous publication, or NIL for an oversized image."
+  (when (<= size +catalog-publication-buffer-limit+)
+    (when (< (length *catalog-publication-buffer*) size)
+      (setf *catalog-publication-buffer*
+            (make-array (ash 1 (integer-length (1- size))) :element-type '(unsigned-byte 8))))
+    *catalog-publication-buffer*))
+
+(defmacro with-catalog-publication-buffer ((allocate) &body body)
+  "Lend the first allocation to one local publication under writer exclusion.
+Keep the loan until both WAL insertion and file apply finish. The durable
+callback runs too early to release it. Nested calls and startup use private
+storage. The fresh view hides unused capacity from WAL lengths and checksums."
+  (let ((available (gensym "AVAILABLE")))
+    `(let ((,available (and (sb-thread:holding-mutex-p *write-lock*)
+                            (not *catalog-publication-buffer-in-use*)))
+           (*catalog-publication-buffer-in-use* t))
+       (flet ((,allocate (size)
+                (values (make-array size :element-type '(unsigned-byte 8)
+                                         :displaced-to (when (shiftf ,available nil)
+                                                         (catalog-publication-backing size)))
+                        0)))
+         (declare (dynamic-extent #',allocate))
+         ,@body))))
+
 (defun catalog-join-image-chunks (chunks size allocate)
   "Copy text fragments and space-separated relation lists into one octet vector."
   (multiple-value-bind (image offset)
-      (if allocate
-          (funcall allocate size)
-          (values (make-array size :element-type '(unsigned-byte 8)) 0))
-    (declare (type (simple-array (unsigned-byte 8) (*)) image)
-             (type fixnum offset))
-    (flet ((put (bytes)
-             (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
-             (replace image bytes :start1 offset)
-             (incf offset (length bytes))))
-      (dolist (chunk chunks)
-        (if (consp chunk)
-            (loop for (bytes . more) on chunk
-                  do (put bytes)
-                     (when more
-                       (setf (aref image offset) 32)
-                       (incf offset)))
-            (put chunk)))
-      ;; REPLACE can silently truncate the last fragment on a size mismatch.
-      (assert (= offset (length image)))
-      image)))
+      (funcall (or allocate #'make-catalog-octets) size)
+    (declare (type (vector (unsigned-byte 8)) image) (type fixnum offset))
+    (assert (= (+ offset size) (length image)))
+    (sb-kernel:with-array-data ((storage image) (start offset) (end (length image)))
+      (let ((cursor start))
+        (flet ((put (bytes)
+                 (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
+                 (replace storage bytes :start1 cursor :end1 end)
+                 (incf cursor (length bytes))))
+          (dolist (chunk chunks)
+            (if (consp chunk)
+                (loop for (bytes . more) on chunk
+                      do (put bytes)
+                         (when more
+                           (assert (< cursor end))
+                           (setf (aref storage cursor) 32)
+                           (incf cursor)))
+                (put chunk)))
+          ;; REPLACE can silently truncate the last fragment on a size mismatch.
+          (assert (= cursor end)))))
+    image))
 
 (defun catalog-image-bytes (&optional database-view allocate)
   "Emit the full readable catalog, optionally substituting one detached database.
-Given the image size, ALLOCATE must return a simple octet vector and a starting
+Given the image size, ALLOCATE must return an octet vector and a starting
 offset that leaves exactly that many bytes through the end of the vector.
 Use the normal codec for field order and the standard printer for every datum.
 Splice relation bytes directly to avoid copying the entire image through a
@@ -280,16 +312,17 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
               (logical-test-failpoint :before-catalog-event-wal-terminal))
             (let ((*catalog-logical-event-publication-p*
                     (not (null logical-event))))
-              (wal-commit-catalog
-               (catalog-image-bytes) #'write-catalog-image
-               :relation-deletes deferred-relations
-               :logical-event logical-event
-               :on-record-appended on-record-appended
-               :on-durable (when obligation
-                             (lambda (end)
-                               (if final-ddl-p
-                                   (record-final-ddl-wal-boundary obligation source end)
-                                   (record-transaction-wal-boundary obligation source end t))))))
+              (with-catalog-publication-buffer (allocate)
+                (wal-commit-catalog
+                 (catalog-image-bytes nil #'allocate) #'write-catalog-image
+                 :relation-deletes deferred-relations
+                 :logical-event logical-event
+                 :on-record-appended on-record-appended
+                 :on-durable (when obligation
+                               (lambda (end)
+                                 (if final-ddl-p
+                                     (record-final-ddl-wal-boundary obligation source end)
+                                     (record-transaction-wal-boundary obligation source end t)))))))
             (catalog-note-durable-save freeze-horizons))
         (error (condition)
           (if (> (wal-catalog-flush-generation) wal-generation)

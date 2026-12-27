@@ -2,12 +2,17 @@
 
 (in-package #:pg)
 
+(defun wal-append-catalog-slice (type payload prefix &optional (start 0) (end (length payload)))
+  "Give CRC and stream I/O the simple backing span of an exact-length catalog view."
+  (sb-kernel:with-array-data ((storage payload) (base start) (limit end))
+    (wal-append-record type 0 storage base limit nil prefix)))
+
 (defun wal-append-catalog-chunks (payload count)
   (loop for index from 0 below count
         for start = (* index +wal-catalog-chunk-size+)
         for end = (min (length payload) (+ start +wal-catalog-chunk-size+))
         for prefix = (wal-encode-catalog-chunk-payload nil index count)
-        do (wal-append-record +wal-record-catalog-chunk+ 0 payload start end nil prefix))
+        do (wal-append-catalog-slice +wal-record-catalog-chunk+ payload prefix start end))
   (values))
 
 (defun wal-defer-relation-delete (relfilenode)
@@ -165,8 +170,7 @@ Keep the no-interest decision under the same WAL lock as publication."
           (setf commit-lsn
                 (if chunked-p
                     (wal-append-record +wal-record-catalog-commit+ 0 commit-payload)
-                    (wal-append-record +wal-record-catalog+ 0 catalog-bytes
-                                       0 (length catalog-bytes) nil prefix)))
+                    (wal-append-catalog-slice +wal-record-catalog+ catalog-bytes prefix)))
           (when on-record-appended (funcall on-record-appended))
           (when (and *wal-vacuum-full-publication*
                      *wal-test-pause-at*

@@ -352,6 +352,8 @@
               (*backend* (make-backend :xid 44 :database "test" :catalog-transaction transaction))
               (*active-xids* (list 44 45))
               (*btree-relation-locks* (make-hash-table :test #'eql))
+              (*catalog-publication-buffer* nil)
+              (nested-size nil)
               (installed nil))
          (setf (gethash "test" (catalog-databases *catalog*)) database
                (gethash "heap" (database-tables database)) table)
@@ -377,9 +379,16 @@
                  (lambda (end)
                    (declare (ignore end))
                    (rove:ok (null (gethash "idx" (database-indexes database))))
-                   (rove:ok (member 44 *active-xids*)))
+                   (rove:ok (member 44 *active-xids*))
+                   ;; WAL is durable but the file writer still needs its borrowed payload.
+                   (setf nested-size (length *catalog-publication-buffer*))
+                   (with-catalog-publication-buffer (allocate)
+                     (fill (allocate nested-size) 37)))
                  nil)
-                (rove:ok installed))
+                (rove:ok installed)
+                (rove:ok (plusp nested-size))
+                (rove:ok (string= (bytes->string (catalog-image-bytes))
+                                  (uiop:read-file-string (catalog-path)))))
            (discard-transaction-replacements *backend*))))))
 
 (rove:deftest current-wal-write-excludes-buffered-wal
