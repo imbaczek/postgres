@@ -99,8 +99,23 @@ so a retained plan never sees part of a change."
   (horizon nil :read-only t)
   (retention-count nil :read-only t)
   (retention-action nil :read-only t)
+  (automatic-p nil :read-only t)
   (enabled-p t :read-only t)
   (revision 1 :read-only t))
+
+(defconstant +partition-automation-min-fixed-stride+ 60000000)
+
+(defconstant +partition-automation-min-int8-stride+ 60)
+
+(defun automatic-partition-stride-supported-p (key-type kind amount)
+  "Bound automatic work to at most one new cell per minute in its key units."
+  (case key-type
+    (:int8 (and (eq kind :fixed)
+                (>= amount +partition-automation-min-int8-stride+)))
+    ((:timestamp :timestamptz)
+     (or (eq kind :months)
+         (and (eq kind :fixed)
+              (>= amount +partition-automation-min-fixed-stride+))))))
 
 (defstruct pg-class
   oid

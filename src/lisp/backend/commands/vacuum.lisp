@@ -1023,7 +1023,9 @@ definition revision for revalidation by both automatic phases."
                  (now (get-internal-real-time))
                  (vacuum (or (eq selection :mandatory)
                              (and enabled (ordinary-vacuum-score table entry toast-p))))
-                 (analyze (and enabled (not toast-p) (autoanalyze-score table entry))))
+                 (analyze (and enabled (not toast-p)
+                               (or (autoanalyze-score table entry)
+                                   (forced-autoanalyze-target-p database table node)))))
             ;; The ANALYZE turn cannot bypass a paired vacuum's retry delay
             ;; or disqualify that vacuum by updating the density first.
             (when (and vacuum (eq selection :autoanalyze) retry-after (> (gethash key retry-after 0) now))
@@ -1085,7 +1087,8 @@ the vacuum gates are released. A skipped VACUUM also skips ANALYZE."
 
 (defun register-maintenance-job-source (name selector)
   "Register a bounded selector returning DATABASE, TABLE, NODE, the captured
-PG-CLASS-HEAP-GENERATION, and a job function.
+PG-CLASS-HEAP-GENERATION, and a job function. NODE is NIL only for a
+storage-free RANGE parent.
 A NIL database means no ready job. The job function receives a stop predicate
 and must recheck the captured incarnation under its own operation-specific gates."
   (check-type name (and symbol (not null)))
@@ -1118,8 +1121,8 @@ A selector returns a database or NIL, so :FAILED always consumes the turn."
                           :failed)))
 
 (defun dispatch-registered-maintenance-job (source stop-p)
-  "Revalidate a selected heap before giving the source a maintenance backend.
-The job must recheck the heap incarnation under its operation-specific gates."
+  "Revalidate a selected heap or storage-free RANGE parent before dispatch.
+The job must recheck its policy and catalog basis under its own gates."
   (multiple-value-bind (database table node generation job)
       (invoke-maintenance-source
        (car source)
@@ -1128,7 +1131,11 @@ The job must recheck the heap incarnation under its operation-specific gates."
            (when database
              (check-type database database)
              (check-type table pg-class)
-             (check-type node integer)
+             (check-type node (or null integer))
+             (when (null node)
+               (unless (and (pg-class-partitioning table)
+                            (null (pg-class-relfilenode table)))
+                 (error "storage-free maintenance target must be a RANGE parent")))
              (check-type job function)
              (check-type generation (integer 0)))
            (values database table node generation job))))

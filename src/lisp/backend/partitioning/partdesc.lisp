@@ -91,6 +91,12 @@ The name is only a lookup key. Never accept a newly created namesake."
                      (if (eq (partition-maintenance-policy-stride-kind policy) :months)
                          (typep (partition-maintenance-policy-stride policy) '(signed-byte 32))
                          (eq (partition-maintenance-policy-stride-kind policy) :fixed)))
+                 (member (partition-maintenance-policy-automatic-p policy) '(nil t))
+                 (or (not (partition-maintenance-policy-automatic-p policy))
+                     (automatic-partition-stride-supported-p
+                      (partition-descriptor-type descriptor)
+                      (partition-maintenance-policy-stride-kind policy)
+                      (partition-maintenance-policy-stride policy)))
                  (member (partition-maintenance-policy-enabled-p policy) '(nil t))
                  (if (null (partition-maintenance-policy-retention-count policy))
                      (null (partition-maintenance-policy-retention-action policy))

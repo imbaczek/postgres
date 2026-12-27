@@ -494,6 +494,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
   (live-delta 0)
   (analyze (make-analyze-counters))
   (analyze-retry-at 0)
+  force-analyze-target
   (vacuum-revision 0)
   (survey-next-block 0))
 

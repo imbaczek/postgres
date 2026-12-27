@@ -249,6 +249,7 @@
                    (:file "exec_table_stage")
                    (:file "exec_partition_ddl")
                    (:file "exec_statement")))
+     (:file "partitioning/partmaint-auto")
      ;; Recovery uses executor temporary storage and supplies the startup
      ;; and physical replay entry points below.
      (:file "storage/wal-recovery")

@@ -736,6 +736,7 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                ("run_partition_maintenance" '(:regclass :timestamp :int4) :int4 'run-partition-maintenance-timestamp :volatility :volatile :implicit-arguments-p t)
                ("run_partition_maintenance" '(:regclass :timestamptz :int4) :int4 'run-partition-maintenance-timestamptz :volatility :volatile :implicit-arguments-p t)
                ("configure_partition_retention" '(:regclass :int4 :text) :int8 'configure-partition-retention :volatility :volatile :implicit-arguments-p t)
+               ("configure_partition_automation" '(:regclass :bool) :int8 'configure-partition-automation :volatility :volatile :implicit-arguments-p t)
                ("run_partition_retention" '(:regclass :int8 :int4) '(:record . +partition-retention-result-fields+) '(:iterator run-partition-retention-int8) :volatility :volatile :implicit-arguments-p t)
                ("run_partition_retention" '(:regclass :timestamp :int4) '(:record . +partition-retention-result-fields+) '(:iterator run-partition-retention-timestamp) :volatility :volatile :implicit-arguments-p t)
                ("run_partition_retention" '(:regclass :timestamptz :int4) '(:record . +partition-retention-result-fields+) '(:iterator run-partition-retention-timestamptz) :volatility :volatile :implicit-arguments-p t)
@@ -1606,6 +1607,8 @@ These identities let pg_proc expose the support references of admitted routines.
       "run_partition_retention" nil ("parent" "as_of" "max_actions") nil nil 129.0f0)
      ("run_partition_retention" (:regclass :timestamptz :int4) 16011
       "run_partition_retention" nil ("parent" "as_of" "max_actions") nil nil 129.0f0)
+     ("configure_partition_automation" (:regclass :bool) 16012
+      "configure_partition_automation" nil ("parent" "enabled"))
      ("pg_get_partkeydef" (:oid) 3352 "pg_get_partkeydef")
      ("pg_get_publication_tables" (:text-array) 6119 "pg_get_publication_tables_a"
       nil ("pubnames") nil nil 1000.0f0)

@@ -577,3 +577,77 @@
                            (partition-maintenance-targets
                             descriptor origin (partition-maintenance-policy-interval restored)
                             2 origin))))))))
+
+(rove:deftest partition-automation-policy-codec-and-validation
+    (let* ((database (partition-test-database))
+           (parent (gethash "p" (database-tables database))))
+      (dolist (automatic-p '(nil t))
+        (let* ((policy (make-partition-maintenance-policy
+                        :parent-oid 10 :key-type :int8 :origin 0
+                        :stride-kind :fixed :stride 10 :horizon 2
+                        :automatic-p automatic-p))
+               (restored (partition-maintenance-policy-from-sexp
+                          (partition-maintenance-policy-to-sexp policy))))
+          (rove:ok (eq automatic-p
+                       (partition-maintenance-policy-automatic-p restored)))
+          (setf (pg-class-partition-maintenance-policy parent) restored)
+          (if automatic-p
+              (rove:ok (signals-sqlstate-p "XX001"
+                                           (validate-partition-catalog database)))
+              (rove:ok (eq database (validate-partition-catalog database))))))
+      (dolist (stride '(59 60))
+        (setf (pg-class-partition-maintenance-policy parent)
+              (make-partition-maintenance-policy
+               :parent-oid 10 :key-type :int8 :origin 0
+               :stride-kind :fixed :stride stride :horizon 2
+               :automatic-p t))
+        (if (< stride +partition-automation-min-int8-stride+)
+            (rove:ok (signals-sqlstate-p "XX001"
+                                         (validate-partition-catalog database)))
+            (rove:ok (eq database (validate-partition-catalog database)))))
+      (setf (pg-class-partition-maintenance-policy parent)
+            (make-partition-maintenance-policy
+             :parent-oid 10 :key-type :int8 :origin 0
+             :stride-kind :fixed :stride 10 :horizon 2
+             :automatic-p :invalid))
+      (rove:ok (signals-sqlstate-p "XX001" (validate-partition-catalog database))))
+  (let ((parent (make-pg-class
+                 :oid 42 :name "temporal"
+                 :partitioning (build-range-descriptor 42 1 :timestamp 1 nil))))
+    (dolist (stride '(59999999 60000000))
+      (let ((policy (make-partition-maintenance-policy
+                     :parent-oid 42 :key-type :timestamp :origin 0
+                     :stride-kind :fixed :stride stride :horizon 2
+                     :automatic-p t)))
+        (if (< stride +partition-automation-min-fixed-stride+)
+            (rove:ok (signals-sqlstate-p
+                      "XX001" (validate-partition-maintenance-policy parent policy)))
+            (rove:ok (null (validate-partition-maintenance-policy parent policy))))))))
+
+(rove:deftest partition-automation-bigint-uses-unix-seconds
+    (let ((policy (make-partition-maintenance-policy
+                   :parent-oid 42 :key-type :int8 :origin 0
+                   :stride-kind :fixed :stride 60 :horizon 1
+                   :automatic-p t)))
+      (rove:ok (= (partition-auto-policy-clock policy 0) 946684800))
+      (rove:ok (= (partition-auto-policy-clock policy -946684800000001) -1))))
+
+(rove:deftest forced-partition-analyze-honors-leaf-options-and-incarnation
+    (let* ((database (partition-test-database))
+           (child (gethash "c" (database-tables database)))
+           (*maintenance-counters* (make-hash-table :test #'eql))
+           (entry (ensure-maintenance-counters-under-lock
+                   (pg-class-relfilenode child))))
+      (setf (maintenance-counters-force-analyze-target entry)
+            (list (database-oid database) (pg-class-oid child)
+                  (pg-class-relfilenode child)
+                  (pg-class-heap-generation child)))
+      (rove:ok (forced-autoanalyze-target-p
+                database child (pg-class-relfilenode child)))
+      (setf (pg-class-autovacuum-options child) '(:autovacuum_enabled nil))
+      (rove:ok (null (forced-autoanalyze-target-p
+                      database child (pg-class-relfilenode child))))
+      (setf (pg-class-autovacuum-options child) nil)
+      (incf (pg-class-heap-generation child))
+      (rove:ok (null (forced-autoanalyze-target-p
+                      database child (pg-class-relfilenode child))))))

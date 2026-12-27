@@ -17,8 +17,8 @@ OwnedLisp = fixture["OwnedLisp"]
 
 
 @contextmanager
-def owned_server():
-    server = OwnedLisp()
+def owned_server(parameters=()):
+    server = OwnedLisp(parameters=parameters)
     try:
         server.start()
         yield server

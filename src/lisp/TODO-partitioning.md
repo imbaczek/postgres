@@ -654,8 +654,59 @@ The final post-review revision repeated both matrices: unindexed CPU ranged
 0.15–4.72× C with the same two crowded eight-leaf DROP outliers; indexed
 CPU ranged 0.20–2.63× C.
 
+### 4. Automatic temporal maintenance
+
+`configure_partition_automation(parent, enabled)` opt-ins a configured
+bigint, timestamp or timestamptz RANGE parent. The flag is durable and revises the
+policy; grid and retention changes preserve it. Automatic bigint policy
+keys are Unix seconds since 1970-01-01 00:00:00 UTC. Fixed time and bigint
+strides must be at least one minute in their respective units, so a short
+grid cannot demand unbounded leaf creation from the one-action scheduler.
+
+One P14 source scans writable catalog state for the oldest eligible parent.
+Each turn creates one missing grid cell or performs one retention action in
+a dedicated backend transaction. Creation and retention alternate when both
+are due. The existing parent relation gate serializes manual and automatic
+work. The automatic job rechecks the captured policy revision under that
+gate, so a concurrent disable or reconfiguration wins before staging if it
+gets the gate first. Each turn has a five-second statement deadline; errors
+back off per parent, and a policy or descriptor change resets the retry
+basis. Eligible parents rank by last attempt; idle plans pause until a
+structural change or a capped clock recheck, and fast clock cells cannot
+erase an error backoff. Promotion clears the former source's queue and replans from the
+committed catalog. Committed new leaves enter P15's coalesced forced ANALYZE
+marker on the heap maintenance counter, which retains the exact incarnation through admission and
+discards stale or detached leaves.
+
+The RAM-disk integration schedule covers zero extension-worker capacity,
+transactional opt-in rollback, creation and retention, committed-leaf
+ANALYZE for temporal and bigint keys, a long reader lock with bounded retry, concurrent disable at the
+action boundary, two-parent fairness, standby suppression and promotion.
+Rove covers the policy codec and catalog validation. The native routine
+inventory includes OID 16012.
+
+The RAM-disk paired C/Lisp workload measures two single-cell CREATE actions
+and two ANALYZE publications after the automatic policy is already enabled.
+Its completion probe reads scheduler/counter state, with SQL catalog checks
+outside the CPU sample. The 8/64/128-leaf bigint, timestamp and
+timestamptz holdouts took 5.5–28.0× C CPU plain and 3.9–25.7× C CPU with
+indexed 127-byte ASCII payload. Ready-state peak RSS growth was
+32 KiB–1.8 MiB plain and 72 KiB–7.6 MiB indexed; C grew 0–668 KiB
+and 16–648 KiB respectively.
+Lisp allocated 9.5–47.6 MiB plain and 9.7–54.3 MiB indexed. Each case
+used one sample on a cumulatively growing catalog, so the ratios include
+previous cases' objects. C resource samples cover its connection backend;
+Lisp samples cover the server's scheduler, WAL writer and probe thread too.
+The enabled, converged scheduler consumed about
+2–3 ms CPU and 0.13–0.16 MiB allocation per 1.1-second idle sample.
+Both engines produced the same bounds and two analyzed leaves. The CPU
+target is unmet: each of the two one-cell DDL transactions and two P15
+ANALYZE publications serializes a full catalog image in Lisp, whereas C
+updates individual catalog tuples. The benchmark keeps the per-action
+transaction contract; grouped manual creation is measured separately in
+P18.2.
+
 ### Remaining work
 
-Add scheduler integration, status and restart reconciliation. Automatic
-execution will share the manual runner's per-parent lease and revalidate the
-descriptor and policy revision before each action.
+Add status and restart reconciliation, including recovery of committed
+creation work when the process exits between DDL commit and P15 enqueue.

@@ -7141,6 +7141,7 @@ def verify_native_routine_catalog_inventory(peers):
         "16006": ("run_partition_maintenance", "2205 1114 23", "23", "{parent,as_of,max_actions}", "3"),
         "16007": ("run_partition_maintenance", "2205 1184 23", "23", "{parent,as_of,max_actions}", "3"),
         "16008": ("configure_partition_retention", "2205 23 25", "20", "{parent,keep_previous,action}", "3"),
+        "16012": ("configure_partition_automation", "2205 16", "20", "{parent,enabled}", "2"),
     }
     native_retention_runs = {
         "16009": "2205 20 23",

@@ -334,6 +334,7 @@ Typed leaves use the same encoding as catalog persistence."
   (:horizon partition-maintenance-policy-horizon :horizon)
   (:retention-count partition-maintenance-policy-retention-count :retention-count)
   (:retention-action partition-maintenance-policy-retention-action :retention-action)
+  (:automatic-p partition-maintenance-policy-automatic-p :automatic-p)
   (:enabled-p partition-maintenance-policy-enabled-p :enabled-p)
   (:revision partition-maintenance-policy-revision :revision))
 

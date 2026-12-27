@@ -143,15 +143,15 @@
       (pg-index (pg-index-oid relation))
       (pg-sequence (pg-sequence-oid relation)))))
 
-(defun partition-maintenance-captured-plan (parent origin stride horizon as-of)
+(defun partition-maintenance-captured-plan (parent origin stride horizon as-of
+                                            &optional (database (current-database)))
   "Classify a grid using the parent descriptor and namespace from one catalog snapshot."
   (let* ((descriptor (pg-class-partitioning parent))
          (typmod (pg-column-typmod
                   (aref (pg-class-columns parent)
                         (1- (partition-descriptor-attnum descriptor)))))
          (targets (partition-maintenance-targets descriptor origin stride horizon as-of typmod))
-         (occupants (make-hash-table :test #'equal))
-         (database (current-database)))
+         (occupants (make-hash-table :test #'equal)))
     (dolist (target targets)
       (setf (gethash (aref target 2) occupants)
             (partition-maintenance-name-occupant (aref target 2) database)))
@@ -221,6 +221,25 @@
     (catalog-transaction-stage transaction :table (pg-class-name parent) replacement))
   (partition-maintenance-policy-revision policy))
 
+(defun revise-partition-maintenance-policy
+    (old &key
+           (retention-count (partition-maintenance-policy-retention-count old))
+           (retention-action (partition-maintenance-policy-retention-action old))
+           (automatic-p (partition-maintenance-policy-automatic-p old)))
+  "Build a new immutable policy revision. COPY cannot update read-only slots."
+  (make-partition-maintenance-policy
+   :parent-oid (partition-maintenance-policy-parent-oid old)
+   :key-type (partition-maintenance-policy-key-type old)
+   :origin (partition-maintenance-policy-origin old)
+   :stride-kind (partition-maintenance-policy-stride-kind old)
+   :stride (partition-maintenance-policy-stride old)
+   :horizon (partition-maintenance-policy-horizon old)
+   :retention-count retention-count
+   :retention-action retention-action
+   :automatic-p automatic-p
+   :enabled-p (partition-maintenance-policy-enabled-p old)
+   :revision (1+ (partition-maintenance-policy-revision old))))
+
 (defun configure-partition-maintenance (parent-oid origin stride horizon expected-type)
   "Stage one policy revision on the parent. Caller owns commit and rollback."
   (when (some (lambda (value) (eq value +null+))
@@ -243,6 +262,10 @@
           (ereport "42804" "partition maintenance stride has the wrong type"))
         (multiple-value-bind (kind amount)
             (partition-maintenance-stride expected-type stride)
+          (when (and old (partition-maintenance-policy-automatic-p old)
+                     (not (automatic-partition-stride-supported-p
+                           expected-type kind amount)))
+            (ereport "22023" "automatic partition stride must be at least one minute"))
           (let ((typmod (pg-column-typmod
                          (aref (pg-class-columns parent)
                                (1- (partition-descriptor-attnum descriptor))))))
@@ -254,6 +277,7 @@
             :stride-kind kind :stride amount :horizon horizon
             :retention-count (and old (partition-maintenance-policy-retention-count old))
             :retention-action (and old (partition-maintenance-policy-retention-action old))
+            :automatic-p (and old (partition-maintenance-policy-automatic-p old))
             :enabled-p (if old (partition-maintenance-policy-enabled-p old) t)
             :revision revision)))))))
 
@@ -266,14 +290,16 @@
 (defun configure-partition-maintenance-timestamptz (parent-oid origin stride horizon)
   (configure-partition-maintenance parent-oid origin stride horizon :timestamptz))
 
-(defun partition-maintenance-policy-plan (parent policy as-of)
+(defun partition-maintenance-policy-plan (parent policy as-of
+                                          &optional (database (current-database)))
   "Classify a durable policy using the shared preview planner."
   (partition-maintenance-captured-plan
    parent (partition-maintenance-policy-origin policy)
    (partition-maintenance-policy-interval policy)
-   (partition-maintenance-policy-horizon policy) as-of))
+   (partition-maintenance-policy-horizon policy) as-of database))
 
-(defun run-partition-maintenance (parent-oid as-of max-actions expected-type)
+(defun run-partition-maintenance (parent-oid as-of max-actions expected-type
+                                  &optional expected-auto-revision)
   "Stage at most MAX-ACTIONS missing leaves inside the caller's transaction.
 The parent gate covers planning and all actions. The DDL stager rechecks each
 name and bound; any failure leaves rollback ownership with the caller."
@@ -296,15 +322,20 @@ name and bound; any failure leaves rollback ownership with the caller."
                          (= (partition-maintenance-policy-parent-oid policy) parent-oid)
                          (eq (partition-maintenance-policy-key-type policy) expected-type))
               (ereport "55000" "partition maintenance policy is not configured"))
+            (when (and expected-auto-revision
+                       (not (and (partition-maintenance-policy-automatic-p policy)
+                                 (= expected-auto-revision
+                                    (partition-maintenance-policy-revision policy)))))
+              (ereport "40001" "automatic partition maintenance policy changed"))
             (unless (partition-maintenance-policy-enabled-p policy)
               (return-from run-partition-maintenance 0))
             (values (partition-maintenance-policy-plan parent policy as-of)
                     (partition-maintenance-policy-revision policy)
                     (partition-descriptor-generation (pg-class-partitioning parent)))))
-      (let ((created 0))
-        (dolist (row plan created)
+      (let ((created 0) (created-oids nil))
+        (dolist (row plan (values created (nreverse created-oids)))
           (when (= created max-actions)
-            (return created))
+            (return (values created (nreverse created-oids))))
           (let ((action (aref row 3)))
             (cond
               ((string= action "present"))
@@ -320,8 +351,10 @@ name and bound; any failure leaves rollback ownership with the caller."
                             (= revision (partition-maintenance-policy-revision
                                          (pg-class-partition-maintenance-policy parent))))
                  (ereport "40001" "partition maintenance parent changed during execution"))
-               (stage-create-partition transaction parent (aref row 2)
-                                       (list (aref row 0) (aref row 1)) :cooked-p t)
+               (push (pg-class-oid
+                      (stage-create-partition transaction parent (aref row 2)
+                                              (list (aref row 0) (aref row 1)) :cooked-p t))
+                     created-oids)
                (incf generation)
                (incf created)))))))))
 
@@ -360,18 +393,39 @@ name and bound; any failure leaves rollback ownership with the caller."
           (ereport "55000" "partition maintenance policy is not configured"))
         (stage-partition-maintenance-policy
          transaction parent
-         (make-partition-maintenance-policy
-          :parent-oid parent-oid
-          :key-type (partition-maintenance-policy-key-type old)
-          :origin (partition-maintenance-policy-origin old)
-          :stride-kind (partition-maintenance-policy-stride-kind old)
-          :stride (partition-maintenance-policy-stride old)
-          :horizon (partition-maintenance-policy-horizon old)
+         (revise-partition-maintenance-policy
+          old
           :retention-count (unless (string= mode "none") keep-previous)
           :retention-action (cond ((string= mode "detach") :detach)
-                                  ((string= mode "drop") :drop))
-          :enabled-p (partition-maintenance-policy-enabled-p old)
-          :revision (1+ (partition-maintenance-policy-revision old))))))))
+                                  ((string= mode "drop") :drop))))))))
+
+(defun configure-partition-automation (parent-oid automatic-p)
+  "Stage one automatic-dispatch revision without changing the grid or retention."
+  (when (or (eq parent-oid +null+) (eq automatic-p +null+))
+    (return-from configure-partition-automation +null+))
+  (when (backend-transaction-read-only-p)
+    (ereport "25006" "cannot configure partition automation in a read-only transaction"))
+  (unless (member automatic-p '(nil t))
+    (ereport "22023" "partition automation requires a boolean"))
+  (let* ((transaction (begin-catalog-ddl))
+         (parent (with-catalog-read-lock
+                   (partition-maintenance-parent parent-oid nil))))
+    (acquire-transaction-relation-locks (partition-ddl-nodes parent))
+    (with-write-catalog-locks
+      (setf parent (partition-maintenance-parent parent-oid nil))
+      (let ((old (pg-class-partition-maintenance-policy parent)))
+        (unless old
+          (ereport "55000" "partition maintenance policy is not configured"))
+        (when (and automatic-p
+                   (not (automatic-partition-stride-supported-p
+                         (partition-maintenance-policy-key-type old)
+                         (partition-maintenance-policy-stride-kind old)
+                         (partition-maintenance-policy-stride old))))
+          (ereport "22023" "automatic partition stride must be at least one minute"))
+        (stage-partition-maintenance-policy
+         transaction parent
+         (revise-partition-maintenance-policy
+          old :automatic-p automatic-p))))))
 
 (defun partition-retention-cutoff (type origin kind stride index)
   "Return NIL when a historical cutoff precedes the key type's domain."
@@ -436,7 +490,8 @@ name and bound; any failure leaves rollback ownership with the caller."
               (partition-maintenance-policy-retention-action policy)
               (mapcar #'partition-member-table bounds)))))
 
-(defun admit-partition-retention-batch (parent-oid as-of max-actions expected-type)
+(defun admit-partition-retention-batch (parent-oid as-of max-actions expected-type
+                                        &optional expected-auto-revision)
   "Retry stale child identities while granting parent and leaf locks together.
   A concurrent batch can remove a captured child before admission; withdrawing
   this attempt's gates lets the next capture choose the remaining bounds."
@@ -476,6 +531,13 @@ name and bound; any failure leaves rollback ownership with the caller."
                                       (= revision (partition-maintenance-policy-revision policy))
                                       (= generation (partition-descriptor-generation
                                                      (pg-class-partitioning parent)))))))
+                   (when (and current-p expected-auto-revision
+                              (not (with-catalog-read-lock
+                                     (let ((policy (pg-class-partition-maintenance-policy parent)))
+                                       (and (partition-maintenance-policy-automatic-p policy)
+                                            (= expected-auto-revision
+                                               (partition-maintenance-policy-revision policy)))))))
+                     (ereport "40001" "automatic partition retention policy changed"))
                    (when current-p
                      (return-from admit-partition-retention-batch
                        (values parent bounds action children))))
@@ -483,8 +545,10 @@ name and bound; any failure leaves rollback ownership with the caller."
                  (check-for-interrupts)))
           finally (ereport "40001" "partition retention plan changed repeatedly during admission"))))
 
-(defun run-partition-retention (parent-oid as-of max-actions expected-type)
-  "Stage one bounded retention batch and return its exact captured identities."
+(defun run-partition-retention (parent-oid as-of max-actions expected-type
+                                &optional expected-auto-revision)
+  "Stage a bounded retention batch. Return SQL rows and the staged count;
+  the scheduler uses the count without consuming the SQL record iterator."
   (when (some (lambda (value) (eq value +null+))
               (list parent-oid as-of max-actions))
     (return-from run-partition-retention (lambda () (values nil nil))))
@@ -494,7 +558,8 @@ name and bound; any failure leaves rollback ownership with the caller."
     (ereport "22023" "partition retention max_actions must be between 1 and 129"))
   (let ((transaction (begin-catalog-ddl)))
     (multiple-value-bind (parent bounds action children)
-        (admit-partition-retention-batch parent-oid as-of max-actions expected-type)
+        (admit-partition-retention-batch parent-oid as-of max-actions expected-type
+                                         expected-auto-revision)
       (let ((rows (loop for bound in bounds
                         collect (vector
                                  (partition-bound-oid bound)
@@ -510,7 +575,8 @@ name and bound; any failure leaves rollback ownership with the caller."
              (loop for child in children
                    do (change-partition-membership transaction parent child nil)))
             (:drop (stage-table-drops transaction children nil))))
-        (make-status-record-iterator +partition-retention-result-fields+ rows)))))
+        (values (make-status-record-iterator +partition-retention-result-fields+ rows)
+                (length bounds))))))
 
 (defun run-partition-retention-int8 (parent-oid as-of max-actions)
   (run-partition-retention parent-oid as-of max-actions :int8))
