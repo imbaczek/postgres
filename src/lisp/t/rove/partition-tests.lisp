@@ -572,6 +572,27 @@
                      :stride-kind :fixed :stride 3600 :horizon 2 :revision revision)))
         (rove:ok (signals-sqlstate-p "XX001" (validate-partition-maintenance-policy parent policy)))))))
 
+(rove:deftest restored-partition-policy-must-cover-its-origin-and-horizon
+    (flet ((restore (type typmod origin stride horizon)
+             (let* ((database (make-database :oid 1 :name "range_test"))
+                    (column (make-pg-column :attnum 1 :name "k" :type type :typmod typmod))
+                    (policy (make-partition-maintenance-policy
+                             :parent-oid 10 :key-type type :origin origin
+                             :stride-kind :fixed :stride stride :horizon horizon)))
+               (setf (gethash "p" (database-tables database))
+                     (make-pg-class :oid 10 :name "p" :columns (vector column)
+                                    :partitioning (build-range-descriptor 10 1 type 1 nil)
+                                    :partition-maintenance-policy policy))
+               (database-from-sexp (database-to-sexp database)))))
+      ;; The first cell fits, but the end of the last requested cell does not.
+      (let ((top (1- (ash 1 63))))
+        (rove:ok (database-p (restore :int8 -1 (- top 2) 1 1)))
+        (rove:ok (signals-sqlstate-p "XX001" (restore :int8 -1 (- top 2) 1 2))))
+      (dolist (type '(:timestamp :timestamptz))
+        (rove:ok (database-p (restore type 0 0 1000000 0)))
+        (rove:ok (signals-sqlstate-p "XX001" (restore type 0 1 1000000 0)))
+        (rove:ok (signals-sqlstate-p "XX001" (restore type 0 0 1000001 0))))))
+
 (rove:deftest partition-maintenance-policy-validates-binding-and-calendar-codec
     (let* ((database (partition-test-database))
            (parent (gethash "p" (database-tables database)))

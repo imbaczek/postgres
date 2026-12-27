@@ -273,23 +273,24 @@ altered a publication since the first partition command was admitted."
              (require-ordinary-table (gethash (getf entry :name) (database-tables database))
                                      "logical publication"))))
 
-(defun validate-partition-catalog (database &key restore-bound-links)
+(defun validate-partition-catalog (database &key restoring)
   "Verify both directions in the complete candidate catalog before sealing WAL
 and after decoding a database. A lone leaf must never lose its constraint.
-RESTORE-BOUND-LINKS restores shared immutable bounds in a private decoded
-catalog only after checking both encodings. Return the database and whether
-the validated image contains a parent."
+When RESTORING a private decoded catalog, recheck the configured grids and
+share immutable bounds after checking both encodings. Return the database
+and whether the validated image contains a parent."
   (let ((parents nil)
         (members 0))
     (loop for table being the hash-values of (database-tables database)
           for descriptor = (pg-class-partitioning table)
           do (when (pg-class-partition-bound table) (incf members))
-             (when (pg-class-partition-maintenance-policy table)
-               (validate-partition-maintenance-policy
-                table (pg-class-partition-maintenance-policy table)))
              (when descriptor
                (validate-partition-parent table descriptor)
-               (push table parents)))
+               (push table parents))
+             (let ((policy (pg-class-partition-maintenance-policy table)))
+               (when policy
+                 (validate-partition-maintenance-policy table policy)
+                 (when restoring (validate-restored-partition-grid table policy)))))
     (let ((seen (when parents (make-hash-table :test #'eql :size members))))
       (dolist (table parents)
         (loop for bound across (partition-descriptor-ranges (pg-class-partitioning table))
@@ -305,7 +306,7 @@ the validated image contains a parent."
                                   (equal (partition-bound-to-sexp bound)
                                          (partition-bound-to-sexp stored))))
                    (ereport "XX001" "invalid partition membership for ~s" (pg-class-name child)))
-                 (when restore-bound-links (setf (pg-class-partition-bound child) bound))
+                 (when restoring (setf (pg-class-partition-bound child) bound))
                  (setf (gethash oid seen) t)))
       (unless (= members (if seen (hash-table-count seen) 0))
         (ereport "XX001" "orphan partition membership")))

@@ -587,7 +587,7 @@ Typed leaves use the same encoding as catalog persistence."
                              #'publication-from-sexp #'pg-publication-name)
     (catalog-load-hash-table (database-routines db) (getf s :routines)
                              #'routine-from-sexp #'pg-routine-signature)
-    (validate-partition-catalog db :restore-bound-links t)
+    (validate-partition-catalog db :restoring t)
     (index-database-routines db)
     (dolist (entry (getf s :language-acls))
       (setf (gethash (car entry) (database-language-acls db))

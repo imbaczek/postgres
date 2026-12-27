@@ -26,7 +26,7 @@ def status(db, parent):
 
 
 def verify_policy_format():
-    """Reject an unknown durable policy format before the scheduler can use it."""
+    """Reject unknown or unplannable policies before the scheduler can use them."""
     with owned_server() as server:
         with closing(Connection(server.port)) as db:
             db.query("CREATE TABLE policy_format(k bigint) PARTITION BY RANGE(k)")
@@ -37,26 +37,30 @@ def verify_policy_format():
         catalog = server.data / "global" / "pg_catalog.dat"
         saved = catalog.read_bytes()
         tag = b":PARTITION-MAINTENANCE-POLICY (:VERSION 1 "
-        assert saved.count(tag) == 1
         log = server.root / "server.log"
-        before = log.stat().st_size
-        try:
-            catalog.write_bytes(saved.replace(tag, tag.replace(b" 1 ", b" 2 ")))
+        cases = (
+            (tag, tag.replace(b" 1 ", b" 2 "), b"Unsupported partition maintenance policy version 2"),
+            (b":ORIGIN 0 ", b":ORIGIN 9223372036854775807 ", b"invalid partition maintenance grid"),
+        )
+        for field, corrupt, expected in cases:
+            assert saved.count(field) == 1
+            before = log.stat().st_size
             try:
+                catalog.write_bytes(saved.replace(field, corrupt))
                 server.start()
             except RuntimeError as error:
                 assert "test server exited" in str(error), error
                 failure = log.read_bytes()[before:]
-                assert b"Unsupported partition maintenance policy version 2" in failure, failure[-2000:]
+                assert expected in failure, failure[-2000:]
             else:
-                raise AssertionError("startup accepted an unknown policy format")
-        finally:
-            server.stop()
-            catalog.write_bytes(saved)
+                raise AssertionError(f"startup accepted {corrupt!r}")
+            finally:
+                server.stop()
+                catalog.write_bytes(saved)
         server.start()
         with closing(Connection(server.port)) as db:
             assert status(db, "policy_format")[0] == "1"
-    print("partition automation: cold-start policy format check passed")
+    print("partition automation: cold-start policy format and grid checks passed")
 
 
 def verify_precommit_recovery():

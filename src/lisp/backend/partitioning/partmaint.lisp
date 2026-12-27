@@ -144,14 +144,18 @@
       (pg-index (pg-index-oid relation))
       (pg-sequence (pg-sequence-oid relation)))))
 
+(defun partition-maintenance-parent-targets (parent origin stride horizon as-of)
+  "Plan against the precision of the actual partition key, including on catalog reload."
+  (let* ((descriptor (pg-class-partitioning parent))
+         (position (1- (partition-descriptor-attnum descriptor)))
+         (typmod (pg-column-typmod (aref (pg-class-columns parent) position))))
+    (partition-maintenance-targets descriptor origin stride horizon as-of typmod)))
+
 (defun partition-maintenance-captured-plan (parent origin stride horizon as-of
                                             &optional (database (current-database)) committed-p)
   "Classify a grid using the parent descriptor and namespace from one catalog snapshot."
   (let* ((descriptor (pg-class-partitioning parent))
-         (typmod (pg-column-typmod
-                  (aref (pg-class-columns parent)
-                        (1- (partition-descriptor-attnum descriptor)))))
-         (targets (partition-maintenance-targets descriptor origin stride horizon as-of typmod))
+         (targets (partition-maintenance-parent-targets parent origin stride horizon as-of))
          (occupants (make-hash-table :test #'equal)))
     (dolist (target targets)
       (setf (gethash (aref target 2) occupants)
@@ -211,6 +215,17 @@ Let an automatic delivery discard a missing or changed parent before validation.
           (make-sql-interval (partition-maintenance-policy-stride policy) 0 0)
           (make-sql-interval 0 0 (partition-maintenance-policy-stride policy)))))
 
+(defun validate-restored-partition-grid (parent policy)
+  "Repeat configuration's grid check on decoded data, independent of the current clock.
+A valid stride and origin can still overflow at the last requested bound."
+  (let ((origin (partition-maintenance-policy-origin policy)))
+    (handler-case
+        (partition-maintenance-parent-targets parent origin (partition-maintenance-policy-interval policy)
+                                              (partition-maintenance-policy-horizon policy) origin)
+      (pg-error (condition)
+        (ereport "XX001" "invalid partition maintenance grid for ~s: ~a"
+                 (pg-class-name parent) (pg-error-message condition))))))
+
 (defun stage-partition-maintenance-policy (transaction parent policy)
   "Publish one immutable policy revision in the caller's catalog transaction.
   The caller holds the parent relation gate and catalog write lock, so the class
@@ -256,8 +271,7 @@ Let an automatic delivery discard a missing or changed parent before validation.
     (acquire-transaction-relation-locks (partition-ddl-nodes parent))
     (with-write-catalog-locks
       (setf parent (partition-maintenance-parent parent-oid expected-type))
-      (let* ((descriptor (pg-class-partitioning parent))
-             (old (pg-class-partition-maintenance-policy parent))
+      (let* ((old (pg-class-partition-maintenance-policy parent))
              (revision (1+ (if old (partition-maintenance-policy-revision old) 0))))
         (unless (or (and (eq expected-type :int8) (integerp stride))
                     (and (member expected-type '(:timestamp :timestamptz))
@@ -269,10 +283,7 @@ Let an automatic delivery discard a missing or changed parent before validation.
                      (not (automatic-partition-stride-supported-p
                            expected-type kind amount)))
             (ereport "22023" "automatic partition stride must be at least one minute"))
-          (let ((typmod (pg-column-typmod
-                         (aref (pg-class-columns parent)
-                               (1- (partition-descriptor-attnum descriptor))))))
-            (partition-maintenance-targets descriptor origin stride horizon origin typmod))
+          (partition-maintenance-parent-targets parent origin stride horizon origin)
           (stage-partition-maintenance-policy
            transaction parent
            (make-partition-maintenance-policy
