@@ -81,7 +81,14 @@ reconsider deferred disable after release, without holding the XID lock."
                (when (logical-activation-relation-wait-p old-xids)
                  (ereport "55000"
                           "cannot wait for uncaptured transactions while holding relation locks"))
-               (when activation (wal-logical-info-begin-activation token activation))
+               (when activation
+                 ;; Once ON is visible, the WAL commit fence rejects staged
+                 ;; partition DDL. Keep the write lock until that handoff.
+                 (if (wal-logical-info-activation-slot-name activation)
+                     (with-write-lock-if-needed
+                       (require-unpartitioned-session "logical replication slot")
+                       (wal-logical-info-begin-activation token activation))
+                     (wal-logical-info-begin-activation token activation)))
                (dolist (xid old-xids) (wait-for-xid xid))
                (multiple-value-prog1 (funcall function) (setf finished t))))
         (when registered

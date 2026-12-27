@@ -512,6 +512,16 @@ The second return value is reusable scratch whose contents are unspecified."
       (error "WAL page-image record has an invalid length"))
     (values (nreverse images) scratch)))
 
+(defun wal-map-page-contributor-xids (record function)
+  "Observe the writer XIDs after validating every image in RECORD.
+Redo needs the contributor spans for visibility before it applies the
+batch. Use the anchor reader's offsets without copying whole pages.
+FUNCTION receives scalar XIDs while RECORD's payload remains owned by the caller."
+  (let ((payload (wal-record-payload record)))
+    (loop for (nil begin end) in (wal-read-page-image-record payload (wal-record-end record) 0 :anchor-locations)
+          do (loop for offset from begin below end by 8
+                   do (funcall function (wal-u64 payload offset))))))
+
 (defun wal-decode-page-images (payload lsn &optional (start 0) validate-only-p scratch)
   "Decode or validate a record from START. Return reusable decompression scratch separately."
   (wal-read-page-image-record payload lsn start (if validate-only-p :validate :decode) scratch))

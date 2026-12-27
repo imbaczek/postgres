@@ -689,7 +689,9 @@ the full 64-bit ID as a signed value."
   (catalog-cluster-identity *catalog*))
 
 (defun sql-logical-transactional-ddl-supported ()
-  "Advertise the native transactional DDL protocol on this peer."
+  "Reject a publisher hierarchy before subscriber setup can alter either endpoint."
+  (with-write-lock-if-needed
+    (require-unpartitioned-session "logical subscription publisher"))
   (wal-native-slot-plugin-p "pg_lisp_transactional"))
 
 (defun sql-current-database ()

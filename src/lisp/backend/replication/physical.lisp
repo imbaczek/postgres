@@ -50,11 +50,12 @@
       (setf (physical-wal-decoder-buffer decoder) buffer
             (physical-wal-decoder-record-length decoder) length))))
 
-(defun physical-wal-finish-record (decoder)
+(defun physical-wal-finish-record (decoder borrow-payload-p)
   "Return a complete CRC-validated record, without writing or acknowledging it."
   (let ((bytes (physical-wal-decoder-buffer decoder))
         (record (wal-decode-record (physical-wal-decoder-buffer decoder)
-                                   (physical-wal-decoder-record-start decoder)))
+                                   (physical-wal-decoder-record-start decoder)
+                                   :borrow-payload-p borrow-payload-p))
         (next (physical-wal-decoder-next-lsn decoder)))
     (setf (physical-wal-decoder-used decoder) 0
           (physical-wal-decoder-record-length decoder) nil
@@ -64,8 +65,11 @@
           (make-array +wal-header-size+ :element-type '(unsigned-byte 8)))
     (values record bytes)))
 
-(defun physical-wal-decode-input (decoder start-lsn bytes &key on-record)
+(defun physical-wal-decode-input (decoder start-lsn bytes &key on-record end borrow-payload-p)
   "Collect arbitrarily fragmented native WAL and return only validated records.
+Use only the first END bytes of a reusable input buffer. BORROW-PAYLOAD-P
+shares the decoder's complete record with its read-only payload. In this
+mode ON-RECORD must never modify the raw record or the payload.
 NEXT-LSN is intake progress, never write/flush/replay progress. A decoder that
 fails is unusable: reconnect must construct a new one at the owner's durable
 record boundary. Each input chunk must end before a segment LSN gap; the next
@@ -78,19 +82,22 @@ cannot prove the absence of omitted records because native WAL has no prev-link.
       (progn
         (unless (typep bytes '(vector (unsigned-byte 8)))
           (error "physical WAL input must be an octet vector"))
-        (when (zerop (length bytes))
+        (unless end (setf end (length bytes)))
+        (unless (and (integerp end) (<= 0 end (length bytes)))
+          (error "invalid physical WAL input length"))
+        (when (zerop end)
           (unless (= start-lsn (physical-wal-decoder-next-lsn decoder))
             (error "empty physical WAL input cannot advance its position"))
           (return-from physical-wal-decode-input nil))
         (physical-wal-position-input decoder start-lsn)
-        (when (> (+ start-lsn (length bytes)) #xffffffffffffffff)
+        (when (> (+ start-lsn end) #xffffffffffffffff)
           (error "physical WAL input exceeds the uint64 LSN range"))
         (let ((offset 0) (records '()))
-          (loop while (< offset (length bytes))
+          (loop while (< offset end)
                 do (let* ((used (physical-wal-decoder-used decoder))
                           (target (or (physical-wal-decoder-record-length decoder)
                                       +wal-header-size+))
-                          (count (min (- target used) (- (length bytes) offset))))
+                          (count (min (- target used) (- end offset))))
                      (replace (physical-wal-decoder-buffer decoder) bytes
                               :start1 used :start2 offset :end2 (+ offset count))
                      (incf offset count)
@@ -103,7 +110,7 @@ cannot prove the absence of omitted records because native WAL has no prev-link.
                                 (= (physical-wal-decoder-used decoder)
                                    (physical-wal-decoder-record-length decoder)))
                        (multiple-value-bind (record raw-bytes)
-                           (physical-wal-finish-record decoder)
+                           (physical-wal-finish-record decoder borrow-payload-p)
                          (when on-record (funcall on-record record raw-bytes))
                          (push record records)))))
           (nreverse records)))

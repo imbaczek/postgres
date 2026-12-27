@@ -137,8 +137,13 @@ does not excuse a missing file or a different fork."
   (values))
 
 (defun physical-recovery-check-live-files ()
-  "After redo, every currently referenced main fork must exist; never synthesize it."
-  (dolist (name (physical-bootstrap-inventory (physical-manifest-checkpoint-start *physical-recovery-state*)))
+  "Verify every mandatory file after redo. Backup inventory additionally
+probes for optional visibility maps and sorts the file names for export."
+  (dolist (node (catalog-physical-relfilenodes))
+    (unless (probe-file (relation-file-path node))
+      (error "replayed catalog references missing durable file base/~d" node)))
+  (dolist (name (physical-bootstrap-cluster-inventory
+                 (physical-manifest-checkpoint-start *physical-recovery-state*)))
     (unless (probe-file (merge-pathnames name *pgdata*))
       (error "replayed catalog references missing durable file ~a" name))))
 

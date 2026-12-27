@@ -7,16 +7,26 @@
 (defvar *logical-subscription-owner-lock*
   (sb-thread:make-mutex :name "subscriber session ownership"))
 
+(defun reject-active-logical-subscriber (database)
+  "Call under the write lock at DDL admission and again before publication.
+A worker can claim the database while the new parent is still private."
+  (when (sb-thread:with-mutex (*logical-subscription-owner-lock*)
+          (loop for key being the hash-keys of *logical-subscription-owners*
+                  thereis (equal (first key) (database-name database))))
+    (ereport "0A000" "partition DDL is unsupported on an active logical subscriber")))
+
 (defun logical-acquire-subscription-owner (slot)
   "Own one target subscription until this backend connection closes."
   (unless (and *backend* (wal-valid-replication-slot-name-p slot))
     (ereport "22023" "invalid subscription key"))
-  (let ((key (list (backend-database *backend*) slot)))
-    (sb-thread:with-mutex (*logical-subscription-owner-lock*)
-      (let ((owner (gethash key *logical-subscription-owners*)))
-        (when (and owner (not (eq owner *backend*)))
-          (ereport "55006" "subscription ~s already has an active worker" slot))
-        (setf (gethash key *logical-subscription-owners*) *backend*))))
+  (with-write-lock-if-needed
+    (require-unpartitioned-session "logical subscription")
+    (let ((key (list (backend-database *backend*) slot)))
+      (sb-thread:with-mutex (*logical-subscription-owner-lock*)
+        (let ((owner (gethash key *logical-subscription-owners*)))
+          (when (and owner (not (eq owner *backend*)))
+            (ereport "55006" "subscription ~s already has an active worker" slot))
+          (setf (gethash key *logical-subscription-owners*) *backend*)))))
   t)
 
 (defun logical-release-subscription-owner (backend)
@@ -131,42 +141,52 @@
     (pg-client-error (condition)
       (if (string= "42P01" (pg-client-error-sqlstate condition)) nil (error condition)))))
 
-(defun logical-standard-subscription-run (options)
-  (with-pg-client (target (logical-startup-target-client options))
-    (pg-client-query target
-                     (format nil "SELECT pg_lisp_acquire_subscription(~a)"
-                             (logical-sql-literal (logical-subscription-options-slot-name options))))
-    (logical-standard-ensure-state-table target)
-    (let ((state (logical-standard-read-state target options)))
-      (when (and (null state)
-                 (logical-standard-legacy-progress-p
-                  target (logical-subscription-options-slot-name options)))
-        (error "legacy subscription progress exists; standard mode cannot reset it"))
-      (logical-standard-validate-state options state nil)
+(defun logical-standard-subscription-run (options target)
+  "Validate source and progress before creating target state or starting copy."
+  (let ((state (handler-case (logical-standard-read-state target options)
+                 (pg-client-error (condition)
+                   (unless (string= "42P01" (pg-client-error-sqlstate condition))
+                     (error condition))
+                   nil))))
+    (when (and (null state)
+               (logical-standard-legacy-progress-p
+                target (logical-subscription-options-slot-name options)))
+      (error "legacy subscription progress exists; standard mode cannot reset it"))
+    (logical-standard-validate-state options state nil)
+    (with-pg-client (source (logical-startup-source-client options))
       (setf (logical-subscription-options-source-identity options)
-            (logical-standard-source-identity options))
+            (logical-standard-source-identity options source))
       (logical-standard-validate-state options state)
-      (when state
-        (setf (logical-subscription-options-actual-slot options) (getf state :actual-slot)))
-      (cond ((null state) (logical-standard-create-copy-state options target))
-            ((member (getf state :state) '("creating" "copying") :test #'equal)
-             (logical-standard-resume-copy options target state))
-            ((equal "ready" (getf state :state)) nil)
-            (t (error "unknown standard subscription state")))
-      (let ((ready (logical-standard-read-state target options)))
-        (unless (and (equal "ready" (getf ready :state)) (getf ready :lsn))
-          (error "standard initial copy did not reach READY"))
-        (setf (logical-subscription-options-actual-slot options) (getf ready :actual-slot))
-        (logical-run-stream options target (parse-replication-lsn (getf ready :lsn)))))))
+      ;; Probe on a fresh startup connection. C returns 42883, which would
+      ;; abort the imported copy snapshot if this ran in that transaction.
+      (handler-case
+          (let ((rows (pg-client-query source "SELECT pg_catalog.pg_lisp_transactional_ddl_supported()")))
+            (unless (equalp rows '(#("t")))
+              (error "standard mode cannot copy a native publisher with a partition hierarchy")))
+        (pg-client-error (condition)
+          (unless (string= "42883" (pg-client-error-sqlstate condition))
+            (error condition))))
+      (logical-standard-validate-publication source options))
+    (logical-standard-ensure-state-table target)
+    (when state
+      (setf (logical-subscription-options-actual-slot options) (getf state :actual-slot)))
+    (cond ((null state) (logical-standard-create-copy-state options target))
+          ((member (getf state :state) '("creating" "copying") :test #'equal)
+           (logical-standard-resume-copy options target state))
+          ((equal "ready" (getf state :state)) nil)
+          (t (error "unknown standard subscription state")))
+    (let ((ready (logical-standard-read-state target options)))
+      (unless (and (equal "ready" (getf ready :state)) (getf ready :lsn))
+        (error "standard initial copy did not reach READY"))
+      (setf (logical-subscription-options-actual-slot options) (getf ready :actual-slot))
+      (logical-run-stream options target (parse-replication-lsn (getf ready :lsn))))))
 
-(defun logical-standard-source-identity (options)
+(defun logical-standard-source-identity (options source)
   "Bind standard progress to the publisher cluster, database OID, and publication."
-  (with-pg-clients ((replication (logical-startup-replication-client options))
-                    (source))
+  (with-pg-client (replication (logical-startup-replication-client options))
     (let ((identity (first (pg-client-query replication "IDENTIFY_SYSTEM"))))
       (unless (and identity (= (length identity) 4) (aref identity 0))
         (error "invalid IDENTIFY_SYSTEM result"))
-      (setf source (logical-startup-source-client options))
       (let ((database (first (pg-client-query source
                                               "SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()"))))
         (unless database (error "source database has no durable OID"))

@@ -413,11 +413,10 @@ Validate the selected lineage before constructing the inventory."
         when (probe-file (relation-file-path relfilenode :visibility))
           collect (format nil "base/~d.vm" relfilenode)))
 
-(defun physical-bootstrap-inventory (&optional (checkpoint-start (wal-checkpoint-record-start)))
-  "Return only durable cluster state and catalog-referenced relation forks."
-  (let ((files (append (physical-bootstrap-relation-inventory)
-                       (list "PG_VERSION" "pg_xact" "global/pg_control"
-                             "global/pg_catalog.dat" "global/pg_wal_control"))))
+(defun physical-bootstrap-cluster-inventory (checkpoint-start)
+  "List the cluster files common to backup and the replay check of required files."
+  (let ((files (list "PG_VERSION" "pg_xact" "global/pg_control"
+                     "global/pg_catalog.dat" "global/pg_wal_control")))
     (when (authentication-entry-exists-p (pgdata-path "global/pg_bootstrap_scram"))
       (push "global/pg_bootstrap_scram" files))
     (let* ((restart checkpoint-start)
@@ -425,7 +424,12 @@ Validate the selected lineage before constructing the inventory."
       (when last
         (loop for segment from (floor restart +wal-segment-size+) to last
               do (push (concatenate 'string "pg_wal/" (file-namestring (wal-segment-path segment))) files))))
-    (sort (append files (physical-bootstrap-history-inventory *wal-insert-timeline*)) #'string<)))
+    (append files (physical-bootstrap-history-inventory *wal-insert-timeline*))))
+
+(defun physical-bootstrap-inventory (&optional (checkpoint-start (wal-checkpoint-record-start)))
+  "Return only durable cluster state and catalog-referenced relation forks."
+  (sort (append (physical-bootstrap-relation-inventory)
+                (physical-bootstrap-cluster-inventory checkpoint-start)) #'string<))
 
 (defun physical-bootstrap-derived-wal-image ()
   "Return a control image and decoded tuple when the base must drop local metadata."

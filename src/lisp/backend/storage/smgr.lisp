@@ -813,20 +813,23 @@ size check and write so concurrent extensions choose distinct blocks."
   (smgr-finish-deferred-pages (with-smgr-lock (smgr-current-deferred-owner))))
 
 (defun smgr-reset-fork (relfilenode fork)
-  "Truncate and reopen under one fork mutex. For WAL-backed storage the
+  "Truncate under one fork mutex. For WAL-backed storage the
 caller must first make the reset durable and arrange the eventual fsync."
   (with-smgr-fork (file relfilenode fork)
     (smgr-detach-deferred-pages-locked file (with-smgr-lock (smgr-deferred-relation-owner relfilenode fork)))
-    (let ((stream (smgr-open-write-fork file)))
+    (let* ((open-p (smgr-fork-stream file))
+           (stream (smgr-open-write-fork file)))
       (with-smgr-lock
         (smgr-mark-fork-changed file)
         (smgr-invalidate-clean-relation-locked relfilenode fork))
       (finish-output stream)
       (sb-sys:without-interrupts
         (sb-posix:ftruncate (sb-sys:fd-stream-fd stream) 0)
-        ;; Never reuse pre-truncation buffered input or output.
-        (close (shiftf (smgr-fork-stream file) nil))
-        (smgr-open-fork file))))
+        ;; A fresh :overwrite stream is at offset zero and has no buffered
+        ;; input. Discard buffered state on any previously used stream.
+        (when open-p
+          (close (shiftf (smgr-fork-stream file) nil))
+          (smgr-open-fork file)))))
   (when (and (eq fork :main) (fboundp 'heap-fsm-forget))
     (funcall 'heap-fsm-forget relfilenode))
   (values))

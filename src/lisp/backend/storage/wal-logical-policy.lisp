@@ -235,9 +235,11 @@ writer authority; activation tokens remain separate."
                             (wal-logical-info-enabled prior))))
 
 (defstruct wal-logical-info-activation
-  "Preflight request and interest token, without writer authority."
+  "Preflight request and interest token, without writer authority.
+REPLACE-PENDING-P permits preflight for a pending native copy slot replacement."
   (incarnation nil :read-only t)
-  (slot-name nil :read-only t))
+  (slot-name nil :read-only t)
+  (replace-pending-p nil :read-only t))
 
 (defun call-with-logical-info-wal-lock (function)
   (if (sb-thread:holding-mutex-p *wal-lock*)
@@ -259,9 +261,11 @@ writer authority; activation tokens remain separate."
        (when name
          (unless (wal-valid-replication-slot-name-p name)
            (ereport "42602" "invalid replication slot name ~s" name))
-         (when (gethash name *wal-replication-slots*)
-           (ereport "42710" "replication slot ~s already exists" name))
-         (wal-check-replication-slot-capacity)))
+         (let ((existing (gethash name *wal-replication-slots*)))
+           (when (and existing
+                      (not (wal-logical-info-activation-replace-pending-p activation)))
+             (ereport "42710" "replication slot ~s already exists" name))
+           (unless existing (wal-check-replication-slot-capacity)))))
      (sb-thread:with-mutex (*xid-lock*)
        (wal-logical-info-current-under-xid-lock)
        (unless (and (gethash token *logical-capture-arming*)

@@ -70,40 +70,52 @@ This is an in-memory consistency check; raw images still bind WAL and R."
    (physical-history-read-catalog left) (physical-history-read-catalog right)))
 
 (defun physical-history-catalog-relfilenodes (bytes identity)
-  "Read exactly one source catalog and retain every serialized fork reference.
-Do not round-trip through catalog hash tables: duplicate names must not hide
-a still-referenced relfilenode when checking a terminal's delete list.
-A table's optional TOAST heap and index are references too; retaining both
-prevents a terminal from certifying either file as dropped while referenced.
-Invalid or ambiguous catalog metadata fails closed instead of proving a drop."
+  "Read one source catalog and retain every serialized fork reference.
+The raw scan includes both TOAST forks. Deriving these references from
+a decoded name map could hide a live node behind a repeated name."
   (let ((image (physical-history-read-catalog bytes))
         (live (make-hash-table :test #'eql)))
-    (labels ((retain-node (node)
-               (unless (typep node '(integer 1 4294967295))
-                 (error "catalog history has an invalid relfilenode"))
-               (setf (gethash node live) t)))
+    (flet ((retain-node (node)
+             (unless (typep node '(integer 1 4294967295))
+               (error "catalog history has an invalid relfilenode"))
+             (setf (gethash node live) t)))
       (physical-history-check-plist image '(:cluster-identity :next-oid :databases))
       (unless (and (equal identity (getf image :cluster-identity))
                    (typep (getf image :next-oid) '(unsigned-byte 32)))
         (error "catalog history has a foreign or invalid identity"))
       (dolist (database (getf image :databases))
         (physical-history-check-plist database '(:name :tables :indexes))
-        (dolist (index (getf database :indexes))
-          (physical-history-check-plist index '(:name :relfilenode))
-          (retain-node (getf index :relfilenode)))
-        (dolist (table (getf database :tables))
-          (physical-history-check-plist table '(:name :relfilenode))
-          (let ((node (getf table :relfilenode))
-                (toast (getf table :toast)))
-            (if (getf table :view-definition)
-                (when (or node toast)
-                  (error "view in catalog history has physical storage"))
-                (progn
-                  (retain-node node)
-                  (when toast
-                    (physical-history-check-plist toast '(:relfilenode :index-relfilenode))
-                    (retain-node (getf toast :relfilenode))
-                    (retain-node (getf toast :index-relfilenode)))))))))
+        (let ((partitioned nil))
+          (dolist (index (getf database :indexes))
+            (physical-history-check-plist index '(:name :relfilenode))
+            (when (or (getf index :partitioned) (getf index :parent-index))
+              (setf partitioned t))
+            (if (getf index :partitioned)
+                (unless (and (eq t (getf index :partitioned)) (null (getf index :relfilenode)))
+                  (error "invalid partitioned index in catalog history"))
+                (retain-node (getf index :relfilenode))))
+          (dolist (table (getf database :tables))
+            (physical-history-check-plist table '(:name :relfilenode))
+            (when (or (getf table :partitioning) (getf table :partition-bound))
+              (setf partitioned t))
+            (let ((node (getf table :relfilenode))
+                  (toast (getf table :toast)))
+              (if (or (getf table :view-definition) (getf table :partitioning))
+                  (when (or node toast)
+                    (error "view or partitioned table in catalog history has physical storage"))
+                  (progn
+                    (retain-node node)
+                    (when toast
+                      (physical-history-check-plist toast '(:relfilenode :index-relfilenode))
+                      (retain-node (getf toast :relfilenode))
+                      (retain-node (getf toast :index-relfilenode)))))))
+          ;; Trust a storage-free parent only if the ordinary catalog reader
+          ;; also accepts the complete hierarchy and sees every entry.
+          (when partitioned
+            (let ((decoded (database-from-sexp database)))
+              (unless (and (= (hash-table-count (database-tables decoded)) (length (getf database :tables)))
+                           (= (hash-table-count (database-indexes decoded)) (length (getf database :indexes))))
+                (error "duplicate relation in partitioned catalog history")))))))
     live))
 
 (defun physical-history-accept-catalog (payload identity removed)
@@ -128,7 +140,7 @@ Invalid or ambiguous catalog metadata fails closed instead of proving a drop."
   (wal-recovery-reset-batch nil))
 
 (defun physical-history-validate-pages (record)
-  (wal-decode-page-images (wal-record-payload record) (wal-record-end record)))
+  (wal-decode-page-images (wal-record-payload record) (wal-record-end record) 0 t))
 
 (defun physical-history-accept-record (record identity removed)
   "Validate native batch ordering and payloads without applying any storage."
@@ -142,7 +154,7 @@ Invalid or ambiguous catalog metadata fails closed instead of proving a drop."
      (unless (eql (wal-record-xid record) 0)
        (error "compact vacuum WAL record has a transaction ID"))
      (wal-decode-vacuum-page-record *wal-recovery-vacuum-anchor-reader*
-                                   (wal-record-payload record) (wal-record-end record))
+                                    (wal-record-payload record) (wal-record-end record))
      (setf *wal-recovery-vacuum-pages-seen-p* t))
     ((wal-recovery-stage-batch-record record #'physical-history-validate-pages) nil)
     ((wal-terminal-record-type-p (wal-record-type record))

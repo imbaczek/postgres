@@ -122,8 +122,9 @@
                                (cons "snapshot" "'use'"))
                               ((string-equal word "TWO_PHASE") (cons "two_phase" nil))
                               ((string-equal word "RESERVE_WAL") (cons "reserve_wal" nil))
+                              ((string-equal word "REPLACE_PENDING") (cons "replace_pending" nil))
                               (t (ereport "42601" "invalid replication slot option"))))))
-        (seen nil) (snapshot :export) (binary-bytea nil))
+        (seen nil) (snapshot :export) (binary-bytea nil) (replace-pending nil))
     (dolist (option options)
       (let ((name (car option)) (word (cdr option)))
         (when (member name seen :test #'equal)
@@ -143,10 +144,12 @@
              (ereport "0A000" "~a slots are not supported" name)))
           ((equal name "binary_bytea")
            (setf binary-bytea (replication-option-boolean name word)))
+          ((equal name "replace_pending")
+           (setf replace-pending (replication-option-boolean name word)))
           ((equal name "reserve_wal")
            (ereport "42601" "reserve_wal is only valid for physical slots"))
           (t (ereport "42601" "unrecognized replication slot option ~a" name)))))
-    (values snapshot binary-bytea)))
+    (values snapshot binary-bytea replace-pending)))
 
 (defun parse-create-replication-slot (words)
   (let* ((slot-name (replication-command-identifier (second words)))
@@ -158,17 +161,20 @@
     (unless (wal-valid-replication-slot-name-p slot-name)
       (ereport "42602" "invalid replication slot name ~s" slot-name))
     (let ((plugin (replication-command-identifier (second remaining))))
-      (multiple-value-bind (snapshot binary-bytea)
+      (multiple-value-bind (snapshot binary-bytea replace-pending)
           (parse-create-slot-options (cddr remaining))
         (unless (or (equal plugin "pgoutput") (wal-native-slot-plugin-p plugin))
           (ereport "0A000" "unsupported output plugin ~s" plugin))
         (when (and (wal-native-slot-plugin-p plugin) (not (eq snapshot :export)))
           (ereport "0A000" "pg_lisp slots require an exported snapshot"))
+        (when (and replace-pending (not (equal plugin "pg_lisp_transactional")))
+          (ereport "0A000" "pending replacement requires the native transactional plugin"))
         (when (and binary-bytea (not (wal-native-slot-plugin-p plugin)))
           (ereport "0A000" "binary_bytea slot profile requires pg_lisp"))
         (make-logical-replication-command
          :type :create :slot-name slot-name :plugin plugin :snapshot-action snapshot
-         :options (when binary-bytea (list (cons "binary_bytea" t))))))))
+         :options (append (when binary-bytea (list (cons "binary_bytea" t)))
+                          (when replace-pending (list (cons "replace_pending" t)))))))))
 
 (defun parse-replication-lsn (text)
   "Parse an LSN value, reporting invalid text as a data error."
@@ -1041,23 +1047,34 @@ The caller releases the slot before sending shutdown completion."
    (sb-ext:posix-getenv "PG_LISP_TEST_FAILPOINT_ACTION")))
 
 (defun create-replication-slot-command (stream command)
-  (let ((name (logical-replication-command-slot-name command))
-        (plugin (logical-replication-command-plugin command))
-        (snapshot (logical-replication-command-snapshot-action command))
-        (*wal-new-slot-profile*
-          (if (assoc "binary_bytea" (logical-replication-command-options command) :test #'equal)
-              :binary-bytea :text)))
+  (let* ((name (logical-replication-command-slot-name command))
+         (plugin (logical-replication-command-plugin command))
+         (snapshot (logical-replication-command-snapshot-action command))
+         (*wal-new-slot-profile*
+           (if (assoc "binary_bytea" (logical-replication-command-options command) :test #'equal)
+               :binary-bytea :text))
+         (replace-pending-p
+           (not (null (assoc "replace_pending" (logical-replication-command-options command)
+                             :test #'equal)))))
     ;; Drain before the lifecycle mutex: an older writer may need it to finish.
     (call-with-logical-capture-armed
      (lambda ()
        ;; Serialize DROP until the success row is sent.
        (sb-thread:with-mutex (*logical-slot-lifecycle-lock*)
+         (when replace-pending-p
+           (handler-case
+               (wal-drop-replication-slot name nil
+                                          (database-oid (current-database)))
+             (pg-error (condition)
+               (unless (string= "42704" (pg-error-sqlstate condition))
+                 (error condition)))))
          (multiple-value-bind (boundary token)
              (if (wal-native-slot-plugin-p plugin)
                  (create-exported-logical-snapshot-slot name plugin)
                  (create-standard-logical-slot name snapshot))
            (send-create-replication-slot-result stream name boundary token plugin))))
-     :activation (make-wal-logical-info-activation :slot-name name))))
+     :activation (make-wal-logical-info-activation
+                  :slot-name name :replace-pending-p replace-pending-p))))
 
 (defun drop-replication-slot-command (stream command)
   (let ((name (logical-replication-command-slot-name command))

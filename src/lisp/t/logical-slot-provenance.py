@@ -21,7 +21,7 @@ def slot_image(server, name, timeline=1, on_pair=None):
     raw = (server.data / 'pg_replslot' / name / 'state').read_bytes()
     assert raw.endswith(b'\n') and raw.count(b'\n') == 1, raw
     fields = raw.decode('ascii').split()
-    assert len(fields) == 17 and fields[0] == 'PGSLOT6', fields
+    assert len(fields) == 18 and fields[0] == 'PGSLOT6', fields
     assert fields[1] == name and fields[6] == 'pgoutput', fields
     assert len(fields[9]) == 32 and all(c in '0123456789abcdef' for c in fields[9]), fields
     assert fields[10] == fields[13] == fields[14] == str(timeline), fields
@@ -30,6 +30,7 @@ def slot_image(server, name, timeline=1, on_pair=None):
     else:
         assert tuple(fields[11:13]) == on_pair, (fields, on_pair)
     assert fields[15] == 'none', fields
+    assert int(fields[16]) > 0, fields
     return raw, fields
 
 

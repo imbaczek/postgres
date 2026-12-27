@@ -536,7 +536,7 @@ snapshot lifecycle."
       (when owner
         (ignore-errors (wal-release-replication-slot-owner slot-name owner)))
       (when (and published (not registered))
-        (ignore-errors (wal-drop-replication-slot slot-name)))
+        (when slot-object (ignore-errors (wal-drop-replication-slot slot-name slot-object))))
       (unless registered
         (when (snapshot-registration-active-p registration)
           (ignore-errors (release-snapshot-registration registration)))

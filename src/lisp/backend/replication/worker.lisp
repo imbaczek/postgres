@@ -302,8 +302,7 @@ unchanged for standard-conforming strings."
    :options +logical-replication-format-options+))
 
 (defun logical-read-source-identity (options)
-  (when (eq (logical-subscription-options-mode options) :standard)
-    (return-from logical-read-source-identity (logical-standard-source-identity options)))
+  "Preflight publisher identity and slot eligibility before reseed can change either side."
   (with-pg-client (source (logical-startup-source-client options))
     (let* ((rows (pg-client-query
                   source
@@ -314,6 +313,15 @@ unchanged for standard-conforming strings."
       ;; Discover an unsupported publisher before reseeding can drop its slot.
       (unless (and (= (length row) 2) (equal (aref row 1) "t"))
         (error "publisher does not support transactional DDL"))
+      (let ((existing (pg-client-query
+                       source
+                       (format nil "SELECT slot_type, plugin FROM pg_replication_slots WHERE slot_name = ~a"
+                               (logical-sql-literal
+                                (logical-subscription-options-slot-name options))))))
+        (when (and existing
+                   (or (not (equal (aref (first existing) 0) "logical"))
+                       (not (equal (aref (first existing) 1) "pg_lisp_transactional"))))
+          (error "source slot is not a replaceable native copy slot")))
       (aref row 0))))
 
 (defun logical-startup-target-client (options)
@@ -325,16 +333,6 @@ unchanged for standard-conforming strings."
    :options (concatenate 'string +logical-replication-format-options+
                          " -c synchronous_commit=local")))
 
-(defun logical-drop-source-slot-if-present (options)
-  (with-pg-client (client (logical-startup-replication-client options))
-    (handler-case
-        (pg-client-query
-         client (format nil "DROP_REPLICATION_SLOT ~a"
-                        (logical-subscription-options-slot-name options)))
-      (pg-client-error (condition)
-        (unless (string= (pg-client-error-sqlstate condition) "42704")
-          (error condition))))))
-
 (defun logical-require-transactional-ddl (target)
   "Check the target before replacing a source slot or starting its stream."
   (let ((rows (pg-client-query target "SELECT pg_catalog.pg_lisp_transactional_ddl_supported()")))
@@ -342,14 +340,11 @@ unchanged for standard-conforming strings."
       (error "target cannot apply transactional DDL"))))
 
 (defun logical-create-source-slot (options)
-  (logical-drop-source-slot-if-present options)
   (let ((slot (logical-subscription-options-slot-name options)))
     (with-pg-client (client (logical-startup-replication-client options))
-      (let* ((snapshot (if (logical-subscription-binary-profile-p options)
-                           "(snapshot 'export', binary_bytea 'true')"
-                           "EXPORT_SNAPSHOT"))
-             (command (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL pg_lisp_transactional ~a"
-                              slot snapshot))
+      (let* ((binary (logical-subscription-binary-profile-p options))
+             (command (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL pg_lisp_transactional (snapshot 'export'~a, replace_pending 'true')"
+                              slot (if binary ", binary_bytea 'true'" "")))
              (row (first (pg-client-query client command))))
         (unless (and row (= (length row) 4)
                      (equal (aref row 3) "pg_lisp_transactional")
@@ -790,33 +785,35 @@ Invalid scalars fall back to the encoder and retain its error behavior."
 (defun logical-validate-stream-relation (runtime relation)
   (let* ((options (logical-subscription-runtime-options runtime))
          (name (pgoutput-relation-name relation)))
-    (when (member name (logical-subscription-options-tables options)
-                  :test #'string=)
-      (unless (string= (pgoutput-relation-namespace relation) "public")
-        (error "allowlisted relation ~a is outside the supported public schema" name))
-      (unless (pgoutput-relation-key-columns relation)
-        (error "allowlisted table ~a has no usable source replica identity" name))
-      (multiple-value-bind (rows target-columns tag)
-          (pg-client-query
-           (logical-subscription-runtime-target runtime)
-           (format nil "SELECT * FROM ~a LIMIT 0" name))
-        (declare (ignore rows tag))
-        (logical-validate-client-schema
-         name
-         (mapcar (lambda (column)
-                   (make-pg-client-column :name (pgoutput-column-name column)
-                                          :type-oid (pgoutput-column-type-oid column)
-                                          :typmod (pgoutput-column-typmod column)))
-                 (pgoutput-relation-columns relation))
-         target-columns)
-        (unless (string= (logical-relation-key-signature relation)
-                         (funcall (if (eq (logical-subscription-options-mode options) :standard)
-                                      #'logical-standard-key-signature
-                                      #'logical-table-identity-signature)
-                                  (logical-subscription-runtime-target runtime) name))
-          (error "source and target replica identities differ for table ~a" name))
-        (setf (gethash name
-                       (logical-subscription-runtime-validated-relations runtime)) t)))))
+    (unless (member name (logical-subscription-options-tables options) :test #'string=)
+      (when (eq (logical-subscription-options-mode options) :standard)
+        (error "standard source emitted unconfigured relation ~a" name))
+      (return-from logical-validate-stream-relation nil))
+    (unless (string= (pgoutput-relation-namespace relation) "public")
+      (error "allowlisted relation ~a is outside the supported public schema" name))
+    (unless (pgoutput-relation-key-columns relation)
+      (error "allowlisted table ~a has no usable source replica identity" name))
+    (multiple-value-bind (rows target-columns tag)
+        (pg-client-query
+         (logical-subscription-runtime-target runtime)
+         (format nil "SELECT * FROM ~a LIMIT 0" name))
+      (declare (ignore rows tag))
+      (logical-validate-client-schema
+       name
+       (mapcar (lambda (column)
+                 (make-pg-client-column :name (pgoutput-column-name column)
+                                        :type-oid (pgoutput-column-type-oid column)
+                                        :typmod (pgoutput-column-typmod column)))
+               (pgoutput-relation-columns relation))
+       target-columns)
+      (unless (string= (logical-relation-key-signature relation)
+                       (funcall (if (eq (logical-subscription-options-mode options) :standard)
+                                    #'logical-standard-key-signature
+                                    #'logical-table-identity-signature)
+                                (logical-subscription-runtime-target runtime) name))
+        (error "source and target replica identities differ for table ~a" name))
+      (setf (gethash name
+                     (logical-subscription-runtime-validated-relations runtime)) t))))
 
 (defun logical-relation-selected-p (runtime relation)
   (and (member (pgoutput-relation-name relation)
@@ -1688,19 +1685,26 @@ Invalid scalars fall back to the encoder and retain its error behavior."
       (values))))
 
 (defun logical-subscription-run (options)
-  (when (eq (logical-subscription-options-mode options) :standard)
-    (return-from logical-subscription-run (logical-standard-subscription-run options)))
   (with-pg-client (target (logical-startup-target-client options))
-    (logical-ensure-progress-table target)
+    (pg-client-query target
+                     (format nil "SELECT pg_lisp_acquire_subscription(~a)"
+                             (logical-sql-literal (logical-subscription-options-slot-name options))))
+    (when (eq (logical-subscription-options-mode options) :standard)
+      (return-from logical-subscription-run (logical-standard-subscription-run options target)))
     (let* ((slot (logical-subscription-options-slot-name options))
-           (progress (logical-read-progress target slot))
-           (config (logical-read-subscription-config target slot)))
+           (progress (handler-case (logical-read-progress target slot)
+                       (pg-client-error (condition)
+                         (unless (string= "42P01" (pg-client-error-sqlstate condition))
+                           (error condition))
+                         nil)))
+           (config (when progress (logical-read-subscription-config target slot))))
       ;; Reject endpoint and allowlist changes before opening a publisher
       ;; connection; then pin resumes to the publisher incarnation too.
       (logical-validate-resume-config options progress config nil)
       (setf (logical-subscription-options-source-identity options)
             (logical-read-source-identity options))
       (logical-validate-resume-config options progress config)
+      (logical-ensure-progress-table target)
       (cond
         ((null progress)
          (logical-create-copy-state options target))

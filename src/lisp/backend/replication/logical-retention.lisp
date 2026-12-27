@@ -296,8 +296,10 @@ Preserve FUNCTION's values; callers may choose a nonwaiting retry."
           (setf (gethash token *expired-exported-logical-snapshots*) state))))
     (mapcar #'cdr entries)))
 
-(defun wal-drop-replication-slot (name &optional expected-slot)
-  "Durably remove NAME and adopt its exported snapshots for retryable cleanup."
+(defun wal-drop-replication-slot (name &optional expected-slot pending-native-database-oid)
+  "Durably remove NAME and adopt its exported snapshots for retryable cleanup.
+PENDING-NATIVE-DATABASE-OID restricts removal to an inactive, unconfirmed
+native copy slot for that database with no snapshot importers."
   (unless (wal-valid-replication-slot-name-p name)
     (error "invalid replication slot name ~s" name))
   (let ((removed-slot nil))
@@ -314,6 +316,16 @@ Preserve FUNCTION's values; callers may choose a nonwaiting retry."
             (unless slot
               (ereport "42704" "replication slot \"~a\" does not exist" name))
             (wal-require-known-replication-slot slot)
+            (when pending-native-database-oid
+              (unless (and (wal-logical-slot-p slot)
+                           (equal "pg_lisp_transactional" (wal-replication-slot-plugin slot))
+                           (eql pending-native-database-oid (wal-replication-slot-database-oid slot))
+                           (null (wal-replication-slot-confirmed-flush-lsn slot))
+                           (null (wal-replication-slot-active-owner slot))
+                           (not (loop for state being the hash-values of *exported-logical-snapshots*
+                                        thereis (and (eq slot (exported-logical-snapshot-slot-object state))
+                                                     (copy-exported-logical-snapshot-importers state)))))
+                (ereport "55006" "replication slot ~s is not a replaceable native copy slot" name)))
             (when (and (wal-replication-slot-active-owner slot)
                        (not (physical-slot-owned-by-backend-p slot *backend*)))
               (ereport "55006" "replication slot \"~a\" is active" name))

@@ -257,7 +257,7 @@ Return the next scan cursor, leaving rotation-gap validation to the decoder."
                       for count = (min (length buffer) (- limit cursor))
                       do (unless (= count (read-sequence buffer stream :end count))
                            (error "short receive history segment"))
-                         (physical-wal-decode-input decoder cursor (subseq buffer 0 count) :on-record callback)
+                         (physical-wal-decode-input decoder cursor buffer :end count :on-record callback)
                          (incf cursor count))))
             (if (and (< cursor flush)
                      (not (eql cursor (timeline-history-entry-end entry)))

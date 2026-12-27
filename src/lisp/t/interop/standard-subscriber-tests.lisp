@@ -85,9 +85,12 @@
         (error () t))))
 
 (deftest standard-subscription-session-owner
-    (let ((pg::*logical-subscription-owners* (make-hash-table :test #'equal))
+    (let ((pg::*catalog* (pg::make-catalog))
+          (pg::*logical-subscription-owners* (make-hash-table :test #'equal))
           (one (pg::make-backend :database "postgres"))
           (two (pg::make-backend :database "postgres")))
+      (setf (gethash "postgres" (pg::catalog-databases pg::*catalog*))
+            (pg::make-database :name "postgres" :oid 7))
       (let ((pg::*backend* one))
         (ok (pg::logical-acquire-subscription-owner "subscriber"))
         (ok (pg::logical-acquire-subscription-owner "subscriber")))

@@ -371,9 +371,83 @@ The local archive `pg-lisp-p17-lifecycle.IHyDVx8t` contains raw samples,
 profiles, timings, startup identities, paired results and checksums.
 All tests and benchmarks ran on noswap tmpfs.
 
+### 5. Recovery and replication boundary
+
+Native catalog history accepts storage-free partitioned tables and index parents
+while checking that serialized leaf heap, index and TOAST relfilenodes remain
+live in the catalog and that table and index links agree in both directions.
+The decoder validates the complete page-image record before
+using contributor XIDs. Physical receive and replay reuse bounded input buffers;
+catalog publication still follows the terminal WAL record. Bootstrap and terminal
+checks require every live main fork, but do not invent a file for a parent.
+
+`t/partition-recovery.py` pairs the native primary with C at three cuts: before
+terminal WAL, after its flush but before fork creation, and after provisional
+files and pages are applied but before catalog publication. It checks rollback
+or commit through two restarts,
+including a dropped heap, local index and TOAST fork. A native standby receives
+all but the terminal record, restarts, defers replay behind a retained reader,
+then applies the terminal record. The test crashes after redo before progress,
+restarts after a checkpoint, promotes, writes through the parent and clones the
+promoted server. It compares rows, links, relation identities and file ownership.
+The C reference is the transaction WAL and pending-delete path in
+`src/backend/access/transam/xact.c` and `src/backend/catalog/storage.c`.
+
+Logical slots, schema export, source copy and apply admission reject a
+database with a RANGE hierarchy. An explicit publication can still name an
+unrelated ordinary table, but cannot create a usable slot while the hierarchy
+exists. The first slot activation and partition DDL
+publication both check the same database under write exclusion, so neither
+can pass between the other's check and publication. A worker checks source and
+target eligibility before creating progress state. Native copy retry can replace
+only an inactive, unconfirmed `pg_lisp_transactional` slot in the same database
+with no active snapshot importer. The worker treats its configured slot name as
+dedicated; another such unconfirmed slot with the same name is indistinguishable
+and may be replaced. Active, confirmed and different-plugin or physical slots
+survive retry. Standard C publications
+are checked for unsupported relations before target intent or source slot creation.
+An ordinary C publication can change after that check; the standard worker
+stops on an unconfigured Relation message instead of silently skipping its rows.
+The paired test also exercises a successful C source binary copy and stream,
+followed by adding a partitioned C table to the publication and rejecting its
+leaf row.
+The source and target remain separate servers; a later source schema change is
+rejected at slot activation or copy if it races the worker's preflight.
+
+```sh
+python3 t/partition-recovery.py --postgres-bin "$PG_C_BINDIR"
+taskset -c 6 python3 t/partition-replay-performance.py --postgres-bin "$PG_C_BINDIR"
+```
+
+The replay matrix holds 65,536 rows fixed across 8, 64 and 256 leaves. The
+three fresh pairs per case reverse engine order. Bigint, timestamp and
+timestamptz use the same receive-before-replay boundary; the last type
+also carries a 127-byte ASCII payload. CPU is C's startup process or the
+native server's replay interval. RSS growth is measured from each ready
+standby after its high-water mark is reset, so the Lisp image floor is
+excluded. The byte counts label C's WAL LSN span separately from the native
+transport file with frame headers.
+
+| Key | Leaves | C / Lisp CPU ms | CPU ratio | C / Lisp RSS growth MiB | RSS ratio | Lisp allocation MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bigint | 8 | 19.41 / 28.03 | 1.44 | 10.53 / 30.31 | 2.88 | 28.78 |
+| bigint | 64 | 23.83 / 46.56 | 1.95 | 15.27 / 36.14 | 2.37 | 38.38 |
+| bigint | 256 | 35.26 / 95.75 | 2.72 | 23.42 / 43.50 | 1.86 | 60.51 |
+| timestamp | 8 | 19.81 / 28.78 | 1.45 | 10.46 / 30.32 | 2.90 | 28.88 |
+| timestamp | 64 | 23.86 / 46.80 | 1.96 | 15.20 / 36.16 | 2.38 | 38.27 |
+| timestamp | 256 | 34.92 / 96.30 | 2.76 | 23.42 / 43.46 | 1.86 | 60.75 |
+| timestamptz | 8 | 27.72 / 66.80 | 2.41 | 18.20 / 42.00 | 2.31 | 67.66 |
+| timestamptz | 64 | 31.20 / 80.09 | 2.57 | 23.12 / 43.23 | 1.87 | 76.56 |
+| timestamptz | 256 | 45.84 / 129.54 | 2.83 | 31.53 / 46.16 | 1.46 | 101.13 |
+
+All nine CPU and RSS growth medians meet the 3× target. Wall time was
+1.44–6.82× C; repeated relation-file opens remain visible at large leaf
+counts. The shared input window, validation-only history scan and direct
+live-fork inventory cut replay allocations without specializing to one key
+type. The three key types and three leaf counts were held out together during
+the tuning pass.
+
 ### Next steps
-5. Exercise crash cuts and physical replay through promotion. Reject logical
-   configurations that cannot describe the hierarchy.
 6. Qualify reads, writes, plan lifetimes, maintenance and catalog visibility.
 
 ## P18 Partition maintenance

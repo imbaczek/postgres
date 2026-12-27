@@ -175,6 +175,53 @@
                          :parent-index-oid 20 :relfilenode 21 :valid-p t))
     database))
 
+(cl-spec:defproperty partition-history-matches-physical-inventory
+    ((heap (range integer 100 4294967200)) (mode (range integer 0 3)))
+  (:about physical-history-catalog-relfilenodes)
+  (:trials (:normal 256))
+  (let* ((*catalog* (make-catalog :cluster-identity "range-proof"))
+         (database (partition-test-database))
+         (child (gethash "c" (database-tables database)))
+         (index (gethash "ci" (database-indexes database))))
+    (setf (gethash (database-name database) (catalog-databases *catalog*)) database
+          (pg-class-relfilenode child) heap
+          (pg-index-relfilenode index) (1+ heap))
+    (when (logbitp 0 mode)
+      (setf (pg-class-toast child)
+            (make-pg-toast :oid 40 :relfilenode (+ heap 2) :index-relfilenode (+ heap 3))))
+    (when (logbitp 1 mode)
+      (setf (gethash "plain" (database-tables database))
+            (make-pg-class :oid 50 :name "plain" :relfilenode (+ heap 4) :columns #())))
+    (let ((nodes (physical-history-catalog-relfilenodes (catalog-image-bytes) "range-proof"))
+          (expected (catalog-physical-relfilenodes)))
+      (and (= (hash-table-count nodes) (length expected))
+           (every (lambda (node) (gethash node nodes)) expected)))))
+
+(rove:deftest range-history-rejects-ambiguous-fork-ownership
+    (let* ((*catalog* (make-catalog :cluster-identity "range-proof"))
+           (database (partition-test-database))
+           (parent (gethash "p" (database-tables database)))
+           (child (gethash "c" (database-tables database)))
+           (parent-index (gethash "pi" (database-indexes database)))
+           (child-index (gethash "ci" (database-indexes database))))
+      (setf (gethash (database-name database) (catalog-databases *catalog*)) database)
+      (flet ((inventory ()
+               (physical-history-catalog-relfilenodes (catalog-image-bytes) "range-proof")))
+        (rove:ok (= 2 (hash-table-count (inventory))))
+        (setf (pg-class-relfilenode parent) 10)
+        (rove:ok (rove:signals (inventory) 'simple-error))
+        (setf (pg-class-relfilenode parent) nil (pg-index-relfilenode parent-index) 20)
+        (rove:ok (rove:signals (inventory) 'simple-error))
+        (setf (pg-index-relfilenode parent-index) nil (pg-class-relfilenode child) nil)
+        (rove:ok (rove:signals (inventory) 'simple-error))
+        (setf (pg-class-relfilenode child) 11 (pg-index-relfilenode child-index) nil)
+        (rove:ok (rove:signals (inventory) 'simple-error))
+        (setf (pg-index-relfilenode child-index) 21 (pg-index-parent-index-oid child-index) 999)
+        (rove:ok (signals-sqlstate-p "XX001" (inventory)))
+        (setf (pg-index-parent-index-oid child-index) 20
+              (gethash "also_c" (database-tables database)) (copy-pg-class child))
+        (rove:ok (rove:signals (inventory) 'simple-error)))))
+
 (rove:deftest range-scan-preserves-only-and-plan-identity
     (let* ((parent (gethash "p" (database-tables (partition-test-database))))
            (sources (list (list :table parent :only t)))

@@ -369,7 +369,7 @@ boundary. A byte boundary alone does not establish a terminal batch."
                               (error "short acknowledged physical WAL read"))
                             (physical-wal-decode-input
                              decoder (+ (* segment +wal-segment-size+) offset)
-                             (subseq buffer 0 count)
+                             buffer :end count :borrow-payload-p (null on-record)
                              :on-record (lambda (record raw)
                                           (wal-require-ordinary-record-type (wal-record-type record))
                                           (setf digest

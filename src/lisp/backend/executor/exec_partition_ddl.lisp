@@ -6,6 +6,7 @@
   "Partition hierarchy changes require the native catalog WAL contract.
 The logical schema format cannot represent the relationship."
   (check-partition-publications (catalog-transaction-database transaction))
+  (reject-active-logical-subscriber (catalog-transaction-database transaction))
   (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
     (ereport "0A000" "partition DDL is unsupported during logical replication")))
 

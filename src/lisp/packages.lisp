@@ -88,12 +88,12 @@
    #:wal-check-page-publication-owner-under-lock #:wal-check-page-publication-queue-under-lock
    #:wal-check-publication-append #:wal-checkpoint-record-snapshot #:wal-checkpoint-snapshot-valid-p
    #:wal-close-owned-spool #:wal-close-primary-page-spool #:wal-complete-publication-status-under-lock
-   #:wal-copy-control-resource-fields #:wal-decode-page-images #:wal-dirty-cache-handoff-ready-p
+   #:wal-copy-control-resource-fields #:wal-dirty-cache-handoff-ready-p
    #:wal-dirty-close-empty-store #:wal-dirty-release-reference #:wal-drain-page-publication-prefix-under-lock
    #:wal-drain-page-publication-under-lock #:wal-drain-page-publications-through-under-lock #:wal-flush-core
    #:wal-format-lsn #:wal-fpw-state-from-checkpoint #:wal-install-dirty-cache-replacement-under-lock
    #:wal-invalid-input #:wal-logical-status-from-checkpoint #:wal-map-pending-publication-pages
-   #:wal-page-image-xids #:wal-page-publication #:wal-page-publication-completion
+   #:wal-map-page-contributor-xids #:wal-page-publication #:wal-page-publication-completion
    #:wal-page-publication-contributors #:wal-page-publication-incarnation #:wal-page-publication-kind
    #:wal-page-publication-next #:wal-page-publication-p #:wal-page-publication-pages
    #:wal-page-publication-prepared-p #:wal-page-publication-pressure-ticket
@@ -235,8 +235,8 @@
                 #:resource-parameters-values
                 #:running-xacts-advance #:running-xacts-check-state #:running-xacts-reanchor
                 #:timeline-check-resource-origin  #:wal-checkpoint-record-snapshot
-                #:wal-copy-control-resource-fields #:wal-decode-page-images
-                #:wal-fpw-state-from-checkpoint #:wal-logical-status-from-checkpoint #:wal-page-image-xids
+                #:wal-copy-control-resource-fields
+                #:wal-fpw-state-from-checkpoint #:wal-logical-status-from-checkpoint #:wal-map-page-contributor-xids
                 #:wal-parameter-change-record-info #:wal-read-u64-payload #:wal-record-end #:wal-record-payload
                 #:wal-record-start #:wal-record-type #:wal-record-xid #:wal-resource-fact-valid-p
                 #:wal-running-xacts-record-info #:wal-xid-reservation-record-bound

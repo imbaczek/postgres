@@ -60,6 +60,62 @@
       (commit-component-startup-installation candidate)
       settings)))
 
+(cl-spec:defproperty physical-input-window-preserves-contributors
+    ((xid (range integer 100 4294967100)) (width (range integer 1 32768)) (mode (range integer 0 1)))
+  (:about pg::physical-wal-decode-input)
+  (:trials (:normal 256))
+  (let* ((other (+ pg::+xid-cycle+ xid))
+         (images (loop for xids in (list (list xid 42) nil (list other))
+                       for block from 0
+                       collect (pg::make-wal-page-image :relfilenode 999 :block block
+                                                        :page (pg::page-init (pg::make-page))
+                                                        :xids xids :provenance :row)))
+         (end (+ pg::+wal-header-size+ (pg::wal-page-payload-length images)))
+         (payload (pg::wal-encode-page-images images end))
+         (wire (pg::wal-encode-record pg::+wal-record-pages+ 0 0 payload))
+         (buffer (make-array width :element-type '(unsigned-byte 8)))
+         (decoder (pg::make-physical-wal-decoder))
+         (records (loop for start from 0 below end by width
+                        for count = (min width (- end start))
+                        do (replace buffer wire :start2 start :end2 (+ start count))
+                        append (pg::physical-wal-decode-input decoder start buffer
+                                                              :end count :borrow-payload-p (plusp mode)))))
+    (fill buffer 0)
+    (and (= 1 (length records))
+         (= end (pg::physical-wal-decoder-next-lsn decoder))
+         (equalp payload (pg::wal-record-payload (first records)))
+         (= (1+ other) (pg::physical-replay-observed-next-xid (first records) 3)))))
+
+(deftest generated-physical-input-window
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'physical-input-window-preserves-contributors :seed 170502))))
+      (ok (eq :passed (getf data :status)) (format nil "~s" data))))
+
+(deftest physical-input-window-rejects-invalid-extents
+    (let ((wire (pg::wal-encode-record pg::+wal-record-batch-start+ 0 0 (empty-octets))))
+      (dolist (end (list -1 (1+ (length wire)) 1/2))
+        (let ((decoder (pg::make-physical-wal-decoder)))
+          (ok (signals (pg::physical-wal-decode-input decoder 0 wire :end end) 'simple-error))
+          (ok (pg::physical-wal-decoder-failed-p decoder))
+          (ok (zerop (pg::physical-wal-decoder-next-lsn decoder)))))))
+
+(deftest page-contributors-require-complete-validation
+    (let* ((images (loop for xid in '(42 43) for block from 0
+                         collect (pg::make-wal-page-image :relfilenode 27 :block block
+                                                          :page (pg::page-init (pg::make-page))
+                                                          :xids (list xid))))
+           (payload (pg::wal-encode-page-images images 50000))
+           (record (pg::make-wal-record :type pg::+wal-record-pages+ :payload payload :end 50000))
+           (seen nil))
+      (flet ((scan () (pg::wal-map-page-contributor-xids record (lambda (xid) (push xid seen)))))
+        (scan)
+        (ok (equal '(43 42) seen))
+        (setf seen nil)
+        ;; Flip the final page byte before its contributor count and FullXID.
+        (incf (aref payload (- (length payload) 13)))
+        (ok (signals (scan) 'simple-error))
+        (ok (null seen)))))
+
 (deftest fragmented-wal-records
     (let* ((first (pg::wal-encode-record pg::+wal-record-batch-start+ 0 0 (empty-octets)))
            (last (pg::wal-encode-record pg::+wal-record-commit+ 42 (length first)

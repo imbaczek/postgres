@@ -1157,6 +1157,15 @@ still fail on a large bytea already stored before that slot was created. The
 128 MiB captured row event and 132 MiB frame limits remain in force.
 Initial copy batches rows to an 8 MiB target; a larger row uses a separate
 transaction and must still fit the source/target protocol and logical WAL limits.
+RANGE partition hierarchies are outside the logical schema and event contract.
+Publication of a hierarchy, snapshot export and subscriber startup reject them.
+A native
+subscriber checks its publisher before creating target progress state. Its
+configured slot name may replace an inactive, unconfirmed native copy slot from
+the same database after a failed startup. Do not share that name with another
+native copy. Active, confirmed, physical and different-plugin slots are
+preserved. A source schema change during startup can still fail at slot
+activation or copy, before applying hierarchy events.
 For extension-mode initial copy, each target INSERT uses typed Bind parameters
 emitted in bounded blocks. The source
 DataRow is read through a bounded cursor without a complete frame copy. Text-format
@@ -1297,7 +1306,7 @@ and the bundled worker subscribes to a C publication:
 
 Precreate matching ordinary `public` tables with non-null primary keys. The
 supported types are `int2`, `int4`, `int8`, `numeric`, `float4`, `float8`,
-bounded `varchar`, `date`, `time`, `timetz`, `timestamp`, `timestamptz` and
+bounded `varchar`, `bytea`, `date`, `time`, `timetz`, `timestamp`, `timestamptz` and
 `interval`. Supported operations are INSERT, UPDATE including key changes,
 DELETE, and plain transactional
 TRUNCATE. Initial copy and concurrent writes use a consistent snapshot/WAL
@@ -1305,6 +1314,8 @@ handoff. Target effects and source progress commit together before feedback.
 `--slot` identifies the target subscription; standard mode records a random
 owned source slot and durable creating/copying/ready state for crash recovery.
 Ready subscriptions resume without resetting target data.
+If the source publication later sends a relation outside the validated table
+list, the standard worker stops before applying its rows.
 
 Standard mode uses explicit publication table lists and the bundled subscriber
 requests text tuples, with streaming, binary, two-phase, and failover options

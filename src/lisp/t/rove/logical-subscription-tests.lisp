@@ -34,15 +34,15 @@
                "logical event parser disables reader evaluation")))
 
 (rove:deftest logical-alter-table-autovacuum-event-validation
-  (dolist (sql '("ALTER TABLE policy SET (autovacuum_enabled = false, toast.autovacuum_freeze_max_age = 100000)"
-                 "ALTER TABLE policy RESET (autovacuum_enabled, toast.autovacuum_freeze_max_age)"))
-    (let* ((ast (let ((parsed (first (parse-statements sql))))
-                  (remf parsed :if-exists)
-                  parsed))
-           (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
-           (envelope (logical-read-data-string (logical-change-event-payload change))))
-      (rove:ok (logical-transaction-ddl-ast-p ast))
-      (rove:ok (equal ast (getf envelope :ast)))))
+    (dolist (sql '("ALTER TABLE policy SET (autovacuum_enabled = false, toast.autovacuum_freeze_max_age = 100000)"
+                   "ALTER TABLE policy RESET (autovacuum_enabled, toast.autovacuum_freeze_max_age)"))
+      (let* ((ast (let ((parsed (first (parse-statements sql))))
+                    (remf parsed :if-exists)
+                    parsed))
+             (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
+             (envelope (logical-read-data-string (logical-change-event-payload change))))
+        (rove:ok (logical-transaction-ddl-ast-p ast))
+        (rove:ok (equal ast (getf envelope :ast)))))
   (rove:ok (not (logical-transaction-ddl-ast-p
                  '(:type :alter-table :table "policy" :action :reset-autovacuum-options
                    :autovacuum-options (:unrecognized)))))
@@ -51,14 +51,14 @@
                    :autovacuum-options (:toast.autovacuum_freeze_max_age 99999))))))
 
 (rove:deftest logical-create-table-preserves-toast-freeze-age
-  (let* ((ast (first (parse-statements
-                      "CREATE TABLE toast_policy (payload text) WITH (toast.autovacuum_freeze_max_age = 100000)")))
-         (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
-         (envelope (logical-read-data-string (logical-change-event-payload change))))
-    (rove:ok (logical-transaction-ddl-ast-p ast))
-    (rove:ok (equal (getf envelope :ast) ast))
-    (rove:ok (not (logical-ddl-autovacuum-options-p
-                   '(:toast.autovacuum_freeze_max_age 99999))))))
+    (let* ((ast (first (parse-statements
+                        "CREATE TABLE toast_policy (payload text) WITH (toast.autovacuum_freeze_max_age = 100000)")))
+           (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
+           (envelope (logical-read-data-string (logical-change-event-payload change))))
+      (rove:ok (logical-transaction-ddl-ast-p ast))
+      (rove:ok (equal (getf envelope :ast) ast))
+      (rove:ok (not (logical-ddl-autovacuum-options-p
+                     '(:toast.autovacuum_freeze_max_age 99999))))))
 
 (rove:deftest test-logical-bootstrap-private-index-projection
     (let* ((progress-name "pg_lisp_subscription_progress")
@@ -325,6 +325,21 @@
                (progn (parse-logical-subscription-args
                        '("--mode" "standard" "--publication" "p" "--slot" "s" "--table" "t" "--binary-bytea")) nil)
              (error () t))))
+
+(rove:deftest standard-stream-rejects-unconfigured-relation
+    (let* ((options (make-logical-subscription-options
+                     :mode :standard :tables '("plain")))
+           (runtime (make-logical-subscription-runtime :options options))
+           (relation (make-pgoutput-relation
+                      :namespace "public" :name "plain_leaf")))
+      (rove:ok
+       (handler-case
+           (progn (logical-validate-stream-relation runtime relation) nil)
+         (simple-error (condition)
+           (search "unconfigured relation plain_leaf"
+                   (princ-to-string condition)))))
+      (setf (logical-subscription-options-mode options) :extension)
+      (rove:ok (null (logical-validate-stream-relation runtime relation)))))
 
 (rove:deftest test-logical-subscription-argument-parser
     (let ((options

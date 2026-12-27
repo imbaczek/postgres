@@ -746,3 +746,23 @@ the parent OID exclusively. Neither parent identity is a storage target.
    ranges would now find no source. A same-session rename preserves the
    OID. DROP and TRUNCATE must check for active use before removing or
    replacing storage.
+
+## Partition and logical capture admission
+
+The first logical slot activation checks the committed catalog and the current
+session's staged tables while holding write exclusion. It publishes provisional
+logical capture before releasing that lock. Partition DDL checks active
+subscriber ownership at admission and again during catalog publication. A
+transaction that staged a parent before a slot activated fails its commit. A
+slot requested after the parent commits fails before capture or slot creation.
+
+The native subscriber reads source identity and eligibility before creating
+target progress. Standard mode probes a native source on a startup SQL connection,
+then validates its effective publication before creating target intent. The
+optional native probe runs outside the imported C copy snapshot. Later standard
+stream Relation messages outside the validated table list stop the worker. The
+slot lifecycle mutex spans guarded retirement of an
+inactive, unconfirmed native copy slot and the replacement's success reply.
+The snapshot registry and WAL mutex protect the exact slot and its importers
+during retirement. The subscriber cannot hold a lock across the source and
+target servers, so a later source change is checked again by slot activation.

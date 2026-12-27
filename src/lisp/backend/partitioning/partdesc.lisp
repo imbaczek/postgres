@@ -210,6 +210,19 @@ Call with a consistent committed catalog or a private catalog image."
   (loop for table being the hash-values of (database-tables database)
         do (require-ordinary-table table operation)))
 
+(defun require-unpartitioned-session (operation)
+  "Check the database that a slot or apply connection will keep using.
+Caller holds the write lock through admission. A private DROP must not
+hide a committed parent and a private CREATE must not escape inspection."
+  (let ((database (gethash (backend-database *backend*) (catalog-databases *catalog*)))
+        (transaction (backend-catalog-transaction *backend*)))
+    (when database (require-unpartitioned-database database operation))
+    (when transaction
+      (loop for key being the hash-keys of (catalog-transaction-names transaction)
+              using (hash-value entry)
+            when (eq (car key) :table)
+              do (require-ordinary-table (catalog-transaction-entry-object entry) operation)))))
+
 (defun check-partition-publications (database)
   "Recheck the prepared catalog. Another session may have created or
 altered a publication since the first partition command was admitted."
@@ -222,7 +235,8 @@ altered a publication since the first partition command was admitted."
 
 (defun validate-partition-catalog (database)
   "Verify both directions in the complete candidate catalog before sealing WAL
-and after decoding a database. A lone leaf must never lose its constraint."
+and after decoding a database. A lone leaf must never lose its constraint.
+Return the database and whether the validated image contains a parent."
   (let ((parents nil)
         (seen nil)
         (members 0))
@@ -250,8 +264,8 @@ and after decoding a database. A lone leaf must never lose its constraint."
     (unless (= members (if seen (hash-table-count seen) 0))
       (ereport "XX001" "orphan partition membership"))
     (when parents (check-partition-publications database))
-    (validate-partition-indexes database parents))
-  database)
+    (validate-partition-indexes database parents)
+    (values database (not (null parents)))))
 
 (defun make-range-parent (table key)
   "Convert a new, still private table before allocating any storage."
