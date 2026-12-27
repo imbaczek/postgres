@@ -653,8 +653,13 @@
       (rove:ok (eq :create
                    (partition-auto-phase database parent policy 15 nil)))
       (partition-auto-record :test key :create 1)
+      (rove:ok (= (partition-auto-entry-last-attempt-at entry)
+                  (partition-auto-entry-next-at entry)))
       (partition-auto-record :test key :retention 0
                              (make-condition 'simple-error :format-control "retry"))
+      (rove:ok (= (+ (partition-auto-entry-last-attempt-at entry) (partition-auto-delay 2))
+                  (partition-auto-entry-next-at entry)))
+      (rove:ok (= 1 (partition-auto-entry-work entry)))
       (rove:ok (eq :create (partition-auto-entry-last-phase entry)))
       (rove:ok (eq :retention
                    (partition-auto-entry-last-attempted-phase entry)))

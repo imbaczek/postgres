@@ -138,14 +138,15 @@ descriptor after those readers and maintenance gates are released."
        (getf (pg-class-autovacuum-options table) :autovacuum_enabled t)))
 
 (defun autoanalyze-target-ready-p (database table node generation prior-rows definition-revision)
-  "Recheck the captured heap, definition revision and activity after conditional admission."
+  "Recheck eligibility after admission. The second value identifies a durable leaf request."
   (with-catalog-read-lock
     (and (autovacuum-enabled-p)
          (maintenance-target-current-under-lock-p database table node generation definition-revision)
          (sb-thread:with-mutex (*maintenance-counters-lock*)
            (let ((entry (gethash node *maintenance-counters*)))
-             (and entry (or (autoanalyze-score table entry prior-rows)
-                            (forced-autoanalyze-target-p table))))))))
+             (when entry
+               (let ((forced (forced-autoanalyze-target-p table)))
+                 (values (or forced (autoanalyze-score table entry prior-rows)) forced))))))))
 
 (defun begin-maintenance-statement-snapshot (registration)
   "Pin a maintenance scan before gate acquisition. Index validation need
@@ -163,10 +164,13 @@ not wait for this snapshot because the scan reads the heap directly."
         (call-with-analyze-lock
          node
          (lambda ()
-           (when (autoanalyze-target-ready-p database table node generation prior-rows definition-revision)
-             (check-analyze-interrupts)
-             (analyze-locked-relation table node t)
-             (setf completed t)))
+           (multiple-value-bind (ready forced)
+               (autoanalyze-target-ready-p database table node generation prior-rows definition-revision)
+             (when ready
+               (check-analyze-interrupts)
+               (analyze-locked-relation table node t)
+               (when forced (request-maintenance-follow-up))
+               (setf completed t))))
          :automatic-stop-p stop-p)))
     (if completed :completed :stale)))
 

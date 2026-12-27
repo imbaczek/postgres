@@ -300,7 +300,8 @@
                       (partition-auto-entry-blocked-action entry) nil
                       (partition-auto-entry-last-error entry) nil
                       (partition-auto-entry-next-at entry)
-                      (+ now (partition-auto-delay +partition-auto-poll-seconds+)))
+                      (if (plusp count) now
+                          (+ now (partition-auto-delay +partition-auto-poll-seconds+))))
                 (when (plusp count)
                   (setf (partition-auto-entry-last-phase entry) phase
                         (partition-auto-entry-last-success-at entry)
@@ -382,6 +383,7 @@ failure aborts and releases its gates before recording an outcome or replanning.
                    (wal-test-pause :after-partition-auto-commit))
                  (abort-transaction))
              (partition-auto-record source-id key phase count)
+             (when (plusp count) (request-maintenance-follow-up))
              :completed)
          (error (condition)
            (unless (eq (backend-state *backend*) :idle)

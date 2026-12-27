@@ -132,11 +132,18 @@ def verify_scheduler():
                 "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
             ) == [["1"]]
             try:
-                wait_for(lambda: "57014" in server.control(
-                    "(sb-thread:with-mutex (pg::*partition-auto-lock*) "
-                    "(loop for entry being the hash-values of pg::*partition-auto-entries* "
-                    "collect (pg::partition-auto-entry-last-error entry)))"
-                ), timeout=10)
+                def retry():
+                    [row] = db.query(
+                        "SELECT queue_status, retry_count, next_retry_at, last_error, "
+                        "next_action, next_lower, next_upper, work_performed "
+                        "FROM partition_maintenance_status('auto_wait'::regclass)"
+                    )
+                    return row if row[0] == "backoff" else None
+
+                blocked = wait_for(retry, timeout=10)
+                assert blocked[1] == "1" and blocked[2] is not None, blocked
+                assert "57014" in blocked[3], blocked
+                assert blocked[4:] == ["create", clock(1), clock(2), "0"], blocked
                 assert db.query(
                     "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
                 ) == [["1"]]
@@ -146,6 +153,10 @@ def verify_scheduler():
         wait_for(lambda: db.query(
             "SELECT count(*) FROM pg_inherits WHERE inhparent='auto_wait'::regclass"
         ) == [["2"]])
+        wait_for(lambda: db.query(
+            "SELECT retry_count, next_retry_at, last_error, work_performed, queue_status "
+            "FROM partition_maintenance_status('auto_wait'::regclass)"
+        ) == [["0", None, None, "1", "idle"]])
         db.query("SELECT configure_partition_automation('auto_wait'::regclass, false)")
 
         db.query("CREATE TABLE auto_disabled (k timestamptz) PARTITION BY RANGE(k)")

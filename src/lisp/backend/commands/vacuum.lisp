@@ -1191,13 +1191,23 @@ At the round boundary let ordinary sources take one dispatch pass."
                     return (car source))
             last-source)))))
 
+(defvar *maintenance-poll-delay* nil
+  "Seconds until the next pass, dynamically bound only in the scheduler.")
+
+(defun request-maintenance-follow-up ()
+  "Recheck the rotating queue promptly after a committed action.
+Keep a short nap between turns to bound wakeups during a sustained backlog."
+  (when *maintenance-poll-delay*
+    (setf *maintenance-poll-delay* 0.05)))
+
 (defun maintenance-scheduler-main (scheduler)
   (let ((retry-after (make-hash-table :test #'equal))
         (survey (make-maintenance-survey))
         (mandatory-attempted (make-hash-table :test #'equal))
         (last-source nil))
     (flet ((stop-p () (maintenance-scheduler-stop-p scheduler)))
-      (loop until (stop-p)
+      (loop for *maintenance-poll-delay* = 1
+            until (stop-p)
             do (unless (recovery-in-progress-p)
                  (handler-case-nonfatal
                   (call-with-live-operation
@@ -1210,7 +1220,8 @@ At the round boundary let ordinary sources take one dispatch pass."
                    ;; A job's backend can already have unwound here.
                    (when *wal-poisoned* (error condition))
                    (format *error-output* "~&maintenance scheduler pass failed: ~a~%" condition))))
-               (sb-thread:wait-on-semaphore (maintenance-scheduler-wake scheduler) :timeout 1)))))
+               (sb-thread:wait-on-semaphore (maintenance-scheduler-wake scheduler)
+                                            :timeout *maintenance-poll-delay*)))))
 
 (defun start-maintenance-scheduler ()
   "Start the single maintenance worker independently of extension worker capacity."
