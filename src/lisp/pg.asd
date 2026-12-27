@@ -155,6 +155,12 @@
                    (:file "partprune")))
      (:file "utils/adt/array-storage")
      (:file "utils/adt/jsonb-gin")
+     (:module "access/gin"
+      :serial t
+      :components ((:file "ginpage")
+                   (:file "ginbtree")
+                   (:file "gininsert")
+                   (:file "ginget")))
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")

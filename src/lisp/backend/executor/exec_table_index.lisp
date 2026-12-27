@@ -470,8 +470,9 @@ Keep survivors and uncertain layouts for normal predicate evaluation."
                 (progn (check-for-interrupts) nil)
                 t)))))))
 
-(defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only)
-  "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values."
+(defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only heap-tuples-p)
+  "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values.
+HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
   (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (my-xid (and *backend* (backend-xid *backend*)))
          (heap (pg-class-relfilenode table))
@@ -495,9 +496,11 @@ Keep survivors and uncertain layouts for normal predicate evaluation."
                                    (not (tuple-prunable-p (htup-xmin tuple)
                                                           (htup-xmax tuple)
                                                           removal-horizon))))
-                      (multiple-value-bind (key vals)
-                          (index-build-key idx table tuple snapshot predicate-columns)
-                        (when key (funcall function block offnum key tuple vals)))))))))))))
+                      (if heap-tuples-p
+                          (funcall function block offnum tuple)
+                          (multiple-value-bind (key vals)
+                              (index-build-key idx table tuple snapshot predicate-columns)
+                            (when key (funcall function block offnum key tuple vals))))))))))))))
 
 (defun sort-private-index-entries (entries budget)
   "Preserve physical TID order within each key. Relink the existing conses for
@@ -700,6 +703,30 @@ precede the first page write so the ordinary scan starts on an empty tree."
                t)
           (dolist (path runs) (delete-query-temp-file path)))))))
 
+(defun map-lossy-index-build-values (index table snapshot removal-horizon function)
+  "Pass the single logical column, including SQL NULL, to the access
+method. Use the ordinary build's removal horizon and TOAST ownership."
+  (let ((columns (pg-index-columns index)))
+    (map-index-build-entries
+     index table snapshot removal-horizon
+     (lambda (block offnum tuple)
+       (let* ((row (htup-values tuple))
+              (slot (1- (first columns))))
+         (when (heap-external-varlena-p (aref row slot))
+           (materialize-index-build-attributes table tuple snapshot columns))
+         (funcall function block offnum (aref row slot))))
+     :heap-tuples-p t)))
+
+(defun build-gin-index (index table snapshot removal-horizon)
+  (call-with-gin-accumulator
+   index
+   (lambda (add)
+     (map-lossy-index-build-values
+      index table snapshot removal-horizon
+      (lambda (block offset value)
+        (funcall add (jsonb-gin-tokens value) (btree-tid-key block offset)))))
+   :building-p t))
+
 (defun build-index-entries (idx table &key unique name detached-p (removal-horizon (vacuum-data-oldest-xmin)))
   "Populate IDX with heap versions retained by REMOVAL-HORIZON.
 DETACHED-P identifies the unpublished, freshly allocated CREATE INDEX target.
@@ -710,11 +737,14 @@ holds the table DDL gate, which has drained other writers and maintenance
 before this removal horizon is captured."
   (with-wal-write-scratch
     (let ((snapshot *current-snapshot*))
-      (unless (try-private-index-build idx table snapshot removal-horizon detached-p)
-        (call-with-index-build-inserter
-         idx table snapshot unique name
-         (lambda (insert)
-           (map-index-build-entries idx table snapshot removal-horizon insert :keys-only (not unique)))))
+      (if (btree-index-p idx)
+          (unless (try-private-index-build idx table snapshot removal-horizon detached-p)
+            (call-with-index-build-inserter
+             idx table snapshot unique name
+             (lambda (insert)
+               (map-index-build-entries idx table snapshot removal-horizon insert :keys-only (not unique)))))
+          (funcall (index-am-build (index-access-method (pg-index-method idx)))
+                   idx table snapshot removal-horizon))
       (setf (pg-index-valid-p idx) t))
     (values)))
 

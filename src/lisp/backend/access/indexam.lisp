@@ -9,11 +9,13 @@
 (defstruct index-am
   "The catalog names the method. Only the access method knows what its
 cursor returns. A lossy candidate never supplies order or proves a qual."
-  oid name candidates)
+  oid name candidates init build insert insert-batch open next close vacuum-page)
 
 (defparameter +index-access-methods+
   (list (make-index-am :oid +sql-btree-access-method-oid+ :name :btree :candidates :ordered-tid)
-        (make-index-am :oid +sql-gin-access-method-oid+ :name :gin :candidates :tid)
+        (make-index-am :oid +sql-gin-access-method-oid+ :name :gin :candidates :tid
+                       :init 'gin-init :build 'build-gin-index
+                       :open 'gin-open-scan :next 'gin-next-tid :close 'gin-close-scan)
         (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range)))
 
 (defun index-access-method (method)
@@ -93,7 +95,7 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
           (pg-index-pages-per-range index) (getf ast :pages-per-range))
     index))
 
-(defun validate-restored-index-methods (database)
+(defun validate-restored-index-methods (database &key require-available)
   "Check class identity against the heap type before any restored index can be opened.
 The catalog and relfile carry independent identities. Check the latter on page access."
   (let ((tables nil))
@@ -109,6 +111,7 @@ The catalog and relfile carry independent identities. Check the latter on page a
                (let ((owner (gethash (pg-index-table-oid index) tables))
                      (entry (assoc class +lossy-index-classes+)))
                  (unless (and entry (eq method (sixth entry))
+                              (or (not require-available) (index-am-insert (index-access-method method)))
                               (or (not pages) (and (eq method :brin) (valid-pages-per-range-p pages)))
                               (not (or (pg-index-unique-p index) (pg-index-constraint-p index)
                                        (pg-index-primary-p index) (pg-index-nulls-not-distinct-p index)
@@ -121,10 +124,13 @@ The catalog and relfile carry independent identities. Check the latter on page a
 
 (defun check-index-storage-method (ast)
   "Reject a missing storage implementation before reserving an identity."
-  (unless (and (supported-index-options-p ast) (eq :btree (getf ast :method :btree)))
+  (unless (and (supported-index-options-p ast)
+               (or (eq :btree (getf ast :method :btree))
+                   (index-am-insert (index-access-method (getf ast :method)))))
     (ereport "0A000" "unsupported index definition for access method ~a"
              (string-downcase (getf ast :method :btree)))))
 
 (defun initialize-index-storage (index)
-  (ecase (pg-index-method index)
-    (:btree (btree-init (pg-index-relfilenode index)))))
+  (if (btree-index-p index)
+      (btree-init (pg-index-relfilenode index))
+      (funcall (index-am-init (index-access-method (pg-index-method index))) index)))
