@@ -300,6 +300,69 @@ maps track the highest visible block per relation and fork. Spilled pages
 use positional I/O. The paired DML tests also roll back a shuffled move,
 then repeat it with dirty pages forced to spill and verify the index.
 
+#### Indexed row movement across 256 leaves
+
+At `17f380be4b3`, all nine repeats of the indexed timestamptz move
+finished below 3× C CPU. The median fell from **3.12× to 2.65× C**
+in alternating runs against `e67a641e78d`. Both builds ran on the same core and
+RAM disk, with identical SBCL and PostgreSQL C `0e073152f5f`. Each run
+inserted 65,536 rows, updated the 127-byte payload, then moved the rows
+to distinct odd keys in reverse order with `UPDATE events SET k=j`.
+The table reports only the move, using the median conventions above.
+
+| Build | C CPU ms | Lisp CPU ms | CPU ratio | Lisp GC ms | Lisp allocation MiB | C ready / peak / growth MiB | Lisp ready / peak / growth MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Before | 100.70 | 313.90 | 3.12 | 19.76 | 108.33 | 13.99 / 102.77 / 88.77 | 152.18 / 256.66 / 104.48 |
+| After | 101.56 | 268.94 | 2.65 | 17.82 | 94.68 | 13.98 / 102.58 / 88.52 | 152.11 / 257.13 / 105.01 |
+
+The move used to fall back to individual B-tree inserts after a second
+split. The writer now reroutes the unwritten suffix from the current root
+with a budget of one additional batch of downlinks. A strict key order
+proves batch distinctness. On the same leaf, each probe can check up to
+three adjacent entries before falling back to binary search. Mixed batches
+still use the duplicate hash table. A physical match still requires a
+visibility check. The metapage has its own spill buffer, reused only while
+the visible WAL reference and page identity match.
+
+A separate instrumented move staged 512 splits on each build. Scalar
+insertions fell from 6,656 to 768, binary lower-bound searches from
+122,112 to 58,624, and spill-buffer fills from 15,714 to 10,260.
+
+The five-sample sweep of `17f380be4b3` met the 3× C target in
+**72 of 72 CPU cases and 72 of 72 RSS growth cases**. The indexed
+move above measured 2.74× C in that sweep. CPU medians ranged from
+1.34× to 2.99× C. RSS growth ranged from 0.612× to 2.475× C. The 2×
+stretch goal held for 35 CPU cases and 64 RSS growth cases.
+
+All nine combinations of key type and leaf count used 12.6% to 19.3%
+less CPU for indexed moves. Allocation fell by 3.4 to 13.7 MiB.
+The 256-leaf bigint move saved 38.8 ms. Its subsequent DELETE took
+4.2 ms longer, including 3.7 ms of GC, and stayed at 1.93× C.
+
+The eight-leaf heap DELETE with the wide payload was closest to the
+limit. Its median was 2.987× C, with individual runs above 3×. A separate
+seven-pair repeat measured 2.91× before and 2.93× after.
+
+Additional runs used ascending blocks, shuffled keys within each block
+and four times as many rows. All ten move medians stayed below 3× C.
+Ascending runs used 13.7% to 18.8% less CPU. Shuffled moves ranged
+from 3.4% faster to 1.6% slower. At 262,144 rows the bigint and
+timestamptz moves used 18.7% and 14.3% less CPU respectively.
+
+Two DELETE holdouts exceeded 3× C. In seven pairs, the DELETE after
+the 256-leaf wide shuffled move rose from 2.65× to 3.44× C, including
+13.05 ms more GC. CPU for all four statements together was
+804.76 ms before and 801.43 ms after. At 262,144 rows the wide DELETE
+took 3.92× C before and 3.93× after. These holdouts are outside the
+72-case matrix.
+
+The strict build, 2,788 Rove tests, 1,180 legacy checks, all 15
+partition suites and WAL crash recovery passed. The index build race
+also passed on both versions after `eef055b3b02` updated its test hook
+to forward the pre-grant callback. The local archive
+`pg-lisp-indexed-move.mvLN1TYB` contains the matrix, individual samples,
+profiles, commands and timings. All crash tests here used noswap tmpfs.
+
 ### 4. Attachment, detachment and indexes
 
 ```sql
