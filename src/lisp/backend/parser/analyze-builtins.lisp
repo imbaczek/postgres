@@ -1218,7 +1218,7 @@ These identities let pg_proc expose the support references of admitted routines.
      (15996 "plpgsql_call_handler" () :language-handler :c :volatile nil #\u)
      (15997 "plpgsql_inline_handler" (:internal) :void :c :volatile t #\u)
      (15998 "plpgsql_validator" (:oid) :void :c :volatile t #\u))
-   (loop for (nil oid name types result) in +gin-jsonb-support+
+   (loop for (nil oid name types result) in (append +gin-jsonb-support+ +brin-minmax-support+)
          collect (list oid name types result :internal :immutable t #\s)))
   "Catalog-only support routines. PL/pgSQL callbacks use reserved virtual OIDs.")
 

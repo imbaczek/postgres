@@ -162,6 +162,9 @@
                    (:file "gininsert")
                    (:file "ginget")
                    (:file "ginvacuum")))
+     (:module "access/brin"
+      :serial t
+      :components ((:file "brin_minmax")))
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")

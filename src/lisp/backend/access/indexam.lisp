@@ -48,6 +48,23 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
   "Support numbers and catalog signatures for the GIN jsonb_ops family.
 The native token and consistency routines use Lisp calling conventions.")
 
+(defparameter +brin-minmax-support+
+  '((1 3383 "brin_minmax_opcinfo" (:internal) :internal)
+    (2 3384 "brin_minmax_add_value" (:internal :internal :internal :internal) :bool)
+    (3 3385 "brin_minmax_consistent" (:internal :internal :internal) :bool)
+    (4 3386 "brin_minmax_union" (:internal :internal :internal) :bool))
+  "All six classes use the four BRIN min/max support procedures.")
+
+(defparameter +brin-minmax-members+
+  '((:int8 4054 10365 10547 :int8 :int2 :int4)
+    (:int2 4054 10369 10562 :int2 :int8 :int4)
+    (:int4 4054 10373 10577 :int4 :int2 :int8)
+    (:timestamp 4059 10568 10766 :timestamp :date :timestamptz)
+    (:date 4059 10576 10781 :date :timestamp :timestamptz)
+    (:timestamptz 4059 10572 10796 :date :timestamp :timestamptz))
+  "Left type, family, first pg_amproc and pg_amop OIDs, then the
+right types in pg_amop.dat order. Each pair uses B-tree strategies 1–5.")
+
 (defun valid-pages-per-range-p (value)
   (typep value '(integer 1 131072)))
 

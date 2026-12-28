@@ -16,6 +16,7 @@
                (:file "t/rove/indexam-tests")
                (:file "t/rove/gin-tests")
                (:file "t/rove/gin-storage-tests")
+               (:file "t/rove/brin-tests")
                (:file "t/rove/partition-tests")
                (:file "t/smgr-concurrency")
                (:file "t/rove/smgr-tests")

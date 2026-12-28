@@ -123,6 +123,21 @@ def gin_catalog(db):
                  jsonb_contained('1'::jsonb,'[1]'::jsonb)""") == [["t", "t", "f", "t", "t"]]
 
 
+def brin_catalog(db):
+    types = "(20,21,23,1082,1114,1184)"
+    members = db("SELECT a.oid,a.amopfamily,a.amoplefttype,a.amoprighttype,a.amopstrategy,o.oid,o.oprname "
+                 "FROM pg_amop a JOIN pg_operator o ON o.oid=a.amopopr "
+                 "WHERE a.amopmethod=3580 AND a.amopfamily IN (4054,4059) "
+                 f"AND a.amoplefttype IN {types} AND a.amoprighttype IN {types} ORDER BY a.oid")
+    assert len(members) == 90 and [int(r[4]) for r in members] == [1, 2, 3, 4, 5] * 18
+    procedures = db("SELECT a.oid,a.amprocfamily,a.amproclefttype,a.amprocrighttype,a.amprocnum,"
+                    "p.oid,p.proname,p.proargtypes::text,p.prorettype "
+                    "FROM pg_amproc a JOIN pg_proc p ON p.oid=a.amproc::oid "
+                    f"WHERE a.amprocfamily IN (4054,4059) AND a.amproclefttype IN {types} ORDER BY a.oid")
+    assert len(procedures) == 24 and [int(r[4]) for r in procedures] == [1, 2, 3, 4] * 6
+    print("PASS BRIN min/max catalog, 90 operators and 24 support entries", flush=True)
+
+
 def gin_partitions(db):
     """Cover both existing leaves and late children with reordered columns."""
     db("CREATE TABLE timeline (id bigint, body jsonb) PARTITION BY RANGE(id)")
@@ -265,6 +280,7 @@ def main():
     with c_server(args.postgres_bin.resolve()) as port, closing(Connection(port)) as reference:
         with owned_server() as server, closing(Pair(server, reference)) as db:
             gin_catalog(db)
+            brin_catalog(db)
             gin_checks(db)
             gin_partitions(db)
             gin_race(db, port)

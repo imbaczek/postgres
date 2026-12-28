@@ -1,0 +1,56 @@
+;;;; Native BRIN min/max, physical range map and candidate checks.
+
+(in-package #:pg)
+
+(cl-spec:defproperty brin-filter-keeps-witnesses
+    ((x (range integer -9223372036854775808 9223372036854775807))
+     (y (range integer -9223372036854775808 9223372036854775807))
+     (probe (range integer -9223372036854775808 9223372036854775807))
+     (mask (range integer 0 7)))
+  (:about brin-consistent-p)
+  (:trials (:normal 1024))
+  (let ((built (make-brin-summary))
+        (delta (make-brin-summary :building-p t))
+        (values nil))
+    (loop for i from 0
+          for item in (list x y +null+)
+          when (logbitp i mask)
+            do (push item values)
+               (brin-add-value (if (zerop i) built delta) item))
+    (let ((all (brin-merge-summary built delta))
+          (numbers (remove +null+ values)))
+      (and (eql (if numbers (reduce #'min numbers) nil) (brin-summary-minimum all))
+           (eql (if numbers (reduce #'max numbers) nil) (brin-summary-maximum all))
+           (eq (logbitp 2 mask) (brin-consistent-p all '((:is-null))))
+           (eq (not (null numbers)) (brin-consistent-p all '((:not-null))))
+           (loop for datum in (list x y probe)
+                 always
+                 (loop for op in (list #'< #'<= #'= #'>= #'>) for strategy from 1
+                       for keys = (list (cons strategy datum))
+                       for possible = (brin-consistent-p all keys)
+                       for witness = (some (lambda (n) (funcall op n datum)) numbers)
+                       always (and (brin-consistent-p nil keys) (brin-consistent-p delta keys)
+                                   (if (and (= strategy 3) (not witness))
+                                       (eq possible (and numbers
+                                                         (<= (reduce #'min numbers) datum (reduce #'max numbers))))
+                                       (eq possible witness)))))))))
+
+(rove:deftest brin-minmax-widening-and-nulls
+    (unit-check-property 'brin-filter-keeps-witnesses :seed 2401 :profile :normal :expected-trials 1024)
+  (dolist (width '(16 32 64))
+    (let* ((lo (- (ash 1 (1- width))))
+           (hi (lognot lo))
+           (summary (make-brin-summary)))
+      (rove:ng (brin-consistent-p summary '((:is-null))))
+      (rove:ng (brin-consistent-p summary '((:not-null))))
+      (rove:ok (brin-add-value summary +null+))
+      (rove:ng (brin-add-value summary +null+))
+      (rove:ng (brin-consistent-p summary '((3 . 0))))
+      (rove:ok (brin-add-value summary hi))
+      (rove:ok (brin-add-value summary lo))
+      (rove:ng (brin-add-value summary 0))
+      (rove:ok (brin-consistent-p summary '((:is-null))))
+      (rove:ok (brin-consistent-p summary '((:not-null) (4 . 0) (1 . 2))))
+      (rove:ng (brin-consistent-p summary (list (cons 1 lo))))
+      (rove:ng (brin-consistent-p summary (list (cons 5 hi))))
+      (rove:ok (brin-consistent-p summary (list (cons 2 lo) (cons 4 hi)))))))

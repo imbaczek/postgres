@@ -2430,7 +2430,15 @@ handler result type, method description, and handler description.")
          when strategy
            collect (vector oid family (sql-native-signature-type-oid type)
                            (sql-native-signature-type-oid (or right type)) strategy (char-code #\s)
-                           operator (if (= family 4036) +sql-gin-access-method-oid+ +sql-btree-access-method-oid+) 0))))
+                           operator (if (= family 4036) +sql-gin-access-method-oid+ +sql-btree-access-method-oid+) 0))
+   (loop for (left nil operator nil nil nil nil nil nil nil nil nil strategy nil right)
+           in +sql-catalog-comparison-operators+
+         for (nil family nil base . types) = (assoc left +brin-minmax-members+)
+         for position = (position (or right left) types)
+         when (and position strategy)
+           collect (vector (+ base (* position 5) (1- strategy)) family
+                           (type-oid left) (type-oid (or right left)) strategy (char-code #\s)
+                           operator +sql-brin-access-method-oid+ 0))))
 
 (defun sql-access-method-procedure-rows ()
   "Project support numbers and procedure identities from pg_amproc.dat."
@@ -2440,7 +2448,12 @@ handler result type, method description, and handler description.")
                          (sql-native-signature-type-oid right) support-number procedure-oid))
    (loop for (number procedure) in +gin-jsonb-support+
          for oid from 10289
-         collect (vector oid 4036 (type-oid :jsonb) (type-oid :jsonb) number procedure))))
+         collect (vector oid 4036 (type-oid :jsonb) (type-oid :jsonb) number procedure))
+   (loop for (type family first) in +brin-minmax-members+
+         for input = (type-oid type)
+         append (loop for (number procedure) in +brin-minmax-support+
+                      for oid from first
+                      collect (vector oid family input input number procedure)))))
 
 (defun sql-btree-key-storage-description (input-oid)
   "Return the storage OID and length override for an operator class, when present."
