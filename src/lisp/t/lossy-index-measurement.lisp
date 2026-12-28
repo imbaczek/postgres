@@ -45,17 +45,19 @@ query in this fixture. The timed workload always uses the original factory."
         *candidate-row-count* 0
         *candidate-puller-factory* (symbol-function 'make-lossy-index-puller)
         (symbol-function 'make-lossy-index-puller)
-        (lambda (path)
-          (multiple-value-bind (next close) (funcall *candidate-puller-factory* path)
+        (lambda (path &optional heap-blocks)
+          (multiple-value-bind (next close) (funcall *candidate-puller-factory* path heap-blocks)
             (let ((last nil))
               (values (lambda ()
-                        (let ((tid (funcall next)))
-                          (when tid
-                            (incf *candidate-row-count*)
-                            (unless (eql last (ash tid -16))
-                              (incf *candidate-page-count*)
-                              (setf last (ash tid -16))))
-                          tid))
+                        (multiple-value-bind (item end) (funcall next)
+                          (when item
+                            (cond (end (incf *candidate-page-count* (- end item)))
+                                  (t
+                                   (incf *candidate-row-count*)
+                                   (unless (eql last (packed-tid-block item))
+                                     (incf *candidate-page-count*)
+                                     (setf last (packed-tid-block item))))))
+                          (values item end)))
                       close)))))
   t)
 

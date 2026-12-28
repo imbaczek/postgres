@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import struct
@@ -245,6 +246,154 @@ def brin_writer_race(server, writer):
     print("PASS BRIN publication raced with INSERT, UPDATE, NULL, VACUUM and cancellation", flush=True)
 
 
+def brin_checks(db):
+    """Use ordered keys with a fully NULL span and one mixed range."""
+    columns = [("s", "int2"), ("v", "int4"), ("b", "int8"), ("d", "date"),
+               ("ts", "timestamp"), ("tz", "timestamptz")]
+
+    def rows():
+        for i in range(12000):
+            day = date(2000, 1, 1) + timedelta(days=i)
+            when = str(day) if 0 < i < 11999 else ("-infinity" if not i else "infinity")
+            values = [i, i * 2, -5000000000 - i, when, when, when]
+            if 3500 <= i < 4700 or i == 10800:
+                values = [r"\N"] * 6
+            yield "\t".join(map(str, [i] + values)) + "\n"
+
+    data = "".join(rows()).encode()
+    for table in ("readings", "plain_readings"):
+        definition = ",".join(f"{name} {kind}" for name, kind in columns)
+        db(f"CREATE TABLE {table}(id int,{definition}) WITH (autovacuum_enabled=false)")
+        for peer in (db.local, db.reference):
+            assert copy_into(peer, table, data) == b"COPY 12000\0"
+    for i, (name, kind) in enumerate(columns):
+        index = f"br_{name}"
+        opclass = f"{kind}_minmax_ops"
+        db(f"CREATE INDEX {index} ON readings USING brin({name} {opclass}) WITH (pages_per_range={1 << (i % 4)})")
+        check_index_identity(db, index, "brin", opclass)
+    db("ANALYZE readings")
+    db.restart()
+    tests = {
+        "s": ["s=4900", "4900::bigint=s", "s<=12", "33000::bigint<s", "s>9000 AND s<9020", "s IS NOT NULL"],
+        "v": ["v=82", "v>=22005 AND v<=22035", "v=1", "v>17000 AND id%19=0", "v>=23800 AND v IS NOT NULL"],
+        "b": ["b=-5000000123", "b>-5000000100", "b < -5000011990", "b=0"],
+        "d": ["d=date '2016-07-04'", "d>=date '2032-01-01'", "d<'2000-01-03'::date", "d='infinity'::date"],
+        "ts": ["ts=timestamp '2000-07-01'", "ts>'2032-04-04 15:14:00'::timestamp",
+               "ts=timestamp '-infinity'", "ts>=timestamp '2020-01-01' AND ts<timestamp '2020-01-03'"],
+        "tz": ["tz='2015-03-13 03:00:00+03'::timestamptz", "tz>='infinity'::timestamptz",
+               "tz<='2000-01-25 01:00+01'::timestamptz"],
+    }
+    for column, conditions in tests.items():
+        for condition in conditions + [f"{column} IS NULL"]:
+            compare_scan(db, "readings", condition, f"br_{column}")
+    assert db("SELECT id FROM readings WHERE v>=14000 AND v<14500 ORDER BY id DESC LIMIT 3") == [
+        ["7249"], ["7248"], ["7247"]]
+    [[body]] = db.local.query("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM readings WHERE v=82")
+    recheck = json.loads(body)[0]["Plan"]["Plans"][0]
+    scan = recheck["Plans"][0]
+    assert scan["Native Index Method"] == "brin" and scan["Native Candidate"] == "Block Range", scan
+    assert 1 < scan["Actual Rows"] < 12000
+    assert recheck["Actual Rows"] == 1 and recheck["Rows Removed by Filter"] == scan["Actual Rows"] - 1
+    assert "Rows Removed by Index Recheck" not in scan
+    db("SET TIME ZONE 'America/New_York'")
+    for term in ("d=timestamp '2019-02-25'", "ts=date '2016-10-25'", "tz=timestamp '2015-03-12 20:00:00'",
+                 "v=42 OR v=77", "v IS NULL OR v<11"):
+        compare_scan(db, "readings", term)
+    db("SET TIME ZONE 'UTC'")
+    for sql in ("INSERT INTO {} (id,v) VALUES(12000,-1000),(12001,NULL)",
+                "UPDATE {} SET v=80000 WHERE id=1234", "DELETE FROM {} WHERE id=11999",
+                "BEGIN", "INSERT INTO {} (id,v) VALUES (12345,90000)", "ROLLBACK"):
+        for table in (("readings", "plain_readings") if "{}" in sql else ("",)):
+            db(sql.format(table))
+    for value in (80000, -1000, 90000, 2468, 23998):
+        compare_scan(db, "readings", f"v={value}", "br_v")
+    compare_scan(db, "readings", "v IS NULL", "br_v")
+    db("DROP TABLE readings,plain_readings")
+    print("PASS BRIN six types, NULLs, infinity, mixed types, rechecks, ordering, DML and rollback", flush=True)
+
+
+def brin_snapshot_race(port, native):
+    """Cover both directions across a rescan of a desummarized range."""
+    with closing(Connection(port)) as writer, closing(Connection(port)) as reader:
+        writer.query("CREATE TABLE br_snap(id int,v int) WITH (autovacuum_enabled=false)")
+        writer.query("INSERT INTO br_snap SELECT i,i FROM generate_series(1,24000) s(i)")
+        writer.query("CREATE INDEX br_snap_idx ON br_snap USING brin(v) WITH (pages_per_range=8)")
+        writer.query("ANALYZE br_snap")
+        if not native:
+            reader.query("SET enable_seqscan = off")
+        probe = "SELECT id FROM br_snap WHERE v=-70001"
+        if native:
+            access_path(reader, probe, "br_snap_idx")
+        else:
+            assert "br_snap_idx" in explain_text(reader, "EXPLAIN " + probe)
+        tail = int(writer.query("SELECT pg_relation_size('br_snap')/8192")[0][0]) - 1
+        writer.query(f"SELECT brin_desummarize_range('br_snap_idx',{tail})")
+        writer.query("BEGIN")
+        writer.query("INSERT INTO br_snap VALUES(24001,-70001)")
+        assert (int(writer.query("SELECT pg_relation_size('br_snap')/8192")[0][0]) - 1) // 8 == tail // 8
+        assert reader.query(probe) == []
+        assert reader.query(f"SELECT brin_summarize_range('br_snap_idx',{tail})") == [["1"]]
+        writer.query("COMMIT")
+        assert reader.query(probe) == [["24001"]]
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert reader.query(probe) == [["24001"]]
+        writer.query("DELETE FROM br_snap WHERE id=24001")
+        writer.query(f"SELECT brin_desummarize_range('br_snap_idx',{tail})")
+        assert writer.query(f"SELECT brin_summarize_range('br_snap_idx',{tail})") == [["1"]]
+        writer.query("VACUUM br_snap")
+        assert reader.query(probe) == [["24001"]]
+        reader.query("COMMIT")
+        assert reader.query(probe) == []
+        writer.query("DROP TABLE br_snap")
+
+
+def brin_portal(db, port):
+    db("CREATE TABLE br_active(id int, v int) WITH (autovacuum_enabled=false)")
+    db("INSERT INTO br_active SELECT i,i FROM generate_series(1,140000) s(i)")
+    db("CREATE INDEX br_held ON br_active USING brin(v) WITH (pages_per_range=1)")
+    db("ANALYZE br_active")
+    # Cross the 256-interval pull buffer and a 339-slot native map page.
+    query = "SELECT id FROM br_active WHERE v<=90000 AND id%150=0"
+    changes = ["UPDATE br_active SET v=200000 WHERE id=81000", "DELETE FROM br_active WHERE id=87000",
+               "INSERT INTO br_active VALUES(180000,700)",
+               "SELECT brin_desummarize_range('br_held',358)",
+               "SELECT brin_summarize_range('br_held',358)", "VACUUM br_active"]
+    for target in (port, db.server.port):
+        native = target == db.server.port
+        brin_snapshot_race(target, native)
+        suspended_scan(target, query, [[str(i)] for i in range(150, 90001, 150)], "br_held", changes, native)
+    assert db("SELECT count(*) FROM br_active WHERE v<=90000 AND id%150=0") == [["599"]]
+    db("DROP TABLE br_active")
+    print("PASS BRIN in-progress insert, old snapshot, one-row portal, VACUUM and DROP on both servers", flush=True)
+
+
+def brin_partitions(db):
+    db("CREATE TABLE br_parent(id bigint, v int, label text) PARTITION BY RANGE(id)")
+    db("CREATE TABLE br_first PARTITION OF br_parent FOR VALUES FROM (0) TO (5000)")
+    db("CREATE INDEX br_parent_idx ON br_parent USING brin(v) WITH (pages_per_range=2)")
+    db("CREATE TABLE br_last(v int, label text, id bigint)")
+    db("CREATE INDEX br_last_idx ON br_last USING brin(v) WITH (pages_per_range=2)")
+    db("ALTER TABLE br_parent ATTACH PARTITION br_last FOR VALUES FROM (5000) TO (10000)")
+    db("INSERT INTO br_parent SELECT i,i,'row' FROM generate_series(1,9999) s(i)")
+    db("ANALYZE br_first")
+    db("ANALYZE br_last")
+    db("SELECT brin_summarize_new_values('br_parent_idx')", "42809")
+    db("SELECT brin_desummarize_range('br_parent_idx',0)", "42809")
+    for peer in (db.local, db.reference):
+        assert int(peer.query("SELECT brin_summarize_new_values('br_last_idx')")[0][0]) > 0
+    db("UPDATE br_parent SET id=5000, v=-777 WHERE id=2")
+    db("UPDATE br_parent SET v=NULL WHERE id=8123")
+    db.restart()
+    assert db("SELECT count(*) FROM pg_inherits WHERE inhparent='br_parent_idx'::regclass "
+              "AND inhrelid='br_last_idx'::regclass") == [["1"]]
+    for predicate, expected in (("-777=v", "5000"), ("v IS NULL", "8123"), ("v>=8765 AND v<8766", "8765")):
+        sql = "SELECT id,label FROM br_parent WHERE " + predicate
+        access_path(db.local, sql, "br_last_idx")
+        assert db(sql) == [[expected, "row"]]
+    db("DROP TABLE br_parent")
+    print("PASS BRIN partitioned parent, reordered leaf, row movement and restart", flush=True)
+
+
 def gin_partitions(db):
     """Cover both existing leaves and late children with reordered columns."""
     db("CREATE TABLE timeline (id bigint, body jsonb) PARTITION BY RANGE(id)")
@@ -390,6 +539,9 @@ def main():
             brin_catalog(db)
             brin_maintenance(db)
             brin_writer_race(server, db.local)
+            brin_checks(db)
+            brin_portal(db, port)
+            brin_partitions(db)
             gin_checks(db)
             gin_partitions(db)
             gin_race(db, port)

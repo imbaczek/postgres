@@ -24,6 +24,15 @@
   (case (first expr)
     (:const
      (values (second expr) t))
+    (:cast
+     ;; Explicit casts between integer types preserve the value only
+     ;; when it fits. Never evaluate an overflowing cast during planning.
+     (let ((value (second expr))
+           (type (expr-type expr)))
+       (when (and (eq (first value) :const)
+                  (member type '(:int2 :int4 :int8))
+                  (index-key-value-fits-p (second value) (expr-type value) type))
+         (values (second value) t))))
     (:unary
      (let ((value (third expr)))
        (when (and (string= (second expr) "-")
@@ -254,6 +263,14 @@ sequential as the TID-ordered stream visits more of the heap."
     (values (+ startup (* 4.0d0 postings) (* heap-pages page-cost) (* 0.015d0 candidates))
             candidates startup)))
 
+(defun brin-scan-cost (pages rows index-pages selectivity)
+  "Summaries reside in the sequential range map, so pay for the index
+once, then for every candidate heap page and all its tuples. The
+ordinary filter above the scan charges for the complete recheck."
+  (let ((candidates (* rows selectivity))
+        (visited (ceiling (* pages selectivity))))
+    (values (+ index-pages visited (* candidates 0.01d0)) candidates index-pages)))
+
 (defun select-scan-path-cost (table path)
   "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
 
@@ -272,9 +289,11 @@ than a configurable cost GUC surface."
                (startup-cost (* 4.0d0 levels))
                (range (select-scan-path-range path))
                (ordered (and range (select-index-range-ordered-p range))))
-          (when (eq (pg-index-method index) :gin)
-            (return-from select-scan-path-cost
-              (gin-scan-cost (select-scan-path-key path) pages index-rows levels)))
+          (case (pg-index-method index)
+            (:gin (return-from select-scan-path-cost
+                    (gin-scan-cost (select-scan-path-key path) pages index-rows levels)))
+            (:brin (return-from select-scan-path-cost
+                     (brin-scan-cost pages rows index-pages selectivity))))
           (if (and range (not ordered) (> (select-index-range-loop-count range) 1)
                    (<= (+ pages index-pages) *smgr-clean-limit-pages*))
               (repeated-index-scan-cost rows pages index-pages levels selectivity index-rows
@@ -1021,18 +1040,22 @@ A parameter may supply a probe value, but cannot prove a predicate bound."
                         (index-key-value-fits-p (third term) (fourth term) type))
                0.333333d0)))))))
 
+(defun planner-constant-filter-term (qual)
+  "Normalize a scalar NULL test or a comparison with a known datum.
+Leave parameters, outer references and mixed datetime units to runtime."
+  (if (and (eq (first qual) :is-null) (eq (first (second qual)) :col))
+      (list (second (second qual)) (if (third qual) :is-not-null :is-null) nil nil qual nil)
+      (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual)
+        (when (and attnum (null parameter))
+          (list attnum operator value type qual nil)))))
+
 (defun planner-filter-selectivity (table conjuncts)
   "Estimate supported base predicates, assuming independence across columns."
   (let ((columns (pg-class-columns table))
         (groups nil)
         (selectivity 1.0d0))
     (dolist (qual conjuncts)
-      (let* ((term (if (and (eq (first qual) :is-null) (eq (first (second qual)) :col))
-                       (list (second (second qual)) (if (third qual) :is-not-null :is-null))
-                       (multiple-value-bind (attnum operator value type parameter)
-                           (index-comparison-constant qual)
-                         (when (and attnum (null parameter))
-                           (list attnum operator value type qual nil)))))
+      (let* ((term (planner-constant-filter-term qual))
              (attnum (first term)))
         (unless (and attnum (<= 1 attnum (length columns)))
           (return-from planner-filter-selectivity nil))
@@ -1108,17 +1131,67 @@ at most its shortest posting. A disjunction may visit every input row."
       (min 1.0d0 (reduce (if (eq (gin-query-mode query) :and) #'min #'+)
                          (gin-query-tokens query) :key #'frequency)))))
 
+(defun brin-candidate-fraction (table index selectivity)
+  "Estimate whole ranges, as in brincostestimate. Use the absolute
+heap correlation so descending data is as useful as ascending data.
+With no order statistic, cost a complete scan of the heap."
+  (let* ((correlation (abs (or (planner-index-key-correlation table index) 0.0d0)))
+         (ranges (ceiling (table-page-estimate table) (brin-pages-per-range index)))
+         (minimum (max 1 (ceiling (* ranges selectivity)))))
+    (if (< correlation 1.0d-10)
+        1.0d0
+        (min 1.0d0 (/ minimum (* ranges correlation))))))
+
+(defun brin-filter-key (type term)
+  "A BRIN comparison must have the same ordering as its SQL operator.
+Integer widths share signed order. Do not compare dates, timestamps or
+zoned timestamps across types by their internal representations."
+  (let ((op (second term))
+        (value (third term))
+        (subtype (fourth term)))
+    (case op
+      (:is-null (list :is-null))
+      (:is-not-null (list :not-null))
+      (otherwise
+       (when (and (integerp value)
+                  (or (eq type subtype)
+                      (and (member type '(:int2 :int4 :int8)) (member subtype '(:int2 :int4 :int8)))))
+         (cons (1+ (position op '("<" "<=" "=" ">=" ">") :test #'string=)) value))))))
+
+(defun brin-index-path (table index conjuncts)
+  (let* ((attnum (first (pg-index-columns index)))
+         (type (pg-column-type (aref (pg-class-columns table) (1- attnum))))
+         (keys nil)
+         (terms nil))
+    (dolist (qual conjuncts)
+      (let* ((term (planner-constant-filter-term qual))
+             (key (and (eql attnum (first term)) (brin-filter-key type term))))
+        (when key
+          (push key keys)
+          (push term terms))))
+    (when keys
+      (let ((fraction (or (planner-column-filter-selectivity table attnum terms) 1.0d0)))
+        (make-select-scan-path
+         :kind :index-scan :index index :key keys
+         :qual (reduce (lambda (a b) (list :and a b)) (mapcar #'fifth terms))
+         :selectivity (brin-candidate-fraction table index fraction))))))
+
 (defun lossy-index-paths (table indexes conjuncts)
   "Candidate methods never claim ordering or remove a heap qualification."
   (loop for index in indexes
-        when (and (eq (pg-index-method index) :gin) (pg-index-relfilenode index) (usable-plain-index-p index))
-          append (loop with attnum = (first (pg-index-columns index))
-                       for qual in conjuncts
-                       for query = (gin-constant-query qual attnum)
-                       when query
-                         collect (make-select-scan-path
-                                  :kind :index-scan :index index :qual qual :key query
-                                  :selectivity (gin-query-selectivity table attnum query)))))
+        when (and (not (btree-index-p index)) (pg-index-relfilenode index) (usable-plain-index-p index))
+          append (ecase (pg-index-method index)
+                   (:brin
+                    (let ((path (brin-index-path table index conjuncts)))
+                      (when path (list path))))
+                   (:gin
+                    (loop with attnum = (first (pg-index-columns index))
+                          for qual in conjuncts
+                          for query = (gin-constant-query qual attnum)
+                          when query
+                            collect (make-select-scan-path
+                                     :kind :index-scan :index index :qual qual :key query
+                                     :selectivity (gin-query-selectivity table attnum query)))))))
 
 (defun choose-filtered-scan-path (table indexes conjuncts comparisons
                                   &key (column-offset 0) join-relation-p outer-relations)

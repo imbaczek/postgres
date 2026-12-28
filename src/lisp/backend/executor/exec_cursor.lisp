@@ -1422,8 +1422,21 @@ requires the physical column count to equal the number of decoded slots."
             (top-n-item-size-bound columns (top-n-key-cutoff-slot cutoff))))
     (when reject (make-adaptive-page-rejector reject))))
 
+(defun make-select-heap-block-source (table block-path)
+  "Capture the extent once at first pull. A full scan can read ahead.
+A range scan pulls one selected block at a time without prefetching
+excluded pages. Both paths use the same visible heap page reader."
+  (let* ((size (buf-nblocks (pg-class-relfilenode table)))
+         (cache (when (> size 1) (make-clog-terminal-status-cache))))
+    (if block-path
+        (multiple-value-bind (next close) (make-index-block-puller block-path size)
+          (values next close nil cache))
+        (let ((block 0))
+          (values (lambda () (when (< block size) (prog1 block (incf block))))
+                  nil (make-sequential-scan-window size) cache)))))
+
 (defun make-sequential-select-scan-iterator (node relations relation
-                                             &key filter-slot accept-value count-only-p span-compare
+                                             &key block-path filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
                                                rejector text-sample page-count reuse-row-p prefix-layout probe-key wire-text-receiver)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
@@ -1432,7 +1445,7 @@ requires the physical column count to equal the number of decoded slots."
          (presence (table-row-presence (ensure-select-source-identity relation) table))
          (source (getf relation :row-source))
          (placement (make-select-scan-row-placement relations relation))
-         (block 0) (nblocks nil) (rows nil) (page-reader nil) (move-reader nil) (initialized nil)
+         (next-block nil) (close-blocks nil) (rows nil) (page-reader nil) (move-reader nil) (initialized nil)
          (scan-window nil)
          (terminal-status-cache nil)
          (page-handle (make-buf-page-handle))
@@ -1488,10 +1501,8 @@ requires the physical column count to equal the number of decoded slots."
        (unless initialized
          (setf initialized t)
          (if source (setf rows (funcall source))
-             (setf nblocks (buf-nblocks (pg-class-relfilenode table))
-                   scan-window (make-sequential-scan-window nblocks)
-                   terminal-status-cache (when (> nblocks 1)
-                                           (make-clog-terminal-status-cache)))))
+             (multiple-value-setq (next-block close-blocks scan-window terminal-status-cache)
+               (make-select-heap-block-source table block-path))))
        (loop
          (when rows
            (check-for-interrupts)
@@ -1518,10 +1529,8 @@ requires the physical column count to equal the number of decoded slots."
          ;; The page reader checks each line pointer before decoding it.
          ;; Check again only when leaving that reader or fetching another page.
          (check-for-interrupts)
-         (when (or source (>= block nblocks)) (return (values nil nil)))
-         (let* ((current block)
+         (let* ((current (or (and next-block (funcall next-block)) (return (values nil nil))))
                 (page (buf-acquire-scan-page page-handle (pg-class-relfilenode table) current scan-window)))
-           (incf block)
            (when page
              (when page-count
                (let ((matches (funcall page-count page)))
@@ -1539,8 +1548,18 @@ requires the physical column count to equal the number of decoded slots."
                                                     (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))))
      nil
      (lambda ()
+       (when close-blocks (funcall close-blocks))
        (setf rows nil page-reader nil move-reader nil scan-window nil terminal-status-cache nil)
        (buf-release-page page-handle)))))
+
+(defun make-partition-heap-iterator (node relations relation &key count-only-p block-path)
+  "Decode in leaf order before the row placer remaps columns.
+Projection and slice demands use parent attribute numbers."
+  (let ((*select-toast-demand* nil)
+        (*select-toast-slice-plan* nil)
+        (*select-wire-text-demand* nil))
+    (make-sequential-select-scan-iterator node relations relation
+                                          :count-only-p count-only-p :block-path block-path)))
 
 (defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible)
   "Capture the outer environment before later rows can change the index key.
@@ -1551,6 +1570,16 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
                            (not (getf relation :row-source))
                            (= (length (car scratch)) (length (pg-class-columns table)))
                            (car scratch))))
+    (when (block-range-index-p (select-scan-path-index path))
+      ;; A fused TID projection cannot run on whole pages. Decline the
+      ;; shortcut so its caller keeps the ordinary filter and projection.
+      (return-from make-physical-index-iterator
+        (unless project-visible
+          (if (getf relation :partition-slots)
+              (make-partition-heap-iterator node relations relation :block-path path)
+              (make-sequential-select-scan-iterator node relations relation :block-path path
+                                                                            :rejector rejector :scratch scratch
+                                                                            :ephemeral-slot ephemeral-slot)))))
     (make-select-index-scan-iterator
      table path *current-snapshot* relation relations
      (copy-query-sort-value *lateral-outer-environment*)
@@ -1569,12 +1598,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
       (:seq-scan
        (if (getf relation :partition-slots)
            (unless accept-value
-             ;; Decode in leaf order before the row placer remaps columns.
-             ;; Projection and slice demands use parent attribute numbers.
-             (let ((*select-toast-demand* nil)
-                   (*select-toast-slice-plan* nil)
-                   (*select-wire-text-demand* nil))
-               (make-sequential-select-scan-iterator node relations relation :count-only-p count-only-p)))
+             (make-partition-heap-iterator node relations relation :count-only-p count-only-p))
            (make-sequential-select-scan-iterator
             node relations relation :filter-slot filter-slot :accept-value accept-value
                                     :count-only-p count-only-p :span-compare span-compare :key-slot key-slot

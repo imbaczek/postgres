@@ -24,12 +24,30 @@ precede scanning. Registration and locking remain the caller's responsibility."
                     ,@(when raw-filter `(:raw-filter ,raw-filter))
                     ,@(when decode-through `(:decode-through ,decode-through))))))
 
+(defun scan-select-heap (table relfilenode snapshot callback &optional (blocks :all))
+  (heapam-scan relfilenode (pg-class-columns table) snapshot
+               (lambda (tuple)
+                 (let* ((*toast-slice-current*
+                          (and *select-toast-slice-plan*
+                               (select-row-toast-slice-context *select-toast-slice-plan* table
+                                                               (htup-values tuple) snapshot)))
+                        (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
+                   (let ((*select-toast-demand* nil)
+                         (*select-toast-slice-plan* nil))
+                     (funcall callback row))))
+               :blocks blocks))
+
 (defun scan-select-index (table path snapshot callback &optional environment)
   "Fetch candidates under the registered snapshot. Evaluate a B-tree
 parameter before restoring domain coverage because evaluation can park.
 Only the caller evaluates the full predicate on each visible tuple."
   (let ((index (select-scan-path-index path))
         (node (pg-class-relfilenode table)))
+    (when (block-range-index-p index)
+      (return-from scan-select-index
+        (multiple-value-bind (pull retire) (make-index-block-puller path (buf-nblocks node))
+          (unwind-protect (scan-select-heap table node snapshot callback pull)
+            (funcall retire)))))
     (flet ((visit (block offset)
              (check-for-interrupts)
              (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
@@ -60,16 +78,7 @@ Only the caller evaluates the full predicate on each visible tuple."
                          &optional environment)
   (ecase (select-scan-path-kind path)
     (:seq-scan
-     (heapam-scan relfilenode (pg-class-columns table) snapshot
-                  (lambda (tuple)
-                    (let* ((*toast-slice-current*
-                             (and *select-toast-slice-plan*
-                                  (select-row-toast-slice-context *select-toast-slice-plan* table
-                                                                  (htup-values tuple) snapshot)))
-                           (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
-                      (let ((*select-toast-demand* nil)
-                            (*select-toast-slice-plan* nil))
-                        (funcall callback row))))))
+     (scan-select-heap table relfilenode snapshot callback))
     (:index-scan
      (scan-select-index table path snapshot callback environment))))
 

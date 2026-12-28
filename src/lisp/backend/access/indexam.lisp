@@ -20,7 +20,8 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
                        :open 'gin-open-scan :next 'gin-next-tid :close 'gin-close-scan)
         (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range
                        :init 'brin-init :build 'build-brin-index
-                       :insert 'brin-insert-unlocked :insert-batch 'brin-insert-batch-unlocked)))
+                       :insert 'brin-insert-unlocked :insert-batch 'brin-insert-batch-unlocked
+                       :open 'brin-open-scan :next 'brin-next-range :close 'brin-close-scan)))
 
 (defun index-access-method (method)
   (or (find method +index-access-methods+ :key #'index-am-name)

@@ -351,22 +351,26 @@ A temporary repair group would release its leases before the next iterator pull.
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 
-(defun make-lossy-index-puller (path)
+(defun make-lossy-index-puller (path &optional heap-blocks)
   "Return NEXT and CLOSE for heap candidates in physical order.
-Keep a bounded batch of logical positions. Only reuse the cursor while
+A TID scan returns one packed TID. A block scan needs HEAP-BLOCKS
+and returns a start block and an exclusive end. The buffer stores
+either TIDs or consecutive pairs of block numbers. Reuse the cursor while
 its original group lease is active. A park may release the entire group,
 so seek past the last buffered position under the next ordered group.
 The registered snapshot protects every still-visible heap version."
   (let* ((index (select-scan-path-index path))
          (node (pg-index-relfilenode index))
          (method (index-access-method (pg-index-method index)))
-         (items (make-array +select-index-tid-chunk-size+ :element-type '(unsigned-byte 64)))
+         (ranges-p (eq (index-am-candidates method) :block-range))
+         (items (make-array (if ranges-p (* 2 +select-index-tid-chunk-size+) +select-index-tid-chunk-size+) :element-type '(unsigned-byte 64)))
          (cursor nil)
          (lease nil)
          (after 0)
          (pos 0)
          (count 0)
          (finished nil))
+    (assert (eq ranges-p (not (null heap-blocks))))
     (labels ((retire ()
                (when cursor
                  (funcall (index-am-close method) cursor)
@@ -376,13 +380,18 @@ The registered snapshot protects every still-visible heap version."
                  (unless (and cursor (eq current lease))
                    (retire)
                    (setf lease current
-                         cursor (funcall (index-am-open method) index (select-scan-path-key path) after))))
+                         cursor (if ranges-p
+                                    (funcall (index-am-open method) index (select-scan-path-key path) after heap-blocks)
+                                    (funcall (index-am-open method) index (select-scan-path-key path) after)))))
                (setf pos 0 count 0)
-               (loop repeat (length items)
-                     for tid = (funcall (index-am-next method) cursor)
-                     while tid
-                     do (setf (aref items count) tid after tid)
-                        (incf count))
+               (loop repeat +select-index-tid-chunk-size+
+                     do (multiple-value-bind (item end) (funcall (index-am-next method) cursor)
+                          (unless item (return))
+                          (setf (aref items count) item after (if ranges-p end item))
+                          (incf count)
+                          (when ranges-p
+                            (setf (aref items count) end)
+                            (incf count))))
                (when (< count (length items))
                  (setf finished t)
                  (retire)))
@@ -391,8 +400,26 @@ The registered snapshot protects every still-visible heap version."
                  (check-for-interrupts)
                  (call-with-select-index-lease-domain (list node) #'refill))
                (when (< pos count)
-                 (prog1 (aref items pos) (incf pos)))))
+                 (let ((item (aref items pos)))
+                   (incf pos)
+                   (if ranges-p
+                       (values item (prog1 (aref items pos) (incf pos)))
+                       item)))))
       (values #'pull #'retire))))
+
+(defun block-range-index-p (index)
+  (eq (index-am-candidates (index-access-method (pg-index-method index))) :block-range))
+
+(defun make-index-block-puller (path heap-blocks)
+  "Expand candidate intervals only as the heap reader needs them.
+A suspended reader keeps its next block, never an index page address."
+  (multiple-value-bind (next close) (make-lossy-index-puller path heap-blocks)
+    (let ((block 0) (end 0))
+      (values (lambda ()
+                (when (eql block end)
+                  (multiple-value-setq (block end) (funcall next)))
+                (when block (prog1 block (incf block))))
+              close))))
 
 (defun release-select-index-lease-groups ()
   "Release held group leases in descending node order.

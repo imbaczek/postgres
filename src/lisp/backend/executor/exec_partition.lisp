@@ -5,10 +5,15 @@
 (defun partition-lossy-qual (child qual)
   "Translate just the index operand into leaf attribute numbers. The
 filter above Append still evaluates the original parent expression."
-  (when (jsonb-column-literal qual)
-    (let* ((column (third qual))
-           (attnum (partition-child-attnum (pg-class-partition-bound child) (second column))))
-      (list* :binop (second qual) (list* :col attnum (cddr column)) (cdddr qual)))))
+  (when (or (jsonb-column-literal qual) (planner-constant-filter-term qual))
+    (let* ((position (cond ((eq (first qual) :is-null) 1)
+                           ((eq (first (third qual)) :col) 2)
+                           (t 3)))
+           (column (nth position qual))
+           (attnum (partition-child-attnum (pg-class-partition-bound child) (second column)))
+           (local (copy-list qual)))
+      (setf (nth position local) (list* :col attnum (cddr column)))
+      local)))
 
 (defun partition-member-path (child conjuncts)
   "Choose lossy paths per leaf as in set_append_rel_pathlist. A parent

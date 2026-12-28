@@ -97,3 +97,38 @@ after the scan passed each page, preserving changes to adjacent slots."
                       (brin-store-summary page range (brin-merge-summary summary delta)))
                count summary)))
       (ereport "XX001" "missing BRIN map page for range ~d" start)))
+
+(defstruct (brin-scan (:constructor make-brin-scan (index keys block limit size)))
+  "The cursor owns at most one map image. BLOCK is the next heap block
+to consider. LIMIT is the heap extent captured at scan start."
+  index keys block limit size page page-block)
+
+(defun brin-open-scan (index keys block limit)
+  (make-brin-scan index keys block limit (buf-nblocks (brin-check-meta index))))
+
+(defun brin-next-range (scan)
+  "Return a half-open interval of candidate heap blocks, as in
+bringetbitmap. A missing map tail is a single unfiltered interval.
+The registered snapshot and the original predicate apply to every row."
+  (let* ((index (brin-scan-index scan))
+         (width (brin-pages-per-range index))
+         (limit (brin-scan-limit scan)))
+    (loop for start = (brin-scan-block scan)
+          while (< start limit)
+          for range = (floor start width)
+          for block = (brin-map-block range)
+          do (when (>= block (brin-scan-size scan))
+               (setf (brin-scan-block scan) limit)
+               (return (values start limit)))
+             (unless (eql block (brin-scan-page-block scan))
+               (check-for-interrupts)
+               (setf (brin-scan-page scan)
+                     (brin-check-page index block (buf-read (pg-index-relfilenode index) block))
+                     (brin-scan-page-block scan) block))
+             (setf (brin-scan-block scan) (min limit (+ start width)))
+             (when (brin-consistent-p (brin-page-summary (brin-scan-page scan) range)
+                                      (brin-scan-keys scan))
+               (return (values start (brin-scan-block scan)))))))
+
+(defun brin-close-scan (scan)
+  (setf (brin-scan-page scan) nil (brin-scan-page-block scan) nil))

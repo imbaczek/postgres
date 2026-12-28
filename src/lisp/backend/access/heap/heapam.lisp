@@ -1990,7 +1990,8 @@ Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPL
 With TID-ONLY-P, pass the block and line-pointer number of each visible raw match as two
 arguments. The caller must retain its snapshot while using these locations.
 BLOCKS may restrict a scan to a sorted list of distinct heap blocks after
-a bounded index probe. An empty list means no matches."
+a bounded index probe. An empty list means no matches. A function
+supplies distinct blocks in order and returns NIL at end of scan."
   (when tid-only-p
     (assert (not (or row-buffer prefilter demand values-filter decode-through inline-text-reader))))
   (let* ((nblocks (when (eq blocks :all) (buf-nblocks relfilenode)))
@@ -2022,7 +2023,7 @@ a bounded index probe. An empty list means no matches."
                                                          fixed-layout inline-text-reader tid-only-p))))
                       (return-from heapam-scan (values))))
                (sb-sys:without-interrupts (buf-release-page handle)))))
-      (if nblocks
-          (dotimes (block nblocks) (scan-block block))
-          (dolist (block blocks) (scan-block block)))))
+      (cond (nblocks (dotimes (block nblocks) (scan-block block)))
+            ((functionp blocks) (loop for block = (funcall blocks) while block do (scan-block block)))
+            (t (dolist (block blocks) (scan-block block))))))
   (values))

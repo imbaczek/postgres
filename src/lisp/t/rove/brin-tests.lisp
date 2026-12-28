@@ -175,3 +175,47 @@
          (smgr-close-all)
          (rove:ng (brin-read-summary index (1- far)))
          (rove:ok (brin-summary-building-p (brin-read-summary index far)))))))
+
+(rove:deftest brin-pulls-real-block-ranges-and-rechecks
+    (call-with-test-brin
+     (lambda (index table)
+       (dotimes (block 8) (brin-test-extend table block (list block)))
+       (build-index-entries index table :detached-p t :removal-horizon 3)
+       (loop for block from 8 to 10 do (brin-test-extend table block (list block)))
+       (brin-desummarize-range index 1)
+       (brin-begin-summaries index 1 2)
+       (let* ((path (make-select-scan-path :kind :index-scan :index index :key '((3 . 5))))
+              (visited nil))
+         (multiple-value-bind (pull retire) (make-lossy-index-puller path 11)
+           (unwind-protect
+                (rove:ok (equal '((2 4) (4 6) (8 10) (10 11))
+                                (loop for (first past) = (multiple-value-list (funcall pull))
+                                      while first collect (list first past))))
+             (funcall retire)))
+         (scan-select-path table 2402 path *current-snapshot*
+                           (lambda (tuple) (push (aref (htup-values tuple) 0) visited)))
+         (rove:ok (equal '(2 3 4 5 8 9 10) (nreverse visited)))
+         (let ((calls 0))
+           (scan-select-path table 2402 path *current-snapshot*
+                             (lambda (tuple) (declare (ignore tuple)) (incf calls) :stop))
+           (rove:ok (= 1 calls)))
+         ;; Force a refill under a fresh lease, including an interval
+         ;; past the map's last page. Block six and seven are absent.
+         (multiple-value-bind (pull retire) (make-index-block-puller path 1507)
+           (unwind-protect
+                (rove:ok (equal (append '(2 3 4 5) (loop for i from 8 below 1507 collect i))
+                                (loop for block = (funcall pull) while block collect block)))
+             (funcall retire)))))))
+
+(rove:deftest brin-keys-respect-sql-order
+    (dolist (type '(:date :timestamp :timestamptz))
+      (dolist (subtype '(:date :timestamp :timestamptz :int8))
+        (let ((key (brin-filter-key type (list 1 ">=" 123 subtype))))
+          (rove:ok (equal key (when (eq type subtype) '(4 . 123)))))))
+  (rove:ok (equal (brin-filter-key :int2 '(1 "<=" 9223372036854775807 :int8))
+                  '(2 . 9223372036854775807)))
+  (rove:ng (brin-filter-key :int8 (list 1 "=" +null+ :int8)))
+  (rove:ok (eql 4900 (simple-equality-constant '(:cast (:const 4900 :type :int4) :type :int8))))
+  (rove:ng (nth-value 1 (simple-equality-constant '(:cast (:const 33000 :type :int4) :type :int2))))
+  (rove:ng (planner-constant-filter-term
+            '(:binop "=" (:col 1 :type :int8) (:parameter 1 :type :int8)))))

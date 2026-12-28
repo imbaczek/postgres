@@ -17,8 +17,11 @@
            (write-string (if (eq (eighth node) :backward)
                              ",\"Scan Direction\":\"Backward\",\"Index Name\":"
                              ",\"Scan Direction\":\"Forward\",\"Index Name\":") stream)
-           (sql-jsonb-write-string (pg-index-name (select-scan-path-index
-                                                   (physical-scan-path node relation))) stream))))
+           (let ((index (select-scan-path-index (physical-scan-path node relation))))
+             (sql-jsonb-write-string (pg-index-name index) stream)
+             (unless (btree-index-p index)
+               (format stream ",\"Native Index Method\":\"~(~a~)\",\"Native Candidate\":\"~a\""
+                       (pg-index-method index) (if (block-range-index-p index) "Block Range" "TID")))))))
       ((:cte-scan :worktable-scan :subquery-scan)
        (let* ((relation (physical-scan-relation node relations))
               (node-type (ecase kind
@@ -90,9 +93,11 @@
                    (write-string ",\"Actual Rows\":" stream)
                    (write-explain-decimal stream (float rows 1.0d0))
                    (format stream ",\"Actual Loops\":~d" loops)
-                   ;; Native B-tree quals are exact. Heap visibility skips are
-                   ;; not failures of an index predicate recheck.
-                   (when (and (eq (first node) :index-scan) (fifth node))
+                   ;; B-tree quals are exact. Lossy candidates are
+                   ;; rechecked and counted by the parent filter.
+                   (when (and (eq (first node) :index-scan) (fifth node)
+                              (btree-index-p (select-scan-path-index
+                                              (physical-scan-path node (physical-scan-relation node relations)))))
                      (write-string ",\"Rows Removed by Index Recheck\":0" stream))
                    (let ((label (explain-filter-count-label node)))
                      (when label
