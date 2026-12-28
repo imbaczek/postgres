@@ -156,31 +156,31 @@ even when its full 64-bit heap value exceeds the fixnum range."
             (aref keys (+ index 1)) days
             (aref keys (+ index 2)) high))))
 
-(defun map-heap-scan-pages (table map-page)
+(defun map-heap-scan-pages (table map-page &optional block-path)
   "Visit pinned heap pages under the caller's snapshot, polling between pages.
 Sum the row counts supplied by MAP-PAGE."
   (declare (dynamic-extent map-page))
-  (let* ((relfilenode (pg-class-relfilenode table))
-         (nblocks (buf-nblocks relfilenode))
-         (my-xid (and *backend* (backend-xid *backend*)))
-         (committed-xid-cache (list nil))
-         (terminal-cache (when (> nblocks 1) (make-clog-terminal-status-cache)))
-         (*clog-terminal-status-cache* terminal-cache)
-         (handle (make-buf-page-handle))
-         ;; As in a resumable scan, admit small clean misses. Private
-         ;; replacements and spilled dirty pages still need reusable storage.
-         (*smgr-read-window* (make-sequential-scan-window nblocks))
-         (scratch (or (when *smgr-read-window* (smgr-read-window-scratch *smgr-read-window*))
-                      (if (current-relation-replacement relfilenode :main)
-                          (make-page)
-                          (make-buf-spill-read-cache :spill-only-p t))))
-         (visible-count 0))
-    (declare (dynamic-extent committed-xid-cache terminal-cache))
-    (dotimes (block nblocks visible-count)
-      (check-for-interrupts)
-      (with-buf-read-page (page relfilenode block :main scratch handle)
-        (when page
-          (incf visible-count (funcall map-page page my-xid committed-xid-cache)))))))
+  (multiple-value-bind (next close window cache) (make-select-heap-block-source table block-path)
+    (let* ((relfilenode (pg-class-relfilenode table))
+           (my-xid (and *backend* (backend-xid *backend*)))
+           (committed-xid-cache (list nil))
+           (*clog-terminal-status-cache* cache)
+           (handle (make-buf-page-handle))
+           ;; Private replacements and spilled dirty pages need reusable storage.
+           (*smgr-read-window* window)
+           (scratch (cond (window (smgr-read-window-scratch window))
+                          ((current-relation-replacement relfilenode :main) (make-page))
+                          (t (make-buf-spill-read-cache :spill-only-p t))))
+           (visible-count 0))
+      (declare (dynamic-extent committed-xid-cache))
+      (unwind-protect
+           (loop for block = (funcall next) while block
+                 do (check-for-interrupts)
+                    (with-buf-read-page (page relfilenode block :main scratch handle)
+                      (when page
+                        (incf visible-count (funcall map-page page my-xid committed-xid-cache))))
+                 finally (return visible-count))
+        (when close (funcall close))))))
 
 (defun map-visible-fixed-heap-key-batches (table snapshot keys consume map-page &optional float-p)
   "Visit a one-column fixed-width heap within the caller's relation and snapshot domain.
@@ -1423,17 +1423,17 @@ requires the physical column count to equal the number of decoded slots."
     (when reject (make-adaptive-page-rejector reject))))
 
 (defun make-select-heap-block-source (table block-path)
-  "Capture the extent once at first pull. A full scan can read ahead.
-A range scan pulls one selected block at a time without prefetching
-excluded pages. Both paths use the same visible heap page reader."
+  "Capture the extent once at first pull. A range cursor bounds physical
+read-ahead at the end of each selected interval."
   (let* ((size (buf-nblocks (pg-class-relfilenode table)))
+         (window (make-sequential-scan-window size))
          (cache (when (> size 1) (make-clog-terminal-status-cache))))
     (if block-path
-        (multiple-value-bind (next close) (make-index-block-puller block-path size)
-          (values next close nil cache))
+        (multiple-value-bind (next close) (make-index-block-puller block-path size window)
+          (values next close window cache))
         (let ((block 0))
           (values (lambda () (when (< block size) (prog1 block (incf block))))
-                  nil (make-sequential-scan-window size) cache)))))
+                  nil window cache)))))
 
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key block-path filter-slot accept-value count-only-p span-compare
@@ -5588,7 +5588,12 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
              (let ((layout (and span (make-fixed-heap-row-layout columns))))
                (when layout (make-fixed-uuid-page-predicate layout slot span))))
             ((signed-scan-datum-type-p type)
-             (make-integer-column-page-predicate columns slot accept))))))
+             (or (make-integer-column-page-predicate columns slot accept)
+                 (let ((reader (and accept (make-inline-value-reader columns slot))))
+                   (when reader
+                     (lambda (page start limit infomask)
+                       (multiple-value-bind (value handled) (funcall reader page start limit infomask)
+                         (values (and handled (funcall accept value)) handled)))))))))))
 
 (defun make-inline-value-reader (columns slot &optional span-test)
   "Read or test a value without constructing preceding datums. Fixed
@@ -5799,9 +5804,9 @@ non-NULL default. Keep planned spills on the ordinary path."
 For multiple fields, share a later check's reader with the projection."
   (when (loop for (index) in bindings always (eql index slot))
     (return-from bind-integer-scalar-page-reader
-      (make-integer-column-page-predicate
+      (make-column-page-predicate
        columns slot (lambda (value)
-                      (and (loop for (nil . accept) in bindings always (funcall accept value)) value)))))
+                      (and (loop for (nil . accept) in bindings always (funcall accept value)) value)) nil)))
   (let* ((first (first bindings))
          (leading (make-integer-column-page-predicate columns (car first) (cdr first))))
     (multiple-value-bind (checks complete shared) (integer-page-checks columns (rest bindings) slot)
@@ -5905,7 +5910,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                   (incf matches (integer-join-frequency probe counts key)))
                 matches))))))))
 
-(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata slots column)
+(defun reduce-scalar-heap (table snapshot read-value fallback descriptors &optional metadata slots column block-path)
   "Apply scalar transitions in physical tuple order. Timed scans
 include page acquisition, skipped tuples and EOF, excluding each transition."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
@@ -5945,8 +5950,8 @@ include page acquisition, skipped tuples and EOF, excluding each transition."
              (let ((count (unwind-protect
                                (if usage
                                    (with-plan-resource-target (metadata usage)
-                                     (map-heap-scan-pages table #'reduce-page))
-                                   (map-heap-scan-pages table #'reduce-page))
+                                     (map-heap-scan-pages table #'reduce-page block-path))
+                                   (map-heap-scan-pages table #'reduce-page block-path))
                             (when started (record-plan-pull-time metadata started first-p)))))
                (when (and metadata (not timed))
                  (incf (plan-node-metadata-actual-row-count metadata) count))
@@ -6119,22 +6124,27 @@ tuples use the ordinary decoder through the same last required column."
      slots)))
 
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
-  "Consume an admitted scan directly. An index still visits individual
-visible tuples. With no descriptors the caller accepts COUNT(*) markers."
+  "Consume an admitted scan directly. Block-range candidates use the
+same visible row tests as a full scan. With no descriptors the caller
+accepts COUNT(*) markers."
   (let* ((filtered (eq (first child) :filter))
          (scan (if filtered (third child) child))
-         (index-count (and (eq (first scan) :index-scan) filtered (not descriptors)
+         (indexed (and filtered (eq (first scan) :index-scan)))
+         (relation (when (or indexed (eq (first scan) :seq-scan)) (physical-scan-relation scan relations)))
+         (block-path (when indexed
+                       (let ((path (physical-scan-path scan relation)))
+                         (when (block-range-index-p (select-scan-path-index path)) path))))
+         (index-count (and indexed (not block-path) (not descriptors)
                            (jsonb-column-literal (second child))))
          ;; Instrumented filters need the row count before rejection.
          (metadata (and *query-plan-instrumentation-p* (not filtered)
                         *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
-    (when (and (or filtered descriptors) (or index-count (eq (first scan) :seq-scan))
+    (when (and (or filtered descriptors) (or block-path index-count (eq (first scan) :seq-scan))
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))
       (let* ((column (if filtered (shared-aggregate-column descriptors)
                          (shared-aggregate-column descriptors '(:int2 :int4 :int8 :uuid :float4 :float8 :numeric :text :varchar))))
              (slot (and column (1- (second column))))
-             (relation (physical-scan-relation scan relations))
              (table (getf relation :table))
              (columns (and table (pg-class-columns table)))
              (snapshot *current-snapshot*))
@@ -6175,7 +6185,7 @@ visible tuples. With no descriptors the caller accepts COUNT(*) markers."
                      (when reader
                        ;; A suspended portal need not retain the last deformed row.
                        (values (reduce-scalar-heap table snapshot (shiftf reader nil)
-                                                   (shiftf fallback nil) descriptors metadata slots column) t)))))))))))))
+                                                   (shiftf fallback nil) descriptors metadata slots column block-path) t)))))))))))))
 
 (defun sort-merge-keys (keys uuid-p)
   "Verify monotonicity on the full input before skipping the general sort.

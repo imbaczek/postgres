@@ -125,7 +125,7 @@ The registered snapshot and the original predicate apply to every row."
                (setf (brin-scan-page scan)
                      (brin-check-page index block (buf-read (pg-index-relfilenode index) block))
                      (brin-scan-page-block scan) block))
-             (setf (brin-scan-block scan) (min limit (+ start width)))
+             (setf (brin-scan-block scan) (min limit (* (1+ range) width)))
              (when (brin-consistent-p (brin-page-summary (brin-scan-page scan) range)
                                       (brin-scan-keys scan))
                (return (values start (brin-scan-block scan)))))))

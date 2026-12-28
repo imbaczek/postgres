@@ -407,14 +407,15 @@ The registered snapshot protects every still-visible heap version."
                        item)))))
       (values #'pull #'retire))))
 
-(defun make-index-block-puller (path heap-blocks)
+(defun make-index-block-puller (path heap-blocks &optional window)
   "Expand candidate intervals only as the heap reader needs them.
 A suspended reader keeps its next block, never an index page address."
   (multiple-value-bind (next close) (make-lossy-index-puller path heap-blocks)
     (let ((block 0) (end 0))
       (values (lambda ()
                 (when (eql block end)
-                  (multiple-value-setq (block end) (funcall next)))
+                  (multiple-value-setq (block end) (funcall next))
+                  (when (and block window) (setf (smgr-read-window-block-limit window) end)))
                 (when block (prog1 block (incf block))))
               close))))
 

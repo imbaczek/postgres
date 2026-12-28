@@ -77,7 +77,7 @@
   (let ((page (page-init))
         (node (pg-class-relfilenode table)))
     (loop for value in values for slot from 1
-          for tuple = (form-heap-tuple (vector value) (pg-class-columns table) +frozen-xid+ 0 0 block slot)
+          for tuple = (form-heap-tuple (if (vectorp value) value (vector value)) (pg-class-columns table) +frozen-xid+ 0 0 block slot)
           do (unless (page-add-item page tuple) (error "invalid BRIN test fixture")))
     (smgr-extend node (wal-stamp-page page 99 node block))))
 
@@ -176,7 +176,7 @@
          (rove:ng (brin-read-summary index (1- far)))
          (rove:ok (brin-summary-building-p (brin-read-summary index far)))))))
 
-(rove:deftest brin-pulls-real-block-ranges-and-rechecks
+(rove:deftest brin-cursor-and-callback-return-candidate-blocks
     (call-with-test-brin
      (lambda (index table)
        (dotimes (block 8) (brin-test-extend table block (list block)))
@@ -186,6 +186,21 @@
        (brin-begin-summaries index 1 2)
        (let* ((path (make-select-scan-path :kind :index-scan :index index :key '((3 . 5))))
               (visited nil))
+         ;; Open in the middle of a range. Block four belongs to a
+         ;; different summary, even though the cursor began at three.
+         (let ((scan (brin-open-scan index '((3 . 7)) 3 8)))
+           (unwind-protect
+                (rove:ok (equal '((3 4) (6 8))
+                                (loop for (first past) = (multiple-value-list (brin-next-range scan))
+                                      while first collect (list first past))))
+             (brin-close-scan scan)))
+         (let ((window (make-smgr-read-window (make-page) 11 t)))
+           (multiple-value-bind (pull retire) (make-index-block-puller path 11 window)
+             (unwind-protect
+                  (rove:ok (equal '((2 4) (3 4) (4 6) (5 6) (8 10) (9 10) (10 11))
+                                  (loop for block = (funcall pull) while block
+                                        collect (list block (smgr-read-window-block-limit window)))))
+               (funcall retire))))
          (multiple-value-bind (pull retire) (make-lossy-index-puller path 11)
            (unwind-protect
                 (rove:ok (equal '((2 4) (4 6) (8 10) (10 11))
@@ -206,6 +221,33 @@
                 (rove:ok (equal (append '(2 3 4 5) (loop for i from 8 below 1507 collect i))
                                 (loop for block = (funcall pull) while block collect block)))
              (funcall retire)))))))
+
+(rove:deftest brin-scalar-reduction-rechecks-inline-and-null-layouts
+    (call-with-test-brin
+     (lambda (index table)
+       (let* ((qual '(:and (:binop ">=" (:col 2 :type :int8) (:const -7 :type :int4))
+                      (:binop "<" (:col 2 :type :int8) (:const 0 :type :int8))))
+              (keys '((4 . -7) (1 . 0)))
+              (path (make-select-scan-path :kind :index-scan :qual qual :index index :key keys))
+              (scan (list :index-scan 0 2402 2401 qual keys))
+              (relations (list (list :table table :path path)))
+              (payload (make-string 127 :initial-element #\x)))
+         (setf (pg-class-columns table) (vector (make-pg-column :attnum 1 :name "p" :type :varchar :typmod -1)
+                                                (make-pg-column :attnum 2 :name "v" :type :int8 :typmod -1))
+               (pg-class-oid table) 2402
+               (pg-index-oid index) 2401
+               (pg-index-table-oid index) 2402
+               (pg-index-columns index) '(2))
+         (brin-test-extend table 0 (list (vector payload -8) (vector payload -7) (vector "" 0)))
+         (brin-test-extend table 1 (list (vector +null+ -2) (vector payload +null+)))
+         (brin-test-extend table 2 (list (vector "skip" 1)))
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (let ((iterator (make-scalar-heap-reduction (list :filter qual scan) relations)))
+           (unwind-protect
+                (progn
+                  (rove:ok (= 2 (sql-iterator-next iterator)))
+                  (rove:ng (nth-value 1 (sql-iterator-next iterator))))
+             (close-sql-iterator iterator)))))))
 
 (rove:deftest brin-keys-respect-sql-order
     (dolist (type '(:date :timestamp :timestamptz))
