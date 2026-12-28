@@ -4,9 +4,10 @@
 
 (defun brin-insert-batch-unlocked (index keys position stride tids)
   "Widen both finished and building summaries under the heap writer's
-index lease. An absent slot always scans, so inserts need not create
-map pages. Group consecutive TIDs by page and range without assuming
-that all writes, in particular UPDATEs, arrive in physical order."
+index lease. A building slot cannot exclude heap blocks, and its values
+are merged with the heap scan before publication. An absent slot always
+scans, so inserts need not create map pages. Group consecutive TIDs
+by page and range. UPDATE can revisit a range later in the batch."
   (let* ((node (brin-check-meta index))
          (size (buf-nblocks node))
          (width (brin-pages-per-range index))
