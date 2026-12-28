@@ -40,6 +40,22 @@
                                                                                       :timestamp stamp))))))
   (rove:ok (rove:signals (recovery-target-decision (make-recovery-target :kind :lsn :value 7) 8))))
 
+(rove:deftest recovery-target-needs-outcome-coverage
+    (dolist (kind '(:xid :time))
+      (let ((target (make-recovery-target :kind kind :value 4)))
+        (rove:ok (rove:signals (recovery-target-check-coverage target nil)))
+        (rove:ok (rove:signals (recovery-target-check-coverage target '(:outcome-max-time nil))))
+        (rove:ok (null (recovery-target-check-coverage target '(:outcome-max-time 0))))))
+  (dolist (kind '(:lsn :name :immediate))
+    (rove:ok (null (recovery-target-check-coverage (make-recovery-target :kind kind) nil))))
+  (dolist (inclusive '(t nil))
+    (let ((target (make-recovery-target :kind :time :value -4 :inclusive-p inclusive)))
+      (rove:ok (null (recovery-target-check-coverage target '(:outcome-max-time -5))))
+      (rove:ok (rove:signals (recovery-target-check-coverage target '(:outcome-max-time -3))))
+      (if inclusive
+          (rove:ok (null (recovery-target-check-coverage target '(:outcome-max-time -4))))
+          (rove:ok (rove:signals (recovery-target-check-coverage target '(:outcome-max-time -4))))))))
+
 (rove:deftest recovery-target-startup-values
     (let ((settings (startup-default-settings "/")))
       (flet ((put (key text)

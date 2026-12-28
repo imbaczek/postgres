@@ -1,6 +1,7 @@
 """Restore real native backups using independently inspected archived WAL."""
 import argparse
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shlex
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 
+from interop.control_client import ControlClient
 from interop.crc32c_reference import crc32c
 from partitioning import Connection, OwnedLisp, wait_for
 
@@ -142,9 +144,7 @@ def outcomes(wal, base):
 
 
 def bookmark(db, name):
-    end = lsn(db.query(f"SELECT pg_create_restore_point('{name}')")[0][0])
-    assert end <= flush(db)
-    return end
+    return lsn(db.query(f"SELECT pg_create_restore_point('{name}')")[0][0])
 
 
 def begin_xid(db):
@@ -152,7 +152,7 @@ def begin_xid(db):
     return int(db.query("SELECT pg_current_xact_id()")[0][0])
 
 
-def child_attempts(db):
+def child_attempts(db, clock):
     parent = begin_xid(db)
     db.query("UPDATE events SET label='parent' WHERE id=2")
     db.query("SAVEPOINT outer_attempt")
@@ -165,6 +165,8 @@ def child_attempts(db):
     db.query("ROLLBACK TO outer_attempt")
     db.query("INSERT INTO events VALUES (4,'released')")
     db.query("RELEASE outer_attempt")
+    if clock:
+        clock(9)
     db.query("COMMIT")
     assert db.query("SELECT id FROM events ORDER BY id") == [["1"], ["2"], ["4"]]
     return parent
@@ -197,6 +199,7 @@ def check_bookmark_crash():
             db.query("SET synchronous_commit=off")
             db.query("INSERT INTO durable VALUES (1)")
             end = bookmark(db, "settled")
+            assert end <= flush(db)
             process = server.process
             server.stop(immediate=True)
             assert process.returncode == -9
@@ -219,7 +222,33 @@ def checkpoint_maximum(data):
     return maximum
 
 
-def history(root):
+def write_history(db, port, clock=None):
+    """Run the same overlapping transactions against native and C."""
+    db.query("INSERT INTO events VALUES (2,'kept')")
+    db.query("CREATE TABLE kept (k integer)")
+    name = "phase.Å"
+    marks = [(bookmark(db, name), name)]
+    with closing(Connection(port)) as other:
+        older = begin_xid(other)
+        prior = flush(db)
+        if clock:
+            clock(3)
+        db.query("UPDATE events SET label='changed' WHERE id=1")
+        update = flush(db)
+        marks.append((bookmark(db, name), name))
+        aborted = begin_xid(db)
+        db.query("INSERT INTO events VALUES (20,'aborted')")
+        db.query("ROLLBACK")
+        parent = child_attempts(db, clock)
+        if clock:
+            clock(10)
+        other.query("UPDATE events SET label='older' WHERE id=1")
+        other.query("COMMIT")
+    return prior, update, flush(db), (aborted, parent, older), marks
+
+
+@contextmanager
+def source_database(root):
     archive = root / "archive"
     archive.mkdir(mode=0o700)
     command = f'cp -- "%p" {shlex.quote(str(archive))}/"%f"'
@@ -229,35 +258,29 @@ def history(root):
             db.query("CREATE TABLE events (id integer PRIMARY KEY, label text)")
             db.query("CREATE TABLE filler (id integer, payload text)")
             db.query("INSERT INTO events VALUES (1,'base')")
-            backup_from(source, root / "base")
-            base = flush(db)
-            db.query("INSERT INTO events VALUES (2,'kept')")
-            db.query("CREATE TABLE kept (k integer)")
-            assert db.query("SELECT pg_create_restore_point(NULL::text)") == [[None]]
-            for invalid in ("", "é" * 32):
-                assert db.observe(f"SELECT pg_create_restore_point('{invalid}')")[:2] == ("error", "22023")
-            name = "phase.Å"
-            marks = [(bookmark(db, name), name)]
-            with closing(Connection(source.port)) as other:
-                older = begin_xid(other)
-                prior = flush(db)
-                db.query("UPDATE events SET label='changed' WHERE id=1")
-                update = flush(db)
-                marks.append((bookmark(db, name), name))
-                aborted = begin_xid(db)
-                db.query("INSERT INTO events VALUES (20,'aborted')")
-                db.query("ROLLBACK")
-                parent = child_attempts(db)
-                other.query("UPDATE events SET label='older' WHERE id=1")
-                other.query("COMMIT")
-            horizon = flush(db)
-            db.query("CHECKPOINT")
-            maximum = checkpoint_maximum(source.data)
-            db.query("CREATE TABLE later (k integer)")
-            db.query("DELETE FROM events WHERE id=2")
-            db.query("INSERT INTO events VALUES (3,'excluded')")
-            close_segment(db, archive, flush(db))
-    ordered = prove_outcomes(archive, base, horizon, (aborted, parent, older), marks)
+            yield source, db, archive
+
+
+def history(root, fixed_clock=False):
+    with source_database(root) as (source, db, archive):
+        backup_from(source, root / "base")
+        base = flush(db)
+        assert db.query("SELECT pg_create_restore_point(NULL::text)") == [[None]]
+        for invalid in ("", "é" * 32):
+            assert db.observe(f"SELECT pg_create_restore_point('{invalid}')")[:2] == ("error", "22023")
+        def set_clock(index):
+            # Dedicated source, discarded after the archive closes.
+            ControlClient(source.control_socket).control(
+                f"(setf (symbol-function 'postgres-current-timestamp) (constantly {CLOCKS[index]}))")
+
+        prior, update, horizon, xids, marks = write_history(db, source.port, set_clock if fixed_clock else None)
+        db.query("CHECKPOINT")
+        maximum = checkpoint_maximum(source.data)
+        db.query("CREATE TABLE later (k integer)")
+        db.query("DELETE FROM events WHERE id=2")
+        db.query("INSERT INTO events VALUES (3,'excluded')")
+        close_segment(db, archive, flush(db))
+    ordered = prove_outcomes(archive, base, horizon, xids, marks)
     assert maximum == max(r["timestamp"] for r in ordered if r["kind"] != 22)
     print(f"Checkpoint outcome coverage through {maximum} PASS")
     batch = list(records(archive, prior, update))
@@ -354,19 +377,144 @@ def check_lsn(root, info):
     print("LSN invalid position, pre-base and unreachable target PASS")
 
 
+def time_value(stamp):
+    return (datetime(2000, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=stamp)).isoformat(" ")
+
+
+def verify_result(db, stage):
+    expected = [["1", "base"], ["2", "kept"]]
+    if stage >= 2:
+        expected[0][1] = "changed"
+    if stage >= 3:
+        expected[1][1] = "parent"
+        expected.append(["4", "released"])
+    if stage >= 4:
+        expected[0][1] = "older"
+    assert db.query("SELECT id,label FROM events ORDER BY id") == expected
+    if stage:
+        assert db.query("SELECT * FROM kept") == []
+    else:
+        assert db.observe("SELECT * FROM kept")[:2] == ("error", "42P01")
+    assert db.observe("SELECT * FROM later")[:2] == ("error", "42P01")
+
+
+def check_selection(root, selector, inclusive, match, after, stage, attempts=1, ordered=()):
+    applied = match["end" if after else "before"]
+    receipt = match["end" if after else "start"]
+    with native(options(root, selector, inclusive), root / "base") as server:
+        for attempt in range(attempts):
+            server.start()
+            with closing(Connection(server.port)) as db:
+                verify_result(db, stage)
+                assert db.query("SELECT pg_is_in_recovery(),pg_is_wal_replay_paused()") == [["t", "t"]]
+                assert db.observe("SELECT pg_create_restore_point('forbidden')")[:2] == ("error", "55000")
+                assert lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0]) == applied
+                actual = stopped(server.data)
+                assert actual == (1, match["start"], match["end"], receipt, applied), (selector, actual, match)
+            if ordered:
+                maximum = max(r["timestamp"] for r in ordered if r["kind"] != 22 and r["end"] <= applied)
+                control = ControlClient(server.control_socket).control
+                control(f"(assert (eql {maximum} (getf *physical-recovery-state* :outcome-max-time)))")
+            server.stop(immediate=attempt == 0)
+    print(f"{selector} inclusive={inclusive} stage={stage} applied={position(applied)} PASS", flush=True)
+
+
+def selection_cases(ordered):
+    _, ddl, first, change, _, aborted, child, outer, retry, parent, older = ordered
+    for inclusive in (True, False):
+        yield ("recovery_target_name", first["name"]), inclusive, first, True, 1
+        for event, before, after in ((ddl, 0, 1), (change, 1, 2), (aborted, 2, 2),
+                                     (child, 2, 2), (parent, 2, 3), (older, 3, 4)):
+            yield (("recovery_target_xid", str(event["xid"])), inclusive,
+                   event, inclusive, after if inclusive else before)
+        for event, later, before, after in ((ddl, change, 0, 1), (change, aborted, 1, 2),
+                                           (aborted, child, 2, 2), (child, outer, 2, 2),
+                                           (retry, parent, 2, 2), (parent, older, 2, 3)):
+            # Normal source clocks. Equal and decreasing clocks get their own fixture.
+            assert later["timestamp"] > event["timestamp"]
+            yield (("recovery_target_time", time_value(event["timestamp"])), inclusive,
+                   later if inclusive else event, False, after if inclusive else before)
+
+
+def check_selectors(root, info):
+    ordered = info["outcomes"]
+    first, child, retry = ordered[2], ordered[6], ordered[8]
+    for selector, inclusive, match, after, stage in selection_cases(ordered):
+        attempts = 3 if match in (first, child) else 1
+        check_selection(root, selector, inclusive, match, after, stage, attempts, ordered)
+    for selector, message in ((("recovery_target_time", "2000-01-01 01:00:00+00"), "precedes backup consistency"),
+                              (("recovery_target_name", "phase.å"), "ended before configured recovery target"),
+                              (("recovery_target_xid", str(retry["xid"] + 1)), "ended before configured recovery target")):
+        with native(options(root, selector), root / "base") as server:
+            rejection(server, message)
+    print("Pre-base time, unknown name and released child identity rejected PASS")
+
+
+def check_unknown_coverage(root):
+    """Simulate a checkpoint with no proof for preceding aborts."""
+    root.mkdir(mode=0o700)
+    with source_database(root) as (source, db, archive):
+        ControlClient(source.control_socket).control(
+            "(sb-thread:with-mutex (*wal-lock*) (setf *wal-outcome-max-time* nil))")
+        backup_from(source, root / "base")
+        base = flush(db)
+        db.query("INSERT INTO events VALUES (2,'kept')")
+        end = flush(db)
+        close_segment(db, archive, end)
+    event, = outcomes(records(archive, base, end), base)
+    for selector in (("recovery_target_xid", str(event["xid"])),
+                     ("recovery_target_time", time_value(event["timestamp"]))):
+        with native(options(root, selector, False), root / "base") as server:
+            rejection(server, "backup lacks transaction outcome coverage")
+    check_selection(root, ("recovery_target_lsn", position(event["start"])), True, event, True, 0)
+    print("Missing checkpoint coverage rejects transaction targets and permits LSN PASS")
+
+
+# Source-clock assignments after the first named bookmark, in WAL order.
+TICK = 4_102_444_800_000_000
+CLOCKS = {3: TICK, 5: TICK, 6: TICK, 7: TICK, 8: TICK, 9: TICK - 10_000_000, 10: TICK + 1_000_000}
+
+
+def clock_cases(ordered):
+    assert all(ordered[i]["timestamp"] == value for i, value in CLOCKS.items())
+    # Pass the equal commit and four aborts, then the earlier parent commit.
+    yield ("recovery_target_time", time_value(TICK)), True, ordered[10], False, 3
+    yield ("recovery_target_time", time_value(TICK)), False, ordered[3], False, 1
+    # The later clock regression must not make the older time reachable.
+    yield ("recovery_target_time", time_value(TICK - 1)), True, ordered[3], False, 1
+
+
+def check_clocks(root):
+    root.mkdir(mode=0o700)
+    ordered = history(root, fixed_clock=True)["outcomes"]
+    for case in clock_cases(ordered):
+        check_selection(root, *case, attempts=3 if case[-1] == 3 else 1, ordered=ordered)
+    print("Equal-time commits and aborts and decreasing source clocks PASS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
+    parser.add_argument("--only", choices=("lsn", "selectors", "clocks", "coverage"))
     args = parser.parse_args()
     root = args.root or Path(tempfile.mkdtemp(prefix="pg-pitr-"))
     root.mkdir(exist_ok=True, mode=0o700)
     print(f"PITR root={root}", flush=True)
     spec = root / "history.json"
-    if not spec.exists():
-        spec.write_text(json.dumps(history(root)))
-    check_bookmark_crash()
-    check_immediate(root)
-    check_lsn(root, json.loads(spec.read_text()))
+    if args.only in (None, "lsn", "selectors"):
+        if not spec.exists():
+            spec.write_text(json.dumps(history(root)))
+        info = json.loads(spec.read_text())
+    if args.only in (None, "lsn"):
+        check_bookmark_crash()
+        check_immediate(root)
+        check_lsn(root, info)
+    if args.only in (None, "selectors"):
+        check_selectors(root, info)
+    if args.only in (None, "clocks"):
+        check_clocks(root / "clock")
+    if args.only in (None, "coverage"):
+        check_unknown_coverage(root / "coverage")
     if args.root is None:
         shutil.rmtree(root)
 

@@ -28,6 +28,18 @@ time. Native LSN targets must identify exact record starts."
                    :before)))
         :continue)))
 
+(defun recovery-target-check-coverage (target checkpoint)
+  "Require ordered provenance from the base through a transaction target.
+If any outcome in the base already crossed a time target, later clock
+regression cannot make that target reachable from this backup."
+  (when (member (recovery-target-kind target) '(:time :xid))
+    (let ((maximum (getf checkpoint :outcome-max-time)))
+      (unless maximum
+        (error "backup lacks transaction outcome coverage for targeted recovery"))
+      (when (and (eq (recovery-target-kind target) :time)
+                 (eq :before (recovery-target-decision target 0 :outcome :commit :timestamp maximum)))
+        (error "recovery target precedes backup consistency")))))
+
 (defun recovery-target-value-from-text (kind text)
   "Use the SQL codecs for native LSNs and fixed instants. Startup has
 no session time zone, so a timestamp without an offset denotes UTC."

@@ -2,11 +2,13 @@
 (in-package #:pg)
 
 (defun archive-recovery-classify (target record)
-  (let ((side (recovery-target-decision target (wal-record-start record))))
-    (when (and (not (eq side :continue))
-               (= (wal-record-type record) +wal-record-end-of-recovery+))
-      (error "cannot stop during a native timeline transition"))
-    side))
+  (multiple-value-bind (outcome xid timestamp name) (wal-record-outcome record)
+    (let ((side (recovery-target-decision target (wal-record-start record)
+                                          :outcome outcome :xid xid :timestamp timestamp :name name)))
+      (when (and (not (eq side :continue))
+                 (= (wal-record-type record) +wal-record-end-of-recovery+))
+        (error "cannot stop during a native timeline transition"))
+      side)))
 
 (defun archive-recovery-check-receipt (store plan)
   "Check the durable cut before redo. Recover a stop-after match if a

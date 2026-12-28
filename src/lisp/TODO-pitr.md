@@ -87,3 +87,19 @@ Use a fresh native cluster. WAL9 requires matching physical peers.
 catalog and heap visibility, invalid addresses and repeated restarts.
 It also kills the primary after bookmarking an asynchronous commit and
 verifies the recovered row and checkpoint coverage.
+
+## P20.4. Selecting outcomes
+
+Transaction and time recovery require the outcome marker on the base
+checkpoint. A time stop that the backup has already passed fails even if
+a later clock adjustment moves timestamps backward. The named and LSN
+selectors do not need this marker. A released child has no independent
+target. Its effects appear with the parent commit.
+
+Run `python3 t/pitr.py` and `python3 t/pitr-c.py --bin /path/to/bin` on
+RAM storage. Install `contrib/pg_walinspect` with the C server. Each runner
+uses its own backup and archive, then checks the same SQL rows, schema
+and transaction outcomes at independently decoded positions. The clock
+cases use an isolated native source and a private copy of the C archive
+with controlled transaction times and recomputed WAL checksums. The
+original archive remains intact.
