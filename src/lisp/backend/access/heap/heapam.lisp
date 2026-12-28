@@ -44,7 +44,7 @@
 (defstruct heap-fsm
   (buckets (make-hash-table :test #'eql))
   (pages (make-hash-table :test #'eql))
-  spare-page
+  spare-page bulk-target
   (nonempty-categories (make-array +heap-fsm-category-count+
                                    :initial-element 0)))
 
@@ -111,28 +111,36 @@ a max tree over approximate categories instead of these exact-space buckets."
           (page (heap-fsm-drop-page fsm page))))
   (values))
 
-(defun heap-fsm-record-page (fsm block space)
+(defun heap-fsm-record-page (fsm block space &optional bulk-p)
   "Record BLOCK's current free space, removing its previous category first."
   (sb-thread:with-mutex (*heap-fsm-lock*)
-    (heap-fsm-record-page-unlocked fsm block space)))
+    (heap-fsm-record-page-unlocked fsm block space)
+    (when bulk-p (setf (heap-fsm-bulk-target fsm) block))))
 
-(defun heap-fsm-take-page (fsm space-needed)
-  "Remove a candidate and return its block and estimated capacity."
+(defun heap-fsm-take-page (fsm space-needed &optional bulk-p)
+  "Remove a candidate and return its block and estimated capacity.
+As in RelationGetBufferForTuple, try the last bulk target first. When
+switching pages for a batch, look for room for four similar tuples to
+avoid dirtying a whole page for each tiny hole. Cap that preference
+at 1/32 page. Smaller writes can still use every recorded gap."
   (sb-thread:with-mutex (*heap-fsm-lock*)
-    (let* ((minimum-space (max 0 space-needed))
-           (minimum-category (floor minimum-space +heap-fsm-category-size+)))
-      (loop for category from minimum-category below +heap-fsm-category-count+
-            when (plusp (aref (heap-fsm-nonempty-categories fsm) category))
-              do (loop for space from (if (= category minimum-category)
-                                          minimum-space
-                                          (* category +heap-fsm-category-size+))
-                         to (min +blcksz+
-                                 (1- (* (1+ category) +heap-fsm-category-size+)))
-                       for page = (gethash space (heap-fsm-buckets fsm))
-                       when page
-                         do (heap-fsm-unlink-page fsm page)
-                            (heap-fsm-drop-page fsm page)
-                            (return-from heap-fsm-take-page (values (heap-fsm-page-block page) space)))))))
+    (flet ((take (page)
+             (heap-fsm-unlink-page fsm page)
+             (heap-fsm-drop-page fsm page)
+             (return-from heap-fsm-take-page
+               (values (heap-fsm-page-block page) (heap-fsm-page-capacity page)))))
+      (when bulk-p
+        (let ((target (gethash (heap-fsm-bulk-target fsm) (heap-fsm-pages fsm))))
+          (when (and target (>= (heap-fsm-page-capacity target) space-needed))
+            (take target))))
+      (let* ((minimum-space (max 0 space-needed (if bulk-p (min (* 4 space-needed) (/ +blcksz+ 32)) 0)))
+             (minimum-category (floor minimum-space +heap-fsm-category-size+)))
+        (loop for category from minimum-category below +heap-fsm-category-count+
+              when (plusp (aref (heap-fsm-nonempty-categories fsm) category))
+                do (loop for space from (max minimum-space (* category +heap-fsm-category-size+))
+                           below (* (1+ category) +heap-fsm-category-size+)
+                         for page = (gethash space (heap-fsm-buckets fsm))
+                         when page do (take page)))))))
 
 (defun heap-fsm-for-relation (relfilenode)
   (or (sb-thread:with-mutex (*heap-fsm-lock*)
@@ -1153,7 +1161,7 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
   (let ((page (wal-take-recycled-dirty-page)))
     (if page (page-init page) (page-init))))
 
-(defun call-with-heap-insert-target (node fsm required function)
+(defun call-with-heap-insert-target (node fsm required function &optional bulk-p)
   "Call FUNCTION with an owned page, its block and whether slots can be reused.
 An FSM entry is a hint. Read and test the actual page after taking its lock.
 A busy earlier candidate falls back to extension to preserve lock order.
@@ -1163,7 +1171,7 @@ Return the chosen block and the callback's non-NIL result."
   (when (> required (- +blcksz+ +size-of-page-header+))
     (ereport "54000" "row is too large for a heap page"))
   (loop
-    (multiple-value-bind (block capacity) (heap-fsm-take-page fsm required)
+    (multiple-value-bind (block capacity) (heap-fsm-take-page fsm required bulk-p)
       (unless block (return))
       (let ((result (call-with-heap-page-lock
                      node block
@@ -1293,6 +1301,7 @@ buffers after this function returns. COMPACTION-SCRATCH-CELL lets the statement
 reuse a private workspace across batches, allocated only when compaction runs."
   (when tuples
     (let ((fsm (heap-fsm-for-relation relfilenode))
+          (bulk-p (consp (cdddr tuples)))
           (record-offsets-p (heap-savepoint-recording-p))
           (tids nil))
       (flet ((fill-page (page block allow-reuse)
@@ -1325,10 +1334,10 @@ reuse a private workspace across batches, allocated only when compaction runs."
                                      (page-free-space page))))
                    (when (plusp inserted-count)
                      (publish-heap-insert-page relfilenode block page offsets xmin t inserted-count (not allow-reuse)))
-                   (heap-fsm-record-page fsm block capacity)
+                   (heap-fsm-record-page fsm block capacity (and bulk-p (plusp inserted-count)))
                    (plusp inserted-count)))))
         (loop while tuples
-              do (call-with-heap-insert-target relfilenode fsm (heap-insert-space (first tuples)) #'fill-page)))
+              do (call-with-heap-insert-target relfilenode fsm (heap-insert-space (first tuples)) #'fill-page bulk-p)))
       (if return-tids-p (nreverse tids) t))))
 
 (defun heap-savepoint-header-entry (relfilenode block offnum page offset)

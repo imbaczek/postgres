@@ -16,6 +16,23 @@
       (rove:ok (eql 5 (heap-fsm-take-page fsm 110)))
       (rove:ok (null (heap-fsm-take-page fsm 0)))))
 
+(rove:deftest heap-bulk-target-preserves-small-gaps-and-revalidates-space
+    (let ((fsm (make-heap-fsm)))
+      (heap-fsm-record-page fsm 1 44)
+      (heap-fsm-record-page fsm 2 72 t)
+      (heap-fsm-record-page fsm 3 400)
+      (rove:ok (equal '(2 72) (multiple-value-list (heap-fsm-take-page fsm 36 t))))
+      ;; The pointer is a block number. Losing the page or changing its
+      ;; capacity cannot make it eligible or remove an unrelated entry.
+      (heap-fsm-record-page fsm 2 35)
+      (rove:ok (eql 3 (heap-fsm-take-page fsm 36 t)))
+      (rove:ng (heap-fsm-take-page fsm 36 t))
+      (rove:ok (eql 1 (heap-fsm-take-page fsm 36)))
+      (rove:ok (eql 2 (heap-fsm-take-page fsm 35)))
+      (heap-fsm-record-page fsm 0 300)
+      (rove:ng (heap-fsm-take-page fsm 301 t))
+      (rove:ok (eql 0 (heap-fsm-take-page fsm 300 t)))))
+
 (cl-spec:defproperty private-index-order-agrees-with-comparison
     ((size (range integer 1 200)) (width (range integer 1 27))
                                   (seed (range integer 0 65535)) (prefix (range integer 0 18)))
