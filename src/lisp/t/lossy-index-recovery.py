@@ -124,6 +124,123 @@ def gin_crashes():
         print("PASS GIN reuse of pruned slots after crash", flush=True)
 
 
+BRIN = "CREATE INDEX events_brin ON events USING brin(v int4_minmax_ops) WITH (pages_per_range=2)"
+BRIN_PROBE = "SELECT id FROM events WHERE v<0"
+
+
+def seed_brin(db, *, primary=False):
+    key = "PRIMARY KEY" if primary else ""
+    db.query(f"CREATE TABLE events (id int {key}, v int) WITH (autovacuum_enabled=false)")
+    db.query("INSERT INTO events SELECT i,i FROM generate_series(1,4000) s(i)")
+    db.query("INSERT INTO events VALUES(4001,-9000)")
+    db.query("ANALYZE events")
+
+
+def check_brin(db, ids=(4001,), count=4001, name="events_brin", null_ids=()):
+    state = index_state(db, name)
+    assert state == [["3580", "10105", "t", "t", "t"]], state
+    definition = db.query(f"SELECT pg_get_indexdef('{name}'::regclass)")[0][0]
+    assert "USING brin" in definition and "pages_per_range='2'" in definition, definition
+    for where, keys in (("v<0", ids), ("v IS NULL", null_ids)):
+        query = f"SELECT id FROM events WHERE {where}"
+        access_path(db, query, name)
+        expected = sorted([[str(i)] for i in keys])
+        actual = sorted(db.query(query))
+        assert actual == expected, (query, expected, actual)
+        heap = query + " OR id=-99999"
+        access_path(db, heap)
+        assert sorted(db.query(heap)) == expected, heap
+    assert db.query(COUNT) == [[str(count)]], count
+
+
+def check_brin_slot(server, db, block, expected):
+    server.control(f'(load "{fixture["LISP"]}/t/lossy-index-measurement.lisp")')
+    node = int(db.query("SELECT relfilenode FROM pg_class WHERE relname='events_brin'")[0][0])
+    result = server.control(f"(inspect-brin-range {node} 10105 2 {block // 2})")
+    assert expected + "\n" in result, result
+
+
+def brin_crashes():
+    def absent(db):
+        assert not index_state(db, "events_brin")
+        assert db.query(BRIN_PROBE) == [["4001"]]
+        assert db.query(COUNT) == [["4001"]]
+
+    def widened(db):
+        check_brin(db, (4001, 4002), 4003, null_ids=(4003,))
+
+    insert = "INSERT INTO events VALUES(4002,-20000),(4003,NULL)"
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            seed_brin(db)
+            db.query("CHECKPOINT")
+            crash(server, db, "after-ordinary-index-build", BRIN, absent)
+        for point, check in (("after-page-images", absent),
+                             ("after-catalog-transaction-wal-flush", check_brin)):
+            with closing(Connection(server.port)) as db:
+                db.query("BEGIN")
+                db.query(BRIN)
+                crash(server, db, point, "COMMIT", check)
+        for point in ("brin-before-widening", "brin-after-widening"):
+            with closing(Connection(server.port)) as db:
+                crash(server, db, point, insert, check_brin)
+        for point, check in (("before-terminal-append", check_brin), ("after-wal-flush", widened)):
+            with closing(Connection(server.port)) as db:
+                db.query("BEGIN")
+                db.query(insert)
+                crash(server, db, point, "COMMIT", check)
+
+        with closing(Connection(server.port)) as db:
+            tail = int(db.query("SELECT pg_relation_size('events')/8192")[0][0]) - 1
+            remove = f"SELECT brin_desummarize_range('events_brin',{tail})"
+            summarize = f"SELECT brin_summarize_range('events_brin',{tail})"
+            assert db.query(summarize) == [["0"]]
+            db.query(remove)
+
+        def check_publication(db):
+            widened(db)
+            check_brin_slot(server, db, tail, "BOUNDS=-20000,4000,T,NIL" if point == "after-wal-flush"
+                            else "UNSUMMARIZED")
+
+        for point in ("brin-during-map-replacement", "brin-after-placeholder", "brin-before-publication",
+                      "brin-after-publication", "after-maintenance-page-images", "after-wal-flush"):
+            with closing(Connection(server.port)) as db:
+                crash(server, db, point, summarize, check_publication)
+        with closing(Connection(server.port)) as db:
+            assert db.query(summarize) == [["0"]]
+            db.query(remove)
+        brin_crash_with_writer(server, tail, summarize)
+
+
+def brin_crash_with_writer(server, tail, summarize):
+    """Make the placeholder and concurrent extrema durable via the writer."""
+    point = "brin-before-publication"
+    marker = server.data / f"pg_wal/test-paused-{point}"
+    marker.unlink(missing_ok=True)
+    with closing(Connection(server.port)) as worker, closing(Connection(server.port)) as db:
+        server.control(f'(setf *wal-test-pause-at* "{point}")')
+        worker.send(b"Q", summarize.encode() + b"\0")
+        fixture["wait_for_file"](marker, server.process)
+        try:
+            db.query("INSERT INTO events VALUES(4004,-30000)")
+            assert (int(db.query("SELECT pg_relation_size('events')/8192")[0][0]) - 1) // 2 == tail // 2
+        finally:
+            server.stop(immediate=True)
+    for attempt in range(2):
+        server.start()
+        with closing(Connection(server.port)) as db:
+            check_brin(db, (4001, 4002, 4004), 4004, null_ids=(4003,))
+            check_brin_slot(server, db, tail, "BOUNDS=-30000,-30000,NIL,T")
+            if attempt:
+                assert db.query(summarize) == [["1"]]
+                check_brin_slot(server, db, tail, "BOUNDS=-30000,4000,T,NIL")
+                check_brin(db, (4001, 4002, 4004), 4004, null_ids=(4003,))
+                assert db.query(summarize) == [["0"]]
+        if not attempt:
+            server.stop(immediate=True)
+    print("PASS BRIN committed writer in BUILDING range, two restarts and retry", flush=True)
+
+
 def replay_changes(source, standby, change):
     """Apply one complete transaction and crash the native replica in redo."""
     for server in (source, standby):
@@ -211,13 +328,71 @@ def gin_logical():
     print("PASS GIN logical clone, streamed DROP/CREATE, insert and restart", flush=True)
 
 
+def brin_physical():
+    with owned_server() as source, closing(Connection(source.port)) as writer:
+        seed_brin(writer)
+        writer.query(BRIN)
+        with recovery["backup"](source, "brin_base") as standby:
+            with closing(Connection(standby.port)) as reader:
+                check_brin(reader)
+                for sql in ("SELECT brin_summarize_new_values('events_brin')",
+                            "SELECT brin_desummarize_range('events_brin',0)"):
+                    assert reader.observe(sql) == ("error", "55000")
+
+            def change():
+                writer.query("BEGIN")
+                writer.query("UPDATE events SET v=-40000 WHERE id=1234")
+                writer.query("INSERT INTO events VALUES(4002,NULL),(4003,-50000)")
+                writer.query("COMMIT")
+                writer.query("SELECT brin_desummarize_range('events_brin',0)")
+                assert writer.query("SELECT brin_summarize_range('events_brin',0)") == [["1"]]
+
+            replay_changes(source, standby, change)
+            with closing(Connection(standby.port)) as reader:
+                assert reader.query("SELECT pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()") == [["t"]]
+                check_brin(reader, (1234, 4001, 4003), 4003, null_ids=(4002,))
+                reader.query("CHECKPOINT")
+            standby.stop(immediate=True)
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                check_brin(reader, (1234, 4001, 4003), 4003, null_ids=(4002,))
+    print("PASS BRIN physical backup, read-only recovery, interrupted redo and restartpoint", flush=True)
+
+
+def brin_logical():
+    with owned_server() as source, owned_server() as target, closing(Connection(source.port)) as writer:
+        seed_brin(writer, primary=True)
+        writer.query(BRIN)
+
+        def verify(reader, until):
+            reader.query("ANALYZE events")
+            check_brin(reader)
+            writer.query("DROP INDEX events_brin")
+            writer.query("CREATE INDEX streamed_brin ON events USING brin(v) WITH (pages_per_range=2)")
+            writer.query("BEGIN")
+            writer.query("UPDATE events SET v=-40000 WHERE id=700")
+            writer.query("INSERT INTO events VALUES(5000,-12000),(5001,NULL)")
+            writer.query("COMMIT")
+            until(COUNT, [["4003"]])
+            assert not index_state(reader, "events_brin")
+            check_brin(reader, (700, 4001, 5000), 4003, "streamed_brin", (5001,))
+
+        logical_copy(source, target, verify)
+        target.stop(immediate=True)
+        target.start()
+        with closing(Connection(target.port)) as reader:
+            check_brin(reader, (700, 4001, 5000), 4003, "streamed_brin", (5001,))
+    print("PASS BRIN logical copy, streamed DROP/CREATE, UPDATE and INSERT, restart", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*")
     args = parser.parse_args()
     if not __debug__:
         parser.error("enable assertions")
-    cases = {"gin-crashes": gin_crashes, "gin-physical": gin_physical, "gin-logical": gin_logical}
+    cases = {"gin-crashes": gin_crashes, "gin-physical": gin_physical, "gin-logical": gin_logical,
+             "brin-crashes": brin_crashes, "brin-physical": brin_physical, "brin-logical": brin_logical}
     for selected in args.cases or cases:
         if selected not in cases:
             parser.error(f"choose from {', '.join(cases)}")

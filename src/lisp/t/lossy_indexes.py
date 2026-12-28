@@ -188,6 +188,24 @@ def brin_maintenance(db):
     assert db("SELECT brin_summarize_new_values('br_new')") == [["1"]]
     db("COMMIT")
     assert db("SELECT brin_summarize_new_values('br_new')") == [["0"]]
+    # Ordinary VACUUM fills every complete range, including ones whose
+    # heap pages are already clean. Manual summarization includes the tail.
+    for block in (0, 2, 4):
+        db(f"SELECT brin_desummarize_range('br_ctl_idx',{block})")
+    db("VACUUM br_ctl")
+    assert db("SELECT brin_summarize_range('br_ctl_idx',2)") == [["0"]]
+    db.restart()
+    assert db(summarize) == [["1"]]
+    db("SELECT brin_desummarize_range('br_ctl_idx',0)")
+    db("VACUUM br_ctl")
+    assert db(summarize) == [["0"]]
+    db("VACUUM FULL br_ctl")
+    assert db(summarize) == [["0"]]
+    db("TRUNCATE br_ctl")
+    db("INSERT INTO br_ctl VALUES (23)")
+    assert db(summarize) == [["0"]]
+    db.restart()
+    assert db("SELECT v FROM br_ctl WHERE v=23") == [["23"]]
     db("DROP TABLE br_ctl")
     print("PASS BRIN boundaries, manual summary controls, staged storage, rollback and restart", flush=True)
 
@@ -307,6 +325,17 @@ def brin_checks(db):
             db(sql.format(table))
     for value in (80000, -1000, 90000, 2468, 23998):
         compare_scan(db, "readings", f"v={value}", "br_v")
+    compare_scan(db, "readings", "v IS NULL", "br_v")
+    for table in ("readings", "plain_readings"):
+        db(f"VACUUM {table}")
+        db(f"INSERT INTO {table}(id,v) VALUES (13000,90001),(13001,NULL)")
+    compare_scan(db, "readings", "v=90001", "br_v")
+    for table in ("readings", "plain_readings"):
+        db(f"VACUUM FULL {table}")
+        db(f"ANALYZE {table}")
+    db.restart()
+    assert db("SELECT brin_summarize_new_values('br_v')") == [["0"]]
+    compare_scan(db, "readings", "v=90001", "br_v")
     compare_scan(db, "readings", "v IS NULL", "br_v")
     db("DROP TABLE readings,plain_readings")
     print("PASS BRIN six types, NULLs, infinity, mixed types, rechecks, ordering, DML and rollback", flush=True)

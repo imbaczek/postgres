@@ -485,6 +485,7 @@ HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
          (predicate-columns (index-build-predicate-columns idx)))
     (loop for block from first-block below (or past-block (buf-nblocks heap))
           do (check-for-interrupts)
+             (when *vacuum-stop-requested-p* (check-vacuum-stop block))
              (with-buf-read-page (page heap block :main scratch handle)
                (when page
                  (do-live-page-items (page offnum off len)

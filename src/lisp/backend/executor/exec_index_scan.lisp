@@ -407,9 +407,6 @@ The registered snapshot protects every still-visible heap version."
                        item)))))
       (values #'pull #'retire))))
 
-(defun block-range-index-p (index)
-  (eq (index-am-candidates (index-access-method (pg-index-method index))) :block-range))
-
 (defun make-index-block-puller (path heap-blocks)
   "Expand candidate intervals only as the heap reader needs them.
 A suspended reader keeps its next block, never an index page address."

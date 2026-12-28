@@ -27,6 +27,9 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
   (or (find method +index-access-methods+ :key #'index-am-name)
       (ereport "XX001" "unknown index access method ~s" method)))
 
+(defun block-range-index-p (index)
+  (eq (index-am-candidates (index-access-method (pg-index-method index))) :block-range))
+
 (defparameter +lossy-index-classes+
   '((10091 "jsonb_ops" 4036 "jsonb_ops" :jsonb :gin :text)
     (10099 "int8_minmax_ops" 4054 "integer_minmax_ops" :int8 :brin :int8)

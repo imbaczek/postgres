@@ -162,6 +162,14 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
         (pg-class-vacuum-page-estimate estimate))
       t)))
 
+(defun vacuum-summarize-indexes (table indexes horizon)
+  "As in brinvacuumcleanup, summarize newly completed ranges even if
+the heap pass found no dead tuples. The maintenance grant still covers
+the table and every index. Leave a partial append tail unsummarized."
+  (when (plusp (loop for index in indexes
+                     sum (brin-summarize-range index table nil horizon :complete-only t)))
+    (vacuum-commit-maintenance)))
+
 (defun vacuum-catalog-relation
     (table index-provider verify-function
      &key forced-oldest-xmin forced-freeze-cutoff after-page-function after-batch-function
@@ -170,7 +178,10 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
   (call-with-table-maintenance-locks
    table index-provider verify-function
    (lambda (indexes)
-     (let* ((next-xid (next-full-xid))
+     (let* ((range-indexes (remove-if-not #'block-range-index-p indexes))
+            ;; Only TID references require an LP_DEAD cleanup pass.
+            (indexes (if range-indexes (remove-if #'block-range-index-p indexes) indexes))
+            (next-xid (next-full-xid))
             ;; C's PROC_IN_VACUUM flag keeps the vacuum statement's own
             ;; registered snapshot from holding back its removal horizon.
             (oldest-xmin (or forced-oldest-xmin
@@ -206,6 +217,7 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
                (if indexes
                    (call-with-wal-deferred-heap-pages node #'scan)
                    (scan))
+             (when range-indexes (vacuum-summarize-indexes table range-indexes oldest-xmin))
              (unless estimate-published-p
                (save-estimate pages frozen visible scanned live scanned-new)))))
        (when fsync-function
