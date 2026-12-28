@@ -9,13 +9,10 @@ including strings, pairs and vectors, as immutable while the value is in use."
   value)
 
 (defun sql-jsonb-key-less-p (left right)
-  "Order object keys by UTF-8 byte length, then unsigned byte order."
-  (let ((a (string->bytes left)) (b (string->bytes right)))
-    (if (/= (length a) (length b))
-        (< (length a) (length b))
-        (loop for x across a for y across b
-              when (/= x y) return (< x y)
-                finally (return nil)))))
+  "Order by UTF-8 length, then unsigned byte order. UTF-8 preserves
+Unicode scalar order, so equal-length keys need no temporary octets."
+  (let ((a (sql-text-octet-length left)) (b (sql-text-octet-length right)))
+    (if (= a b) (not (null (string< left right))) (< a b))))
 
 (defun sql-jsonb-input (text)
   "Parse JSON into normalized JSONB, retaining the last duplicate key.

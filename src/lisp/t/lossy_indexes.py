@@ -29,6 +29,10 @@ def compare_scan(pair, table, condition, index=None):
                ((pair.local, plain), (pair.local, query), (pair.reference, query))]
     assert results[0] == results[1] == results[2], (condition, [r[:6] for r in results], list(map(len, results)))
     assert len({row[0] for row in results[0]}) == len(results[0]), condition
+    # Native count reductions consume visible page spans directly.
+    for relation in (table, "plain_" + table):
+        count = pair.local.query("SELECT count(*) FROM " + relation + " WHERE " + condition)
+        assert count == [[str(len(results[0]))]], (condition, relation, count, len(results[0]))
     return results[0]
 
 
@@ -102,6 +106,8 @@ def corpus():
 
 
 def gin_catalog(db):
+    """JSONPath strategies 15 and 16 are outside the supported operator set."""
+    assert db.local.query("SELECT count(*) FROM pg_amop WHERE amopfamily=4036") == [["4"]]
     members = db("SELECT a.oid,a.amopstrategy,o.oid,o.oprname,o.oprleft,o.oprright,p.proname "
                  "FROM pg_amop a JOIN pg_operator o ON o.oid=a.amopopr "
                  "JOIN pg_proc p ON p.oid=o.oprcode::oid "
@@ -134,7 +140,11 @@ def gin_partitions(db):
     access_path(db.local, sql, "late_gin")
     assert db(sql) == [["5002"]]
     db.restart()
-    assert db("SELECT id FROM timeline WHERE body ? 'moved'") == [["5002"]]
+    assert db("SELECT count(*) FROM pg_inherits WHERE inhparent='timeline_gin'::regclass "
+              "AND inhrelid='late_gin'::regclass") == [["1"]]
+    parent = "SELECT id FROM timeline WHERE body ? 'moved'"
+    access_path(db.local, parent, "late_gin")
+    assert db(parent) == [["5002"]]
     db("DROP TABLE timeline")
 
 

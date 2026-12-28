@@ -515,6 +515,8 @@ such as regex programs and Top-N cutoffs require ASCII."
          (natts (length columns))
          (alignment (column-align (aref columns slot)))
          (text-p (member (pg-column-type (aref columns slot)) '(:text :varchar))))
+    (when (and (not prefix) (eq (pg-column-type (aref columns slot)) :jsonb))
+      (return-from make-inline-varlena-page-predicate (make-inline-value-reader columns slot compare)))
     (when prefix
       (let ((aligned (align-up prefix alignment)))
         (declare (type fixnum prefix aligned natts))
@@ -1271,7 +1273,7 @@ COLUMN default needs ordinary deformation to supply the catalog value."
        (= (column-align (aref columns 0)) 4)))
 
 (defun inline-filter-type-p (type)
-  (member type '(:text :varchar :int2-array :int4-array :int8-array :uuid-array)))
+  (member type '(:text :varchar :jsonb :int2-array :int4-array :int8-array :uuid-array)))
 
 (defun make-scan-span-page-predicate (columns filter-slot span-compare values-mode fixed-layout)
   (when (and span-compare (< filter-slot (length columns)))
@@ -5326,11 +5328,23 @@ whether those bindings cover the whole conjunction."
       (values (lambda (row) (loop for test in tests always (funcall test row)))
               (nreverse bindings) complete))))
 
+(defun make-jsonb-column-filter (qual value heap-p)
+  "Match inline spans when possible. Keep the tree predicate for
+unsupported patterns, older rows, NULLs and compressed or external data."
+  (let ((slot (1- (second (third qual))))
+        (operator (second qual)))
+    (flet ((accept (left)
+             (and (not (eq left +null+)) (sql-jsonb-predicate operator left value))))
+      (values (lambda (row) (accept (aref row slot))) slot #'accept
+              (when heap-p (make-jsonb-span-test operator value))))))
+
 (defun bind-scan-column-filter (qual heap-p)
-  "Share the scalar and array operator dispatch for row scans and reductions."
-  (if (and (eq (first qual) :binop) (member (second qual) '("@>" "<@" "&&") :test #'equal))
-      (make-array-column-filter qual heap-p)
-      (make-scalar-column-comparison-filter qual heap-p)))
+  "Share the operator dispatch for row scans and reductions."
+  (let ((jsonb (jsonb-column-literal qual)))
+    (cond (jsonb (make-jsonb-column-filter qual jsonb heap-p))
+          ((and (eq (first qual) :binop) (member (second qual) '("@>" "<@" "&&") :test #'equal))
+           (make-array-column-filter qual heap-p))
+          (t (make-scalar-column-comparison-filter qual heap-p)))))
 
 (defun bind-implied-hash-equality (qual)
   "A NULL first key stops HASH-JOIN-ROW-HASH before the second operand.
@@ -5552,8 +5566,8 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             ((signed-scan-datum-type-p type)
              (make-integer-column-page-predicate columns slot accept))))))
 
-(defun make-inline-aggregate-reader (columns slot)
-  "Read one owned value without constructing preceding datums. Fixed
+(defun make-inline-value-reader (columns slot &optional span-test)
+  "Read or test a value without constructing preceding datums. Fixed
 layouts cannot locate fields beyond multiple variable-length attributes.
 Return unhandled for compressed or external data, or noncanonical rows."
   (let* ((natts (length columns))
@@ -5568,10 +5582,10 @@ Return unhandled for compressed or external data, or noncanonical rows."
                       for col = (aref columns i)
                       for size = (column-fixed-size col)
                       unless (or size (heap-varlena-type-p (pg-column-type col)))
-                        do (return-from make-inline-aggregate-reader nil)
+                        do (return-from make-inline-value-reader nil)
                       collect (cons size (column-align col)))))
     (declare (type fixnum natts prefix alignment))
-    (when (or reader (member type '(:numeric :varchar :text)))
+    (when (or reader span-test (member type '(:numeric :varchar :text)))
       (lambda (page start limit infomask)
         (declare (type (simple-array (unsigned-byte 8) (*)) page)
                  (type fixnum start limit infomask)
@@ -5595,7 +5609,9 @@ Return unhandled for compressed or external data, or noncanonical rows."
               (values (if reader
                           (read-inline-heap-fixed page (+ start (align-up cursor alignment)) limit reader width)
                           (multiple-value-bind (begin end) (payload alignment)
-                            (decode-plain-heap-value page begin end type slot nil nil nil nil nil)))
+                            (if span-test
+                                (funcall span-test page begin end)
+                                (decode-plain-heap-value page begin end type slot nil nil nil nil nil))))
                       t))))))))
 
 (defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
@@ -5609,7 +5625,7 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
            (varlena-slot (when (and predicate (inline-filter-type-p (pg-column-type (aref columns filter-slot))))
                            filter-slot))
            (read-key (when slot (make-inline-integer-reader columns varlena-slot slot)))
-           (project (when (and slot (not test) (not read-key)) (make-inline-aggregate-reader columns slot)))
+           (project (when (and slot (not test) (not read-key)) (make-inline-value-reader columns slot)))
            (toast-slot (or varlena-slot (when (and project (heap-varlena-type-p (pg-column-type (aref columns slot)))) slot)))
            (materialize (when toast-slot
                           (make-select-slot-materializer table snapshot toast-slot nil)))
@@ -6079,14 +6095,16 @@ tuples use the ordinary decoder through the same last required column."
      slots)))
 
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
-  "Consume an admitted sequential scan directly. With no descriptors the
-caller accepts a single COUNT(*) marker, including through identity views."
+  "Consume an admitted scan directly. An index still visits individual
+visible tuples. With no descriptors the caller accepts COUNT(*) markers."
   (let* ((filtered (eq (first child) :filter))
          (scan (if filtered (third child) child))
+         (index-count (and (eq (first scan) :index-scan) filtered (not descriptors)
+                           (jsonb-column-literal (second child))))
          ;; Instrumented filters need the row count before rejection.
          (metadata (and *query-plan-instrumentation-p* (not filtered)
                         *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
-    (when (and (or filtered descriptors) (eq (first scan) :seq-scan)
+    (when (and (or filtered descriptors) (or index-count (eq (first scan) :seq-scan))
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))
       (let* ((column (if filtered (shared-aggregate-column descriptors)
@@ -6096,7 +6114,7 @@ caller accepts a single COUNT(*) marker, including through identity views."
              (table (getf relation :table))
              (columns (and table (pg-class-columns table)))
              (snapshot *current-snapshot*))
-        (when (and table
+        (when (and table (not (getf relation :partition-slots))
                    (not (getf relation :row-source)) (not (getf relation :virtual-p))
                    (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
           ;; Even a shared column benefits from typed transitions when
@@ -6120,6 +6138,14 @@ caller accepts a single COUNT(*) marker, including through identity views."
                          (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
                         (layout (make-fixed-aggregate-reader columns layout arguments)))
                 (when reader
+                  (when index-count
+                    (return-from make-scalar-heap-reduction
+                      (make-physical-index-iterator
+                       scan relations relation
+                       :project-visible
+                       (lambda (page start limit infomask)
+                         (when (read-visible-scalar-value reader fallback page start limit infomask)
+                           1)))))
                   (make-sql-iterator
                    (lambda ()
                      (when reader

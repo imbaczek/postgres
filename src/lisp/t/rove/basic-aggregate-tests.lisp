@@ -2223,7 +2223,7 @@
 
 (cl-spec:defproperty projected-aggregate-matches-deformation
     ((n (range integer 0 260)))
-  (:about make-inline-aggregate-reader)
+  (:about make-inline-value-reader)
   (:trials (:normal 64))
   (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                        '(:int2 :varchar :int4 :numeric :text :float4 :float8 :uuid)))
@@ -2234,7 +2234,7 @@
          (tuple (form-heap-tuple values columns 1 0 0 0 1))
          (decoded (deform-heap-tuple tuple columns)))
     (loop for slot from 1 below (length columns)
-          for reader = (make-inline-aggregate-reader columns slot)
+          for reader = (make-inline-value-reader columns slot)
           always (multiple-value-bind (value handled)
                      (funcall reader tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))
                    (and handled (equalp value (aref decoded slot)))))))
@@ -2261,7 +2261,7 @@
 (rove:deftest projected-column-respects-tuple-end
     ;; The page still contains the last byte when LIMIT excludes it.
     (let* ((columns (vector (make-pg-column :type :text) (make-pg-column :type :varchar)))
-           (reader (make-inline-aggregate-reader columns 1))
+           (reader (make-inline-value-reader columns 1))
            (page (make-page))
            (start 128))
       (dolist (n '(12 180))

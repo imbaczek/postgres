@@ -71,71 +71,241 @@ Reserve each JEntry array before emitting children, as in jsonb_util.c."
         (emit-container value (not (or (jsonb-object-value-p value) (jsonb-array-value-p value)))))
       (if (= used (length buffer)) buffer (subseq buffer 0 used)))))
 
-(defun sql-jsonb-from-octets (bytes)
-  "Decode a little-endian PostgreSQL JsonbContainer payload."
+(defun invalid-jsonb-container ()
+  (ereport "XX001" "invalid JSONB container"))
+
+(declaim (inline jsonb-container-layout jsonb-ordered-keys-p))
+
+(defun jsonb-container-layout (bytes start limit depth)
+  "Check the header and directory extent before inspecting any children.
+Only the root can be a raw scalar, stored as a one-element array."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start limit depth)
+           (inline page-u32))
+  (unless (and (<= depth 512) (<= (+ start 4) limit)) (invalid-jsonb-container))
+  (let* ((header (page-u32 bytes start))
+         (flags (ash header -28))
+         (count (logand header #x0fffffff))
+         (entries (if (= flags 2) (* 2 count) count))
+         (data (+ start 4 (* entries 4))))
+    (unless (and (or (= flags 2) (= flags 4) (and (= flags 5) (zerop depth) (= count 1)))
+                 (or (< depth 512) (zerop entries))
+                 (<= data limit))
+      (invalid-jsonb-container))
+    (values flags count entries data)))
+
+(defun jsonb-ordered-keys-p (bytes previous start end)
+  "Compare adjacent keys in their stored UTF-8 order without re-encoding."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum previous start end))
+  (let ((a (- start previous)) (b (- end start)))
+    (if (/= a b)
+        (< a b)
+        (loop for i fixnum from previous below start
+              for j fixnum from start
+              for x = (aref bytes i) for y = (aref bytes j)
+              unless (= x y) return (< x y)))))
+
+(defmacro do-jsonb-entries ((index tag first end bytes start limit flags count entries data) &body body)
+  "Walk one checked directory as in JsonbIteratorNext. Validate each
+JEntry and key ordering before exposing the span. The consumer must
+check string encoding, numeric payloads and nested containers. Alignment
+is relative to the container, even inside a short unaligned varlena."
+  (assert (every #'symbolp (list index tag first end bytes start limit flags count entries data)))
+  (let ((previous (gensym)) (cursor (gensym)) (entry (gensym)) (field (gensym)))
+    `(let ((,cursor ,data) (,previous ,data))
+       (declare (type fixnum ,cursor ,previous) (inline page-u32))
+       (dotimes (,index ,entries)
+         (let* ((,entry (page-u32 ,bytes (the fixnum (+ ,start 4 (* ,index 4)))))
+                (,field (logand ,entry #x0fffffff))
+                (,tag (ldb (byte 3 28) ,entry))
+                (,first (if (or (= ,tag 1) (= ,tag 5))
+                            (+ ,cursor (mod (- ,data ,cursor) 4))
+                            ,cursor))
+                (,end (+ (if (logbitp 31 ,entry) ,data ,cursor) ,field)))
+           (unless (and (<= ,first ,end ,limit)
+                        (case ,tag
+                          (0 t)
+                          (1 (and (<= (+ ,first 6) ,end)
+                                  (= (page-u32 ,bytes (the fixnum ,first)) (ash (- ,end ,first) 2))))
+                          ((2 3 4) (= ,first ,end))
+                          (5 (/= ,flags 5))))
+             (invalid-jsonb-container))
+           (when (and (= ,flags 2) (< ,index ,count))
+             (unless (and (zerop ,tag)
+                          (or (zerop ,index) (jsonb-ordered-keys-p ,bytes ,previous ,first ,end)))
+               (invalid-jsonb-container))
+             (setf ,previous ,first))
+           ,@body
+           (setf ,cursor ,end)))
+       (unless (= ,cursor ,limit) (invalid-jsonb-container)))))
+
+(defun sql-jsonb-from-octets (bytes &optional (start 0) (end (length bytes)))
+  "Decode one checked JsonbContainer span. No part of BYTES is retained."
   (check-type bytes (vector (unsigned-byte 8)))
-  (labels ((bad () (ereport "XX001" "invalid JSONB container"))
-           (decode-value (type start end depth)
-             (when (> depth 512) (bad))
-             (case type
-               (#x00000000
-                (when (position 0 bytes :start start :end end) (bad))
-                (handler-case (bytes->string bytes :start start :end end)
-                  (error () (bad))))
-               (#x10000000
-                (let ((aligned (align-up start 4)))
-                  (unless (<= (+ aligned 6) end) (bad))
-                  (sql-numeric-from-packed-octets (subseq bytes aligned end))))
-               (#x20000000 (unless (= start end) (bad)) :json-false)
-               (#x30000000 (unless (= start end) (bad)) :json-true)
-               (#x40000000 (unless (= start end) (bad)) :json-null)
-               (#x50000000 (decode-container (align-up start 4) end depth nil))
-               (otherwise (bad))))
-           (decode-container (start end depth root-p)
-             (when (or (> depth 512) (> (+ start 4) end)) (bad))
-             (let* ((header (page-u32 bytes start))
-                    (flags (logand header #xf0000000))
-                    (count (logand header #x0fffffff))
-                    (object-p (= flags #x20000000))
-                    (array-p (= flags #x40000000))
-                    (scalar-p (= flags #x50000000))
-                    (n (if object-p (* 2 count) count))
-                    (data-start (+ start 4 (* n 4))))
-               (unless (and (or object-p array-p (and root-p scalar-p (= count 1)))
-                            (<= data-start end))
-                 (bad))
-               (let ((children (make-array n))
-                     (previous 0)
-                     (data-size (- end data-start)))
-                 (dotimes (i n)
-                   (let* ((entry (page-u32 bytes (+ start 4 (* i 4))))
-                          (field (logand entry #x0fffffff))
-                          (next (if (logbitp 31 entry) field (+ previous field))))
-                     (unless (<= previous next data-size) (bad))
-                     (setf (aref children i)
-                           (decode-value (logand entry #x70000000)
-                                         (+ data-start previous) (+ data-start next)
-                                         (1+ depth))
-                           previous next)))
-                 (unless (= previous data-size) (bad))
-                 (cond
-                   (scalar-p
-                    (when (or (and (consp (aref children 0))
-                                   (eq (car (aref children 0)) :object))
-                              (and (vectorp (aref children 0))
-                                   (not (stringp (aref children 0)))))
-                      (bad))
-                    (aref children 0))
-                   (object-p
-                    (let ((pairs nil) (previous-key nil))
-                      (dotimes (i count)
-                        (let ((key (aref children i)))
-                          (unless (and (stringp key)
-                                       (or (null previous-key)
-                                           (sql-jsonb-key-less-p previous-key key)))
-                            (bad))
-                          (push (cons key (aref children (+ i count))) pairs)
-                          (setf previous-key key)))
-                      (cons :object (nreverse pairs))))
-                   (t children))))))
-    (make-sql-jsonb (decode-container 0 (length bytes) 0 t))))
+  (unless (<= 0 start end (length bytes)) (invalid-jsonb-container))
+  (let ((bytes (coerce bytes '(simple-array (unsigned-byte 8) (*)))))
+    (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
+    (labels ((decode (start limit depth)
+               (declare (type fixnum start limit depth))
+               (multiple-value-bind (flags count entries data)
+                   (jsonb-container-layout bytes start limit depth)
+                 (let ((children (make-array entries)))
+                   (do-jsonb-entries (i tag first end bytes start limit flags count entries data)
+                     (setf (svref children i)
+                           (case tag
+                             (0 (when (position 0 bytes :start first :end end) (invalid-jsonb-container))
+                              (handler-case (bytes->string bytes :start first :end end)
+                                (error () (invalid-jsonb-container))))
+                             (1 (sql-numeric-from-packed-payload bytes (+ first 4) end))
+                             (2 :json-false)
+                             (3 :json-true)
+                             (4 :json-null)
+                             (5 (decode first end (1+ depth))))))
+                   (case flags
+                     (2 (cons :object
+                              (loop for i below count collect (cons (svref children i) (svref children (+ count i))))))
+                     (5 (svref children 0))
+                     (t children))))))
+      (make-sql-jsonb (decode start end 0)))))
+
+(defstruct (jsonb-probe (:constructor make-jsonb-probe (kind &optional value child)))
+  "A literal top-level existence test or a single containment path.
+Strings are stored as octets. No field refers into a borrowed page."
+  (kind nil :read-only t)
+  (value nil :read-only t)
+  (child nil :read-only t))
+
+(defun jsonb-containment-probe (value)
+  "Recognize paths with at most one required member per level. Keep the
+ordinary JsonbDeepContains equivalent for branching patterns, where one
+array element can witness more than one requirement."
+  (cond ((jsonb-object-value-p value)
+         (let ((pairs (cdr value)))
+           (cond ((null pairs) (make-jsonb-probe :object))
+                 ((null (cdr pairs))
+                  (let ((child (jsonb-containment-probe (cdar pairs))))
+                    (when child (make-jsonb-probe :object (string->bytes (caar pairs)) child)))))))
+        ((jsonb-array-value-p value)
+         (case (length value)
+           (0 (make-jsonb-probe :array))
+           (1 (let ((child (jsonb-containment-probe (aref value 0))))
+                (when child (make-jsonb-probe :array nil child))))))
+        ((stringp value) (make-jsonb-probe :string (string->bytes value)))
+        (t (make-jsonb-probe :scalar value))))
+
+(defun jsonb-predicate-probe (operator value)
+  "Keep the match mask for ?| and ?& in one fixnum. NULL array elements
+place no requirement on the document, including for the empty mask."
+  (cond ((string= operator "@>")
+         (let* ((right (sql-jsonb-value value))
+                (probe (jsonb-containment-probe right)))
+           (if (or (jsonb-object-value-p right) (jsonb-array-value-p right))
+               probe
+               (make-jsonb-probe :root nil probe))))
+        ((string= operator "?") (make-jsonb-probe :any (vector (string->bytes value))))
+        ((member operator '("?|" "?&") :test #'equal)
+         (let ((keys (if (sql-array-p value) (sql-array-elements value) value)))
+           (when (< (length keys) (integer-length most-positive-fixnum))
+             (make-jsonb-probe (if (string= operator "?&") :all :any)
+                               (coerce (loop for key across keys unless (eq key +null+) collect (string->bytes key))
+                                       'simple-vector)))))))
+
+(declaim (inline jsonb-key-matches-p jsonb-match-key-mask))
+
+(defun jsonb-key-matches-p (key bytes first end)
+  (declare (type (simple-array (unsigned-byte 8) (*)) key bytes)
+           (type fixnum first end))
+  (and (= (- end first) (length key))
+       (loop for i fixnum from first below end for j fixnum from 0
+             always (= (aref bytes i) (aref key j)))))
+
+(defun jsonb-match-key-mask (mask keys bytes first end)
+  (declare (type simple-vector keys)
+           (type fixnum mask first end))
+  (dotimes (i (length keys) mask)
+    (when (jsonb-key-matches-p (svref keys i) bytes first end)
+      (setf mask (logior mask (ash 1 i))))))
+
+(defun jsonb-check-packed-string (bytes start end)
+  "Validate unprojected strings too, including JSONB's prohibition of NUL."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (optimize (speed 3)))
+  (loop for i fixnum from start below end
+        for byte = (aref bytes i)
+        do (when (zerop byte) (invalid-jsonb-container))
+           (when (>= byte 128)
+             (unless (and (%multibyte-utf8-span-valid-p bytes i end)
+                          (not (position 0 bytes :start i :end end)))
+               (invalid-jsonb-container))
+             (return))))
+
+(defun jsonb-packed-number (bytes first end)
+  "The common single base-10000 digit with short header and no scale
+is already an integer. Delegate all other layouts to the Numeric decoder."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum first end) (inline page-u16))
+  (if (and (= (- end first) 8) (= (page-u16 bytes (the fixnum (+ first 4))) #x8000))
+      (let ((digit (page-u16 bytes (the fixnum (+ first 6)))))
+        (unless (< digit 10000) (invalid-jsonb-container))
+        digit)
+      (sql-numeric-from-packed-payload bytes (+ first 4) end)))
+
+(defun jsonb-probe-container (bytes start limit depth probe)
+  "Check one container in storage order. Only top-level strings witness
+existence. Object values follow all keys, so remember the matching index
+until its value arrives. Continue validating after a match or a rejection.
+A NIL probe means that the entire subtree is validation-only."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start limit depth)
+           (optimize (speed 3)))
+  (multiple-value-bind (flags count entries data)
+      (jsonb-container-layout bytes start limit depth)
+    (let* ((kind (and probe (jsonb-probe-kind probe)))
+           (value (and probe (jsonb-probe-value probe)))
+           (child (and probe (jsonb-probe-child probe)))
+           (existence (member kind '(:any :all)))
+           (object (and (= flags 2) (eq kind :object)))
+           (array (or (and (= flags 4) (eq kind :array)) (and (/= flags 2) (eq kind :root))))
+           (target -1)
+           (matched (and (or object array) (null child)))
+           (mask 0))
+      (declare (type fixnum mask target))
+      (do-jsonb-entries (i tag first end bytes start limit flags count entries data)
+        (let* ((key (and (= flags 2) (< i count)))
+               (test (and (not matched) (or array (= i target)) child)))
+          (case tag
+            (0
+             (jsonb-check-packed-string bytes first end)
+             (cond ((and existence (or key (/= flags 2)))
+                    (setf mask (jsonb-match-key-mask mask value bytes first end)))
+                   ((and object key child (jsonb-key-matches-p value bytes first end))
+                    (setf target (+ count i)))
+                   ((and test (eq (jsonb-probe-kind test) :string)
+                         (jsonb-key-matches-p (jsonb-probe-value test) bytes first end))
+                    (setf matched t))))
+            (5
+             (when (jsonb-probe-container bytes first end (1+ depth) test)
+               (setf matched t)))
+            (otherwise
+             (let ((scalar (case tag
+                             (1 (jsonb-packed-number bytes first end))
+                             (2 :json-false)
+                             (3 :json-true)
+                             (4 :json-null))))
+               (when (and test (eq (jsonb-probe-kind test) :scalar)
+                          (jsonb-scalar-equal-p scalar (jsonb-probe-value test)))
+                 (setf matched t)))))))
+      (case kind
+        (:any (plusp mask))
+        (:all (= mask (1- (ash 1 (length value)))))
+        (t matched)))))
+
+(defun make-jsonb-span-test (operator value)
+  "Recheck the original predicate on an uncompressed inline datum.
+Never trust index tokens for key identity, nesting or numeric equality."
+  (let ((probe (jsonb-predicate-probe operator value)))
+    (when probe
+      (lambda (bytes first end)
+        (jsonb-probe-container bytes first end 0 probe)))))

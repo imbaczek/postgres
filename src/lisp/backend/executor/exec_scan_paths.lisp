@@ -1076,25 +1076,27 @@ exact conjunct match remains a runtime filter."
                  (* rows (or adjustment 1.0d100)))
               rows startup))))
 
-(defun gin-constant-query (qual attnum)
-  "Restrict extraction to analyzed literals. Never run an arbitrary
-SQL expression at plan time or capture a parameter from an earlier Bind."
+(defun jsonb-column-literal (qual)
+  "Share the same literal proof for GIN and heap rechecks. Never run
+SQL at plan time or capture a parameter from an earlier Bind."
   (when (and (eq (first qual) :binop)
              (member (second qual) '("@>" "?" "?|" "?&") :test #'equal)
              (eq (first (third qual)) :col)
-             (eql (second (third qual)) attnum)
              (eq (expr-type (third qual)) :jsonb))
-    (let* ((right (fourth qual))
-           (value (case (first right)
-                    (:const (second right))
-                    (:array
-                     (when (and (eq (expr-type right) :text-array)
-                                (every (lambda (item) (eq (first item) :const)) (second right)))
-                       (map 'vector #'second (second right))))))
-           (query (when value (jsonb-gin-query (second qual) value))))
-      ;; Opening a posting cursor retains up to one page per token.
-      (when (and query (<= (* +blcksz+ (length (gin-query-tokens query))) (effective-query-work-memory-bytes)))
-        query))))
+    (let ((right (fourth qual)))
+      (case (first right)
+        (:const (unless (eq (second right) +null+) (second right)))
+        (:array
+         (when (and (eq (expr-type right) :text-array)
+                    (every (lambda (item) (eq (first item) :const)) (second right)))
+           (map 'vector #'second (second right))))))))
+
+(defun gin-constant-query (qual attnum)
+  "Opening a posting cursor retains up to one page per token."
+  (let* ((value (jsonb-column-literal qual))
+         (query (and value (eql (second (third qual)) attnum) (jsonb-gin-query (second qual) value))))
+    (when (and query (<= (* +blcksz+ (length (gin-query-tokens query))) (effective-query-work-memory-bytes)))
+      query)))
 
 (defun gin-query-selectivity (table attnum query)
   "Estimate candidate rows, including nested hits. A conjunction needs
@@ -1109,7 +1111,7 @@ at most its shortest posting. A disjunction may visit every input row."
 (defun lossy-index-paths (table indexes conjuncts)
   "Candidate methods never claim ordering or remove a heap qualification."
   (loop for index in indexes
-        when (and (eq (pg-index-method index) :gin) (usable-plain-index-p index))
+        when (and (eq (pg-index-method index) :gin) (pg-index-relfilenode index) (usable-plain-index-p index))
           append (loop with attnum = (first (pg-index-columns index))
                        for qual in conjuncts
                        for query = (gin-constant-query qual attnum)

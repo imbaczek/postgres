@@ -2,13 +2,35 @@
 
 (in-package #:pg)
 
-(defun partition-scan-member (source child)
+(defun partition-lossy-qual (child qual)
+  "Translate just the index operand into leaf attribute numbers. The
+filter above Append still evaluates the original parent expression."
+  (when (jsonb-column-literal qual)
+    (let* ((column (third qual))
+           (attnum (partition-child-attnum (pg-class-partition-bound child) (second column))))
+      (list* :binop (second qual) (list* :col attnum (cddr column)) (cdddr qual)))))
+
+(defun partition-member-path (child conjuncts)
+  "Choose lossy paths per leaf as in set_append_rel_pathlist. A parent
+index has no storage. Register and revalidate the selected leaf index
+exactly like an ordinary heap scan. Never infer order across Append."
+  (or (when (and conjuncts (pg-class-indexes child))
+        (let ((terms (loop for qual in conjuncts
+                           for local = (partition-lossy-qual child qual)
+                           when local collect local)))
+          (when terms
+            (with-write-lock
+              (let ((indexes (table-indexes child nil (complement #'btree-index-p))))
+                (when indexes (choose-filtered-scan-path child indexes terms nil)))))))
+      (make-select-scan-path :kind :seq-scan)))
+
+(defun partition-scan-member (source child conjuncts)
   "Keep the logical source identity and offsets of the parent. Each leaf
 gets its own reader registration, physical row descriptor and TOAST files."
   (let ((spec (make-select-relation-spec (pg-class-name child) (getf source :alias)
                                          child (getf source :offset))))
     (setf (getf spec :identity) (ensure-select-source-identity source)
-          (getf spec :path) (make-select-scan-path :kind :seq-scan)
+          (getf spec :path) (partition-member-path child conjuncts)
           (getf spec :partition-slots) (partition-leaf-slots child)
           (getf spec :environment-width) (getf source :environment-width)
           (getf spec :join-order-base) (getf source :join-order-base))
@@ -44,7 +66,9 @@ after the join when no scanned row could have satisfied it."
   (let* ((relations (getf prepared :relations))
          (next (length relations))
          (leaves nil)
-         (filter (unless (getf prepared :joins) (getf prepared :where))))
+         (filter (unless (getf prepared :joins) (getf prepared :where)))
+         (conjuncts (when (and (not *cte-pull-planning-p*) (null (rest relations)))
+                      (where-conjuncts filter))))
     (loop for owner on relations
           for source = (car owner)
           for parent = (getf source :table)
@@ -52,8 +76,9 @@ after the join when no scanned row could have satisfied it."
             do (let* ((only (getf source :only))
                       (children (unless only (partition-scan-members parent (getf source :offset) filter)))
                       (arms (loop for child in children
-                                  do (push (partition-scan-member source child) leaves)
-                                  collect (list nil (list :seq-scan next (pg-class-oid child)))
+                                  for leaf = (partition-scan-member source child conjuncts)
+                                  do (push leaf leaves)
+                                  collect (list nil (select-scan-plan-form next leaf (getf leaf :path) t))
                                   do (incf next))))
                  (setf (getf (car owner) :partition-append) (list :append arms nil parent only))))
     (append relations (nreverse leaves))))

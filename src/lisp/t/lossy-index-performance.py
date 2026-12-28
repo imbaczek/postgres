@@ -96,7 +96,9 @@ def gin_seed(rows):
                        WHEN i%10000=2 THEN '{{"common":"yes","path":{{"a":{{"b":{{"rate":42.00}}}}}}}}'::jsonb
                        WHEN i%10000=3 THEN '{{"common":"yes","items":["ticket","a","a"]}}'::jsonb
                        WHEN i%10000=4 THEN '{{"common":"yes","items":[999999,{array}]}}'::jsonb
-                       WHEN i%100=5 THEN '{{"common":"yes","items":{array}}}'::jsonb
+                        WHEN i%10000=6 THEN '{{"common":"yes","a":{{"path":{{"b":{{"rate":42}}}}}}}}'::jsonb
+                        WHEN i%10000=7 THEN '{{"common":"yes","items":[[999999]]}}'::jsonb
+                        WHEN i%100=5 THEN '{{"common":"yes","items":{array}}}'::jsonb
                        ELSE '{{"common":"yes","kind":"sale","flags":{{"paid":true}},"ids":[1,2,2]}}'::jsonb END
           FROM generate_series(0,{rows-1}) AS s(i)"""
 
@@ -110,6 +112,8 @@ def varied_seed(rows):
                  WHEN i%500=1 THEN jsonb_build_object('serial',i,'common',true,'labels','["é"]'::jsonb)
                  WHEN i%1000=2 THEN jsonb_build_object('serial',i,'common',true,'path','{{"x":[6.00]}}'::jsonb)
                  WHEN i%1000=3 THEN jsonb_build_object('serial',i,'common',true,'items','[2,0,9]'::jsonb)
+                 WHEN i%1000=6 THEN jsonb_build_object('serial',i,'common',true,'x','{{"path":[6]}}'::jsonb)
+                 WHEN i%1000=7 THEN jsonb_build_object('serial',i,'common',true,'items','[[9]]'::jsonb)
                  ELSE jsonb_build_object('serial',i,'common',true,'kind',4,'items','[2,4,0]'::jsonb) END
           FROM generate_series(0,{rows-1}) AS s(i)"""
 
@@ -151,6 +155,8 @@ def gin_performance(work, runs):
         result = work.query(name, predicate, expected, 1 if common else runs)
         if work.control:
             assert result["index"] == (None if common else "events_idx"), result
+            if name in ("rare", "deep", "array", "union"):
+                assert result["candidates"] > expected, result
         yield result
 
     # Churn different rows in each command, leaving deleted postings until VACUUM.
