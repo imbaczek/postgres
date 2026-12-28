@@ -24,6 +24,8 @@ the base. Reject addresses in record bodies or segment padding and fail
 startup if the archive ends before the target. An inclusive time therefore
 needs a later outcome to prove the stop. Use an explicit UTC offset for
 times. The native startup parser assumes UTC when the offset is omitted.
+An end-of-recovery transition record is excluded from exact LSN selection.
+Choose a record on one side of the fork instead.
 
 The default action pauses recovery for inspection. With hot standby off,
 pause becomes shutdown. The other actions are shutdown and promote.
@@ -103,3 +105,21 @@ and transaction outcomes at independently decoded positions. The clock
 cases use an isolated native source and a private copy of the C archive
 with controlled transaction times and recomputed WAL checksums. The
 original archive remains intact.
+
+## P20.5. Stop actions and promotion
+
+A reached target pauses by default. Shutdown saves clean recovery control before
+the first listener opens. With `hot_standby=off`, pause follows the same
+shutdown path. On a subsequent start, the operator can change only the action,
+for example to pause for inspection and then resume into a new primary. Resume
+promotes through the ordinary online promotion worker. The promote action
+forks during cold startup and then opens a writable listener. Both paths
+reserve any higher archived timeline ID before selecting the child.
+
+Run `python3 t/pitr-actions.py` on RAM storage. It checks shutdown and
+pause restarts, writes and restarts on a promoted child, and exact before-batch
+promotion. Its crash lane kills the server during restore, receipt and target
+control publication, shutdown control, and each promotion publication step.
+The compact VACUUM lane targets the first compact page record exclusively and
+verifies the restored rows and clipped receipt. The fatal PL/pgSQL regression
+checks that nested child abort identities survive termination.

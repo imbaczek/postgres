@@ -1478,8 +1478,11 @@ may specialize the syntax instead of using a loop-local projection."
                (sb-sys:with-local-interrupts
                  (handler-case (progn (funcall function) nil)
                    (error (condition)
-                     (when (or (fatal-error-p condition)
-                               (not (member checkpoint (backend-savepoints backend))))
+                     (when (fatal-error-p condition)
+                       (when (member checkpoint (backend-savepoints backend))
+                         (abort-savepoint-attempts backend checkpoint))
+                       (error condition))
+                     (unless (member checkpoint (backend-savepoints backend))
                        (error condition))
                      (rollback-backend-savepoint backend checkpoint)
                      condition))))

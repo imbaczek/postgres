@@ -85,6 +85,8 @@ the same archived history until its tip is installed in the receive store."
               (archive-recovery-publish (copy-archive-recovery-plan plan))))
         (when history (list history text))))))
 
+(declaim (ftype (function () *) physical-promotion-awaiting-child-initialization-p))
+
 (defun archive-recovery-restore (plan)
   "Use the standby receiver's archive proof and timeline transition paths.
 No worker or client may run while this cold owner selects and bounds WAL."
@@ -127,11 +129,31 @@ No worker or client may run while this cold owner selects and bounds WAL."
        :excluded-record match))
     (unless (integerp (physical-recovery-replay))
       (error "archive recovery cannot reach the requested replay frontier"))
+    ;; A child is promotable only once its first checkpoint has
+    ;; supplied the complete set of source facts, including XID allocation.
+    (when (with-live-operation (physical-promotion-awaiting-child-initialization-p))
+      (error "cannot stop during a native timeline transition"))
     (setf (archive-recovery-plan-start plan) (if match (wal-record-start match) *last-replay-lsn*)
           (archive-recovery-plan-end plan) (if match (wal-record-end match) *last-replay-lsn*)
           (archive-recovery-plan-receipt plan) (physical-store-flushed-lsn store))
     (remf *physical-recovery-state* :archive-match)
     (archive-recovery-publish plan)))
+
+(defun archive-recovery-reserve-timelines ()
+  "Reserve archived timeline IDs for promotion without extending replay.
+Probe again under follow-command exclusion. During a pause another branch
+may have appeared beyond the pinned target, even on a different ancestry."
+  (let ((plan (getf *physical-recovery-state* :archive-plan)))
+    (when plan
+      (unless (archive-recovery-plan-start plan)
+        (error "cannot promote before reaching the recovery target"))
+      (let* ((tip (archive-recovery-plan-timeline plan))
+             (command (startup-restore-command))
+             (occupied (when (plusp (length command))
+                         (physical-follow-latest-archive-history
+                          (make-physical-follow-runtime :archive-only-p t :generation *physical-follow-desired*)
+                          command tip))))
+        (physical-follow-observe-timeline (getf *physical-recovery-state* :system-id) (or occupied tip))))))
 
 (defun archive-recovery-startup ()
   "Reach the requested boundary or fail startup before any listener opens."
@@ -146,5 +168,4 @@ No worker or client may run while this cold owner selects and bounds WAL."
       (admin-log "recovery target reached at ~a, received through ~a, applied through ~a on timeline ~d"
                  (wal-format-lsn (archive-recovery-plan-start plan))
                  (wal-format-lsn (archive-recovery-plan-receipt plan))
-                 (wal-format-lsn *last-replay-lsn*) (physical-recovery-replay-timeline))
-      (setf *physical-replay-paused-p* t))))
+                 (wal-format-lsn *last-replay-lsn*) (physical-recovery-replay-timeline)))))

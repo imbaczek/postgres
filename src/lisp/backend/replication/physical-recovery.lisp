@@ -808,8 +808,6 @@ into unrestricted standby replay. The requested action can change."
         (error "targeted recovery requires recovery.signal without standby.signal"))
       (return-from archive-recovery-prepare-plan nil))
     (unless target (error "recovery.signal requires a recovery target"))
-    (unless (eq (recovery-target-action target) :pause)
-      (error "this archive recovery action is not supported"))
     (recovery-target-check-coverage target (getf state :base-source-checkpoint))
     (when (or managed (and (not saved) (= 2 (getf state :phase))))
       (error "targeted recovery requires a fresh native backup"))

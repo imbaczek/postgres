@@ -307,6 +307,9 @@ prefix after collecting proofs. Its effects must never supply drop evidence."
             (when (and required-lsn (not required-found))
               (error "durable WAL lost a previously applied terminal"))
             (when excluded-record
+              (when (= (wal-record-type excluded-record) +wal-record-vacuum-pages+)
+                (setf *wal-recovery-vacuum-anchor-reader*
+                      (funcall anchor-scope excluded-record timeline)))
               (let ((*physical-history-reset-forks* nil))
                 (physical-history-accept-record excluded-record identity (make-hash-table :test #'eql))))
             (values removed terminal *physical-history-reset-forks* clog-reset)))))))

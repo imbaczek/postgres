@@ -205,6 +205,7 @@ already completed promotion; errors before completion still fail closed."
            (physical-promotion-check-online)
            (when (physical-promotion-awaiting-child-initialization-p)
              (return-from physical-recovery-promote :awaiting-child-initialization)))
+         (archive-recovery-reserve-timelines)
          (let* ((publication (make-physical-promotion-publication))
                 (finished nil)
                 (runtime *physical-follow-runtime*)

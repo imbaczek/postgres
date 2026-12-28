@@ -115,6 +115,43 @@ def restore(binary, root, index, selector, inclusive, match, after, stage, archi
     shutil.rmtree(data)
 
 
+def action_cases(binary, root, mark):
+    for action, hot in (("shutdown", "on"), ("pause", "off"), ("pause", "on"), ("promote", "on")):
+        name = f"action-{action}-{hot}"
+        data = root / name
+        log = root / f"{name}.log"
+        shutil.copytree(root / "base", data)
+        (data / "recovery.signal").touch()
+        config(data, archive_mode="off", restore_command=f'cp -- "{root}/archive/%f" "%p"',
+               hot_standby=hot, recovery_target_name=mark["name"], recovery_target_action=action,
+               port=unused_port(), listen_addresses="127.0.0.1", unix_socket_directories="")
+        if action == "shutdown" or hot == "off":
+            with log.open("wb") as stream:
+                subprocess.run([binary / "postgres", "-D", data], timeout=60, check=True,
+                               stdout=stream, stderr=subprocess.STDOUT)
+            assert "shutdown at recovery target" in log.read_text()
+            assert (data / "recovery.signal").exists() and not (data / "postmaster.pid").exists()
+            # Resume the same selection with hot standby available.
+            config(data, recovery_target_action="pause", hot_standby="on")
+        with c_node(binary, data, log) as port:
+            with closing(Connection(port)) as db:
+                if action != "promote":
+                    wait_for("C PITR pause", lambda: db.query("SELECT pg_is_wal_replay_paused()") == [["t"]])
+                    assert lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0]) == mark["end"]
+                    verify_result(db, 1)
+                    db.query("SELECT pg_wal_replay_resume()")
+                wait_for("C PITR promotion", lambda: db.query("SELECT pg_is_in_recovery()") == [["f"]])
+                verify_result(db, 1)
+                db.query("INSERT INTO events VALUES (5,'promoted')")
+                assert not (data / "recovery.signal").exists()
+        with c_node(binary, data, log) as port:
+            with closing(Connection(port)) as db:
+                assert db.query("SELECT id,label FROM events ORDER BY id") == [
+                    ["1", "base"], ["2", "kept"], ["5", "promoted"]]
+        shutil.rmtree(data)
+        print(f"C action={action} hot_standby={hot} promotion and restart PASS", flush=True)
+
+
 def clock_archive(root, ordered):
     """Feed the C reader controlled transaction times in a private archive copy.
 
@@ -162,6 +199,7 @@ def main():
                       change, inclusive, 2 if inclusive else 1))
     for index, case in enumerate(cases):
         restore(args.bin, root, index, *case)
+    action_cases(args.bin, root, ordered[2])
     archive = clock_archive(root, ordered)
     clocks = list(clock_cases(ordered))
     for index, case in enumerate(clocks):

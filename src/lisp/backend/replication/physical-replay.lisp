@@ -585,15 +585,17 @@ Stop before the next record when a published terminal causes a resource pause."
         :start-lsn start-lsn) *physical-receive-store*)))
   (if *physical-resource-pause* :resource-paused *last-replay-lsn*))
 
+(declaim (ftype function physical-promotion-request-from-sql))
+
 (defun physical-replay-pause-command (name)
   "Apply replay pause commands under the pause lock.
-A resume request during a resource pause requests shutdown after releasing the lock."
+Resolve resource shutdown or target promotion after releasing the pause lock."
   (with-live-operation
     (check-recovery-available)
     (when (member name '("pg_wal_replay_pause" "pg_wal_replay_resume") :test #'string=)
       (check-physical-recovery-work))
     (unless (recovery-in-progress-p) (ereport "55000" "recovery is not in progress"))
-    (let ((shutdown nil))
+    (let ((shutdown nil) (promote nil))
       (prog1
           (sb-thread:with-mutex (*physical-replay-pause-lock*)
             (when (and *physical-promotion-stopping-p*
@@ -603,16 +605,21 @@ A resume request during a resource pause requests shutdown after releasing the l
             (cond
               ((string= name "pg_wal_replay_pause") (setf *physical-replay-paused-p* t) "")
               ((string= name "pg_wal_replay_resume")
-               (setf *physical-replay-paused-p* nil)
-               (when *physical-resource-pause*
-                 (setf (getf *physical-resource-pause* :resume-requested) t shutdown t))
+               (cond
+                 (*physical-resource-pause*
+                  (setf *physical-replay-paused-p* nil
+                        (getf *physical-resource-pause* :resume-requested) t shutdown t))
+                 ((getf *physical-recovery-state* :archive-plan)
+                  (setf promote t))
+                 (t (setf *physical-replay-paused-p* nil)))
                "")
               ((string= name "pg_is_wal_replay_paused")
                (not (null (or *physical-replay-paused-p* *physical-resource-pause*))))
               ((string= name "pg_get_wal_replay_pause_state")
                (if (or *physical-replay-paused-p* *physical-resource-pause*) "paused" "not paused"))
               (t (error "unknown replay control function: ~a" name))))
-        (when shutdown (request-fast-shutdown))))))
+        (when shutdown (request-fast-shutdown))
+        (when promote (physical-promotion-request-from-sql))))))
 
 (defun physical-recovery-replay-core ()
   "Replay complete durable batches while owning a closed admission gate.

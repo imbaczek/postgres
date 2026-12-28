@@ -217,6 +217,43 @@
                 (setf running (getf (pg::wal-running-xacts-record-info record) :running)))))
            (ok (equal (list writer) running)))))))
 
+(rove:deftest plpgsql-fatal-blocks-publish-child-aborts
+    (call-with-wal-allocation-fixture
+     (lambda ()
+       (let* ((pg::*backend* (pg::make-backend))
+              (children nil)
+              (parent (pg::assign-xid)))
+         (setf (pg::backend-xid pg::*backend*) parent)
+         (rove:ok
+          (handler-case
+              (pg::call-with-plpgsql-subtransaction
+               (lambda ()
+                 (let ((outer (first (pg::backend-savepoints pg::*backend*))))
+                   (setf (pg::backend-savepoint-parent-xid outer) parent
+                         (pg::backend-savepoint-outcome-xid outer) (pg::assign-xid))
+                   (push (pg::backend-savepoint-outcome-xid outer) children))
+                 (pg::call-with-plpgsql-subtransaction
+                  (lambda ()
+                    (let ((inner (first (pg::backend-savepoints pg::*backend*))))
+                      (setf (pg::backend-savepoint-parent-xid inner) (first children)
+                            (pg::backend-savepoint-outcome-xid inner) (pg::assign-xid))
+                      (push (pg::backend-savepoint-outcome-xid inner) children))
+                    (pg::ereport-fatal "57P01" "injected backend termination")))))
+            (pg::pg-error (condition) (pg::fatal-error-p condition))))
+         (rove:ok (null (pg::backend-savepoints pg::*backend*)))
+         (dolist (child children)
+           (rove:ok (= pg::+clog-aborted+ (pg::clog-get child))))
+         (let ((outcomes nil))
+           (pg::wal-scan (lambda (record)
+                           (when (= (pg::wal-record-type record) pg::+wal-record-abort+)
+                             (multiple-value-bind (kind xid timestamp name owner)
+                                 (pg::wal-record-outcome record)
+                               (declare (ignore timestamp name))
+                               (push (list kind xid owner) outcomes)))))
+           (rove:ok (equal (list (list :abort (second children) parent)
+                                 (list :abort (first children) (second children)))
+                           outcomes)))))))
+
 (deftest source-running-snapshot-holds-wal-and-xid-locks-through-insertion
     (call-with-wal-allocation-fixture
      (lambda ()

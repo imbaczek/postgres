@@ -1286,6 +1286,23 @@ before enabling background services or admitting connections."
         (archive-recovery-startup)
         (physical-follow-prepare-managed-startup))))
 
+(defun finish-archive-recovery-startup ()
+  "Honor the durable target before opening any listener.
+The cold postmaster has no clients or workers. Use normal standby shutdown
+to save a clean restartpoint, or normal promotion to own the child fork."
+  (let ((plan (getf *physical-recovery-state* :archive-plan)))
+    (when plan
+      (ecase (recovery-target-action (archive-recovery-plan-target plan))
+        (:pause (setf *physical-replay-paused-p* t))
+        (:shutdown
+         (physical-recovery-prepare-shutdown)
+         (admin-log "shutting down at recovery target")
+         (sb-ext:exit :code 0))
+        (:promote
+         (let ((result (physical-recovery-promote)))
+           (unless (integerp result)
+             (error "could not promote at recovery target: ~s" result))))))))
+
 (defun main ()
   ;; Preflight policy before ownership, then initialize it after owning PGDATA.
   ;; Install resource limits before recovery, and check or report them before listen.
@@ -1362,7 +1379,9 @@ before enabling background services or admitting connections."
             (assert (nth-value 0 (sync-replication-configuration-state)))
             (with-live-operation-quiescence
               (sync-replication-new-source-incarnation)))
-        (unless (recovery-in-progress-p) (start-primary-wal-writer))
+        (if (recovery-in-progress-p)
+            (finish-archive-recovery-startup)
+            (start-primary-wal-writer))
         (enable-reload)
         (enable-shutdown-handlers)
         (start-wal-archiver)

@@ -1861,24 +1861,31 @@ Capture the floor and its timeline together before running the restore shell."
      (wal-restore-archive-file command (timeline-history-filename timeline) fd 0 +timeline-history-max-bytes+
                                *pgdata* check cancel-check "000000000000000000000000.wal"))))
 
+(defun physical-follow-latest-archive-history (runtime command parent)
+  "Return the highest consecutive archived ID above PARENT and its bytes.
+As in C findNewestTimeLine, a namespace probe need not select this branch."
+  (loop with latest and image
+        for timeline from (1+ parent) to #xffffffff
+        for bytes = (physical-follow-fetch-archive-history runtime command timeline)
+        while bytes
+        do (setf latest timeline image bytes)
+        finally (return (values latest image))))
+
 (defun physical-follow-find-archive-history (runtime command local-history cursor)
   "Return the newest consecutive archive history if it extends durable receipt.
 Selection still requires WAL transition evidence and durable publication."
   (timeline-check-lineage local-history)
-  (let ((parent (timeline-history-entry-timeline (first local-history)))
-        (latest nil) (latest-bytes nil))
-    (loop for timeline from (1+ parent) to #xffffffff
-          for bytes = (physical-follow-fetch-archive-history runtime command timeline)
-          while bytes
-          do (setf latest timeline latest-bytes bytes))
-    (when latest
-      (let* ((text (bytes->string latest-bytes))
-             (history (timeline-check-lineage (timeline-parse-history latest text)))
-             (ancestor (find parent history :key #'timeline-history-entry-timeline)))
-        (when (and (physical-store-history-extends-p local-history history)
-                   ancestor (timeline-history-entry-end ancestor)
-                   (<= cursor (timeline-history-entry-end ancestor)))
-          (values history text))))))
+  (let ((parent (timeline-history-entry-timeline (first local-history))))
+    (multiple-value-bind (latest latest-bytes)
+        (physical-follow-latest-archive-history runtime command parent)
+      (when latest
+        (let* ((text (bytes->string latest-bytes))
+               (history (timeline-check-lineage (timeline-parse-history latest text)))
+               (ancestor (find parent history :key #'timeline-history-entry-timeline)))
+          (when (and (physical-store-history-extends-p local-history history)
+                     ancestor (timeline-history-entry-end ancestor)
+                     (<= cursor (timeline-history-entry-end ancestor)))
+            (values history text)))))))
 
 (defun physical-follow-fetch-archive-with-limit (runtime command system-id timeline segment limit)
   "Fetch a proved closed extent or a partial that ends exactly at the fork."

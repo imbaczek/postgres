@@ -402,6 +402,7 @@ finish; a durable child is not yet a production-ready postmaster."
         (with-atomic-output
             (stream (wal-control-path) (merge-pathnames "global/pg_wal_control.tmp" *pgdata*)
                     (merge-pathnames "global/" *pgdata*) :element-type '(unsigned-byte 8)
+                    :before-rename (lambda () (physical-promotion-test-point :before-child-control-rename))
                     :after-rename (lambda () (physical-promotion-test-point :after-child-control-rename))
                     :fsync-directory-function
                     (lambda (directory) (fsync-directory directory)
