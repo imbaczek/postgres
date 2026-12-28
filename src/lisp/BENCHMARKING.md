@@ -86,6 +86,54 @@ includes full-page WAL and scanning the heap for IDs. DELETE leaves
 index cleanup to VACUUM. Compare any smaller log representation against
 the existing replay, torn-write and heap slot reuse guarantees.
 
+## GIN and BRIN verification time
+
+On `0f1a88ede87` with unit phase reporting, the same GIN and BRIN
+tests ran on pinned SBCL with private RAM fixtures and an
+eight-image ceiling. Each strict compile and each combined unit suite
+started with a separate cold cache. Native jobs each copied that run's
+completed strict cache. The unit runner kept its own Quicklisp cache.
+
+| Wall seconds | Serial | Strict first | Concurrent load |
+| --- | ---: | ---: | ---: |
+| Strict compile | 32.2 | 31.8 | 32.5 |
+| Combined unit suite | 103.4 | 107.9 | 108.9 |
+| Crash tests | 60.7 | 64.0 | 64.1 |
+| Paired SQL | 22.2 | 23.6 | 23.8 |
+| Physical and logical replication | 22.8 | 24.4 | 24.3 |
+| Sum of batches | 241.2 | 251.7 | 253.6 |
+| Elapsed including coordination | 241.5 | 140.0 | 109.1 |
+| Peak observed Lisp processes | 3 | 6 | 6 |
+
+In both parallel runs, strict compilation finished before the native
+jobs started. One job ran crash tests. Another ran paired SQL, then
+replication. The strict-first run also waited for the compiler before
+starting the unit runner. The concurrent run started loading the unit
+suite alongside strict compilation. The compiler finished over 40 seconds
+before the first unit test ran in that trial.
+
+Reserve capacity for subscribers and transient control clients. Check
+the strict result before accepting any run. Run performance comparisons
+separately on an idle host.
+
+On the serial run, production compilation and loading took 30.9 s of
+unit time, loading tests 42.0 s and execution 29.5 s. The same 2,819
+Rove tests, 163 legacy cases (1,180 checks), 254 paired statements,
+25 recovery scenarios and four clone tests passed in all schedules.
+Loading the cold unit suite took longer than the entire crash batch.
+Reuse an already loaded development image for focused checks between
+full qualifications.
+
+For repeated recovery tests on an immutable revision, an independent
+trial used `t/build-performance-core.py --server-image` and set
+`PG_LISP_CORE` to the resulting `pg.core`. The 53 disposable starts
+in the crash batch fell from 56.8 to 3.7 s. Fixture creation and directory
+cleanup each took under 0.01 s, control clients took 1.9 s and server
+shutdown took 0.5 s. Paired SQL, crash and replication jobs passed
+serially in 24.0 s, or 57.9 s including the 33.8 s image build. This
+trial reused one private cache across the three jobs. Rebuild the image
+on source or runtime changes and keep strict compilation separate.
+
 ## Fixed P01–P11 qualification
 
 Run from the checkout root with a warm compilation cache, an installed C

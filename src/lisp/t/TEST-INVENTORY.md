@@ -358,6 +358,11 @@ failures. A suite error produces a nonzero shell exit status. The combined
 success line appears after both suites pass. Loading `pg-unit-tests` defines
 tests for direct Rove discovery and selection.
 
+The combined run prints `TEST-PHASE` wall and CPU seconds for production
+loading, test-system loading and execution. Each loading phase includes
+compilation on a cold cache. Execution includes the legacy harness load.
+Measure process startup, teardown and any child CPU separately.
+
 Run `./t/run-unit-tests.sh --list` to print both inventories without running
 tests. Each `TEST-CASE` line identifies the harness and package-qualified case
 name. The legacy list follows runner order and includes platform-conditional

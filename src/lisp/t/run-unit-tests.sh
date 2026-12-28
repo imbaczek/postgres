@@ -25,9 +25,10 @@ exec "$SBCL" --non-interactive \
     --eval '(require :asdf)' \
     --eval "(push #p\"$BASE/\" asdf:*central-registry*)" \
     --load "$BASE/t/test-coverage.lisp" \
+    --load "$BASE/t/system-test-runner.lisp" \
     --eval "(cl-user::call-with-pg-test-coverage
               (lambda ()
-                (asdf:load-system \"pg\")
-                (load \"$BASE/t/test-dependencies.lisp\")
-                (asdf:test-system \"pg-unit-tests/all\"))
+                (cl-user::pg-test-phase :production (lambda () (asdf:load-system \"pg\")))
+                (cl-user::pg-test-phase :test-load (lambda () (load \"$BASE/t/test-dependencies.lisp\")))
+                (cl-user::pg-test-phase :execution (lambda () (asdf:test-system \"pg-unit-tests/all\"))))
               :isolate-uninstrumented-p t)"
