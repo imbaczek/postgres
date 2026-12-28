@@ -153,7 +153,9 @@ Live mode captures the caller\'s pending state and receive store; cold mode capt
             (ecase control-phase
               (:parent (logical-slot-copy-descriptor-base-control descriptor))
               (:child
-               (let ((*physical-recovery-state* control))
+               (let ((*physical-recovery-state* (copy-list control)))
+                 (setf (getf *physical-recovery-state* :checksum-intent)
+                       (getf manifest :checksum-intent))
                  (physical-promotion-child-control-image plan (getf (getf plan :snapshot) :time)))))))
       (multiple-value-bind (bytes facts)
           (logical-slot-copy-read-file context "global/pg_wal_control" (1+ +wal-control-maximum-bytes+))

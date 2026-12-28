@@ -379,12 +379,35 @@ interrupted temporary in place for reconciliation."
                                               +db-in-crash-recovery+ time))
          (reference (getf *physical-recovery-state* :retained-reference)))
     (setf metadata (append metadata (wal-copy-control-resource-fields snapshot)))
+    (when (eql 1 (getf *physical-recovery-state* :checksum-intent))
+      (setf (getf metadata :page-checksum-version) 1))
     (when reference (setf (getf metadata :retained-reference) (copy-list reference)))
     (let ((digest (getf *physical-recovery-state* :logical-slot-evidence-digest)))
       (when digest (setf (getf metadata :logical-slot-evidence-digest) digest)))
     (wal-encode-control-image (getf plan :end) (getf plan :end) snapshot
                               :timeline (getf plan :child) :checkpoint-timeline (getf plan :child)
                               :namespace :timeline :metadata metadata)))
+
+(defun physical-promotion-verify-child-page-checksums (state plan context)
+  "Verify copied relation pages before publishing inherited checksum mode.
+The base manifest records intent, while a child control reports qualification only
+after the selected image has been synced and scanned under a held image scope."
+  (when (eql 1 (getf state :checksum-intent))
+    (flet ((scan ()
+             (let ((end (getf plan :end)))
+               (dolist (relfilenode (remove-duplicates (catalog-physical-relfilenodes)))
+                 (native-control-verified-checksum-fork relfilenode :main end)
+                 (native-control-verified-checksum-fork relfilenode :visibility end))
+               (physical-image-check-children *physical-image-context*))))
+      (if context
+          (progn
+            (unless (eq context *physical-image-context*)
+              (error "checksum promotion lost its selected image scope"))
+            (scan))
+          (call-with-rewind-file-image
+           (lambda (path)
+             (let ((*pgdata* path))
+               (scan))))))))
 
 (defun physical-promotion-save-child-control (plan &key context check)
   "Atomically commit the planned child checkpoint and durable end in PGWAL6.
@@ -398,11 +421,19 @@ finish; a durable child is not yet a production-ready postmaster."
                    (physical-promotion-child-control-image plan (getf (getf plan :snapshot) :time))
                    (physical-promotion-child-control-image plan))))
     (if context
-        (physical-promotion-write-child-control-at context bytes check)
+        (physical-promotion-write-child-control-at
+         context bytes
+         (lambda (phase)
+           (funcall check phase)
+           (when (eq phase :final)
+             (physical-promotion-verify-child-page-checksums *physical-recovery-state* plan context))))
         (with-atomic-output
             (stream (wal-control-path) (merge-pathnames "global/pg_wal_control.tmp" *pgdata*)
                     (merge-pathnames "global/" *pgdata*) :element-type '(unsigned-byte 8)
-                    :before-rename (lambda () (physical-promotion-test-point :before-child-control-rename))
+                    :before-rename (lambda ()
+                                     (physical-promotion-test-point :before-child-control-rename)
+                                     (physical-promotion-verify-child-page-checksums
+                                      *physical-recovery-state* plan nil))
                     :after-rename (lambda () (physical-promotion-test-point :after-child-control-rename))
                     :fsync-directory-function
                     (lambda (directory) (fsync-directory directory)

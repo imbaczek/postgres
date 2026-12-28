@@ -1313,7 +1313,7 @@
       (rove:ok (eql 1 (getf (wal-refresh-control-metadata qualified +db-in-production+)
                             :page-checksum-version)))
       (multiple-value-bind (copied changed) (wal-control-base-metadata qualified)
-        (rove:ok (and changed (equal copied legacy)))
+        (rove:ok (and (not changed) (equal copied qualified)))
         (rove:ok (eql 1 (getf qualified :page-checksum-version))))
       (rove:ok (handler-case (progn (wal-decode-control-line unsupported) nil)
                  (error () t))

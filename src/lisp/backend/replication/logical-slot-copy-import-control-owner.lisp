@@ -128,7 +128,7 @@
                           (logical-slot-copy-check-committed-child
                            context value (logical-slot-copy-import-pending-plan-child-plan plan)
                            (logical-slot-copy-import-pending-plan-prefix plan)
-                           (physical-recovery-decode-control (logical-slot-copy-import-pending-plan-control plan))
+                           (logical-slot-copy-import-pending-plan-state plan)
                            :include-control nil))
                    (error "control temporary staged child binding changed")))))
            (logical-slot-copy-import-control-check-temp record)

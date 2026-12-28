@@ -91,7 +91,7 @@
                                 anchored filename (lambda (output) (write-sequence bytes output)))))
                         (write-bytes "physical-backup.manifest"
                                      (pg::physical-bootstrap-manifest-image
-                                      (append (authentication-test-manifest) '(:auth-policy-required 1))))
+                                      (authentication-test-manifest)))
                         (write-bytes "authentication.initialized" (pg::string->bytes pg::*authentication-marker-text*))
                         (write-bytes "pg_hba.conf" (pg::string->bytes hba))
                         (write-bytes "pg_ident.conf" (pg::string->bytes ident)))

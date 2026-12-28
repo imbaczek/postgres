@@ -224,7 +224,9 @@ digest. Establish the source's ancestry before the export base separately."
   (let* ((target (let ((*physical-image-context* nil))
                    (physical-rewind-inspect-primary owner)))
          (origin (let ((*physical-image-context* nil))
-                   (physical-prove-clean-primary-origin target origin-identity #'physical-rewind-check-reader)))
+                   (physical-prove-clean-primary-origin
+                    target origin-identity #'physical-rewind-check-reader
+                    :allow-controller-signal t)))
          (manifest (getf (physical-reseed-image-check source-root source-image) :manifest))
          (source-timeline (getf manifest :timeline))
          (start (third (getf origin :identity)))

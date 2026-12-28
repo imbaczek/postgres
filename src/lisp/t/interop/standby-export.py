@@ -28,6 +28,14 @@ def checkpoint(connection):
         cursor.execute('CHECKPOINT')
 
 
+def require_checksum_control(data):
+    output = subprocess.check_output([str(BASE / 'bin/pg_controldata'), str(data)],
+                                     text=True, timeout=30)
+    line = next((line for line in output.splitlines()
+                 if line.startswith('Data page checksum version:')), None)
+    assert line is not None and line.partition(':')[2].strip() == '1', output
+
+
 def follow_image(data, source, name, cleanup):
     (data / 'postgresql.conf').write_text('# Native standby checkpoint export.\n')
     with socket.socket() as reservation:
@@ -50,11 +58,13 @@ class NodeSource:
         self.root = Path(tempfile.mkdtemp(prefix='sx-'))
         self.port = int(connection.get_dsn_parameters()['port'])
 
-    def control(self, form):
+    def control(self, form, timeout=45):
+        if timeout != 45:
+            raise ValueError('NodeSource control uses a fixed 45 second timeout')
         return cold['control'](self.node, form)
 
 
-def check_child_source(node, connection, cleanup):
+def check_child_source(node, connection, cleanup, checksums=False):
     connection = node.connection_pool.get('export_workload').get()
     # Patroni's driver appends search_path=pg_catalog to startup options.
     # Set the workload path after connecting, as an ordinary SQL client does.
@@ -69,6 +79,8 @@ def check_child_source(node, connection, cleanup):
         cursor.execute('INSERT INTO standby_export_probe VALUES (29)')
     data, exported = export_at_checkpoint(source, connection, middle, 'child_standby_export')
     assert exported['timeline'] > 1
+    if checksums:
+        require_checksum_control(data)
     clone = follow_image(data, source, 'child_export_clone', cleanup)
     target = clone.connection_pool.get('heartbeat').get()
     assert api['scalar'](target, 'SELECT SUM(n) FROM public.standby_export_probe') == 88
@@ -173,10 +185,14 @@ def export_at_checkpoint(source, connection, standby, name):
     return data, exported
 
 
-def check(policy):
+def check(policy, checksums=False):
     started = time.monotonic()
     source = api['peers']['OwnedLisp']()
     source.data.mkdir(mode=0o700)
+    if checksums:
+        subprocess.run([str(BASE / 'bin/initdb'), '-D', str(source.data),
+                        '--data-checksums'], check=True, timeout=90)
+        require_checksum_control(source.data)
     (source.data / 'postgresql.conf').write_text(f'full_page_writes={policy}\n')
     with ExitStack() as cleanup:
         cleanup.callback(source.stop, immediate=True)
@@ -191,6 +207,8 @@ def check(policy):
             cursor.execute("SELECT pg_create_physical_replication_slot('export_clone', true)")
             cursor.execute('INSERT INTO standby_export_probe VALUES (19)')
         data, exported = export_at_checkpoint(source, connection, middle, 'standby_export')
+        if checksums:
+            require_checksum_control(data)
         clone = follow_image(data, source, 'export_clone', cleanup)
         target = clone.connection_pool.get('heartbeat').get()
         assert api['scalar'](target, 'SELECT SUM(n) FROM public.standby_export_probe') == 36
@@ -210,6 +228,8 @@ def check(policy):
         target = cold['restart'](clone, cold['PostgresqlRole'].REPLICA, previous)
         assert api['scalar'](target, 'SELECT SUM(n) FROM public.standby_export_probe') == 59
         assert api['scalar'](target, 'SELECT pg_promote(true, 30)') is True
+        if checksums:
+            require_checksum_control(data)
         child, _ = cold['read_copy'](data)
         assert child['timeline'] > exported['timeline'] and child['full_page_writes'] is True
         process = clone.is_running()
@@ -221,8 +241,8 @@ def check(policy):
         final, _ = cold['read_copy'](data)
         assert final['timeline'] == child['timeline']
         assert api['scalar'](target, 'SELECT SUM(n) FROM public.standby_export_probe') == 59
-        check_child_source(clone, target, cleanup)
-    result = dict(policy=policy, root=str(source.root),
+        check_child_source(clone, target, cleanup, checksums)
+    result = dict(policy=policy, checksums=checksums, root=str(source.root),
                   elapsed_seconds=time.monotonic() - started, result='PASS')
     print(json.dumps(result), flush=True)
     return result
@@ -231,6 +251,7 @@ def check(policy):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', choices=['on', 'off', 'both'], default='both')
+    parser.add_argument('--checksums', action='store_true')
     args = parser.parse_args()
     assert importlib.metadata.version('patroni') == '4.1.5'
     libc = ctypes.CDLL(None, use_errno=True)
@@ -240,4 +261,4 @@ if __name__ == '__main__':
     subprocess.run([str(BASE / 't/build-libpq-helper.sh'), str(helper)], check=True, timeout=60)
     os.environ['PG_LIBPQ_HELPER'] = str(helper)
     for policy in ['on', 'off'] if args.policy == 'both' else [args.policy]:
-        check(policy)
+        check(policy, args.checksums)

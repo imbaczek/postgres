@@ -308,7 +308,8 @@
 (deftest checkpoint-manifest-requires-current-version-and-explicit-boundary
     (let* ((current (list :version 3 :system-id 123 :cluster-identity "checkpoint-test"
                           :timeline 1 :checkpoint 152 :checkpoint-start 32 :end 152
-                          :next-xid 42 :source-pin "checkpoint_test" :files '(("PG_VERSION" 3 7))))
+                          :next-xid 42 :source-pin "checkpoint_test" :files '(("PG_VERSION" 3 7))
+                          :auth-policy-required 1 :checksum-intent 0))
            (v1 (copy-list current))
            (v2 (copy-list current))
            (missing-start (copy-list current)))

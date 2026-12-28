@@ -151,10 +151,11 @@
 (defun physical-reseed-follow-consumption-point (consumer point)
   ;; Check the frozen proof around each test callback.
   (physical-reseed-follow-consumption-check consumer)
-  (physical-reseed-follow-test-point
-   point (merge-pathnames "physical-reseed.retired"
-                          (retirement-startup-directory (receipt-consumer-owner consumer))))
-  (physical-reseed-follow-consumption-check consumer))
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     point (merge-pathnames "physical-reseed.retired"
+                            (retirement-startup-directory (receipt-consumer-owner consumer))))
+    (physical-reseed-follow-consumption-check consumer)))
 
 (defun physical-reseed-follow-consumption-claim (consumer expected next)
   ;; Claim the next phase before callbacks or effects can reenter it.

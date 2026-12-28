@@ -321,7 +321,7 @@
 (defun sample-recovery-manifest ()
   (list :version 3 :system-id 123 :cluster-identity "fixture#identity" :timeline 1
         :checkpoint 32 :checkpoint-start 0 :end 32 :next-xid 3 :source-pin "copy"
-        :files (list (list "PG_VERSION" 3 9))))
+        :files (list (list "PG_VERSION" 3 9)) :auth-policy-required 1 :checksum-intent 0))
 
 (defun write-recovery-manifest-text (root text)
   (pg::wal-atomic-write-bytes
@@ -386,7 +386,7 @@
       (let* ((manifest (list :version 3 :system-id 123 :cluster-identity "fixture#identity"
                              :timeline 1 :checkpoint 152 :checkpoint-start 32 :end 152
                              :next-xid 18446744073709551616 :source-pin "copy"
-                             :files '(("PG_VERSION" 3 9))))
+                             :files '(("PG_VERSION" 3 9)) :auth-policy-required 1 :checksum-intent 0))
              (text (pg::physical-bootstrap-manifest-text manifest)))
         (write-recovery-manifest-text root text)
         (ok (equal manifest (pg::recovery-check-manifest-schema

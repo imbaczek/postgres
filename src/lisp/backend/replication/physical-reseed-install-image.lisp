@@ -41,7 +41,7 @@
                while (plusp remaining)
                for count = (read-sequence buffer input :end (min remaining (length buffer)))
                do (when (zerop count) (error "reseed image file was truncated"))
-                  (setf digest (physical-store-update-digest digest (subseq buffer 0 count)))
+                  (setf digest (physical-store-update-digest-span digest buffer 0 count))
                   (decf remaining count))
          (unless (and (eq :eof (read-byte input nil :eof)) (= digest expected-digest))
            (error "reseed image file differs from its recorded digest"))

@@ -134,7 +134,9 @@ retained upstream slot or equivalent retention."
     (let* ((end (getf snapshot :end)) (timeline (getf snapshot :timeline))
                                       (system-id (catalog-system-identifier))
                                       (expected-catalog (catalog-image-bytes))
+                                      (checksum-intent (getf *physical-recovery-state* :checksum-intent))
                                       (metadata (append (make-wal-control-metadata system-id +db-in-archive-recovery+)
+                                                        (when (eql 1 checksum-intent) (list :page-checksum-version 1))
                                                         (wal-copy-control-resource-fields snapshot)))
                                       (wal-name (concatenate 'string "pg_wal/"
                                                              (wal-segment-filename (floor (getf snapshot :start) +wal-segment-size+)
@@ -169,7 +171,7 @@ retained upstream slot or equivalent retention."
                                                      :cluster-identity (catalog-cluster-identity *catalog*) :timeline timeline
                                                      :checkpoint end :checkpoint-start (getf snapshot :start) :end end
                                                      :next-xid (getf snapshot :next-xid) :source-pin label
-                                                     :files files :auth-policy-required 1)))
+                                                     :files files :auth-policy-required 1 :checksum-intent checksum-intent)))
         (when anchor (setf manifest (append manifest (list :logical-base-anchor anchor))))
         (recovery-check-manifest-schema manifest)
         (let ((catalog (recovery-check-image-metadata manifest target)))

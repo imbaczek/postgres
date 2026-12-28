@@ -145,7 +145,7 @@
             '(80 71 87 76 7 0 13 0 56 0 0 0 96 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
               101 216 18 143 42 0 0 0 0 0 0 0 2 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0))
       (ok (signals (pg::physical-follow-anchor-check legacy) 'error)))
-  (ok (= 2211786516971929622
+  (ok (= 9046415771512980374
          (pg::physical-follow-anchor-digest (follow-anchor-request 123 456))))
   (ok (= 15813853048420144424
          (pg::physical-follow-anchor-digest (same-timeline-follow-anchor 96 123 456)))))

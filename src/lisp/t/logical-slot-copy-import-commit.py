@@ -11,6 +11,10 @@ api = runpy.run_path(str(Path(__file__).with_name('logical-slot-copy-import-inpu
 OwnedLisp = api['OwnedLisp']
 standby = api['standby']
 lisp_string = api['lisp_string']
+LISP = standby['api']['LISP']
+require_checksum_control = runpy.run_path(
+    str(Path(__file__).with_name('logical-slot-copy-committed-source.py'))
+)['require_checksum_control']
 
 CUTS = ('after-child-history-sync', 'after-child-eor-flush',
         'after-child-checkpoint-flush', 'after-child-data-sync',
@@ -25,6 +29,7 @@ FAULTS = {'rewrite-certificate': 'pending certificate changed',
           'extra-child': 'child segment inventory differs from its exact plan',
           'extra-child-after-rename': 'child segment inventory differs from its exact plan',
           'corrupt-source-extent': 'retained WAL object differs from its immutable reference',
+          'corrupt-checksummed-page': 'native data page lacks a verified checksum',
           'corrupt-control-temp': 'child control temporary bytes differ before rename',
           'owner-exit': 'child commit owner exit cut'}
 
@@ -34,6 +39,10 @@ def run_case(mode):
     source = OwnedLisp(parameters=(('wal_level', 'logical'),))
     child = OwnedLisp(parameters=(('wal_level', 'replica'),))
     try:
+        if mode == 'corrupt-checksummed-page':
+            subprocess.run([str(LISP / 'bin/initdb'), '-D', str(source.data),
+                            '--data-checksums'], check=True, timeout=90)
+            require_checksum_control(source.data)
         source.start()
         connection = standby['RawConnection'](source.port)
         try:
@@ -52,6 +61,8 @@ def run_case(mode):
         standby['wait_rows'](child, [['1'], ['2']])
         child.control('(physical-follow-stop)')
         child.control('(physical-recovery-restartpoint)')
+        if mode == 'corrupt-checksummed-page':
+            require_checksum_control(child.data)
         api['probe'](child, pending=True, disposition='eligible')
         before = api['tree_image'](child.data)
         hook = Path(__file__).with_name('logical-slot-copy-import-commit-native.lisp')
@@ -92,14 +103,18 @@ def run_case(mode):
         for name, image in before.items():
             if mode == 'corrupt-source-extent' and Path(name).name.startswith('extent-') and after[name] != image:
                 source_mutations.append(name)
+            elif (mode == 'corrupt-checksummed-page' and name.startswith('base/')
+                  and Path(name).name.isdecimal() and after[name] != image):
+                source_mutations.append(name)
             elif name != control:
                 assert after[name] == image, (mode, 'source changed', name)
-        assert len(source_mutations) == (1 if mode == 'corrupt-source-extent' else 0), (mode, source_mutations)
+        assert len(source_mutations) == (1 if mode in ('corrupt-source-extent', 'corrupt-checksummed-page') else 0), (mode, source_mutations)
         assert not list((child.data / 'pg_replslot').glob('*/state')), (mode, 'slots were admitted')
         temporary = child.data / 'global/pg_wal_control.tmp'
         quarantined = mode in ('before-child-control-file-fsync', 'after-child-control-file-fsync',
                                'before-child-control-rename', 'symlink-control-temp',
-                               'corrupt-source-extent', 'corrupt-control-temp')
+                                 'corrupt-source-extent', 'corrupt-checksummed-page',
+                                 'corrupt-control-temp')
         assert os.path.lexists(temporary) == quarantined, (mode, 'temporary quarantine')
         if mode == 'symlink-control-temp':
             assert (child.data / 'child-control-witness').read_text() == 'unchanged'

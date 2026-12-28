@@ -504,19 +504,18 @@ Child images may include history files no newer than their selected timeline."
 (defun recovery-manifest-keys-valid-p (manifest)
   "Check the required keys and ordered optional suffix of a version 3 manifest."
   (let* ((keys (loop for (key value) on manifest by #'cddr collect key))
-         (auth (get-properties manifest '(:auth-policy-required)))
          (anchor (get-properties manifest '(:logical-base-anchor)))
          (copy (get-properties manifest '(:logical-slot-copy-id))))
     (and (eql 3 (getf manifest :version))
-         (or (not auth) (eql 1 (getf manifest :auth-policy-required)))
+         (eql 1 (getf manifest :auth-policy-required))
+         (member (getf manifest :checksum-intent) '(0 1))
          (or (not copy)
-             (and auth
-                  (handler-case-noninterrupt
-                   (progn (logical-slot-parse-generation (getf manifest :logical-slot-copy-id)) t)
-                   (condition nil))))
+             (handler-case-noninterrupt
+              (progn (logical-slot-parse-generation (getf manifest :logical-slot-copy-id)) t)
+              (condition nil)))
          (equal keys (append '(:version :system-id :cluster-identity :timeline :checkpoint
                                :checkpoint-start :end :next-xid :source-pin :files)
-                             (when auth '(:auth-policy-required))
+                             '(:auth-policy-required :checksum-intent)
                              (when anchor '(:logical-base-anchor))
                              (when copy '(:logical-slot-copy-id)))))))
 
@@ -574,7 +573,7 @@ Child images may include history files no newer than their selected timeline."
             (unless (= length (physical-image-stream-length stream)) (error "physical recovery file length mismatch: ~a" name))
             (loop for count = (read-sequence buffer stream)
                   while (plusp count)
-                  do (setf actual (physical-store-update-digest actual (subseq buffer 0 count)))))
+                  do (setf actual (physical-store-update-digest-span actual buffer 0 count))))
           (unless (= digest actual) (error "physical recovery file checksum mismatch: ~a" name)))))))
 
 (defun physical-recovery-check-checkpoint-resources (snapshot metadata)
@@ -684,8 +683,7 @@ A nonpending standby cannot fall back to primary startup when validation fails."
 Return the reconstructed state and durable control; do not install runtime state.
 Derive immutable base facts from the checkpoint and any validated logical anchor.
 Keep them separate from control's later required facts.
-Retain a copy of the base checkpoint for later prefix scans. Reject local primary
-checksum qualification in a copied recovery base."
+Retain a copy of the base checkpoint for later prefix scans. Require copied checksum intent to agree with its verified base control."
   ;; Pending control must never fall through the ordinary phase rewrite/redo path.
   ;; A later milestone will verify and reconcile this exact generation before SQL.
   (when (= 3 (getf control :phase))
@@ -711,8 +709,9 @@ checksum qualification in a copied recovery base."
     (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace metadata)
         (wal-read-control-fields)
       (declare (ignore namespace))
-      (when (getf metadata :page-checksum-version)
-        (error "recovery base carries local primary checksum qualification"))
+      (unless (eql (getf manifest :checksum-intent)
+                   (if (getf metadata :page-checksum-version) 1 0))
+        (error "recovery checksum intent differs from its base control"))
       (wal-require-supported-timelines insertion checkpoint-timeline)
       (unless (and (= insertion checkpoint-timeline (getf manifest :timeline))
                    (eql checkpoint (getf manifest :checkpoint))

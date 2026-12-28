@@ -26,7 +26,7 @@
                            :files (list (list "PG_VERSION" 3 0)
                                         (list "global/pg_wal_control" (length base)
                                               (physical-store-update-digest #xCBF29CE484222325 base)))
-                           :auth-policy-required 1 :logical-slot-copy-id id))
+                           :auth-policy-required 1 :checksum-intent 0 :logical-slot-copy-id id))
            (digest (physical-store-update-digest
                     #xCBF29CE484222325 (physical-bootstrap-manifest-image manifest)))
            (descriptor (make-logical-slot-copy-descriptor
@@ -79,6 +79,11 @@
         (setf (getf legacy :version) 2)
         (rove:ok (not (recovery-manifest-keys-valid-p missing)))
         (rove:ok (not (recovery-manifest-keys-valid-p legacy))))
+      (dolist (intent '(nil 2 :enabled))
+        (let ((copy (copy-list manifest)))
+          (if intent (setf (getf copy :checksum-intent) intent)
+              (remf copy :checksum-intent))
+          (rove:ok (not (recovery-manifest-keys-valid-p copy)))))
       (dolist (id '("" "0" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" nil))
         (let ((copy (copy-list manifest)))
           (setf (getf copy :logical-slot-copy-id) id)

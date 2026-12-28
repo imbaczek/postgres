@@ -447,10 +447,11 @@
   ;; Recheck the witness and effect authority around each fault point.
   (physical-reseed-follow-retirement-intent-check-effect witness)
   (physical-reseed-follow-retirement-intent-check witness)
-  (physical-reseed-follow-test-point
-   point (merge-pathnames "physical-reseed.follow"
-                          (retirement-startup-directory (retirement-intent-owner witness))))
-  (physical-reseed-follow-retirement-intent-check witness)
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     point (merge-pathnames "physical-reseed.follow"
+                            (retirement-startup-directory (retirement-intent-owner witness))))
+    (physical-reseed-follow-retirement-intent-check witness))
   (physical-reseed-follow-retirement-intent-check-effect witness))
 
 (defun physical-reseed-follow-retirement-intent-sync (witness role before after)

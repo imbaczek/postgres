@@ -67,7 +67,7 @@
           (multiple-value-bind (state metadata prefix generation catalog restartpoints restartpoint-facts restartpoint-observations)
               (logical-slot-copy-cold-control-read-restartpoint owner context manifest control descriptor)
             (let* ((parent (logical-slot-copy-descriptor-base-control descriptor))
-                   (child (let ((*physical-recovery-state* control))
+                   (child (let ((*physical-recovery-state* state))
                             (physical-promotion-child-control-image plan (getf (getf plan :snapshot) :time)))))
               (multiple-value-bind (canonical canonical-facts)
                   (logical-slot-copy-read-file context "global/pg_wal_control" (1+ +wal-control-maximum-bytes+))

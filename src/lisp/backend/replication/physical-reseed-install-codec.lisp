@@ -214,6 +214,8 @@
 ;; Write a canonical body with its length and CRC, followed by consecutive
 ;; checksummed progress lines.  The initial image has no progress lines.
 (defun physical-reseed-install-image (plan step)
+  "Encode PLAN at STEP and return the image and its canonical body CRC.
+The caller reuses the CRC to bind the installed follow configuration to this journal."
   (let* ((plan (physical-reseed-install-copy plan))
          (body (string->bytes (physical-bootstrap-manifest-text plan)))
          (crc (wal-crc32 body))
@@ -228,7 +230,7 @@
           (dolist (part (list* header body #(10) parts))
             (replace image part :start1 position)
             (incf position (length part)))
-          image)))))
+          (values image crc))))))
 
 ;; Accept only the canonical body and consecutive progress lines.  A trailing
 ;; prefix of the next line is reported as partial, with valid-length marking

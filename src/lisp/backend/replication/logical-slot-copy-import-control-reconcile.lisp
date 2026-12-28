@@ -38,7 +38,8 @@
                      (when (eq phase :present)
                        (logical-slot-copy-check-committed-child
                         context evidence (logical-slot-copy-import-pending-plan-child-plan plan)
-                        (logical-slot-copy-import-pending-plan-prefix plan) control :include-control nil)))))
+                        (logical-slot-copy-import-pending-plan-prefix plan)
+                        (logical-slot-copy-import-pending-plan-state plan) :include-control nil)))))
               (setf (logical-slot-copy-import-control-state-seal record)
                     (logical-slot-copy-import-state-image (logical-slot-copy-import-control-image record)))
               record)))))))

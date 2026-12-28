@@ -84,11 +84,23 @@ def cold_matrix(peer, optional):
                    f'(logical-import-commit-test-cold-preparation :{mode})', expected)
 
 
-def run(optional=False, *, before_stop=None):
+def require_checksum_control(data):
+    output = subprocess.check_output([str(LISP / 'bin/pg_controldata'), str(data)],
+                                     text=True, timeout=30)
+    line = next((line for line in output.splitlines()
+                 if line.startswith('Data page checksum version:')), None)
+    assert line is not None and line.partition(':')[2].strip() == '1', output
+
+
+def run(optional=False, *, before_stop=None, checksums=False):
     started = time.monotonic()
     source = OwnedLisp(parameters=(('wal_level', 'logical'),))
     child = OwnedLisp(parameters=(('wal_level', 'replica'),))
     try:
+        if checksums:
+            subprocess.run([str(LISP / 'bin/initdb'), '-D', str(source.data),
+                            '--data-checksums'], check=True, timeout=90)
+            require_checksum_control(source.data)
         source.start()
         connection = standby['RawConnection'](source.port)
         try:
@@ -131,8 +143,10 @@ def run(optional=False, *, before_stop=None):
             before_stop(child, source)
         child.stop(immediate=True)
         source.stop(immediate=True)
+        if checksums:
+            require_checksum_control(child.data)
         cold_matrix(child, optional)
-        print(f'COMMITTED-SOURCE-PASS optional={optional} seconds={time.monotonic() - started:.6f}', flush=True)
+        print(f'COMMITTED-SOURCE-PASS optional={optional} checksums={checksums} seconds={time.monotonic() - started:.6f}', flush=True)
     finally:
         child.stop(immediate=True)
         source.stop(immediate=True)
@@ -141,3 +155,4 @@ def run(optional=False, *, before_stop=None):
 if __name__ == '__main__':
     run()
     run(optional=True)
+    run(checksums=True)

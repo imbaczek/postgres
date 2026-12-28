@@ -465,14 +465,13 @@ five integers as a list so EQUAL compares metadata without case-folding strings.
             (list :page-checksum-version (getf metadata :page-checksum-version)))))
 
 (defun wal-control-base-metadata (metadata)
-  "Remove local-only control facts when deriving a backup or adoption image.
+  "Remove local-only control facts while retaining checksum intent for verified promotion.
 Return the copied metadata and whether any field was removed."
   (let* ((copy (copy-list metadata))
          (removed-reference (remf copy :retained-reference))
          (removed-logical-evidence (remf copy :logical-slot-evidence-digest))
-         (removed-checksum (remf copy :page-checksum-version))
          (removed-clog-extent (remf copy :checkpoint-clog-bytes)))
-    (values copy (or removed-reference removed-logical-evidence removed-checksum removed-clog-extent))))
+    (values copy (or removed-reference removed-logical-evidence removed-clog-extent))))
 
 (defun wal-control-checkpoint-copy-matches-p (checkpoint timeline snapshot)
   "Require a copy at every nonzero checkpoint and match its recorded position."

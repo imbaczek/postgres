@@ -95,14 +95,17 @@ def sync_directory(path):
         os.close(fd)
 
 
-def initialize(target, password_file, host_auth, local_auth):
+def initialize(target, password_file, host_auth, local_auth, data_checksums=False):
     target = target.absolute()
     identity = check_target(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".pg-lisp-initdb-", dir=target.parent))
     launcher = Path(__file__).resolve().parents[1] / "pg-lisp.sh"
     try:
-        subprocess.run([launcher, "--initdb-native", "-D", stage], stdin=subprocess.DEVNULL, check=True)
+        command = [launcher, "--initdb-native", "-D", stage]
+        if data_checksums:
+            command.append("--data-checksums")
+        subprocess.run(command, stdin=subprocess.DEVNULL, check=True)
         if password_file is not None:
             with password_file.open("rb") as stream:
                 line = stream.readline(10003)
@@ -140,6 +143,7 @@ def main():
     parser.add_argument("--auth-host", choices=methods)
     parser.add_argument("--auth-local", choices=methods)
     parser.add_argument("--pwfile", type=Path)
+    parser.add_argument("--data-checksums", action="store_true")
     args = parser.parse_args()
     if args.directory is not None and args.pgdata is not None:
         parser.error("specify the data directory once")
@@ -150,7 +154,7 @@ def main():
     if "scram-sha-256" in (host_auth, local_auth) and args.pwfile is None:
         parser.error("SCRAM authentication requires --pwfile")
     os.umask(0o077)
-    initialize(Path(target), args.pwfile, host_auth, local_auth)
+    initialize(Path(target), args.pwfile, host_auth, local_auth, args.data_checksums)
 
 
 if __name__ == "__main__":

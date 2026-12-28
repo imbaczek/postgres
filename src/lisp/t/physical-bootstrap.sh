@@ -115,6 +115,9 @@ assert count == 1
 for fixture, version, body in (("v1", 1, without_start), ("v2", 2, payload),
                                ("v3-missing-start", 3, without_start)):
     if version < 3:
+        body, count = re.subn(rb"\s+:checksum-intent\s+[01](?=\)\n$)", b"", body,
+                               count=1, flags=re.I)
+        assert count == 1
         body, count = re.subn(rb"\s+:auth-policy-required\s+1(?=\)\n$)", b"", body,
                               count=1, flags=re.I)
         assert count == 1

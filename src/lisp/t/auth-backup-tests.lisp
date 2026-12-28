@@ -3,13 +3,14 @@
 (defun authentication-test-manifest ()
   (list :version 3 :system-id 123 :cluster-identity "auth#identity"
         :timeline 1 :checkpoint 152 :checkpoint-start 32 :end 152
-        :next-xid 3 :source-pin "copy" :files '(("PG_VERSION" 3 9))))
+        :next-xid 3 :source-pin "copy" :files '(("PG_VERSION" 3 9)) :auth-policy-required 1 :checksum-intent 0))
 
 (cl-spec:defproperty authentication-manifest-required-flag-is-exact
     ((value (range integer -2 3)))
   (:about pg::recovery-check-manifest-schema)
   (:trials (:normal 200))
-  (let ((manifest (append (authentication-test-manifest) (list :auth-policy-required value))))
+  (let ((manifest (authentication-test-manifest)))
+    (setf (getf manifest :auth-policy-required) value)
     (eql (= value 1)
          (handler-case (progn (pg::recovery-check-manifest-schema manifest) t)
            (error () nil)))))
@@ -19,19 +20,23 @@
                  (cl-spec:run-property 'authentication-manifest-required-flag-is-exact :seed 42))))
       (ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
-(deftest authentication-backup-manifest-requires-an-exact-optional-field
-    (let* ((old (authentication-test-manifest))
-           (new (append old '(:auth-policy-required 1))))
-      (ok (eq old (pg::recovery-check-manifest-schema old)))
-      (ok (eq new (pg::recovery-check-manifest-schema new)))
-      (dolist (bad (list (append old '(:auth-policy-required 1 :auth-policy-required 1))
-                         (append '(:auth-policy-required 1) old)
-                         (append old '(:auth-policy-required 1.0))
-                         (append old '(:auth-policy-required nil))
-                         (append old '(:auth-policy-required 2))))
+(deftest authentication-backup-manifest-requires-exact-required-fields
+    (let ((good (authentication-test-manifest)))
+      (ok (eq good (pg::recovery-check-manifest-schema good)))
+      (dolist (bad (list (append good '(:auth-policy-required 1))
+                         (append good '(:checksum-intent 0))
+                         (append '(:auth-policy-required 1) good)
+                         (let ((copy (copy-list good)))
+                           (remf copy :auth-policy-required) copy)
+                         (let ((copy (copy-list good)))
+                           (remf copy :checksum-intent) copy)))
         (ok (signals (pg::recovery-check-manifest-schema bad))))
-      (setf (getf new :version) 2)
-      (ok (signals (pg::recovery-check-manifest-schema new)))))
+      (dolist (value '(1.0 nil 2))
+        (let ((bad (copy-list good)))
+          (setf (getf bad :auth-policy-required) value)
+          (ok (signals (pg::recovery-check-manifest-schema bad)))))
+      (setf (getf good :version) 2)
+      (ok (signals (pg::recovery-check-manifest-schema good)))))
 
 (deftest rewind-backup-stream-rejects-changed-authentication-metadata
     (with-physical-store-directory (root)
@@ -90,6 +95,12 @@
         (ok (eq manifest (pg::recovery-check-manifest-schema manifest)))
         (write-recovery-manifest-text root (pg::physical-bootstrap-manifest-text manifest))
         (ensure-directories-exist path)
+        (pg::authentication-create-file (merge-pathnames "authentication.initialized" root)
+                                        pg::*authentication-marker-text*)
+        (pg::authentication-create-file (merge-pathnames "pg_hba.conf" root)
+                                        (format nil "host all all 127.0.0.1/32 trust~%"))
+        (pg::authentication-create-file (merge-pathnames "pg_ident.conf" root)
+                                        (format nil "# mappings~%"))
         (ok (signals (pg::authentication-check-backup-policy root) 'error))
         (ok (pg::authentication-create-file path text))
         (ok (not (signals (pg::authentication-check-backup-policy root) 'error)))
@@ -101,7 +112,7 @@
      (lambda (root)
        (write-recovery-manifest-text
         root (pg::physical-bootstrap-manifest-text
-              (append (authentication-test-manifest) '(:auth-policy-required 1))))
+              (authentication-test-manifest)))
        (multiple-value-bind (native overrides) (pg::startup-cli-inputs (list "-D" (namestring root)))
          (let ((settings (pg::startup-load-settings native overrides)))
            (ok (signals (pg::authentication-prepare-startup settings)))

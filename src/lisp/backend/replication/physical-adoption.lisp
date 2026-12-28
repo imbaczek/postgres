@@ -264,12 +264,13 @@ The caller must keep inspected files immutable throughout the operation."
      (funcall function owner))
    :constructor constructor))
 
-(defun physical-inspect-clean-primary (owner check-owner &key directory)
+(defun physical-inspect-clean-primary (owner check-owner &key directory allow-controller-signal)
   "Inspect a stopped primary without creating, repairing, or replaying files.
 Require DB_SHUTDOWNED and checkpoint = durable endpoint E, then verify the
 checkpoint record, resources, catalog identity and allocator capacity. Return
 actual next XID separately from the allocator's next value. Mutable facts must
-be revalidated before any future installation."
+be revalidated before any future installation. Rewind may inspect a stopped
+former primary with Patroni's checked standby signal."
   (funcall check-owner owner)
   (let* ((*pgdata* (or directory (physical-adoption-owner-directory owner)))
          (*physical-recovery-state* nil)
@@ -280,7 +281,9 @@ be revalidated before any future installation."
     (when (or (second capture)
               (and (or signal-mode (typep owner 'physical-patroni-adoption-owner))
                    (not (and (eq signal-mode :standby)
-                             (typep owner 'physical-patroni-adoption-owner)
+                             (or (typep owner 'physical-patroni-adoption-owner)
+                                 (and allow-controller-signal
+                                      (eq (type-of owner) 'physical-reseed-owner)))
                              (not (physical-recovery-signal-found-p "recovery.signal"))
                              (physical-adoption-controller-stage-names))))
               (probe-file (xid-wrap-marker-path)))
@@ -353,14 +356,15 @@ durability nor authority of ORIGIN. The caller must verify both independently."
         (error "adoption origin suffix did not reach the exact endpoint"))
       digest)))
 
-(defun physical-prove-clean-primary-origin (state identity check-owner)
+(defun physical-prove-clean-primary-origin (state identity check-owner &key allow-controller-signal)
   "Read the source's durable origin and hash its WAL suffix to clean endpoint E.
 Reinspect the primary, require the same system and original timeline, and recheck
 control and origin after hashing. This evidence grants no installation or writer
 authority; mutable facts need revalidation before a future installation."
   (let* ((owner (getf state :owner))
          (*pgdata* (physical-adoption-owner-directory (funcall check-owner owner)))
-         (fresh (physical-inspect-clean-primary owner check-owner)))
+         (fresh (physical-inspect-clean-primary owner check-owner
+                                                :allow-controller-signal allow-controller-signal)))
     (unless (and (equalp (getf state :capture) (getf fresh :capture))
                  (= (getf state :system-id) (getf fresh :system-id))
                  (= (getf state :allocation-next-xid) (getf fresh :allocation-next-xid)))

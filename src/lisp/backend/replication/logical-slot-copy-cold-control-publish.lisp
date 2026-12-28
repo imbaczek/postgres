@@ -53,7 +53,7 @@
             (if (logical-slot-copy-cold-control-runtime-child-complete runtime)
                 (logical-slot-copy-check-committed-child
                  context (getf binding :evidence) (getf binding :plan) (getf binding :prefix)
-                 (getf binding :control)
+                 (getf binding :state)
                  :include-control (eq :child (logical-slot-copy-cold-control-runtime-phase runtime)))
                 (logical-slot-copy-catalog-artifacts binding
                                                      (logical-slot-copy-cold-control-attempt-owner attempt) context))))
@@ -109,6 +109,24 @@
     (setf (logical-slot-copy-cold-control-runtime-wal-snapshot runtime)
           (logical-slot-copy-cold-wal-snapshot ledger))))
 
+(defun logical-slot-copy-cold-control-verify-checksums (attempt runtime state plan context)
+  "Cold publication bypasses the live child-control writer, so scan its selected
+catalog and relation pages before making the inherited checksum claim durable."
+  (when (eql 1 (getf state :checksum-intent))
+    (logical-slot-copy-cold-control-check-metadata attempt runtime)
+    (let* ((expected (getf (logical-slot-copy-cold-control-attempt-binding attempt) :catalog))
+           (*pgdata* (physical-image-context-root-path context))
+           (*physical-image-context* context))
+      (unless (equalp expected
+                      (logical-slot-copy-read-file context "global/pg_catalog.dat" (length expected)))
+        (error "cold checksum scan lost its selected catalog"))
+      (let ((*catalog* (load-catalog)))
+        (unless (equalp expected
+                        (logical-slot-copy-read-file context "global/pg_catalog.dat" (length expected)))
+          (error "cold checksum scan read a changed catalog"))
+        (physical-promotion-verify-child-page-checksums state plan context)))
+    (logical-slot-copy-cold-control-check-metadata attempt runtime)))
+
 ;; Execute one publication attempt.  Parent D restores the selected catalog,
 ;; stages and verifies the child, syncs selected data, then publishes control;
 ;; an existing child is rechecked and synced.  Return :published or :synced
@@ -155,6 +173,7 @@
                   (funcall (logical-slot-copy-cold-control-attempt-source-check attempt)))
                 (lambda () (logical-slot-copy-cold-control-sync-data attempt runtime))
                 :context context :install-prefix t :observer observer)
+
                (logical-slot-copy-cold-control-publish-target attempt runtime)
                (logical-slot-copy-cold-control-check-finished attempt runtime)
                (let ((*logical-slot-copy-verification-test-hook* nil))

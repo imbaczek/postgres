@@ -114,10 +114,11 @@
 (defun physical-reseed-follow-receipt-point (witness point)
   ;; Test callbacks run between checks of the complete frozen proof.
   (physical-reseed-follow-receipt-check witness)
-  (physical-reseed-follow-test-point
-   point (merge-pathnames "physical-reseed.retired"
-                          (retirement-startup-directory (receipt-witness-owner witness))))
-  (physical-reseed-follow-receipt-check witness))
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     point (merge-pathnames "physical-reseed.retired"
+                            (retirement-startup-directory (receipt-witness-owner witness))))
+    (physical-reseed-follow-receipt-check witness)))
 
 (defun physical-reseed-follow-receipt-claim (witness expected claim)
   ;; Claim the phase before any callback or effect can reenter the operation.

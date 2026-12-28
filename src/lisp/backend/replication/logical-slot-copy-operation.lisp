@@ -21,6 +21,8 @@
          (source (logical-slot-copy-capture-context capture))
          (derived (physical-bootstrap-derived-wal-image))
          (base-control (or derived (copy-seq (getf facts :control))))
+         (checksum-intent (if (getf (seventh (logical-slot-copy-control-fields base-control))
+                                    :page-checksum-version) 1 0))
          (recovery-control
            (physical-recovery-control-image
             0 (getf facts :system-id) (getf facts :timeline) 0
@@ -45,7 +47,8 @@
                    :timeline (getf facts :timeline) :checkpoint (getf facts :checkpoint)
                    :checkpoint-start (getf facts :checkpoint-start) :end (getf facts :end)
                    :next-xid (getf facts :next-xid) :source-pin (copy-seq (physical-source-pin-name pin))
-                   :files (nreverse files) :auth-policy-required 1 :logical-slot-copy-id copy-id))
+                   :files (nreverse files) :auth-policy-required 1 :checksum-intent checksum-intent
+                   :logical-slot-copy-id copy-id))
            (image (physical-bootstrap-manifest-image manifest))
            (digest (physical-store-update-digest #xCBF29CE484222325 image)))
       (recovery-check-manifest-schema manifest)

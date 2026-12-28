@@ -449,8 +449,8 @@ Validate the selected lineage before constructing the inventory."
 
 (defun physical-bootstrap-derived-wal-control (target)
   "Derive target control when source control contains local-only metadata.
-Validate an archive reference against the checkpoint, then remove it and the
-checksum qualification from the copied control. Preserve the other control facts,
+Validate an archive reference against the checkpoint, then remove local archive
+metadata from the copied control. Preserve the checksum version and other control facts,
 write and read back the tuple, and hash the target bytes. Return NIL when no
 derivation is needed. The source control remains unchanged."
   (multiple-value-bind (bytes expected) (physical-bootstrap-derived-wal-image)
@@ -599,7 +599,8 @@ outside the immutable file inventory. New manifests require these adjuncts."
                              :checkpoint checkpoint :checkpoint-start (wal-checkpoint-record-start checkpoint)
                              :end end :next-xid *next-xid*
                              :source-pin (if export-slot (wal-replication-slot-name export-slot)
-                                             (physical-source-pin-name pin)) :files files :auth-policy-required 1)))
+                                             (physical-source-pin-name pin)) :files files :auth-policy-required 1
+                             :checksum-intent (if (getf *wal-control-metadata* :page-checksum-version) 1 0))))
         (physical-bootstrap-test-point :before-manifest target)
         (let ((image (physical-bootstrap-manifest-image manifest)))
           (when pin

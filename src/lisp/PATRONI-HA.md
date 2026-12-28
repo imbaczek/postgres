@@ -192,3 +192,92 @@ goal, so M3 needed no query-path tuning.
 
 Final M3 source passed 2,839 Rove unit tests and the seven selected physical
 adoption tests, including controller file modes and SIGKILL replay boundaries.
+
+## P21 M4: divergent former-primary rejoin
+
+`--scenario dcs-divergent` makes an old primary commit a checkpointed row on a
+branch with both replica postmasters paused and its WAL senders disconnected.
+It then removes that primary's DCS contact, waits for its postmaster to stop,
+and resumes the two replicas. A new leader commits a different row. After the
+old Patroni loop resumes, the harness requires a successful `pg_rewind`, a new
+read-only postmaster on that node, the new row on all three nodes, and the old
+branch's row on none. It reconciles the client ledger and cold-opens the new
+leader after every controller and DCS process has exited. This is a same-host
+fault simulation; asynchronous acknowledgments on the discarded branch are
+recorded as loss, not claimed durable.
+
+Both engines use `bootstrap.initdb: [data-checksums]`. The native initdb wrapper
+persists checksum version 1 before its first clean shutdown. Base manifests
+carry the checksum intent to the promoted child control, and native promotion
+checks all catalog-referenced main and visibility pages before publishing that
+control. The harness reads `pg_controldata` on the initial and promoted leaders
+and requires checksum version 1. Native rewind accepts a Patroni-owned
+`standby.signal` on a clean former primary only when its controller adjuncts
+and reseed ownership are validated. The pinned Patroni rewind connection uses
+the `postgres` superuser because native physical source access requires
+`REPLICATION` or superuser; an operator-supplied rewind role needs that grant.
+
+On the RAM disk, paired successful divergent runs took 25.6 seconds for C
+former-primary rejoin and 208.6–218.7 seconds for native rejoin. Native
+failover itself took 16.4–18.4 seconds in these runs; C took 22.9 seconds from
+fault to a new acknowledged write in its successful run. Native `pg_rewind`
+peaked near 1.1 GiB RSS. Removing duplicate no-hook full-proof checks reduced
+one native rejoin from about 250 to 209 seconds; returning the already computed
+install-journal CRC removed a redundant encode/decode round trip but did not
+produce another clear end-to-end gain. Rewind remains an offline CPU and memory
+outlier against C. Its repeated full image proof reads are the next tuning
+candidate; a future change must keep fresh checks across every receive,
+publication and fault boundary.
+
+The focused `rewind-cli-partial-capture` case passed SIGKILL capture and repair
+cuts, journal resume, and target restart. `rewind-cli-target-archive` refused a
+missing target WAL segment and a truncated restore, left the old tree intact,
+then passed Patroni's `--restore-target-wal` path and restored the needed
+segment once. Native and C checksum-enabled smoke and switchover runs also
+passed, including checksum version 1 on each promoted leader and independent
+cold recovery. A first C switchover attempt encountered a transient local port
+bind collision during bootstrap; its fresh-port rerun passed.
+
+Checksum intent is authenticated across the base manifest, recovery control,
+selected child control and native `pg_controldata` readout. The child
+publication scan runs after the final test hook and immediately before the
+control rename. Cold logical-slot-copy publication rechecks the source file
+witness after its final scan. A live C1 logical import with a deliberately
+damaged relation page stopped before child-control publication; its source
+control remained canonical. C1 committed-source copy and standby export also
+passed, including a promoted child export with checksum version 1.
+
+The short-lived native `pg_rewind` now uses the server's 32 MiB GC interval
+while loading ASDF and collects loader garbage before work. In a concurrent
+RAM-disk divergent run, rewind peak RSS was 346 MiB and its CPU time was
+224.5 seconds, compared with about 1.1 GiB peak RSS before this change. The
+run reached 3-node reconciliation and promoted leader control verification; its
+only failure was teardown of the last Consul process after that process lost
+quorum and needed the harness's bounded SIGKILL fallback. The harness now
+accepts that explicit fallback after proving all owned processes exited.
+CPU and rejoin time remain above the target and need a quiet, paired tuning
+measurement before attributing any change to the GC interval.
+The same GC interval and loader collection in native `pg_controldata` yielded
+323 MiB peak RSS while reading a checksum-enabled stopped standby control.
+That utility read still took 51.5 seconds under concurrent qualification.
+An overloaded qualification run reached the 600-second rejoin observation
+deadline while `pg_rewind` was still active; teardown stopped it and accounted
+for all owned processes. A fresh run at the bounded ledger rate reached
+divergent failover at 15.4 seconds and old-primary rewind/rejoin at 195.3
+seconds, both measured from the scenario start. It recorded 629 client attempts
+and 20 acknowledged writes on the
+discarded branch, reconciled all three nodes, cold-opened the surviving
+leader with exactly 521 retained ledger rows, and exited with complete owned
+process cleanup. The ledger rate cap is 0.25 seconds between attempts per
+client; both clients continue probing throughout failover and rejoin.
+
+Final M4 source passed 2,839 Rove unit tests and the selected checksum,
+manifest, promotion, standby-export and logical-import cases. The full
+`t/physical-bootstrap.sh` shell test passed on the RAM disk, including the
+rejected old-version manifest fixtures. The three
+remaining selected physical-suite failures reproduce on the committed M3 tree
+without any M4 changes: fast XID owner termination, idempotent owned XID
+allocation and the hard-coded resource-checkpoint record position. They are
+tracked separately from this milestone. An earlier full physical-suite run
+loaded before the manifest fixture repairs; it was stopped after 1,920 test
+heads and is not counted as a final full-suite pass.

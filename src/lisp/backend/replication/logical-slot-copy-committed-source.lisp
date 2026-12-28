@@ -44,13 +44,13 @@
     (physical-recovery-check-base-forks
      (list :files (getf metadata :forks)) (make-hash-table :test #'eql))))
 
-(defun logical-slot-copy-check-committed-child (context evidence plan prefix control &key (include-control t))
+(defun logical-slot-copy-check-committed-child (context evidence plan prefix state &key (include-control t))
   "Check complete child WAL inventory, history and, when requested, control against exact bytes."
   ;; During parent-control reconciliation, check staged child files without
   ;; requiring the parent control file to contain the child image.
   (let* ((files (physical-promotion-checkpoint-files plan prefix))
          (child (getf plan :child))
-         (*physical-recovery-state* control)
+         (*physical-recovery-state* state)
          (observations nil))
     (unless (equal (mapcar #'first files) (wal-discover-segments child :timeline))
       (error "committed import child segment inventory differs from its plan"))
@@ -119,7 +119,7 @@ from D through clean F to resolve an absent C3 logical fact before classifying
 slots and checking complete child files. Recheck source observations."
   (logical-slot-copy-check-retained-source
    certificate evidence descriptor manifest control plan state metadata prefix generation store
-   (lambda () (logical-slot-copy-check-committed-child context evidence plan prefix control))))
+   (lambda () (logical-slot-copy-check-committed-child context evidence plan prefix state))))
 
 (defstruct (logical-slot-copy-committed-proof
             (:constructor %make-logical-slot-copy-committed-proof)

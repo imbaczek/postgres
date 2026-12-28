@@ -161,7 +161,8 @@ A reseed owner must hold a stopped target with no PID file."
       (physical-adoption-check-owner owner)))
 
 (defun physical-rewind-inspect-primary (owner)
-  (physical-inspect-clean-primary owner #'physical-rewind-check-reader))
+  (physical-inspect-clean-primary owner #'physical-rewind-check-reader
+                                  :allow-controller-signal t))
 
 (defun physical-rewind-check-archived-segment (directory-fd filename)
   (let ((facts (physical-image-file-facts directory-fd filename)))

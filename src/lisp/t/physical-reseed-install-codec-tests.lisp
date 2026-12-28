@@ -12,7 +12,7 @@
                                         (when (> (getf request :timeline) 1)
                                           (list (list (concatenate 'string "pg_wal/"
                                                                    (pg::timeline-history-filename (getf request :timeline)))
-                                                      1 333))))))
+                                                      1 333)))) :auth-policy-required 1 :checksum-intent 0))
          (entries (append '(("base" nil nil) ("global" nil nil) ("pg_wal" nil nil))
                           (loop for spec in (pg::physical-backup-metadata-bounds)
                                 for name = (first spec)

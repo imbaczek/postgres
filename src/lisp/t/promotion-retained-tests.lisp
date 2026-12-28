@@ -332,7 +332,7 @@
                          (declare (ignore old))
                          (incf calls)
                          (ok (= 2 (getf pending :timeline)))
-                         snapshot))
+                         (values snapshot 0)))
                  (let ((facts (pg::native-control-facts capture)))
                    (ok (= pg::+db-in-archive-recovery+ (getf facts :db-state)))
                    (ok (= 2 (getf facts :recovery-timeline)))
@@ -2346,7 +2346,8 @@
                               :cluster-identity "history-source" :timeline timeline
                               :checkpoint (first fields) :checkpoint-start (getf snapshot :start)
                               :end (second fields) :next-xid (getf snapshot :next-xid)
-                              :source-pin "inspect" :files files)))
+                              :source-pin "inspect" :files files
+                              :auth-policy-required 1 :checksum-intent 0)))
          (write-recovery-manifest-text target (pg::physical-bootstrap-manifest-text manifest))
          (pg::wal-atomic-write-bytes
           (merge-pathnames "recovery.required" target) (pg::physical-recovery-marker-bytes))
@@ -2537,7 +2538,8 @@
                               :cluster-identity "history-source" :timeline 2
                               :checkpoint (first fields) :checkpoint-start (getf snapshot :start)
                               :end (second fields) :next-xid (getf snapshot :next-xid)
-                              :source-pin "inspect" :files files)))
+                              :source-pin "inspect" :files files
+                              :auth-policy-required 1 :checksum-intent 0)))
          (write-recovery-manifest-text root (pg::physical-bootstrap-manifest-text manifest))
          (delete-file (pg::physical-restartpoint-pointer-path))
          (pg::wal-atomic-write-bytes

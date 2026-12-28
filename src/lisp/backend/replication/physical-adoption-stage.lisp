@@ -208,7 +208,8 @@ target which cannot be retried as an empty stage."
                                :timeline *wal-insert-timeline* :checkpoint *wal-checkpoint-lsn*
                                :checkpoint-start (getf state :checkpoint-start) :end *wal-durable-lsn*
                                :next-xid *next-xid* :source-pin source-pin
-                               :files (nreverse files) :auth-policy-required 1))
+                               :files (nreverse files) :auth-policy-required 1
+                               :checksum-intent (if (getf (getf state :metadata) :page-checksum-version) 1 0)))
                (image (physical-bootstrap-manifest-image manifest)))
           (physical-adoption-stage-test-point :before-manifest target)
           (wal-atomic-write-bytes (merge-pathnames "physical-backup.manifest" target) image)

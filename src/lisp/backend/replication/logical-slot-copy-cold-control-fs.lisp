@@ -145,6 +145,8 @@
          (when (eq phase :child)
            (setf (logical-slot-copy-cold-control-runtime-directory-synced runtime) t)))))))
 
+(declaim (ftype function logical-slot-copy-cold-control-verify-checksums))
+
 (defun logical-slot-copy-cold-control-rename-file (attempt runtime old temporary)
   (declare (notinline port-renameat))
   (logical-slot-copy-cold-control-runtime-record attempt runtime)
@@ -155,6 +157,11 @@
                (logical-slot-copy-cold-control-runtime-data-synced runtime)
                (logical-slot-copy-cold-control-runtime-child-complete runtime))
     (error "cold control rename requires complete pre-synced publication"))
+  (let ((binding (logical-slot-copy-cold-control-attempt-binding attempt)))
+    (logical-slot-copy-cold-control-verify-checksums
+     attempt runtime (getf binding :state) (getf binding :plan)
+     (logical-slot-copy-cold-control-attempt-context attempt)))
+  (logical-slot-copy-cold-control-file-check attempt runtime old temporary)
   (let ((before (physical-image-file-facts temporary))
         (global (logical-slot-copy-cold-control-runtime-global runtime)))
     (sb-sys:without-interrupts

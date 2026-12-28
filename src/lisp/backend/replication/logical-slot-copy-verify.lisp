@@ -23,6 +23,8 @@
                  (= (fourth source) (fifth source) (getf manifest :timeline))
                  (eql (getf manifest :system-id) (getf (seventh source) :system-id))
                  (= (physical-manifest-checkpoint-start manifest) (getf (third source) :start))
+                 (eql (getf manifest :checksum-intent)
+                      (if (getf (seventh base) :page-checksum-version) 1 0))
                  (equalp base (append (subseq source 0 6) (list metadata)))
                  (equalp (logical-slot-copy-descriptor-base-control descriptor)
                          (if derived-p

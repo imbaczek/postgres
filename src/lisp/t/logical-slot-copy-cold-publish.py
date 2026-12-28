@@ -15,10 +15,22 @@ api = catalog['api']
 standby = catalog['standby']
 OwnedLisp = catalog['OwnedLisp']
 string = catalog['string']
+LISP = standby['api']['LISP']
+require_checksum_control = runpy.run_path(
+    str(Path(__file__).with_name('logical-slot-copy-committed-source.py'))
+)['require_checksum_control']
+
+
+def start_with_checksums(peer):
+    if not catalog['peers']:
+        subprocess.run([str(LISP / 'bin/initdb'), '-D', str(peer.data),
+                        '--data-checksums'], check=True, timeout=90)
+        require_checksum_control(peer.data)
+    return catalog['start'](peer)
 
 
 def probe(peer, label, *args, kill=None, late_source=False, cut=None,
-          authority=None, syscall=None, timeout=90, **kwargs):
+           authority=None, syscall=None, timeout=90, **kwargs):
     forms = ['(require :asdf)',
              f'(push (uiop:ensure-directory-pathname {string(catalog["LISP"])}) asdf:*central-registry*)',
              '(asdf:load-system "pg")', '(in-package :pg)',
@@ -119,6 +131,8 @@ def matrix(peer, disposition):
     target.write_bytes(base)
     before = catalog['image'](peer.data)
     children = probe(peer, 'publish')
+    if '--checksums' in sys.argv:
+        require_checksum_control(peer.data)
     after = catalog['image'](peer.data)
     mutable = children | {'global/pg_catalog.dat', 'global/pg_catalog.tmp',
                           'global/pg_wal_control', 'global/pg_wal_control.tmp'}
@@ -192,7 +206,7 @@ CUTS = ('before-cold-control-create', 'after-cold-control-create',
 
 if __name__ == '__main__':
     cut_cases(sys.argv[1:], os.environ.get('PG_LISP_TEST_CASE_SHARD'))
-    OwnedLisp.start = catalog['start']
+    OwnedLisp.start = start_with_checksums if '--checksums' in sys.argv else catalog['start']
     standby['insert'] = catalog['insert']
     globals_for_run = api['run_healthy'].__globals__
     globals_for_run['probe'] = catalog['prepare']

@@ -93,6 +93,7 @@ def stop(process, signum=signal.SIGINT):
         try:
             process.wait(timeout=45)
         except subprocess.TimeoutExpired:
+            process._forced_cleanup = True
             process.kill()
             process.wait(timeout=5)
         return True
@@ -239,7 +240,8 @@ def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base):
         "log": {"level": "INFO", "type": "plain"},
         "restapi": {"listen": f"127.0.0.1:{api}", "connect_address": f"127.0.0.1:{api}"},
         "consul": {"host": f"127.0.0.1:{consul_port}", "register_service": False},
-        "bootstrap": {"dcs": {"ttl": 20, "loop_wait": 1, "retry_timeout": 3,
+        "bootstrap": {"initdb": ["data-checksums"],
+            "dcs": {"ttl": 20, "loop_wait": 1, "retry_timeout": 3,
             "postgresql": {"use_pg_rewind": True, "use_slots": True,
                 "parameters": {"wal_level": "replica", "max_wal_senders": 10,
                     "max_replication_slots": 10, "max_prepared_transactions": 0,
@@ -251,7 +253,7 @@ def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base):
             "authentication": {
                 "superuser": {"username": "postgres", "password": "test"},
                 "replication": {"username": "replicator", "password": "test"},
-                "rewind": {"username": "rewind_user", "password": "test"}},
+                "rewind": {"username": "postgres", "password": "test"}},
             "pg_hba": ["host all all 127.0.0.1/32 trust",
                        "host replication all 127.0.0.1/32 trust"],
             "parameters": {"max_connections": 100}}}
@@ -385,7 +387,7 @@ class LedgerWriter:
                 stream.write(json.dumps(entry) + "\n")
                 stream.flush()
                 next_id += 1
-                self.stop_requested.wait(0.05)
+                self.stop_requested.wait(0.25)
 
     def stop(self):
         self.stop_requested.set()
@@ -590,6 +592,142 @@ def dcs_contact_loss(root, apis, ports, old, consuls, database_handles, consul_p
     return candidate
 
 
+def hold_replica_group(root, index, handle, expected_pid):
+    """Stop the held postmaster and all its children in Patroni's own session."""
+    data = root / f"data-{index}"
+    pid = int((data / "postmaster.pid").read_text().splitlines()[0])
+    assert pid == expected_pid, "postmaster changed after opening its pidfd"
+    assert not pidfd_exited(handle)
+    assert str(data).encode() in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    group = os.getpgid(pid)
+    assert group != os.getpgrp() and os.getsid(pid) == group
+    assert not pidfd_exited(handle)
+    os.killpg(group, signal.SIGSTOP)
+    return pid, group
+
+
+def divergent_dcs_rejoin(root, apis, ports, old, nodes, consuls,
+                         database_handles, database_pids, consul_port, engine):
+    """Keep the old writer ahead of stopped replicas, then require rewind rejoin."""
+    replicas = [index for index in range(3) if index != old]
+    stopped_controllers = []
+    stopped_groups = {}
+    consul_stopped = False
+    old_controller_stopped = False
+    old_standby_group = None
+    old_pid = database_pids[old]
+    started = time.monotonic()
+    try:
+        for index in replicas:
+            nodes[index].send_signal(signal.SIGSTOP)
+            stopped_controllers.append(index)
+            stopped_groups[index] = hold_replica_group(root, index,
+                                                       database_handles[index], database_pids[index])
+        record_event(root, "replicas_stopped_for_divergence", nodes=replicas,
+                     pids={index: value[0] for index, value in stopped_groups.items()})
+        sender_source = ("pg_stat_replication" if engine == "c"
+                         else "pg_stat_get_wal_senders()")
+        sender_result = sql_query(ports[old], f"SELECT pid FROM {sender_source}")
+        assert "rows" in sender_result, f"sender status query: {sender_result}"
+        senders = sender_result["rows"]
+        for pid, in senders:
+            assert sql_query(ports[old], f"SELECT pg_terminate_backend({int(pid)})")["rows"] \
+                == [["t"]]
+        wait_for_sql("old leader has no replica sender",
+                     lambda limit: sql_query(ports[old],
+                                              f"SELECT count(*) FROM {sender_source}",
+                                             limit)["rows"] == [["0"]], timeout=15)
+        record_event(root, "replication_senders_terminated", count=len(senders))
+        require_query(ports[old], "INSERT INTO ha_smoke VALUES (5)")
+        require_query(ports[old], "CHECKPOINT")
+        record_event(root, "divergent_old_write", node=old, row=5)
+        record_event(root, "fault_injected", scenario="dcs-divergent", node=old)
+        consuls[old].send_signal(signal.SIGSTOP)
+        consul_stopped = True
+        wait_for("former primary demoted after DCS loss",
+                 lambda: pidfd_exited(database_handles[old]), timeout=80)
+        nodes[old].send_signal(signal.SIGSTOP)
+        old_controller_stopped = True
+        # A postmaster forked just before SIGSTOP can publish its pidfile after
+        # the controller stops and cascade the old fork to the candidates.
+        time.sleep(1)
+        old_standby_pidfile = root / f"data-{old}" / "postmaster.pid"
+        if old_standby_pidfile.exists():
+            try:
+                old_standby_pid = int(old_standby_pidfile.read_text().splitlines()[0])
+                if old_standby_pid != old_pid:
+                    handle = os.pidfd_open(old_standby_pid)
+                    try:
+                        if not pidfd_exited(handle):
+                            _, group = hold_replica_group(root, old, handle,
+                                                          old_standby_pid)
+                            old_standby_group = (group, handle)
+                            handle = None
+                            record_event(root, "old_standby_held", pid=old_standby_pid)
+                    finally:
+                        if handle is not None:
+                            os.close(handle)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        for index in replicas:
+            pid, group = stopped_groups[index]
+            assert not pidfd_exited(database_handles[index]), f"held replica n{index} exited"
+            os.killpg(group, signal.SIGCONT)
+        stopped_groups.clear()
+        for index in stopped_controllers:
+            nodes[index].send_signal(signal.SIGCONT)
+        stopped_controllers.clear()
+        candidate = wait_promoted_leader(root, apis, old, consul_port,
+                                         old_handle=database_handles[old])
+        require_query(ports[candidate], "INSERT INTO ha_smoke VALUES (2)")
+        assert sql_query(ports[candidate],
+                         "SELECT count(*) FROM ha_smoke WHERE id=5")["rows"] == [["0"]], \
+            "divergent old write reached candidate"
+        record_event(root, "divergent_failover", old=old, candidate=candidate,
+                     seconds=time.monotonic() - started)
+    finally:
+        for index, (_, group) in stopped_groups.items():
+            if not pidfd_exited(database_handles[index]):
+                try:
+                    os.killpg(group, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+        if consul_stopped:
+            consuls[old].send_signal(signal.SIGCONT)
+        if old_standby_group is not None:
+            group, handle = old_standby_group
+            try:
+                if not pidfd_exited(handle):
+                    try:
+                        os.killpg(group, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+            finally:
+                os.close(handle)
+        for index in stopped_controllers:
+            nodes[index].send_signal(signal.SIGCONT)
+        if old_controller_stopped:
+            nodes[old].send_signal(signal.SIGCONT)
+    old_data = root / f"data-{old}"
+    wait_for("divergent former primary rejoins read only",
+             lambda: ready_roles(apis, consul_port, f"p21-{root.name}") is not None
+             and roles(apis)[old] == "replica", timeout=600 if engine == "native" else 130)
+    new_pid = capture_restarted_database(old_data, old_pid, database_handles,
+                                         "divergent former primary restarted", 10)
+    for index in range(3):
+        wait_for_sql(f"node {index} visible divergent failover write",
+                     lambda limit, i=index: observed(ports[i], 2, limit), timeout=45)
+        assert sql_query(ports[index],
+                         "SELECT count(*) FROM ha_smoke WHERE id=5")["rows"] == [["0"]], \
+            "divergent old write survived rewind"
+    assert sql_query(ports[old], "INSERT INTO ha_smoke VALUES (4)")["error"] == "25006"
+    log = (root / f"patroni-{old}.log").read_text()
+    assert "pg_rewind exit code=0" in log, "Patroni did not complete pg_rewind"
+    record_event(root, "divergent_rejoined_by_rewind", old=old, candidate=candidate,
+                 new_pid=new_pid, seconds=time.monotonic() - started)
+    return candidate
+
+
 def cold_open_leader(root, postgres, candidate, port, expected, cache=None):
     """Reopen the survivor without Patroni or Consul and check exact ledger IDs."""
     environment = dict(os.environ)
@@ -640,6 +778,16 @@ def unused_loopback_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def require_checksum_control(root, bin_dir, index):
+    result = subprocess.run([str(bin_dir / "pg_controldata"), str(root / f"data-{index}")],
+                            capture_output=True, text=True, check=True, timeout=90)
+    line = next((line for line in result.stdout.splitlines()
+                 if line.startswith("Data page checksum version:")), None)
+    if line is None or line.partition(":")[2].strip() != "1":
+        raise AssertionError(f"node {index} did not publish checksum version 1: {result.stdout}")
+    record_event(root, "checksum_control", node=index, version=1)
 
 
 def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_seconds):
@@ -769,6 +917,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         (root / "ready-roles.json").write_text(json.dumps(current))
         leader = next(index for index, role in enumerate(current) if role in ("leader", "primary"))
         record_event(root, "ready", roles=current, leader=leader)
+        require_checksum_control(root, bin_dir, leader)
         require_query(ports[leader], "CREATE TABLE ha_smoke (id integer PRIMARY KEY)")
         require_query(ports[leader], "CREATE TABLE ha_ledger (id bigint PRIMARY KEY)")
         require_query(ports[leader], "INSERT INTO ha_smoke VALUES (1)")
@@ -778,7 +927,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                          lambda limit, i=index: observed(ports[i], 1, limit), timeout=45)
             record_event(root, "read", node=index, row=1)
         print(f"Patroni 3/3 role and read after write PASS leader=n{leader}", flush=True)
-        if scenario in ("switchover", "primary-crash", "dcs-loss") or cut:
+        if scenario in ("switchover", "primary-crash", "dcs-loss", "dcs-divergent") or cut:
             writers = [LedgerWriter(root, apis, ports),
                        LedgerWriter(root, apis, ports, fixed_node=leader)]
             for writer in writers:
@@ -824,6 +973,16 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             cold_candidate = candidate
             cold_expected = finish_ledger(root, writers, ports,
                                           leader, candidate, allow_loss=True)
+        elif scenario == "dcs-divergent":
+            candidate = divergent_dcs_rejoin(root, apis, ports, leader, nodes,
+                                               consuls, database_handles,
+                                               manifest["database_pids"],
+                                               base + (leader + 1) % 3, engine)
+            cold_candidate = candidate
+            cold_expected = finish_ledger(root, writers, ports,
+                                           leader, candidate, allow_loss=True)
+        if cold_candidate is not None:
+            require_checksum_control(root, bin_dir, cold_candidate)
     finally:
         cleanup_errors = []
         for writer in writers:
@@ -888,11 +1047,18 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                                       and index == leader else 0)
                for index, process in enumerate(nodes)), "Patroni did not exit as scheduled"
     assert all(pid is None for pid in database_pids), "a postmaster outlived Patroni"
-    expected_database_processes = 4 if scenario in ("switchover", "dcs-loss") or cut else 3
+    expected_database_processes = (4 if scenario in ("switchover", "dcs-loss",
+                                                "dcs-divergent") or cut else 3)
     assert len(database_exited) == expected_database_processes and all(database_exited), \
         "a held postmaster process survived"
     assert len(consuls) == 3 and all(consul_signaled), "Consul exited before shutdown"
-    assert all(process.returncode == 1 for process in consuls), "Consul did not shut down cleanly"
+    # The final Consul can wait indefinitely for its departed quorum. stop()
+    # force-kills it after 45 seconds; both outcomes leave no owned process.
+    assert all(process.returncode == 1 or
+               (process.returncode == -signal.SIGKILL and
+                getattr(process, "_forced_cleanup", False))
+               for process in consuls), \
+        "Consul cleanup left an unexpected exit status"
     if cold_expected is not None:
         cold_postgres = source / "pg-lisp.sh" if engine == "native" else bin_dir / "postgres"
         cold_open_leader(root, cold_postgres, cold_candidate, unused_loopback_port(),
@@ -920,7 +1086,7 @@ def main():
     parser.add_argument("--c-bin", type=Path, required=True)
     parser.add_argument("--engine", choices=("native", "c"), default="native")
     parser.add_argument("--scenario", choices=("smoke", "switchover", "primary-crash",
-                                               "dcs-loss",
+                                                "dcs-loss", "dcs-divergent",
                                               "cut-after-evacuation-rename",
                                               "cut-after-installation-rename",
                                               "cut-after-follow-journal-rename"),

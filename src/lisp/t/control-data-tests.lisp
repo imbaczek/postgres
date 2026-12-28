@@ -281,7 +281,7 @@
                      (declare (ignore old))
                      (incf calls)
                      (assert (= 300 (getf control :applied)))
-                     snapshot))
+                     (values snapshot 0)))
              (dolist (fact (list '(:resource-parameters (133 11 13 0 153)
                                    :resource-lsn 250 :resource-timeline 1) nil))
                (setf (second capture)

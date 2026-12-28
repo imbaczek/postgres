@@ -1223,32 +1223,41 @@ throughout replay and shutdown."
 
 (defun run-native-initdb (arguments)
   "Build a clean primary in a fresh staging directory without starting listeners."
-  (unless (and (= (length arguments) 2) (equal (first arguments) "-D"))
-    (error "native initialization requires -D STAGE"))
-  (let ((directory (directory-pathname (second arguments))))
-    (native-initdb-check-stage directory nil)
-    (multiple-value-bind (host port pgdata control-port control-socket swank-port swank-bind-address
-                          temp-file-limit sort-arena-limit max-slot-wal-keep-bytes settings native overrides)
-        (parse-args arguments)
-      (declare (ignore pgdata control-port control-socket swank-port swank-bind-address
-                       temp-file-limit sort-arena-limit max-slot-wal-keep-bytes))
-      (let ((*shutdown-finalizing-p* t))
-        (call-with-physical-reseed-offline-startup
-         directory
-         (lambda ()
-           (authentication-preflight-startup settings)
-           (startup-install-initial-settings settings native overrides)
-           (startup-install-resource-capacity settings)
-           (postmaster-own-data-directory host port :startup-before-pid
-                                          (lambda () (native-initdb-check-stage directory '(".pg_lisp.lock"))))
-           (startup-complete-authentication)
-           (initialize-primary-storage)
-           (prepare-primary-shutdown)
-           (with-open-file (stream (merge-pathnames "postgresql.conf" directory)
-                                   :direction :output :if-exists :error)
-             (write-line "# Native pg-lisp configuration." stream)
-             (fsync-stream stream))
-           (fsync-directory directory))))))
+  (let* ((checksums (member "--data-checksums" arguments :test #'equal))
+         (startup-arguments (remove "--data-checksums" arguments :test #'equal)))
+    (unless (and (= (length arguments) (if checksums 3 2))
+                 (= (length startup-arguments) 2)
+                 (equal (first startup-arguments) "-D"))
+      (error "native initialization requires -D STAGE and optional --data-checksums"))
+    (let ((directory (directory-pathname (second startup-arguments))))
+      (native-initdb-check-stage directory nil)
+      (multiple-value-bind (host port pgdata control-port control-socket swank-port swank-bind-address
+                            temp-file-limit sort-arena-limit max-slot-wal-keep-bytes settings native overrides)
+          (parse-args startup-arguments)
+        (declare (ignore pgdata control-port control-socket swank-port swank-bind-address
+                         temp-file-limit sort-arena-limit max-slot-wal-keep-bytes))
+        (let ((*shutdown-finalizing-p* t))
+          (call-with-physical-reseed-offline-startup
+           directory
+           (lambda ()
+             (authentication-preflight-startup settings)
+             (startup-install-initial-settings settings native overrides)
+             (startup-install-resource-capacity settings)
+             (postmaster-own-data-directory host port :startup-before-pid
+                                            (lambda () (native-initdb-check-stage directory '(".pg_lisp.lock"))))
+             (startup-complete-authentication)
+             (initialize-primary-storage)
+             (when checksums
+               (setf *wal-control-metadata*
+                     (append (make-wal-control-metadata
+                              (catalog-system-identifier) +db-in-production+)
+                             (list :page-checksum-version 1))))
+             (prepare-primary-shutdown)
+             (with-open-file (stream (merge-pathnames "postgresql.conf" directory)
+                                     :direction :output :if-exists :error)
+               (write-line "# Native pg-lisp configuration." stream)
+               (fsync-stream stream))
+             (fsync-directory directory)))))))
   (sb-ext:exit :code 0))
 
 (defun initialize-statement-statistics (settings)

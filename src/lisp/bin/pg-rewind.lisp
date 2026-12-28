@@ -1,6 +1,12 @@
 (require :asdf)
 (asdf:load-asd (merge-pathnames "../pg.asd" *load-truename*))
+;; Rewind is a short-lived offline utility; use the server launcher's GC
+;; ceiling while ASDF loads, then discard the loader's transient objects.
+(setf (sb-ext:bytes-consed-between-gcs)
+      (min (sb-ext:bytes-consed-between-gcs) (* 32 1024 1024)))
 (asdf:load-system "pg")
+
+(sb-ext:gc)
 
 ;;;; Capture and install a native rewind image, then configure the target to follow.
 ;;;; Durable attempt and install journals are owned by the reseed backend.
@@ -250,7 +256,8 @@ Use --finish for offline configuration handback, including after receipt consump
         (write-line "pg_rewind: target is ready to follow the source")
         0)
     (error (condition)
-      (format *error-output* "~&pg_rewind: native rewind failed (~a)~%" (type-of condition))
+      (format *error-output* "~&pg_rewind: native rewind failed (~a)~%"
+              (type-of condition))
       1)))
 
 (sb-ext:exit :code (native-rewind-main (uiop:command-line-arguments)))

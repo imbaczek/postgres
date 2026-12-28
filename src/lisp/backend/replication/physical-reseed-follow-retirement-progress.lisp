@@ -172,12 +172,13 @@
 
 (defun physical-reseed-follow-retirement-archive-point (witness point)
   (physical-reseed-follow-retirement-archive-check witness)
-  (physical-reseed-follow-test-point
-   point (merge-pathnames
-          (if (zerop (retirement-archive-step witness))
-              "physical-reseed.install" "physical-reseed.attempt")
-          (retirement-startup-directory (retirement-intent-owner (retirement-archive-intent witness)))))
-  (physical-reseed-follow-retirement-archive-check witness))
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     point (merge-pathnames
+            (if (zerop (retirement-archive-step witness))
+                "physical-reseed.install" "physical-reseed.attempt")
+            (retirement-startup-directory (retirement-intent-owner (retirement-archive-intent witness)))))
+    (physical-reseed-follow-retirement-archive-check witness)))
 
 (defun physical-reseed-follow-retirement-archive-sync (witness role)
   (declare (notinline sb-posix:fsync))

@@ -179,7 +179,8 @@ only E = fork for a stopped former primary; rewind requires E > fork."
                        (= (timeline-history-entry-timeline (second child-history)) timeline))
             (error "source rewind origin does not match its timeline history"))))
       (let ((proof (physical-prove-clean-primary-origin
-                    target origin #'physical-rewind-check-reader)))
+                    target origin #'physical-rewind-check-reader
+                    :allow-controller-signal t)))
         (physical-reseed-source-identity client (list :system-id system :timeline child)
                                          :current-timeline t)
         (values origin fork child proof)))))

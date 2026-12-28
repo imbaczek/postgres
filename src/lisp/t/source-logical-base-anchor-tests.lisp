@@ -338,7 +338,7 @@
 (defun source-logical-anchor-test-manifest ()
   (list :version 3 :system-id 42 :cluster-identity "anchor-source" :timeline 1
         :checkpoint 376 :checkpoint-start 256 :end 376 :next-xid 42
-        :source-pin "anchor_copy" :files (list (list "pg_wal/000000010000000000000000.wal" 376 0))))
+        :source-pin "anchor_copy" :files (list (list "pg_wal/000000010000000000000000.wal" 376 0)) :auth-policy-required 1 :checksum-intent 0))
 
 (defun call-with-source-logical-anchor-base (enabled function &key (system-id 123) (checkpoint-status :unknown) separate-witness-segment)
   (call-with-promotion-fixture
@@ -500,9 +500,9 @@
     (let ((fact (source-logical-anchor-test-fact t 0)))
       (setf (getf fact :through) 376)
       (let ((text (pg::physical-logical-encode-base-anchor fact)))
-        (dolist (auth '(nil t))
-          (let ((plain (append (source-logical-anchor-test-manifest)
-                               (when auth (list :auth-policy-required 1)))))
+        (dolist (checksum '(0 1))
+          (let ((plain (source-logical-anchor-test-manifest)))
+            (setf (getf plain :checksum-intent) checksum)
             (ok (eq plain (pg::recovery-check-manifest-schema plain)))
             (let* ((anchored (append plain (list :logical-base-anchor (copy-seq text))))
                    (request (list :name "anchor_copy" :cluster-identity "anchor-source"
@@ -524,9 +524,11 @@
       (setf (getf fact :through) 376)
       (let* ((text (pg::physical-logical-encode-base-anchor fact))
              (base (source-logical-anchor-test-manifest))
-             (good (append base (list :auth-policy-required 1 :logical-base-anchor text))))
+             (good (append base (list :logical-base-anchor text))))
         (dolist (bad (list (append good (list :logical-base-anchor text))
-                           (append base (list :logical-base-anchor text :auth-policy-required 1))
+                           (let ((copy (copy-list base)))
+                             (remf copy :checksum-intent)
+                             (append copy (list :logical-base-anchor text :checksum-intent 0)))
                            (append base (list :logical-base-anchor nil))
                            (append base (list :logical-base-anchor (string-downcase text)))
                            (append base (list :logical-base-anchor (subseq text 1)))))

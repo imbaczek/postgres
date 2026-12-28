@@ -225,7 +225,9 @@ archive reference; pending promotion may retain one."
                    (equal snapshot actual)
                    (= (physical-manifest-checkpoint-start manifest)
                       (wal-checkpoint-record-start checkpoint actual))
-                   (or (eql 3 (getf control :phase)) (null (getf metadata :retained-reference))))
+                   (or (eql 3 (getf control :phase)) (null (getf metadata :retained-reference)))
+                   (eql (getf manifest :checksum-intent)
+                        (if (getf metadata :page-checksum-version) 1 0)))
         (error "native recovery control differs from its immutable base checkpoint"))
       (when (> insertion 1)
         (native-control-manifest-file
@@ -238,7 +240,8 @@ archive reference; pending promotion may retain one."
   "Select the authenticated source checkpoint for recovery control.
 Ordinary recovery may use the base copy. Pending promotion requires its exact
 version 4 generation, applied position and next XID, and validates any retained
-archive without registering it or changing files."
+archive without registering it or changing files.
+Return the selected checkpoint and the authenticated base checksum intent."
   (multiple-value-bind (manifest digest) (recovery-read-manifest *pgdata*)
     (recovery-check-manifest-schema manifest)
     (unless (and (every (lambda (key) (eql (getf control key) (getf manifest key)))
@@ -258,7 +261,8 @@ archive without registering it or changing files."
         (physical-promotion-check-pending-retained control metadata))
       (when (and metadata (> (getf metadata :lsn) (getf control :applied)))
         (error "restartpoint is ahead of durable recovery control"))
-      (or (getf metadata :source-checkpoint) snapshot))))
+      (values (or (getf metadata :source-checkpoint) snapshot)
+              (getf manifest :checksum-intent)))))
 
 (defun native-control-facts (capture)
   "Validate CAPTURE and return the facts used by native pg_controldata.
@@ -283,7 +287,7 @@ and then the verified selected checkpoint for a standby. Never use local setting
            (state (getf metadata :db-state))
            (time (getf metadata :state-time))
            (resources (wal-control-resource-parameters metadata))
-           (recovery-lsn 0) (recovery-timeline 0))
+           (recovery-lsn 0) (recovery-timeline 0) (checksum-intent nil))
       (when (and (null control)
                  (or (third capture) (fourth capture) (fifth capture)
                      (and (seventh capture)
@@ -303,8 +307,12 @@ and then the verified selected checkpoint for a standby. Never use local setting
            (error "recovery control lacks its required marker"))
          (when (and metadata (/= system-id (getf control :system-id)))
            (error "recovery and base control system identifiers differ"))
-         (setf snapshot (native-control-recovery-checkpoint control snapshot)
-               resources (or (wal-control-resource-parameters (getf control :resource-fact))
+         (multiple-value-bind (checked-snapshot intent)
+             (native-control-recovery-checkpoint control snapshot)
+           (unless (eql intent (if (getf metadata :page-checksum-version) 1 0))
+             (error "recovery checksum intent differs from its active control"))
+           (setf snapshot checked-snapshot checksum-intent intent))
+         (setf resources (or (wal-control-resource-parameters (getf control :resource-fact))
                              (wal-control-resource-parameters snapshot))
                state (getf control :db-state) time (getf control :state-time)
                system-id (getf control :system-id)
@@ -315,7 +323,9 @@ and then the verified selected checkpoint for a standby. Never use local setting
                             (wal-checkpoint-record-start checkpoint nil))
             :checkpoint-timeline (if snapshot (getf snapshot :timeline) checkpoint-id) :snapshot snapshot
             :resource-parameters resources
-            :page-checksum-version (unless control (getf metadata :page-checksum-version))
+            :page-checksum-version (if (native-control-recovery-role-p control insertion)
+                                       (when (eql checksum-intent 1) 1)
+                                       (getf metadata :page-checksum-version))
             :recovery-lsn recovery-lsn :recovery-timeline recovery-timeline))))
 
 (defun native-control-read (directory)

@@ -88,7 +88,7 @@
         :checkpoint 152 :checkpoint-start 32 :end 152 :next-xid 3 :source-pin "copy"
         :files (copy-tree '(("PG_VERSION" 3 9)
                             ("pg_wal/000000070000000000000000.wal" 152 9)
-                            ("pg_wal/00000007.history" 30 9)))))
+                            ("pg_wal/00000007.history" 30 9))) :auth-policy-required 1 :checksum-intent 0))
 
 (deftest child-bootstrap-manifest-binds-timeline-to-paths-and-tip-history
     (let ((manifest (child-bootstrap-sample-manifest)))

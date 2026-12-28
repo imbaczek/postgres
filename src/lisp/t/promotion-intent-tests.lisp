@@ -75,7 +75,7 @@
                (let* ((manifest (list :version 3 :system-id system-id :cluster-identity "history-source"
                                       :timeline 1 :checkpoint 152 :checkpoint-start 32
                                       :end 152 :next-xid 50 :source-pin "copy"
-                                      :files (getf pg::*physical-recovery-state* :files)))
+                                      :files (getf pg::*physical-recovery-state* :files) :auth-policy-required 1 :checksum-intent 0))
                       (text (pg::physical-bootstrap-manifest-text manifest)))
                  (write-recovery-manifest-text root text)
                  (let ((digest (nth-value 1 (pg::recovery-read-manifest root))))
