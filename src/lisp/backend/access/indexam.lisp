@@ -19,7 +19,8 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
                        :vacuum 'gin-vacuum-delete-from-store
                        :open 'gin-open-scan :next 'gin-next-tid :close 'gin-close-scan)
         (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range
-                       :init 'brin-init :build 'build-brin-index)))
+                       :init 'brin-init :build 'build-brin-index
+                       :insert 'brin-insert-unlocked :insert-batch 'brin-insert-batch-unlocked)))
 
 (defun index-access-method (method)
   (or (find method +index-access-methods+ :key #'index-am-name)
@@ -124,7 +125,7 @@ right types in pg_amop.dat order. Each pair uses B-tree strategies 1–5.")
           (pg-index-pages-per-range index) (getf ast :pages-per-range))
     index))
 
-(defun validate-restored-index-methods (database &key require-available)
+(defun validate-restored-index-methods (database)
   "Check class identity against the heap type before any restored index can be opened.
 The catalog and relfile carry independent identities. Check the latter on page access."
   (let ((tables nil))
@@ -140,7 +141,6 @@ The catalog and relfile carry independent identities. Check the latter on page a
                (let ((owner (gethash (pg-index-table-oid index) tables))
                      (entry (assoc class +lossy-index-classes+)))
                  (unless (and entry (eq method (sixth entry))
-                              (or (not require-available) (index-am-insert (index-access-method method)))
                               (or (not pages) (and (eq method :brin) (valid-pages-per-range-p pages)))
                               (not (or (pg-index-unique-p index) (pg-index-constraint-p index)
                                        (pg-index-primary-p index) (pg-index-nulls-not-distinct-p index)
@@ -152,10 +152,8 @@ The catalog and relfile carry independent identities. Check the latter on page a
                             (pg-index-name index)))))))
 
 (defun check-index-storage-method (ast)
-  "Reject a missing storage implementation before reserving an identity."
-  (unless (and (supported-index-options-p ast)
-               (or (eq :btree (getf ast :method :btree))
-                   (index-am-insert (index-access-method (getf ast :method)))))
+  "Check the method's restrictions before reserving an identity."
+  (unless (supported-index-options-p ast)
     (ereport "0A000" "unsupported index definition for access method ~a"
              (string-downcase (getf ast :method :btree)))))
 

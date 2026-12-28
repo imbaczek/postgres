@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 import struct
 
-from partitioning import Connection, Pair, c_server, copy_into, owned_server, wait_on_relation
+from interop.control_client import ControlClient
+from partitioning import Connection, Pair, c_server, copy_into, owned_server, wait_for, wait_on_relation
 from binary_values import bind, cycle, frame, parse
 from parking_wire import explain_text
 
@@ -136,6 +137,112 @@ def brin_catalog(db):
                     f"WHERE a.amprocfamily IN (4054,4059) AND a.amproclefttype IN {types} ORDER BY a.oid")
     assert len(procedures) == 24 and [int(r[4]) for r in procedures] == [1, 2, 3, 4] * 6
     print("PASS BRIN min/max catalog, 90 operators and 24 support entries", flush=True)
+
+
+def brin_maintenance(db):
+    catalog = db("SELECT oid,proname,proargtypes::text,prorettype,proisstrict,provolatile,proparallel,prosrc "
+                 "FROM pg_proc WHERE oid IN (3952,3999,4014) ORDER BY oid")
+    assert len(catalog) == 3
+    db("CREATE TABLE br_ctl(v int PRIMARY KEY) WITH (autovacuum_enabled=false)")
+    db("CREATE INDEX br_ctl_idx ON br_ctl USING brin(v) WITH (pages_per_range = 2)")
+    check_index_identity(db, "br_ctl_idx", "brin", "int4_minmax_ops")
+    db("SELECT pg_get_indexdef('br_ctl_idx'::regclass)")
+    summarize = "SELECT brin_summarize_new_values('br_ctl_idx')"
+    assert db(summarize) == [["0"]]
+    db("INSERT INTO br_ctl VALUES (1)")
+    assert db(summarize) == [["0"]]
+    db("INSERT INTO br_ctl SELECT i FROM generate_series(2,1000) s(i)")
+    assert db("SELECT pg_relation_size('br_ctl') / 8192") == [["5"]]
+    assert db("SELECT brin_summarize_range('br_ctl_idx',3)") == [["1"]]
+    assert db("SELECT brin_summarize_range('br_ctl_idx',2)") == [["0"]]
+    assert db("SELECT brin_summarize_range('br_ctl_idx',6)") == [["0"]]
+    assert db("SELECT brin_summarize_range('br_ctl_idx',5)") == [["1"]]
+    assert db(summarize) == [["0"]]
+    db("BEGIN")
+    db("SELECT brin_desummarize_range('br_ctl_idx',3)")
+    db("ROLLBACK")
+    db("SELECT brin_desummarize_range('br_ctl_idx',1)")
+    db("SELECT brin_desummarize_range('br_ctl_idx',1000000)")
+    db.restart()
+    assert db("SELECT brin_summarize_range('br_ctl_idx',4294967295)") == [["2"]]
+    assert db(summarize) == [["0"]]
+    db("SELECT brin_summarize_range('br_ctl_idx',NULL),brin_desummarize_range(NULL,1)")
+    for func, too_far in (("summarize", 4294967296), ("desummarize", 4294967295)):
+        for arg in (-1, too_far):
+            db(f"SELECT brin_{func}_range('br_ctl_idx',{arg})", "22003")
+        for name in ("br_ctl", "br_ctl_pkey", "pg_class"):
+            db(f"SELECT brin_{func}_range('{name}',1)", "42809")
+        db(f"SELECT brin_{func}_range(987654321::regclass,0)", "XX000")
+    db("BEGIN")
+    db("TRUNCATE br_ctl")
+    db("INSERT INTO br_ctl VALUES(55)")
+    db("SELECT brin_desummarize_range('br_ctl_idx',0)")
+    assert db(summarize) == [["1"]]
+    db("ROLLBACK")
+    assert db(summarize) == [["0"]]
+    assert db("SELECT count(*) FROM br_ctl") == [["1000"]]
+    db("BEGIN")
+    db("CREATE INDEX br_new ON br_ctl USING brin(v)")
+    db("SELECT brin_desummarize_range('br_new',0)")
+    assert db("SELECT brin_summarize_new_values('br_new')") == [["1"]]
+    db("COMMIT")
+    assert db("SELECT brin_summarize_new_values('br_new')") == [["0"]]
+    db("DROP TABLE br_ctl")
+    print("PASS BRIN boundaries, manual summary controls, staged storage, rollback and restart", flush=True)
+
+
+def brin_writer_race(server, writer):
+    """Stop after the scan, then widen both ends and add a NULL before publication."""
+    point = "brin-before-publication"
+    marker = server.data / "pg_wal" / f"test-paused-{point}"
+    resume = server.data / "pg_wal" / f"test-resume-{point}"
+    control = ControlClient(server.control_socket).control
+    control(f'(load "{Path(__file__).resolve().with_name("lossy-index-measurement.lisp")}")')
+    writer.query("CREATE TABLE br_live(id int, v int) WITH (autovacuum_enabled=false)")
+    writer.query("INSERT INTO br_live VALUES (1,1),(2,2)")
+    writer.query("CREATE INDEX br_live_idx ON br_live USING brin(v) WITH (pages_per_range=64)")
+    node = int(writer.query("SELECT relfilenode FROM pg_class WHERE relname='br_live_idx'")[0][0])
+
+    def check_bounds(expected):
+        result = control(f"(inspect-brin-range {node} 10105 64 0)")
+        assert f"BOUNDS={expected}\n" in result, result
+
+    summarize = "SELECT brin_summarize_new_values('br_live_idx')"
+    with ExitStack() as stack:
+        worker, vacuum = [stack.enter_context(closing(Connection(server.port))) for _ in range(2)]
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+        pid, vacuum_pid = (db.query("SELECT pg_backend_pid()")[0][0] for db in (worker, vacuum))
+        for cancel in (False, True):
+            writer.query("SELECT brin_desummarize_range('br_live_idx',0)")
+            assert not marker.exists() and not resume.exists()
+            control(f'(setf *wal-test-pause-at* "{point}")')
+            task = pool.submit(worker.observe, summarize)
+            try:
+                wait_for(point, marker.exists)
+                if cancel:
+                    writer.query("INSERT INTO br_live VALUES(5,9999)")
+                    assert writer.query(f"SELECT pg_cancel_backend({pid})") == [["t"]]
+                else:
+                    writer.query("INSERT INTO br_live VALUES(3,7000),(4,NULL)")
+                    writer.query("UPDATE br_live SET v=-4000 WHERE id=2")
+                    cleanup = pool.submit(vacuum.query, "VACUUM br_live")
+                    wait_on_relation(writer, vacuum_pid, cleanup, reader_held=True)
+            finally:
+                control("(setf *wal-test-pause-at* nil)")
+                resume.touch()
+            result = task.result(10)
+            if cancel:
+                assert result == ("error", "57014"), result
+                check_bounds("9999,9999,NIL,T")
+                assert writer.query(summarize) == [["1"]]
+                check_bounds("-4000,9999,T,NIL")
+            else:
+                assert result[0] == "rows" and result[2] == [["1"]], result
+                cleanup.result(10)
+                check_bounds("-4000,7000,T,NIL")
+            assert writer.query(summarize) == [["0"]]
+    writer.query("DROP TABLE br_live")
+    print("PASS BRIN publication raced with INSERT, UPDATE, NULL, VACUUM and cancellation", flush=True)
 
 
 def gin_partitions(db):
@@ -281,6 +388,8 @@ def main():
         with owned_server() as server, closing(Pair(server, reference)) as db:
             gin_catalog(db)
             brin_catalog(db)
+            brin_maintenance(db)
+            brin_writer_race(server, db.local)
             gin_checks(db)
             gin_partitions(db)
             gin_race(db, port)

@@ -470,7 +470,8 @@ Keep survivors and uncertain layouts for normal predicate evaluation."
                 (progn (check-for-interrupts) nil)
                 t)))))))
 
-(defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only heap-tuples-p)
+(defun map-index-build-entries (idx table snapshot removal-horizon function
+                                &key keys-only heap-tuples-p (first-block 0) past-block)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values.
 HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
   (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
@@ -482,25 +483,25 @@ HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
          (reader (and keys-only (make-index-build-key-reader idx columns my-xid)))
          (filter (unless reader (index-build-raw-filter idx columns)))
          (predicate-columns (index-build-predicate-columns idx)))
-    (dotimes (block (buf-nblocks heap))
-      (check-for-interrupts)
-      (with-buf-read-page (page heap block :main scratch handle)
-        (when page
-          (do-live-page-items (page offnum off len)
-            (let ((key (and reader (funcall reader page off len))))
-              (if key
-                  (unless (eq key :excluded) (funcall function block offnum key nil nil))
-                  (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
-                    (when (and tuple
-                               (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
-                                   (not (tuple-prunable-p (htup-xmin tuple)
-                                                          (htup-xmax tuple)
-                                                          removal-horizon))))
-                      (if heap-tuples-p
-                          (funcall function block offnum tuple)
-                          (multiple-value-bind (key vals)
-                              (index-build-key idx table tuple snapshot predicate-columns)
-                            (when key (funcall function block offnum key tuple vals))))))))))))))
+    (loop for block from first-block below (or past-block (buf-nblocks heap))
+          do (check-for-interrupts)
+             (with-buf-read-page (page heap block :main scratch handle)
+               (when page
+                 (do-live-page-items (page offnum off len)
+                   (let ((key (and reader (funcall reader page off len))))
+                     (if key
+                         (unless (eq key :excluded) (funcall function block offnum key nil nil))
+                         (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
+                           (when (and tuple
+                                      (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
+                                          (not (tuple-prunable-p (htup-xmin tuple)
+                                                                 (htup-xmax tuple)
+                                                                 removal-horizon))))
+                             (if heap-tuples-p
+                                 (funcall function block offnum tuple)
+                                 (multiple-value-bind (key vals)
+                                     (index-build-key idx table tuple snapshot predicate-columns)
+                                   (when key (funcall function block offnum key tuple vals))))))))))))))
 
 (defun sort-private-index-entries (entries budget)
   "Preserve physical TID order within each key. Relink the existing conses for
@@ -703,7 +704,8 @@ precede the first page write so the ordinary scan starts on an empty tree."
                t)
           (dolist (path runs) (delete-query-temp-file path)))))))
 
-(defun map-lossy-index-build-values (index table snapshot removal-horizon function)
+(defun map-lossy-index-build-values (index table snapshot removal-horizon function
+                                     &key (first-block 0) past-block)
   "Pass the single logical column, including SQL NULL, to the access
 method. Use the ordinary build's removal horizon and TOAST ownership."
   (let ((columns (pg-index-columns index)))
@@ -715,7 +717,7 @@ method. Use the ordinary build's removal horizon and TOAST ownership."
          (when (heap-external-varlena-p (aref row slot))
            (materialize-index-build-attributes table tuple snapshot columns))
          (funcall function block offnum (aref row slot))))
-     :heap-tuples-p t)))
+     :heap-tuples-p t :first-block first-block :past-block past-block)))
 
 (defun build-gin-index (index table snapshot removal-horizon)
   (call-with-gin-accumulator

@@ -2,6 +2,20 @@
 
 (in-package #:pg)
 
+(defun inspect-brin-range (node opclass width range)
+  "Read the actual slot after a publication race, independently of
+whether the planner chose this index. The test owns a stable relation."
+  (let ((index (make-pg-index :relfilenode node :opclass opclass :pages-per-range width)))
+    (call-with-btree-relation-read-lock
+     node
+     (lambda ()
+       (let ((summary (brin-read-summary index range)))
+         (if summary
+             (format t "~&BOUNDS=~d,~d,~a,~a~%"
+                     (brin-summary-minimum summary) (brin-summary-maximum summary)
+                     (brin-summary-has-nulls-p summary) (brin-summary-building-p summary))
+             (format t "~&UNSUMMARIZED~%")))))))
+
 (defun gin-posting-payload-bytes (node)
   "Count live physical posting slots, including inline lists. Page
 headers, token bytes and branch separators belong only to index size."

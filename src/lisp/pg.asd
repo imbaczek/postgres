@@ -165,7 +165,8 @@
      (:module "access/brin"
       :serial t
       :components ((:file "brin_minmax")
-                   (:file "brinpage")))
+                   (:file "brinpage")
+                   (:file "brin")))
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")
@@ -254,6 +255,7 @@
                    (:file "exec_session_commands")
                    (:file "exec_foreign_keys")
                    (:file "exec_table_index")
+                   (:file "exec_brin")
                    (:file "exec_concurrent_index")
                    (:file "exec_table_alter")
                    (:file "exec_plpgsql")
