@@ -512,7 +512,8 @@
                    (:file "physical-adoption-retire-state")
                    (:file "physical-adoption-retire")
                    (:file "physical-adoption-startup")
-                   (:file "physical-reseed-follow-startup-integration")))
+                   (:file "physical-reseed-follow-startup-integration")
+                   (:file "physical-patroni-adoption")))
      (:module "wire-runtime"
       :pathname "tcop"
       :depends-on ("physical-reseed-runtime")

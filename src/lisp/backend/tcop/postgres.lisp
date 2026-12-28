@@ -1342,6 +1342,9 @@ to save a clean restartpoint, or normal promotion to own the child fork."
       (startup-install-resource-capacity startup-settings)
       (initialize-statement-statistics startup-settings)
       (sb-sys:enable-interrupt sb-unix:sigusr1 #'request-physical-promotion)
+      ;; Convert an exact-fork former primary under offline ownership before PID
+      ;; publication; ordinary adoption retirement still runs under postmaster ownership.
+      (unless imported (physical-patroni-adoption-before-startup startup-settings))
       ;; Observe before PID repair and consume terminal retirement under ownership
       ;; before mutable bootstrap or storage initialization begins.
       (if imported

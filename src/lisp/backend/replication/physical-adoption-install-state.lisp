@@ -86,10 +86,12 @@
           (quarantine (physical-adoption-install-directory plan :quarantine)))
       (and (physical-adoption-install-names-p
             root (append (copy-list *physical-adoption-install-retained-names*)
+                         (physical-adoption-install-retained-adjuncts (getf plan :attempt))
                          (mapcar #'first (physical-adoption-install-root-entries plan evacuated installed)))
             :local-workspace t)
            (physical-adoption-install-names-p
             incoming (append '(".pg_lisp.lock" "physical-adoption.install")
+                             (physical-adoption-install-retained-adjuncts (getf plan :attempt))
                              (mapcar #'first (subseq (getf plan :new) installed))))
            (physical-adoption-install-names-p
             quarantine (append '(".pg_lisp.lock" "physical-adoption.install")
@@ -140,24 +142,46 @@
           (error "adoption attempt scratch lost its private disposable identity"))))
     present))
 
+(defun physical-adoption-install-retained-content-p (attempt stage-tree actual)
+  "Compare retained adjunct bytes against the immutable stage in every install phase."
+  (let ((retained (physical-adoption-install-retained-adjuncts attempt)))
+    (flet ((retained-content (tree)
+             (physical-adoption-install-tree-content
+              (remove-if-not
+               (lambda (entry) (member (first entry) retained :test #'equal))
+               tree))))
+      (equal (retained-content stage-tree) (retained-content actual)))))
+
 (defun physical-adoption-install-check-content (plan observed)
-  (multiple-value-bind (evacuated installed) (physical-adoption-install-coordinates plan observed)
-    (dolist (pair (list (list :root (physical-adoption-install-root-entries plan evacuated installed))
-                        (list :incoming (subseq (getf plan :new) installed))
-                        (list :quarantine (subseq (getf plan :old) 0 evacuated))))
-      (unless (equal (second pair)
+  "Check every moved object and continuously retained Patroni adjunct bytes."
+  (multiple-value-bind (evacuated installed)
+      (physical-adoption-install-coordinates plan observed)
+    (let ((attempt (getf plan :attempt)))
+      (dolist (pair (list (list :root (physical-adoption-install-root-entries
+                                       plan evacuated installed))
+                          (list :incoming (subseq (getf plan :new) installed))
+                          (list :quarantine (subseq (getf plan :old) 0 evacuated))))
+        (let* ((role (first pair))
+               (actual (physical-adoption-install-snapshot
+                        (physical-adoption-install-directory plan role)
+                        :exclude *physical-adoption-install-retained-names*
+                        :local-workspace (eq role :root)
+                        :local-slot-workspace
+                        (not (null
+                              (and (not (eq role :incoming))
+                                   (member (assoc "pg_replslot" (getf plan :old) :test #'equal)
+                                           (second pair) :test #'equal)))))))
+          (unless (equal (second pair)
+                         (physical-adoption-install-storage-entries attempt actual))
+            (error "adoption installation object contents changed"))
+          (when (member role '(:root :incoming))
+            (unless (physical-adoption-install-retained-content-p
+                     attempt (getf plan :stage-tree) actual)
+              (error "adoption retained controller or authentication bytes changed")))))
+      (unless (equal (getf plan :stage-tree)
                      (physical-adoption-install-snapshot
-                      (physical-adoption-install-directory plan (first pair))
-                      :exclude *physical-adoption-install-retained-names*
-                      :local-workspace (eq (first pair) :root)
-                      :local-slot-workspace (not (null
-                                                  (and (not (eq (first pair) :incoming))
-                                                       (member (assoc "pg_replslot" (getf plan :old) :test #'equal)
-                                                               (second pair) :test #'equal))))))
-        (error "adoption installation object contents changed")))
-    (unless (equal (getf plan :stage-tree)
-                   (physical-adoption-install-snapshot (physical-adoption-install-directory plan :stage)))
-      (error "adoption canonical stage changed during installation"))))
+                      (physical-adoption-install-directory plan :stage)))
+        (error "adoption canonical stage changed during installation")))))
 
 (defun physical-adoption-install-validate (owner state)
   (unless (equal state (physical-adoption-install-read owner))
@@ -205,13 +229,17 @@
     (physical-adoption-check-no-install root)
     (unless (and (equal (getf plan :attempt) (physical-adoption-attempt-read owner))
                  (physical-adoption-install-names-p
-                  root (append '(".pg_lisp.lock" "physical-adoption.attempt") (mapcar #'first (getf plan :old)))
+                  root (append '(".pg_lisp.lock" "physical-adoption.attempt")
+                               (physical-adoption-install-retained-adjuncts (getf plan :attempt))
+                               (mapcar #'first (getf plan :old)))
                   :local-workspace t)
                  (physical-adoption-install-names-p
                   workspace '(".pg_lisp.lock" "physical-adoption.install" "incoming" "quarantine" "journal.pending"))
                  (physical-adoption-install-names-p quarantine '(".pg_lisp.lock" "physical-adoption.install"))
                  (physical-adoption-install-names-p
-                  incoming (append '(".pg_lisp.lock" "physical-adoption.install") (mapcar #'first (getf plan :new))))
+                  incoming (append '(".pg_lisp.lock" "physical-adoption.install")
+                                   (physical-adoption-install-retained-adjuncts (getf plan :attempt))
+                                   (mapcar #'first (getf plan :new))))
                  (physical-adoption-install-journal-stat-p stat plan)
                  (= mount (physical-adoption-install-mount-id pending)))
       (error "adoption installation preparation changed before publication"))
@@ -300,13 +328,15 @@
       (physical-adoption-install-prepare-auxiliary path))
     (fsync-directory workspace)
     (let* ((stage-tree (physical-adoption-install-snapshot stage))
-           (new (physical-adoption-install-clone stage incoming stage-tree)))
+           (new (physical-adoption-install-storage-entries
+                 record (physical-adoption-install-clone stage incoming stage-tree))))
       (physical-adoption-install-check-image incoming record :auxiliary t)
       (unless (equal record (physical-adoption-attempt-resume-proof owner :client client))
         (error "adoption proved attempt changed during installation preparation"))
-      (let ((old (physical-adoption-install-snapshot root :exclude *physical-adoption-install-retained-names*
-                                                          :local-workspace t :local-slot-workspace t)))
-        (physical-adoption-install-sync-tree root old)
+      (let* ((original (physical-adoption-install-snapshot root :exclude *physical-adoption-install-retained-names*
+                                                                :local-workspace t :local-slot-workspace t))
+             (old (physical-adoption-install-storage-entries record original)))
+        (physical-adoption-install-sync-tree root original)
         (physical-adoption-install-sync-tree stage stage-tree)
         (dolist (path (list root stage workspace))
           (physical-adoption-install-sync-ancestors path))

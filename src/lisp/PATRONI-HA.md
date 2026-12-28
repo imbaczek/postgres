@@ -5,7 +5,7 @@
 `t/patroni-ha.py` starts three unmodified Patroni 4.1.5 loops against three
 database nodes and a real three-server Consul 1.22.1 quorum. The Python
 dependencies are pinned in [patroni-requirements.txt](t/interop/patroni-requirements.txt).
-It creates
+The harness verifies those versions and Consul 1.22.1 before starting. It creates
 independent data directories, ports, API endpoints, configuration files and
 logs below an operator-supplied RAM-disk root. Each node's Patroni passfile
 also stays in that root. It waits for one primary and
@@ -73,8 +73,122 @@ text and the role gate. In paired 10-second settled three-node runs, native
 and C retained one primary, two replicas, and the same visible write on all
 nodes; neither controller requested a further reload during that interval.
 
-The opt-in `--scenario switchover` exercises the next milestone. The pinned C
-cluster passes. Native promotes the candidate and fences the old writer, but
-the former primary cannot yet rejoin because its clean primary directory has
-no native recovery control when Patroni starts it with `standby.signal`.
-This remains a P21 integration gap; the HA acceptance matrix is still open.
+Post-ready M2 holdouts used plain 8-leaf bigint, timestamp and timestamptz
+rows, then indexed 127-byte ASCII rows with those keys. Native CPU/C ratios
+were 1.71/2.43/0.64 and 1.81/1.61/1.85 respectively. Native/C peak RSS
+growth in KiB was 44/3980, 52/4600, 764/4924, then 164/5480, 2016/6208,
+2148/6776. These compare steady-state work after readiness; process startup
+and the 80–100 MiB SBCL floor are outside the delta.
+
+## P21.3. Former-primary rejoin and publication cuts
+
+`--scenario switchover` asks the actual Patroni API to promote one replica,
+then verifies the former primary fences writes, the new leader accepts them,
+and all three nodes see them. It cold restarts the former primary, requires
+that node to return as a read-only replica, verifies another new write on all
+three nodes and checks the leader's former-primary slot is active.
+
+On native nodes, Patroni may ask a clean former primary to start with
+`standby.signal` while it still lacks native recovery control. Before
+publishing a postmaster PID, the native startup adapter now proves the
+promoted leader is the immediate child timeline at the former primary's
+exact end LSN. It stages the stopped former primary's image against the
+leader's lineage proof and uses the existing journaled adoption, installation,
+handoff and follow path. The endpoint and fork proof are persisted before
+moving files. Patroni's authentication,
+signal and configuration files remain available in PGDATA throughout every
+rename and are checked against the immutable stage, including the admitted
+source file modes. A published phase resumes from its journal; an unpublished
+private workspace remains isolated, and a retry allocates a new exclusive
+workspace on the same mount. This preserves quarantine from earlier
+successful attempts. The workspace parent must be server-owned and free of
+group or other write access. The adapter admits the pinned controller's
+in-PGDATA configuration layout and rejects other
+include targets or an external active configuration file.
+
+A normal error before phase publication removes only this invocation's
+identity-checked workspace while the original root remains owned. A process
+crash before the first attempt journal can leave an unreferenced private stage
+copy beside PGDATA. The adapter never guesses that a sibling workspace is safe
+to delete: a prior successful
+attempt's quarantine may have the same name shape. Inspect the active owner
+and all adoption journals before manually removing a confirmed unpublished
+workspace. Test roots are disposed of as a whole after their process cleanup
+is verified.
+
+The paired December 2026 matrix passed on the pinned controller and Consul
+stack for the observed exact-fork rejoins. The recovery interval starts at
+fault injection and ends when
+the client records its first successful insert response from the newly elected
+leader. Success requires INSERT CommandComplete and ReadyForQuery.
+Ledger counts are acknowledged/durable rows after shutting down Patroni and
+Consul and independently cold opening the surviving leader. Every run also
+reconciled rejected and unknown outcomes by unique transaction ID against all
+available nodes.
+
+| Schedule | C interval | Native interval | C ledger | Native ledger |
+| --- | ---: | ---: | ---: | ---: |
+| Orderly switchover | 1.780 s | 7.468 s | 20/20 | 96/96 |
+| Abrupt primary loss | 19.770 s | 19.994 s | 7/7 | 7/5 |
+| Former leader loses DCS contact | 8.847 s | 17.765 s | 76/76 | 143/143 |
+
+The ledger runs a client routed to the current leader and one pinned to the
+former primary. Both acknowledge writes before the fault; the pinned client
+records a post-fence refusal or, after the process crash, an unavailable or
+unknown outcome. In the DCS schedule the local Consul server is stopped while
+the other two retain quorum. The former primary's held pidfd is exited at the
+first positive new-leader observation, before the candidate write. The
+process-crash schedule kills the held old postmaster after stopping its
+controller, so it remains unavailable while the two survivors elect and
+write. Repeated native crash sampling observed two acknowledged writes absent
+after failover (13/11 and 7/5); asynchronous replication permits that loss.
+The paired runs do not imply a synchronous guarantee. These are same-host
+process and local-link fault schedules, not independent-machine or
+network-partition evidence.
+
+Native process-crash runs also passed `cut-after-evacuation-rename`,
+`cut-after-installation-rename`, and `cut-after-follow-journal-rename` on the
+final source. Each uses a one-shot SIGKILL in the native database process
+after the named publication point. Patroni restarted the node from its
+journal; all three nodes then saw a post-restart write. Cold ledgers retained
+106/106, 100/100 and 108/108 acknowledged rows respectively. The harness
+holds pidfds for both the original and replacement postmaster and proves all
+four exited during cleanup. These establish process-crash replay, not
+power-loss durability.
+
+For repeatable runs, set `TMPDIR` and `PG_LISP_HA_CACHE_HOME` to private
+directories under `$RAM`, `SBCL` to the pinned runtime and `PG_CONFIG`
+to `$C_BIN/pg_config`. Use a fresh `--root` and disjoint `--base-port`
+per run. For example:
+
+```sh
+PG_LISP_HA_CACHE_HOME="$RAM/cache" "$VENV/bin/python" -u t/patroni-ha.py \
+  --root "$RAM/native-switchover" --consul "$CONSUL" \
+  --patroni "$VENV/bin/patroni" --c-bin "$C_BIN" \
+  --engine native --scenario switchover --base-port 23300
+```
+
+An additional DCS-loss run on the guarded source promoted a new leader and
+fenced the former primary, but its local end `0/001CF7D1` was beyond the new
+leader's history fork `0/001A2CDD`. Exact-fork adoption refused that image;
+the former primary stayed unavailable. Patroni did not launch `pg_rewind`: native
+`pg_controldata` omitted the checksum mode for this stopped image after
+`standby.signal` was installed, so the pinned controller judged rewind
+unavailable. The harness timed out after 130 seconds of attempted rejoin and
+cleaned up all owned processes. This divergent path is the P21.4 work item;
+the DCS row above is an observed exact-fork run, not a universal rejoin claim.
+
+P21.3 establishes the admitted single-writer failover and exact-fork rejoin
+schedules. P21.4 onward adds divergent rewind/reseed paths, synchronous and
+logical modes, and the disturbance soak.
+
+Post-ready M3 holdouts on the RAM disk covered plain 8-leaf bigint,
+timestamp and timestamptz partitions and the same keys with indexed 127-byte
+ASCII payloads. Native CPU/C ratios were 1.75/1.82/2.27 for plain and
+1.48/1.98/2.24 for indexed work. Native/C peak RSS growth ranged from
+44/4156 to 2268/6568 KiB across the six cases; native measured allocations
+ranged from 427632 to 614656 bytes. No case crossed the 3x CPU or RSS delta
+goal, so M3 needed no query-path tuning.
+
+Final M3 source passed 2,839 Rove unit tests and the seven selected physical
+adoption tests, including controller file modes and SIGKILL replay boundaries.

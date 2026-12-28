@@ -87,6 +87,10 @@
 This context is invalid after its enclosing call exits."
   directory device inode lock lock-device lock-inode thread active-p)
 
+(defstruct (physical-patroni-adoption-owner (:include physical-adoption-owner))
+  "Offline owner for a stopped primary explicitly requested to become standby.
+Only this role may inspect a clean primary carrying a verified standby.signal.")
+
 (defgeneric physical-adoption-check-owner-role (owner)
   (:documentation "Recheck role-specific conditions after the common owner checks."))
 
@@ -246,7 +250,8 @@ Construct and check the owner under the lock; its role determines authority."
             (when owner (setf (physical-adoption-owner-active-p owner) nil))
             (close lock)))))))
 
-(defun call-with-physical-adoption-owner (directory function)
+(defun call-with-physical-adoption-owner
+    (directory function &key (constructor #'make-physical-adoption-owner))
   "Call FUNCTION with exclusive ownership of an existing private PGDATA lock.
 Reject a PID file; invalidate the thread-bound owner and close the lock on exit.
 The caller must keep inspected files immutable throughout the operation."
@@ -256,7 +261,8 @@ The caller must keep inspected files immutable throughout the operation."
      (when (native-control-optional-bytes
             (merge-pathnames "postmaster.pid" (physical-adoption-owner-directory owner)))
        (error "offline adoption requires a stopped primary without a PID file"))
-     (funcall function owner))))
+     (funcall function owner))
+   :constructor constructor))
 
 (defun physical-inspect-clean-primary (owner check-owner &key directory)
   "Inspect a stopped primary without creating, repairing, or replaying files.
@@ -269,8 +275,14 @@ be revalidated before any future installation."
          (*physical-recovery-state* nil)
          (*physical-recovery-failed-p* nil)
          (*catalog* (load-catalog))
-         (capture (native-control-capture)))
-    (when (or (second capture) (physical-recovery-read-signal-mode)
+         (capture (native-control-capture))
+         (signal-mode (physical-recovery-read-signal-mode)))
+    (when (or (second capture)
+              (and (or signal-mode (typep owner 'physical-patroni-adoption-owner))
+                   (not (and (eq signal-mode :standby)
+                             (typep owner 'physical-patroni-adoption-owner)
+                             (not (physical-recovery-signal-found-p "recovery.signal"))
+                             (physical-adoption-controller-stage-names))))
               (probe-file (xid-wrap-marker-path)))
       (error "offline adoption requires an ordinary clean primary"))
     (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace metadata)

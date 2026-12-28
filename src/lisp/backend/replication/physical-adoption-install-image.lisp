@@ -78,6 +78,14 @@
     (dolist (entry (getf stage :auth-files))
       (unless (equal entry (subseq (physical-adoption-stage-file-state (first entry) :maximum 1048576) 0 3))
         (error "adoption installed authentication differs from its saved policy")))
+    (when (physical-adoption-install-retained-adjuncts record)
+      (unless (equal (remove-if-not
+                      (lambda (name)
+                        (member name *physical-adoption-controller-stage-names*
+                                :test #'equal))
+                      (mapcar #'first (getf stage :auth-files)))
+                     (physical-adoption-controller-stage-names))
+        (error "adoption retained controller file set or private mode changed")))
     (multiple-value-bind (base control) (physical-recovery-verify-base-state)
       (physical-adoption-stage-check-base-facts
        (physical-adoption-install-image-state record) base control (getf stage :manifest-digest))
@@ -89,7 +97,7 @@
       base)))
 
 (defun physical-adoption-install-check-image (directory record &key installed auxiliary)
-  (let ((names (append (copy-list *physical-adoption-install-root-names*)
+  (let ((names (append (physical-adoption-install-root-names record)
                        (cond (installed (copy-list *physical-adoption-install-retained-names*))
                              (auxiliary (list ".pg_lisp.lock" "physical-adoption.install"))))))
     (unless (equal (sort names #'string<) (physical-adoption-install-inventory-names

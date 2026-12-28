@@ -6,16 +6,17 @@
 ;; Nonterminal follow progress and invalid adoption fences still prevent startup.
 (in-package #:pg)
 
-(defun physical-adoption-startup-follow-state ()
-  "Read an unchanged terminal follow journal without changing the data directory."
+(defun physical-adoption-startup-follow-state (&key (terminal t))
+  "Read a stable follow journal; ordinary startup additionally requires its terminal phase."
   (let* ((path (physical-adoption-follow-path))
          (before (physical-adoption-handoff-file-fact path +physical-adoption-follow-maximum-bytes+))
          (state (physical-adoption-follow-decode
                  (read-bounded-regular-file path +physical-adoption-follow-maximum-bytes+)))
          (plan (getf state :plan))
          (identity (getf plan :journal)))
-    (unless (and (= (getf state :step) (length (physical-adoption-follow-moves plan)))
-                 (not (getf state :partial))
+    (unless (and (or (not terminal)
+                     (and (= (getf state :step) (length (physical-adoption-follow-moves plan)))
+                          (not (getf state :partial))))
                  (= (getf identity :device) (getf before :device))
                  (= (getf identity :inode) (getf before :inode))
                  (= (getf state :file-size) (getf before :size))

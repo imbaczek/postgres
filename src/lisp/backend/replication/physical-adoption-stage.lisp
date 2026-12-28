@@ -61,6 +61,36 @@ The caller must keep the stopped source stable under cooperative offline ownersh
              (list relative length digest before))
         (close stream)))))
 
+(defparameter *physical-adoption-controller-stage-names*
+  '("standby.signal" "postgresql.conf" "postgresql.base.conf"
+    "postgresql.auto.conf" "patroni.dynamic.json"
+    "postgresql.conf.backup" "postgresql.base.conf.backup"
+    "postgresql.auto.conf.backup" "pg_hba.conf.backup" "pg_ident.conf.backup")
+  "Ordered, bounded Patroni files preserved with the clean primary image.")
+
+(defun physical-adoption-controller-stage-names ()
+  "Capture private Patroni adjuncts only when it requests standby startup.
+The controller's configuration and signal must survive the journaled base
+replacement; retaining the old PGDATA storage authority is never implied."
+  (when (physical-adoption-path-present-p (merge-pathnames "standby.signal" *pgdata*))
+    (loop for name in *physical-adoption-controller-stage-names*
+          for path = (merge-pathnames name *pgdata*)
+          when (or (member name '("standby.signal" "postgresql.conf") :test #'equal)
+                   (physical-adoption-path-present-p path))
+            collect (let* ((stat (sb-posix:lstat (namestring path)))
+                           (mode (sb-posix:stat-mode stat)))
+                      (unless (and (sb-posix:s-isreg mode)
+                                   (= #o600 (logand #o7777 mode))
+                                   (= 1 (sb-posix:stat-nlink stat))
+                                   (= (sb-posix:geteuid) (sb-posix:stat-uid stat))
+                                   (<= (sb-posix:stat-size stat) 1048576)
+                                   (if (equal name "standby.signal")
+                                       (zerop (sb-posix:stat-size stat))
+                                       (if (equal name "postgresql.conf")
+                                           (plusp (sb-posix:stat-size stat)) t)))
+                        (error "invalid Patroni adoption adjunct: ~a" name))
+                      name))))
+
 (defun physical-adoption-stage-auth-inputs ()
   "Check canonical on-disk authentication paths and validate their inputs.
 These checks reject observed redirects; they cannot prove the policy installed by
@@ -80,7 +110,7 @@ an unknown earlier command line."
     (authentication-check-marker *pgdata*)
     (hba-read-file (merge-pathnames "pg_hba.conf" *pgdata*))
     (ident-read-file (merge-pathnames "pg_ident.conf" *pgdata*))
-    names))
+    (append names (physical-adoption-controller-stage-names))))
 
 (defun physical-adoption-stage-copy-plan (auth)
   "Plan the checkpoint-start through E WAL window and the remaining base files.
@@ -115,14 +145,15 @@ The first WAL segment keeps its prefix; the final segment is bounded at E."
         (unless (and expected (equal (subseq expected 0 3) (subseq actual 0 3)))
           (error "adoption authentication copy differs from its source: ~a" name))))))
 
-(defun physical-adoption-stage-recheck-context (state proof target identity plan before)
+(defun physical-adoption-stage-recheck-context (state proof target identity plan before auth)
   "Recheck source file hashes and identities, origin proof and target identity."
   (let* ((owner (physical-adoption-check-owner (getf state :owner)))
          (*pgdata* (physical-adoption-owner-directory owner)))
     (unless (equalp before
                     (mapcar (lambda (entry) (apply #'physical-adoption-stage-file-state entry)) plan))
       (error "adoption source files changed during staging"))
-    (physical-adoption-stage-auth-inputs)
+    (unless (equal auth (physical-adoption-stage-auth-inputs))
+      (error "adoption authentication or controller file set changed during staging"))
     (physical-adoption-stage-check-proof state proof))
   (unless (equal identity (physical-adoption-stage-directory-identity target))
     (error "adoption stage directory changed during verification")))
@@ -162,7 +193,10 @@ target which cannot be retried as an empty stage."
         (physical-adoption-stage-test-point :after-guard target)
         (loop for entry in plan for expected in before
               for name = (first entry)
-              for copied = (physical-bootstrap-copy-file name target :limit (getf (rest entry) :limit))
+              for copied = (physical-bootstrap-copy-file
+                            name target :limit (getf (rest entry) :limit)
+                            :mode (when (member name auth :test #'equal)
+                                    (logand #o7777 (third (fourth expected)))))
               do (unless (or (and (equal name "global/pg_wal_control")
                                   (nth-value 1 (wal-control-base-metadata *wal-control-metadata*)))
                              (equal copied (subseq expected 0 3)))
@@ -180,7 +214,7 @@ target which cannot be retried as an empty stage."
           (wal-atomic-write-bytes (merge-pathnames "physical-backup.manifest" target) image)
           (fsync-directory target)
           (physical-adoption-stage-test-point :after-manifest target)
-          (physical-adoption-stage-recheck-context state proof target identity plan before)
+          (physical-adoption-stage-recheck-context state proof target identity plan before auth)
           (physical-adoption-stage-test-point :before-verify target)
           (let ((*pgdata* target))
             (physical-adoption-stage-check-auth-copy target auth before)
@@ -188,7 +222,7 @@ target which cannot be retried as an empty stage."
             (multiple-value-bind (verified control) (physical-recovery-verify-base-state)
               (physical-adoption-stage-check-base-facts
                state verified control (physical-store-update-digest #xCBF29CE484222325 image))
-              (physical-adoption-stage-recheck-context state proof target identity plan before)
+              (physical-adoption-stage-recheck-context state proof target identity plan before auth)
               (physical-adoption-stage-check-auth-copy target auth before)
               (list :directory target :base-state verified
                     :manifest-digest (getf verified :manifest-digest)

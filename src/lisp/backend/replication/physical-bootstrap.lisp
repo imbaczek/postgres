@@ -469,7 +469,7 @@ derivation is needed. The source control remains unchanged."
   (or (bootstrap-scram-path-p name)
       (equal name "global/pg_catalog.dat")))
 
-(defun physical-bootstrap-copy-file (relative target &key limit)
+(defun physical-bootstrap-copy-file (relative target &key limit mode)
   "Copy and fsync a stable source file or exact prefix, returning its length and checksum.
 Each read writes and hashes the same bytes.  A requested prefix must be complete."
   (when (bootstrap-scram-path-p relative)
@@ -499,7 +499,7 @@ Each read writes and hashes the same bytes.  A requested prefix must be complete
       (with-atomic-output
           (output destination (make-pathname :type "tmp" :defaults destination)
                   parent :element-type '(unsigned-byte 8)
-                  :mode (when (physical-backup-private-file-p relative) #o600))
+                  :mode (or mode (when (physical-backup-private-file-p relative) #o600)))
         (loop for count = (read-sequence buffer input
                                          :end (if limit (min (length buffer) (- limit length))
                                                   (length buffer)))

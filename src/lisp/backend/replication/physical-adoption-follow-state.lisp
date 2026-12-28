@@ -112,6 +112,8 @@
   (append (remove "physical-recovery.control"
                   (mapcar #'first (getf (getf (getf value :handoff) :installation) :new)) :test #'equal)
           (copy-list *physical-adoption-install-retained-names*)
+          (physical-adoption-install-retained-adjuncts
+           (getf (getf (getf value :handoff) :installation) :attempt))
           (list "physical-adoption.handoff" "physical-adoption.follow" "pg_physical_receive")
           (physical-adoption-owner-extra-root-names owner)
           (loop for (role name) in positions when (eq role :root) collect name)))
@@ -151,6 +153,17 @@
          (root (physical-adoption-owner-directory owner))
          (device (physical-adoption-owner-device owner))
          (budget (list 100000 16777216)))
+    (let* ((attempt (getf installation :attempt))
+           (retained (physical-adoption-install-retained-adjuncts attempt)))
+      (when retained
+        (unless (physical-adoption-install-retained-content-p
+                 attempt (getf installation :stage-tree)
+                 (loop for entry in (getf installation :stage-tree)
+                       for name = (first entry)
+                       when (member name retained :test #'equal)
+                         collect (list name (physical-adoption-install-tree
+                                             root name device mount budget))))
+          (error "adoption follow changed retained controller or authentication bytes"))))
     (dolist (entry (getf installation :new))
       (unless (member (first entry) '("physical-recovery.control" "pg_wal") :test #'equal)
         (unless (equal (second entry)

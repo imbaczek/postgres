@@ -98,17 +98,34 @@ WAL control is stored as bounded hex; these checks do not reinspect disk."
     copy))
 
 (defun physical-adoption-attempt-auth-copy (entries)
-  "Check and copy the three ordered authentication commitments outside Mnew."
-  (unless (and (listp entries) (= 3 (length entries)))
+  "Check ordered authentication and controller commitments outside Mnew.
+The controller adjuncts are copied with authentication because their bytes
+govern standby startup after the journaled base replacement."
+  (unless (and (listp entries) (every #'listp entries))
     (error "invalid adoption authentication commitments"))
-  (loop for entry in entries
-        for name in '("authentication.initialized" "pg_hba.conf" "pg_ident.conf")
-        unless (and (listp entry) (= 3 (length entry)) (equal name (first entry))
-                    (typep (second entry) '(integer 0 1048576))
-                    (typep (third entry) '(unsigned-byte 64))
-                    (or (plusp (second entry)) (= #xCBF29CE484222325 (third entry))))
-          do (error "invalid adoption authentication commitment")
-        collect (physical-adoption-attempt-value-copy entry)))
+  (let* ((names (mapcar #'first entries))
+         (controller-p (member "standby.signal" names :test #'equal))
+         (expected
+           (append '("authentication.initialized" "pg_hba.conf" "pg_ident.conf")
+                   (when controller-p
+                     (remove-if-not (lambda (name) (member name names :test #'equal))
+                                    *physical-adoption-controller-stage-names*)))))
+    (unless (and (equal names expected)
+                 (or (not controller-p) (member "postgresql.conf" names :test #'equal)))
+      (error "invalid adoption authentication or controller commitments"))
+    (loop for entry in entries
+          unless (and (= 3 (length entry))
+                      (typep (second entry) '(integer 0 1048576))
+                      (typep (third entry) '(unsigned-byte 64))
+                      (if (equal (first entry) "standby.signal")
+                          (and (zerop (second entry))
+                               (= #xCBF29CE484222325 (third entry)))
+                          (if (equal (first entry) "postgresql.conf")
+                              (plusp (second entry))
+                              (or (plusp (second entry))
+                                  (= #xCBF29CE484222325 (third entry))))))
+            do (error "invalid adoption authentication or controller commitment")
+          collect (physical-adoption-attempt-value-copy entry))))
 
 (defun physical-adoption-attempt-stage-copy (value local)
   (let ((keys (append *physical-adoption-attempt-stage-keys*
@@ -164,13 +181,20 @@ WAL control is stored as bounded hex; these checks do not reinspect disk."
                  (= (getf request :base) (getf request :receive-lsn) end)
                  (= (getf request :manifest-digest) (getf stage :manifest-digest))
                  (= (getf request :receive-digest) #xCBF29CE484222325)
-                 (= (getf request :overlap-start) (* (floor (1- end) +wal-segment-size+) +wal-segment-size+))
+                 (= (getf request :overlap-start)
+                    (* (floor (1- end) +wal-segment-size+) +wal-segment-size+))
                  (> source timeline))
       (error "invalid canonical adoption PREPARE coordinates"))
     (let ((parsed (timeline-check-lineage (timeline-parse-history source history))))
       (unless (and (timeline-prefix-boundary-p timeline end parsed)
                    (= timeline (timeline-at-point (1- end) parsed)))
-        (error "adoption source history does not include the local endpoint")))
+        (error "adoption source history does not include the local endpoint"))
+      (when (member "standby.signal" (mapcar #'first (getf stage :auth-files))
+                    :test #'equal)
+        (unless (and (= (timeline-history-entry-begin (first parsed)) end)
+                     (second parsed)
+                     (= (timeline-history-entry-timeline (second parsed)) timeline))
+          (error "Patroni adoption requires the immediate child fork at the local endpoint"))))
     request))
 
 (defun physical-adoption-attempt-with-history (value keys history)

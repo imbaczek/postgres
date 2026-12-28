@@ -18,6 +18,31 @@
   '("PG_VERSION" "authentication.initialized" "base" "global" "pg_hba.conf" "pg_ident.conf"
     "pg_wal" "pg_xact" "physical-backup.manifest" "physical-recovery.control" "recovery.required"))
 
+(defun physical-adoption-install-root-names (record)
+  "Derive the exact installed root from validated staged adjunct commitments."
+  (let ((adjuncts (physical-adoption-attempt-auth-copy
+                   (getf (getf record :stage) :auth-files))))
+    (sort (remove-duplicates
+           (append (copy-list *physical-adoption-install-root-names*)
+                   (mapcar #'first adjuncts))
+           :test #'equal)
+          #'string<)))
+
+(defun physical-adoption-install-retained-adjuncts (record)
+  "Keep Patroni's authentication and controller files continuously available.
+The ordinary offline adoption path still installs all of its staged files."
+  (let* ((auth (physical-adoption-attempt-auth-copy
+                (getf (getf record :stage) :auth-files)))
+         (names (mapcar #'first auth)))
+    (when (member "standby.signal" names :test #'equal)
+      names)))
+
+(defun physical-adoption-install-storage-entries (record entries)
+  "Project a full stage or live inventory onto entries moved by installation."
+  (let ((retained (physical-adoption-install-retained-adjuncts record)))
+    (remove-if (lambda (entry) (member (first entry) retained :test #'equal))
+               entries)))
+
 (defun physical-adoption-install-register-identity (device inode expected identities)
   (unless (and (typep device '(unsigned-byte 64)) (= device expected)
                (typep inode '(integer 1 18446744073709551615))
@@ -120,8 +145,11 @@
       (dolist (other (list (getf local :directory) (getf stage :directory)))
         (when (or (uiop:subpathp work (pathname other)) (uiop:subpathp (pathname other) work))
           (error "adoption installation workspace overlaps its source or stage")))
-      (unless (and (equal *physical-adoption-install-root-names* (mapcar #'first stage-tree))
-                   (equal (physical-adoption-install-tree-content stage-tree)
+      (unless (and (equal (physical-adoption-install-root-names attempt) (mapcar #'first stage-tree))
+                   (equal old (physical-adoption-install-storage-entries attempt old))
+                   (equal new (physical-adoption-install-storage-entries attempt new))
+                   (equal (physical-adoption-install-tree-content
+                           (physical-adoption-install-storage-entries attempt stage-tree))
                           (physical-adoption-install-tree-content new)))
         (error "adoption incoming image differs from the canonical stage inventory"))
       (list :version 1 :attempt attempt :workspace workspace :incoming incoming :quarantine quarantine

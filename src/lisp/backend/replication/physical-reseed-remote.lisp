@@ -155,16 +155,20 @@
 
 (declaim (ftype function physical-rewind-capture-image))
 
-(defun physical-rewind-discover-history (owner client)
-  "Check the source origin and child history against the held clean target.
-Return the origin, fork, and current source timeline."
+(defun physical-rewind-discover-history (owner client &key exact-fork)
+  "Check source origin and child history against the held clean target.
+Return origin, fork, child timeline and local digest proof. EXACT-FORK admits
+only E = fork for a stopped former primary; rewind requires E > fork."
   (let* ((target (physical-rewind-inspect-primary owner))
          (system (getf target :system-id))
          (timeline (getf target :timeline)))
     (multiple-value-bind (origin fork child) (pg-client-native-rewind-origin client)
       (unless (and (= system (first origin)) (= timeline (second origin))
-                   (< (third origin) fork (getf target :end)))
-        (error "source rewind origin does not match the divergent target"))
+                   (if exact-fork (<= (third origin) fork)
+                       (< (third origin) fork))
+                   (if exact-fork (= fork (getf target :end))
+                       (< fork (getf target :end))))
+        (error "source rewind origin does not match the clean target and fork"))
       (let* ((history (pg-client-native-history client child))
              (child-history (timeline-parse-history child (bytes->string history))))
         (multiple-value-bind (common shared-end)
@@ -174,10 +178,11 @@ Return the origin, fork, and current source timeline."
                        (second child-history)
                        (= (timeline-history-entry-timeline (second child-history)) timeline))
             (error "source rewind origin does not match its timeline history"))))
-      (physical-prove-clean-primary-origin target origin #'physical-rewind-check-reader)
-      (physical-reseed-source-identity client (list :system-id system :timeline child)
-                                       :current-timeline t)
-      (values origin fork child))))
+      (let ((proof (physical-prove-clean-primary-origin
+                    target origin #'physical-rewind-check-reader)))
+        (physical-reseed-source-identity client (list :system-id system :timeline child)
+                                         :current-timeline t)
+        (values origin fork child proof)))))
 
 (defun physical-rewind-start-remote (owner directory request profile origin &key helper)
   "Start a remote rewind capture for a clean stopped target.

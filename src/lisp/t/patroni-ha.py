@@ -12,8 +12,10 @@ from pathlib import Path
 import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -28,7 +30,8 @@ from pitr import Connection
 try:
     with closing(Connection(int(sys.argv[1]))) as db:
         rows = db.query(sys.argv[2])
-    print(json.dumps({'rows': rows}))
+        commands = list(db.commands)
+    print(json.dumps({'rows': rows, 'commands': commands}))
 except Exception as error:
     fields = getattr(error, 'fields', None)
     if fields is None:
@@ -108,7 +111,11 @@ def stop_database(data):
         return None
     pid = int(pidfile.read_text().splitlines()[0])
     proc = Path(f"/proc/{pid}")
-    with os.fdopen(os.pidfd_open(pid), "rb") as owned:
+    try:
+        held = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return None
+    with os.fdopen(held, "rb") as owned:
         handle = owned.fileno()
         command = (proc / "cmdline").read_bytes().split(b"\0")
         if str(data).encode() not in command:
@@ -122,6 +129,34 @@ def stop_database(data):
         if ready.poll(5000):
             return pid
         raise RuntimeError(f"owned postmaster {pid} survived SIGKILL")
+
+
+def capture_restarted_database(data, previous_pid, handles, label, timeout):
+    """Hold the replacement PID only after its pidfile and command still agree."""
+    replacement = None
+    pidfile = data / "postmaster.pid"
+    def captured():
+        nonlocal replacement
+        try:
+            pid = int(pidfile.read_text().splitlines()[0])
+            if pid == previous_pid:
+                return False
+            handle = os.pidfd_open(pid)
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+            return False
+        try:
+            same_pid = int(pidfile.read_text().splitlines()[0]) == pid
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if same_pid and str(data).encode() in command:
+                handles.append(handle)
+                replacement = pid
+                return True
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+            pass
+        os.close(handle)
+        return False
+    wait_for(label, captured, timeout=timeout)
+    return replacement
 
 
 def digest(path):
@@ -162,21 +197,25 @@ def quorum_peers(output, root, base):
             and sum(row[3] == "leader" for row in rows) == 1)
 
 
-def native_bin(root, source, cbin):
+def native_bin(root, source, cbin, cut=None):
     directory = root / "bin"
     directory.mkdir(mode=0o700)
     for name in ("initdb", "pg_ctl", "pg_basebackup", "pg_rewind", "pg_controldata",
                  "pg_waldump", "postgres"):
         actual = source / ("pg-lisp.sh" if name == "postgres" else f"bin/{name}")
         wrapper = directory / name
-        wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(str(actual))} \"$@\"\n")
+        if name == "postgres" and cut:
+            driver = source / "t/patroni-adoption-cut.lisp"
+            wrapper.write_text(f"#!/bin/sh\numask g-w,o-w\nexec \"${{SBCL:-sbcl}}\" --script "
+                               f"{shlex.quote(str(driver))} \"$@\"\n")
+        else:
+            wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(str(actual))} \"$@\"\n")
         wrapper.chmod(0o755)
     (directory / "pg_isready").symlink_to(cbin / "pg_isready")
     return directory
 
 
-def warm_native_cache(root, source, sbcl):
-    cache = root / "patroni-cache"
+def warm_native_cache(root, source, sbcl, cache):
     environment = dict(os.environ, XDG_CACHE_HOME=str(cache), PG_LISP_SOURCE=str(source))
     expression = """(let ((base (uiop:ensure-directory-pathname (uiop:getenv "PG_LISP_SOURCE"))))
       (pushnew base asdf:*central-registry* :test #'equal)
@@ -246,41 +285,374 @@ def ready_roles(apis, consul_port, scope):
         return None
     primary = next(index for index, role in enumerate(current) if role in ("leader", "primary"))
     try:
-        key = quote(f"service/{scope}/leader", safe="/")
-        with urlopen(f"http://127.0.0.1:{consul_port}/v1/kv/{key}?raw", timeout=1) as response:
-            owner = response.read().decode().strip()
         with urlopen(f"http://127.0.0.1:{apis[primary]}/primary", timeout=1) as response:
             healthy = response.status == 200
     except Exception:
         return None
-    return current if healthy and owner == f"n{primary}" else None
+    return current if healthy and dcs_leader(consul_port, scope) == f"n{primary}" else None
 
 
-def switchover(apis, ports, old):
+def dcs_leader(consul_port, scope):
+    key = quote(f"service/{scope}/leader", safe="/")
+    try:
+        with urlopen(f"http://127.0.0.1:{consul_port}/v1/kv/{key}?raw", timeout=1) as response:
+            return response.read().decode().strip()
+    except Exception:
+        return None
+
+
+def wait_promoted_leader(root, apis, old, consul_port, timeout=100, old_handle=None):
+    """Require the survivor REST role, health endpoint and DCS lease to agree."""
+    candidate = None
+    def promoted():
+        nonlocal candidate
+        current = roles(apis)
+        choices = [index for index, role in enumerate(current)
+                   if index != old and role in ("leader", "primary")]
+        if len(choices) != 1:
+            return False
+        proposed = choices[0]
+        if dcs_leader(consul_port, f"p21-{root.name}") != f"n{proposed}":
+            return False
+        try:
+            with urlopen(f"http://127.0.0.1:{apis[proposed]}/primary", timeout=1) as response:
+                healthy = response.status == 200
+        except Exception:
+            return False
+        if healthy:
+            if old_handle is not None and not pidfd_exited(old_handle):
+                raise AssertionError("old writable postmaster survived a new primary lease")
+            candidate = proposed
+        return healthy
+    wait_for("surviving primary and DCS lease agree", promoted, timeout=timeout)
+    return candidate
+
+
+class LedgerWriter:
+    """Keep distinct client outcomes while the controller changes leaders."""
+
+    def __init__(self, root, apis, ports, fixed_node=None):
+        self.root, self.apis, self.ports = root, apis, ports
+        self.fixed_node = fixed_node
+        self.attempts = []
+        self.failure = None
+        self.stop_requested = threading.Event()
+        self.thread = threading.Thread(target=self.run_checked, name="ha-ledger")
+
+    def start(self):
+        self.thread.start()
+
+    def run_checked(self):
+        try:
+            self.run()
+        except Exception as error:
+            self.failure = error
+
+    def check(self):
+        if self.failure is not None:
+            raise RuntimeError("ledger writer failed") from self.failure
+
+    def run(self):
+        next_id = 1000000 if self.fixed_node is not None else 1000
+        name = "old-ledger.jsonl" if self.fixed_node is not None else "ledger.jsonl"
+        with (self.root / name).open("a") as stream:
+            while not self.stop_requested.is_set():
+                if self.fixed_node is None:
+                    current = roles(self.apis)
+                    leaders = [index for index, role in enumerate(current)
+                               if role in ("leader", "primary")]
+                    if len(leaders) != 1:
+                        self.stop_requested.wait(0.05)
+                        continue
+                    node = leaders[0]
+                else:
+                    node = self.fixed_node
+                started = time.monotonic_ns()
+                try:
+                    result = sql_query(self.ports[node],
+                                       f"INSERT INTO ha_ledger VALUES ({next_id})", timeout=3)
+                    if "error" in result:
+                        status, code = "rejected", result["error"]
+                    elif result.get("commands") == ["INSERT 0 1"]:
+                        status, code = "acknowledged", None
+                    else:
+                        status, code = "unknown", "missing INSERT CommandComplete"
+                except Exception as error:
+                    status, code = "unknown", type(error).__name__
+                entry = {"id": next_id, "node": node, "status": status, "code": code,
+                         "started_ns": started, "finished_ns": time.monotonic_ns()}
+                self.attempts.append(entry)
+                stream.write(json.dumps(entry) + "\n")
+                stream.flush()
+                next_id += 1
+                self.stop_requested.wait(0.05)
+
+    def stop(self):
+        self.stop_requested.set()
+        self.thread.join(timeout=8)
+        if self.thread.is_alive():
+            raise RuntimeError("ledger writer did not stop")
+        self.check()
+
+
+def reconcile_ledger(root, writers, ports, old, candidate,
+                     allow_loss=False, surviving=(0, 1, 2)):
+    """Compare every client result with the converged database contents."""
+    attempts = [entry for writer in writers for entry in writer.attempts]
+    submitted = {entry["id"] for entry in attempts}
+    assert len(submitted) == len(attempts), "ledger reused a client operation ID"
+    expected = {entry["id"] for entry in attempts
+                if entry["status"] == "acknowledged"}
+    rejected = {entry["id"] for entry in attempts
+                if entry["status"] == "rejected"}
+    leader_rows = require_query(ports[candidate], "SELECT id FROM ha_ledger ORDER BY id")
+    durable = {int(row[0]) for row in leader_rows}
+    assert durable <= submitted, "database contains an unsubmitted ledger ID"
+    assert not durable & rejected, "database contains a rejected ledger operation"
+    candidate_acks = {entry["id"] for entry in attempts
+                      if entry["status"] == "acknowledged"
+                      and entry["node"] == candidate}
+    assert candidate_acks <= durable, "new leader lost an acknowledged write"
+    def converged(limit, index):
+        try:
+            return sql_query(ports[index], "SELECT id FROM ha_ledger ORDER BY id",
+                             limit).get("rows") == leader_rows
+        except Exception:
+            return False
+    for index in surviving:
+        wait_for_sql(f"node {index} ledger converged",
+                     lambda limit, i=index: converged(limit, i), timeout=45)
+    old_acks = [entry["finished_ns"] for entry in attempts
+                if entry["status"] == "acknowledged" and entry["node"] == old]
+    new_acks = [entry["finished_ns"] for entry in attempts
+                if entry["status"] == "acknowledged" and entry["node"] == candidate]
+    assert old_acks and new_acks, "ledger did not cover both leadership epochs"
+    assert max(old_acks) < min(new_acks), \
+        "old acknowledgment completed after a new leader acknowledgment"
+    faults = [entry for entry in map(json.loads, (root / "events.jsonl").read_text().splitlines())
+              if entry["name"] == "fault_injected"]
+    assert len(faults) == 1 and faults[0]["monotonic_ns"] < min(new_acks), \
+        "ledger has no unique fault-to-new-write interval"
+    missing = sorted(expected - durable)
+    if not allow_loss:
+        assert not missing, f"acknowledged writes missing after orderly switchover: {missing}"
+    record_event(root, "ledger_reconciled", attempts=len(attempts),
+                 acknowledged=len(expected), rejected=len(rejected),
+                 unknown=sum(entry["status"] == "unknown" for entry in attempts),
+                 durable=len(durable), missing_acknowledged=missing,
+                 last_old_ack_ns=max(old_acks), first_new_ack_ns=min(new_acks),
+                   recovery_seconds=(min(new_acks) - faults[0]["monotonic_ns"]) / 1e9,
+                 surviving=surviving)
+    return durable
+
+
+def finish_ledger(root, writers, ports, old, candidate,
+                  allow_loss=False, surviving=(0, 1, 2), old_unavailable=False):
+    def fixed_old_probed_after_new_ack():
+        for writer in writers:
+            writer.check()
+        new_acks = [entry["finished_ns"] for entry in writers[0].attempts
+                    if entry["status"] == "acknowledged" and entry["node"] == candidate]
+        if not new_acks:
+            return False
+        after = [entry for entry in writers[1].attempts
+                 if entry["started_ns"] > min(new_acks)]
+        if any(entry["status"] == "acknowledged" for entry in after):
+            raise AssertionError("fixed old-node client wrote after new leader acknowledgment")
+        return any(entry["status"] == "rejected" or
+                   (old_unavailable and entry["status"] == "unknown") for entry in after)
+    wait_for("fixed old-node probe after new acknowledgment",
+             fixed_old_probed_after_new_ack, timeout=15)
+    for writer in writers:
+        writer.stop()
+    return reconcile_ledger(root, writers, ports, old, candidate,
+                            allow_loss=allow_loss, surviving=surviving)
+
+
+def switchover(root, apis, ports, old, database_handles, cut=None):
     candidate = (old + 1) % 3
     body = json.dumps({"leader": f"n{old}", "candidate": f"n{candidate}"}).encode()
     request = Request(f"http://127.0.0.1:{apis[old]}/switchover", data=body,
                       headers={"Content-Type": "application/json"})
     started = time.monotonic()
+    record_event(root, "fault_injected", scenario="switchover" if not cut else f"cut-{cut}",
+                 node=old)
     with urlopen(request, timeout=60) as response:
         assert response.status == 200, response.status
     wait_for("candidate becomes primary", lambda: roles(apis)[candidate] in
              ("leader", "primary"), timeout=80)
-    wait_for("former primary follows", lambda: roles(apis)[old] == "replica", timeout=80)
+    wait_for("former primary follows", lambda: roles(apis)[old] == "replica",
+             timeout=130 if cut else 80)
+    if cut:
+        assert (root / "adoption-cut-used").exists(), "adoption crash cut did not fire"
+        record_event(root, "adoption_cut", point=cut)
     require_query(ports[candidate], "INSERT INTO ha_smoke VALUES (2)")
     for index in range(3):
         wait_for_sql(f"node {index} visible switched write",
                      lambda limit, i=index: observed(ports[i], 2, limit), timeout=45)
     assert sql_query(ports[old], "INSERT INTO ha_smoke VALUES (3)")["error"] == "25006"
+    record_event(root, "switchover", old=old, candidate=candidate,
+                 seconds=time.monotonic() - started)
+    data = root / f"data-{old}"
+    old_pid = int((data / "postmaster.pid").read_text().splitlines()[0])
+    assert stop_database(data) == old_pid
+    new_pid = capture_restarted_database(data, old_pid, database_handles,
+                                         "former primary cold restart", timeout=80)
+    wait_for_sql("former primary reads after cold restart",
+                 lambda limit: observed(ports[old], 2, limit), timeout=80)
+    wait_for("former primary replica role after restart",
+             lambda: roles(apis)[old] == "replica", timeout=45)
+    require_query(ports[candidate], "INSERT INTO ha_smoke VALUES (3)")
+    for index in range(3):
+        wait_for_sql(f"node {index} visible post-restart write",
+                     lambda limit, i=index: observed(ports[i], 3, limit), timeout=45)
+    def active_slot(limit):
+        try:
+            return sql_query(ports[candidate],
+                             f"SELECT active FROM pg_replication_slots WHERE slot_name='n{old}'",
+                             limit)["rows"] == [["t"]]
+        except Exception:
+            return False
+    wait_for_sql("former primary's configured slot active on new leader",
+                 active_slot, timeout=45)
+    assert sql_query(ports[old], "INSERT INTO ha_smoke VALUES (4)")["error"] == "25006"
+    record_event(root, "former_primary_restart", node=old,
+                 old_pid=old_pid,
+                  new_pid=new_pid)
     print(f"Patroni switchover n{old}->n{candidate} and old primary fence PASS "
           f"seconds={time.monotonic()-started:.3f}", flush=True)
 
 
+def primary_crash(root, apis, ports, old, nodes, database_handles, consul_port):
+    """Stop controller restart, kill its postmaster, then let its lease expire."""
+    started = time.monotonic()
+    record_event(root, "fault_injected", scenario="primary-crash", node=old)
+    nodes[old].send_signal(signal.SIGSTOP)
+    signal.pidfd_send_signal(database_handles[old], signal.SIGKILL)
+    wait_for("crashed primary postmaster exited",
+             lambda: pidfd_exited(database_handles[old]), timeout=10)
+    nodes[old].kill()
+    nodes[old].wait(timeout=5)
+    assert nodes[old].returncode == -signal.SIGKILL
+    record_event(root, "primary_crash", node=old, patroni_pid=nodes[old].pid)
+    candidate = wait_promoted_leader(root, apis, old, consul_port)
+    assert pidfd_exited(database_handles[old]), "old writer survived promotion"
+    require_query(ports[candidate], "INSERT INTO ha_smoke VALUES (2)")
+    for index in range(3):
+        if index != old:
+            wait_for_sql(f"survivor {index} visible failover write",
+                         lambda limit, i=index: observed(ports[i], 2, limit), timeout=45)
+    record_event(root, "automatic_failover", old=old, candidate=candidate,
+                 seconds=time.monotonic() - started)
+    print(f"Patroni crash failover n{old}->n{candidate} PASS "
+          f"seconds={time.monotonic()-started:.3f}", flush=True)
+    return candidate
+
+
+def dcs_contact_loss(root, apis, ports, old, consuls, database_handles, consul_port):
+    """Pause only the old leader's Consul endpoint while two servers keep quorum."""
+    data = root / f"data-{old}"
+    old_pid = int((data / "postmaster.pid").read_text().splitlines()[0])
+    started = time.monotonic()
+    record_event(root, "fault_injected", scenario="dcs-loss", node=old)
+    consuls[old].send_signal(signal.SIGSTOP)
+    record_event(root, "dcs_contact_lost", node=old, consul_pid=consuls[old].pid)
+    try:
+        candidate = wait_promoted_leader(root, apis, old, consul_port,
+                                         old_handle=database_handles[old])
+        try:
+            refusal = sql_query(ports[old], "INSERT INTO ha_smoke VALUES (4)", timeout=2)
+        except Exception as error:
+            refusal = {"unavailable": type(error).__name__}
+        assert refusal.get("error") == "25006" or "unavailable" in refusal, \
+            f"old primary accepted a write after another lease was granted: {refusal}"
+        require_query(ports[candidate], "INSERT INTO ha_smoke VALUES (2)")
+        record_event(root, "dcs_failover", old=old, candidate=candidate,
+                     old_fence=refusal, old_pidfd_exited=True,
+                     seconds=time.monotonic() - started)
+    finally:
+        consuls[old].send_signal(signal.SIGCONT)
+        record_event(root, "dcs_contact_restored", node=old)
+    new_pid = capture_restarted_database(
+        data, old_pid, database_handles,
+        "former primary restarted after DCS restoration", timeout=130)
+    wait_for("former primary rejoins read only",
+             lambda: ready_roles(apis, consul_port, f"p21-{root.name}") is not None
+             and roles(apis)[old] == "replica", timeout=130)
+    for index in range(3):
+        wait_for_sql(f"node {index} visible DCS failover write",
+                     lambda limit, i=index: observed(ports[i], 2, limit), timeout=45)
+    assert sql_query(ports[old], "INSERT INTO ha_smoke VALUES (3)")["error"] == "25006"
+    record_event(root, "dcs_rejoined", old=old, candidate=candidate,
+                 old_pid=old_pid, new_pid=new_pid, seconds=time.monotonic() - started)
+    print(f"Patroni DCS isolation n{old}->n{candidate} and rejoin PASS "
+          f"seconds={time.monotonic()-started:.3f}", flush=True)
+    return candidate
+
+
+def cold_open_leader(root, postgres, candidate, port, expected, cache=None):
+    """Reopen the survivor without Patroni or Consul and check exact ledger IDs."""
+    environment = dict(os.environ)
+    if cache is not None:
+        environment["XDG_CACHE_HOME"] = str(cache)
+    record_event(root, "cold_open_start", node=candidate, port=port)
+    command = [str(postgres), "-D", str(root / f"data-{candidate}"),
+               "-c", f"port={port}"]
+    process = start(command, root / "cold-open.log", env=environment)
+    handle = os.pidfd_open(process.pid)
+    try:
+        deadline = time.monotonic() + 80
+        while True:
+            try:
+                result = sql_query(port, "SELECT id FROM ha_ledger ORDER BY id", timeout=3)
+                if "rows" not in result:
+                    raise RuntimeError(f"cold-open query failed: {result}")
+                rows = {int(row[0]) for row in result["rows"]}
+                break
+            except Exception:
+                if process.poll() is not None:
+                    raise RuntimeError(f"cold-opened database exited {process.returncode}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("cold-opened database did not accept queries")
+                time.sleep(0.1)
+        assert rows == expected, f"cold-opened ledger differs: {sorted(rows ^ expected)}"
+        assert sql_query(port, "SELECT pg_is_in_recovery()")["rows"] == [["f"]], \
+            "cold-opened survivor did not own a writable timeline"
+        record_event(root, "cold_open_reconciled", node=candidate, count=len(rows),
+                     process_pid=process.pid, port=port)
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        exited = pidfd_exited(handle)
+        os.close(handle)
+        record_event(root, "cold_open_stopped", node=candidate,
+                     returncode=process.returncode, pidfd_exited=exited)
+        stopped_cleanly = process.returncode == 0 and exited
+    assert stopped_cleanly, "cold-opened database did not shut down"
+
+
+def unused_loopback_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_seconds):
+    cut = scenario.removeprefix("cut-") if scenario.startswith("cut-") else None
+    if cut and engine != "native":
+        raise ValueError("adoption crash cuts require the native engine")
+    if cut and os.environ.get("PG_LISP_CORE"):
+        raise ValueError("adoption crash cuts require a source-built native executable")
     root.mkdir(mode=0o700)
-    bin_dir = native_bin(root, source, cbin) if engine == "native" else cbin
+    bin_dir = native_bin(root, source, cbin, cut) if engine == "native" else cbin
     consuls, nodes, database_handles = [], [], []
     leader = None
+    cold_candidate, cold_expected = None, None
     manifest = {"engine": engine, "scenario": scenario, "root": str(root),
                 "patroni_locale": "C",
                 "consul_sha256": digest(consul), "patroni_sha256": digest(patroni),
@@ -292,15 +664,38 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                 "py_consul_version": version("py-consul"),
                 "source_commit": subprocess.run(["git", "rev-parse", "HEAD"], cwd=source,
                     capture_output=True, text=True, check=True).stdout.strip()}
+    manifest["consul_version"] = subprocess.run([str(consul), "version"],
+        capture_output=True, text=True, check=True).stdout.splitlines()[0]
+    expected_versions = {"patroni_version": "4.1.5",
+                         "psycopg2_version": "2.9.11",
+                         "py_consul_version": "1.7.1",
+                         "consul_version": "Consul v1.22.1"}
+    for package, expected in expected_versions.items():
+        if manifest[package] != expected:
+            raise RuntimeError(f"{package}: expected {expected}, got {manifest[package]}")
+    if cut:
+        manifest["adoption_cut_driver_sha256"] = digest(source / "t/patroni-adoption-cut.lisp")
     interpreter = patroni.read_bytes().splitlines()[0].removeprefix(b"#!").decode().split()[0]
     if Path(interpreter).absolute() != Path(sys.executable).absolute():
         raise RuntimeError("Patroni entry point and harness must use the same pinned Python")
     source_diff = subprocess.run(["git", "diff", "--binary", "HEAD", "--", "."],
                                  cwd=source, capture_output=True, check=True).stdout
-    manifest["source_diff_sha256"] = hashlib.sha256(source_diff).hexdigest()
-    manifest["source_dirty"] = bool(source_diff)
+    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard",
+                                "-z", "--", "."], cwd=source, capture_output=True,
+                               check=True).stdout.split(b"\0")
+    untracked = sorted(name for name in untracked if name)
+    source_state = hashlib.sha256()
+    source_state.update(source_diff)
+    for name in untracked:
+        source_state.update(name + b"\0")
+        source_state.update(digest(source / os.fsdecode(name)).encode())
+    manifest["source_diff_sha256"] = source_state.hexdigest()
+    manifest["source_untracked"] = [os.fsdecode(name) for name in untracked]
+    manifest["source_dirty"] = bool(source_diff or untracked)
     if engine == "native":
-        (root / "patroni-cache").mkdir(mode=0o700)
+        cache = Path(os.environ.get("PG_LISP_HA_CACHE_HOME", root / "patroni-cache")).resolve()
+        cache.mkdir(mode=0o700, exist_ok=True)
+        manifest["cache_home"] = str(cache)
         sbcl = Path(os.environ.get("SBCL", "sbcl"))
         if not sbcl.is_absolute():
             from shutil import which
@@ -312,12 +707,13 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         if core:
             manifest["pg_lisp_core_sha256"] = digest(Path(core))
         else:
-            warm_native_cache(root, source, sbcl)
+            warm_native_cache(root, source, sbcl, cache)
     else:
         manifest["postgres_version"] = subprocess.run([cbin / "postgres", "--version"],
                                                        capture_output=True, text=True,
                                                        check=True).stdout.strip()
     peers_output = None
+    writers = []
     try:
         for index in range(3):
             command, ports = consul_command(consul, root, index, base)
@@ -348,8 +744,11 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             apis.append(api)
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith("PATRONI_")}
-            environment["XDG_CACHE_HOME"] = str(root / "patroni-cache")
+            environment["XDG_CACHE_HOME"] = str(cache if engine == "native" else root / "patroni-cache")
             environment["LC_ALL"] = "C"
+            if cut:
+                environment["PG_LISP_ADOPTION_CUT"] = cut
+                environment["PG_LISP_ADOPTION_CUT_MARKER"] = str(root / "adoption-cut-used")
             nodes.append(start([patroni, str(path)], root / f"patroni-{index}.log",
                                env=environment))
         manifest["patroni_pids"] = [process.pid for process in nodes]
@@ -371,6 +770,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         leader = next(index for index, role in enumerate(current) if role in ("leader", "primary"))
         record_event(root, "ready", roles=current, leader=leader)
         require_query(ports[leader], "CREATE TABLE ha_smoke (id integer PRIMARY KEY)")
+        require_query(ports[leader], "CREATE TABLE ha_ledger (id bigint PRIMARY KEY)")
         require_query(ports[leader], "INSERT INTO ha_smoke VALUES (1)")
         record_event(root, "write", node=leader, row=1)
         for index in range(3):
@@ -378,6 +778,18 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                          lambda limit, i=index: observed(ports[i], 1, limit), timeout=45)
             record_event(root, "read", node=index, row=1)
         print(f"Patroni 3/3 role and read after write PASS leader=n{leader}", flush=True)
+        if scenario in ("switchover", "primary-crash", "dcs-loss") or cut:
+            writers = [LedgerWriter(root, apis, ports),
+                       LedgerWriter(root, apis, ports, fixed_node=leader)]
+            for writer in writers:
+                writer.start()
+            def initial_client_acks():
+                for writer in writers:
+                    writer.check()
+                return all(any(entry["status"] == "acknowledged"
+                               for entry in writer.attempts) for writer in writers)
+            wait_for("ledger records initial acknowledged write",
+                     initial_client_acks, timeout=15)
         if settle_seconds:
             before = reload_counts(root)
             time.sleep(settle_seconds)
@@ -389,16 +801,44 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             record_event(root, "settled", seconds=settle_seconds,
                          reload_counts_before=before, reload_counts_after=after)
             assert after == before, "Patroni requested another reload while configuration was unchanged"
-        if scenario == "switchover":
-            switchover(apis, ports, leader)
+        if scenario == "switchover" or cut:
+            switchover(root, apis, ports, leader, database_handles, cut)
+            cold_candidate = (leader + 1) % 3
+            cold_expected = finish_ledger(root, writers, ports,
+                                          leader, cold_candidate)
+        elif scenario == "primary-crash":
+            candidate = primary_crash(root, apis, ports, leader, nodes, database_handles,
+                                      base + (leader + 1) % 3)
+            wait_for("five post-failover client acknowledgments",
+                     lambda: sum(entry["status"] == "acknowledged"
+                                 and entry["node"] == candidate
+                                 for entry in writers[0].attempts) >= 5, timeout=15)
+            cold_candidate = candidate
+            cold_expected = finish_ledger(
+                root, writers, ports, leader, candidate, allow_loss=True,
+                surviving=tuple(index for index in range(3) if index != leader),
+                old_unavailable=True)
+        elif scenario == "dcs-loss":
+            candidate = dcs_contact_loss(root, apis, ports, leader, consuls,
+                                         database_handles, base + (leader + 1) % 3)
+            cold_candidate = candidate
+            cold_expected = finish_ledger(root, writers, ports,
+                                          leader, candidate, allow_loss=True)
     finally:
         cleanup_errors = []
+        for writer in writers:
+            if writer.thread.is_alive():
+                try:
+                    writer.stop()
+                except Exception as error:
+                    cleanup_errors.append(f"ledger writer: {error}")
         patroni_signaled = [False] * len(nodes)
         consul_signaled = [False] * len(consuls)
+        shutdown_leader = cold_candidate if cold_candidate is not None else leader
         shutdown_order = [index for index in reversed(range(len(nodes)))
-                          if index != leader]
-        if leader is not None:
-            shutdown_order.append(leader)
+                          if index != shutdown_leader]
+        if shutdown_leader is not None:
+            shutdown_order.append(shutdown_leader)
         for index in shutdown_order:
             process = nodes[index]
             try:
@@ -441,12 +881,23 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                      errors=cleanup_errors)
         if cleanup_errors:
             raise RuntimeError("owned process cleanup failed: " + "; ".join(cleanup_errors))
-    assert len(nodes) == 3 and all(patroni_signaled), "Patroni exited before shutdown"
-    assert all(process.returncode == 0 for process in nodes), "Patroni did not shut down cleanly"
+    assert len(nodes) == 3 and all(signaled or (scenario == "primary-crash" and index == leader)
+                                   for index, signaled in enumerate(patroni_signaled)), \
+        "Patroni exited before shutdown"
+    assert all(process.returncode == (-signal.SIGKILL if scenario == "primary-crash"
+                                      and index == leader else 0)
+               for index, process in enumerate(nodes)), "Patroni did not exit as scheduled"
     assert all(pid is None for pid in database_pids), "a postmaster outlived Patroni"
-    assert len(database_exited) == 3 and all(database_exited), "a held postmaster process survived"
+    expected_database_processes = 4 if scenario in ("switchover", "dcs-loss") or cut else 3
+    assert len(database_exited) == expected_database_processes and all(database_exited), \
+        "a held postmaster process survived"
     assert len(consuls) == 3 and all(consul_signaled), "Consul exited before shutdown"
     assert all(process.returncode == 1 for process in consuls), "Consul did not shut down cleanly"
+    if cold_expected is not None:
+        cold_postgres = source / "pg-lisp.sh" if engine == "native" else bin_dir / "postgres"
+        cold_open_leader(root, cold_postgres, cold_candidate, unused_loopback_port(),
+                         cold_expected,
+                         cache if engine == "native" else None)
 
 
 def observed(port, count=1, timeout=5):
@@ -468,7 +919,12 @@ def main():
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--c-bin", type=Path, required=True)
     parser.add_argument("--engine", choices=("native", "c"), default="native")
-    parser.add_argument("--scenario", choices=("smoke", "switchover"), default="smoke")
+    parser.add_argument("--scenario", choices=("smoke", "switchover", "primary-crash",
+                                               "dcs-loss",
+                                              "cut-after-evacuation-rename",
+                                              "cut-after-installation-rename",
+                                              "cut-after-follow-journal-rename"),
+                        default="smoke")
     parser.add_argument("--settle-seconds", type=int, default=0)
     parser.add_argument("--base-port", type=int, default=20700)
     args = parser.parse_args()
@@ -477,7 +933,7 @@ def main():
     smoke(args.root.resolve(), args.consul.resolve(strict=True),
           args.patroni.resolve(strict=True), args.source.resolve(strict=True),
           args.c_bin.resolve(strict=True),
-          args.engine, args.base_port, args.scenario, args.settle_seconds)
+           args.engine, args.base_port, args.scenario, args.settle_seconds)
 
 
 if __name__ == "__main__":

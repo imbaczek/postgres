@@ -72,6 +72,25 @@
            (ok (not (probe-file (merge-pathnames "recovery.required" root))))
            (ok (not (probe-file (pg::physical-source-pin-path "adopted_base")))))))))
 
+(rove:deftest adoption-stage-preserves-permitted-authentication-modes
+    (call-with-adoption-stage-fixture
+     (lambda (root state proof)
+       (let ((hba (merge-pathnames "pg_hba.conf" root))
+             (ident (merge-pathnames "pg_ident.conf" root)))
+         (sb-posix:chmod (namestring hba) #o644)
+         (sb-posix:chmod (namestring ident) #o640)
+         (with-physical-store-directory (target)
+           (sb-posix:chmod (namestring target) #o700)
+           (pg::physical-adoption-stage-base state proof target "adopted_auth_mode")
+           (rove:ok (= #o644 (logand #o7777
+                                     (sb-posix:stat-mode
+                                      (sb-posix:lstat
+                                       (namestring (merge-pathnames "pg_hba.conf" target)))))))
+           (rove:ok (= #o640 (logand #o7777
+                                     (sb-posix:stat-mode
+                                      (sb-posix:lstat
+                                       (namestring (merge-pathnames "pg_ident.conf" target))))))))))))
+
 (deftest adoption-stage-refuses-stale-origin-and-noncanonical-auth-inputs
     (dolist (mode '(:digest :control :hba :ident :redirect))
       (call-with-adoption-stage-fixture

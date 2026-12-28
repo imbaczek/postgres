@@ -95,23 +95,33 @@
     location))
 
 (defun physical-adoption-check-preserved-trees (plan)
+  "Check the immutable stage and the saved install trees after handoff."
   (unless (physical-adoption-install-names-p
            (physical-adoption-install-directory plan :workspace)
            '(".pg_lisp.lock" "incoming" "physical-adoption.install" "quarantine"))
     (error "adoption installation workspace changed during handoff"))
-  (dolist (pair (list (list :incoming nil) (list :quarantine (getf plan :old))))
-    (let ((directory (physical-adoption-install-directory plan (first pair))))
-      (unless (and (physical-adoption-install-names-p
-                    directory (append (list ".pg_lisp.lock" "physical-adoption.install")
-                                      (mapcar #'first (second pair))))
-                   (equal (second pair)
-                          (physical-adoption-install-snapshot
-                           directory :exclude *physical-adoption-install-retained-names*
-                           :local-slot-workspace (eq (first pair) :quarantine))))
-        (error "adoption preserved quarantine or incoming tree changed"))))
-  (unless (equal (getf plan :stage-tree)
-                 (physical-adoption-install-snapshot (physical-adoption-install-directory plan :stage)))
-    (error "adoption immutable stage changed during handoff"))
+  (let* ((attempt (getf plan :attempt))
+         (retained (physical-adoption-install-retained-adjuncts attempt)))
+    (dolist (pair (list (list :incoming nil) (list :quarantine (getf plan :old))))
+      (let* ((role (first pair))
+             (directory (physical-adoption-install-directory plan role))
+             (actual (physical-adoption-install-snapshot
+                      directory :exclude *physical-adoption-install-retained-names*
+                      :local-slot-workspace (eq role :quarantine))))
+        (unless (and (physical-adoption-install-names-p
+                      directory (append '(".pg_lisp.lock" "physical-adoption.install")
+                                        (when (eq role :incoming) retained)
+                                        (mapcar #'first (second pair))))
+                     (equal (second pair)
+                            (physical-adoption-install-storage-entries attempt actual))
+                     (or (not (eq role :incoming))
+                         (physical-adoption-install-retained-content-p
+                          attempt (getf plan :stage-tree) actual)))
+          (error "adoption preserved quarantine or incoming tree changed"))))
+    (unless (equal (getf plan :stage-tree)
+                   (physical-adoption-install-snapshot
+                    (physical-adoption-install-directory plan :stage)))
+      (error "adoption immutable stage changed during handoff")))
   t)
 
 (defun physical-adoption-check-preserved-installation (owner value)
@@ -154,7 +164,8 @@
 (defun physical-adoption-handoff-location (owner value)
   (let ((root (physical-adoption-owner-directory owner))
         (workspace (physical-adoption-handoff-workspace value))
-        (root-names (append (copy-list *physical-adoption-install-root-names*)
+        (root-names (append (physical-adoption-install-root-names
+                             (getf (getf value :installation) :attempt))
                             (copy-list *physical-adoption-install-retained-names*)
                             (list "physical-adoption.handoff")))
         (guards '(".pg_lisp.lock" "physical-adoption.install")))

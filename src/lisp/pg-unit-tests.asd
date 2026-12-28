@@ -25,6 +25,7 @@
                (:file "t/rove/foreign-key-tests")
                (:file "t/rove/replication-slot-state-tests")
                (:file "t/rove/patroni-config-tests")
+               (:file "t/rove/patroni-adoption-tests")
                (:file "t/rove/physical-slot-cleanup-refusal-tests")
                (:file "t/rove/promotion-directory-tests")
                (:file "t/rove/staging-observer-tests")

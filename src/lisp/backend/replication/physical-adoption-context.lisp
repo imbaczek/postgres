@@ -141,7 +141,8 @@
           (setf verified base
                 overlap (physical-recovery-read-base-overlap base target))))
       (physical-adoption-stage-recheck-context
-       state proof target identity (getf source :plan) (getf source :files))
+       state proof target identity (getf source :plan) (getf source :files)
+       (getf source :auth))
       (physical-adoption-stage-check-auth-copy target (getf source :auth) (getf source :files))
       (physical-adoption-attempt-check-stage-root target source)
       (physical-adoption-attempt-stage-directory state target
