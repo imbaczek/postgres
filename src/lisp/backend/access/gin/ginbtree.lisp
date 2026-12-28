@@ -67,7 +67,7 @@ place. The right page inherits any old right link on a posting leaf."
            (separator (if leaf-p (gin-read-tid right +gin-posting-start+) (gin-item-key right 1)))
            (right-block (gin-append-page writer right))
            (link (gin-downlink separator right-block)))
-      (when leaf-p (page-set-u32 left 28 right-block))
+      (when leaf-p (page-set-u32 left +gin-posting-right-off+ right-block))
       (wal-test-pause (if posting-p :gin-posting-split :gin-entry-split))
       (unless path
         (let ((root (gin-new-page (if posting-p +gin-posting-branch+ +gin-entry-branch+)))

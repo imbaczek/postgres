@@ -55,15 +55,20 @@ private sorted list. Large JSON arrays can contain many repeated keys."
 produce no tokens. A JSON null has its own token. The caller handles
 duplicates, either by sorting or during accumulation."
   (unless (eq jsonb +null+)
-    (labels ((visit (value element-p)
-               (cond ((jsonb-object-value-p value)
-                      (loop for (key . item) in (cdr value)
-                            do (funcall function (jsonb-gin-text-token +gin-jsonb-key+ key))
-                               (visit item nil)))
-                     ((jsonb-array-value-p value)
-                      (loop for item across value do (visit item t)))
-                     (t (funcall function (jsonb-gin-scalar-token value element-p))))))
-      (visit (sql-jsonb-value jsonb) t))))
+    (let ((visited 0))
+      (declare (type fixnum visited))
+      (labels ((visit (value element-p)
+                 ;; Empty subcontainers and repeated values may never fill
+                 ;; the posting accumulator or reach a page write.
+                 (when (zerop (logand (incf visited) 1023)) (check-for-interrupts))
+                 (cond ((jsonb-object-value-p value)
+                        (loop for (key . item) in (cdr value)
+                              do (funcall function (jsonb-gin-text-token +gin-jsonb-key+ key))
+                                 (visit item nil)))
+                       ((jsonb-array-value-p value)
+                        (loop for item across value do (visit item t)))
+                       (t (funcall function (jsonb-gin-scalar-token value element-p))))))
+        (visit (sql-jsonb-value jsonb) t)))))
 
 (defun jsonb-gin-tokens (jsonb)
   (let ((tokens nil))

@@ -12,6 +12,7 @@
 (defconstant +gin-tree-tag+ 255)
 (defconstant +gin-inline-limit+ 32)
 (defconstant +gin-tid-width+ 6)
+(defconstant +gin-posting-right-off+ 28)
 (defconstant +gin-posting-start+ 32)
 (defconstant +gin-posting-capacity+ (floor (- +blcksz+ +gin-posting-start+) +gin-tid-width+))
 
@@ -29,19 +30,13 @@
 (defun gin-init (index)
   "Block zero owns the format and operator class. The entry root stays
 at block one, even when a split adds a level. Both trees use the main fork."
-  (let ((node (pg-index-relfilenode index)))
-    (with-btree-relation-lock (node)
-      (unless (current-relation-replacement node :main) (smgr-create node))
-      (with-wal-page-batch
-        (unless (zerop (buf-nblocks node)) (error "expected empty GIN relation"))
-        (let ((meta (gin-new-page +gin-meta+)))
-          (page-set-u32 meta 24 +gin-format+)
-          (page-set-u32 meta 28 (pg-index-opclass index))
-          (setf (page-lower meta) 32)
-          (buf-write node 0 meta :main :take-ownership))
-        (buf-write node +gin-entry-root+ (gin-new-page +gin-entry-leaf+) :main :take-ownership)
-        (btree-record-mutation node))
-      (mark-dirty node))))
+  (with-new-index-pages (node index)
+    (let ((meta (gin-new-page +gin-meta+)))
+      (page-set-u32 meta 24 +gin-format+)
+      (page-set-u32 meta 28 (pg-index-opclass index))
+      (setf (page-lower meta) 32)
+      (buf-write node 0 meta :main :take-ownership))
+    (buf-write node +gin-entry-root+ (gin-new-page +gin-entry-leaf+) :main :take-ownership)))
 
 (defun gin-validate-meta (index page)
   (unless (and (= (gin-page-kind page) +gin-meta+)
@@ -92,11 +87,9 @@ page after its last use. A writer instead retains every changed block."
   "Stage new blocks in allocation order for transaction-private replacements."
   (let ((node (gin-writer-node writer)))
     (when (gin-writer-dirty writer)
-      (with-wal-page-batch
+      (with-index-page-update (node)
         (dolist (block (nreverse (gin-writer-dirty writer)))
-          (buf-write node block (cdr (gethash block (gin-writer-pages writer))) :main :take-ownership))
-        (btree-record-mutation node))
-      (mark-dirty node))))
+          (buf-write node block (cdr (gethash block (gin-writer-pages writer))) :main :take-ownership))))))
 
 (declaim (inline gin-read-tid gin-posting-position))
 
@@ -141,6 +134,17 @@ packed TIDs or a tree tag and a posting root block."
                      (#.+gin-posting-branch+ (and (= width +gin-tid-width+) (= end (+ payload 4))))))
         (ereport "XX001" "invalid GIN entry or downlink"))
       (values payload (1+ start) width end))))
+
+(defun gin-entry-postings (page slot)
+  "Decode a checked entry leaf. Return the inline start, count and
+exclusive end, or only a posting root in the fourth value."
+  (multiple-value-bind (payload key width end) (gin-item page slot)
+    (declare (ignore key width))
+    (let ((tag (aref page payload))
+          (start (1+ payload)))
+      (if (= tag +gin-tree-tag+)
+          (values nil nil nil (page-u32 page start))
+          (values start tag end nil)))))
 
 (defun gin-item-key (page slot)
   (multiple-value-bind (payload start width) (gin-item page slot)

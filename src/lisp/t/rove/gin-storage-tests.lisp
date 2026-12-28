@@ -207,6 +207,13 @@
          (rove:ok (equal (list (btree-tid-key 3200 2) (car (last tids)))
                          (gin-test-read index tree (first tids)))))))))
 
+(rove:deftest gin-cancel-during-empty-container-extraction
+    (with-test-wal-env ()
+      (let ((value (make-sql-jsonb (make-array 2048 :initial-element #()))))
+        (setf (backend-cancel-pending *backend*) t)
+        (rove:ok (signals-sqlstate-p "57014" (jsonb-gin-tokens value)))
+        (rove:ok (not (backend-cancel-pending *backend*))))))
+
 (rove:deftest gin-disjoint-postings-honor-cancel-before-first-result
     (call-with-test-gin
      (lambda (index)

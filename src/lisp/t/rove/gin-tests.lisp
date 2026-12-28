@@ -6,10 +6,10 @@
   "Interpret a query against one token set, independently of posting storage."
   (let ((tokens (jsonb-gin-tokens jsonb)))
     (flet ((found (token) (member token tokens :test #'equalp)))
-      (or (null query)
-          (ecase (gin-query-mode query)
-            (:and (every #'found (gin-query-tokens query)))
-            (:or (some #'found (gin-query-tokens query))))))))
+      (and query
+           (ecase (gin-query-mode query)
+             (:and (every #'found (gin-query-tokens query)))
+             (:or (some #'found (gin-query-tokens query))))))))
 
 (cl-spec:defproperty gin-jsonb-containment-keeps-numeric-witnesses
     ((n (range integer -50000 50000)) (scale (range integer 0 15))
@@ -36,17 +36,24 @@
                         "{\"x\":[\"x\",\"X\"],\"wait\":false}" "{\"x\":[\"x\"]}"))))
     (dolist (right docs)
       (let ((query (jsonb-gin-query "@>" right)))
-        (dolist (left docs)
-          (when (sql-jsonb-contains-p left right)
-            (rove:ok (gin-test-candidate-p left query))))))
+        (if (member (sql-jsonb-output right) '("[]" "{}") :test #'equal)
+            (rove:ok (null query))
+            (progn
+              (rove:ok query)
+              (dolist (left docs)
+                (when (sql-jsonb-contains-p left right)
+                  (rove:ok (gin-test-candidate-p left query))))))))
     (dolist (doc docs)
       (loop for key in '("x" "wait" "z" "y" "absent")
             when (sql-jsonb-exists-p doc key)
               do (rove:ok (gin-test-candidate-p doc (jsonb-gin-query "?" key))))
       (dolist (keys (list #() (vector +null+) (vector "x" +null+ "x") #("absent" "z") #("x" "wait")))
         (loop for op in '("?|" "?&") for all-p in '(nil t)
-              when (sql-jsonb-exists-keys-p doc keys all-p)
-                do (rove:ok (gin-test-candidate-p doc (jsonb-gin-query op keys))))))))
+              for query = (jsonb-gin-query op keys)
+              if (every (lambda (item) (eq item +null+)) keys)
+                do (rove:ok (null query))
+              else when (sql-jsonb-exists-keys-p doc keys all-p)
+                     do (rove:ok (gin-test-candidate-p doc query)))))))
 
 (rove:deftest gin-jsonb-typed-tokens-and-collisions
     (flet ((tokens (text) (jsonb-gin-tokens (sql-jsonb-input text))))

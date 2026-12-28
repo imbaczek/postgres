@@ -64,7 +64,7 @@ or a leaf split need a sorted merge. Keep the old link on the last page."
         (replace page merged :start1 +gin-posting-start+ :end2 (* cut +gin-tid-width+))
         (gin-set-posting-count page cut)
         (when right
-          (page-set-u32 right 28 (page-u32 page 28))
+          (page-set-u32 right +gin-posting-right-off+ (page-u32 page +gin-posting-right-off+))
           (replace right merged :start1 +gin-posting-start+
                                 :start2 (* cut +gin-tid-width+) :end2 (* total +gin-tid-width+))
           (gin-set-posting-count right (- total cut)))
@@ -83,11 +83,11 @@ a posting tree keeps its root block even if VACUUM empties all its leaves."
   (multiple-value-bind (page block path) (gin-descend writer +gin-entry-root+ token)
     (multiple-value-bind (slot found) (gin-search-page page token)
       (when found
-        (let* ((payload (gin-item page slot))
-               (count (aref page payload)))
-          (when (= count +gin-tree-tag+)
-            (return-from gin-insert-token (gin-insert-postings writer (page-u32 page (1+ payload)) tids)))
-          (let ((old (loop repeat count for pos from (1+ payload) by +gin-tid-width+
+        (multiple-value-bind (start count end root) (gin-entry-postings page slot)
+          (declare (ignore end))
+          (when root
+            (return-from gin-insert-token (gin-insert-postings writer root tids)))
+          (let ((old (loop repeat count for pos from start by +gin-tid-width+
                            collect (gin-read-tid page pos))))
             (setf tids (gin-unique-entries (merge 'list old tids #'<))))))
       (let ((root nil))

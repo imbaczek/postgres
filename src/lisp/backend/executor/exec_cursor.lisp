@@ -941,8 +941,8 @@ A join can keep the reopener alive through many subsequent memo hits."
        (lambda ()
          (let ((tid (funcall pull)))
            (when tid
-             (setf (svref row 0) (ash tid -16)
-                   (svref row 1) (ldb (byte 16 0) tid))
+             (setf (svref row 0) (packed-tid-block tid)
+                   (svref row 1) (packed-tid-offset tid))
              (values row t))))
        retire))))
 

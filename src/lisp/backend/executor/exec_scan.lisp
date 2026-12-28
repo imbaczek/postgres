@@ -52,7 +52,7 @@ Only the caller evaluates the full predicate on each visible tuple."
             (unwind-protect
                  (loop for tid = (funcall pull)
                        while tid
-                       when (eq :stop (visit (ash tid -16) (ldb (byte 16 0) tid)))
+                       when (eq :stop (visit (packed-tid-block tid) (packed-tid-offset tid)))
                          return :stop)
               (funcall retire)))))))
 

@@ -11,21 +11,18 @@ TID decoded and POSITION points to the following packed TID."
   (setf (gin-posting-cursor-end cursor) (gin-posting-position (gin-posting-count page))
         (gin-posting-cursor-page cursor) page
         (gin-posting-cursor-position cursor) +gin-posting-start+
-        (gin-posting-cursor-right cursor) (page-u32 page 28))
+        (gin-posting-cursor-right cursor) (page-u32 page +gin-posting-right-off+))
   cursor)
 
 (defun gin-open-posting (node token target)
   (let ((page (gin-descend node +gin-entry-root+ token)))
     (multiple-value-bind (slot found) (gin-search-page page token)
       (when found
-        (let* ((payload (gin-item page slot))
-               (tag (aref page payload))
-               (start (1+ payload)))
-          (cond ((= tag +gin-tree-tag+)
-                 (let ((root (page-u32 page start)))
-                   (gin-posting-load (make-gin-posting-cursor :root root) (gin-descend node root target page))))
-                ((plusp tag)
-                 (make-gin-posting-cursor :page page :position start :end (+ start (* tag +gin-tid-width+))))))))))
+        (multiple-value-bind (start count end root) (gin-entry-postings page slot)
+          (cond (root
+                 (gin-posting-load (make-gin-posting-cursor :root root) (gin-descend node root target page)))
+                ((plusp count)
+                 (make-gin-posting-cursor :page page :position start :end end))))))))
 
 (defun gin-posting-lower-bound (page start end target)
   "Seek in packed TIDs. The usual next member needs no binary search."

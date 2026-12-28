@@ -59,9 +59,19 @@ def gin_crashes():
         assert db.query(PROBE) == [["4001"]]
         assert db.query(COUNT) == [["4001"]]
 
+    def survived_split(db):
+        check_gin(db)
+        # Reopen the very posting list or tree that split. The sentinel
+        # alone would not reveal a lost downlink in the "regular" tree.
+        for key, last in (("regular", 4000), ("promote", 20), ("key5000", 0), ("key5749", 0)):
+            query = f"SELECT id FROM events WHERE body ? '{key}'"
+            access_path(db, query, "events_gin")
+            assert sorted(int(row[0]) for row in db.query(query)) == list(range(1, last + 1)), key
+
     with owned_server() as server:
         with closing(Connection(server.port)) as db:
             seed(db)
+            db.query("""UPDATE events SET body='{"regular":1,"promote":true}' WHERE id<=20""")
             db.query("CHECKPOINT")
             crash(server, db, "after-ordinary-index-build", GIN, absent)
 
@@ -79,7 +89,7 @@ def gin_crashes():
                 ("gin-posting-promotion", """SELECT i,'{"promote":1}'::jsonb FROM generate_series(5000,5099) s(i)"""),
                 ("gin-posting-split", """SELECT i,'{"regular":1}'::jsonb FROM generate_series(5000,7099) s(i)""")):
             with closing(Connection(server.port)) as db:
-                crash(server, db, point, "INSERT INTO events " + rows, check_gin)
+                crash(server, db, point, "INSERT INTO events " + rows, survived_split)
 
         def committed(db):
             check_gin(db, (3800, 4001, 9000), 4002)

@@ -415,7 +415,7 @@ FUNCTION receives the match kind, target tuple, source row and combined values."
                 (setf pending (nreverse pending)))
        (when pending
          (let* ((tuple (pop pending))
-                (tid (logior (ash (htup-block tuple) 16) (htup-offnum tuple))))
+                (tid (btree-tid-key (htup-block tuple) (htup-offnum tuple))))
            (materialize-select-tuple table tuple snapshot)
            (values (concatenate 'vector (htup-values tuple) (vector tid)) t
                    (when *datum-origin-capture* (htup-origins tuple)) nil presence))))
@@ -467,7 +467,7 @@ FUNCTION receives the match kind, target tuple, source row and combined values."
                                     :not-matched-by-source)
                                    (t :matched)))
                        (tuple (unless (eq tid +null+)
-                                (make-htup :block (ash tid -16) :offnum (logand tid #xffff)
+                                (make-htup :block (packed-tid-block tid) :offnum (packed-tid-offset tid)
                                            :values target-values)))
                        (environment (concatenate 'vector target-values source))
                        (*query-row-origins*

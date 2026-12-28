@@ -1343,11 +1343,19 @@ the prediction hits, since duplicates can occupy several posting lists."
            (type (unsigned-byte 16) offset))
   (logior (ash block 16) offset))
 
+(declaim (inline packed-tid-block packed-tid-offset))
+
+(defun packed-tid-block (tid)
+  (ash tid -16))
+
+(defun packed-tid-offset (tid)
+  (ldb (byte 16 0) tid))
+
 (declaim (inline btree-write-packed-tid))
 
 (defun btree-write-packed-tid (buffer offset tid)
-  (page-set-u32 buffer offset (ash tid -16))
-  (page-set-u16 buffer (+ offset 4) (ldb (byte 16 0) tid)))
+  (page-set-u32 buffer offset (packed-tid-block tid))
+  (page-set-u16 buffer (+ offset 4) (packed-tid-offset tid)))
 
 (defstruct btree-equal-batch
   "Private matching TID bytes for one leaf. No reference to a borrowed page survives."

@@ -141,6 +141,26 @@ The catalog and relfile carry independent identities. Check the latter on page a
     (ereport "0A000" "unsupported index definition for access method ~a"
              (string-downcase (getf ast :method :btree)))))
 
+(defmacro with-index-page-update ((node) &body body)
+  "Publish a method's page changes under its index writer lease. Count
+a single mutation in the WAL batch for VACUUM's generation check.
+Only mark the relation dirty after installing the batch."
+  (let ((rel (gensym "NODE")))
+    `(let ((,rel ,node))
+       (with-wal-page-batch
+         ,@body
+         (btree-record-mutation ,rel))
+       (mark-dirty ,rel))))
+
+(defmacro with-new-index-pages ((node index) &body body)
+  "Initialize an empty ordinary or transaction-private index fork."
+  `(let ((,node (pg-index-relfilenode ,index)))
+     (with-btree-relation-lock (,node)
+       (unless (current-relation-replacement ,node :main) (smgr-create ,node))
+       (with-index-page-update (,node)
+         (unless (zerop (buf-nblocks ,node)) (error "expected empty index relation"))
+         ,@body))))
+
 (defun initialize-index-storage (index)
   (if (btree-index-p index)
       (btree-init (pg-index-relfilenode index))
