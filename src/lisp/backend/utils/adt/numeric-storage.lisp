@@ -18,17 +18,23 @@ once per digit. Four groups fit in a positive 64-bit Lisp fixnum."
           (write-packed-numeric-digits bytes (- end (* 2 low)) high-part (- groups low))
           (write-packed-numeric-digits bytes end low-part low)))))
 
-(defun sql-numeric-to-packed-octets (value &key (varlena-header-p t))
+(defun sql-numeric-to-packed-octets (value &key (varlena-header-p t) limit)
   "Encode finite Numeric as little-endian base-10000 digits.
 Heap tuple formation supplies its own varlena header. JSONB and binary
 output use the complete datum. Keep the display scale when stripping
-low zero groups, as in numeric.c's make_result_safe."
+low zero groups, as in numeric.c's make_result_safe. For speculative
+writes LIMIT bounds the workspace before zero groups are stripped. A
+NIL result requests ordinary encoding on the scalar path."
   (unless (or (integerp value) (sql-decimal-p value))
     (error "Packed numeric requires a finite value"))
   (let* ((scale (sql-numeric-scale value))
          (coefficient (sql-numeric-coefficient value)))
     (unless (typep scale '(integer 0 16383))
       (error "Invalid packed numeric scale"))
+    ;; Each base-10000 group fits in 14 bits. Avoid even the decimal
+    ;; digit-count step for obviously oversized coefficients.
+    (when (and limit (> (integer-length coefficient) (* 7 limit)))
+      (return-from sql-numeric-to-packed-octets nil))
     (let* ((magnitude (* (abs coefficient) (sql-numeric-power-of-ten (mod (- scale) 4))))
            (groups (if (zerop magnitude) 0 (ceiling (sql-numeric-digit-count magnitude) 4)))
            (weight (if (zerop groups) 0 (- groups (ceiling scale 4) 1)))
@@ -36,6 +42,7 @@ low zero groups, as in numeric.c's make_result_safe."
            (start (if varlena-header-p 4 0))
            (digits-start (+ start (if short 2 4)))
            (size (+ digits-start (* 2 groups))))
+      (when (and limit (> size limit)) (return-from sql-numeric-to-packed-octets nil))
       (unless (<= -32768 weight 32767)
         (error "Packed numeric weight out of range"))
       (let ((bytes (make-array size :element-type '(unsigned-byte 8))))

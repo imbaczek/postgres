@@ -31,11 +31,17 @@
                  ;; Quoted names may reparse into a different string element type.
                  (rove:ok (equal (index-to-sexp replay) saved))
                  (rove:ok (logical-transaction-ddl-ast-p (catalog-index-replay-ast sql)))
-                 (setf (pg-index-valid-p copy) t)
-                 (rove:ok (null (index-paths-for-column table 1 nil :value 1 :indexes (list copy))))
-                 (rove:ok (null (index-path-for-range table copy nil t)))
-                 (setf (pg-index-valid-p copy) nil (pg-index-method copy) :btree)
-                 (rove:ok (not (index-matches-sexp-p copy saved)))))))
+                 (setf (pg-index-valid-p copy) t (pg-index-ready-p copy) t (pg-index-live-p copy) t)
+                 (let ((value (if (eq type :jsonb) (sql-jsonb-input "1") 1))
+                       (btree (copy-pg-index copy)))
+                   (setf (pg-index-method btree) :btree (pg-index-opclass btree) nil
+                         (pg-index-pages-per-range btree) nil)
+                   (let ((paths (index-paths-for-column table 1 nil :value value :indexes (list copy btree))))
+                     (rove:ok (and (= 1 (length paths)) (eq btree (select-scan-path-index (first paths))))))
+                   (rove:ok (null (index-path-for-range table copy nil t)))
+                   (rove:ok (select-scan-path-p (index-path-for-range table btree nil t))))
+                 (setf (pg-index-method replay) :btree)
+                 (rove:ok (not (index-matches-sexp-p replay saved)))))))
 
 (rove:deftest indexam-catalog-rejects-mismatched-method
     (multiple-value-bind (index table)
