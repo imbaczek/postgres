@@ -5,7 +5,8 @@
 (defun gin-vacuum-survivors (page start count dead replacement low high)
   "Postings are in heap order. Skip spans outside this VACUUM batch,
 then copy surviving runs between deletions. The first deletion on this
-page makes a private copy. Earlier runs are already in place."
+page takes a private copy, reusing a retired staging page if available.
+Earlier runs are already in place."
   (declare (type (simple-array (unsigned-byte 8) (*)) page)
            (type (or null (simple-array (unsigned-byte 8) (*))) replacement)
            (type (integer 0 #.+blcksz+) start count)
@@ -26,7 +27,7 @@ page makes a private copy. Earlier runs are already in place."
                (setf from (+ pos +gin-tid-width+))))
         (loop for pos from start below end by +gin-tid-width+
               when (btree-vacuum-dead-tid-p dead (gin-read-tid page pos))
-                do (unless replacement (setf replacement (copy-seq page)))
+                do (unless replacement (setf replacement (wal-copy-reusable-dirty-page page)))
                    (keep-until pos)
                    (decf count))
         (keep-until end)))

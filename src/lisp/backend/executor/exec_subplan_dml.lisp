@@ -2099,7 +2099,10 @@ so a private page is never published twice from the same validation."
     published))
 (defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
   "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
-  (let ((*wal-dirty-page-recycle-pool* *wal-dirty-page-recycle-pool*)
+  (let (;; A sparse DELETE can dirty one page per row. Recycle a private
+        ;; spill buffer even if no TOAST chunk requires a second write.
+        (*wal-dirty-page-recycle-pool* (or *wal-dirty-page-recycle-pool*
+                                           (make-array 2 :fill-pointer 0 :initial-element nil)))
         (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
         (cid (backend-command-id *backend*))
         (toast-columns (when toast-demand (pg-class-columns table))))
@@ -2109,9 +2112,6 @@ so a private page is never published twice from the same validation."
        (multiple-value-bind (accepted pointers)
            (heapam-delete-page-candidates relfilenode block candidates xid cid :toast-columns toast-columns)
          (when pointers
-           ;; Successive TOAST deletes can replace the same chunk page.
-           (unless *wal-dirty-page-recycle-pool*
-             (setf *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
            (delete-batched-toast-pointers table pointers xid cid))
          accepted))
      toast-demand :delete-tids-p t :decode-through

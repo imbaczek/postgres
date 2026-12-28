@@ -581,6 +581,38 @@ def gin_checks(db):
           flush=True)
 
 
+def gin_sparse_delete(db):
+    """Touch more heap pages than the resident transaction budget."""
+    db("CREATE TABLE wide_docs(id int, tag text, body jsonb) WITH (autovacuum_enabled=false)")
+    db(f"""INSERT INTO wide_docs SELECT i, '{"x" * 1120}',
+           CASE WHEN i%99=0 THEN '{{"rare":1}}'::jsonb ELSE '{{"other":1}}'::jsonb END
+           FROM generate_series(1,12000) s(i)""")
+    db("CREATE INDEX wide_gin ON wide_docs USING gin(body)")
+    db("ANALYZE wide_docs")
+    [[size]] = db.local.query("SELECT pg_relation_size('wide_docs')")
+    assert int(size) > 1024 * 8192
+    rare = "SELECT count(*) FROM wide_docs WHERE body ? 'rare'"
+    access_path(db.local, rare, "wide_gin")
+    delete = "DELETE FROM wide_docs WHERE id%9=0"
+    db("BEGIN")
+    db("SAVEPOINT preserve")
+    db(delete)
+    assert db(rare) == [["0"]]
+    db("ROLLBACK TO preserve")
+    assert db(rare) == [["121"]]
+    db("COMMIT")
+    db(delete)
+    db.restart()
+    for vacuum in (False, True):
+        if vacuum:
+            db("VACUUM wide_docs")
+        assert db(rare) == [["0"]]
+        assert db("SELECT count(*),sum(id) FROM wide_docs") == [
+            [str(12000 - 1333), str(sum(i for i in range(1, 12001) if i % 9))]]
+    db("DROP TABLE wide_docs")
+    print("PASS GIN sparse DELETE across spill, savepoint rollback, restart and VACUUM", flush=True)
+
+
 def gin_race(db, port):
     db("CREATE TABLE active_docs(id int, body jsonb) WITH (autovacuum_enabled=false)")
     db("""INSERT INTO active_docs SELECT i, CASE WHEN i<=600 THEN '{"held":1}'::jsonb
@@ -616,6 +648,7 @@ def main():
             brin_portal(db, port)
             brin_partitions(db)
             gin_checks(db)
+            gin_sparse_delete(db)
             gin_partitions(db)
             gin_race(db, port)
             print(f"PASS {db.count} paired SQL statements", flush=True)
