@@ -133,14 +133,18 @@ RECYCLE-PAGE-CAPACITY can claim the shared recycle budget at a normal terminal."
 
 (defconstant +vacuum-stop-interval+ 64)
 
+(defun stop-vacuum ()
+  "Publish accepted edits after leaving any index admission mutex."
+  (vacuum-commit-maintenance)
+  (throw 'stop-autovacuum :stopped))
+
 (defun check-vacuum-stop (&optional (visited-pages 0))
   "Publish accepted edits before a cooperative stop.
 Poll every 64 heap blocks scanned, skipped or reaped, and after a rejected page."
   (when (and *vacuum-stop-requested-p*
              (zerop (mod visited-pages +vacuum-stop-interval+))
              (funcall *vacuum-stop-requested-p*))
-    (vacuum-commit-maintenance)
-    (throw 'stop-autovacuum :stopped)))
+    (stop-vacuum)))
 
 (defmacro with-vacuum-page-retry ((page source-page relfilenode block &key (copy-source-p t)) &body body)
   "Re-read and recompute page proposals until BODY publishes or accepts one.

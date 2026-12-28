@@ -162,15 +162,21 @@ If the batch is ineligible, the caller finishes it before saving the estimate."
         (pg-class-vacuum-page-estimate estimate))
       t)))
 
-(defun vacuum-cleanup-indexes (table indexes horizon)
+(defun vacuum-cleanup-indexes (table indexes pages horizon cutoff)
   "Run end-of-scan work even if the heap pass found no dead tuples.
 The maintenance grant still covers the table and every index. Publish
 any changed summaries before releasing it."
-  (when (plusp (loop for index in indexes
-                     for method = (index-access-method (pg-index-method index))
-                     for cleanup = (index-am-vacuum-cleanup method)
-                     when cleanup sum (funcall cleanup index table horizon)))
-    (vacuum-commit-maintenance)))
+  (let ((started nil) (changed 0))
+    (dolist (index indexes)
+      (let* ((method (index-access-method (pg-index-method index)))
+             (cleanup (index-am-vacuum-cleanup method)))
+        (when cleanup
+          (unless started
+            (report-vacuum-progress :index-cleanup (pg-class-relfilenode table) pages pages horizon cutoff 0)
+            (setf started t))
+          (incf changed (funcall cleanup index table horizon)))))
+    (when (plusp changed)
+      (vacuum-commit-maintenance))))
 
 (defun vacuum-catalog-relation
     (table index-provider verify-function
@@ -218,7 +224,7 @@ any changed summaries before releasing it."
                (if tid-indexes
                    (call-with-wal-deferred-heap-pages node #'scan)
                    (scan))
-             (vacuum-cleanup-indexes table indexes oldest-xmin)
+             (vacuum-cleanup-indexes table indexes pages oldest-xmin freeze-cutoff)
              (unless estimate-published-p
                (save-estimate pages frozen visible scanned live scanned-new)))))
        (when fsync-function

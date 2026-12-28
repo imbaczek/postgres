@@ -304,29 +304,31 @@
                        do (rove:ok (= (if (zerop (mod (+ block slot) 3)) 44 0)
                                       (page-u32 page (+ offset +heap-tuple-xmax-off+))))))))))))
 
-(rove:deftest heap-scan-polls-between-pages-without-matches
+(rove:deftest heap-scan-polls-between-pages-and-at-eof-without-matches
     (with-smgr-test-store
         (let* ((*wal-ready* nil)
                (*backend* (make-backend :xid 44))
                (snapshot (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
-               (columns (vector (make-pg-column :attnum 1 :type :int4)))
-               (checked 0))
+               (columns (vector (make-pg-column :attnum 1 :type :int4))))
           (smgr-create 9001)
           (dotimes (block 2)
             (let ((page (page-init)))
               (heap-page-add-tuple page (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 0) block nil)
               (smgr-write 9001 block page)))
-          (flet ((reject (page start limit infomask)
-                   (declare (ignore page start limit infomask))
-                   (incf checked)
-                   (setf (backend-cancel-pending *backend*) t)
-                   nil))
-            (rove:ok (signals-sqlstate-p
-                      "57014"
-                      (heapam-scan 9001 columns snapshot
-                                   (lambda (&rest args) (error "Unexpected match ~s" args))
-                                   :raw-filter #'reject :tid-only-p t)))
-            (rove:ok (= 1 checked))))))
+          (dolist (blocks '(:all (0)))
+            (let ((checked 0))
+              (flet ((reject (page start limit infomask)
+                       (declare (ignore page start limit infomask))
+                       (incf checked)
+                       (setf (backend-cancel-pending *backend*) t)
+                       nil))
+                (rove:ok (signals-sqlstate-p
+                          "57014"
+                          (heapam-scan 9001 columns snapshot
+                                       (lambda (&rest args) (error "Unexpected match ~s" args))
+                                       :raw-filter #'reject :tid-only-p t :blocks blocks)))
+                (rove:ok (= 1 checked))
+                (rove:ok (not (backend-cancel-pending *backend*)))))))))
 
 (rove:deftest delete-requalifies-lossy-index-heap-pages
     (with-smgr-test-store

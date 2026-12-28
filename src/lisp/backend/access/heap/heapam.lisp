@@ -2038,4 +2038,6 @@ supplies distinct blocks in order and returns NIL at end of scan."
       (cond (nblocks (dotimes (block nblocks) (scan-block block)))
             ((functionp blocks) (loop for block = (funcall blocks) while block do (scan-block block)))
             (t (dolist (block blocks) (scan-block block))))))
+  ;; The final page may also have been all misses. The handle is free now.
+  (check-for-interrupts)
   (values))

@@ -47,7 +47,7 @@ that all writes, in particular UPDATEs, arrive in physical order."
 result if the page should be installed. Fill gaps with stamped pages
 so summarizing a far range never creates unreadable holes."
   (let ((node (pg-index-relfilenode index)))
-    (with-btree-relation-lock (node)
+    (with-btree-relation-lock (node :stop-requested-p *vacuum-stop-requested-p*)
       (let* ((size (buf-nblocks (brin-check-meta index)))
              (page (cond ((< block size) (brin-check-page index block (buf-read node block)))
                          (create-p (brin-new-page index block))))
@@ -59,7 +59,10 @@ so summarizing a far range never creates unreadable holes."
                      (buf-write node i (brin-new-page index i) :main :take-ownership))
             (buf-write node block page :main :take-ownership)
             (wal-test-pause :brin-during-map-replacement)))
-        result))))
+        (return-from brin-edit-map result))))
+  ;; Only a withdrawn writer reaches here. Admission has released its
+  ;; mutex, so we can publish earlier work without polling a second time.
+  (stop-vacuum))
 
 (defun brin-desummarize-range (index range)
   (brin-edit-map index (brin-map-block range) nil

@@ -183,6 +183,46 @@
          (rove:ng (brin-read-summary index (1- far)))
          (rove:ok (brin-summary-building-p (brin-read-summary index far)))))))
 
+(rove:deftest brin-vacuum-stops-before-map-edits-and-at-writer-admission
+    (call-with-test-brin
+     (lambda (index table)
+       (let* ((node (pg-index-relfilenode index))
+              (state (btree-relation-lock node))
+              (mutex (btree-relation-lock-state-mutex state))
+              (commit (symbol-function 'vacuum-commit-maintenance))
+              (publications nil))
+         (dotimes (block 2) (brin-test-extend table block (list block)))
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (flet ((cleanup (stop)
+                  (let ((*vacuum-stop-requested-p* stop))
+                    (catch 'stop-autovacuum (brin-vacuum-cleanup index table 3)))))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'vacuum-commit-maintenance)
+                        (lambda ()
+                          (push (if (or (sb-thread:holding-mutex-p mutex)
+                                        (btree-relation-lock-state-writer-owner state))
+                                    :locked :released)
+                                publications)))
+                  ;; No missing ranges, so no heap walk can observe this stop.
+                  (rove:ok (eq :stopped (cleanup (lambda () (not (sb-thread:holding-mutex-p mutex))))))
+                  (brin-desummarize-range index 0)
+                  ;; Stop only once, on admission for the final publication.
+                  (let ((calls 0))
+                    (rove:ok (eq :stopped
+                                 (cleanup (lambda ()
+                                            (and (sb-thread:holding-mutex-p mutex)
+                                                 (= 2 (incf calls)))))))
+                    (rove:ok (= 2 calls)))
+                  (rove:ok (equal '(:released :released) publications)))
+             (setf (symbol-function 'vacuum-commit-maintenance) commit)))
+         (let ((pending (brin-read-summary index 0)))
+           (rove:ok (and pending (brin-summary-building-p pending)))
+           (rove:ok (brin-consistent-p pending '((3 . 999)))))
+         (rove:ok (= 1 (brin-vacuum-cleanup index table 3)))
+         (rove:ok (equalp (make-brin-summary :minimum 0 :maximum 1)
+                          (brin-read-summary index 0)))))))
+
 (rove:deftest brin-cursor-and-callback-return-candidate-blocks
     (call-with-test-brin
      (lambda (index table)

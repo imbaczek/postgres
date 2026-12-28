@@ -3242,7 +3242,12 @@ def verify_shutdown_during_index_vacuum(fixture):
         server.stop()
 
 
-def verify_shutdown_while_index_vacuum_waits(fixture):
+def verify_shutdown_while_index_vacuum_waits(fixture, method):
+    columns, index, phase = {
+        "btree": ("id integer PRIMARY KEY", None, ":VACUUM-INDEXES"),
+        "gin": ("id integer, body jsonb DEFAULT '{\"k\":1}'::jsonb", "gin (body)", ":VACUUM-INDEXES"),
+        "brin": ("id integer", "brin (id) WITH (pages_per_range = 1)", ":INDEX-CLEANUP"),
+    }[method]
     server = fixture["OwnedLisp"]()
     marker = server.data / "test-index-reader-held"
     table = table_form("shutdown_index_wait_probe")
@@ -3250,10 +3255,12 @@ def verify_shutdown_while_index_vacuum_waits(fixture):
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
             connection.query(
-                "CREATE TABLE shutdown_index_wait_probe (id integer PRIMARY KEY) WITH "
+                f"CREATE TABLE shutdown_index_wait_probe ({columns}) WITH "
                 "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)"
             )
-            connection.query("INSERT INTO shutdown_index_wait_probe VALUES (1), (2)")
+            if index:
+                connection.query(f"CREATE INDEX wait_probe_idx ON shutdown_index_wait_probe USING {index}")
+            connection.query("INSERT INTO shutdown_index_wait_probe (id) VALUES (1), (2)")
             index_node = (f"(pg::pg-index-relfilenode "
                           f'(first (pg::table-indexes {table} (pg::get-database "postgres"))))')
             server.control(f"""
@@ -3267,7 +3274,7 @@ def verify_shutdown_while_index_vacuum_waits(fixture):
                                              :direction :output :if-exists :supersede)
                         (write-line "reader owns the index" stream))
                       (loop (sleep 1)))))
-                 :name "test retained B-tree reader"))
+                 :name "test retained {method} reader"))
             """)
             fixture["wait_for_file"](marker, server.process)
             connection.query("DELETE FROM shutdown_index_wait_probe WHERE id = 1")
@@ -3280,11 +3287,10 @@ def verify_shutdown_while_index_vacuum_waits(fixture):
         while "1" not in server.control(waiters).splitlines():
             assert time.monotonic() < deadline, server.control("(pg::autovacuum-status)")
             time.sleep(0.05)
-        assert ":VACUUM-INDEXES" in server.control(
-            "(getf (getf (pg::autovacuum-status) :current) :phase)"
-        ).splitlines()
+        observed = server.control("(getf (getf (pg::autovacuum-status) :current) :phase)")
         server.process.send_signal(signal.SIGINT)
         assert server.process.wait(timeout=12) == 0, server.root / "server.log"
+        assert phase in observed.splitlines(), (method, observed)
         server.stop()
         server.parameters = (("autovacuum", "off"),)
         server.start()
@@ -3407,7 +3413,8 @@ def run_checks(fixture, args):
     verify_live_xid_rollover(fixture)
     verify_scheduler_shutdown_with_closed_admission(fixture)
     verify_shutdown_during_index_vacuum(fixture)
-    verify_shutdown_while_index_vacuum_waits(fixture)
+    for method in ("btree", "gin", "brin"):
+        verify_shutdown_while_index_vacuum_waits(fixture, method)
     server = fixture["OwnedLisp"](parameters=(
         ("max_worker_processes", "0"), ("autovacuum", "off"),
         ("autovacuum_freeze_max_age", "150000"),
