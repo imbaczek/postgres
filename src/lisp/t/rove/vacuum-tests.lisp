@@ -625,6 +625,33 @@
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))
 
+(rove:deftest vacuum-polls-for-stop-across-skipped-heap-blocks
+    (let* ((names '(buf-nblocks visibilitymap-range-all-frozen-p heap-fsm-for-relation
+                    vacuum-commit-maintenance))
+           (saved (mapcar #'symbol-function names)))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'visibilitymap-range-all-frozen-p) (constantly t)
+                   (symbol-function 'heap-fsm-for-relation) (constantly nil))
+             (loop for (pages target) in '((513 64) (137 137))
+                   do (let* ((surveyed 0)
+                             (published nil)
+                             (*vacuum-stop-requested-p* (lambda () (>= surveyed target))))
+                        (setf (symbol-function 'buf-nblocks) (constantly pages)
+                              (symbol-function 'vacuum-commit-maintenance)
+                              (lambda () (push surveyed published)))
+                        (rove:ok (eq :stopped
+                                     (catch 'stop-autovacuum
+                                       (heap-vacuum-relation-locked
+                                        6203 nil 200 150
+                                        :survey-range-function
+                                        (lambda (start end status source)
+                                          (declare (ignore start status source))
+                                          (setf surveyed end))))))
+                        (rove:ok (equal published (list target))))))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names saved))))
+
 (rove:deftest vacuum-survey-advances-across-frozen-batches
     (let* ((*backend* nil)
            (*next-xid* 1000)

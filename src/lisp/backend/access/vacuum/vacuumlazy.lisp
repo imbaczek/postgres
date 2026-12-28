@@ -131,11 +131,13 @@ RECYCLE-PAGE-CAPACITY can claim the shared recycle budget at a normal terminal."
   (setf *vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
   (values))
 
+(defconstant +vacuum-stop-interval+ 64)
+
 (defun check-vacuum-stop (&optional (visited-pages 0))
   "Publish accepted edits before a cooperative stop.
-Poll every 64 scan or reap iterations and after each rejected page proposal."
+Poll every 64 heap blocks scanned, skipped or reaped, and after a rejected page."
   (when (and *vacuum-stop-requested-p*
-             (zerop (mod visited-pages 64))
+             (zerop (mod visited-pages +vacuum-stop-interval+))
              (funcall *vacuum-stop-requested-p*))
     (vacuum-commit-maintenance)
     (throw 'stop-autovacuum :stopped)))
@@ -757,6 +759,9 @@ Return NIL for fully covered relations or short scans that skip the shortcut."
 A dirty tail need not force a map lookup for each preceding page.
 Stop at a change of status to keep frozen counts and the recovery
 survey exact. NIL END requests one page, as required by page hooks."
+  ;; The outer loop polls by block number. Never step over its next poll.
+  (when (and end *vacuum-stop-requested-p*)
+    (setf end (min end (+ start (- +vacuum-stop-interval+ (mod start +vacuum-stop-interval+))))))
   (cond
     ((and end (visibilitymap-range-all-frozen-p node start end))
      (values (logior +vm-all-visible-bit+ +vm-all-frozen-bit+) end))
@@ -857,9 +862,8 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                             (vacuum-first-unmapped-heap-block relfilenode nblocks)))))))
          (report-vacuum-progress :scan-heap relfilenode 0 nblocks oldest-xmin freeze-cutoff 0)
          (loop for block from 0 below nblocks
-               for visited-pages from 0
                do (check-for-interrupts)
-                  (check-vacuum-stop visited-pages)
+                  (check-vacuum-stop block)
                   (let* ((vm-known-clear-p (and first-known-clear-block
                                                 (>= block first-known-clear-block)))
                          ;; Probe a long run once per C SKIP_PAGES_THRESHOLD.
@@ -869,8 +873,10 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                     (multiple-value-bind (status end)
                         (if vm-known-clear-p 0 (vacuum-visibility-run relfilenode block limit skip-mask))
                       (if end
-                          (when survey-range-function
-                            (funcall survey-range-function block end status nil))
+                          (progn
+                            (when survey-range-function
+                              (funcall survey-range-function block end status nil))
+                            (when (= end nblocks) (check-vacuum-stop)))
                           (multiple-value-bind
                                 (offsets changed retained reclaimed-now new-status live new-page-p dead-count heap-write-p)
                               (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
