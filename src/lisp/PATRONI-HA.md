@@ -281,3 +281,52 @@ allocation and the hard-coded resource-checkpoint record position. They are
 tracked separately from this milestone. An earlier full physical-suite run
 loaded before the manifest fixture repairs; it was stopped after 1,920 test
 heads and is not counted as a final full-suite pass.
+
+## P21.5. Strict synchronous commits and logical consumer handoff
+
+`--scenario sync-priority` and `sync-quorum` use Patroni's strict modes with
+one required voter. The harness stops both replica controllers and database
+processes, terminates the primary's two WAL senders, and proves an explicit
+`synchronous_commit=on` transaction waits at `IPC/SyncRep` while no sender is
+connected. It resumes the designated switchover candidate, requires the
+waiting COMMIT response without a warning, verifies replay on that voter,
+then returns the second replica. It waits for the candidate's SQL synchronous
+state and its membership in Consul's sync key before requesting the ordinary
+Patroni switchover. Both engines pass both modes with no missing acknowledged
+ledger writes, exact cold-open reconciliation of the queued transaction and
+following writes, and complete process cleanup. The priority case selects a
+returning voter different from the one active before loss. The leader Patroni
+process is held through COMMIT release so it cannot clear the strict voter
+setting during that interval.
+
+| Mode | C queued/released | Native queued/released | C cold rows | Native cold rows |
+| --- | --- | --- | ---: | ---: |
+| Priority | yes/yes | yes/yes | 30 | 55 |
+| Quorum | yes/yes | yes/yes | 21 | 51 |
+
+`--scenario logical-consumer` configures `wal_level=logical`, adds a
+Patroni-managed pgoutput slot after the primary and two replicas are ready, and uses
+the existing replication-protocol consumer to acknowledge row 1. It waits
+for the candidate's copied slot position, commits row 2 without consumer
+feedback, and verifies its replay before switchover. The promoted leader
+then streams exactly row 2; consuming row 1 again or skipping row 2 fails
+the case. A separate cold opening checks both committed rows, the
+exact acknowledged slot position, and the ledger. C and native passed the
+strengthened schedule, with 34 and 126 cold ledger rows respectively and no missing
+acknowledged writes. Both standby postmasters are replaced during Patroni's
+logical slot copy; the harness captures their replacement pidfds and checks
+them during teardown. Probes retry through that bounded copy window.
+
+These are same-host process and local-link runs. Recovery intervals include
+controller scheduling and, for native, the cold native startup work; they
+are not steady-state SQL CPU ratios. The M5 tests add no production hot-path
+code. A fresh RAM-disk post-ready holdout used three samples of 5,000-row
+int4 and int8 containment scans, then 500 prepared hits and misses on indexed
+127-byte ASCII varchar keys. Median native/C server CPU ratios were 1.75,
+1.50, 1.55 and 1.84 respectively. Int4 and int8 native allocations were
+about 196 KiB per three scans; varchar hits and misses allocated about
+1.0 MiB per 500 reads. Their native/C peak RSS growth from ready was
+0.33/5.3 MiB, 1.9/5.6 MiB, and 14.2/8.9 MiB for the indexed varchar setup.
+The latter includes seed growth, while the timed varchar probe itself grew
+about 0.9–1.0 MiB. No M5 hot-path tuning change was indicated by these
+holdouts.

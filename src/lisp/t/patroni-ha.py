@@ -39,6 +39,44 @@ except Exception as error:
     print(json.dumps({'error': fields.get('C'), 'message': str(error)}))
 """
 
+SYNC_COMMIT_PROBE = """
+import json, sys
+from contextlib import closing
+from pitr import Connection
+
+class SyncConnection(Connection):
+    def __init__(self, port):
+        self.notices = []
+        super().__init__(port)
+
+    def receive(self):
+        kind, body = super().receive()
+        if kind == b'N':
+            self.notices.append(self.error_fields(body))
+        return kind, body
+
+with closing(SyncConnection(int(sys.argv[1]))) as db:
+    db.socket.settimeout(90)
+    db.query('SET synchronous_commit = on')
+    db.query('SET statement_timeout = 0')
+    assert db.query('SHOW synchronous_commit') == [['on']]
+    assert db.query('SHOW statement_timeout') == [['0']]
+    db.query('BEGIN')
+    db.query('INSERT INTO ha_sync VALUES (2)')
+    print(json.dumps({'phase': 'waiting', 'pid': db.backend_pid}), flush=True)
+    db.query('COMMIT')
+    print(json.dumps({'phase': 'committed', 'commands': db.commands,
+                      'notices': db.notices}), flush=True)
+"""
+
+LOGICAL_CONSUMER_PROBE = """
+import json, runpy, sys
+# Reuse the exact pgoutput decoder from the focused follow fixture. Isolate its
+# imports and bound all replication-protocol I/O with the parent's deadline.
+consume = runpy.run_path(sys.argv[1])['acknowledge_logical_commits']
+print(json.dumps({'position': consume(int(sys.argv[2]), json.loads(sys.argv[3]))}), flush=True)
+"""
+
 
 def sql_query(port, sql, timeout=5):
     environment = dict(os.environ, PYTHONPATH=str(Path(__file__).parent))
@@ -59,7 +97,7 @@ def wait_for_sql(label, predicate, timeout):
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0.2:
             raise TimeoutError(label)
         if predicate(min(5, remaining)):
             return
@@ -232,7 +270,8 @@ def warm_native_cache(root, source, sbcl, cache):
     record_event(root, "cache_warm_done")
 
 
-def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base):
+def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base,
+                sync_mode=None, logical_mode=False):
     name = f"n{index}"
     port, api = db_base + index, api_base + index
     config = {
@@ -257,6 +296,15 @@ def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base):
             "pg_hba": ["host all all 127.0.0.1/32 trust",
                        "host replication all 127.0.0.1/32 trust"],
             "parameters": {"max_connections": 100}}}
+    if sync_mode:
+        config["bootstrap"]["dcs"].update({
+            "synchronous_mode": sync_mode, "synchronous_mode_strict": True,
+            "synchronous_node_count": 1})
+    if logical_mode:
+        dcs = config["bootstrap"]["dcs"]
+        dcs["postgresql"]["parameters"].update({
+            "wal_level": "logical", "hot_standby_feedback": "on",
+            "wal_receiver_status_interval": 1})
     path = root / f"{name}.json"
     path.write_text(json.dumps(config, indent=2))
     return path, port, api
@@ -299,6 +347,15 @@ def dcs_leader(consul_port, scope):
     try:
         with urlopen(f"http://127.0.0.1:{consul_port}/v1/kv/{key}?raw", timeout=1) as response:
             return response.read().decode().strip()
+    except Exception:
+        return None
+
+
+def dcs_sync_state(consul_port, scope):
+    key = quote(f"service/{scope}/sync", safe="/")
+    try:
+        with urlopen(f"http://127.0.0.1:{consul_port}/v1/kv/{key}?raw", timeout=1) as response:
+            return json.load(response)
     except Exception:
         return None
 
@@ -471,14 +528,16 @@ def finish_ledger(root, writers, ports, old, candidate,
                             allow_loss=allow_loss, surviving=surviving)
 
 
-def switchover(root, apis, ports, old, database_handles, cut=None):
-    candidate = (old + 1) % 3
+def switchover(root, apis, ports, old, database_handles, cut=None,
+               record_fault=True, candidate=None):
+    candidate = (old + 1) % 3 if candidate is None else candidate
     body = json.dumps({"leader": f"n{old}", "candidate": f"n{candidate}"}).encode()
     request = Request(f"http://127.0.0.1:{apis[old]}/switchover", data=body,
                       headers={"Content-Type": "application/json"})
     started = time.monotonic()
-    record_event(root, "fault_injected", scenario="switchover" if not cut else f"cut-{cut}",
-                 node=old)
+    if record_fault:
+        record_event(root, "fault_injected", scenario="switchover" if not cut else f"cut-{cut}",
+                     node=old)
     with urlopen(request, timeout=60) as response:
         assert response.status == 200, response.status
     wait_for("candidate becomes primary", lambda: roles(apis)[candidate] in
@@ -523,6 +582,145 @@ def switchover(root, apis, ports, old, database_handles, cut=None):
                   new_pid=new_pid)
     print(f"Patroni switchover n{old}->n{candidate} and old primary fence PASS "
           f"seconds={time.monotonic()-started:.3f}", flush=True)
+
+
+def synchronous_transition(root, apis, ports, old, nodes, database_handles,
+                           database_pids, mode, engine, consul_port, initial_voter):
+    """Require a queued strict commit to await a returning voter, then switch."""
+    replicas = [index for index in range(3) if index != old]
+    candidate = (next(index for index in replicas if f"n{index}" != initial_voter)
+                 if mode == "priority" else (old + 1) % 3)
+    require_query(ports[old], "CREATE TABLE ha_sync (id integer PRIMARY KEY)")
+    require_query(ports[old], "INSERT INTO ha_sync VALUES (1)")
+    for index in replicas:
+        wait_for_sql(f"sync replica {index} received first row",
+                     lambda limit, i=index: sql_query(
+                         ports[i], "SELECT id FROM ha_sync", limit).get("rows") == [["1"]],
+                     timeout=45)
+    stopped_controllers, stopped_groups, held_children = [], {}, {}
+    queued = None
+    try:
+        record_event(root, "fault_injected", scenario=f"sync-{mode}", node=old)
+        for index in replicas:
+            nodes[index].send_signal(signal.SIGSTOP)
+            stopped_controllers.append(index)
+            stopped_groups[index] = hold_replica_group(
+                root, index, database_handles[index], database_pids[index])
+            if engine == "c":
+                held_children[index] = hold_c_postmaster_children(database_pids[index])
+        sender_source = ("pg_stat_replication" if engine == "c"
+                         else "pg_stat_get_wal_senders()")
+        senders = require_query(ports[old], f"SELECT pid FROM {sender_source}")
+        assert senders, "no replication sender to disconnect for strict mode"
+        for pid, in senders:
+            assert require_query(ports[old],
+                                 f"SELECT pg_terminate_backend({int(pid)})") == [["t"]]
+        wait_for_sql("both synchronous sender connections exited",
+                     lambda limit: sql_query(
+                         ports[old], f"SELECT count(*) FROM {sender_source}", limit
+                     ).get("rows") == [["0"]], timeout=15)
+        wait_for_sql("strict mode retained a required voter with both replicas lost",
+                     lambda limit: sql_query(
+                         ports[old], "SHOW synchronous_standby_names", limit
+                     ).get("rows") == [["*" if mode == "priority" else "ANY 1 (*)"]],
+                     timeout=30)
+        assert require_query(ports[old], "SHOW synchronous_commit") == [["on"]]
+        probe_env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent))
+        queued = subprocess.Popen([sys.executable, "-c", SYNC_COMMIT_PROBE,
+                                   str(ports[old])],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=probe_env)
+        assert select.select([queued.stdout], [], [], 10)[0], "sync writer did not reach COMMIT"
+        writer = json.loads(queued.stdout.readline())
+        assert writer["phase"] == "waiting" and writer["pid"] > 0, writer
+        time.sleep(2)
+        if queued.poll() is not None:
+            stdout, stderr = queued.communicate()
+            raise AssertionError("strict synchronous commit did not queue without voters: "
+                                 f"exit={queued.returncode} stdout={stdout!r} stderr={stderr!r}")
+        def held_wait(limit):
+            senders = sql_query(ports[old], f"SELECT count(*) FROM {sender_source}", limit)
+            activity = sql_query(ports[old],
+                                 "SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                                 f"WHERE pid={writer['pid']}", limit)
+            return (senders.get("rows") == [["0"]]
+                    and activity.get("rows") == [["IPC", "SyncRep"]])
+        wait_for_sql("queued commit waits for synchronous replication",
+                     held_wait, timeout=10)
+        record_event(root, "sync_commit_queued", mode=mode, replicas=replicas,
+                     backend_pid=writer["pid"])
+        # Freeze the leader controller through release so it cannot transiently
+        # clear the strict voter GUC and wake the waiter without replication.
+        nodes[old].send_signal(signal.SIGSTOP)
+        stopped_controllers.append(old)
+        wait_for("leader controller stopped through synchronous release",
+                 lambda: Path(f"/proc/{nodes[old].pid}/status").read_text()
+                         .split("State:", 1)[1].split()[0] in ("T", "t"), timeout=5)
+        first = candidate
+        release_held_children(held_children.pop(first, []))
+        os.killpg(stopped_groups[first][1], signal.SIGCONT)
+        del stopped_groups[first]
+        stdout, stderr = queued.communicate(timeout=45)
+        assert queued.returncode == 0, stderr.decode()
+        result = json.loads(stdout)
+        assert result.get("phase") == "committed" and result.get("commands") == ["COMMIT"], \
+            result
+        assert not result.get("notices"), result
+        assert require_query(ports[old], "SHOW synchronous_standby_names") == [
+            ["*" if mode == "priority" else "ANY 1 (*)"]]
+        for index in (old, first):
+            nodes[index].send_signal(signal.SIGCONT)
+            stopped_controllers.remove(index)
+        wait_for_sql("returned voter replayed acknowledged commit",
+                     lambda limit: sql_query(
+                         ports[first], "SELECT id FROM ha_sync WHERE id=2", limit
+                     ).get("rows") == [["2"]], timeout=45)
+        record_event(root, "sync_commit_released", mode=mode, voter=first)
+    finally:
+        if queued is not None and queued.poll() is None:
+            queued.kill()
+            queued.wait(timeout=5)
+        for children in held_children.values():
+            release_held_children(children)
+        for index, (_, group) in stopped_groups.items():
+            if not pidfd_exited(database_handles[index]):
+                try:
+                    os.killpg(group, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+        for index in stopped_controllers:
+            nodes[index].send_signal(signal.SIGCONT)
+    for index in replicas:
+        wait_for_sql(f"sync replica {index} caught up",
+                     lambda limit, i=index: sql_query(
+                         ports[i], "SELECT id FROM ha_sync ORDER BY id", limit
+                     ).get("rows") == [["1"], ["2"]], timeout=45)
+    expected_state = "sync" if mode == "priority" else "quorum"
+    candidate_query = ("SELECT sync_state FROM pg_stat_replication "
+                       f"WHERE application_name='n{candidate}'" if engine == "c" else
+                       "SELECT s.sync_state FROM pg_stat_get_wal_senders() s "
+                       "JOIN pg_stat_activity a ON a.pid=s.pid "
+                       f"WHERE a.application_name='n{candidate}'")
+    wait_for_sql("candidate regained synchronous eligibility",
+                 lambda limit: sql_query(ports[old], candidate_query, limit
+                                        ).get("rows") == [[expected_state]], timeout=45)
+    scope = f"p21-{root.name}"
+    def candidate_in_dcs():
+        state = dcs_sync_state(consul_port, scope)
+        return (state is not None and state.get("leader") == f"n{old}"
+                and f"n{candidate}" in (state.get("sync_standby") or "").split(","))
+    wait_for("candidate recorded as synchronous in DCS", candidate_in_dcs, timeout=30)
+    switchover(root, apis, ports, old, database_handles, record_fault=False,
+               candidate=candidate)
+    require_query(ports[candidate], "INSERT INTO ha_sync VALUES (3)")
+    for index in range(3):
+        wait_for_sql(f"node {index} visible switched sync write",
+                     lambda limit, i=index: sql_query(
+                         ports[i], "SELECT id FROM ha_sync ORDER BY id", limit
+                     ).get("rows") == [["1"], ["2"], ["3"]], timeout=45)
+    record_event(root, "sync_candidate_changed", mode=mode, old=old,
+                 candidate=candidate)
+    return candidate
 
 
 def primary_crash(root, apis, ports, old, nodes, database_handles, consul_port):
@@ -593,7 +791,7 @@ def dcs_contact_loss(root, apis, ports, old, consuls, database_handles, consul_p
 
 
 def hold_replica_group(root, index, handle, expected_pid):
-    """Stop the held postmaster and all its children in Patroni's own session."""
+    """Stop the postmaster's session; C worker children need separate signals."""
     data = root / f"data-{index}"
     pid = int((data / "postmaster.pid").read_text().splitlines()[0])
     assert pid == expected_pid, "postmaster changed after opening its pidfd"
@@ -603,7 +801,67 @@ def hold_replica_group(root, index, handle, expected_pid):
     assert group != os.getpgrp() and os.getsid(pid) == group
     assert not pidfd_exited(handle)
     os.killpg(group, signal.SIGSTOP)
+    try:
+        wait_for("held postmaster stopped before child capture",
+                 lambda: Path(f"/proc/{pid}/status").read_text().split("State:", 1)[1]
+                         .split()[0] in ("T", "t"), timeout=5)
+    except BaseException:
+        os.killpg(group, signal.SIGCONT)
+        raise
     return pid, group
+
+
+def release_held_children(children):
+    for _, handle in children:
+        try:
+            signal.pidfd_send_signal(handle, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        os.close(handle)
+
+
+def hold_c_postmaster_children(pid):
+    """C PostgreSQL puts each worker in its own session after fork."""
+    children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    held = []
+    try:
+        for child_text in children:
+            child = int(child_text)
+            try:
+                handle = os.pidfd_open(child)
+            except ProcessLookupError:
+                continue
+            try:
+                status = Path(f"/proc/{child}/status").read_text()
+                parent = next(int(line.split()[1]) for line in status.splitlines()
+                              if line.startswith("PPid:"))
+                assert parent == pid, "C worker no longer belongs to held postmaster"
+                signal.pidfd_send_signal(handle, signal.SIGSTOP)
+                held.append((child, handle))
+            except (FileNotFoundError, ProcessLookupError):
+                os.close(handle)
+                continue
+            except BaseException:
+                os.close(handle)
+                raise
+        def all_stopped():
+            for child, handle in held:
+                if pidfd_exited(handle):
+                    continue
+                try:
+                    status = Path(f"/proc/{child}/status").read_text()
+                except FileNotFoundError:
+                    continue
+                state = next(line.split()[1] for line in status.splitlines()
+                             if line.startswith("State:"))
+                if state not in ("T", "t"):
+                    return False
+            return True
+        wait_for("C postmaster children stopped", all_stopped, timeout=5)
+        return held
+    except BaseException:
+        release_held_children(held)
+        raise
 
 
 def divergent_dcs_rejoin(root, apis, ports, old, nodes, consuls,
@@ -728,7 +986,8 @@ def divergent_dcs_rejoin(root, apis, ports, old, nodes, consuls,
     return candidate
 
 
-def cold_open_leader(root, postgres, candidate, port, expected, cache=None):
+def cold_open_leader(root, postgres, candidate, port, expected, cache=None,
+                     logical_position=None, sync_rows=False):
     """Reopen the survivor without Patroni or Consul and check exact ledger IDs."""
     environment = dict(os.environ)
     if cache is not None:
@@ -756,6 +1015,14 @@ def cold_open_leader(root, postgres, candidate, port, expected, cache=None):
         assert rows == expected, f"cold-opened ledger differs: {sorted(rows ^ expected)}"
         assert sql_query(port, "SELECT pg_is_in_recovery()")["rows"] == [["f"]], \
             "cold-opened survivor did not own a writable timeline"
+        if sync_rows:
+            assert require_query(port, "SELECT id FROM ha_sync ORDER BY id") == [
+                ["1"], ["2"], ["3"]], "cold-opened survivor lost a synchronous write"
+        if logical_position is not None:
+            assert require_query(port, "SELECT id FROM follow_items ORDER BY id") == [
+                ["1"], ["2"]], "cold-opened logical source missed a committed row"
+            assert logical_slot_position(port) == logical_position, \
+                "cold-opened logical slot changed the acknowledged position"
         record_event(root, "cold_open_reconciled", node=candidate, count=len(rows),
                      process_pid=process.pid, port=port)
     finally:
@@ -790,17 +1057,110 @@ def require_checksum_control(root, bin_dir, index):
     record_event(root, "checksum_control", node=index, version=1)
 
 
+def synchronous_voters_ready(root, port, mode, engine):
+    sender_query = ("SELECT application_name,sync_state FROM pg_stat_replication "
+                    "ORDER BY application_name" if engine == "c" else
+                    "SELECT a.application_name,s.sync_state "
+                    "FROM pg_stat_get_wal_senders() s "
+                    "JOIN pg_stat_activity a ON a.pid=s.pid "
+                    "ORDER BY a.application_name")
+    initial_voter = None
+    def ready(limit):
+        nonlocal initial_voter
+        result = sql_query(port, sender_query, limit)
+        if "error" in result:
+            raise RuntimeError(f"synchronous sender query failed: {result}")
+        rows = result.get("rows", [])
+        states = sorted(row[1] for row in rows)
+        accepted = (len(rows) == 2 and
+                    (states in (["async", "sync"], ["potential", "sync"])
+                     if mode == "priority" else states == ["quorum", "quorum"]))
+        if accepted and mode == "priority":
+            initial_voter = next(name for name, state in rows if state == "sync")
+        return accepted
+    wait_for_sql(f"{mode} synchronous voters ready", ready, timeout=60)
+    names = require_query(port, "SHOW synchronous_standby_names")
+    record_event(root, "sync_voters_ready", mode=mode, names=names,
+                 initial_voter=initial_voter)
+    return initial_voter
+
+
+def logical_slot_position(port, limit=3):
+    try:
+        result = sql_query(port, "SELECT pg_wal_lsn_diff(confirmed_flush_lsn, '0/0')::bigint "
+                           "FROM pg_replication_slots WHERE slot_name='live_copy'", limit)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None  # Patroni restarts a standby while copying its logical slot.
+    rows = result.get("rows", [])
+    return int(rows[0][0]) if rows and rows[0][0] else None
+
+
+def consume_logical(port, expected_ids):
+    fixture = Path(__file__).parent / "interop/patroni-follow.py"
+    result = subprocess.run([sys.executable, "-c", LOGICAL_CONSUMER_PROBE,
+                             str(fixture), str(port), json.dumps(expected_ids)],
+                            capture_output=True, text=True, check=True, timeout=30)
+    return int(json.loads(result.stdout)["position"])
+
+
+def logical_consumer_transition(root, apis, ports, old, database_handles,
+                                initial_pids):
+    candidate = (old + 1) % 3
+    replicas = [index for index in range(3) if index != old]
+    require_query(ports[old], "CREATE TABLE follow_items (id integer PRIMARY KEY)")
+    require_query(ports[old], "CREATE PUBLICATION live_copy_pub FOR TABLE follow_items")
+    slot = {"slots": {"live_copy": {"type": "logical", "database": "postgres",
+                                     "plugin": "pgoutput"}}}
+    request = Request(f"http://127.0.0.1:{apis[old]}/config",
+                      data=json.dumps(slot).encode(), method="PATCH",
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=10) as response:
+        assert response.status == 200, response.status
+    wait_for_sql("Patroni-managed logical slot on leader",
+                 lambda limit: logical_slot_position(ports[old], limit) is not None,
+                 timeout=60)
+    require_query(ports[old], "INSERT INTO follow_items VALUES (1)")
+    first = consume_logical(ports[old], [1])
+    for index in replicas:
+        wait_for_sql(f"standby {index} logical slot copies consumer acknowledgment",
+                     lambda limit, i=index: logical_slot_position(ports[i], limit) == first,
+                     timeout=60)
+        new_pid = capture_restarted_database(root / f"data-{index}",
+                                             initial_pids[index], database_handles,
+                                             f"standby {index} logical slot copy restart", 20)
+        record_event(root, "logical_slot_copy_restart", node=index,
+                     old_pid=initial_pids[index], new_pid=new_pid)
+    require_query(ports[old], "INSERT INTO follow_items VALUES (2)")
+    wait_for_sql("unconsumed committed row replayed on promotion candidate",
+                 lambda limit: sql_query(ports[candidate],
+                                         "SELECT id FROM follow_items ORDER BY id", limit
+                                         ).get("rows") == [["1"], ["2"]], timeout=45)
+    assert logical_slot_position(ports[candidate]) == first, \
+        "standby acknowledged a logical commit before consumer feedback"
+    record_event(root, "logical_consumer_ack", leader=old, row=1, position=first)
+    switchover(root, apis, ports, old, database_handles)
+    assert logical_slot_position(ports[candidate]) == first, \
+        "promotion advanced the slot past an unconsumed commit"
+    second = consume_logical(ports[candidate], [2])
+    assert second > first, (first, second)
+    record_event(root, "logical_consumer_ack", leader=candidate, row=2, position=second)
+    return candidate, second
+
+
 def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_seconds):
     cut = scenario.removeprefix("cut-") if scenario.startswith("cut-") else None
     if cut and engine != "native":
         raise ValueError("adoption crash cuts require the native engine")
     if cut and os.environ.get("PG_LISP_CORE"):
         raise ValueError("adoption crash cuts require a source-built native executable")
+    sync_mode = ("priority" if scenario == "sync-priority" else
+                 "quorum" if scenario == "sync-quorum" else None)
+    logical_mode = scenario == "logical-consumer"
     root.mkdir(mode=0o700)
     bin_dir = native_bin(root, source, cbin, cut) if engine == "native" else cbin
     consuls, nodes, database_handles = [], [], []
     leader = None
-    cold_candidate, cold_expected = None, None
+    cold_candidate, cold_expected, cold_logical = None, None, None
     manifest = {"engine": engine, "scenario": scenario, "root": str(root),
                 "patroni_locale": "C",
                 "consul_sha256": digest(consul), "patroni_sha256": digest(patroni),
@@ -887,7 +1247,9 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         ports, apis = [], []
         for index in range(3):
             path, port, api = node_config(root, index, base + index, bin_dir,
-                                          f"p21-{root.name}", base + 100, base + 110)
+                                          f"p21-{root.name}", base + 100, base + 110,
+                                          "on" if sync_mode == "priority" else sync_mode,
+                                          logical_mode)
             ports.append(port)
             apis.append(api)
             environment = {key: value for key, value in os.environ.items()
@@ -917,6 +1279,8 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         (root / "ready-roles.json").write_text(json.dumps(current))
         leader = next(index for index, role in enumerate(current) if role in ("leader", "primary"))
         record_event(root, "ready", roles=current, leader=leader)
+        initial_voter = (synchronous_voters_ready(root, ports[leader], sync_mode, engine)
+                         if sync_mode else None)
         require_checksum_control(root, bin_dir, leader)
         require_query(ports[leader], "CREATE TABLE ha_smoke (id integer PRIMARY KEY)")
         require_query(ports[leader], "CREATE TABLE ha_ledger (id bigint PRIMARY KEY)")
@@ -927,7 +1291,8 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                          lambda limit, i=index: observed(ports[i], 1, limit), timeout=45)
             record_event(root, "read", node=index, row=1)
         print(f"Patroni 3/3 role and read after write PASS leader=n{leader}", flush=True)
-        if scenario in ("switchover", "primary-crash", "dcs-loss", "dcs-divergent") or cut:
+        if scenario in ("switchover", "primary-crash", "dcs-loss", "dcs-divergent",
+                       "sync-priority", "sync-quorum", "logical-consumer") or cut:
             writers = [LedgerWriter(root, apis, ports),
                        LedgerWriter(root, apis, ports, fixed_node=leader)]
             for writer in writers:
@@ -981,6 +1346,23 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             cold_candidate = candidate
             cold_expected = finish_ledger(root, writers, ports,
                                            leader, candidate, allow_loss=True)
+        elif sync_mode:
+            initial_voter = synchronous_voters_ready(root, ports[leader], sync_mode,
+                                                      engine)
+            candidate = synchronous_transition(root, apis, ports, leader, nodes,
+                                               database_handles, manifest["database_pids"],
+                                               sync_mode, engine,
+                                               base + (leader + 1) % 3, initial_voter)
+            cold_candidate = candidate
+            cold_expected = finish_ledger(root, writers, ports,
+                                          leader, candidate)
+        elif logical_mode:
+            candidate, confirmed = logical_consumer_transition(
+                root, apis, ports, leader, database_handles,
+                manifest["database_pids"])
+            cold_candidate = candidate
+            cold_expected = finish_ledger(root, writers, ports, leader, candidate)
+            cold_logical = confirmed
         if cold_candidate is not None:
             require_checksum_control(root, bin_dir, cold_candidate)
     finally:
@@ -1048,7 +1430,9 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                for index, process in enumerate(nodes)), "Patroni did not exit as scheduled"
     assert all(pid is None for pid in database_pids), "a postmaster outlived Patroni"
     expected_database_processes = (4 if scenario in ("switchover", "dcs-loss",
-                                                "dcs-divergent") or cut else 3)
+                                                 "dcs-divergent", "sync-priority",
+                                                 "sync-quorum") or cut else
+                                       6 if logical_mode else 3)
     assert len(database_exited) == expected_database_processes and all(database_exited), \
         "a held postmaster process survived"
     assert len(consuls) == 3 and all(consul_signaled), "Consul exited before shutdown"
@@ -1063,7 +1447,8 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         cold_postgres = source / "pg-lisp.sh" if engine == "native" else bin_dir / "postgres"
         cold_open_leader(root, cold_postgres, cold_candidate, unused_loopback_port(),
                          cold_expected,
-                         cache if engine == "native" else None)
+                         cache if engine == "native" else None, cold_logical,
+                         bool(sync_mode))
 
 
 def observed(port, count=1, timeout=5):
@@ -1087,6 +1472,8 @@ def main():
     parser.add_argument("--engine", choices=("native", "c"), default="native")
     parser.add_argument("--scenario", choices=("smoke", "switchover", "primary-crash",
                                                 "dcs-loss", "dcs-divergent",
+                                                "sync-priority", "sync-quorum",
+                                                 "logical-consumer",
                                               "cut-after-evacuation-rename",
                                               "cut-after-installation-rename",
                                               "cut-after-follow-journal-rename"),
