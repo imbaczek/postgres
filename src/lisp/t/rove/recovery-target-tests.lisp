@@ -68,3 +68,40 @@
                       '(:immediate "IMMEDIATE") '(:time " Today 12:00:00Z") '(:time "infinity")
                       (list :name (make-string 32 :initial-element #\é))))
     (rove:ok (rove:signals (apply #'recovery-target-value-from-text pair)))))
+
+(rove:deftest archive-recovery-control-roundtrip
+    (dolist (entry '((:immediate :immediate) (:lsn 120) (:xid 32) (:time -5) (:time 0) (:name "Time.Å")))
+      (dolist (inclusive '(t nil))
+        (let* ((kind (first entry))
+               (immediate (eq :immediate kind))
+               (target (make-recovery-target :kind kind :value (second entry) :inclusive-p inclusive
+                                             :timeline 3 :action :shutdown))
+               (side (if (or (eq kind :time) (and (not inclusive) (not (eq kind :name)))) :before :after))
+               (plan (make-archive-recovery-plan
+                      :target target :timeline 3 :digest 0 :start (if immediate 64 120)
+                      :end (if immediate 64 160)
+                      :receipt (cond (immediate 64) ((eq side :before) 119) (t 160))))
+               (bytes (physical-recovery-control-image 2 3 1 32 64 64 8 :archive-plan plan))
+               (decoded (getf (physical-recovery-decode-control bytes) :archive-plan)))
+          (rove:ok (equalp plan decoded))
+          (incf (aref bytes (- (length bytes) 5)))
+          (rove:ok (rove:signals (physical-recovery-decode-control bytes)))
+          (wal-set-u32 bytes (- (length bytes) 4) 0)
+          (wal-set-u32 bytes (- (length bytes) 4) (wal-crc32 bytes))
+          (rove:ok (rove:signals (physical-recovery-decode-control bytes))))))
+  (let* ((target (make-recovery-target :kind :lsn :value 120 :inclusive-p nil))
+         (plan (make-archive-recovery-plan :target target :timeline 1 :start 120 :end 160 :receipt 160)))
+    (rove:ok (rove:signals (physical-recovery-control-image 2 3 1 32 64 64 8 :archive-plan plan)))
+    (setf (archive-recovery-plan-receipt plan) 120)
+    (rove:ok (rove:signals (physical-recovery-control-image 2 3 1 32 64 121 8 :archive-plan plan)))
+    (rove:ok (rove:signals (physical-recovery-control-image 1 3 1 32 64 64 8 :archive-plan plan)))))
+
+(rove:deftest archive-recovery-control-largest-image
+    (let* ((fact (unit-source-logical-fact :enabled t))
+           (target (make-recovery-target :kind :name :value (make-string 63 :initial-element #\x)))
+           (plan (make-archive-recovery-plan :target target :timeline 3 :digest 7 :start 80 :end 151 :receipt 151)))
+      (setf (getf fact :through) 80
+            fact (append fact '(:logical-on-start-lsn 65 :logical-on-start-timeline 1)))
+      (let ((bytes (unit-source-logical-control fact :selected t :resources t :fpw t :archive-plan plan)))
+        (rove:ok (= 424 +physical-recovery-control-maximum-bytes+ (length bytes)))
+        (rove:ok (equalp plan (getf (physical-recovery-decode-control bytes) :archive-plan))))))

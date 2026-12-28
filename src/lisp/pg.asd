@@ -292,6 +292,7 @@
       :components ((:file "logical-slot-state")
                    (:file "logical-slot-imported-state")
                    (:file "physical-fpw")
+                   (:file "archive-recovery-plan")
                    (:file "physical-logical-status")
                    (:file "metadata-literal.hot")
                    (:file "metadata-literal-envelope"
@@ -375,6 +376,7 @@
                    (:file "physical-follow")
                    (:file "physical-follow-controller")
                    (:file "physical-follow-reconcile")
+                   (:file "archive-recovery")
                    (:file "physical-promotion")
                    (:file "physical-promotion-wal")
                    (:file "physical-promotion-resume")

@@ -65,9 +65,13 @@ CRC."
     (unless (>= core 60) (error "truncated promotion intent control"))
     (values core fpw logical)))
 
-(defconstant +physical-recovery-control-maximum-bytes+
+(defconstant +physical-promotion-control-maximum-bytes+
   (+ 196 +physical-fpw-fact-size+ +physical-promotion-fpw-intent-size+
      +physical-logical-interval-fact-size+ +physical-promotion-logical-intent-size+ 8))
+
+(defconstant +physical-recovery-control-maximum-bytes+
+  (max +physical-promotion-control-maximum-bytes+
+       (+ 136 +physical-fpw-fact-size+ +physical-logical-interval-fact-size+ +archive-recovery-plan-size+)))
 
 (defun physical-logical-control-core-size (bytes)
   "Separate the optional logical fact from the control image.
@@ -78,12 +82,13 @@ The word before the CRC identifies the fact's optional 16-byte suffix."
   (let* ((phase (wal-u32 bytes 8))
          (present (logbitp 30 phase))
          (evidence-p (logbitp 29 phase))
-         (core-end (- (length bytes) (if evidence-p 8 0)))
-         (extension (if present (wal-u32 bytes (- core-end 8)) 0))
+         (archive-p (logbitp 28 phase))
+         (core-end (- (length bytes) (if evidence-p 8 0) (if archive-p +archive-recovery-plan-size+ 0)))
+         (extension (if (and present (>= core-end 8)) (wal-u32 bytes (- core-end 8)) 0))
          (size (- core-end (if present (+ +physical-logical-fact-size+ extension) 0))))
     (unless (and (member extension '(0 16)) (>= size 60))
       (error "truncated or unsupported logical recovery control fact"))
-    (values size present (when evidence-p (- core-end 4)))))
+    (values size present (when evidence-p (- core-end 4)) (when archive-p (- core-end 4)))))
 
 (defun physical-logical-state-fields (fact)
   (%make-wal-logical-status

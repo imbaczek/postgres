@@ -46,19 +46,25 @@ def read_regular(path, limit):
 def recovery_phase(root):
     """Read bounded native recovery control and return its checked phase.
 
+    Bit 28 marks an ordinary archive target trailer before the CRC.
     Bit 29 marks a pending slot evidence digest before the CRC. Bit 30 marks
     the logical fact and its optional ON interval. Strip both; the length modulo
     four identifies the two optional pending promotion intents. All sections
     share one CRC. The backend still checks source ancestry before promoting.
     """
-    data = read_regular(root / "physical-recovery.control", 415)
+    data = read_regular(root / "physical-recovery.control", 424)
     if len(data) < 72:
         raise ValueError("invalid native recovery control length")
     ordinary = data[:8] == b"PGRSTAT3"
     pending = data[:8] == b"PGRSTAT4"
     raw_phase = struct.unpack_from("<I", data, 8)[0]
     slot_evidence = bool(raw_phase & (1 << 29))
-    fact_end = len(data) - 4 - (8 if slot_evidence else 0)
+    targeted = bool(raw_phase & (1 << 28))
+    phase = raw_phase & 0x0fffffff
+    if targeted and not (ordinary and phase in (1, 2) and len(data) >= 184
+                         and data[-116:-112] == b"PIT1" and not slot_evidence):
+        raise ValueError("invalid native recovery target trailer")
+    fact_end = len(data) - 4 - (8 if slot_evidence else 112 if targeted else 0)
     logical_size = 0
     if raw_phase & (1 << 30):
         suffix_size = struct.unpack_from("<I", data, fact_end - 4)[0]
@@ -68,7 +74,6 @@ def recovery_phase(root):
     logical_end = fact_end - logical_size
     residue = (logical_end + 4) % 4
     intent, logical_intent = bool(residue & 1), bool(residue & 2)
-    phase = raw_phase & 0x1fffffff
     if (intent or logical_intent) and not (pending and phase == 3):
         raise ValueError("invalid native recovery control length")
     core_size = logical_end + 4 - (17 if intent else 0) - (18 if logical_intent else 0)

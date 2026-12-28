@@ -1942,7 +1942,7 @@ The caller still has to compare that overlap and publish the selection."
                         (when (or (zerop (mod cursor +wal-segment-size+)) fork-bytes)
                           (values child text raw segment bytes fork-bytes))))))))))))))
 
-(defun physical-follow-restore-next (runtime command cursor &optional archive-limit)
+(defun physical-follow-restore-next (runtime command cursor &optional archive-limit decide)
   (let* ((timeline (physical-follow-runtime-receive-timeline runtime))
          (system-id (getf *physical-recovery-state* :system-id))
          (segment (floor cursor +wal-segment-size+))
@@ -1958,7 +1958,7 @@ The caller still has to compare that overlap and publish the selection."
                    (unless (physical-follow-receiver-stopped-p runtime)
                      (let ((flush (physical-store-admit-restored-segment
                                    *physical-receive-store* timeline number bytes end cursor
-                                   :closed-predecessor predecessor)))
+                                   :closed-predecessor predecessor :decide decide)))
                        (when flush (setf (getf *physical-recovery-state* :receive-lsn) flush))
                        flush))))))
       (unless (and limit (>= cursor limit))
@@ -2008,19 +2008,20 @@ The caller still has to compare that overlap and publish the selection."
               (when (and (not finished) (or selected (physical-store-failed-p store)))
                 (setf *physical-recovery-failed-p* t)))))))))
 
-(defun physical-follow-restore-archive-step (runtime command cursor)
+(defun physical-follow-restore-archive-step (runtime command cursor &key candidate decide)
   "Restore up to a discovered parent fork, then select a proved child."
   (when (physical-follow-archive-discovery-p runtime)
     (let ((history (physical-store-retained-history *physical-receive-store*)))
       (multiple-value-bind (latest latest-text)
-          (physical-follow-find-archive-history runtime command history cursor)
+          (cond (candidate (values-list candidate))
+                ((not decide) (physical-follow-find-archive-history runtime command history cursor)))
         (when latest
           (let* ((parent (timeline-history-entry-timeline (first history)))
                  (entry (find parent latest :key #'timeline-history-entry-timeline))
                  (fork (timeline-history-entry-end entry)))
             (if (< cursor fork)
                 (return-from physical-follow-restore-archive-step
-                  (physical-follow-restore-next runtime command cursor fork))
+                  (physical-follow-restore-next runtime command cursor fork decide))
                 (multiple-value-bind (child text eor segment bytes fork-bytes)
                     (physical-follow-archive-transition runtime command history cursor (list latest latest-text))
                   (declare (ignore segment bytes))
@@ -2028,7 +2029,7 @@ The caller still has to compare that overlap and publish the selection."
                     (when (and child (physical-follow-publish-archive-history
                                       runtime cursor child text eor fork-bytes))
                       cursor)))))))))
-  (physical-follow-restore-next runtime command cursor))
+  (physical-follow-restore-next runtime command cursor nil decide))
 
 (defun physical-follow-restore-before-streaming (runtime cursor)
   "Try the archive at the durable cursor before opening a streaming connection.

@@ -220,7 +220,7 @@ synchronous configuration plan against the same source and generation."
 (defparameter *startup-recovery-target-settings*
   '("recovery_target" "recovery_target_lsn" "recovery_target_name"
     "recovery_target_time" "recovery_target_xid")
-  "Target selectors that must remain empty until targeted recovery is implemented.")
+  "Mutually exclusive target selectors in startup parser order.")
 
 (defstruct (startup-setting-descriptor
             (:constructor make-startup-setting-descriptor
@@ -760,7 +760,7 @@ A reload may record a different desired value, but does not change this goal."
 (defun startup-check-feature-support (settings)
   "Reject effective settings that enable unsupported features.
 Minimal WAL generation is unavailable. Prepared transactions must be zero,
-commit timestamp tracking off, and each listed recovery target empty.
+commit timestamp tracking off, and any recovery selector unambiguous.
 Return SETTINGS after validation."
   (unless (member (startup-setting-value settings "wal_level") '("replica" "logical") :test #'equal)
     (error "wal_level=minimal requires unimplemented minimal WAL generation"))
@@ -768,9 +768,7 @@ Return SETTINGS after validation."
     (error "positive max_prepared_transactions requires unimplemented prepared transactions"))
   (when (startup-setting-value settings "track_commit_timestamp")
     (error "track_commit_timestamp=on requires unimplemented commit timestamp tracking"))
-  (dolist (name *startup-recovery-target-settings*)
-    (unless (equal "" (startup-setting-value settings name))
-      (error "nonempty ~a requires unimplemented targeted recovery" name)))
+  (startup-recovery-target settings)
   settings)
 
 (defun startup-resolve-auth-files (settings directory)

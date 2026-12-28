@@ -60,9 +60,9 @@
                        :fpw-fact off)))
            (ok (= 268 (length bytes)))
            (ok (= (+ 285 pg::+physical-logical-interval-fact-size+ pg::+physical-promotion-logical-intent-size+ 8)
-                  pg::+physical-recovery-control-maximum-bytes+))
-           (ok (= (+ 285 pg::+physical-logical-interval-fact-size+ pg::+physical-promotion-logical-intent-size+ 8) (second (assoc "physical-recovery.control"
-                                                                                                                                  (pg::physical-backup-metadata-bounds) :test #'equal))))
+                  pg::+physical-promotion-control-maximum-bytes+))
+           (ok (= pg::+physical-recovery-control-maximum-bytes+
+                  (second (assoc "physical-recovery.control" (pg::physical-backup-metadata-bounds) :test #'equal))))
            (pg::wal-atomic-write-bytes (pg::physical-recovery-control-path) bytes)
            (let ((control (pg::physical-recovery-read-control pg::*pgdata*)))
              (ok (= 3 (getf control :phase)))
@@ -96,7 +96,7 @@
                               :logical-slot-evidence-digest 7))
                       (path (pg::physical-recovery-control-path)))
                  (ok (= (if enabled 415 399) (length bytes)))
-                 (ok (= 415 pg::+physical-recovery-control-maximum-bytes+))
+                 (ok (= 415 pg::+physical-promotion-control-maximum-bytes+))
                  (ok (<= (length bytes) pg::+physical-recovery-control-maximum-bytes+))
                  (pg::wal-atomic-write-bytes path bytes)
                  (dotimes (attempt 2)

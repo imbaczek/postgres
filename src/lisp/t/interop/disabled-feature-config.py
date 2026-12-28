@@ -16,11 +16,11 @@ PORT = int(os.environ.get("PORT", "6614"))
 SETTINGS = {
     "max_prepared_transactions": ("0", "1"),
     "track_commit_timestamp": ("off", "on"),
-    "recovery_target": ("", "immediate"),
-    "recovery_target_lsn": ("", "0/10"),
-    "recovery_target_name": ("", "stop_here"),
-    "recovery_target_time": ("", "2026-10-30 00:00:00+00"),
-    "recovery_target_xid": ("", "42"),
+    "recovery_target": ("", "immediately"),
+    "recovery_target_lsn": ("", "0/no"),
+    "recovery_target_name": ("", "r" * 64),
+    "recovery_target_time": ("", "today"),
+    "recovery_target_xid": ("", "2"),
 }
 DATA = ROOT / "data"
 CONFIG = ROOT / "postgresql.conf"
@@ -98,9 +98,10 @@ try:
             [str(BASE / "pg-lisp.sh"), "-D", str(missing), "-c", f"{name}={enabled}"],
             text=True, capture_output=True, timeout=45)
         assert result.returncode != 0, name
-        assert "requires unimplemented" in result.stderr, (name, result.stderr)
+        expected = "invalid recovery target" if name.startswith("recovery_target") else "requires unimplemented"
+        assert expected in result.stderr, (name, result.stderr)
         assert not missing.exists(), f"unsupported {name} created storage"
-    print("disabled-feature-config: enabling values fail before creating PGDATA PASS", flush=True)
+    print("disabled-feature-config: invalid and unsupported values fail before creating PGDATA PASS", flush=True)
 
     (ROOT / "included.conf").write_text("\n".join(
         f"{name}='{enabled}'" for name, (_, enabled) in SETTINGS.items()) + "\n")

@@ -261,6 +261,8 @@ Restart it when recovery still permits work; join outside live admission."
   "Reserve a manual source operation and suspend its successful generation.
 Take command then follow lock for reservation, releasing both before joining.
 A later desired generation can resume configured reconciliation."
+  (when (getf *physical-recovery-state* :archive-plan)
+    (error "cannot change the source of targeted archive recovery"))
   (when (plusp *live-operation-depth*)
     (error "manual follow requires its own operation admission"))
   (when (sb-thread:holding-mutex-p *physical-follow-command-lock*)

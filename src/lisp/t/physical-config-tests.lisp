@@ -1529,11 +1529,11 @@
             (included (merge-pathnames "included.conf" root)))
         (dolist (setting '(("max_prepared_transactions" "1" "0")
                            ("track_commit_timestamp" "on" "off")
-                           ("recovery_target" "immediate" "")
-                           ("recovery_target_lsn" "0/10" "")
-                           ("recovery_target_name" "stop_here" "")
-                           ("recovery_target_time" "2026-10-30 00:00:00+00" "")
-                           ("recovery_target_xid" "42" "")))
+                           ("recovery_target" "immediately" "")
+                           ("recovery_target_lsn" "0/no" "")
+                           ("recovery_target_name" "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr" "")
+                           ("recovery_target_time" "today" "")
+                           ("recovery_target_xid" "2" "")))
           (destructuring-bind (name enabled disabled) setting
             (write-startup-config included (format nil "~a='~a'~%" name enabled))
             (write-startup-config configuration
@@ -1579,11 +1579,11 @@
               (slots pg::*managed-worker-slots*))
           (dolist (assignment '("max_prepared_transactions=1"
                                 "track_commit_timestamp=on"
-                                "recovery_target='immediate'"
-                                "recovery_target_lsn='0/10'"
-                                "recovery_target_name='stop_here'"
-                                "recovery_target_time='2026-10-30 00:00:00+00'"
-                                "recovery_target_xid='42'"))
+                                "recovery_target='immediately'"
+                                "recovery_target_lsn='0/no'"
+                                "recovery_target_name='rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr'"
+                                "recovery_target_time='today'"
+                                "recovery_target_xid='2'"))
             (write-startup-config configuration (format nil "checkpoint_timeout=120~%~a~%" assignment))
             (ok (intake-fails-p #'reload-component-startup-settings))
             (ok (eq active pg::*startup-server-settings*))
@@ -1595,11 +1595,11 @@
 (deftest direct-resource-planning-cannot-enable-unsupported-features
     (dolist (setting '(("max_prepared_transactions" . "1")
                        ("track_commit_timestamp" . "on")
-                       ("recovery_target" . "immediate")
-                       ("recovery_target_lsn" . "0/10")
-                       ("recovery_target_name" . "stop_here")
-                       ("recovery_target_time" . "2026-10-30 00:00:00+00")
-                       ("recovery_target_xid" . "42")))
+                       ("recovery_target" . "immediately")
+                       ("recovery_target_lsn" . "0/no")
+                       ("recovery_target_name" . "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr")
+                       ("recovery_target_time" . "today")
+                       ("recovery_target_xid" . "2")))
       (let ((settings (pg::startup-default-settings "/tmp/direct-feature-plan/")))
         (setf (gethash (car setting) settings)
               (list :value (pg::startup-normalize-setting (car setting) (cdr setting))

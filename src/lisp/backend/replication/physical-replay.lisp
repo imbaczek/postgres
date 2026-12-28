@@ -220,7 +220,7 @@ ambiguous failure that may have advanced control on disk."
         (when (and replacement (not installed)) (close replacement)))))
   (values))
 
-(defun physical-recovery-enable-streaming ()
+(defun physical-recovery-enable-streaming (&key (start-worker t))
   "Enter restartable native receive/replay, retaining all WAL from the base.
 Direct control operation; does not promote, follow a network source or coordinate."
   (check-physical-recovery-worker-start)
@@ -263,11 +263,13 @@ Direct control operation; does not promote, follow a network source or coordinat
                           (when *clog-stream* (close *clog-stream*))
                        (setf *clog-stream* nil)))
                 (when store (physical-store-close store)))))))
-      (physical-restartpoint-start-worker)
+      (when start-worker (physical-restartpoint-start-worker))
       (getf *physical-recovery-state* :phase))))
 
 (defun physical-recovery-receive (start-lsn bytes)
   (check-physical-recovery-work)
+  (when (getf *physical-recovery-state* :archive-plan)
+    (error "cannot stream into targeted archive recovery"))
   (unless *physical-receive-store* (error "no native physical receiver spool"))
   (physical-store-input *physical-receive-store* start-lsn bytes))
 

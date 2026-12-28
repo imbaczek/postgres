@@ -242,7 +242,7 @@ A scan that cannot establish its starting stage and XID passes NIL."
                                        &key (start-lsn (physical-store-floor-lsn store))
                                          required-lsn (policy (getf *physical-recovery-state* :timeline-policy))
                                          (checkpoint-seed nil checkpoint-seed-p)
-                                         (next-xid-seed nil next-xid-seed-p) fpw-seed logical-seed)
+                                         (next-xid-seed nil next-xid-seed-p) fpw-seed logical-seed excluded-record)
   "Certify drops and fork resets from complete terminals in validated durable WAL.
 An unfinished batch grants no exemption. REQUIRED-LSN must be a complete terminal.
 Checkpoint and observed XID seeds must be supplied together and prove the stage
@@ -251,7 +251,9 @@ validating the suffix. A stateless
 parent scan can start with unknown seeds, but cannot cross EOR without a proven
 stage and XID. Return the deletion set, last terminal, and committed relation/fork
 resets and the first complete CLOG reset terminal, if any. Large catalog batches
-may use scratch files. The scan applies no database changes."
+may use scratch files. The scan applies no database changes.
+For a stop before an outcome, validate EXCLUDED-RECORD against the staged
+prefix after collecting proofs. Its effects must never supply drop evidence."
   (let* ((state (or *physical-recovery-state*
                     (list :timeline (physical-store-timeline store) :end (physical-store-base-lsn store))))
          (timeline (physical-recovery-check-store-point store start-lsn)))
@@ -304,4 +306,7 @@ may use scratch files. The scan applies no database changes."
              :start-lsn start-lsn :policy policy)
             (when (and required-lsn (not required-found))
               (error "durable WAL lost a previously applied terminal"))
+            (when excluded-record
+              (let ((*physical-history-reset-forks* nil))
+                (physical-history-accept-record excluded-record identity (make-hash-table :test #'eql))))
             (values removed terminal *physical-history-reset-forks* clog-reset)))))))

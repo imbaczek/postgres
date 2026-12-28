@@ -351,7 +351,7 @@ transaction survive an idle cancel, as in PostgreSQL."
           (error "imported primary worker startup cannot enter recovery"))
         ;; Imported primaries leave follow metadata passive.  Keep the ordinary
         ;; default; the other starters retain their normal primary checks.
-        (unless imported-primary
+        (unless (or imported-primary (getf *physical-recovery-state* :archive-plan))
           (physical-follow-autostart)
           (physical-follow-controller-start-worker)
           (physical-follow-desired-start-worker))

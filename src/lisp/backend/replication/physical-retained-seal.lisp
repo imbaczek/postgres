@@ -118,12 +118,14 @@ needs no overlapping extent. Reject candidate errors before changing the store."
         (physical-store-commit-history-under-lock store selection bytes)))))
 
 (defun physical-store-admit-restored-segment (store timeline segment bytes end cursor
-                                              &key closed-predecessor)
+                                              &key closed-predecessor decide)
   "Extend the receive store with proof-verified archive bytes.
 For a rotation, CLOSED-PREDECESSOR is the verified previous segment ending at
 CURSOR. A selected end-of-recovery record or a tail too short for any record
 also establishes the rotation. Validate before writing and return the new
-flush point, or NIL if the archive cannot advance the current frontier."
+flush point, or NIL if the archive cannot advance the current frontier.
+A cold target decision cuts receipt before any bytes past the stop can
+become durable, including during a crash before replay publishes control."
   (sb-thread:with-mutex ((physical-store-mutex store))
     (physical-store-check-live store)
     (unless (and (= cursor (physical-store-flushed-lsn store)) (< cursor end))
@@ -152,16 +154,22 @@ flush point, or NIL if the archive cannot advance the current frontier."
                       (physical-store-validate-prefix store)))
                    (t (return-from physical-store-admit-restored-segment nil))))
             (t (return-from physical-store-admit-restored-segment nil)))
-      (physical-wal-decode-input
-       decoder input-start (subseq bytes (- input-start start))
-       :on-record
-       (lambda (record raw)
-         (unless (= timeline (physical-store-history-check-record store record raw previous))
-           (error "restored WAL belongs to a different selected timeline"))
-         (setf previous (wal-record-end record))
-         (push (cons record raw) records)))
-      (unless (= previous end)
-        (error "restored WAL ends inside a record"))
+      (block extent
+        (physical-wal-decode-input
+         decoder input-start (subseq bytes (- input-start start))
+         :on-record
+         (lambda (record raw)
+           (unless (= timeline (physical-store-history-check-record store record raw previous))
+             (error "restored WAL belongs to a different selected timeline"))
+           (let ((side (if decide (funcall decide record) :continue)))
+             (unless (eq side :before)
+               (setf previous (wal-record-end record))
+               (push (cons record raw) records))
+             (unless (eq side :continue)
+               (setf decoder (make-physical-wal-decoder :start-lsn previous))
+               (return-from extent)))))
+        (unless (= previous end)
+          (error "restored WAL ends inside a record")))
       (with-physical-store-failure-latch (store)
         (dolist (entry (nreverse records))
           (physical-store-write-record store (car entry) (cdr entry)))

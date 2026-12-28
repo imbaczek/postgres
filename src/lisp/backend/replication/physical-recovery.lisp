@@ -44,7 +44,7 @@ level must be supplied together as a valid pair, distinct from the source fact."
                          promotion-child promotion-generation promotion-source-namespace retained-reference resource-fact fpw-fact logical-fact
                          (promotion-full-page-writes nil promotion-fpw-intent-p)
                          (promotion-logical-decoding-enabled nil promotion-logical-intent-p)
-                         (promotion-wal-level nil promotion-wal-level-p) logical-slot-evidence-digest
+                         (promotion-wal-level nil promotion-wal-level-p) logical-slot-evidence-digest archive-plan
                        &allow-other-keys)
       control
     (and (member phase '(0 1 2 3))
@@ -68,6 +68,8 @@ level must be supplied together as a valid pair, distinct from the source fact."
              (physical-fpw-fact-at-p fpw-fact applied applied-timeline))
          (or (null logical-fact)
              (physical-logical-fact-at-p logical-fact applied applied-timeline))
+         (or (null archive-plan)
+             (archive-recovery-plan-valid-p archive-plan phase timeline checkpoint applied history-target))
          (or (null logical-slot-evidence-digest)
              (and (= phase 3) retained-reference
                   (typep logical-slot-evidence-digest '(unsigned-byte 64))))
@@ -121,7 +123,7 @@ level must be supplied together as a valid pair, distinct from the source fact."
                                           (promotion-full-page-writes nil promotion-fpw-intent-p)
                                           (promotion-logical-decoding-enabled nil promotion-logical-intent-p)
                                           (promotion-wal-level nil promotion-wal-level-p)
-                                          logical-slot-evidence-digest)
+                                          logical-slot-evidence-digest archive-plan)
   "Encode recovery progress and optional extensions under one CRC.
 Ordinary and pending images may append resource and source FPW facts. Pending
 images may then append a 17-byte FPW intent and an 18-byte logical intent, in
@@ -129,7 +131,9 @@ that order. An optional 88- or 104-byte source logical fact follows; phase bit 3
 its presence and bit 31 marks next-XID exhaustion. The intents record policies
 independently of source facts: a supplied NIL means OFF, while an absent argument
 omits that extension. Logical status and configured WAL level must be supplied
-together as a valid pair. All extensions precede the single outer CRC; these
+together as a valid pair. Bit 28 marks an ordinary archive
+target and optional reached position after the logical fact. All extensions
+precede the single outer CRC; these
 extensions do not change the format version."
   (let* ((pending (= phase 3)) (version (if pending 4 3))
                                (extension-start (if pending 84 68))
@@ -142,7 +146,8 @@ extensions do not change the format version."
                                (logical-offset (+ logical-intent-offset
                                                   (if promotion-logical-intent-p +physical-promotion-logical-intent-size+ 0)))
                                (evidence-offset (+ logical-offset (if logical-fact (physical-logical-fact-image-size logical-fact) 0)))
-                               (crc-offset (+ evidence-offset (if logical-slot-evidence-digest 8 0))))
+                               (crc-offset (+ evidence-offset (if logical-slot-evidence-digest 8 0)
+                                              (if archive-plan +archive-recovery-plan-size+ 0))))
     (unless (physical-recovery-control-valid-p
              (append (list :control-version version :phase phase :system-id system-id :timeline timeline
                            :manifest-digest manifest-digest :checkpoint checkpoint :applied applied
@@ -151,7 +156,7 @@ extensions do not change the format version."
                            :promotion-child promotion-child :promotion-generation promotion-generation
                            :promotion-source-namespace promotion-source-namespace :retained-reference retained-reference
                            :resource-fact resource-fact :fpw-fact fpw-fact :logical-fact logical-fact
-                           :logical-slot-evidence-digest logical-slot-evidence-digest)
+                           :logical-slot-evidence-digest logical-slot-evidence-digest :archive-plan archive-plan)
                      (when promotion-fpw-intent-p
                        (list :promotion-full-page-writes promotion-full-page-writes))
                      (when promotion-logical-intent-p
@@ -160,7 +165,8 @@ extensions do not change the format version."
       (error "unrepresentable physical recovery control state"))
     (let ((bytes (make-array (+ crc-offset 4) :element-type '(unsigned-byte 8) :initial-element 0)))
       (replace bytes (if pending #(80 71 82 83 84 65 84 52) #(80 71 82 83 84 65 84 51)))
-      (wal-set-u32 bytes 8 (logior phase (if logical-slot-evidence-digest #x20000000 0)
+      (wal-set-u32 bytes 8 (logior phase (if archive-plan #x10000000 0)
+                                   (if logical-slot-evidence-digest #x20000000 0)
                                    (if logical-fact #x40000000 0)
                                    (if (= next-xid 18446744073709551616) #x80000000 0)))
       (wal-set-u32 bytes 12 timeline)
@@ -194,20 +200,23 @@ extensions do not change the format version."
         (replace bytes (physical-logical-encode-fact logical-fact) :start1 logical-offset))
       (when logical-slot-evidence-digest
         (wal-set-u64 bytes evidence-offset logical-slot-evidence-digest))
+      (when archive-plan
+        (replace bytes (archive-recovery-encode-plan archive-plan) :start1 evidence-offset))
       (wal-set-u32 bytes crc-offset (wal-crc32 bytes))
       bytes)))
 
 (defun physical-recovery-decode-control (bytes)
   "Decode an exact native control layout and verify its CRC before accepting facts.
 The optional source FPW fact, pending-only FPW and logical intents, and source
-logical fact precede the CRC in that order. Bit 29 marks the pending slot evidence
+logical fact precede the CRC in that order. Bit 28 marks the ordinary archive target trailer.
+Bit 29 marks the pending slot evidence
 digest immediately before the CRC. Bit 30 marks the logical fact and bit 31 marks
 next-XID exhaustion. After stripping evidence and the logical fact, length modulo
 four identifies no intent, FPW, logical or both.
 The decoder checks intent magic, value and reserved bytes. An absent intent
 leaves that policy unspecified; a present NIL means OFF independently of source facts.
 A logical intent yields both its status and configured WAL level."
-  (multiple-value-bind (logical-size logical-p evidence-offset) (physical-logical-control-core-size bytes)
+  (multiple-value-bind (logical-size logical-p evidence-offset archive-offset) (physical-logical-control-core-size bytes)
     (multiple-value-bind (size promotion-fpw-intent-p promotion-logical-intent-p)
         (physical-promotion-intents-core-size logical-size)
       (unless (member size '(72 88 104 120 132 136 144 148 152 160 176 180
@@ -245,7 +254,7 @@ A logical intent yields both its status and configured WAL level."
           (error "promotion policy intent requires pending recovery control"))
         (let ((control
                 (list :control-version version
-                      :phase (logand raw-phase #x1fffffff)
+                      :phase (logand raw-phase #x0fffffff)
                       :timeline (wal-u32 bytes 12)
                       :system-id (wal-u64 bytes 16) :manifest-digest (wal-u64 bytes 24)
                       :checkpoint (wal-u64 bytes 32) :applied (wal-u64 bytes 40)
@@ -283,7 +292,10 @@ A logical intent yields both its status and configured WAL level."
                     (getf control :promotion-wal-level) level)))
           (when logical-p
             (setf (getf control :logical-fact)
-                  (physical-logical-decode-fact (subseq bytes logical-offset (or evidence-offset crc-offset)))))
+                  (physical-logical-decode-fact (subseq bytes logical-offset (or archive-offset evidence-offset crc-offset)))))
+          (when archive-offset
+            (setf (getf control :archive-plan)
+                  (archive-recovery-decode-plan (subseq bytes archive-offset crc-offset) (getf control :timeline))))
           (when evidence-offset
             (setf (getf control :logical-slot-evidence-digest) (wal-u64 bytes evidence-offset)))
           (unless (physical-recovery-control-valid-p control)
@@ -390,7 +402,7 @@ the outer caller must fence it."
                    phase (getf state :system-id) (getf state :timeline)
                    (getf state :manifest-digest) (getf state :checkpoint) required next-xid
                    :applied-timeline required-timeline :resource-fact resource-fact :fpw-fact fpw-fact
-                   :logical-fact logical-fact
+                   :logical-fact logical-fact :archive-plan (getf state :archive-plan)
                    :history-target (getf state :history-target) :history-digest (getf state :history-digest)
                    :db-state db-state :state-time time)))
       (when (getf state :source-resource-fact)
@@ -737,6 +749,8 @@ checksum qualification in a copied recovery base."
     (when (getf control :logical-fact)
       (setf (getf manifest :required-logical-fact) (physical-logical-copy-fact (getf control :logical-fact))))
     (setf (getf manifest :source-reservation) (physical-recovery-initial-reservation manifest))
+    (when (getf control :archive-plan)
+      (setf (getf manifest :archive-plan) (getf control :archive-plan)))
     (setf (getf manifest :manifest-digest) digest
           (getf manifest :phase) (if (= 2 (getf control :phase)) 2 1)
           (getf manifest :required-applied) (getf control :applied)
@@ -780,6 +794,39 @@ checksum qualification in a copied recovery base."
 
 (declaim (ftype function physical-follow-standard-management-p))
 
+(declaim (ftype function archive-recovery-check-receipt physical-follow-unattached-p))
+
+(defun archive-recovery-prepare-plan (state signal-mode managed)
+  "Bind targeted recovery to a fresh backup or its own previous attempt.
+A missing signal or changed selector must never turn a stopped recovery
+into unrestricted standby replay. The requested action can change."
+  (let ((saved (getf state :archive-plan))
+        (target (startup-recovery-target)))
+    (unless (eq signal-mode :archive)
+      (when (or saved target)
+        (error "targeted recovery requires recovery.signal without standby.signal"))
+      (return-from archive-recovery-prepare-plan nil))
+    (unless target (error "recovery.signal requires a recovery target"))
+    (unless (and (member (recovery-target-kind target) '(:lsn :immediate))
+                 (eq (recovery-target-action target) :pause))
+      (error "this archive recovery target or action is not supported"))
+    (when (or managed (and (not saved) (= 2 (getf state :phase))))
+      (error "targeted recovery requires a fresh native backup"))
+    (when (and (eq (recovery-target-kind target) :lsn)
+               (< (recovery-target-value target) (getf state :end)))
+      (error "recovery target precedes backup consistency"))
+    (if saved
+        (let ((previous (archive-recovery-plan-target saved))
+              (copy (copy-archive-recovery-plan saved)))
+          (unless (and (eq (recovery-target-kind target) (recovery-target-kind previous))
+                       (equal (recovery-target-value target) (recovery-target-value previous))
+                       (eq (recovery-target-inclusive-p target) (recovery-target-inclusive-p previous))
+                       (eql (recovery-target-timeline target) (recovery-target-timeline previous)))
+            (error "recovery target differs from durable recovery control"))
+          (setf (archive-recovery-plan-target copy) target)
+          copy)
+        (make-archive-recovery-plan :target target))))
+
 (defun physical-recovery-prepare-with-namespace (&key signal-mode (timeline-goal :latest))
   "Verify the base and reconcile saved follow state before ordinary startup.
 Resolve policy before active or unbound admission, then re-resolve after pending
@@ -788,17 +835,21 @@ Publish dirty recovery control before installing state and allowing redo."
   (physical-recovery-check-required-marker)
   (physical-follow-startup-owner-check)
   (let ((manifest (physical-recovery-verify-base-with-namespace)))
-    (when (eq signal-mode :archive)
-      (error "archive recovery requested by recovery.signal is not implemented"))
     (let* ((managed (physical-follow-standard-management-p manifest signal-mode))
-           (policy (physical-recovery-prepare-timeline-policy manifest timeline-goal))
+           (plan (archive-recovery-prepare-plan manifest signal-mode managed))
+           ;; The archive receiver pins its own ancestry before receipt.
+           (goal (if plan :latest timeline-goal))
+           (policy (physical-recovery-prepare-timeline-policy manifest goal))
            (config (physical-follow-prepare-startup manifest :policy policy)))
+      (when (and plan config (not (physical-follow-unattached-p config)))
+        (error "targeted archive recovery cannot use a saved follow source"))
       (setf manifest (physical-recovery-verify-base-with-namespace))
-      (let ((checked (physical-recovery-prepare-timeline-policy manifest timeline-goal)))
+      (let ((checked (physical-recovery-prepare-timeline-policy manifest goal)))
         (unless (every (lambda (key) (equalp (getf policy key) (getf checked key)))
                        '(:target :startup-anchor :original-required :original-observed-next-xid
                          :startup-seed :history))
           (error "follow startup reconciliation changed the recovery timeline policy")))
+      (when plan (setf (getf manifest :archive-plan) plan))
       (setf (getf manifest :follow-startup-config) config
             (getf manifest :standard-follow-managed-p) managed
             (getf manifest :timeline-policy) policy)
@@ -882,6 +933,8 @@ installing the recovery store."
                (unless (<= (getf *physical-recovery-state* :required-applied)
                            (physical-store-flushed-lsn *physical-receive-store*))
                  (error "streaming receive spool lost previously applied WAL"))
+               (when (getf *physical-recovery-state* :archive-plan)
+                 (archive-recovery-check-receipt store (getf *physical-recovery-state* :archive-plan)))
                (physical-recovery-publish-selected-history *physical-receive-store*)
                (multiple-value-bind (start required-clog-reset)
                    (physical-restartpoint-prepare-storage *physical-receive-store* :allow-clog-reset t)

@@ -1,6 +1,6 @@
 (in-package #:pg)
 
-(defun unit-source-logical-control (logical &key pending selected resources fpw retained
+(defun unit-source-logical-control (logical &key pending selected resources fpw retained archive-plan
                                               (intent :absent) (logical-intent :absent) exhausted)
   (apply #'physical-recovery-control-image
          (append
@@ -14,7 +14,7 @@
                 :resource-fact (when resources
                                  '(:resource-parameters (100 8 10 0 128) :resource-lsn 16 :resource-timeline 1))
                 :fpw-fact (when fpw (unit-source-fpw-fact))
-                :logical-fact logical)
+                :logical-fact logical :archive-plan archive-plan)
           (unless (eq intent :absent) (list :promotion-full-page-writes intent))
           (unless (eq logical-intent :absent) (list :promotion-logical-decoding-enabled logical-intent
                                                     :promotion-wal-level (if logical-intent :logical :replica))))))
@@ -80,7 +80,7 @@
                                                         :fpw t :retained t :intent nil :logical-intent nil :exhausted t))
                (size (physical-logical-fact-image-size fact))
                (offset (- (length bytes) (+ 4 size))))
-          (rove:ok (= (- +physical-recovery-control-maximum-bytes+ 8 (if known 0 16))
+          (rove:ok (= (- +physical-promotion-control-maximum-bytes+ 8 (if known 0 16))
                       (length bytes)))
           (dotimes (i size)
             (let ((bad (copy-seq bytes)))

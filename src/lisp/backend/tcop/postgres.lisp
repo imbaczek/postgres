@@ -1259,6 +1259,33 @@ throughout replay and shutdown."
            (startup-setting-value settings "pg_stat_statements.max")
            (startup-setting-value settings "pg_stat_statements.max_text_bytes")))))
 
+(defun open-postmaster-storage (imported imported-startup primary-ready)
+  "Open the selected role and complete startup-only recovery work
+before enabling background services or admitting connections."
+  (unless primary-ready
+    (if imported
+        (logical-slot-imported-startup-check-policy)
+        (physical-reseed-follow-check-ordinary-startup))
+    (if imported
+        (progn
+          (initialize-primary-storage :imported-startup imported-startup)
+          (physical-backup-cleanup-stages))
+        (if (recovery-in-progress-p)
+            (physical-recovery-open-storage)
+            (initialize-primary-storage))))
+  (when (recovery-in-progress-p)
+    (physical-backup-lease-load-records)
+    (physical-backup-lease-load-standby-pins))
+  (physical-export-origin-load)
+  (physical-backup-lease-reconcile-startup)
+  (physical-rewind-cleanup-stages-at-startup *physical-backup-lease-records*)
+  (physical-restore-cleanup-owned-stages-at-startup)
+  (if imported
+      (logical-slot-imported-startup-check-policy)
+      (progn
+        (archive-recovery-startup)
+        (physical-follow-prepare-managed-startup))))
+
 (defun main ()
   ;; Preflight policy before ownership, then initialize it after owning PGDATA.
   ;; Install resource limits before recovery, and check or report them before listen.
@@ -1324,27 +1351,7 @@ throughout replay and shutdown."
                                 (eq :primary-ready (physical-bootstrap-check-startup)))))
         (initialize-query-temp-storage)
         (capture-server-streams)
-        (unless primary-ready
-          (if imported
-              (logical-slot-imported-startup-check-policy)
-              (physical-reseed-follow-check-ordinary-startup))
-          (if imported
-              (progn
-                (initialize-primary-storage :imported-startup imported-startup)
-                (physical-backup-cleanup-stages))
-              (if (recovery-in-progress-p)
-                  (physical-recovery-open-storage)
-                  (initialize-primary-storage))))
-        (when (recovery-in-progress-p)
-          (physical-backup-lease-load-records)
-          (physical-backup-lease-load-standby-pins))
-        (physical-export-origin-load)
-        (physical-backup-lease-reconcile-startup)
-        (physical-rewind-cleanup-stages-at-startup *physical-backup-lease-records*)
-        (physical-restore-cleanup-owned-stages-at-startup)
-        (if imported
-            (logical-slot-imported-startup-check-policy)
-            (physical-follow-prepare-managed-startup))
+        (open-postmaster-storage imported imported-startup primary-ready)
         (if (recovery-in-progress-p)
             (physical-recovery-check-resource-readiness)
             (progn
