@@ -483,10 +483,10 @@ large scan cannot displace pages retained for random access."
   (when (> nblocks (smgr-bulk-page-limit))
     (make-page)))
 
-(defun make-sequential-scan-window (nblocks)
+(defun make-sequential-scan-window (nblocks &optional (start 0))
   "Only large scans have private scratch. Allocate read-ahead on the
 second adjacent disk read so a LIMIT or a warm scan pays no slab cost."
-  (let ((page (make-sequential-scan-page nblocks)))
+  (let ((page (make-sequential-scan-page (- nblocks start))))
     (when page (make-smgr-read-window page nblocks t))))
 
 (defun buf-acquire-scan-page (handle node block window)

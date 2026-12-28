@@ -470,20 +470,43 @@ Keep survivors and uncertain layouts for normal predicate evaluation."
                 (progn (check-for-interrupts) nil)
                 t)))))))
 
+(defun index-build-column-value (index table tuple snapshot slot)
+  (let ((row (htup-values tuple)))
+    (when (heap-external-varlena-p (aref row slot))
+      (materialize-index-build-attributes table tuple snapshot (pg-index-columns index)))
+    (aref row slot)))
+
+(defun make-index-build-column-reader (table slot snapshot my-xid)
+  "Reuse the scalar scan decoder for retained plain fixed-width keys.
+A SELECT's visibility test alone could discard an old or concurrent
+version. Defer those headers to the ordinary index build horizon check."
+  (let ((columns (pg-class-columns table)))
+    (when (and (column-fixed-size (aref columns slot)) (notany #'pg-column-dropped-p columns))
+      (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot)
+        (when reader
+          (lambda (page off len)
+            (let ((mask (index-build-insert-mask page off len my-xid)))
+              (when mask
+                (read-visible-scalar-value reader fallback page off (+ off len) mask)))))))))
+
 (defun map-index-build-entries (idx table snapshot removal-horizon function
-                                &key keys-only heap-tuples-p (first-block 0) past-block)
+                                &key keys-only value-slot (first-block 0) past-block)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values.
-HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
+VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
   (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (my-xid (and *backend* (backend-xid *backend*)))
          (heap (pg-class-relfilenode table))
          (columns (pg-class-columns table))
          (handle (make-buf-page-handle))
-         (scratch (when (current-relation-replacement heap :main) (make-page)))
-         (reader (and keys-only (make-index-build-key-reader idx columns my-xid)))
+         (end (or past-block (buf-nblocks heap)))
+         (*smgr-read-window* (when value-slot (make-sequential-scan-window end first-block)))
+         (scratch (cond (*smgr-read-window* (smgr-read-window-scratch *smgr-read-window*))
+                        ((current-relation-replacement heap :main) (make-page))))
+         (reader (cond (value-slot (make-index-build-column-reader table value-slot snapshot my-xid))
+                       (keys-only (make-index-build-key-reader idx columns my-xid))))
          (filter (unless reader (index-build-raw-filter idx columns)))
          (predicate-columns (index-build-predicate-columns idx)))
-    (loop for block from first-block below (or past-block (buf-nblocks heap))
+    (loop for block from first-block below end
           do (check-for-interrupts)
              (when *vacuum-stop-requested-p* (check-vacuum-stop block))
              (with-buf-read-page (page heap block :main scratch handle)
@@ -491,15 +514,17 @@ HEAP-TUPLES-P passes the tuple to a method that extracts its own keys."
                  (do-live-page-items (page offnum off len)
                    (let ((key (and reader (funcall reader page off len))))
                      (if key
-                         (unless (eq key :excluded) (funcall function block offnum key nil nil))
+                         (cond (value-slot (funcall function block offnum key))
+                               ((not (eq key :excluded)) (funcall function block offnum key nil nil)))
                          (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
                            (when (and tuple
                                       (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
                                           (not (tuple-prunable-p (htup-xmin tuple)
                                                                  (htup-xmax tuple)
                                                                  removal-horizon))))
-                             (if heap-tuples-p
-                                 (funcall function block offnum tuple)
+                             (if value-slot
+                                 (funcall function block offnum
+                                          (index-build-column-value idx table tuple snapshot value-slot))
                                  (multiple-value-bind (key vals)
                                      (index-build-key idx table tuple snapshot predicate-columns)
                                    (when key (funcall function block offnum key tuple vals))))))))))))))
@@ -707,18 +732,9 @@ precede the first page write so the ordinary scan starts on an empty tree."
 
 (defun map-lossy-index-build-values (index table snapshot removal-horizon function
                                      &key (first-block 0) past-block)
-  "Pass the single logical column, including SQL NULL, to the access
-method. Use the ordinary build's removal horizon and TOAST ownership."
-  (let ((columns (pg-index-columns index)))
-    (map-index-build-entries
-     index table snapshot removal-horizon
-     (lambda (block offnum tuple)
-       (let* ((row (htup-values tuple))
-              (slot (1- (first columns))))
-         (when (heap-external-varlena-p (aref row slot))
-           (materialize-index-build-attributes table tuple snapshot columns))
-         (funcall function block offnum (aref row slot))))
-     :heap-tuples-p t :first-block first-block :past-block past-block)))
+  (map-index-build-entries index table snapshot removal-horizon function
+                           :value-slot (1- (first (pg-index-columns index)))
+                           :first-block first-block :past-block past-block))
 
 (defun build-gin-index (index table snapshot removal-horizon)
   (call-with-gin-accumulator
