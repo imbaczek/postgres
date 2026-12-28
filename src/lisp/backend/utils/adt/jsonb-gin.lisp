@@ -37,32 +37,38 @@ same way as a string array element so that ? can find either."
         (t (jsonb-gin-text-token +gin-jsonb-numeric+
                                  (sql-numeric-output (sql-numeric-trim-scale value))))))
 
+(defun gin-unique-entries (sorted)
+  "Unlink adjacent duplicate octet keys or packed integer TIDs in a
+private sorted list. Large JSON arrays can contain many repeated keys."
+  (loop with tail = sorted
+        while (cdr tail)
+        do (if (equalp (car tail) (cadr tail))
+               (pop (cdr tail))
+               (pop tail)))
+  sorted)
+
 (defun gin-sort-unique-tokens (tokens)
-  "Sort the private list and unlink adjacent duplicates in one pass.
-A document can contain large arrays with many repeated keys."
-  (let* ((sorted (sort tokens #'key<))
-         (tail sorted))
-    (loop while (cdr tail)
-          do (if (key= (car tail) (cadr tail))
-                 (pop (cdr tail))
-                 (pop tail)))
-    sorted))
+  (gin-unique-entries (sort tokens #'key<)))
+
+(defun map-jsonb-gin-tokens (jsonb function)
+  "Stream the raw tokens to FUNCTION. SQL NULL and empty containers
+produce no tokens. A JSON null has its own token. The caller handles
+duplicates, either by sorting or during accumulation."
+  (unless (eq jsonb +null+)
+    (labels ((visit (value element-p)
+               (cond ((jsonb-object-value-p value)
+                      (loop for (key . item) in (cdr value)
+                            do (funcall function (jsonb-gin-text-token +gin-jsonb-key+ key))
+                               (visit item nil)))
+                     ((jsonb-array-value-p value)
+                      (loop for item across value do (visit item t)))
+                     (t (funcall function (jsonb-gin-scalar-token value element-p))))))
+      (visit (sql-jsonb-value jsonb) t))))
 
 (defun jsonb-gin-tokens (jsonb)
-  "Extract one posting per distinct token. SQL NULL and empty containers
-produce no tokens. A JSON null has its own token."
-  (unless (eq jsonb +null+)
-    (let ((tokens nil))
-      (labels ((visit (value element-p)
-                 (cond ((jsonb-object-value-p value)
-                        (loop for (key . item) in (cdr value)
-                              do (push (jsonb-gin-text-token +gin-jsonb-key+ key) tokens)
-                                 (visit item nil)))
-                       ((jsonb-array-value-p value)
-                        (loop for item across value do (visit item t)))
-                       (t (push (jsonb-gin-scalar-token value element-p) tokens)))))
-        (visit (sql-jsonb-value jsonb) t))
-      (gin-sort-unique-tokens tokens))))
+  (let ((tokens nil))
+    (map-jsonb-gin-tokens jsonb (lambda (token) (push token tokens)))
+    (gin-sort-unique-tokens tokens)))
 
 (defstruct (gin-query (:constructor make-gin-query (mode tokens)))
   "The supported strategies each need a single AND or OR of token leaves.

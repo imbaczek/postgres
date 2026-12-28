@@ -167,3 +167,14 @@
           (setf (aref bytes (1- (length bytes))) (char-code #\k)
                 (aref bytes 21) (char-code #\a))
           (rove:ok (rejects bytes))))))
+
+(rove:deftest jsonb-span-integer-groups
+    (loop for n in '(0 1 -9999 10000 -10001 100000000 1000000000000
+                     -1000000020010 9999999999999999 -10000000000000000)
+          for number = (sql-numeric-to-packed-octets n)
+          for result = (jsonb-packed-number number 0 (length number))
+          do (rove:ok (zerop (sql-numeric-compare result n)))
+             (rove:ok (equalp number (sql-numeric-to-packed-octets result)))
+             (when (>= (length number) 8)
+               (page-set-u16 number (- (length number) 2) 10000)
+               (rove:ok (signals-sqlstate-p "XX001" (jsonb-packed-number number 0 (length number)))))))

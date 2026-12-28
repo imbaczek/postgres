@@ -89,7 +89,7 @@ a posting tree keeps its root block even if VACUUM empties all its leaves."
             (return-from gin-insert-token (gin-insert-postings writer (page-u32 page (1+ payload)) tids)))
           (let ((old (loop repeat count for pos from (1+ payload) by +gin-tid-width+
                            collect (gin-read-tid page pos))))
-            (setf tids (merge 'list old tids #'<)))))
+            (setf tids (gin-unique-entries (merge 'list old tids #'<))))))
       (let ((root nil))
         (when (> (length tids) +gin-inline-limit+)
           (setf root (gin-append-page writer (gin-new-page +gin-posting-leaf+)))
@@ -116,8 +116,10 @@ number of private page paths held together, even for large documents."
   "Group by token before descending either tree. A build's heap scan is
 already in TID order. A batch writer may reuse slots on older pages."
   (let ((groups
-          (loop for key being the hash-keys of table using (hash-value tids)
-                collect (cons key (if building-p (nreverse tids) (sort tids #'<))))))
+          (loop for group being the hash-values of table
+                for tids = (cdr group)
+                do (setf (cdr group) (if building-p (nreverse tids) (sort tids #'<)))
+                collect group)))
     (clrhash table)
     (when groups
       (setf groups (sort groups #'key< :key #'car))
@@ -127,20 +129,26 @@ already in TID order. A batch writer may reuse slots on older pages."
           (gin-insert-groups-unlocked index groups)))))
 
 (defun call-with-gin-accumulator (index scan &key building-p)
-  "Bound the pending TID lists by the query memory budget. SCAN calls
-the consumer with each document's token set and packed heap TID. There
-is no persistent pending list. Flush all entries before returning."
+  "Accumulate one posting per token and TID in bounded memory. Testing
+the most recent TID avoids a per-document sort. A flush can split one
+large document, so merging with existing postings also removes duplicates."
   (let* ((groups (make-hash-table :test #'equalp))
          (capacity (min (effective-query-work-memory-bytes) (* 1024 1024)))
          (available capacity))
-    (flet ((add (tokens tid)
-             (dolist (token tokens)
-               (let ((old (gethash token groups)))
-                 (decf available (if old 16 (+ 96 (align-up (length token) 16))))
-                 (setf (gethash token groups) (cons tid old)))
-               (when (<= available 0)
-                 (gin-flush-accumulator index groups building-p)
-                 (setf available capacity)))))
+    (flet ((add (jsonb tid)
+             (flet ((emit (token)
+                      (let ((group (gethash token groups)))
+                        (cond ((not group)
+                               (decf available (+ 96 (align-up (length token) 16)))
+                               (setf (gethash token groups) (list token tid)))
+                              ((/= tid (second group))
+                               (decf available 16)
+                               (push tid (cdr group)))))
+                      (when (<= available 0)
+                        (gin-flush-accumulator index groups building-p)
+                        (setf available capacity))))
+               (declare (dynamic-extent #'emit))
+               (map-jsonb-gin-tokens jsonb #'emit))))
       (declare (dynamic-extent #'add))
       (funcall scan #'add))
     (gin-flush-accumulator index groups building-p)))
@@ -155,4 +163,4 @@ is no persistent pending list. Flush all entries before returning."
    (lambda (add)
      (loop for (block . offset) in tids
            for i from position by stride
-           do (funcall add (jsonb-gin-tokens (svref keys i)) (btree-tid-key block offset))))))
+           do (funcall add (svref keys i) (btree-tid-key block offset))))))

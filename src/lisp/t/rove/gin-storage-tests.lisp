@@ -113,6 +113,25 @@
          (rove:ok (equal (loop for block below 55 collect (btree-tid-key block 10))
                          (gin-test-read index (jsonb-gin-query "@>" (sql-jsonb-input "{\"a\":[10.00]}")))))))))
 
+(rove:deftest gin-duplicate-token-across-accumulator-flush
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (items (make-array 1602))
+              (values (vector (make-sql-jsonb items)))
+              (key (jsonb-gin-text-token +gin-jsonb-key+ "repeated")))
+         (setf (gethash "work_mem" (backend-settings *backend*)) 64
+               (aref items 0) "repeated"
+               (aref items 1601) "repeated")
+         (loop for i from 1 to 1600 do (setf (aref items i) i))
+         (with-btree-relation-lock (node)
+           (gin-insert-batch-unlocked index values 0 1 (list (cons 5 1)))
+           ;; Inspect the physical list. A TID scan skips equal TIDs.
+           (let ((cursor (gin-open-posting node key 0)))
+             (rove:ok (= +gin-tid-width+ (- (gin-posting-cursor-end cursor)
+                                            (gin-posting-cursor-position cursor))))
+             (rove:ok (= (btree-tid-key 5 1) (gin-posting-seek node cursor 1)))))))))
+
 (rove:deftest gin-posting-branch-splits-reopen-at-any-fence
     (call-with-test-gin
      (lambda (index)

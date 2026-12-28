@@ -724,7 +724,7 @@ method. Use the ordinary build's removal horizon and TOAST ownership."
      (map-lossy-index-build-values
       index table snapshot removal-horizon
       (lambda (block offset value)
-        (funcall add (jsonb-gin-tokens value) (btree-tid-key block offset)))))
+        (funcall add value (btree-tid-key block offset)))))
    :building-p t))
 
 (defun build-index-entries (idx table &key unique name detached-p (removal-horizon (vacuum-data-oldest-xmin)))

@@ -140,6 +140,29 @@ is relative to the container, even inside a short unaligned varlena."
            (setf ,cursor ,end)))
        (unless (= ,cursor ,limit) (invalid-jsonb-container)))))
 
+(defun jsonb-packed-number (bytes first end)
+  "Read short, unscaled integers directly for JSONB comparisons and
+extraction. The JEntry already bounds the datum. Four base-10000 digits
+fit a fixnum, including low zero groups omitted by make_result_safe.
+Keep scale and malformed-input handling in the regular Numeric decoder."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum first end) (inline page-u16))
+  (let* ((header (page-u16 bytes (the fixnum (+ first 4))))
+         (groups (1+ (logand header 3)))
+         (start (+ first 6)))
+    (if (and (= (logand header #xdffc) #x8000)
+             (evenp (- end start))
+             (<= (- end start) (* 2 groups)))
+        (let ((number 0))
+          (declare (type fixnum number))
+          (dotimes (i groups)
+            (let* ((pos (+ start (* 2 i)))
+                   (digit (if (< pos end) (page-u16 bytes (the fixnum pos)) 0)))
+              (unless (< digit 10000) (invalid-jsonb-container))
+              (setf number (+ (* 10000 number) digit))))
+          (if (logbitp 13 header) (- number) number))
+        (sql-numeric-from-packed-payload bytes (+ first 4) end))))
+
 (defun sql-jsonb-from-octets (bytes &optional (start 0) (end (length bytes)))
   "Decode one checked JsonbContainer span. No part of BYTES is retained."
   (check-type bytes (vector (unsigned-byte 8)))
@@ -157,7 +180,7 @@ is relative to the container, even inside a short unaligned varlena."
                              (0 (when (position 0 bytes :start first :end end) (invalid-jsonb-container))
                               (handler-case (bytes->string bytes :start first :end end)
                                 (error () (invalid-jsonb-container))))
-                             (1 (sql-numeric-from-packed-payload bytes (+ first 4) end))
+                             (1 (jsonb-packed-number bytes first end))
                              (2 :json-false)
                              (3 :json-true)
                              (4 :json-null)
@@ -240,17 +263,6 @@ place no requirement on the document, including for the empty mask."
                           (not (position 0 bytes :start i :end end)))
                (invalid-jsonb-container))
              (return))))
-
-(defun jsonb-packed-number (bytes first end)
-  "The common single base-10000 digit with short header and no scale
-is already an integer. Delegate all other layouts to the Numeric decoder."
-  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
-           (type fixnum first end) (inline page-u16))
-  (if (and (= (- end first) 8) (= (page-u16 bytes (the fixnum (+ first 4))) #x8000))
-      (let ((digit (page-u16 bytes (the fixnum (+ first 6)))))
-        (unless (< digit 10000) (invalid-jsonb-container))
-        digit)
-      (sql-numeric-from-packed-payload bytes (+ first 4) end)))
 
 (defun jsonb-probe-container (bytes start limit depth probe)
   "Check one container in storage order. Only top-level strings witness
