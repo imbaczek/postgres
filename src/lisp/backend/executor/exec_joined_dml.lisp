@@ -523,7 +523,7 @@ snapshot sees more than one candidate."
                           (values tuple t)))
                       (values nil t)))))))))))
 
-(defun bind-dml-integer-page-test (columns where)
+(defun dml-integer-page-binding (where)
   "Bind one signed comparison after BATCH-INTEGER-QUALIFICATION-P has
 proved casts preserve the input and any remainder divisor is positive.
 The scalar column filter expects a bare column. Here the page reader can
@@ -543,16 +543,24 @@ feed either the column or its signed remainder straight to the operator."
         (when (and (eq (first column) :col) (eq (first literal) :const))
           (let ((test (signed-integer-filter-operator (second where) reverse-p))
                 (constant (second literal)))
-            (make-integer-column-page-predicate
-             columns (1- (second column))
-             (if divisor
-                 (lambda (value) (funcall test (rem value divisor) constant))
-                 (lambda (value) (funcall test value constant))))))))))
+            (cons (1- (second column))
+                  (if divisor
+                      (lambda (value) (funcall test (rem value divisor) constant))
+                      (lambda (value) (funcall test value constant))))))))))
+
+(defun bind-dml-integer-page-test (columns where)
+  "Use the scalar scan's conjunction reader only when every term has a
+safe binding. Multiple comparisons on the same slot share its decoder."
+  (let ((bindings (mapcar #'dml-integer-page-binding (where-conjuncts where))))
+    (when (and bindings (every #'consp bindings))
+      (if (cdr bindings)
+          (bind-integer-scalar-page-reader columns (caar bindings) bindings)
+          (make-integer-column-page-predicate columns (caar bindings) (cdar bindings))))))
 
 (defun prepare-dml-prefix-filter (columns where accept)
   "Evaluate a proven integer condition before allocating candidate rows.
-A single comparison can read its operand directly from a canonical tuple.
-Compound expressions and unhandled layouts call ACCEPT on a private row,
+Read bound conjunctions directly from a canonical tuple.
+Other expressions and unhandled layouts call ACCEPT on a private row,
 using ordinary deformation for NULLs and missing attributes."
   (multiple-value-bind (safe-p last-slot) (batch-integer-qualification-p where)
     (when (and safe-p (<= 0 last-slot) (< last-slot (length columns)))
@@ -566,7 +574,7 @@ using ordinary deformation for NULLs and missing attributes."
               (multiple-value-bind (match handled)
                   (when direct (funcall direct page start limit infomask))
                 (if handled
-                    (progn (check-for-interrupts) match)
+                    (progn (check-for-interrupts) (not (null match)))
                     (funcall accept
                              (or (and read-prefix (funcall read-prefix page start limit infomask))
                                  (deform-heap-tuple page columns :start start :limit limit :metadata :none

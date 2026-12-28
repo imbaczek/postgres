@@ -362,7 +362,16 @@
                                                  (list :binop operator literal remainder :type :bool) inputs)
                                         (matches columns
                                                  (list :binop operator literal (list :col 2 :type type) :type :bool)
-                                                 rows)))))))
+                                                 rows)
+                                        (loop for index in '(1 2)
+                                              always (matches
+                                                      columns
+                                                      (list :and (list :binop "<=" left literal :type :bool)
+                                                            (list :binop operator literal
+                                                                  (list :binop "%" (list :col index :type type)
+                                                                        divisor :type type) :type :bool)
+                                                            :type :bool)
+                                                      rows))))))))
 
 (rove:deftest dml-page-remainder-handles-signed-extremes-and-widening
     (loop for type in '(:int2 :int4 :int8)
