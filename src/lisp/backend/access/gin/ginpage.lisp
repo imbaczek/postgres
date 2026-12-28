@@ -63,10 +63,12 @@ installs all split downlinks with their target pages."
   (pages (make-hash-table))
   dirty)
 
-(defun gin-read-page (source block)
-  "A reader owns its copy. A writer may revisit the same block before publication."
+(defun gin-read-page (source block &optional scratch)
+  "Own one leaf per posting cursor. A seek can overwrite the previous
+page after its last use. A writer instead retains every changed block."
   (if (integerp source)
-      (buf-read source block)
+      (with-buf-read-page (page source block :main scratch)
+        (when page (if (eq scratch page) page (copy-private-page page scratch))))
       (let ((pages (gin-writer-pages source)))
         (cdr (or (gethash block pages)
                  (setf (gethash block pages)
@@ -162,7 +164,7 @@ packed TIDs or a tree tag and a posting root block."
                        (t (setf high mid))))))
     (values low nil)))
 
-(defun gin-descend (source root key)
+(defun gin-descend (source root key &optional scratch)
   "Return the leaf and its block. A writer also needs a parent stack
 and the exclusive upper TID fence, which can be several levels above
 the leaf. Entries and posting branches both store inclusive low keys."
@@ -172,10 +174,11 @@ the leaf. Entries and posting branches both store inclusive low keys."
         (leaf (if (integerp key) +gin-posting-leaf+ +gin-entry-leaf+))
         (branch (if (integerp key) +gin-posting-branch+ +gin-entry-branch+)))
     (loop repeat 32
-          for page = (gin-read-page source block)
+          for page = (gin-read-page source block scratch)
           for kind = (gin-page-kind page)
           do (when (= kind leaf)
                (return-from gin-descend (values page block path upper)))
+             (when (integerp source) (setf scratch page))
              (unless (= kind branch) (ereport "XX001" "invalid GIN branch page"))
              (multiple-value-bind (position found) (gin-search-page page key)
                (let ((slot (if found position (1- position))))

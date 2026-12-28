@@ -5,14 +5,20 @@
 (defun gin-vacuum-survivors (page start count dead replacement)
   "Compact a packed TID span. Copy only on the first deletion on this
 page. All offsets are from the immutable source until the borrow ends."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (or null (simple-array (unsigned-byte 8) (*))) replacement)
+           (type (integer 0 #.+blcksz+) start count)
+           (inline page-u16 page-u32 btree-write-packed-tid page-set-u32)
+           (optimize (speed 3)))
   (let ((kept 0))
-    (loop repeat count
+    (declare (type fixnum kept))
+    (loop for i below count
           for pos from start by +gin-tid-width+
           for tid = (gin-read-tid page pos)
           do (cond ((btree-vacuum-dead-tid-p dead tid)
                     (unless replacement (setf replacement (copy-seq page))))
                    (t
-                    (when replacement
+                    (when (< kept i)
                       (btree-write-packed-tid replacement (+ start (* kept +gin-tid-width+)) tid))
                     (incf kept))))
     (values replacement kept)))

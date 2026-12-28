@@ -23,7 +23,7 @@ TID decoded and POSITION points to the following packed TID."
                (start (1+ payload)))
           (cond ((= tag +gin-tree-tag+)
                  (let ((root (page-u32 page start)))
-                   (gin-posting-load (make-gin-posting-cursor :root root) (gin-descend node root target))))
+                   (gin-posting-load (make-gin-posting-cursor :root root) (gin-descend node root target page))))
                 ((plusp tag)
                  (make-gin-posting-cursor :page page :position start :end (+ start (* tag +gin-tid-width+))))))))))
 
@@ -59,8 +59,8 @@ right links past pages emptied by VACUUM."
              (check-for-interrupts)
              (gin-posting-load cursor
                                (if (and may-jump (< start end))
-                                   (gin-descend node (gin-posting-cursor-root cursor) target)
-                                   (buf-read node right)))
+                                   (gin-descend node (gin-posting-cursor-root cursor) target page)
+                                   (gin-read-page node right page)))
              (setf may-jump nil))))
 
 (defstruct gin-scan node mode cursors after)
