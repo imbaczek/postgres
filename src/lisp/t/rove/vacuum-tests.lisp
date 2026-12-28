@@ -471,7 +471,36 @@
                (rove:ok (null scanned))
                (rove:ok (equal skipped (list (list 0 3 +vm-all-visible-bit+ nil))))
                (rove:ok (= 0 retained reclaimed frozen))
-               (rove:ok (= 3 pages visible))))
+               (rove:ok (= 3 pages visible)))
+             ;; An early hole and a frozen island must not change the
+             ;; survey boundaries or slide the next batch past its limit.
+             (let* ((limit +vacuum-max-pages-per-batch+)
+                    (count (+ limit 3))
+                    (runs nil)
+                    (batches 0))
+               (fill map-page #x55 :start +size-of-page-header+)
+               (setf (aref map-page (+ +size-of-page-header+ 16)) 0
+                     (aref map-page (+ +size-of-page-header+ 48)) #xff
+                     (symbol-function 'buf-nblocks)
+                     (lambda (node &optional fork)
+                       (declare (ignore node))
+                       (if (eq fork :visibility) 1 count)))
+               (multiple-value-bind (retained reclaimed pages frozen visible)
+                   (heap-vacuum-relation-locked
+                    6203 nil 200 150 :relfrozenxid 150
+                    :after-batch-function (lambda () (incf batches))
+                    :survey-range-function
+                    (lambda (start end status source)
+                      (declare (ignore source))
+                      (when (> (- end start) 1)
+                        (push (list start end status) runs))))
+                 (rove:ok (equal (reverse scanned) '(64 65 66 67)))
+                 (rove:ok (member '(0 64 1) runs :test #'equal))
+                 (rove:ok (member '(192 196 3) runs :test #'equal))
+                 (rove:ok (equal (first runs) (list limit count 1)))
+                 (rove:ok (= 2 batches))
+                 (rove:ok (= 0 retained reclaimed))
+                 (rove:ok (= 4 frozen (- pages visible))))))
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))
 

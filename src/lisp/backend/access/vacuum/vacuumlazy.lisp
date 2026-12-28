@@ -752,22 +752,28 @@ Return NIL for fully covered relations or short scans that skip the shortcut."
     (let ((covered (* (buf-nblocks relfilenode :visibility) +vm-heap-blocks-per-page+)))
       (when (< covered nblocks) covered))))
 
-(defun vacuum-skippable-range-status (node start end skip-mask)
-  "Return a uniform VM status for a skippable batch, or NIL for per-page checks.
-After the packed frozen check fails, the visible-only pass borrows each
-map page once. Reject mixed states to preserve exact frozen counts and
-recovery survey status."
+(defun vacuum-visibility-run (node start end skip-mask)
+  "Return the sampled status and, for skippable pages, the end of the run.
+A dirty tail need not force a map lookup for each preceding page.
+Stop at a change of status to keep frozen counts and the recovery
+survey exact. NIL END requests one page, as required by page hooks."
   (cond
-    ((visibilitymap-range-all-frozen-p node start end)
-     (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
-    ((logtest +vm-all-visible-bit+ skip-mask)
-     (map-visibilitymap-range
-      node start end
-      (lambda (block status)
-        (declare (ignore block))
-        (unless (= status +vm-all-visible-bit+)
-          (return-from vacuum-skippable-range-status nil))))
-     +vm-all-visible-bit+)))
+    ((and end (visibilitymap-range-all-frozen-p node start end))
+     (values (logior +vm-all-visible-bit+ +vm-all-frozen-bit+) end))
+    ((and end (logtest +vm-all-visible-bit+ skip-mask))
+     (let ((first nil))
+       (map-visibilitymap-range
+        node start end
+        (lambda (block status)
+          (cond
+            ((= block start)
+             (unless (logtest status skip-mask) (return-from vacuum-visibility-run status))
+             (setf first status))
+            ((/= status first) (return-from vacuum-visibility-run (values first block))))))
+       (values first end)))
+    (t
+     (let ((status (visibilitymap-status node start)))
+       (values status (when (logtest status skip-mask) (1+ start)))))))
 
 (defun vacuum-page-skip-mask (relfrozenxid freeze-cutoff count-live-p prior-density-p)
   "An all-visible page needs no pruning. Skip it only when the catalog rules
@@ -856,52 +862,43 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                   (check-vacuum-stop visited-pages)
                   (let* ((vm-known-clear-p (and first-known-clear-block
                                                 (>= block first-known-clear-block)))
-                         (end (when (and (zerop pages-in-batch)
-                                         (null after-page-function))
-                                (min nblocks (+ block +vacuum-max-pages-per-batch+))))
-                         (batch-status (when (and end (not vm-known-clear-p))
-                                         (vacuum-skippable-range-status relfilenode block end skip-mask))))
-                    (cond
-                      (batch-status
-                       (when survey-range-function
-                         (funcall survey-range-function block end batch-status nil))
-                       (let ((pages (- end block)))
-                         (incf all-visible-pages pages)
-                         (when (logtest +vm-all-frozen-bit+ batch-status)
-                           (incf all-frozen-pages pages))
-                         (setf pages-in-batch pages
-                               block (1- end))))
-                      (t
-                       (let ((status (if vm-known-clear-p 0 (visibilitymap-status relfilenode block))))
-                         (if (logtest skip-mask status)
-                             (when survey-range-function
-                               (funcall survey-range-function block (1+ block) status nil))
-                             (multiple-value-bind
-                                   (offsets changed retained reclaimed-now new-status live new-page-p dead-count heap-write-p)
-                                 (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
-                                                        accounting-xmin unindexed-fsm status count-live-p
-                                                        survey-range-function vm-known-clear-p (= block next-pack-block))
-                               (when (or heap-write-p offsets) (setf try-publish-visibility nil))
-                               (when count-live-p
-                                 (incf scanned-pages)
-                                 (when new-page-p (incf scanned-new-pages))
-                                 (incf live-tuples live))
-                               (incf retained-dead retained)
-                               ;; Predict pruning only on the next consecutive page.
-                               (when (or offsets (plusp reclaimed-now)) (setf next-pack-block (1+ block)))
-                               (incf pending-count reclaimed-now)
-                               (when offsets
-                                 (unless pending-store (setf pending-store (make-btree-vacuum-tid-blocks)))
-                                 (setf (gethash block (btree-vacuum-tid-blocks-table pending-store)) offsets)
-                                 (push block pending-blocks)
-                                 (incf pending-count dead-count))
-                               (when (or changed offsets) (setf batch-dirty t))
-                               (when new-status (setf status new-status))))
-                         (when (logtest +vm-all-visible-bit+ status) (incf all-visible-pages))
-                         (when (logtest +vm-all-frozen-bit+ status) (incf all-frozen-pages)))
-                       (when after-page-function
-                         (funcall after-page-function relfilenode block))
-                       (incf pages-in-batch))))
+                         ;; Probe a long run once per C SKIP_PAGES_THRESHOLD.
+                         ;; An early finish must still respect the batch limit.
+                         (limit (when (and (null after-page-function) (zerop (mod pages-in-batch 32)))
+                                  (min nblocks (+ block (- +vacuum-max-pages-per-batch+ pages-in-batch))))))
+                    (multiple-value-bind (status end)
+                        (if vm-known-clear-p 0 (vacuum-visibility-run relfilenode block limit skip-mask))
+                      (if end
+                          (when survey-range-function
+                            (funcall survey-range-function block end status nil))
+                          (multiple-value-bind
+                                (offsets changed retained reclaimed-now new-status live new-page-p dead-count heap-write-p)
+                              (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
+                                                     accounting-xmin unindexed-fsm status count-live-p
+                                                     survey-range-function vm-known-clear-p (= block next-pack-block))
+                            (when (or heap-write-p offsets) (setf try-publish-visibility nil))
+                            (when count-live-p
+                              (incf scanned-pages)
+                              (when new-page-p (incf scanned-new-pages))
+                              (incf live-tuples live))
+                            (incf retained-dead retained)
+                            ;; Predict pruning only on the next consecutive page.
+                            (when (or offsets (plusp reclaimed-now)) (setf next-pack-block (1+ block)))
+                            (incf pending-count reclaimed-now)
+                            (when offsets
+                              (unless pending-store (setf pending-store (make-btree-vacuum-tid-blocks)))
+                              (setf (gethash block (btree-vacuum-tid-blocks-table pending-store)) offsets)
+                              (push block pending-blocks)
+                              (incf pending-count dead-count))
+                            (when (or changed offsets) (setf batch-dirty t))
+                            (when new-status (setf status new-status))))
+                      (let ((pages (if end (- end block) 1)))
+                        (when (logtest +vm-all-visible-bit+ status) (incf all-visible-pages pages))
+                        (when (logtest +vm-all-frozen-bit+ status) (incf all-frozen-pages pages))
+                        (incf pages-in-batch pages)
+                        (incf block (1- pages))))
+                    (when after-page-function
+                      (funcall after-page-function relfilenode block)))
                   (when (or (>= pending-count (if indexes +vacuum-max-indexed-dead-tids+ +vacuum-max-dead-tids+))
                             (>= pages-in-batch +vacuum-max-pages-per-batch+))
                     (finish-batch (1+ block))
