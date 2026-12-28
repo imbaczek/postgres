@@ -1871,21 +1871,29 @@ As in C findNewestTimeLine, a namespace probe need not select this branch."
         do (setf latest timeline image bytes)
         finally (return (values latest image))))
 
-(defun physical-follow-find-archive-history (runtime command local-history cursor)
-  "Return the newest consecutive archive history if it extends durable receipt.
-Selection still requires WAL transition evidence and durable publication."
+(defun physical-follow-admissible-archive-history (local-history cursor timeline bytes)
+  "Decode a candidate and return its lineage only when it extends local receipt.
+A standby can ignore an incompatible candidate; cold PITR must reject it."
   (timeline-check-lineage local-history)
+  (when bytes
+    (let* ((text (bytes->string bytes))
+           (history (timeline-check-lineage (timeline-parse-history timeline text)))
+           (parent (timeline-history-entry-timeline (first local-history)))
+           (ancestor (find parent history :key #'timeline-history-entry-timeline)))
+      (when (and ancestor
+                 (physical-store-history-extends-p local-history history)
+                 (timeline-history-entry-end ancestor)
+                 (<= cursor (timeline-history-entry-end ancestor)))
+        (values history text)))))
+
+(defun physical-follow-find-archive-history (runtime command local-history cursor)
+  "Return the newest consecutive archived history that extends durable receipt.
+Ordinary standby discovery ignores a sibling; cold PITR rejects it at its caller."
   (let ((parent (timeline-history-entry-timeline (first local-history))))
-    (multiple-value-bind (latest latest-bytes)
+    (multiple-value-bind (latest bytes)
         (physical-follow-latest-archive-history runtime command parent)
-      (when latest
-        (let* ((text (bytes->string latest-bytes))
-               (history (timeline-check-lineage (timeline-parse-history latest text)))
-               (ancestor (find parent history :key #'timeline-history-entry-timeline)))
-          (when (and (physical-store-history-extends-p local-history history)
-                     ancestor (timeline-history-entry-end ancestor)
-                     (<= cursor (timeline-history-entry-end ancestor)))
-            (values history text)))))))
+      (physical-follow-admissible-archive-history
+       local-history cursor latest bytes))))
 
 (defun physical-follow-fetch-archive-with-limit (runtime command system-id timeline segment limit)
   "Fetch a proved closed extent or a partial that ends exactly at the fork."

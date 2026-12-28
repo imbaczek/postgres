@@ -123,3 +123,30 @@ control publication, shutdown control, and each promotion publication step.
 The compact VACUUM lane targets the first compact page record exclusively and
 verifies the restored rows and clipped receipt. The fatal PL/pgSQL regression
 checks that nested child abort identities survive termination.
+
+## P20.6. Complete restore drills
+
+Run the two-backup fork drills `python3 t/pitr-drills.py --root /ram/pitr-fork`
+and `python3 t/pitr-drills-c.py --bin /pinned/c/bin --root /ram/pitr-fork-c`.
+The native lane proves parent and child restores from two independent backups,
+numeric and latest timeline selection, a rejected parent-only target, archive
+gap failure and repair, and reservation of a higher unrelated timeline ID.
+Both lanes reject a higher sibling history for `latest` while an explicit
+`current` restore stays on the backup's branch. The C lane verifies the same
+four backed-up child outcomes. All restored
+targets are checked by SQL rows and `pg_last_wal_replay_lsn()`.
+
+Run `python3 t/pitr-large.py --root /ram/pitr-large` and
+`python3 t/pitr-large-c.py --bin /pinned/c/bin --root /ram/pitr-large-c`.
+Each uses an independently retained base backup and archived WAL at 4,000,
+20,000 and 60,000 rows. The native WAL batches span about 4, 21 and 63 MiB.
+Both sides prove zero rows before the target transaction and all rows after
+it. Native restores also verify the exact receipt/applied frontier and kill
+the server after a multi-segment receive spool write, then restart twice.
+The runners report usable-target elapsed time, successful archive fetches and
+peak process RSS. Native also reports spool bytes. The two formats produce
+different WAL sizes and process layouts, so raw fetch count and postmaster
+VmHWM are diagnostic rather than cross-engine equivalence metrics.
+
+See [PITR-RUNBOOK.md](PITR-RUNBOOK.md) for a reproducible recovery procedure
+and the qualification measurements.

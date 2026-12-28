@@ -38,6 +38,10 @@
         *physical-store-test-hook*
         (lambda (point store)
           (when (< (physical-store-flushed-lsn store) (physical-store-written-lsn store))
+            (when (>= (- (physical-store-written-lsn store)
+                         (physical-store-base-lsn store))
+                      +wal-segment-size+)
+              (pitr-crash-at :large-spool))
             (pitr-crash-at point))))
   (when (string-equal "during-restore" (uiop:getenv "PG_PITR_CUT"))
     (let ((original (symbol-function 'wal-restore-proved-segment)))

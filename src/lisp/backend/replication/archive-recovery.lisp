@@ -63,17 +63,22 @@ the same archived history until its tip is installed in the receive store."
            ;; archive suffix to choose and no need to run an external command.
            (when (and (not (eq (recovery-target-kind (archive-recovery-plan-target plan)) :immediate))
                       (plusp (length command)))
-             (physical-follow-find-archive-history runtime command local cursor)))
+             (multiple-value-bind (latest bytes)
+                 (physical-follow-latest-archive-history runtime command parent)
+               (when latest
+                 (multiple-value-bind (history text)
+                     (physical-follow-admissible-archive-history local cursor latest bytes)
+                   (unless history
+                     (error "latest archived timeline ~d lacks the required archive ancestry" latest))
+                   (values history text))))))
           (t
-           (let* ((bytes (and (> goal parent)
-                              (physical-follow-fetch-archive-history runtime command goal)))
-                  (text (when bytes (bytes->string bytes)))
-                  (history (when text (timeline-check-lineage (timeline-parse-history goal text))))
-                  (ancestor (find parent history :key #'timeline-history-entry-timeline)))
-             (unless (and ancestor (physical-store-history-extends-p local history)
-                          (<= cursor (timeline-history-entry-end ancestor)))
-               (error "requested recovery timeline ~d lacks the required archive ancestry" goal))
-             (values history text))))
+           (let ((bytes (and (> goal parent)
+                             (physical-follow-fetch-archive-history runtime command goal))))
+             (multiple-value-bind (history text)
+                 (physical-follow-admissible-archive-history local cursor goal bytes)
+               (unless history
+                 (error "requested recovery timeline ~d lacks the required archive ancestry" goal))
+               (values history text)))))
       (let ((tip (if history (timeline-history-entry-timeline (first history)) parent))
             (digest (when text (physical-store-update-digest #xCBF29CE484222325 (string->bytes text)))))
         (if pinned

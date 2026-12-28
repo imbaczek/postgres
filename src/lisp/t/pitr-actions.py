@@ -136,11 +136,14 @@ def compact_vacuum_target(root):
     print("Exclusive LSN at first compact VACUUM page restores successfully PASS", flush=True)
 
 
+# The control-rename and directory-fsync cuts here belong to receive.control.
+# Target control has separate before-target-rename and target-saved cuts.
 PAUSE_CUTS = ("during-restore", "after-segment-fsync", "before-control-rename",
               "after-control-directory-fsync", "before-target-rename", "target-saved")
 PROMOTE_CUTS = ("before-online-intent", "after-online-intent", "after-child-history-sync",
                 "after-child-eor-flush", "after-child-checkpoint-flush", "before-child-control-rename",
-                "after-child-control-rename", "after-retire-recovery-signal", "after-child-primary-ready")
+"after-child-control-rename", "after-child-control-directory-fsync",
+                "after-retire-recovery-signal", "after-child-primary-ready")
 
 
 def cuts(root, info, only=None):
