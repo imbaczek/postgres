@@ -886,7 +886,15 @@ indexes one plain JSONB column. The class defaults to `jsonb_ops`. The
 planner can use containment (`@>`) and key existence (`?`, `?|`, `?&`) with
 constant probes. Every candidate passes through the visible heap and full
 predicate checks. Empty probes and common keys can use a sequential scan.
-See [native index methods](TODO-indexes.md) for examples and restrictions.
+
+An ordinary `CREATE INDEX name ON table_name USING brin (column_name)`
+stores min/max bounds for a single `int2`, `int4`, `int8`, `date`,
+`timestamp` or `timestamptz` column. Append `WITH (pages_per_range = 64)`
+to change the default of 128 heap pages. Run `ANALYZE` to collect
+correlation for planning. BRIN skips whole ranges and rechecks every
+candidate heap tuple. Use `brin_summarize_new_values('name')` to cover
+new ranges, including the last partial one. See
+[native index methods](TODO-indexes.md) for examples and restrictions.
 
 Ordinary and concurrent B-tree builds accept plain keys, supported immutable
 scalar expressions and partial predicates. A partial index contains rows whose
@@ -2189,13 +2197,13 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   relfilenode. It is rebuilt from heap pages once on the first insert after a
   restart; successful inserts refresh the page's free-space entry.
 - Heap/catalog writes still use a global write mutex, and page I/O is serialized
-  under an smgr mutex. B-tree reads and mutations use relation-scoped leases;
-  relation DDL waits for registered readers. A query acquires all selected index
-  read leases in relfilenode order before execution and holds them through row
-  callbacks so nested scans cannot deadlock with multi-index inserts. A slow
-  scan or output consumer can therefore delay writes and VACUUM on each selected
-  index. Populated index builds use detached files and publish under relation
-  gates.
+  under an smgr mutex. Relation DDL waits for registered readers. B-tree,
+  GIN and BRIN readers and writers acquire index leases in relfilenode
+  order. A held lease can delay writes and VACUUM. A suspended portal
+  can release these leases while retaining the relation and snapshot.
+  See [lease admission](LOCKING.md#b-tree-lease-admission) and
+  [lossy scans](LOCKING.md#gin-and-brin-leases). Populated index builds
+  use detached files and publish under relation gates.
 
 ## Known gaps (documented, not hidden)
 
@@ -2258,20 +2266,20 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   rows, and limits retained decoded most-common values across columns to about
   4 MiB. It persists row count, NULL fraction, distinct-count estimate,
   up to ten most-common values per column and, for supported types, histogram
-  bounds and correlation. It discards the raw sample. These estimates feed a small cost
-  model for SeqScan, single-column equality IndexScan, parameterized INNER/LEFT
-  nested-loop inputs, and greedy
+  bounds and correlation. It also tracks frequent JSONB tokens for GIN.
+  It discards the raw sample. These estimates guide sequential and index
+  scan selection, parameterized INNER/LEFT nested-loop inputs and greedy
   INNER/CROSS join order. Statistics can become stale between manual and
-  automatic refreshes. Index scans stream duplicate-key TIDs, enforce MVCC
-  visibility, and recheck the full predicate. Composite equality and range
-  paths use plain B-tree keys. Bitmap and index-only scans are deferred.
+  automatic refreshes. Index scans recheck visibility and the full predicate.
+  B-tree and GIN supply tuple locations. BRIN supplies heap block ranges.
+  Bitmap and index-only scans are deferred.
 - Manual and automatic VACUUM remove dead index TIDs before making safe dead heap slots
   reusable, freeze eligible tuples, and update the visibility map and volatile
   free-space map. The first FSM rebuild after restart scans the existing heap
   once.
-- Byte-wise comparison only, i.e. C-like collation for ASCII. Text index keys
-  preserve byte-wise lexical order; range scans and ordered index iteration are
-  not implemented.
+- Text comparisons use byte order, equivalent to C collation for ASCII.
+  B-tree text keys preserve that order. GIN and BRIN cannot supply
+  an `ORDER BY` result directly.
 - Boolean and other unlisted table column types are unsupported. `text` and
   unbounded `varchar` are distinct supported types; `varchar(n)` accepts lengths
   from 1 through 10485760.

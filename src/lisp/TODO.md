@@ -46,7 +46,7 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 ## P19 and P24 — Native candidate indexes
 
-[JSONB GIN](TODO-indexes.md#p19-jsonb-gin) · [Measurements](BENCHMARKING.md#native-jsonb-gin)
+[JSONB GIN](TODO-indexes.md#p19-jsonb-gin) · [BRIN min/max](TODO-indexes.md#p24-brin-minmax) · [GIN measurements](BENCHMARKING.md#native-jsonb-gin) · [BRIN measurements](BENCHMARKING.md#native-brin-minmax)
 
 ## Open development tasks
 

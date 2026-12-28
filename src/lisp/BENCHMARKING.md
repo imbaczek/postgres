@@ -86,6 +86,220 @@ includes full-page WAL and scanning the heap for IDs. DELETE leaves
 index cleanup to VACUUM. Compare any smaller log representation against
 the existing replay, torn-write and heap slot reuse guarantees.
 
+### JSONB GIN after the shared changes
+
+The same commands on the final combined tree (`314703c53c3`) gave
+the following medians. CPU time, GC time and WAL refer to 1M documents.
+The allocation column shows both data sets.
+
+| Phase | CPU ms Lisp / C | CPU ratio | Varied ratio | Lisp MiB 1M / varied | GC ms | WAL MiB Lisp / C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Load | 1463.0 / 582.8 | 2.52 | 1.61 | 357.4 / 106.0 | 41.3 | 165.2 / 190.1 |
+| Heap rare | 201.5 / 73.4 | 2.75 | 2.67 | 0.4 / 0.2 | 0.0 |  |
+| Build | 2867.4 / 1745.6 | 1.64 | 1.32 | 2401.0 / 255.1 | 196.8 | 85.3 / 12.6 |
+| Insert | 27.3 / 84.1 | 0.32 | 0.15 | 27.4 / 2.4 | 1.5 | 1.5 / 8.4 |
+| Update | 357.9 / 128.5 | 2.74 | 1.47 | 235.1 / 14.4 | 17.1 | 80.1 / 8.6 |
+| Delete | 250.2 / 54.3 | 4.61 | 4.16 | 13.6 / 1.1 | 0.0 | 78.8 / 1.1 |
+| Vacuum | 366.8 / 139.1 | 2.64 | 3.33 | 190.2 / 26.5 | 9.6 | 226.8 / 11.2 |
+
+The million-row index occupied 69,640,192 bytes, including 67,317,600
+posting bytes. Rare, deep, array, union and intersection probes read
+100, 145, 127, 145 and 100 of 20,982 native heap pages respectively.
+Their candidate and result counts were unchanged. Across both workloads,
+the 12 build and selective query medians ranged from 0.43× to 2.18×
+C CPU. All 36 pairs were within 2.64×. Across all phases 29 of 32
+medians were within 3×. Both DELETE cases and the varied VACUUM
+exceeded 3×. The main UPDATE reached 3.01× in one pair.
+
+The sparse DELETE has no ID index. It scans for `id % 100 = 1` and
+writes full heap pages to native WAL. The following VACUUM must
+also remove postings before slot reuse. Sharing the write workspace
+reduced allocation in both phases. Trials of faster posting seeks
+and integer remainder did little for total CPU. In a separate profile
+before workspace reuse, the scan and row changes took 162–185 ms and
+commit alone took 105–109 ms. Any change to page logging needs to
+preserve crash recovery and slot reuse guarantees.
+See [final RSS measurements](#memory-across-both-methods).
+
+## Native BRIN min/max
+
+[Supported SQL and summary rules](TODO-indexes.md#p24-brin-minmax).
+Run the paired correctness test at the top of this file, then run each
+measurement separately on an idle host. Use one available core in place
+of CPU 6 if necessary.
+
+```sh
+cd src/lisp
+python3 -u t/lossy-index-recovery.py brin-crashes brin-physical brin-logical
+brin_trial() {
+  taskset -c 6 python3 -u t/lossy-index-performance.py \
+    --postgres-bin "$PG_C_BINDIR" --workload brin --samples 3 --queries 27 "$@"
+}
+for size in 1000000 10000000
+do
+  for order in sorted partial random
+  do
+    brin_trial --rows "$size" --order "$order" --widths 4 32 128
+  done
+done
+brin_trial --kind int4 --widths 4 32 --payload
+for kind in timestamp int2 date timestamptz
+do
+  brin_trial --kind "$kind" --widths 4 32
+done
+```
+
+The combined run compared `314703c53c3` on SBCL 2.6.11.441 with C
+`0e073152f5f` on a private RAM disk. Each sample used fresh servers
+with C parallelism disabled. CPU ratios are medians of three paired
+Lisp/C ratios. Times, rates and sizes are separate medians.
+
+### Range width and physical order
+
+The bigint key is a permutation of the same values for each size.
+Partial shuffling permutes each 10,000-row group separately. Random
+order uses a coprime stride across the table. The three queries select
+0.01%, 1% and 25% of the rows starting at the midpoint. The narrow
+probe ran 27 times, the medium probe five times and the broad probe
+once. Random-order probes ran once each. An untimed EXPLAIN ANALYZE
+precedes each timed series.
+
+Each triple lists narrow, medium and broad results in that order. The
+last column starts with build CPU, then gives the three query ratios.
+Size is rounded to bytes per million rows. Read counts are distinct
+candidate heap pages, including cache hits. Both engines have 5,406
+pages at 1M and 54,055 at 10M.
+
+| Order | Pages/range | Bytes/M Lisp / C | Pages read | Lisp ms/query | CPU build / narrow / medium / broad |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1M sorted | 4 | 40,960 / 57,344 | 4 / 60 / 1,356 | 0.39 / 0.80 / 9.24 | 1.55 / 1.08 / 0.94 / 0.79 |
+| 1M sorted | 32 | 16,384 / 24,576 | 32 / 96 / 1,376 | 0.53 / 0.92 / 9.27 | 1.28 / 1.29 / 0.89 / 0.79 |
+| 1M sorted | 128 | 16,384 / 24,576 | 128 / 128 / 1,408 | 1.05 / 1.15 / 9.52 | 1.29 / 1.02 / 1.00 / 0.81 |
+| 1M partial | 4 | 40,960 / 57,344 | 60 / 60 / 1,356 | 0.69 / 0.74 / 9.46 | 1.55 / 1.03 / 0.88 / 0.82 |
+| 1M partial | 32 | 16,384 / 24,576 | 96 / 96 / 1,376 | 0.99 / 0.92 / 9.56 | 1.28 / 1.22 / 0.95 / 0.82 |
+| 1M partial | 128 | 16,384 / 24,576 | 128 / 128 / 1,408 | 1.06 / 1.08 / 9.39 | 1.29 / 1.02 / 0.94 / 0.80 |
+| 1M random | 4 | 40,960 / 57,344 | 5,406 / 5,406 / 5,406 | 34.31 / 34.17 / 32.33 | 1.54 / 0.99 / 1.67 / 1.45 |
+| 1M random | 32 | 16,384 / 24,576 | 5,406 / 5,406 / 5,406 | 33.28 / 34.12 / 32.68 | 1.27 / 0.99 / 1.66 / 1.46 |
+| 1M random | 128 | 16,384 / 24,576 | 5,406 / 5,406 / 5,406 | 33.62 / 33.85 / 32.73 | 1.29 / 1.68 / 1.66 / 1.46 |
+| 10M sorted | 4 | 33,587 / 47,514 | 12 / 544 / 13,520 | 0.91 / 4.27 / 80.71 | 1.50 / 0.69 / 0.73 / 0.73 |
+| 10M sorted | 32 | 4,915 / 7,373 | 32 / 576 / 13,536 | 0.52 / 3.87 / 79.12 | 1.25 / 0.95 / 0.76 / 0.72 |
+| 10M sorted | 128 | 2,458 / 3,277 | 128 / 640 / 13,568 | 1.02 / 4.24 / 78.64 | 1.26 / 0.97 / 0.78 / 0.72 |
+| 10M partial | 4 | 33,587 / 47,514 | 60 / 544 / 13,520 | 1.22 / 4.39 / 81.68 | 1.47 / 0.76 / 0.74 / 0.74 |
+| 10M partial | 32 | 4,915 / 7,373 | 96 / 576 / 13,536 | 0.93 / 3.91 / 79.93 | 1.23 / 0.91 / 0.75 / 0.72 |
+| 10M partial | 128 | 2,458 / 3,277 | 128 / 640 / 13,568 | 1.02 / 4.29 / 80.37 | 1.21 / 0.93 / 0.77 / 0.73 |
+| 10M random | 4 | 33,587 / 47,514 | 54,055 / 54,055 / 54,055 | 315.31 / 312.99 / 295.78 | 1.45 / 0.87 / 1.49 / 1.26 |
+| 10M random | 32 | 4,915 / 7,373 | 54,055 / 54,055 / 54,055 | 305.84 / 310.32 / 304.98 | 1.22 / 0.84 / 1.47 / 1.32 |
+| 10M random | 128 | 2,458 / 3,277 | 54,055 / 54,055 / 54,055 | 306.09 / 305.52 / 304.98 | 1.24 / 1.43 / 1.45 / 1.30 |
+
+With four-page ranges the narrow sorted probe skipped 5,402 pages at
+1M and 54,043 at 10M. The same probe without an index took 30.20 and
+282.57 ms in Lisp. At 10M, 32-page ranges were faster. The
+probe read 20 more heap pages and inspected fewer summaries.
+Random input skipped zero pages at every range width.
+
+### Writes and summary maintenance
+
+After building the 128-page index, append 5% more rows, invalidate
+range zero and time `brin_summarize_new_values`. Next, time an
+UPDATE to a negative key on the last 10,000 or 100,000 rows and the first
+VACUUM. Repeat VACUUM after an untimed UPDATE of the same rows to a
+second negative key. All values in this table are Lisp/C CPU ratios.
+
+| Order | Load | Append | Summarize | Update | Vacuum | Repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1M sorted | 1.68 | 1.18 | 1.22 | 2.14 | 3.80 | 1.16 |
+| 1M partial | 1.78 | 1.12 | 1.36 | 2.05 | 3.81 | 1.36 |
+| 1M random | 1.75 | 1.06 | 1.26 | 2.09 | 3.42 | 0.90 |
+| 10M sorted | 1.72 | 1.59 | 1.26 | 2.08 | 1.16 | 0.59 |
+| 10M partial | 1.81 | 1.60 | 1.26 | 2.10 | 1.17 | 0.62 |
+| 10M random | 1.78 | 1.59 | 1.28 | 2.12 | 1.49 | 0.98 |
+
+For sorted input the rates below use elapsed time and count rows,
+except for summarization (three and 22 ranges) and VACUUM (live table
+rows, including those on skipped pages). WAL is the change in insert
+position. Allocation and GC CPU cover the entire native phase.
+
+| Phase | CPU ms Lisp / C | Units/s Lisp / C | WAL bytes Lisp / C | Lisp MiB / GC ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1M Load | 619.68 / 362.72 | 1,607,767 / 2,736,224 | 44,582,242 / 72,211,664 | 219.35 / 21.4 |
+| 1M Build | 71.54 / 55.46 | 13,895,301 / 17,905,163 | 18,035 / 30,744 | 0.32 / 0.0 |
+| 1M Append | 32.85 / 27.73 | 1,500,375 / 1,777,326 | 2,243,784 / 4,927,784 | 21.90 / 3.6 |
+| 1M Summarize | 4.02 / 3.29 | 686 / 837 | 8,308 / 432 | 1.18 / 0.0 |
+| 1M Update | 54.92 / 25.68 | 180,282 / 384,817 | 904,180 / 1,525,008 | 6.22 / 0.0 |
+| 1M Vacuum | 1.79 / 0.48 | 494,651,172 / 1,472,431,868 | 68,339 / 30,104 | 0.97 / 0.0 |
+| 1M Repeat | 1.08 / 0.96 | 675,099,625 / 825,883,991 | 66,736 / 27,408 | 0.88 / 0.0 |
+| 10M Load | 6154.16 / 3576.35 | 1,618,071 / 2,776,021 | 446,257,470 / 722,116,440 | 2044.09 / 152.1 |
+| 10M Build | 695.17 / 549.44 | 14,371,752 / 16,565,870 | 26,309 / 64,280 | 0.66 / 0.0 |
+| 10M Append | 313.79 / 196.70 | 1,590,228 / 2,516,192 | 22,338,816 / 37,312,232 | 207.29 / 16.8 |
+| 10M Summarize | 35.76 / 28.41 | 609 / 757 | 16,516 / 6,936 | 1.29 / 0.0 |
+| 10M Update | 514.45 / 248.42 | 191,862 / 330,800 | 8,945,032 / 19,535,264 | 60.10 / 8.1 |
+| 10M Vacuum | 20.46 / 17.36 | 505,517,604 / 541,608,283 | 545,530 / 18,084,784 | 9.79 / 0.0 |
+| 10M Repeat | 7.22 / 12.11 | 1,385,153,372 / 847,951,136 | 545,406 / 266,056 | 5.93 / 0.0 |
+
+### Holdouts
+
+Each sorted holdout loads 1M rows with four- and 32-page ranges.
+The int4 table places 127 ASCII bytes before the key and omits the
+tag on append. The int2 and date cases each have 10,000 distinct
+values. Timestamps advance by one second. Build and narrow reads
+below use width four, query ratios span both widths and writes use
+width 32.
+
+| Key | Heap pages | Narrow reads | Load | Build | Queries | Append | Summarize | Update | Vacuum | Repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| int2 | 4,425 | 4 | 1.60 | 1.57 | 0.81–1.17 | 1.43 | 1.20 | 2.20 | 3.05 | 0.79 |
+| int4 + tag | 21,277 | 8 | 2.49 | 1.78 | 0.83–1.59 | 2.59 | 2.48 | 2.54 | 4.47 | 0.13 |
+| date | 4,425 | 4 | 1.72 | 1.54 | 0.79–1.67 | 1.55 | 1.26 | 2.25 | 3.08 | 0.75 |
+| timestamp | 5,406 | 4 | 1.97 | 1.55 | 0.81–1.85 | 1.73 | 1.22 | 2.15 | 2.59 | 2.87 |
+| timestamptz | 5,406 | 4 | 1.99 | 1.55 | 0.82–1.85 | 1.71 | 1.22 | 2.20 | 2.69 | 2.85 |
+
+All 112 build and query medians were within 2× C CPU (0.69–1.85×).
+The largest of 336 individual ratios was 2.12×. This includes the
+random-order negative control. Both engines used sequential scans
+for its broad queries. Native narrow and medium scans used BRIN but
+read the whole heap.
+
+Across all 189 BRIN phases, 183 medians were within 3×. The six misses
+were first VACUUM runs at 1M rows. The widest gap was 4.47× for int4
+with a tag (2.96 vs 0.62 ms). Visibility map coverage matters at this
+scale. C scans can mark pages all-visible and a native ordinary index
+build can prove visibility on uniform pages. In a separate C run,
+VACUUM visited 56 of 5,730 blocks after the scans and width sweep.
+A shorter sequence with one build and no prior full counts visited
+5,677. Keep the sequence fixed for comparisons.
+Both timestamp types also exceeded 3× on individual repeat samples.
+
+The baseline streamed build allocated 122–165 MiB at 1M rows. Reusing
+the heap read window and decoding just the key brought the sorted
+four-page build to 0.42 MiB. On the int4 holdout, remembering the
+bulk target page and avoiding nearly full pages cut WAL for the
+narrow append from 167.8 to 1.7 MiB in an isolated trial. This left
+about 0.9% more heap pages after the append.
+
+### Memory across both methods
+
+The workload measures the pg-lisp server process and the single C
+backend serving the connection. Each sample resets the process high-water
+mark at readiness. The three figures are ready RSS, absolute peak and
+growth in MiB. The last column uses the median of the three paired
+growth ratios.
+
+| Case | Lisp ready / peak / growth | C ready / peak / growth | Growth ratio |
+| --- | ---: | ---: | ---: |
+| 1M sorted | 152.6 / 176.8 / 24.2 | 14.3 / 71.1 / 56.7 | 0.43 |
+| 1M partial | 153.0 / 176.9 / 23.9 | 14.3 / 71.0 / 56.7 | 0.42 |
+| 1M random | 153.1 / 179.5 / 26.5 | 14.3 / 71.0 / 56.8 | 0.47 |
+| 10M sorted | 152.4 / 243.1 / 90.7 | 14.3 / 154.5 / 140.2 | 0.65 |
+| 10M partial | 152.4 / 242.7 / 90.3 | 14.3 / 154.5 / 140.3 | 0.64 |
+| 10M random | 153.0 / 247.6 / 94.6 | 14.4 / 154.7 / 140.2 | 0.67 |
+| int2 | 152.5 / 177.3 / 24.8 | 14.3 / 62.7 / 48.4 | 0.51 |
+| int4 + tag | 153.1 / 187.4 / 34.3 | 14.2 / 156.7 / 142.5 | 0.24 |
+| date | 152.5 / 177.1 / 24.7 | 14.3 / 62.6 / 48.3 | 0.51 |
+| timestamp | 153.2 / 180.5 / 27.3 | 14.3 / 71.0 / 56.7 | 0.48 |
+| timestamptz | 153.0 / 180.6 / 27.5 | 14.3 / 71.0 / 56.8 | 0.49 |
+| GIN 1M | 153.0 / 447.5 / 294.5 | 14.3 / 214.0 / 199.6 | 1.47 |
+| GIN varied | 153.1 / 229.4 / 76.3 | 14.3 / 63.2 / 48.9 | 1.56 |
+
 ## GIN and BRIN verification time
 
 On `0f1a88ede87` with unit phase reporting, the same GIN and BRIN

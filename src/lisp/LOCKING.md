@@ -655,6 +655,26 @@ also lets woken callers retry. It can skip an exclusive waiter and
 wake shared waiters farther back. The tree queue stops at the first
 writer to bound overtaking in both directions.
 
+## GIN and BRIN leases
+
+GIN and BRIN use the same relation-scoped queue and lock order. The
+executor registers heap and index lifetimes separately from the short
+read leases. A parked portal can give up its leases while retaining its
+snapshot. [Refill](backend/executor/exec_index_scan.lisp) can reuse a
+cursor only under the same lease. After reacquisition GIN seeks past
+the last buffered TID, and BRIN starts at the end of the last buffered
+block interval. Neither trusts a page position from the old lease.
+
+A GIN cleanup must remove every reference to an obsolete TID before the
+heap slot can be reused. BRIN has no TIDs to remove. A summarizer holds
+maintenance admission on the heap and index across its scan. It takes
+the index writer lease to install placeholders and again to publish
+the merged bounds. Heap writers can widen a placeholder in between.
+Readers scan its full range until publication. SQL maintenance detaches
+the caller's SELECT leases before admission and rechecks both physical
+identities after waiting. An autovacuum stop withdraws a queued request
+before committing earlier edits outside the queue mutex.
+
 ## Partition reader admission
 
 A [parent scan](backend/executor/exec_partition.lisp) can have no matching
