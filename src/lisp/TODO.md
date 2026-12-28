@@ -44,6 +44,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [RANGE tables](TODO-partitioning.md#p17-range-partitioning) · [Partition maintenance](TODO-partitioning.md#p18-partition-maintenance)
 
+## P19 and P24 — Native candidate indexes
+
+[JSONB GIN](TODO-indexes.md#p19-jsonb-gin) · [Measurements](BENCHMARKING.md#native-jsonb-gin)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

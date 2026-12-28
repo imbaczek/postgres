@@ -214,7 +214,7 @@ An explicit libpq `application_name` takes precedence over the fallback.
 
 The server keeps append-only WAL segments under `PGDATA/pg_wal`. Each transaction
 flushes full-page after-images and a commit record before applying modified heap
-and B-tree pages. Recovery replays only complete batches after the saved
+and index pages. Recovery replays only complete batches after the saved
 checkpoint. Page checksums include the relation and block number. A short final
 header, invalid-length record, or incomplete record can be truncated only when
 it starts beyond the durable LSN in the control file. Damage at or before that
@@ -880,6 +880,13 @@ ALTER TABLE t DROP CONSTRAINT name;     -- CHECK, UNIQUE and PRIMARY KEY constra
 ALTER TABLE t DROP CONSTRAINT old_name,
   ADD CONSTRAINT new_name PRIMARY KEY USING INDEX index_name;
 ```
+
+An ordinary `CREATE INDEX name ON table_name USING gin (column_name jsonb_ops)`
+indexes one plain JSONB column. The class defaults to `jsonb_ops`. The
+planner can use containment (`@>`) and key existence (`?`, `?|`, `?&`) with
+constant probes. Every candidate passes through the visible heap and full
+predicate checks. Empty probes and common keys can use a sequential scan.
+See [native index methods](TODO-indexes.md) for examples and restrictions.
 
 Ordinary and concurrent B-tree builds accept plain keys, supported immutable
 scalar expressions and partial predicates. A partial index contains rows whose

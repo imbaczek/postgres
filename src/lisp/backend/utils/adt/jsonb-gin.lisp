@@ -71,6 +71,8 @@ duplicates, either by sorting or during accumulation."
         (visit (sql-jsonb-value jsonb) t)))))
 
 (defun jsonb-gin-tokens (jsonb)
+  "Return sorted distinct tokens for one document. Container structure is
+absent from these keys, so candidates require the original predicate recheck."
   (let ((tokens nil))
     (map-jsonb-gin-tokens jsonb (lambda (token) (push token tokens)))
     (gin-sort-unique-tokens tokens)))

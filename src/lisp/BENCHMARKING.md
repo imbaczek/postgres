@@ -2,6 +2,90 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## Native JSONB GIN
+
+Run inside a leased RAM test workspace with the pinned C installation
+and matching SBCL. The optional case names on the recovery test select
+individual crash, physical replay and logical replication runs.
+
+```sh
+cd src/lisp
+python3 -u t/lossy_indexes.py --postgres-bin "$PG_C_BINDIR"
+python3 -u t/lossy-index-recovery.py gin-crashes gin-physical gin-logical
+taskset -c 6 python3 -u t/lossy-index-performance.py \
+  --postgres-bin "$PG_C_BINDIR" --samples 3 --queries 25
+taskset -c 6 python3 -u t/lossy-index-performance.py \
+  --postgres-bin "$PG_C_BINDIR" --workload varied --rows 100000 --samples 3 --queries 25
+```
+
+[Method and test coverage](TODO-indexes.md#p19-jsonb-gin). The P19
+tree at `5ed8204c0b9` ran against C `0e073152f5f` with C parallelism
+disabled and `fastupdate=off`. Each sample starts fresh servers.
+The main case loads a million JSONB documents with repeating keys,
+deep objects, 128-element arrays and structural near misses. The
+100,000-row holdout adds a bigint ID, a varchar prefix, non-ASCII keys,
+distinct numbers and a partial target list. Each selective phase runs
+25 count queries. Sequential controls, common and empty predicates run
+once. An untimed EXPLAIN ANALYZE observes the candidate stream and pages.
+
+Medians of three paired CPU ratios follow. CPU and allocated MiB refer
+to the whole phase on the million-document data. A page count is the
+number of distinct candidate heap pages per query, independent of cache hits.
+
+| Phase | Lisp/C CPU ms | CPU ratio | Holdout ratio | Lisp MiB allocated | Candidates / hits | Pages of 20,977 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Load | 1,570 / 593 | 2.66 | 1.72 | 357.2 | | |
+| Heap rare | 242 / 77 | 3.16 | 2.59 | 0.3 | 1,000,000 / 100 | 20,977 |
+| Heap deep | 218 / 106 | 2.06 | 1.87 | 0.3 | 1,000,000 / 100 | 20,977 |
+| Heap array | 242 / 124 | 1.94 | 1.50 | 0.3 | 1,000,000 / 100 | 20,977 |
+| Build | 3,115 / 1,743 | 1.79 | 1.31 | 2,515.0 | | |
+| Rare key | 6.61 / 3.59 | 1.84 | 1.70 | 0.8 | 300 / 100 | 123 |
+| Deep | 8.65 / 5.48 | 1.61 | 1.68 | 1.8 | 200 / 100 | 141 |
+| Array | 10.50 / 5.01 | 2.04 | 1.01 | 1.0 | 200 / 100 | 124 |
+| Union | 8.51 / 4.91 | 1.73 | 1.59 | 1.1 | 500 / 200 | 146 |
+| Intersection | 11.63 / 26.58 | 0.44 | 1.00 | 1.0 | 100 / 100 | 100 |
+| Common, heap | 233 / 91 | 2.56 | 2.20 | 0.3 | 1,000,000 / 1,000,000 | 20,977 |
+| Empty, heap | 204 / 110 | 1.84 | 1.55 | 0.3 | 1,000,000 / 1,000,000 | 20,977 |
+| Insert | 28 / 85 | 0.33 | 1.02 | 28.3 | | |
+| Update | 390 / 138 | 2.95 | 2.65 | 215.9 | | |
+| Delete | 285 / 58 | 4.96 | 4.45 | 84.1 | | |
+| Vacuum | 457 / 146 | 3.13 | 4.58 | 253.0 | | |
+
+Million-row write rates use elapsed time. Each churn statement affects
+10,000 rows. The update and delete select different scattered IDs.
+
+| Phase | Rows/s Lisp / C | WAL MiB Lisp / C |
+| --- | ---: | ---: |
+| Load | 635,051 / 1,678,295 | 165.1 / 190.1 |
+| Build | 320,749 / 567,914 | 85.3 / 12.6 |
+| Insert | 351,502 / 115,413 | 1.7 / 8.4 |
+| Update | 25,531 / 62,419 | 80.1 / 8.6 |
+| Delete | 34,870 / 129,714 | 78.7 / 1.1 |
+| Vacuum | 2,183,121 / 5,823,938 | 231.4 / 11.2 |
+
+The main native index occupies 69,607,424 bytes including 67,317,600
+posting bytes, versus 15,056,896 bytes for the C index. The holdout
+occupies 8,896,512 bytes including 5,390,988 posting bytes, versus
+6,602,752 bytes for C. Native postings store uncompressed TIDs.
+
+| Data set | Engine | Ready MiB | Peak MiB | Growth MiB |
+| --- | --- | ---: | ---: | ---: |
+| Million | Lisp | 153.3 | 431.6 | 278.2 |
+| Million | C | 14.3 | 214.0 | 199.6 |
+| Varied | Lisp | 153.3 | 240.6 | 87.4 |
+| Varied | C | 14.4 | 63.0 | 48.6 |
+
+Growth ratios were 1.39× and 1.80×. Every selective pair was within
+3× CPU. The main sequential rare control, sparse DELETE and VACUUM
+exceeded 3× on median. UPDATE reached 3.08× in one pair. Reusing the
+posting page across seeks cut intersection allocation from 60 to 1 MiB,
+and streaming unsorted tokens reduced build CPU from 4.30 s to 3.04 s
+in the isolated trial. Skipping posting lists outside the dead block
+span helped VACUUM on the larger heap. The remaining sparse-write cost
+includes full-page WAL and scanning the heap for IDs. DELETE leaves
+index cleanup to VACUUM. Compare any smaller log representation against
+the existing replay, torn-write and heap slot reuse guarantees.
+
 ## Fixed P01–P11 qualification
 
 Run from the checkout root with a warm compilation cache, an installed C

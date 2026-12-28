@@ -15,6 +15,9 @@ TID decoded and POSITION points to the following packed TID."
   cursor)
 
 (defun gin-open-posting (node token target)
+  "Open a cursor for TOKEN, using TARGET to choose a posting tree leaf.
+Return NIL when the token is absent or its inline list is empty. The
+cursor owns its page copy."
   (let ((page (gin-descend node +gin-entry-root+ token)))
     (multiple-value-bind (slot found) (gin-search-page page token)
       (when found
@@ -102,4 +105,5 @@ next call. AND keeps raising the lower bound until every input agrees."
         (when next (setf (gin-scan-after scan) next))))))
 
 (defun gin-close-scan (scan)
+  "Release the scan's references to its owned posting pages."
   (setf (gin-scan-cursors scan) nil))

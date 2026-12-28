@@ -70,6 +70,8 @@ page after its last use. A writer instead retains every changed block."
                        (cons nil (buf-read (gin-writer-node source) block))))))))
 
 (defun gin-stage-page (writer block page)
+  "Keep PAGE in the writer until publication. Mark each block dirty once,
+even when subsequent changes replace its staged page."
   (let* ((pages (gin-writer-pages writer))
          (entry (or (gethash block pages) (setf (gethash block pages) (cons nil nil)))))
     (unless (car entry)
