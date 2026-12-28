@@ -446,14 +446,48 @@ arithmetic. Share the interpreter's operator checks for these projections."
                       (arithmetic-projection-expression-p (third expression))
                       (arithmetic-projection-expression-p (fourth expression)))))))
 
-(defun bind-arithmetic-projection (targets)
-  "Bind operators and typed casts once for a scalar arithmetic target list.
+(defun bind-scalar-target (expr)
+  "Prebind simple projections without evaluating unused CASE arms.
+A general expression anywhere in the target list keeps normal evaluation."
+  (case (first expr)
+    ((:const :col :parameter) (make-simple-routine-expression-evaluator expr :row))
+    (:func (bind-jsonb-constructor expr))
+    (:concat
+     (when (and (eq (expr-type expr) :text)
+                (every (lambda (item)
+                         (and (eq :text (expr-type item))
+                              (or (member (first item) '(:col :const :parameter))
+                                  (and (eq (first item) :cast)
+                                       (member (expr-type (second item)) '(:int2 :int4 :int8))
+                                       (arithmetic-projection-expression-p (second item))))))
+                       (list (second expr) (third expr))))
+       (make-simple-routine-expression-evaluator expr :row)))
+    (:case
+        (let ((otherwise (and (third expr) (bind-scalar-target (third expr))))
+              (clauses nil))
+          (when otherwise
+            (loop for (test value) in (second expr)
+                  for evaluate = (and (simple-routine-expression-p test t :row) (bind-scalar-target value))
+                  unless evaluate do (return-from bind-scalar-target nil)
+                    do (push (cons (make-simple-routine-expression-evaluator test :row) evaluate) clauses))
+            (setf clauses (nreverse clauses))
+            (lambda (row)
+              (loop for (test . evaluate) in clauses
+                    when (eq t (funcall test row)) return (funcall evaluate row)
+                      finally (return (funcall otherwise row)))))))
+    (t
+     (when (arithmetic-projection-expression-p expr)
+       (make-simple-routine-expression-evaluator expr :row)))))
+
+(defun bind-scalar-projection (targets)
+  "Bind operators and typed casts once for a scalar target list.
 Keep the source row for ORDER BY and allocate a fresh projection per pull."
-  (when (and (some (lambda (target) (eq (first (getf target :expr)) :binop)) targets)
-             (every (lambda (target) (arithmetic-projection-expression-p (getf target :expr))) targets))
-    (let ((readers (mapcar (lambda (target)
-                             (make-simple-routine-expression-evaluator (getf target :expr) :row))
-                           targets))
+  (when (some (lambda (target) (member (first (getf target :expr)) '(:binop :case :func))) targets)
+    (let ((readers (loop for target in targets
+                         for expr = (getf target :expr)
+                         for reader = (bind-scalar-target expr)
+                         unless reader do (return-from bind-scalar-projection nil)
+                           collect reader))
           (width (length targets)))
       (lambda (row)
         (let ((result (make-array width)))

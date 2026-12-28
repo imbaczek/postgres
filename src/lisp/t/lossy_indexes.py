@@ -148,7 +148,32 @@ def gin_partitions(db):
     db("DROP TABLE timeline")
 
 
+def gin_generated_rows(db):
+    """Check batched projections and scalar defaults on the same indexed table."""
+    db("CREATE TABLE computed(id bigint, tag varchar(127), body jsonb)")
+    db("CREATE INDEX computed_idx ON computed USING gin(body)")
+    db("""INSERT INTO computed(body,id)
+          SELECT CASE WHEN i%2=0 THEN jsonb_build_object('z',i,'é',null,'ok',false,'b','[2,3]'::jsonb)
+                      ELSE jsonb_build_array(i,'é',null,true) END, i
+          FROM generate_series(1,270) s(i)""")
+    assert db("SELECT count(*) FROM computed WHERE tag IS NULL AND body ? 'é'") == [["270"]]
+    db("""INSERT INTO computed SELECT i, 'v'||i::text, jsonb_build_object('v', i, 'v', 11)
+          FROM generate_series(271,280) s(i)""")
+    db("""INSERT INTO computed SELECT i, 'v'||i::text, jsonb_build_object('a', i, 'b', true)
+          FROM generate_series(281,300) s(i)""")
+    rows = db("SELECT id,tag,body::text FROM computed ORDER BY id")
+    assert len(rows) == 300 and rows[270][-1] == '{"v": 11}', rows[269:272]
+    db("DROP TABLE computed")
+    db("CREATE TABLE computed(id bigint, tag integer DEFAULT 17, body jsonb)")
+    db("CREATE INDEX computed_idx ON computed USING gin(body)")
+    db("""INSERT INTO computed(id,body) SELECT i,jsonb_build_object('n',i)
+          FROM generate_series(1,129) s(i)""")
+    assert db("SELECT count(*) FROM computed WHERE tag=17 AND body ? 'n'") == [["129"]]
+    db("DROP TABLE computed")
+
+
 def gin_checks(db):
+    gin_generated_rows(db)
     values, first, second = corpus()
     data = "".join(f"{i}\t" + ("\\N" if value is None else value.replace("\\", "\\\\")) + "\n"
                    for i, value in enumerate(values)).encode()

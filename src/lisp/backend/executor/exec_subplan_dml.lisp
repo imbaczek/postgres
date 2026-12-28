@@ -1293,6 +1293,22 @@ INLINE-DESTINATION is a private row for origin-free integer batch assignments."
                     (and compatible origin)))))
       (values (eval-expr expression environment) nil nil)))
 
+(defun complete-insert-target-p (attnums columns)
+  (and (= (length attnums) (length columns))
+       (loop for attnum in attnums for expected from 1 always (= attnum expected))))
+
+(defun inline-source-target-p (prepared attnums columns)
+  "INSERT SELECT may omit plain columns which become SQL NULL. Leave
+defaults, including sequence calls, on the ordinary row path. Explicitly
+reordered targets also need PROJECT-INSERT-ROW's attribute mapping."
+  (and (getf prepared :insert-source-plan)
+       (= (length (getf prepared :source-assignments)) (length attnums))
+       (loop for column across columns
+             always (and (not (pg-column-dropped-p column))
+                         (or (member (pg-column-attnum column) attnums)
+                             (not (or (pg-column-default-expression column)
+                                      (pg-column-default-sequence-name column))))))))
+
 (defun inline-heap-insert-target-p (prepared table xid &optional allow-indexes-p)
   "Check batch eligibility before evaluating any inputs. The second value
 is a heap's index set. For a parent, the third value maps each admitted
@@ -1302,8 +1318,8 @@ destination to its own ready indexes. Publication checks readiness again."
                         (getf prepared :ctes) (pg-class-checks table)
                         (pg-class-partition-bound table)
                         (logical-capture-xid-needed-p xid)))
-               (= (length attnums) (length (pg-class-columns table)))
-               (loop for attnum in attnums for expected from 1 always (= attnum expected)))
+               (or (complete-insert-target-p attnums (pg-class-columns table))
+                   (inline-source-target-p prepared attnums (pg-class-columns table))))
       (flet ((ready (heap)
                (ensure-current-table heap)
                (let ((indexes (table-indexes heap nil #'pg-index-ready-p)))
@@ -1527,6 +1543,7 @@ can batch with generated rows without invoking a routine or reading a table."
   (labels ((value-p (expression)
              (case (first expression)
                ((:col :const :parameter) t)
+               (:func (bind-jsonb-constructor expression))
                (:case
                    (and (every (lambda (clause)
                                  (and (batch-integer-qualification-p (first clause))
@@ -1598,10 +1615,10 @@ can run between writes. Capture varlena origins for scalar fallback."
                          (not (and bound (eql (partition-bound-parent-oid bound) (pg-class-oid table))))))))))))
 
 (defun inline-insert-select-p (source prepared table xid)
-  "Check that every target value is supplied by a generated source or an independent heap scan."
+  "Batch independent sources with a known assignment for each supplied column."
   (let ((columns (pg-class-columns table))
         (assignments (getf prepared :source-assignments)))
-    (and (= (length columns) (length assignments))
+    (and (= (length (getf prepared :attnums)) (length assignments))
          (every #'inline-batch-column-p columns)
          (every (lambda (target)
                   (let ((assignment (getf target :expr)))
@@ -1632,6 +1649,7 @@ bytes before releasing the batch, so tuple buffers can be reused. Pending
 indexed rows are (values tuple) publisher entries. Unindexed batches retain
 value vectors for replay and tuples in a separate list."
   (let* ((columns (pg-class-columns table))
+         (direct (and source (complete-insert-target-p (getf prepared :attnums) columns)))
          (readers nil)
          (target nil)
          (capture (and source (some (lambda (c) (heap-varlena-type-p (pg-column-type c))) columns)
@@ -1682,7 +1700,7 @@ value vectors for replay and tuples in a separate list."
              (append-row (expressions environment)
                (check-for-interrupts)
                (multiple-value-bind (values compressed)
-                   (if (or (null source) (and capture (some #'identity *query-row-origins*)))
+                   (if (or (not direct) (and capture (some #'identity *query-row-origins*)))
                        (project-insert-row prepared columns expressions environment nil)
                        (progn
                          (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))

@@ -6336,7 +6336,7 @@ to plain columns so no expression can retain the scan environment."
                            (cdr *query-sort-project*)))
             (set-node (and (null deferred) (project-set-projection-node node)))
             (project (unless (or deferred set-node *datum-origin-capture*)
-                       (bind-arithmetic-projection targets)))
+                       (bind-scalar-projection targets)))
             (*query-project-set* (and set-node (cons set-node targets))))
        (make-mapping-sql-iterator
         (make-physical-plan-iterator (third node) relations)

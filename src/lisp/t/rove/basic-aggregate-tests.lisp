@@ -3474,7 +3474,7 @@
 
 (cl-spec:defproperty bound-projection-matches-interpreter
     ((left (range integer -100 100)) (right (range integer 1 101)))
-  (:about bind-arithmetic-projection)
+  (:about bind-scalar-projection)
   (:trials (:normal 32))
   (let* ((expressions
            (loop for type in '(:int2 :int4 :int8 :numeric :float4 :float8)
@@ -3483,7 +3483,7 @@
                                   (:cast (:parameter 1 :type :int4) :type ,type :typmod -1)
                                   :type ,type :typmod -1)))
          (targets (mapcar (lambda (expr) (list :expr expr)) expressions))
-         (project (bind-arithmetic-projection targets))
+         (project (bind-scalar-projection targets))
          (row (vector left)))
     (and project
          (loop for divisor in (list right (- right) +null+)
@@ -3506,13 +3506,13 @@
   (let* ((targets '((:expr (:binop "+" (:col 1 :type :int4)
                             (:binop "/" (:col 2 :type :int4) (:col 3 :type :int4) :type :int4)
                             :type :int4))))
-         (project (bind-arithmetic-projection targets)))
+         (project (bind-scalar-projection targets)))
     (rove:ok (eq +null+ (svref (car (funcall project (vector +null+ 1 1))) 0)))
     (dolist (case '(("22012" 1 0) ("22003" -2147483648 -1)))
       (rove:ok (equal (first case)
                       (handler-case (funcall project (vector +null+ (second case) (third case)))
                         (pg-error (e) (pg-error-sqlstate e)))))))
-  (rove:ok (null (bind-arithmetic-projection
+  (rove:ok (null (bind-scalar-projection
                   '((:expr (:binop "-" (:col 1 :type :date) (:col 2 :type :date) :type :int4)))))))
 
 (cl-spec:defproperty bounded-float-arithmetic-preserves-modes
