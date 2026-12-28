@@ -141,6 +141,8 @@ is relative to the container, even inside a short unaligned varlena."
            (setf ,cursor ,end)))
        (unless (= ,cursor ,limit) (invalid-jsonb-container)))))
 
+(declaim (sb-ext:maybe-inline jsonb-check-packed-string jsonb-packed-number))
+
 (defun jsonb-packed-number (bytes first end)
   "Read short, unscaled integers directly for JSONB comparisons and
 extraction. The JEntry already bounds the datum. Four base-10000 digits
@@ -272,6 +274,7 @@ until its value arrives. Continue validating after a match or a rejection.
 A NIL probe means that the entire subtree is validation-only."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start limit depth)
+           (inline jsonb-check-packed-string jsonb-packed-number)
            (optimize (speed 3)))
   (multiple-value-bind (flags count entries data)
       (jsonb-container-layout bytes start limit depth)
