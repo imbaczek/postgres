@@ -613,6 +613,45 @@ def gin_sparse_delete(db):
     print("PASS GIN sparse DELETE across spill, savepoint rollback, restart and VACUUM", flush=True)
 
 
+def mixed_indexes(db):
+    """Cover both kinds of index cleanup in a single VACUUM and rewrite."""
+    tables = ("mixed", "plain_mixed")
+
+    def both(sql):
+        for table in tables:
+            db(sql.replace("TABLE_NAME", table))
+
+    both("CREATE TABLE TABLE_NAME(id int, v bigint, body jsonb) WITH (autovacuum_enabled=false)")
+    both("""INSERT INTO TABLE_NAME SELECT i,i*10,
+            CASE WHEN i%100=0 THEN '{"old":true}'::jsonb ELSE '{"plain":true}'::jsonb END
+            FROM generate_series(1,15000) s(i)""")
+    db("CREATE UNIQUE INDEX mixed_key ON mixed(id)")
+    db("CREATE INDEX mixed_rng ON mixed USING brin(v) WITH (pages_per_range=2)")
+    db("CREATE INDEX mixed_docs ON mixed USING gin(body)")
+    db("ANALYZE mixed")
+    # Leave an interior hole in the map. A TID cleanup must still remove
+    # every obsolete posting before VACUUM allows the heap slots to be reused.
+    db("SELECT brin_desummarize_range('mixed_rng', 6)")
+    both("""UPDATE TABLE_NAME SET v=-1,body='{"moved":true}' WHERE id=400""")
+    both("DELETE FROM TABLE_NAME WHERE id%200=0 AND id<>400")
+    both("VACUUM TABLE_NAME")
+    assert db("SELECT brin_summarize_range('mixed_rng', 6)") == [["0"]]
+    both("""INSERT INTO TABLE_NAME SELECT i,i*10,'{"new":true}'::jsonb
+            FROM generate_series(200,15000,200) s(i) WHERE i<>400""")
+    for rewrite in (False, True):
+        if rewrite:
+            db("VACUUM FULL mixed")
+            db("ANALYZE mixed")
+            db.restart()
+        for term, index, count in (("id=600", "mixed_key", 1), ("v=-1", "mixed_rng", 1),
+                                   ("body ? 'old'", "mixed_docs", 75),
+                                   ("body ? 'moved'", "mixed_docs", 1),
+                                   ("body ? 'new'", "mixed_docs", 74)):
+            assert len(compare_scan(db, "mixed", term, index)) == count
+    db("DROP TABLE mixed,plain_mixed")
+    print("PASS mixed B-tree, GIN and BRIN cleanup, key reuse, rewrite and restart", flush=True)
+
+
 def gin_race(db, port):
     db("CREATE TABLE active_docs(id int, body jsonb) WITH (autovacuum_enabled=false)")
     db("""INSERT INTO active_docs SELECT i, CASE WHEN i<=600 THEN '{"held":1}'::jsonb
@@ -649,6 +688,7 @@ def main():
             brin_partitions(db)
             gin_checks(db)
             gin_sparse_delete(db)
+            mixed_indexes(db)
             gin_partitions(db)
             gin_race(db, port)
             print(f"PASS {db.count} paired SQL statements", flush=True)

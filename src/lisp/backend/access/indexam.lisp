@@ -9,18 +9,20 @@
 (defstruct index-am
   "The catalog names the method. Only the access method knows what its
 cursor returns. A lossy candidate never supplies order or proves a qual."
-  oid name candidates init build insert insert-batch open next close vacuum)
+  oid name candidates init build insert insert-batch open next close bulk-delete vacuum-cleanup)
 
 (defparameter +index-access-methods+
-  (list (make-index-am :oid +sql-btree-access-method-oid+ :name :btree :candidates :ordered-tid)
+  (list (make-index-am :oid +sql-btree-access-method-oid+ :name :btree :candidates :ordered-tid
+                       :bulk-delete 'btree-index-bulk-delete)
         (make-index-am :oid +sql-gin-access-method-oid+ :name :gin :candidates :tid
                        :init 'gin-init :build 'build-gin-index
                        :insert 'gin-insert-unlocked :insert-batch 'gin-insert-batch-unlocked
-                       :vacuum 'gin-vacuum-delete-from-store
+                       :bulk-delete 'gin-vacuum-delete-from-store
                        :open 'gin-open-scan :next 'gin-next-tid :close 'gin-close-scan)
         (make-index-am :oid +sql-brin-access-method-oid+ :name :brin :candidates :block-range
                        :init 'brin-init :build 'build-brin-index
                        :insert 'brin-insert-unlocked :insert-batch 'brin-insert-batch-unlocked
+                       :vacuum-cleanup 'brin-vacuum-cleanup
                        :open 'brin-open-scan :next 'brin-next-range :close 'brin-close-scan)))
 
 (defun index-access-method (method)
@@ -193,13 +195,19 @@ item. BUF-READ alone cannot reuse that storage on a cache miss."
       (btree-init (pg-index-relfilenode index))
       (funcall (index-am-init (index-access-method (pg-index-method index))) index)))
 
-(defun index-vacuum-delete-from-store (index dead stop-requested-p write-interval)
+(defun btree-index-bulk-delete (index dead stop-requested-p write-interval)
   "TOAST and standalone heap vacuum callers supply a B-tree node.
 Catalog callers pass the descriptor protected by the maintenance grant."
-  (if (or (integerp index) (btree-index-p index))
-      (btree-vacuum-delete-from-store (if (integerp index) index (pg-index-relfilenode index))
-                                      dead :stop-requested-p stop-requested-p
-                                           :maintenance-write-interval write-interval)
-      (let ((method (index-access-method (pg-index-method index))))
-        (unless (eq (index-am-candidates method) :block-range)
-          (funcall (index-am-vacuum method) index dead stop-requested-p write-interval)))))
+  (btree-vacuum-delete-from-store (if (integerp index) index (pg-index-relfilenode index))
+                                  dead :stop-requested-p stop-requested-p
+                                  :maintenance-write-interval write-interval))
+
+(defun index-bulk-delete-function (index)
+  (if (integerp index)
+      'btree-index-bulk-delete
+      (index-am-bulk-delete (index-access-method (pg-index-method index)))))
+
+(defun index-vacuum-delete-from-store (index dead stop-requested-p write-interval)
+  (let ((delete (index-bulk-delete-function index)))
+    (when delete
+      (funcall delete index dead stop-requested-p write-interval))))

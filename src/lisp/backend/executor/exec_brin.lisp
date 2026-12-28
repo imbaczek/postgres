@@ -20,7 +20,7 @@ Skip spans covered by completed summaries on the same map page."
               :first-block (* width (+ start first))
               :past-block (min blocks (* width (+ start past)))))))
 
-(defun brin-summarize-range (index table block horizon &key complete-only)
+(defun brin-summarize-ranges (index table block horizon &key complete-only)
   "Summarize the range containing heap BLOCK, or every missing range
 when BLOCK is NIL. As in brinsummarize, VACUUM skips the partial tail.
 The caller excludes other maintainers and DDL but admits writers."
@@ -43,6 +43,11 @@ The caller excludes other maintainers and DDL but admits writers."
                  (incf count (brin-finish-summaries index start pending))
                  (wal-test-pause :brin-after-publication))))
     count))
+
+(defun brin-vacuum-cleanup (index table horizon)
+  "As in brinvacuumcleanup, only complete missing ranges. Explicit
+summarization also covers a partial append tail."
+  (brin-summarize-ranges index table nil horizon :complete-only t))
 
 (defun brin-maintenance-target (oid)
   "Resolve the current generation under catalog exclusion. As in
@@ -98,8 +103,8 @@ waiting, including when a projection calls us on its own index."
     (ereport "22003" "block number out of range: ~d" block))
   (call-with-brin-maintenance
    oid (lambda (index table)
-         (brin-summarize-range index table (unless (= block #xffffffff) block)
-                               (vacuum-data-oldest-xmin)))))
+         (brin-summarize-ranges index table (unless (= block #xffffffff) block)
+                                (vacuum-data-oldest-xmin)))))
 
 (defun sql-brin-summarize-new-values (oid)
   (sql-brin-summarize-range oid #xffffffff))
