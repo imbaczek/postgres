@@ -140,6 +140,9 @@ restore proof before promotion; observed next XID must stay within that bound."
       (error "observed XID exceeds the source's durable allocation reservation"))
     (list :version 1 :through (wal-record-end record) :bound bound :complete complete)))
 
+;;; Historical note on the WAL8 algorithm below. WAL9 introduces an
+;;; ordered abort record, so both outcomes now retire their identity.
+
 ;;; Compute prospective membership for each record in WAL order.  A complete
 ;;; reanchor preserves prior exclusions; reset or missing state leaves coverage
 ;;; unknown until a later anchor.
@@ -170,7 +173,7 @@ Do not consult replay CLOG: it may be ahead of this record's applied position."
       (t
        (running-xacts-advance
         prior observed-next end
-        :committed-xid (when (wal-transaction-terminal-type-p type) (wal-record-xid record)))))))
+        :finished-xid (nth-value 1 (wal-record-outcome record)))))))
 
 (defun physical-recovery-scan-seeds (state start checkpoint checkpoint-p next next-p)
   "Select checkpoint and observed XID seeds for exactly START.

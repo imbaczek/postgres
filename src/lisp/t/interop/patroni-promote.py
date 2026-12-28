@@ -10,7 +10,8 @@ before = node.controldata()
 assert before["Database cluster state"] == "in archive recovery", before
 system_id = node.sysid
 assert int(system_id) >= 0
-assert node.promote(30, CriticalTask()) is True
+timeout = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+assert node.promote(timeout, CriticalTask()) is True
 assert node.role == PostgresqlRole.PRIMARY
 after = node.controldata()
 assert after["Database cluster state"] == "in production", after

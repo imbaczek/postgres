@@ -28,6 +28,7 @@
     (physical-restartpoint-check-wal-prefix metadata prefix)
     (setf (getf state :wal-prefix-lsn) (getf metadata :lsn)
           (getf state :wal-prefix-bytes) prefix
+          (getf state :outcome-max-time) (getf metadata :outcome-max-time)
           (getf state :source-checkpoint) (copy-tree (getf metadata :source-checkpoint))
           (getf state :source-reservation) (copy-list (getf metadata :source-reservation))
           (getf state :source-xids) (copy-tree (getf metadata :source-xids)))

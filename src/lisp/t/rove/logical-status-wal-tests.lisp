@@ -1,6 +1,6 @@
 (in-package #:pg)
 
-(defun unit-logical-status-record (enabled &key (start 216) (version 8) (xid 0) (type 18))
+(defun unit-logical-status-record (enabled &key (start 216) (version +wal-version+) (xid 0) (type 18))
   (make-wal-record :version version :type type :xid xid :start start :end (+ start 33)
                    :payload (wal-encode-logical-decoding-status-change enabled)))
 
@@ -99,7 +99,7 @@
                      (setf snapshot (append snapshot
                                             (list :logical-on-start-lsn interval
                                                   :logical-on-start-timeline 3))))
-                   (make-wal-record :version 8 :type +wal-record-checkpoint+ :xid 0
+                   (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+ :xid 0
                                     :start 512 :end (getf snapshot :end)
                                     :payload (wal-encode-checkpoint-snapshot snapshot)))))
         (rove:ok (equal '(161 3)
@@ -241,7 +241,7 @@
                  (let ((snapshot (append later
                                          (list :logical-on-start-lsn interval
                                                :logical-on-start-timeline 1))))
-                   (make-wal-record :version 8 :type +wal-record-checkpoint+ :xid 0
+                   (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+ :xid 0
                                     :start 1024 :end 1160
                                     :payload (wal-encode-checkpoint-snapshot snapshot)))))
         (let* ((source (physical-logical-fact-next minimum (record 65) 1 history))
@@ -443,7 +443,7 @@
       (dolist (s (list snapshot unknown))
         (setf (getf s :start) 512 (getf s :redo) 512 (getf s :end) 632))
       (labels ((record (s)
-                 (make-wal-record :version 8 :type +wal-record-checkpoint+ :xid 0
+                 (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+ :xid 0
                                   :start 512 :end 632 :payload (wal-encode-checkpoint-snapshot s))))
         (let ((after (wal-logical-status-next on (record snapshot) 3)))
           (rove:ok (= 249 (wal-logical-status-last-enable-lsn after)))
@@ -543,11 +543,11 @@
 (rove:deftest logical-status-change-shares-complete-batch-consumer-validation
     (dolist (enabled '(nil t))
       (let* ((batch (make-wal-record
-                     :version 8 :type +wal-record-batch-start+ :xid 0 :start 0 :end 32
+                     :version +wal-version+ :type +wal-record-batch-start+ :xid 0 :start 0 :end 32
                      :payload (make-array 0 :element-type '(unsigned-byte 8))))
              (terminal (unit-logical-status-record enabled :start 32))
              (pages (make-wal-record
-                     :version 8 :type +wal-record-pages+ :xid 0 :start 32 :end 68
+                     :version +wal-version+ :type +wal-record-pages+ :xid 0 :start 32 :end 68
                      :payload (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0))))
         (dolist (consumer (list #'wal-replay-record
                                 (lambda (record) (physical-history-accept-record record "source" nil))))
@@ -580,7 +580,7 @@
            (originals (mapcar #'symbol-function names)))
       (setf (getf bad :start) 512 (getf bad :redo) 512 (getf bad :end) 632)
       (let ((record (make-wal-record
-                     :version 8 :type +wal-record-checkpoint+ :xid 0 :start 512 :end 632
+                     :version +wal-version+ :type +wal-record-checkpoint+ :xid 0 :start 512 :end 632
                      :payload (wal-encode-checkpoint-snapshot bad))))
         (unwind-protect
              (progn
@@ -623,7 +623,7 @@
                (unless owner (remf snapshot :logical-decoding-enabled)
                        (setf (getf snapshot :end) 1144))
                (let ((record (make-wal-record
-                              :version 8 :type +wal-record-checkpoint+ :xid 0
+                              :version +wal-version+ :type +wal-record-checkpoint+ :xid 0
                               :start 1024 :end (getf snapshot :end) :payload (wal-encode-checkpoint-snapshot snapshot))))
                  (setf (symbol-function 'timeline-read-history)
                        (lambda (&rest args) (declare (ignore args)) history)

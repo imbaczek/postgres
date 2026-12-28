@@ -187,7 +187,7 @@ def capture(ipc, port):
     try:
         dsn = f'host=127.0.0.1 port={port} user=postgres sslmode=disable gssencmode=disable'
         assert helper.call(b'W', ipc.string(dsn) + ipc.string('backup-oracle'))[0] == b'O'
-        query = "BASE_BACKUP_NATIVE (native_format 'pg_lisp_wal_8')"
+        query = "BASE_BACKUP_NATIVE (native_format 'pg_lisp_wal_9')"
         assert helper.call(b'Q', struct.pack('!I', 4096) + ipc.string(query))[0] == b'U'
         while True:
             kind, body = helper.call(b'R', struct.pack('!II', 65536, 1000))

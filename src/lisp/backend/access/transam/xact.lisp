@@ -2,6 +2,12 @@
 
 (in-package #:pg)
 
+(defstruct backend-savepoint
+  name outcome-xid parent-xid
+  portal-checkpoint relation-access-checkpoint heap-checkpoint foreign-key-state conflict-row-checkpoint
+  logical-checkpoint logical-bytes binary-required-database maintenance-checkpoint session-setting-bindings
+  catalog-checkpoint role-changes)
+
 (defstruct backend
   stream
   socket

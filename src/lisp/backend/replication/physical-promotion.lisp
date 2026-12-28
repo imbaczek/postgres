@@ -334,6 +334,7 @@ observed XID and FPW facts; a later complete terminal must be replayed first."
                     (getf metadata :replay-timeline (getf metadata :timeline)))
                  (equal (getf control :history-target) (getf state :history-target))
                  (equal (getf control :history-digest) (getf state :history-digest))
+                 (eql (getf state :outcome-max-time) (getf metadata :outcome-max-time))
                  (equal (getf state :source-fpw-fact) (getf metadata :source-fpw-fact))
                  (equal (getf state :source-fpw-fact)
                         (if (= phase 3)
@@ -444,6 +445,7 @@ the saved intents rather than capturing them again."
           do (setf (getf pending key) value))
     (setf (getf pending :required-applied) fork (getf pending :observed-next-xid) next
           (getf pending :wal-prefix-lsn) fork (getf pending :wal-prefix-bytes) prefix
+          (getf pending :outcome-max-time) (getf metadata :outcome-max-time)
           (getf pending :source-checkpoint) (copy-tree (getf metadata :source-checkpoint))
           (getf pending :source-reservation) (copy-list (getf metadata :source-reservation))
           (getf pending :source-fpw-fact) (physical-fpw-copy-fact source-fpw)

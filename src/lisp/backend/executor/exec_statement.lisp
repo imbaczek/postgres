@@ -218,6 +218,7 @@ without a change; each actual publication captures its own schema precondition."
   "Restore the heap, catalog, logical stream, locks and portals to CHECKPOINT."
   (handler-case
       (progn
+        (abort-savepoint-attempts backend checkpoint)
         (when (fboundp 'restore-savepoint-portals)
           (funcall 'restore-savepoint-portals (backend-savepoint-portal-checkpoint checkpoint)))
         (undo-heap-to-savepoint (backend-savepoint-heap-checkpoint checkpoint))

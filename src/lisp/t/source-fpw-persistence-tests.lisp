@@ -3,7 +3,7 @@
 (defun source-fpw-persistence-facts ()
   (let ((history (pg::timeline-parse-history 1 "")))
     (labels ((record (enabled start)
-               (pg::make-wal-record :version 8 :type 17 :start start :end (+ start 48) :xid 0
+               (pg::make-wal-record :version pg::+wal-version+ :type 17 :start start :end (+ start 48) :xid 0
                                     :payload (pg::wal-encode-full-page-writes-change enabled))))
       (let* ((off (pg::physical-fpw-fact-next nil (record nil 32) 1 history))
              (on (pg::physical-fpw-fact-next off (record t 112) 1 history))
@@ -78,7 +78,7 @@
          (dolist (enabled '(nil t))
            (dolist (exhausted '(nil t))
              (let* ((record (pg::make-wal-record
-                             :version 8 :type 18 :xid 0 :start 32 :end 65
+                             :version pg::+wal-version+ :type 18 :xid 0 :start 32 :end 65
                              :payload (pg::wal-encode-logical-decoding-status-change enabled)))
                     (fact (pg::physical-logical-fact-next nil record 1 (pg::timeline-parse-history 1 ""))))
                (setf (getf fact :through) 80)
@@ -156,7 +156,7 @@
                 (pg::*last-replay-lsn* 80)
                 (pg::*next-xid* 3)
                 (pg::*xid-batch-end* 3)
-                (record (pg::make-wal-record :version 8 :type 17 :start 112 :end 160 :xid 0
+                (record (pg::make-wal-record :version pg::+wal-version+ :type 17 :start 112 :end 160 :xid 0
                                              :payload (pg::wal-encode-full-page-writes-change t)))
                 (before (copy-tree pg::*physical-recovery-state*))
                 (input pg::*physical-recovery-state*))
@@ -168,7 +168,7 @@
            (ok (equal on (getf (pg::physical-recovery-read-control pg::*pgdata*) :fpw-fact)))
            (let* ((published pg::*physical-recovery-state*)
                   (published-before (copy-tree published))
-                  (later-record (pg::make-wal-record :version 8 :type 17 :start 192 :end 240 :xid 0
+                  (later-record (pg::make-wal-record :version pg::+wal-version+ :type 17 :start 192 :end 240 :xid 0
                                                      :payload (pg::wal-encode-full-page-writes-change nil)))
                   (later-fact (pg::physical-fpw-fact-next on later-record 1 (pg::timeline-parse-history 1 "")))
                   (attempts 0)
@@ -541,7 +541,7 @@
       (call-with-fpw-wal-fixture
        (lambda ()
          (let* ((config (follow-binding-test-config)) (binding (fifth config))
-                                                      (record (pg::make-wal-record :version 8 :type 17 :start 48 :end 96 :xid 0
+                                                      (record (pg::make-wal-record :version pg::+wal-version+ :type 17 :start 48 :end 96 :xid 0
                                                                                    :payload (pg::wal-encode-full-page-writes-change enabled)))
                                                       (fact (pg::physical-fpw-fact-next nil record 1 (pg::timeline-parse-history 1 "")))
                                                       (base (list :system-id 42 :timeline 1 :manifest-digest 77 :checkpoint 64 :end 64

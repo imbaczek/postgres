@@ -1,6 +1,6 @@
 (in-package #:pg)
 
-(defun unit-fpw-change-record (enabled &key (start 216) (version 8) (xid 0) (type 17))
+(defun unit-fpw-change-record (enabled &key (start 216) (version +wal-version+) (xid 0) (type 17))
   (make-wal-record :version version :type type :xid xid :start start :end (+ start 48)
                    :payload (wal-encode-full-page-writes-change enabled)))
 
@@ -8,7 +8,7 @@
   (let* ((snapshot (append (unit-commit-ts-snapshot :start start)
                            (unless (eq policy :unknown) (list :full-page-writes policy))))
          (payload (wal-encode-checkpoint-snapshot snapshot)))
-    (make-wal-record :version 8 :type +wal-record-checkpoint+ :xid 0 :start start
+    (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+ :xid 0 :start start
                      :end (getf snapshot :end) :payload payload)))
 
 (cl-spec:defgenerator unit-fpw-change-arguments ()

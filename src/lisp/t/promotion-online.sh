@@ -104,11 +104,14 @@ end=$(sql "$PORT" 'SELECT pg_current_wal_flush_lsn()')
 wait_value "SELECT pg_last_wal_receive_lsn() >= '$end'::pg_lsn" t
 test "$(sql "$TARGET_PORT" 'SELECT count(*) FROM data')" = 5
 "$PATRONI_PYTHON" "$BASE/t/interop/pg-ctl-promotion-reject.py" "$TMP/copy" "$SOURCE"
+# The reader holds promotion across a forced ASDF reload. Give the
+# requesting utility the same deadline as the live reader barrier.
+reader_timeout=90
 if [ "${PROMOTION_REQUEST:-patroni}" = wait ]; then
-    "$BASE/bin/pg_ctl" promote -D "$TMP/copy" -w -t 30 >"$TMP/utility.log" 2>&1 &
+    "$BASE/bin/pg_ctl" promote -D "$TMP/copy" -w -t "$reader_timeout" >"$TMP/utility.log" 2>&1 &
     UTILITY=$!
 else
-    "$PATRONI_PYTHON" "$BASE/t/interop/patroni-promote.py" "$TMP/copy" >"$TMP/utility.log" 2>&1 &
+    "$PATRONI_PYTHON" "$BASE/t/interop/patroni-promote.py" "$TMP/copy" "$reader_timeout" >"$TMP/utility.log" 2>&1 &
     UTILITY=$!
 fi
 attempt=0

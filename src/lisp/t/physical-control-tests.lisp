@@ -364,7 +364,7 @@
 (defun physical-resource-test-record (connections start)
   (let ((payload (pg::wal-encode-resource-parameters
                   (pg::make-resource-parameters connections 8 10 0 128))))
-    (pg::make-wal-record :version 8 :type 16 :xid 0 :start start :end (+ start 64) :payload payload)))
+    (pg::make-wal-record :version pg::+wal-version+ :type 16 :xid 0 :start start :end (+ start 64) :payload payload)))
 
 (deftest resource-replay-transition-replaces-tuples-without-publishing-received-facts
     (let* ((history (pg::timeline-parse-history 1 ""))
@@ -387,7 +387,7 @@
                                :xid-reserved-through 2 :next-oid nil :time 0
                                :timeline 1 :prev-timeline 1 :oldest-active-xid 0)
                              (copy-tree fact)))
-           (record (pg::make-wal-record :version 8 :type 4 :xid 0 :start 384 :end 552
+           (record (pg::make-wal-record :version pg::+wal-version+ :type 4 :xid 0 :start 384 :end 552
                                         :payload (pg::wal-encode-checkpoint-snapshot snapshot)))
            (history (pg::timeline-parse-history 1 "")))
       (ok (equal fact (pg::physical-resource-fact-next nil record 1 history)))
@@ -401,7 +401,7 @@
 (deftest resource-replay-carries-parent-facts-across-the-selected-child
     (let* ((fact (sample-resource-fact 100 64))
            (history (pg::timeline-parse-history 2 (format nil "1~c0/00000080~cchild~%" #\Tab #\Tab)))
-           (record (pg::make-wal-record :version 8 :type 6 :xid 0 :start 184 :end 216
+           (record (pg::make-wal-record :version pg::+wal-version+ :type 6 :xid 0 :start 184 :end 216
                                         :payload (empty-octets))))
       (ok (equal fact (pg::physical-resource-fact-next fact record 2 history)))
       (ok (null (pg::physical-resource-fact-next nil record 2 history)))))

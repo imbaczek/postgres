@@ -458,6 +458,7 @@ checkpoint in the new WAL incarnation."
                            *wal-insert-timeline* insertion
                            *wal-checkpoint-timeline* checkpoint-timeline
                            *wal-prev-timeline* (getf snapshot :prev-timeline)
+                           *wal-outcome-max-time* (getf snapshot :outcome-max-time)
                            *wal-checkpoint-snapshot* (copy-list snapshot)
                            *wal-checkpoint-lsn* checkpoint *wal-durable-lsn* durable
                            *wal-end-lsn* durable *wal-xid-reserved-through* (1- next)

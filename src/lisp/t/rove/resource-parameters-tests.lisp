@@ -208,7 +208,7 @@
                  (rove:ok (= 100 (first (getf (nth-value 6 (wal-read-control-fields)) :resource-parameters))))))
           (setf (symbol-function 'wal-control-path) control-path)))))
 
-(defun resource-parameter-test-record (&key (start 32) (version 8) (xid 0)
+(defun resource-parameter-test-record (&key (start 32) (version +wal-version+) (xid 0)
                                          (type 16) (values '(100 8 10 0 128)))
   (let ((payload (wal-encode-resource-parameters (resource-parameters-from-values values))))
     (make-wal-record :version version :type type :xid xid :start start
@@ -236,7 +236,7 @@
       (with-wal-replay-staging ()
         (rove:ok (resource-parameters-test-error-p (lambda () (wal-replay-record record)))))
       (with-wal-replay-staging ()
-        (wal-replay-record (make-wal-record :version 8 :type +wal-record-batch-start+
+        (wal-replay-record (make-wal-record :version +wal-version+ :type +wal-record-batch-start+
                                             :xid 0 :start 0 :end 32
                                             :payload (make-array 0 :element-type '(unsigned-byte 8))))
         (wal-replay-record record)
@@ -251,7 +251,7 @@
           (record (resource-parameter-test-record)))
       (with-wal-replay-staging ()
         (physical-history-accept-record
-         (make-wal-record :version 8 :type +wal-record-batch-start+ :xid 0
+         (make-wal-record :version +wal-version+ :type +wal-record-batch-start+ :xid 0
                           :start 0 :end 32 :payload (make-array 0 :element-type '(unsigned-byte 8)))
          nil nil)
         (physical-history-accept-record record nil nil)
@@ -275,7 +275,7 @@
         (rove:ok (= (if known 168 120) (wal-checkpoint-record-size snapshot)))
         (rove:ok (equal snapshot (wal-decode-checkpoint-snapshot bytes)))
         (rove:ok (equal snapshot (wal-checkpoint-record-snapshot
-                                  (make-wal-record :version 8 :type 4 :xid 0 :start 64
+                                  (make-wal-record :version +wal-version+ :type 4 :xid 0 :start 64
                                                    :end (getf snapshot :end) :payload bytes))))
         (when known
           (rove:ok (resource-parameters-test-error-p

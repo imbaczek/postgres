@@ -1414,7 +1414,7 @@
       (ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
 (defun follow-test-prefix-record (start)
-  "Encode a fixed-size WAL8 terminal for raw prefix and retention proofs."
+  "Encode a fixed-size native WAL terminal for raw prefix and retention proofs."
   (pg::wal-encode-record pg::+wal-record-maintenance+ 0 start (empty-octets)))
 
 (defun call-with-follow-anchor-source (function)

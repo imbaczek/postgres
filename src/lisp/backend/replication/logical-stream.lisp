@@ -1842,11 +1842,14 @@ executor, so capture the same operation before transaction commit."
                (logical-reader-state-transactions state))
          (setf (logical-reader-state-spool state) nil)))
       (catalog-terminal-p
+       ;; Logical catalog messages retain the protocol's reserved XID zero.
+       (setf commit-timestamp (nth-value 2 (wal-record-outcome record)))
        (when (or (logical-reader-state-chunk-count state) row-change-p)
          (error "logical row changes are attached to a catalog WAL batch"))
        (when (and emit has-changes)
          (when spool (logical-spool-seal spool))
          (push (make-logical-transaction :spool spool :xid 0
+                                         :commit-timestamp commit-timestamp
                                          :commit-record-lsn (wal-record-start record)
                                          :commit-lsn (wal-record-end record)
                                          :changes changes)

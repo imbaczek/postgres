@@ -1221,8 +1221,13 @@
     (abort-transaction)
     (check (null (backend-logical-spool *backend*))
            "rollback discards its transaction-local logical queue")
-    (check (= *wal-end-lsn* wal-end-before)
-           "rollback emits no logical WAL records")))
+    (let ((records nil))
+      (wal-scan (lambda (record)
+                  (push (list (wal-record-type record) (wal-record-xid record)) records))
+                wal-end-before)
+      (check (equal (nreverse records)
+                    (list (list +wal-record-batch-start+ 0) (list +wal-record-abort+ xid)))
+             "rollback emits a standalone abort with no logical row changes"))))
 
 (defun test-logical-snapshot-handoff-active-xid ()
   ;; SnapBuildProcessRunningXacts and CreateInitDecodingContext establish a

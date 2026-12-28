@@ -5,7 +5,7 @@
 
 (defconstant +logical-slot-copy-evidence-record-maximum+
   (+ +wal-header-size+ +wal-checkpoint-resource-snapshot-size+
-     +wal-checkpoint-commit-ts-size+ +wal-checkpoint-logical-interval-size+))
+     +wal-checkpoint-commit-ts-size+ +wal-checkpoint-outcome-size+ +wal-checkpoint-logical-interval-size+))
 
 (defun logical-slot-copy-evidence-check-snapshot (snapshot record)
   "Match the checkpoint snapshot and its canonical payload to RECORD."

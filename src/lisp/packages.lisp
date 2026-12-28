@@ -23,6 +23,7 @@
            #:wal-recovery-stage-relation-reset #:wal-empty-metadata-terminal-type-p
            #:wal-note-recovery-batch-record #:wal-validate-empty-metadata-terminal
            #:wal-check-batch-logical-terminal #:wal-decode-batch-terminal #:wal-decode-next-catalog-chunk
+           #:+wal-record-abort+ #:+wal-record-restore-point+ #:wal-record-outcome #:wal-standalone-catalog-payload
            #:wal-decode-relation-reset #:wal-record-xid #:wal-record-type #:wal-record-payload #:wal-require-ordinary-record-type
            #:+wal-record-running-xacts+ #:+wal-record-xid-reservation+ #:+wal-record-parameter-change+
            #:+wal-record-full-page-writes-change+ #:+wal-record-logical-decoding-status-change+ #:+wal-record-batch-start+
@@ -156,6 +157,7 @@
                 #:wal-recovery-stage-relation-reset #:wal-empty-metadata-terminal-type-p
                 #:wal-note-recovery-batch-record #:wal-validate-empty-metadata-terminal
                 #:wal-check-batch-logical-terminal #:wal-decode-batch-terminal #:wal-decode-next-catalog-chunk
+                #:+wal-record-abort+ #:+wal-record-restore-point+ #:wal-record-outcome #:wal-standalone-catalog-payload
                 #:wal-decode-relation-reset #:wal-record-xid #:wal-record-type #:wal-record-payload #:wal-require-ordinary-record-type
                 #:+wal-record-running-xacts+ #:+wal-record-xid-reservation+ #:+wal-record-parameter-change+
                 #:+wal-record-full-page-writes-change+ #:+wal-record-logical-decoding-status-change+ #:+wal-record-batch-start+
@@ -213,7 +215,7 @@
   (:use #:cl)
   ;; Keep the PG identities used by compiled callers when reloading this interface.
   (:import-from #:pg
-                #:+first-normal-xid+ #:+wal-record-checkpoint+ #:+wal-record-clog-reset+ #:wal-transaction-terminal-type-p
+                #:+first-normal-xid+ #:+wal-record-checkpoint+ #:+wal-record-clog-reset+ #:wal-record-outcome
                 #:+wal-record-end-of-recovery+ #:+wal-record-full-page-writes-change+
                 #:+wal-record-logical-decoding-status-change+ #:+wal-record-pages+
                 #:+wal-record-parameter-change+ #:+wal-record-running-xacts+ #:+wal-record-xid-reservation+

@@ -12,7 +12,7 @@
     (setf (getf snapshot :start) start (getf snapshot :redo) start
           (getf snapshot :end) (+ start 120)
           (getf snapshot :timeline) 1 (getf snapshot :prev-timeline) 1)
-    (make-wal-record :version 8 :type +wal-record-checkpoint+ :xid 0
+    (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+ :xid 0
                      :start start :end (+ start 120)
                      :payload (wal-encode-checkpoint-snapshot snapshot))))
 
@@ -111,7 +111,7 @@
            (on (physical-logical-fact-next nil (unit-logical-status-record t :start 32) 1 history)))
       (dolist (record (list (unit-source-logical-checkpoint nil 512)
                             (unit-logical-status-record nil :start 16)
-                            (make-wal-record :version 8 :type +wal-record-batch-start+
+                            (make-wal-record :version +wal-version+ :type +wal-record-batch-start+
                                              :xid 0 :start 128 :end 160 :payload #())))
         (rove:ok (unit-commit-ts-error-p
                   (lambda () (physical-logical-fact-next on record 1 history)))))

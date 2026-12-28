@@ -83,7 +83,7 @@ def hash_history(data, cursor, endpoint, digest=SEED):
             header = stream.read(32)
             assert len(header) == 32
             magic, version, kind, size, encoded_start, _, crc = struct.unpack('<4sHHIQQI', header)
-            assert magic == b'PGWL' and version == 8 and 1 <= kind <= 16
+            assert magic == b'PGWL' and version == 9 and 1 <= kind <= 22
             assert encoded_start == start and 32 <= size <= SEGMENT - offset
             assert start + size <= endpoint
             if start != cursor:

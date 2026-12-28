@@ -294,7 +294,9 @@ Older metadata without these fields uses the base timeline."
                                           (fpw (get-properties metadata '(:source-fpw-fact)))
                                           (logical (get-properties metadata '(:source-logical-fact)))
                                           (clog (get-properties metadata '(:clog-bytes))))
-    (and (= (length metadata) (+ 28 (if source-xids 2 0) (if resources 2 0) (if fpw 2 0) (if logical 2 0) (if target 6 0) (if clog 2 0)))
+    (and (= (length metadata) (+ 28 (if source-xids 2 0) (if resources 2 0) (if fpw 2 0) (if logical 2 0) (if target 6 0)
+                                 (if clog 2 0) (if (getf metadata :outcome-max-time) 2 0)))
+         (wal-outcome-fields-valid-p metadata)
          (or (not clog) (typep (getf metadata :clog-bytes) '(integer 0 1073741824)))
          (physical-recovery-selection-fields-valid-p 2 3 base replay target digest)
          (or (not target)
@@ -331,7 +333,11 @@ Older metadata without these fields uses the base timeline."
                    (or (not (getf reservation :complete))
                        (<= (getf metadata :next-xid) (1+ (getf reservation :bound)))))
         (error "invalid restartpoint source allocation frontier"))))
-  (let ((snapshot (getf metadata :source-checkpoint)))
+  (let* ((snapshot (getf metadata :source-checkpoint))
+         (base (getf snapshot :outcome-max-time))
+         (maximum (getf metadata :outcome-max-time)))
+    (unless (if base (and maximum (<= base maximum)) (null maximum))
+      (error "restartpoint transaction outcome coverage differs from checkpoint"))
     (when snapshot
       (unless (and (wal-checkpoint-snapshot-valid-p snapshot)
                    (<= (getf state :end) (getf snapshot :end) (getf metadata :lsn)))
@@ -401,6 +407,8 @@ Omit an unknown logical fact; known OFF remains a present fact."
                   :source-reservation (copy-list (getf state :source-reservation))
                   :wal-prefix-digest (when prefix-bytes
                                        (physical-store-update-digest #xCBF29CE484222325 prefix-bytes)))))
+      (when (getf state :outcome-max-time)
+        (setf metadata (append metadata (wal-outcome-time-fields (getf state :outcome-max-time)))))
       (let ((extent (clog-file-extent)))
         (when extent
           (setf metadata (append metadata (list :clog-bytes extent)))))
@@ -538,7 +546,9 @@ cannot grant file exemptions. All checks precede restoration writes."
                    state metadata (and allow-clog-reset clog-reset)))
             (physical-recovery-check-base-forks
              (if metadata (list :files (getf metadata :forks)) state) removed reset-forks)))
-        (setf (getf *physical-recovery-state* :wal-prefix-lsn) (and metadata start)
+        (setf (getf *physical-recovery-state* :outcome-max-time)
+              (getf (or metadata (getf state :base-source-checkpoint)) :outcome-max-time)
+              (getf *physical-recovery-state* :wal-prefix-lsn) (and metadata start)
               (getf *physical-recovery-state* :wal-prefix-bytes) (and metadata prefix))
         ;; Every check above precedes mutation. Later failure still leaves the
         ;; pointer and suffix sufficient for repeating this restoration.

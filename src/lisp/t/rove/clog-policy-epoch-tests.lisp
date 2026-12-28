@@ -121,7 +121,7 @@
              (*wal-logical-policy* nil) (*logical-capture-force* nil)
              (*wal-logical-info* nil) (*wal-logical-info-disable-pending* nil)
              (*wal-logical-info-activations* (make-hash-table :test #'eq))
-             (record (make-wal-record :version 8 :type +wal-record-clog-reset+
+             (record (make-wal-record :version +wal-version+ :type +wal-record-clog-reset+
                                       :xid 3 :start 216 :end 256
                                       :payload (make-array 8 :element-type '(unsigned-byte 8)
                                                              :initial-element 0)))

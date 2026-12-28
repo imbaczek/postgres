@@ -2,10 +2,10 @@
 
 (in-package #:pg)
 
-(defun wal-append-catalog-slice (type payload prefix &optional (start 0) (end (length payload)))
+(defun wal-append-catalog-slice (type payload prefix &optional (start 0) (end (length payload)) (xid 0))
   "Give CRC and stream I/O the simple backing span of an exact-length catalog view."
   (sb-kernel:with-array-data ((storage payload) (base start) (limit end))
-    (wal-append-record type 0 storage base limit nil prefix)))
+    (wal-append-record type xid storage base limit nil prefix)))
 
 (defun wal-append-catalog-chunks (payload count)
   (loop for index from 0 below count
@@ -123,7 +123,7 @@ when it would apply pending pages, splits or deletions."
         nil)))
 
 (defun wal-publish-catalog (catalog-bytes write-function relation-deletes logical-event
-                            on-record-appended on-durable)
+                            on-record-appended on-durable xid)
   "Return the terminal LSN, or NIL before any effects if DDL needs encoding.
 Keep the no-interest decision under the same WAL lock as publication."
   (let ((commit-lsn nil))
@@ -140,17 +140,20 @@ Keep the no-interest decision under the same WAL lock as publication."
                              :test #'eql)
                             #'<))
              (keys (wal-primary-page-keys deletes))
-             (chunked-p (> (+ +wal-header-size+ (wal-catalog-prefix-size deletes)
+             (timestamp (when (plusp xid) (postgres-current-timestamp)))
+             (chunked-p (> (+ +wal-header-size+ (if timestamp 8 0) (wal-catalog-prefix-size deletes)
                               (length catalog-bytes))
                            +wal-segment-size+))
              ;; A standalone single record can borrow the immutable catalog bytes.
              ;; Chunk and commit records share one contiguous payload for their CRCs.
              (prefix (unless chunked-p
-                       (wal-encode-catalog-prefix (length catalog-bytes) deletes)))
+                       (wal-encode-catalog-prefix (length catalog-bytes) deletes :timestamp timestamp)))
              (catalog-payload (when chunked-p (wal-encode-catalog-payload catalog-bytes deletes)))
              (chunk-count (when chunked-p (wal-catalog-chunk-count catalog-payload)))
              (commit-payload (when chunked-p
-                               (wal-encode-catalog-commit-payload catalog-payload chunk-count))))
+                               (if timestamp
+                                   (wal-encode-catalog-transaction-commit timestamp catalog-payload)
+                                   (wal-encode-catalog-commit-payload catalog-payload chunk-count)))))
         (wal-primary-preflight-page-keys keys)
         (with-wal-primary-page-spool (spool)
           (begin-publication)
@@ -169,8 +172,10 @@ Keep the no-interest decision under the same WAL lock as publication."
             (funcall *wal-test-before-vacuum-full-catalog-record-appended-hook*))
           (setf commit-lsn
                 (if chunked-p
-                    (wal-append-record +wal-record-catalog-commit+ 0 commit-payload)
-                    (wal-append-catalog-slice +wal-record-catalog+ catalog-bytes prefix)))
+                    (wal-append-record +wal-record-catalog-commit+ xid commit-payload)
+                    (wal-append-catalog-slice +wal-record-catalog+ catalog-bytes prefix
+                                              0 (length catalog-bytes) xid)))
+          (when timestamp (wal-note-outcome-under-lock timestamp))
           (when on-record-appended (funcall on-record-appended))
           (when (and *wal-vacuum-full-publication*
                      *wal-test-pause-at*
@@ -204,9 +209,10 @@ Keep the no-interest decision under the same WAL lock as publication."
     commit-lsn))
 
 (defun wal-commit-catalog (catalog-bytes write-function
-                           &key relation-deletes logical-event
+                           &key relation-deletes logical-event (xid 0)
                              on-record-appended on-durable)
   "Durably publish a full catalog image and any deferred relation drops.
+XID is nonzero only for an independent SQL outcome.
 With WAL ready, return the exact end LSN of the terminal catalog record after
 local apply. ON-RECORD-APPENDED runs after that record is appended; ON-DURABLE
 receives its end LSN after the flush and before local page, catalog and drop
@@ -225,6 +231,6 @@ it outside the lock and recheck interest under the lock before publishing."
     (return-from wal-commit-catalog (values)))
   (flet ((publish (event)
            (wal-publish-catalog catalog-bytes write-function relation-deletes event
-                                on-record-appended on-durable)))
+                                on-record-appended on-durable xid)))
     (or (publish logical-event)
         (publish (logical-encode-catalog-ddl (getf logical-event :database-oid) logical-event)))))

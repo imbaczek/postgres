@@ -32,7 +32,7 @@
 (defconstant +wal-record-running-xacts+ 14)
 
 (defconstant +wal-record-parameter-change+ 16
-  "Native version 8 empty-batch terminal carrying a resource tuple.")
+  "Native empty-batch terminal carrying a resource tuple.")
 
 (defconstant +wal-record-full-page-writes-change+ 17)
 
@@ -48,7 +48,11 @@
 
 (defconstant +wal-record-end-of-recovery+ 13)
 
-(defconstant +wal-version+ 8)
+(defconstant +wal-record-abort+ 21)
+
+(defconstant +wal-record-restore-point+ 22)
+
+(defconstant +wal-version+ 9)
 
 (declaim (ftype function wal-end-of-recovery-record-info))
 
@@ -207,7 +211,8 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
                  +wal-record-xid-reservation+ +wal-record-end-of-recovery+ +wal-record-running-xacts+
                  +wal-record-relation-reset+ +wal-record-parameter-change+
                  +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+
-                 +wal-record-catalog-transaction-commit+ +wal-record-vacuum-pages+)
+                 +wal-record-catalog-transaction-commit+ +wal-record-vacuum-pages+
+                 +wal-record-abort+ +wal-record-restore-point+)
            t)))
 
 (defun wal-record-header-valid-p (bytes version expected-lsn)
@@ -257,16 +262,18 @@ its behavior and allocation.  The record format uses CRC32C (Castagnoli)."
   "Allocate an owned catalog vector. The second value is the unprefixed image offset."
   (values (make-array size :element-type '(unsigned-byte 8)) 0))
 
-(defun wal-encode-catalog-prefix (image-size deletes &key allocate-payload)
+(defun wal-encode-catalog-prefix (image-size deletes &key allocate-payload timestamp)
   "Encode the deletion list and image size. Return the buffer and prefix length.
 ALLOCATE-PAYLOAD reserves space after the prefix for the caller to fill directly,
 avoiding a second full catalog buffer. A split append uses just the prefix."
-  (let* ((prefix-size (wal-catalog-prefix-size deletes))
+  (let* ((base (if timestamp 8 0))
+         (prefix-size (+ base (wal-catalog-prefix-size deletes)))
          (payload (if allocate-payload
                       (funcall allocate-payload (+ prefix-size image-size))
                       (make-catalog-octets prefix-size)))
-         (offset 4))
-    (wal-set-u32 payload 0 (length deletes))
+         (offset (+ base 4)))
+    (when timestamp (wal-set-i64 payload 0 timestamp))
+    (wal-set-u32 payload base (length deletes))
     (dolist (relfilenode deletes)
       (wal-set-u32 payload offset relfilenode)
       (incf offset 4))
@@ -396,6 +403,71 @@ copying the complete image."
         (nth-value 2 (wal-decode-catalog-transaction-commit payload))
         (wal-decode-commit-timestamp payload))))
 
+(defun wal-check-abort-identity (xid parent)
+  (unless (and (wal-normal-transaction-xid-p xid)
+               (or (eql parent 0) (and (wal-normal-transaction-xid-p parent) (< parent xid))))
+    (error "invalid WAL abort identity")))
+
+(defun wal-encode-abort (xid parent timestamp)
+  "Encode one abort attempt. Zero parent denotes a top-level transaction."
+  (wal-check-abort-identity xid parent)
+  (let ((bytes (make-array 16 :element-type '(unsigned-byte 8))))
+    (wal-set-i64 bytes 0 timestamp)
+    (wal-set-u64 bytes 8 parent)
+    bytes))
+
+(defun wal-encode-restore-point (name timestamp)
+  "Store a signed creation time and one bounded UTF-8 name."
+  (let ((text (string->bytes name)))
+    (unless (and (<= 1 (length text) 63) (not (find 0 text)))
+      (error "restore point name must contain 1 to 63 non-NUL bytes"))
+    (let ((bytes (make-array (+ 8 (length text)) :element-type '(unsigned-byte 8))))
+      (wal-set-i64 bytes 0 timestamp)
+      (replace bytes text :start1 8))))
+
+(defun wal-record-catalog-outcome-p (record)
+  "An independent SQL catalog publication reserves its own full XID.
+Catalog maintenance carries XID zero and no transaction outcome."
+  (and (member (wal-record-type record) (list +wal-record-catalog+ +wal-record-catalog-commit+))
+       (not (zerop (wal-record-xid record)))))
+
+(defun wal-standalone-catalog-payload (record)
+  "Borrow the existing catalog codec's bytes after any SQL commit timestamp."
+  (let ((payload (wal-record-payload record)))
+    (if (zerop (wal-record-xid record))
+        payload
+        (progn
+          (unless (and (wal-normal-transaction-xid-p (wal-record-xid record)) (>= (length payload) 16))
+            (error "invalid standalone WAL catalog commit"))
+          (make-array (- (length payload) 8) :element-type '(unsigned-byte 8)
+                                             :displaced-to payload :displaced-index-offset 8)))))
+
+(defun wal-record-outcome (record)
+  "Return kind, full XID, signed microseconds, restore name and parent XID.
+Consume in WAL order. An ordinary metadata or page record has no outcome.
+Batch consumers still verify the complete prefix before using a decision."
+  (let ((type (wal-record-type record))
+        (xid (wal-record-xid record))
+        (payload (wal-record-payload record)))
+    (cond
+      ((wal-transaction-terminal-type-p type)
+       (unless (wal-normal-transaction-xid-p xid) (error "invalid WAL commit identity"))
+       (values :commit xid (wal-record-commit-timestamp record)))
+      ((wal-record-catalog-outcome-p record)
+       (let ((image (wal-standalone-catalog-payload record)))
+         (when (= type +wal-record-catalog-commit+)
+           (wal-decode-catalog-commit-payload image)))
+       (values :commit xid (wal-i64 payload 0)))
+      ((= type +wal-record-abort+)
+       (unless (= (length payload) 16) (error "invalid WAL abort payload"))
+       (let ((parent (wal-u64 payload 8)))
+         (wal-check-abort-identity xid parent)
+         (values :abort xid (wal-i64 payload 0) nil (when (plusp parent) parent))))
+      ((= type +wal-record-restore-point+)
+       (unless (and (zerop xid) (<= 9 (length payload) 71) (not (find 0 payload :start 8)))
+         (error "invalid WAL restore point"))
+       (values :restore-point nil (wal-i64 payload 0) (bytes->string (subseq payload 8)))))))
+
 (defstruct wal-catalog-chunk-prefix
   count (next 0) (bytes 0))
 
@@ -419,7 +491,7 @@ copying the complete image."
         (payload (wal-record-payload record)))
     (multiple-value-bind (count length)
         (cond ((= type +wal-record-catalog-commit+)
-               (wal-decode-catalog-commit-payload payload))
+               (wal-decode-catalog-commit-payload (wal-standalone-catalog-payload record)))
               ((= type +wal-record-catalog-transaction-commit+)
                (unless (wal-normal-transaction-xid-p (wal-record-xid record))
                  (error "invalid WAL catalog transaction XID"))
@@ -437,7 +509,8 @@ copying the complete image."
                      +wal-record-catalog-commit+ +wal-record-catalog-transaction-commit+ +wal-record-checkpoint+
                      +wal-record-maintenance+ +wal-record-clog-reset+ +wal-record-xid-reservation+
                      +wal-record-running-xacts+ +wal-record-parameter-change+
-                     +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+)
+                     +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+
+                     +wal-record-abort+ +wal-record-restore-point+)
           :test #'=))
 
 (defun wal-decode-record (bytes expected-lsn &key borrow-payload-p)
@@ -466,4 +539,6 @@ keep the octet input unchanged for the lifetime of the read-only payload."
                                      :crc (wal-u32 bytes 28))))
         (when (= type +wal-record-end-of-recovery+)
           (wal-end-of-recovery-record-info record))
+        (when (or (= type +wal-record-abort+) (= type +wal-record-restore-point+))
+          (wal-record-outcome record))
         record))))

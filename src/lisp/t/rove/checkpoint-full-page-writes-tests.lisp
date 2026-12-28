@@ -99,7 +99,7 @@
                     (wal-encode-record +wal-record-checkpoint+ 0 64 payload) 64)))
       (setf (wal-record-version record) 7)
       (rove:ok (unit-commit-ts-error-p (lambda () (wal-checkpoint-record-snapshot record))))
-      (setf (wal-record-version record) 8)
+      (setf (wal-record-version record) +wal-version+)
       (rove:ok (equal snapshot (wal-checkpoint-record-snapshot record))))))
 
 (rove:deftest checkpoint-full-page-writes-generated-roundtrip

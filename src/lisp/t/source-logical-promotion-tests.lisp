@@ -2,7 +2,7 @@
 
 (defun source-logical-promotion-fact (enabled start)
   (pg::physical-logical-fact-next
-   nil (pg::make-wal-record :version 8 :type 18 :xid 0 :start start :end (+ start 33)
+   nil (pg::make-wal-record :version pg::+wal-version+ :type 18 :xid 0 :start start :end (+ start 33)
                             :payload (pg::wal-encode-logical-decoding-status-change enabled))
    1 (pg::timeline-parse-history 1 "")))
 

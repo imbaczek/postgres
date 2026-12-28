@@ -44,3 +44,46 @@ pause becomes shutdown. The other actions are shutdown and promote.
 - Establish coverage at the base checkpoint and check the version throughout
   replay. A span without abort records cannot by itself establish coverage.
   Two-phase transactions remain outside this contract.
+
+## P20.2. Cold archive receipt and replay
+
+Start with `recovery.signal` and an independent physical backup. The
+archive receiver pins the requested ancestry, including the resolved tip
+for `latest`, before accepting WAL. An immediate restore with the default
+timeline uses the consistent backup without invoking `restore_command`.
+An explicit numeric timeline requires an ancestry proof.
+
+The receiver clips its durable spool at the included record end or before
+the excluded record. It validates an excluded terminal against the staged
+batch without installing that batch. The control file binds the target,
+action, selected ancestry, matched record and receipt to the applied
+frontier under one CRC. A restart can finish a receipt interrupted before
+publication, but cannot extend a stopped receipt or silently change its
+selector. `pg_last_wal_replay_lsn()` reports the last visible terminal.
+
+## P20.3. Native WAL9 provenance
+
+- Types 2 and 19 carry row and mixed catalog commit time. Types 3 and 8
+  prefix standalone SQL catalog payloads with the same signed timestamp
+  and carry their own full XID. Housekeeping uses XID zero. Logical DDL
+  messages retain their reserved logical XID.
+- Type 21 contains the abort time and the full parent XID, zero for a
+  top-level abort. The header carries the aborted XID. Children acquire
+  identities outermost first on demand. Rollback closes them innermost
+  first, once per attempt. A released child has no independent commit.
+- Type 22 contains the timestamp and 1–63 UTF-8 bytes of restore name.
+  A superuser can call `pg_create_restore_point(text)` on a primary with
+  replica or logical WAL. The returned LSN is the durable **end**. Select
+  the bookmark by name, or use its record **start** for an LSN target.
+- PGCKPT02 flag bit 8 marks version 1 outcome coverage. Its signed maximum
+  follows the optional commit-timestamp XID pair and precedes any logical
+  ON interval. The empty maximum is −2⁶³. Abort and commit advance it,
+  restore points do not. Unknown coverage stays unknown. Recovery folds
+  the ordered tail and checks later checkpoints. Restartpoints carry the
+  maximum at the applied boundary into child checkpoint planning.
+
+Use a fresh native cluster. WAL9 requires matching physical peers.
+`python3 t/pitr.py` independently decodes archived records and checks
+catalog and heap visibility, invalid addresses and repeated restarts.
+It also kills the primary after bookmarking an asynchronous commit and
+verifies the recovered row and checkpoint coverage.

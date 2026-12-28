@@ -395,8 +395,13 @@ Updating source membership does not change existing snapshots."
           (getf *physical-recovery-state* :source-reservation) (copy-list reservation)
           *next-xid* next-xid *xid-batch-end* next-xid
           *last-replay-lsn* (wal-record-end record))
-    (when (wal-transaction-terminal-type-p (wal-record-type record))
-      (setf *last-replay-xact-timestamp* (wal-record-commit-timestamp record)))
+    (multiple-value-bind (kind xid timestamp) (wal-record-outcome record)
+      (declare (ignore xid))
+      (when (member kind '(:commit :abort))
+        (setf *last-replay-xact-timestamp* timestamp)
+        (let ((maximum (getf *physical-recovery-state* :outcome-max-time)))
+          (when maximum
+            (setf (getf *physical-recovery-state* :outcome-max-time) (max maximum timestamp))))))
     (when (= (wal-record-type record) +wal-record-checkpoint+)
       (setf (getf *physical-recovery-state* :source-checkpoint)
             (wal-checkpoint-record-snapshot record)))))
@@ -570,6 +575,8 @@ Stop before the next record when a published terminal causes a resource pause."
                         resource-history record resource-fact fpw-fact logical-fact t)))
                   (when (= (wal-record-type record) +wal-record-vacuum-pages+)
                     (setf *wal-recovery-vacuum-anchor-reader* (funcall anchor-scope record (physical-recovery-replay-timeline))))
+                  (when (= (wal-record-type record) +wal-record-checkpoint+)
+                    (wal-next-outcome-time (getf *physical-recovery-state* :outcome-max-time) record))
                   (wal-replay-record record)
                   (unless *wal-recovery-group-active*
                     (setf resource-fact candidate fpw-fact fpw-candidate logical-fact logical-candidate)

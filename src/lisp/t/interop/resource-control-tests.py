@@ -32,7 +32,7 @@ class ResourceControlTests(unittest.TestCase):
     def fields(self, metadata=True, retained=False, resources=False, timeline=2):
         snapshot = (b"PGCKPT02" + struct.pack("<6QqIIQII", 0, 120, 0, 3, 2, 0, 0,
                                            timeline, 1, 0, 0, 0))
-        record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 8, 4, 120, 0, 0, 0) + snapshot)
+        record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 9, 4, 120, 0, 0, 0) + snapshot)
         struct.pack_into("<I", record, 28, crc32c(record))
         filename = f"{timeline:08X}0000000000000000.wal"
         (self.root / "pg_wal" / filename).write_bytes(record)
@@ -59,7 +59,7 @@ class ResourceControlTests(unittest.TestCase):
         fields[1:3] = ["296", "296"]
         fields[6] = snapshot.hex()
         fields[12:14] = ["96", "1"]
-        record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 8, 4, 168, 128, 0, 0) + snapshot)
+        record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 9, 4, 168, 128, 0, 0) + snapshot)
         struct.pack_into("<I", record, 28, crc32c(record))
         filename = f"{timeline:08X}0000000000000000.wal"
         (self.root / "pg_wal" / filename).write_bytes(bytes(128) + record)
@@ -207,7 +207,7 @@ class ResourceControlTests(unittest.TestCase):
                 struct.pack_into("<I", snapshot, 84, flags)
                 fields[6] = snapshot.hex()
                 self.write(fields)
-                record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 8, 4, 168, 128, 0, 0) + snapshot)
+                record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 9, 4, 168, 128, 0, 0) + snapshot)
                 struct.pack_into("<I", record, 28, crc32c(record))
                 (self.root / "pg_wal/000000010000000000000000.wal").write_bytes(bytes(128) + record)
                 facts, _ = CHECKPOINT(self.root)
@@ -228,18 +228,18 @@ class ResourceControlTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             DECODE_CHECKPOINT(snapshot)
 
-    def test_checkpoint_reader_requires_wal8_even_without_optional_facts(self):
+    def test_checkpoint_reader_requires_wal9_even_without_optional_facts(self):
         for policy, flags in ((None, 0), (False, 8), (True, 24)):
             fields = self.fields(timeline=1)
             snapshot = bytearray.fromhex(fields[6])
             struct.pack_into("<I", snapshot, 84, flags)
             fields[6] = snapshot.hex()
             self.write(fields)
-            for version in (6, 7, 8, 9):
+            for version in (7, 8, 9, 10):
                 record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", version, 4, 120, 0, 0, 0) + snapshot)
                 struct.pack_into("<I", record, 28, crc32c(record))
                 (self.root / "pg_wal/000000010000000000000000.wal").write_bytes(record)
-                if version != 8:
+                if version != 9:
                     with self.assertRaises(AssertionError):
                         CHECKPOINT(self.root)
                 else:

@@ -388,6 +388,23 @@ Revoke before staging the first new page, even in a private batch.")
 (defvar *wal-checkpoint-snapshot* nil
   "Facts belonging to the published checkpoint, never a merely flushed candidate.")
 
+(defconstant +wal-empty-outcome-time+ -9223372036854775808
+  "Initial maximum for an empty, fully observed WAL9 history.")
+
+(defvar *wal-outcome-max-time* nil
+  "Latest wall clock value among ordered commit and abort records.
+The WAL lock protects the primary value. NIL means coverage is unknown.")
+
+(defun wal-outcome-time-fields (maximum)
+  "Encode a known maximum even when no outcomes have occurred yet."
+  (when maximum (list :outcome-max-time maximum)))
+
+(defun wal-note-outcome-under-lock (timestamp)
+  "Advance coverage with the signed timestamp of an appended terminal."
+  (assert (sb-thread:holding-mutex-p *wal-lock*))
+  (when *wal-outcome-max-time*
+    (setf *wal-outcome-max-time* (max *wal-outcome-max-time* timestamp))))
+
 (defvar *wal-control-metadata* nil)
 
 (defvar *wal-xid-reserved-through* nil)
@@ -2757,6 +2774,9 @@ the checkpoint or scanned WAL contains a policy witness."
             *wal-checkpoint-timeline* (or checkpoint-timeline 1)
             *wal-xid-reserved-through* (getf snapshot :xid-reserved-through)
             *wal-checkpoint-snapshot* snapshot
+            *wal-outcome-max-time* (if (plusp (or checkpoint-lsn 0))
+                                       (getf snapshot :outcome-max-time)
+                                       +wal-empty-outcome-time+)
             *wal-checkpoint-lsn* (or checkpoint-lsn 0)
             *wal-durable-lsn* (or durable-lsn 0)
             *wal-end-lsn* 0
@@ -2903,7 +2923,8 @@ release their claims to the retained WAL."
             (wal-primary-seal-page-spool spool)
             (let* ((checkpoint-facts
                      (append (wal-copy-control-resource-fields *wal-control-metadata*)
-                             commit-ts-facts fpw-facts logical-facts))
+                             commit-ts-facts (wal-outcome-time-fields *wal-outcome-max-time*)
+                             fpw-facts logical-facts))
                    (size (wal-checkpoint-record-size checkpoint-facts))
                    (start (wal-next-record-start size))
                    (snapshot (wal-capture-checkpoint-snapshot start checkpoint-facts))

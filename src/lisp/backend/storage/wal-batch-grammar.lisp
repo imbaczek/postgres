@@ -43,7 +43,8 @@
   "Recognize terminals that must be the only record after a batch marker."
   (member type (list +wal-record-running-xacts+ +wal-record-xid-reservation+
                      +wal-record-parameter-change+ +wal-record-full-page-writes-change+
-                     +wal-record-logical-decoding-status-change+) :test #'=))
+                     +wal-record-logical-decoding-status-change+
+                     +wal-record-abort+ +wal-record-restore-point+) :test #'=))
 
 (defun wal-batch-next-marker-clean-p (record clean-p)
   "Return whether a metadata terminal can follow this record and its prefix."
@@ -75,6 +76,8 @@ CLEAN-P must certify that only a valid batch marker precedes the terminal."
       ((= type +wal-record-full-page-writes-change+) (wal-full-page-writes-change-record-info record))
       ((= type +wal-record-logical-decoding-status-change+) (wal-logical-decoding-status-record-info record))
       ((= type +wal-record-xid-reservation+) (wal-xid-reservation-record-bound record))
+      ((or (= type +wal-record-abort+) (= type +wal-record-restore-point+))
+       (wal-record-outcome record))
       (t (error "unsupported empty metadata terminal")))))
 
 (defun wal-check-batch-logical-terminal (kind xid resets logical-catalog-event logical-count)
@@ -110,10 +113,10 @@ CLEAN-P must certify that only a valid batch marker precedes the terminal."
          nil)
         ((= type +wal-record-catalog+)
          (check-logical :catalog)
-         payload)
+         (wal-standalone-catalog-payload record))
         ((= type +wal-record-catalog-commit+)
          (check-logical :catalog)
-         (wal-decode-catalog-commit-payload payload))
+         (wal-decode-catalog-commit-payload (wal-standalone-catalog-payload record)))
         ((= type +wal-record-catalog-transaction-commit+)
          (unless (and (wal-normal-transaction-xid-p (wal-record-xid record)) catalog-count)
            (error "WAL catalog transaction requires an XID and catalog chunks"))

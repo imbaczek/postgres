@@ -69,6 +69,90 @@
                       (list :name (make-string 32 :initial-element #\é))))
     (rove:ok (rove:signals (apply #'recovery-target-value-from-text pair)))))
 
+(cl-spec:defproperty archive-abort-outcomes-preserve-identity
+    ((xid (range integer 4 4294967295))
+     (timestamp (range integer -9223372036854775808 9223372036854775807)))
+  (:about wal-record-outcome)
+  (:trials (:normal 512))
+  (loop for parent in (list 0 (1- xid))
+        for payload = (wal-encode-abort xid parent timestamp)
+        for raw = (wal-encode-record +wal-record-abort+ xid 12 payload)
+        for record = (wal-decode-record raw 12 :borrow-payload-p t)
+        always (equal (list :abort xid timestamp nil (when (plusp parent) parent))
+                      (multiple-value-list (wal-record-outcome record)))))
+
+(rove:deftest archive-abort-identity-and-framing
+    (unit-check-property 'archive-abort-outcomes-preserve-identity :seed 2003 :profile :normal :expected-trials 512)
+  (dolist (ids '((2 0) (3 1) (4 4) (5 6) (#x100000000 3)))
+    (rove:ok (rove:signals (wal-encode-abort (first ids) (second ids) -15))))
+  (let* ((payload (wal-encode-abort 15 0 0))
+         (raw (wal-encode-record +wal-record-abort+ 15 140 payload))
+         (record (wal-decode-record raw 140)))
+    (rove:ok (eq :abort (wal-validate-empty-metadata-terminal record t)))
+    (rove:ok (rove:signals (wal-validate-empty-metadata-terminal record nil)))
+    (wal-set-u16 raw 4 8)
+    (wal-set-u32 raw 28 (wal-record-crc32 raw))
+    (rove:ok (rove:signals (wal-decode-record raw 140)))
+    (wal-set-u64 payload 8 15)
+    (rove:ok (rove:signals (wal-decode-record (wal-encode-record +wal-record-abort+ 15 140 payload) 140)))))
+
+(rove:deftest archive-restore-point-utf8-contract
+    (let* ((name (concatenate 'string "A" (make-string 31 :initial-element #\é)))
+           (payload (wal-encode-restore-point name -1))
+           (record (wal-decode-record (wal-encode-record +wal-record-restore-point+ 0 42 payload) 42)))
+      (rove:ok (equal (list :restore-point nil -1 name) (multiple-value-list (wal-record-outcome record))))
+      (rove:ok (rove:signals (wal-encode-restore-point (concatenate 'string name "x") 0)))
+      (rove:ok (rove:signals (wal-encode-restore-point "" 0)))
+      (rove:ok (rove:signals (wal-validate-empty-metadata-terminal record nil)))
+      (setf (wal-record-xid record) 4)
+      (rove:ok (rove:signals (wal-record-outcome record)))
+      (setf (wal-record-xid record) 0)
+      (dolist (corrupt '(0 255))
+        (setf (aref (wal-record-payload record) 8) corrupt)
+        (rove:ok (rove:signals (wal-record-outcome record))))))
+
+(rove:deftest archive-checkpoint-binds-outcome-coverage
+    (dolist (known '(t nil))
+      (let* ((snapshot (append (resource-checkpoint-test-snapshot :known known)
+                               (list :oldest-commit-ts-xid 0 :newest-commit-ts-xid 0
+                                     :outcome-max-time -5 :logical-decoding-enabled t
+                                     :logical-on-start-lsn 33 :logical-on-start-timeline 1)))
+             (end (+ 64 (wal-checkpoint-record-size snapshot))))
+        (setf (getf snapshot :end) end)
+        (let* ((payload (wal-encode-checkpoint-snapshot snapshot))
+               (record (make-wal-record :version +wal-version+ :type +wal-record-checkpoint+
+                                        :xid 0 :start 64 :end end :payload payload)))
+          (rove:ok (= (if known 168 120) (length payload)))
+          (rove:ok (equal snapshot (wal-checkpoint-record-snapshot record)))
+          (rove:ok (null (wal-next-outcome-time nil record)))
+          (rove:ok (= -5 (wal-next-outcome-time -5 record)))
+          (rove:ok (rove:signals (wal-next-outcome-time -6 record)))
+          (wal-set-u32 payload 84 (logxor 256 (wal-u32 payload 84)))
+          (rove:ok (rove:signals (wal-decode-checkpoint-snapshot payload))))
+        (rove:ok (not (wal-checkpoint-snapshot-valid-p (list* :outcome-max-time -5 snapshot))))
+        (setf (getf snapshot :outcome-max-time) nil)
+        (rove:ok (not (wal-checkpoint-snapshot-valid-p snapshot))))))
+
+(rove:deftest archive-catalog-outcomes-preserve-chunk-evidence
+    (let* ((payload (wal-encode-catalog-payload (string->bytes "db") '(181)))
+           (prefix (wal-encode-catalog-prefix 2 '(181) :timestamp 0))
+           (inline (make-wal-record :type +wal-record-catalog+ :xid 29
+                                    :payload (concatenate '(vector (unsigned-byte 8)) prefix (string->bytes "db"))))
+           (chunked (make-wal-record :type +wal-record-catalog-commit+ :xid 30
+                                     :payload (wal-encode-catalog-transaction-commit -8 payload)))
+           (internal (make-wal-record :type +wal-record-catalog+ :xid 0 :payload payload)))
+      (rove:ok (equal '(:commit 29 0) (multiple-value-list (wal-record-outcome inline))))
+      (rove:ok (equal '(:commit 30 -8) (multiple-value-list (wal-record-outcome chunked))))
+      (rove:ok (equalp payload (wal-standalone-catalog-payload inline)))
+      (rove:ok (equal (list 1 (length payload))
+                      (multiple-value-list
+                       (wal-decode-catalog-commit-payload (wal-standalone-catalog-payload chunked)))))
+      (rove:ok (= 0 (wal-next-outcome-time (wal-next-outcome-time -15 inline) chunked)))
+      (rove:ok (null (wal-record-outcome internal)))
+      (rove:ok (eq payload (wal-standalone-catalog-payload internal)))
+      (setf (wal-record-xid chunked) 1)
+      (rove:ok (rove:signals (wal-record-outcome chunked)))))
+
 (rove:deftest archive-recovery-control-roundtrip
     (dolist (entry '((:immediate :immediate) (:lsn 120) (:xid 32) (:time -5) (:time 0) (:name "Time.Å")))
       (dolist (inclusive '(t nil))

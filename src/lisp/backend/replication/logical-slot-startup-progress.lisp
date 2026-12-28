@@ -25,7 +25,8 @@
   (wal-check-catalog-chunk-prefix record (logical-slot-startup-progress-catalog-prefix progress))
   (let ((type (wal-record-type record)))
     (cond
-      ((wal-transaction-terminal-type-p type) (wal-record-commit-timestamp record))
+      ((or (wal-transaction-terminal-type-p type) (wal-record-catalog-outcome-p record))
+       (wal-record-outcome record))
       ((wal-empty-metadata-terminal-type-p type)
        (wal-validate-empty-metadata-terminal record *wal-recovery-reservation-batch-clean-p*)))
     (maphash

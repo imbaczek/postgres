@@ -265,6 +265,31 @@ CATALOG-REFRESH-OLDEST-RELFROZENXID would recompute horizons after durability."
   (setf *catalog-oldest-relfrozenxid* (first freeze-horizons)
         *catalog-earliest-table-freeze-deadline* (second freeze-horizons)))
 
+(defun publish-catalog-image (bytes deletes event appended final-ddl-p obligation source)
+  "Give separately durable SQL publications their own XID. A failure
+after this save can still abort the caller's row transaction. Internal
+sequence, reservation and maintenance images have no SQL outcome."
+  (sb-sys:without-interrupts
+    (let ((xid (when (and *wal-ready* final-ddl-p) (assign-xid)))
+          (completed nil))
+      (unwind-protect
+           (sb-sys:with-local-interrupts
+             (wal-commit-catalog
+              bytes #'write-catalog-image :relation-deletes deletes
+              :logical-event event :on-record-appended appended :xid (or xid 0)
+              :on-durable
+              (when obligation
+                (lambda (end)
+                  (when xid (clog-set xid +clog-committed+ :fsync t))
+                  (if final-ddl-p
+                      (record-final-ddl-wal-boundary obligation source end)
+                      (record-transaction-wal-boundary obligation source end t)))))
+             (setf completed t))
+        (when xid
+          (unwind-protect
+               (unless completed (wal-publish-abort xid))
+            (release-xid xid)))))))
+
 (defun save-catalog (&key deferred-relations logical-event on-record-appended final-ddl-p
                        (applied-logical-event-id *logical-event-apply-id*))
   "Persist the catalog and any deferred relation drops.
@@ -313,16 +338,8 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
             (let ((*catalog-logical-event-publication-p*
                     (not (null logical-event))))
               (with-catalog-publication-buffer (allocate)
-                (wal-commit-catalog
-                 (catalog-image-bytes nil #'allocate) #'write-catalog-image
-                 :relation-deletes deferred-relations
-                 :logical-event logical-event
-                 :on-record-appended on-record-appended
-                 :on-durable (when obligation
-                               (lambda (end)
-                                 (if final-ddl-p
-                                     (record-final-ddl-wal-boundary obligation source end)
-                                     (record-transaction-wal-boundary obligation source end t)))))))
+                (publish-catalog-image (catalog-image-bytes nil #'allocate) deferred-relations
+                                       logical-event on-record-appended final-ddl-p obligation source)))
             (catalog-note-durable-save freeze-horizons))
         (error (condition)
           (if (> (wal-catalog-flush-generation) wal-generation)

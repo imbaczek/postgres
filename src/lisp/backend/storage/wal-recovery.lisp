@@ -202,11 +202,11 @@
 (defvar *wal-recovery-required-clog-reset* nil
   "First proven replacement required when startup found a short CLOG file.")
 
-(defun wal-replay-commit-status (record)
+(defun wal-replay-transaction-status (record status)
   ;; Leave short CLOG files short until their proven replacement.
   (unless (and *wal-recovery-required-clog-reset*
                (< (wal-record-end record) *wal-recovery-required-clog-reset*))
-    (clog-set (wal-record-xid record) 1)))
+    (clog-set (wal-record-xid record) status)))
 
 (defun wal-replay-terminal (record)
   (let* ((type (wal-record-type record))
@@ -215,14 +215,15 @@
      (lambda ()
        (cond
          ((= type +wal-record-commit+)
-          (lambda () (wal-replay-commit-status record)))
-         ((= type +wal-record-catalog-transaction-commit+)
+          (lambda () (wal-replay-transaction-status record +clog-committed+)))
+         ((= type +wal-record-abort+)
+          (lambda () (wal-replay-transaction-status record +clog-aborted+)))
+         ((wal-catalog-terminal-type-p type)
           (let ((apply-catalog (wal-prepare-catalog-record decoded)))
             (lambda ()
               (funcall apply-catalog)
-              (wal-replay-commit-status record))))
-         ((or (= type +wal-record-catalog+) (= type +wal-record-catalog-commit+))
-          (wal-prepare-catalog-record decoded))
+              (when (plusp (wal-record-xid record))
+                (wal-replay-transaction-status record +clog-committed+)))))
          ((= type +wal-record-clog-reset+)
           (lambda () (clog-reset :wal-reset-p nil)))
          ((= type +wal-record-xid-reservation+)
@@ -600,6 +601,9 @@ the checkpoint, or NIL when no reset was replayed."
          (fpw-state (wal-fpw-state-from-checkpoint *wal-checkpoint-snapshot* incarnation))
          (logical-status (wal-logical-status-from-checkpoint *wal-checkpoint-snapshot*))
          (*wal-recovery-page-spool-enabled* t)
+         (maximum (if (zerop *wal-checkpoint-lsn*)
+                      +wal-empty-outcome-time+
+                      (getf *wal-checkpoint-snapshot* :outcome-max-time)))
          (resource-record nil)
          (reset-boundary nil)
          (anchor-limit nil)
@@ -628,6 +632,8 @@ the checkpoint, or NIL when no reset was replayed."
                (setf anchor-incarnation *wal-storage-incarnation*
                      *wal-recovery-vacuum-anchor-reader*
                      (wal-make-startup-page-anchor-reader (lambda () anchor-limit)))))
+           (when (and new-p terminal-p)
+             (setf maximum (wal-next-outcome-time maximum record)))
            (wal-replay-record record)
            (multiple-value-setq (fpw-state incarnation)
              (wal-recovery-policy-incarnation
@@ -648,5 +654,6 @@ the checkpoint, or NIL when no reset was replayed."
     (clog-fsync)
     (with-wal-critical
       (wal-fpw-install-recovered-state fpw-state incarnation)
-      (wal-install-recovered-logical-policy logical-status incarnation))
+      (wal-install-recovered-logical-policy logical-status incarnation)
+      (setf *wal-outcome-max-time* maximum))
     reset-boundary))

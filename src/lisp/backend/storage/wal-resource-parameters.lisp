@@ -131,7 +131,7 @@ capacity is twice N. The default autovacuum slot count is 16."
     (wal-decode-resource-parameters bytes)))
 
 (defun wal-parameter-change-record-info (record)
-  "Validate a native version 8 parameter terminal and decode its tuple.
+  "Validate a native parameter terminal and decode its tuple.
 This record is not PostgreSQL C physical WAL."
   (unless (and (= (wal-record-type record) +wal-record-parameter-change+)
                (= (wal-record-version record) +wal-version+)

@@ -104,6 +104,7 @@ change, checkpoint. Each batched record has a preceding batch-start frame."
         (let* ((checkpoint-facts
                  (append (copy-tree (getf state :source-resource-fact))
                          (wal-copy-checkpoint-commit-ts-fields (getf state :source-checkpoint))
+                         (wal-outcome-time-fields (getf state :outcome-max-time))
                          fpw-fields logical-fields))
                (record-size (wal-checkpoint-record-size checkpoint-facts))
                (batch-start (wal-record-start-after cursor +wal-header-size+))

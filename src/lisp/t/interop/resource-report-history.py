@@ -17,14 +17,14 @@ def reports(directory):
         while offset < len(data):
             assert offset + 32 <= len(data), (path, offset)
             magic, version, kind, size, start, xid, crc = struct.unpack_from("<4sHHIQQI", data, offset)
-            assert magic == b"PGWL" and version >= 5 and size >= 32
+            assert magic == b"PGWL" and version == 9 and size >= 32
             assert start == segment * 16777216 + offset
             assert offset + size <= len(data)
             record = bytearray(data[offset:offset + size])
             record[28:32] = bytes(4)
             assert crc32c(record) == crc, (path, offset)
             if kind == 16:
-                assert version == 8 and xid == 0 and size == 64
+                assert version == 9 and xid == 0 and size == 64
                 assert record[32:40] == b"PGRES001" and record[60:64] == bytes(4)
                 found.append((start + size, timeline, struct.unpack_from("<5I", record, 40)))
             offset += size

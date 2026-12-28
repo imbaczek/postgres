@@ -169,7 +169,7 @@ def check_archive_records(data, segment, first, history, logical_start):
     while position < len(data):
         assert position + 32 <= len(data)
         magic, version, kind, size, start, _, _ = struct.unpack_from("<4sHHIQQI", data, position)
-        assert magic == b"PGWL" and version == 8 and size >= 32
+        assert magic == b"PGWL" and version == 9 and size >= 32
         assert start == segment * 16 * 1024 * 1024 + position
         record = data[position:position + size]
         assert len(record) == size
@@ -202,7 +202,7 @@ def check_archive_records(data, segment, first, history, logical_start):
 def check_oracle_fixtures():
     boundary = 16 * 1024 * 1024
 
-    def frame(kind, payload=b"", start=boundary, *, version=8):
+    def frame(kind, payload=b"", start=boundary, *, version=9):
         record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", version, kind, 32 + len(payload), start, 0, 0) + payload)
         struct.pack_into("<I", record, 28, crc32c(record))
         return record
@@ -449,7 +449,7 @@ def check_promotion_eor(target, source, expected):
         data = child_path(start).read_bytes()
         record = data[start % size:]
         assert len(record) == 56 and record[:4] == b"PGWL"
-        assert struct.unpack_from("<HHIQQ", record, 4) == (8, 13, 56, start, 0)
+        assert struct.unpack_from("<HHIQQ", record, 4) == (9, 13, 56, start, 0)
         checked_crc(record, 28)
         timestamp = (struct.unpack_from("<q", control, 60)[0] - 946684800) * 1000000
         assert struct.unpack_from("<qIIII", record, 32) == (timestamp, child, parent, 2, 0)
@@ -530,7 +530,7 @@ def damage_resume(target, change):
         assert flush == fork and flush % (16 * 1024 * 1024) + 64 <= 16 * 1024 * 1024
         records = []
         for kind, start in ((6, flush), (9, flush + 32)):
-            record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 8, kind, 32, start, 0, 0))
+            record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 9, kind, 32, start, 0, 0))
             struct.pack_into("<I", record, 28, crc32c(record))
             records.append(record)
         batch = b"".join(records)

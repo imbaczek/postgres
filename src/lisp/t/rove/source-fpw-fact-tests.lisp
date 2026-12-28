@@ -109,7 +109,7 @@
       (rove:ok (= (wal-record-end checkpoint) (getf after :through)))
       (rove:ok (equal saved (wal-checkpoint-record-snapshot checkpoint)))
       (rove:ok (unit-commit-ts-error-p (lambda () (physical-fpw-fact-next on off-record 1 history))))
-      (let ((nonterminal (make-wal-record :version 8 :type 6 :start 400 :end 432 :xid 0
+      (let ((nonterminal (make-wal-record :version +wal-version+ :type 6 :start 400 :end 432 :xid 0
                                           :payload (make-array 0 :element-type '(unsigned-byte 8)))))
         (rove:ok (unit-commit-ts-error-p
                   (lambda () (physical-fpw-fact-next after nonterminal 1 history)))))))
@@ -176,10 +176,10 @@
     (let* ((history (timeline-parse-history 3 (format nil "1 0/90 ancestor~%")))
            (*wal-fpw-state* :unchanged)
            (off (physical-fpw-fact-next nil (unit-fpw-change-record nil :start 32) 1 history))
-           (maintenance (make-wal-record :version 8 :type 9 :start 112 :end 144 :xid 0
+           (maintenance (make-wal-record :version +wal-version+ :type 9 :start 112 :end 144 :xid 0
                                          :payload (make-array 0 :element-type '(unsigned-byte 8))))
            (middle (physical-fpw-fact-next off maintenance 1 history))
-           (eor (make-wal-record :version 8 :type 13 :start 144 :end 200 :xid 0
+           (eor (make-wal-record :version +wal-version+ :type 13 :start 144 :end 200 :xid 0
                                  :payload (wal-encode-end-of-recovery-payload 0 3 1 1)))
            (child (physical-fpw-fact-next middle eor 3 history))
            (on (physical-fpw-fact-next child (unit-fpw-change-record t :start 232) 3 history)))

@@ -710,11 +710,6 @@ heaps have been registered."
     (setf (backend-maintenance-changes backend) nil
           (backend-maintenance-aborted-changes backend) nil)))
 
-(defstruct backend-savepoint
-  name portal-checkpoint relation-access-checkpoint heap-checkpoint foreign-key-state conflict-row-checkpoint
-  logical-checkpoint logical-bytes binary-required-database maintenance-checkpoint session-setting-bindings
-  catalog-checkpoint role-changes)
-
 (defun capture-backend-savepoint (backend name &optional (checkpoint (make-backend-savepoint)))
   "Fill CHECKPOINT with the backend state needed to roll back a savepoint."
   (setf (backend-savepoint-name checkpoint) name

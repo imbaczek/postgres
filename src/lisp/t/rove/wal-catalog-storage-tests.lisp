@@ -593,7 +593,7 @@
                      (cursor 0))
                  (with-wal-replay-staging ()
                    (flet ((record (type xid payload)
-                            (prog1 (make-wal-record :version 8 :type type :xid xid
+                            (prog1 (make-wal-record :version +wal-version+ :type type :xid xid
                                                     :start cursor
                                                     :end (+ cursor +wal-header-size+ (length payload))
                                                     :payload payload)
@@ -727,7 +727,7 @@
            (original (page-init (make-page)))
            (payload (wal-encode-relation-reset 7312 :main))
            (start (make-wal-record :type +wal-record-batch-start+ :xid 0 :payload #() :end 10))
-           (reset (make-wal-record :version 8 :type +wal-record-relation-reset+
+           (reset (make-wal-record :version +wal-version+ :type +wal-record-relation-reset+
                                    :xid 44 :payload payload :end 50)))
       (ensure-directories-exist (merge-pathnames "base/" directory))
       (unwind-protect
@@ -737,14 +737,14 @@
              (smgr-write 7312 0 original)
              (smgr-write 7312 1 original)
              (dolist (bad (list
-                           (make-wal-record :version 8 :xid 44 :payload #(0))
-                           (make-wal-record :version 8 :xid 44
+                           (make-wal-record :version +wal-version+ :xid 44 :payload #(0))
+                           (make-wal-record :version +wal-version+ :xid 44
                                             :payload (make-array 8 :element-type '(unsigned-byte 8)
                                                                    :initial-element 0))
-                           (make-wal-record :version 8 :xid 44
+                           (make-wal-record :version +wal-version+ :xid 44
                                             :payload (let ((bytes (copy-seq payload)))
                                                        (wal-set-u32 bytes 4 2) bytes))
-                           (make-wal-record :version 8 :xid 0 :payload payload)
+                           (make-wal-record :version +wal-version+ :xid 0 :payload payload)
                            (make-wal-record :version 7 :xid 44 :payload payload)))
                (rove:ok (handler-case (progn (wal-decode-relation-reset bad) nil) (error () t))))
              (with-wal-replay-staging ()
@@ -757,9 +757,9 @@
                (wal-replay-record reset)
                (let* ((image (make-wal-page-image :relfilenode 7312 :block 0
                                                   :page (page-init (make-page))))
-                      (one (make-wal-record :version 8 :type +wal-record-pages+ :end 100
+                      (one (make-wal-record :version +wal-version+ :type +wal-record-pages+ :end 100
                                             :payload (wal-encode-page-images (list image) 100)))
-                      (two (make-wal-record :version 8 :type +wal-record-pages+ :end 200
+                      (two (make-wal-record :version +wal-version+ :type +wal-record-pages+ :end 200
                                             :payload (wal-encode-page-images (list image) 200))))
                  (wal-replay-record one)
                  (wal-replay-record two)
@@ -773,7 +773,7 @@
                   (handler-case
                       (progn
                         (wal-replay-record
-                         (make-wal-record :version 8 :type +wal-record-commit+ :xid 44 :end 300
+                         (make-wal-record :version +wal-version+ :type +wal-record-commit+ :xid 44 :end 300
                                           :payload (wal-encode-commit-timestamp 0)))
                         nil)
                     (error (condition) (search "checksum mismatch" (princ-to-string condition))))

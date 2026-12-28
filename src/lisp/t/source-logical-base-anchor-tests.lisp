@@ -317,7 +317,7 @@
            (snapshot (source-logical-anchor-test-checkpoint t))
            (history (pg::timeline-parse-history 1 ""))
            (record (pg::make-wal-record
-                    :version 8 :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
+                    :version pg::+wal-version+ :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
                     :payload (pg::wal-encode-checkpoint-snapshot snapshot)))
            (anchored (pg::physical-logical-fact-next prior record 1 history))
            (manifest (list :end 376 :timeline 1
@@ -457,7 +457,7 @@
       (let* ((snapshot (source-logical-anchor-test-checkpoint enabled))
              (history (pg::timeline-parse-history 1 ""))
              (record (pg::make-wal-record
-                      :version 8 :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
+                      :version pg::+wal-version+ :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
                       :payload (pg::wal-encode-checkpoint-snapshot snapshot)))
              (prior (source-logical-anchor-test-fact enabled 0))
              (anchored (pg::physical-logical-fact-next prior record 1 history))
@@ -584,7 +584,7 @@
                          (progn (setf (getf prior :through) 376) prior)
                          (pg::physical-logical-fact-next
                           prior (pg::make-wal-record
-                                 :version 8 :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
+                                 :version pg::+wal-version+ :type pg::+wal-record-checkpoint+ :xid 0 :start 256 :end 376
                                  :payload (pg::wal-encode-checkpoint-snapshot snapshot))
                           1 history)))))
                (pg::*physical-receive-store* nil)

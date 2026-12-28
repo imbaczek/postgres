@@ -70,7 +70,7 @@ def pin_facts(control):
 def start(client, facts, name):
     sid, timeline, base, cursor, digest, manifest = facts
     sql = (f"START_REPLICATION SLOT {name} PHYSICAL {lsn(cursor)} "
-           f"(native_format 'pg_lisp_wal_8', proof_pin 'wire_proof', "
+           f"(native_format 'pg_lisp_wal_9', proof_pin 'wire_proof', "
            f"system_id '{sid}', timeline '{timeline}', base_lsn '{lsn(base)}', "
            f"prefix_digest '{digest}', manifest_digest '{manifest}')")
     query(client, sql)
@@ -166,7 +166,7 @@ def exercise(port, data, job, imported, control, source=None):
         assert slot('wire_temp') == [['t', 't', pid, lsn(cursor)]]
         rejected(witness, sql, '55006')
         rejected(witness, "SELECT pg_drop_replication_slot('wire_temp')", '55006')
-        release = (f"RELEASE_BOOTSTRAP SLOT wire_proof (native_format 'pg_lisp_wal_8', "
+        release = (f"RELEASE_BOOTSTRAP SLOT wire_proof (native_format 'pg_lisp_wal_9', "
                    f"system_id '{sid}', source_timeline '{timeline}', "
                    f"base_lsn '{lsn(base)}', manifest_digest '{facts[5]}')")
         rejected(witness, release, '55006')

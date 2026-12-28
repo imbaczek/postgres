@@ -578,22 +578,22 @@
     (let* ((history (list (pg::make-timeline-history-entry :timeline 1 :begin 0)))
            (first (pg::wal-logical-status-next
                    nil (pg::make-wal-record
-                        :version 8 :type pg::+wal-record-logical-decoding-status-change+
+                        :version pg::+wal-version+ :type pg::+wal-record-logical-decoding-status-change+
                         :xid 0 :start 32 :end 65
                         :payload (pg::wal-encode-logical-decoding-status-change t)) 1))
            (repeated (pg::wal-logical-status-next
                       first (pg::make-wal-record
-                             :version 8 :type pg::+wal-record-logical-decoding-status-change+
+                             :version pg::+wal-version+ :type pg::+wal-record-logical-decoding-status-change+
                              :xid 0 :start 100 :end 133
                              :payload (pg::wal-encode-logical-decoding-status-change t)) 1))
            (off (pg::wal-logical-status-next
                  repeated (pg::make-wal-record
-                           :version 8 :type pg::+wal-record-logical-decoding-status-change+
+                           :version pg::+wal-version+ :type pg::+wal-record-logical-decoding-status-change+
                            :xid 0 :start 200 :end 233
                            :payload (pg::wal-encode-logical-decoding-status-change nil)) 1))
            (later (pg::wal-logical-status-next
                    off (pg::make-wal-record
-                        :version 8 :type pg::+wal-record-logical-decoding-status-change+
+                        :version pg::+wal-version+ :type pg::+wal-record-logical-decoding-status-change+
                         :xid 0 :start 240 :end 273
                         :payload (pg::wal-encode-logical-decoding-status-change t)) 1)))
       (ok (= 65 (pg::wal-logical-status-on-start-lsn repeated)))
@@ -605,7 +605,7 @@
       (let* ((unknown (startup-on-test-state :on nil :end 152))
              (still-unknown (pg::wal-logical-status-next
                              unknown (pg::make-wal-record
-                                      :version 8 :type pg::+wal-record-logical-decoding-status-change+
+                                      :version pg::+wal-version+ :type pg::+wal-record-logical-decoding-status-change+
                                       :xid 0 :start 160 :end 193
                                       :payload (pg::wal-encode-logical-decoding-status-change t)) 1)))
         (ok (eq :unknown

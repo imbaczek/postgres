@@ -298,10 +298,15 @@ holding a portal snapshot must be allowed to run so it can release its pin."
     (ereport "55000" "transaction ID wraparound is waiting for a safe tuple freeze; retry the statement")))
 
 (defun xid-check-allocation-owner (owner)
-  "Require an optional allocation owner to be a backend without an existing XID."
-  (when owner
-    (unless (backend-p owner) (error "invalid XID allocation backend"))
-    (when (backend-xid owner) (error "backend already owns a transaction ID")))
+  "Reject reassignment and orphaned savepoint identities."
+  (etypecase owner
+    (null)
+    (backend
+     (when (backend-xid owner) (error "backend already owns a transaction ID")))
+    (backend-savepoint
+     (unless (and *backend* (backend-xid *backend*) (backend-savepoint-parent-xid owner)
+                  (not (backend-savepoint-outcome-xid owner)))
+       (error "invalid child transaction owner"))))
   (values))
 
 (defvar *maintenance-recovery-floor* nil)
@@ -320,9 +325,18 @@ holding a portal snapshot must be allowed to run so it can release its pin."
 Logical level always captures. At replica level, shared logical info, capture
 force, live slots, an arming slot or an unknown live-slot count require capture.
 The decision stays with the XID as its mutations arrive.
-When OWNER is supplied, publish its XID with the active registration and next
+When OWNER is a backend, publish its XID with the active registration and next
 counter under the XID lock and interrupt mask, so cleanup can find it."
   (xid-check-allocation-owner owner)
+  ;; Savepoint children never own row versions. The active top-level
+  ;; transaction already protects their epoch and owns logical capture.
+  (when (backend-savepoint-p owner)
+    (sb-sys:without-interrupts
+      (maintenance-recovery-floor-under-lock)
+      (let ((xid *next-xid*))
+        (setf *next-xid* (advance-full-xid xid)
+              (backend-savepoint-outcome-xid owner) xid)
+        (return-from xid-allocate-under-lock xid))))
   (when owner (wal-logical-info-initialize-backend-under-xid-lock owner))
   (let* ((xid *next-xid*)
          (next (advance-full-xid xid))
@@ -344,7 +358,7 @@ counter under the XID lock and interrupt mask, so cleanup can find it."
 
 (defun assign-xid (&optional owner)
   "Allocate an XID, optionally publishing it to OWNER before releasing the XID lock.
-Without an owner, the caller remains responsible for releasing the active XID."
+A savepoint owner uses its parent's active registration. Without an owner, the caller remains responsible for releasing the active XID."
   (prevent-recovery-write "transaction ID assignment")
   (when *wal-ready* (wal-check-healthy))
   (let ((oldest (catalog-oldest-relfrozenxid)))

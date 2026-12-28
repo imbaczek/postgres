@@ -722,6 +722,7 @@ checksum qualification in a copied recovery base."
         (error "base checkpoint control differs from manifest"))
       (physical-recovery-check-checkpoint-resources snapshot metadata)
       (setf (getf manifest :source-checkpoint) snapshot
+            (getf manifest :outcome-max-time) (getf snapshot :outcome-max-time)
             (getf manifest :base-source-checkpoint) (copy-tree snapshot)))
     (when (getf (getf manifest :source-checkpoint) :resource-parameters)
       (setf (getf manifest :source-resource-fact)

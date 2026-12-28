@@ -557,7 +557,7 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.wal"))):
         if data[offset:offset + 4] != b"PGWL":
             raise SystemExit("invalid WAL while inspecting checkpoint images")
         version = struct.unpack_from("<H", data, offset + 4)[0]
-        if version != 8:
+        if version != 9:
             raise SystemExit("unsupported WAL version while inspecting checkpoint images")
         record_type = struct.unpack_from("<H", data, offset + 6)[0]
         length = struct.unpack_from("<I", data, offset + 8)[0]
@@ -934,7 +934,7 @@ elif mode in ("final-length", "final-inflated", "final-checksum",
     path, segment, offset, length, data = records[-1]
     record_type = struct.unpack_from("<H", data, offset + 6)[0]
     version = struct.unpack_from("<H", data, offset + 4)[0]
-    if version != 8 or record_type not in (2, 3, 4, 5):
+    if version != 9 or record_type not in (2, 3, 4, 5):
         raise SystemExit(f"last durable record is not a terminal record: type={record_type} version={version} length={length}")
     if record_type == 4:
         helpers = Path(sys.argv[3])

@@ -478,6 +478,14 @@ An accepted completion reads committed while its raw status remains IN_PROGRESS.
             ((:accepted :committed) +clog-committed+))
           (clog-read-status-under-lock xid)))))
 
+(defun clog-outcome-pending-p (xid)
+  "Distinguish an open transaction from an ordered commit or abort.
+A reserved CLOG encoding cannot prove an outcome for WAL publication."
+  (let ((status (clog-get xid)))
+    (cond ((= status +clog-in-progress+) t)
+          ((or (= status +clog-committed+) (= status +clog-aborted+)) nil)
+          (t (error "invalid CLOG status ~d for active transaction ~d" status xid)))))
+
 (defun clog-get-for-visibility (xid)
   (declare (optimize (speed 3)) (inline clog-window-status))
   (let ((cache *clog-terminal-status-cache*))

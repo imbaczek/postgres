@@ -16,7 +16,9 @@ def checkpoint_layout(data):
     assert data[:8] == b"PGCKPT02"
     flags = int.from_bytes(data[84:88], "little")
     resource_end = len(data) - (8 if flags & 4 else 0) - (16 if flags & 128 else 0)
-    assert resource_end in (88, 136) and flags <= 255
+    if flags & 256:
+        resource_end -= 8
+    assert resource_end in (88, 136) and flags <= 511
     assert not flags & 16 or flags & 8
     assert not flags & 64 or flags & 32
     if flags & 4:
@@ -73,7 +75,7 @@ def source_fpw_fact(data, applied, applied_timeline):
     assert 1 <= fact["coverage_timeline"] <= fact["witness_timeline"] <= fact["through_timeline"]
     assert (fact["through"], fact["through_timeline"]) == (applied, applied_timeline)
     assert start // (16 * 1024 * 1024) == (end - 1) // (16 * 1024 * 1024)
-    assert (end - start - 32 in (88, 96, 104, 112, 136, 144, 152, 160)) if checkpoint else (end - start == 48)
+    assert (end - start - 32 in (88, 96, 104, 112, 120, 136, 144, 152, 160, 168)) if checkpoint else (end - start == 48)
     if disabled:
         position, timeline = fact["last_disable_start"], fact["last_disable_timeline"]
         assert fact["coverage_start"] <= position <= start

@@ -115,6 +115,7 @@
                      (:file "xact-relation-locks")
                      (:file "xact-logical-capture")
                      (:file "xact-snapshot-export")
+                     (:file "subxact")
                      (:file "xact-lifecycle")
                      (:file "xid-reservation")
                      (:file "running-xacts")))

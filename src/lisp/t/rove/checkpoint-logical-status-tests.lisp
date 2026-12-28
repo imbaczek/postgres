@@ -94,7 +94,7 @@
            (record (make-wal-record :version 7 :type +wal-record-checkpoint+
                                     :xid 0 :start 64 :end (getf snapshot :end) :payload bytes)))
       (rove:ok (unit-commit-ts-error-p (lambda () (wal-checkpoint-record-snapshot record))))
-      (setf (wal-record-version record) 8)
+      (setf (wal-record-version record) +wal-version+)
       (rove:ok (equal snapshot (wal-checkpoint-record-snapshot record)))
       (setf (aref bytes 7) (char-code #\1))
       (rove:ok (unit-commit-ts-error-p (lambda () (wal-decode-checkpoint-snapshot bytes)))))))

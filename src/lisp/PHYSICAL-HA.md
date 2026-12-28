@@ -11,7 +11,7 @@ when each recorded check ran.
 
 | Artifact | Current baseline |
 | --- | --- |
-| Native WAL and physical stream | Stored records use WAL8. Native peers negotiate `pg_lisp_wal_8`. Upgrade both peers before reconnecting them. |
+| Native WAL and physical stream | Stored records use WAL9. Both native peers negotiate `pg_lisp_wal_9`. Use a fresh cluster and a backup from this format. |
 | Primary WAL control and checkpoint payload | `PGWAL6` with the `timeline` namespace. A nonzero checkpoint end requires a matching `PGCKPT02` copy with the recorded start and timeline. Individual optional fields within that copy still allow unknown values. |
 | Primary WAL filenames | Server startup requires 24 hexadecimal digits followed by `.wal`, with the timeline in the first eight digits. The receive spool has its own naming contract. |
 | Archived WAL ancestry | Full segments use timeline-qualified `.wal` names and fork prefixes use timeline-qualified `.wal.partial` names. Restore requires the matching qualified archive proof. |
@@ -5906,7 +5906,7 @@ base boundary, requested record end and cumulative received-prefix checksum:
 
 ```
 START_REPLICATION PHYSICAL lsn
- (native_format 'pg_lisp_wal_8', proof_pin 'private_pin', system_id '...', timeline '1',
+ (native_format 'pg_lisp_wal_9', proof_pin 'private_pin', system_id '...', timeline '1',
  base_lsn '...', prefix_digest '...')
 ```
 

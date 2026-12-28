@@ -56,7 +56,7 @@
 (deftest source-xids-anchor-and-gap-tracking-follow-replay-order
     (let* ((anchor (pg::running-xacts-anchor
                     (list :next-xid 8 :running '(3 7) :complete t) 100))
-           (advanced (pg::running-xacts-advance anchor 12 200 :committed-xid 7)))
+           (advanced (pg::running-xacts-advance anchor 12 200 :finished-xid 7)))
       (ok (equal '(3 8 9 10 11) (getf advanced :running)))
       (ok (= 12 (getf advanced :next-xid)))
       (ok (= 100 (getf advanced :anchor)))
@@ -91,12 +91,12 @@
     (let* ((anchor (pg::running-xacts-anchor
                     (list :next-xid 10 :running '(3 9) :complete t) 100))
            (metadata (pg::running-xacts-advance anchor 10 150))
-           (terminal (pg::running-xacts-advance metadata 10 200 :committed-xid 3)))
+           (terminal (pg::running-xacts-advance metadata 10 200 :finished-xid 3)))
       (ok (equal '(3 9) (getf metadata :running)))
       (ok (equal '(9) (getf terminal :running)))
       (ok (equal '(3 9) (getf anchor :running)))
       (ok (intake-fails-p
-           (lambda () (pg::running-xacts-advance anchor 10 200 :committed-xid 10)))))
+           (lambda () (pg::running-xacts-advance anchor 10 200 :finished-xid 10)))))
   (let* ((anchor (pg::running-xacts-anchor
                   (list :next-xid 18446744073709551615 :running nil :complete t) 100))
          (last (pg::running-xacts-advance anchor 18446744073709551616 200)))
@@ -134,7 +134,7 @@
         (setf (first bad) :unexpected)
         (ok (intake-fails-p (lambda () (pg::running-xacts-check-state bad)))))))
 
-(deftest running-xacts-native-record-requires-wal8-and-empty-metadata-batch
+(deftest running-xacts-native-record-requires-current-wal-and-empty-metadata-batch
     (let* ((payload (pg::wal-encode-running-xacts 10 '(3 9) t))
            (bytes (pg::wal-encode-record pg::+wal-record-running-xacts+ 0 32 payload))
            (record (pg::wal-decode-record bytes 32)))
@@ -193,6 +193,29 @@
               (push (pg::wal-running-xacts-record-info record) records))))
          (ok (equal (list writer) (getf (first records) :running)))
          (ok (member waiting pg::*active-xids*) "snapshot filtering preserves transaction ownership")))))
+
+(deftest source-running-snapshot-rejects-unknown-outcomes
+    (call-with-wal-allocation-fixture
+     (lambda ()
+       (let* ((writer (pg::assign-xid)) (other (pg::assign-xid)) (before pg::*wal-end-lsn*))
+         (pg::clog-set other 3)
+         (ok (intake-fails-p
+              (lambda ()
+                (sb-thread:with-mutex (pg::*wal-lock*)
+                  (pg::wal-append-running-xacts-under-lock writer)))))
+         (ok (= before pg::*wal-end-lsn*))
+         (pg::clog-set other pg::+clog-in-progress+)
+         (pg::wal-publish-abort other)
+         (ok (= pg::+clog-aborted+ (pg::clog-get other)))
+         (sb-thread:with-mutex (pg::*wal-lock*)
+           (pg::wal-append-running-xacts-under-lock writer)
+           (pg::wal-flush))
+         (let ((running nil))
+           (pg::wal-scan
+            (lambda (record)
+              (when (= (pg::wal-record-type record) pg::+wal-record-running-xacts+)
+                (setf running (getf (pg::wal-running-xacts-record-info record) :running)))))
+           (ok (equal (list writer) running)))))))
 
 (deftest source-running-snapshot-holds-wal-and-xid-locks-through-insertion
     (call-with-wal-allocation-fixture

@@ -4,6 +4,16 @@
 
 (declaim (ftype function wal-validate-logical-binary-capability-under-lock))
 
+(defun wal-create-restore-point (name)
+  "Flush a named bookmark and all earlier accepted WAL before returning its end."
+  (with-wal-publication-fence (begin-publication)
+    (wal-settle-page-publications-under-lock)
+    (let ((payload (wal-encode-restore-point name (postgres-current-timestamp))))
+      (begin-publication)
+      (wal-append-batch-start)
+      (prog1 (wal-append-record +wal-record-restore-point+ 0 payload)
+        (wal-flush)))))
+
 (defun wal-admit-transaction-under-lock (xid logical-changes &key catalog-payload synchronous-p)
   "Prepare and queue a transaction's pages and CLOG completion under WAL lock.
 Reserve against the planned terminal end before attempting insertion. Publish
@@ -65,6 +75,7 @@ This helper does not flush the new owner or provide an acceptance receipt."
           (clog-begin-reserved-commit-under-wal-lock completion publication)
           (wal-test-pause :before-terminal-append)
           (let ((end (wal-append-record type xid payload)))
+            (wal-note-outcome-under-lock timestamp)
             (clog-publish-reserved-commit-under-wal-lock completion publication end)
             (wal-test-pause :before-page-publication-transfer)
             (wal-publish-page-publication-under-lock publication end)

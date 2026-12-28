@@ -43,7 +43,7 @@ def records(archive, start, end, timeline=1):
         assert offset <= len(data) <= SEGMENT
         while offset < len(data) and start < end:
             magic, version, kind, size, address, xid, crc = HEADER.unpack_from(data, offset)
-            assert magic == b"PGWL" and version == 8 and address == start
+            assert magic == b"PGWL" and version == 9 and address == start
             raw = bytearray(data[offset:offset + size])
             assert len(raw) == size >= HEADER.size and start + size <= end
             struct.pack_into("<I", raw, 28, 0)
@@ -105,6 +105,120 @@ def close_segment(db, archive, end, timeline=1):
     wait_for("closed WAL archive proof", proof.is_file, timeout=60)
 
 
+def outcomes(wal, base):
+    """Keep ordered positions and pre-batch visibility separate."""
+    applied = base
+    previous = None
+    for kind, start, end, xid, data in wal:
+        if kind == 6:
+            previous = applied
+            continue
+        if kind in (1, 7, 10, 11, 15, 20):
+            continue
+        assert previous is not None, (kind, start)
+        if kind in (2, 19, 21, 22) or (kind in (3, 8) and xid):
+            timestamp, = struct.unpack_from("<q", data)
+            parent, name = 0, None
+            if kind == 21:
+                assert len(data) == 16
+                parent, = struct.unpack_from("<Q", data, 8)
+                assert parent == 0 or 3 <= parent < xid
+            elif kind == 22:
+                assert 9 <= len(data) <= 71 and xid == 0
+                name = data[8:].decode()
+            elif kind in (8, 19):
+                count, size = struct.unpack_from("<IQ", data, 8)
+                assert len(data) == 20 and count > 0 and size > 0
+            elif kind == 3:
+                deletes, = struct.unpack_from("<I", data, 8)
+                size, = struct.unpack_from("<I", data, 12 + 4 * deletes)
+                assert len(data) == 16 + 4 * deletes + size
+            else:
+                assert kind == 2 and len(data) == 8
+            assert xid >= 3 or kind == 22
+            yield dict(kind=kind, xid=xid, timestamp=timestamp, parent=parent, name=name,
+                       start=start, end=end, before=previous)
+        applied, previous = end, None
+
+
+def bookmark(db, name):
+    end = lsn(db.query(f"SELECT pg_create_restore_point('{name}')")[0][0])
+    assert end <= flush(db)
+    return end
+
+
+def begin_xid(db):
+    db.query("BEGIN")
+    return int(db.query("SELECT pg_current_xact_id()")[0][0])
+
+
+def child_attempts(db):
+    parent = begin_xid(db)
+    db.query("UPDATE events SET label='parent' WHERE id=2")
+    db.query("SAVEPOINT outer_attempt")
+    db.query("INSERT INTO events VALUES (21,'outer')")
+    db.query("SAVEPOINT inner_attempt")
+    db.query("INSERT INTO events VALUES (22,'inner')")
+    db.query("ROLLBACK TO outer_attempt")
+    db.query("INSERT INTO events VALUES (23,'retry')")
+    assert db.observe("SELECT 1 / 0")[:2] == ("error", "22012")
+    db.query("ROLLBACK TO outer_attempt")
+    db.query("INSERT INTO events VALUES (4,'released')")
+    db.query("RELEASE outer_attempt")
+    db.query("COMMIT")
+    assert db.query("SELECT id FROM events ORDER BY id") == [["1"], ["2"], ["4"]]
+    return parent
+
+
+def prove_outcomes(archive, base, horizon, xids, names):
+    ordered = list(outcomes(records(archive, base, horizon), base))
+    assert [(r["end"], r["name"]) for r in ordered if r["kind"] == 22] == names
+    events = [r for r in ordered if r["kind"] != 22]
+    assert [r["kind"] for r in events] == [2, 3, 2, 21, 21, 21, 21, 2, 2], events
+    kept, ddl, change, aborted, inner, outer, retry, parent, older = events
+    assert (aborted["xid"], parent["xid"], older["xid"]) == xids
+    assert aborted["parent"] == 0 and older["xid"] < change["xid"]
+    assert inner["parent"] == outer["xid"]
+    assert outer["parent"] == retry["parent"] == parent["xid"]
+    assert len({r["xid"] for r in events}) == len(events)
+    assert kept["end"] < ddl["end"] < change["end"]
+    assert [r["kind"] for r in events if r["xid"] > parent["xid"]] == [21, 21, 21]
+    print("WAL9 ordered row, catalog, abort, savepoint, retry, release and bookmark proof PASS")
+    return ordered
+
+
+def check_bookmark_crash():
+    with native(()) as server:
+        server.start()
+        with closing(Connection(server.port)) as db:
+            db.query("CREATE TABLE durable (id integer PRIMARY KEY)")
+            db.query("CHECKPOINT")
+            start = flush(db)
+            db.query("SET synchronous_commit=off")
+            db.query("INSERT INTO durable VALUES (1)")
+            end = bookmark(db, "settled")
+            process = server.process
+            server.stop(immediate=True)
+            assert process.returncode == -9
+        ordered = list(outcomes(records(server.data / "pg_wal", start, end), start))
+        assert [r["kind"] for r in ordered] == [2, 22] and ordered[1]["name"] == "settled"
+        server.start()
+        with closing(Connection(server.port)) as db:
+            assert db.query("SELECT * FROM durable") == [["1"]]
+            db.query("CHECKPOINT")
+            assert checkpoint_maximum(server.data) == ordered[0]["timestamp"]
+    print("Durable restore point after asynchronous acceptance and WAL replay PASS")
+
+
+def checkpoint_maximum(data):
+    checkpoint = bytes.fromhex((data / "global/pg_wal_control").read_text().split()[6])
+    assert checkpoint[:8] == b"PGCKPT02"
+    flags, = struct.unpack_from("<I", checkpoint, 84)
+    assert flags & 256
+    maximum, = struct.unpack_from("<q", checkpoint, len(checkpoint) - (24 if flags & 128 else 8))
+    return maximum
+
+
 def history(root):
     archive = root / "archive"
     archive.mkdir(mode=0o700)
@@ -119,13 +233,33 @@ def history(root):
             base = flush(db)
             db.query("INSERT INTO events VALUES (2,'kept')")
             db.query("CREATE TABLE kept (k integer)")
-            prior = flush(db)
-            db.query("UPDATE events SET label='changed' WHERE id=1")
-            update = flush(db)
+            assert db.query("SELECT pg_create_restore_point(NULL::text)") == [[None]]
+            for invalid in ("", "é" * 32):
+                assert db.observe(f"SELECT pg_create_restore_point('{invalid}')")[:2] == ("error", "22023")
+            name = "phase.Å"
+            marks = [(bookmark(db, name), name)]
+            with closing(Connection(source.port)) as other:
+                older = begin_xid(other)
+                prior = flush(db)
+                db.query("UPDATE events SET label='changed' WHERE id=1")
+                update = flush(db)
+                marks.append((bookmark(db, name), name))
+                aborted = begin_xid(db)
+                db.query("INSERT INTO events VALUES (20,'aborted')")
+                db.query("ROLLBACK")
+                parent = child_attempts(db)
+                other.query("UPDATE events SET label='older' WHERE id=1")
+                other.query("COMMIT")
+            horizon = flush(db)
+            db.query("CHECKPOINT")
+            maximum = checkpoint_maximum(source.data)
             db.query("CREATE TABLE later (k integer)")
             db.query("DELETE FROM events WHERE id=2")
             db.query("INSERT INTO events VALUES (3,'excluded')")
             close_segment(db, archive, flush(db))
+    ordered = prove_outcomes(archive, base, horizon, (aborted, parent, older), marks)
+    assert maximum == max(r["timestamp"] for r in ordered if r["kind"] != 22)
+    print(f"Checkpoint outcome coverage through {maximum} PASS")
     batch = list(records(archive, prior, update))
     assert batch[-1][0] == 2 and batch[-1][2] == update and len(batch) >= 3, batch[-1][:4]
     print(f"backup={position(base)} update={position(batch[-1][1])} end={position(update)}")
@@ -134,7 +268,7 @@ def history(root):
     first = max(i for i, record in enumerate(batch) if record[0] == 6)
     assert batch[first + 1][0] == 1
     return dict(base=base, prior=batch[first][1], page=batch[first + 1][1],
-                start=batch[-1][1], end=update)
+                start=batch[-1][1], end=update, outcomes=ordered)
 
 
 def options(root, selector, inclusive=True, timeline="latest", action="pause"):
@@ -230,6 +364,7 @@ def main():
     spec = root / "history.json"
     if not spec.exists():
         spec.write_text(json.dumps(history(root)))
+    check_bookmark_crash()
     check_immediate(root)
     check_lsn(root, json.loads(spec.read_text()))
     if args.root is None:

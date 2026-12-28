@@ -59,7 +59,7 @@ def main():
         assert len(extended) == 415
         control.write_bytes(extended)
         assert utility["recovery_phase"](root) == 3
-        for payload_size in (104, 112, 152, 160):
+        for payload_size in (104, 112, 120, 152, 160, 168):
             end = 32 + 32 + payload_size
             fpw_fact = struct.pack("<8sIIQQIIQQIIQ", b"PGFPWFC1", 3, 0,
                                    32, end, 1, 1, 32, end, 1, 0, 0)

@@ -567,6 +567,18 @@ Compiled expressions can provide the resolved operator to skip string dispatch."
     (ereport "55000" "recovery is in progress"
              :hint "WAL control functions cannot be executed during recovery.")))
 
+(defun sql-create-restore-point (name)
+  "Only a superuser may create a durable restore point on the primary."
+  (sql-strict-let ((name name))
+    (unless (nth-value 1 (sql-current-role-identity))
+      (ereport "42501" "permission denied for function pg_create_restore_point"))
+    (check-sql-current-wal-position)
+    (when (eq *wal-level* :minimal)
+      (ereport "55000" "WAL level not sufficient for creating a restore point"))
+    (unless (and (<= 1 (length (string->bytes name)) 63) (not (find (code-char 0) name)))
+      (ereport "22023" "restore point name must contain 1 to 63 non-NUL bytes"))
+    (wal-create-restore-point name)))
+
 (defun sql-current-wal-lsn ()
   (check-sql-current-wal-position)
   (sb-thread:with-mutex (*wal-lock*)
@@ -666,7 +678,7 @@ Compiled expressions can provide the resolved operator to skip string dispatch."
 (defun sql-current-xact-id ()
   "Assign and return the current top-level transaction ID."
   (prevent-recovery-primary-operation "pg_current_xact_id()")
-  (get-current-xid))
+  (get-current-top-xid))
 
 (defun sql-current-xact-id-if-assigned ()
   "Read the current top-level transaction ID without assigning it."

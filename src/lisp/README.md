@@ -245,12 +245,10 @@ with IEEE CRC-32 checksums is incompatible; there is no legacy checksum reader.
 Native WAL checkpoints preserve source counters, checkpoint time
 and explicit start/end/redo positions in the record and the CRC-checked WAL
 control copy. The copy advances only after data/CLOG sync. Startup requires
-WAL8 and PGWAL6 control data. A nonzero checkpoint end requires a matching
-PGCKPT02 copy.
-Native streaming uses the experimental `pg_lisp_wal_8` format. End-of-recovery
-syntax and read-only timeline checks use that same format; operational promotion
-remains unfinished.
-This does not provide C WAL or control-file disk compatibility.
+WAL9 and PGWAL6 control data. A nonzero checkpoint end requires a matching
+PGCKPT02 copy. Native streaming uses `pg_lisp_wal_9`. This format includes
+transaction outcome coverage, abort records and named restore points.
+Native WAL and control files are incompatible with C PostgreSQL disk formats.
 During startup recovery and physical standby replay, page records for a batch
 are validated and staged in a spool that spills above 4 MiB. After the terminal
 record is validated, replay validates the spool before applying its page records
@@ -2450,7 +2448,7 @@ storage supports child timelines and promotion across crashes. Standard follow
 configuration and rewind/rejoin remain unfinished.
 
 Native follow starts an unnamed stream with `START_REPLICATION PHYSICAL <lsn>`
-and options including `native_format 'pg_lisp_wal_8'` and exactly one private
+and options including `native_format 'pg_lisp_wal_9'` and exactly one private
 `proof_pin`. The optional `SLOT <public>` form claims an existing public slot.
 START without `proof_pin` also returns `0A000`; PREPARE, RELEASE and saved
 control continue to use private pins. Format 8 adds compact transactional storage

@@ -93,7 +93,7 @@ def save_expected(target, output):
 def read_record(root, child, start, length, kind):
     data = path_for(root, child, start).read_bytes()[start % SIZE:start % SIZE + length]
     assert len(data) == length and data[:4] == b"PGWL"
-    assert struct.unpack_from("<HHIQQ", data, 4) == (8, kind, length, start, 0)
+    assert struct.unpack_from("<HHIQQ", data, 4) == (9, kind, length, start, 0)
     crc(data, 28)
     return data
 
@@ -202,7 +202,7 @@ def checkpoint_bytes(expected):
     if resources is not None:
         snapshot[88:120] = b"PGRES001" + struct.pack("<5I", *resources["parameters"]) + bytes(4)
         struct.pack_into("<QII", snapshot, 120, resources["lsn"], resources["timeline"], 0)
-    record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 8, 4, size, start, 0, 0) + snapshot)
+    record = bytearray(struct.pack("<4sHHIQQI", b"PGWL", 9, 4, size, start, 0, 0) + snapshot)
     struct.pack_into("<I", record, 28, crc32c(record))
     return start, record
 

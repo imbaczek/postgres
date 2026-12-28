@@ -17,11 +17,18 @@
 
 ;;; ---- per-backend transaction state ----
 
-(defun get-current-xid ()
+(defun get-current-top-xid ()
   "Return the backend's XID, allocating and publishing one to it if needed."
   (when (backend-role-changes *backend*)
     (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
   (or (backend-xid *backend*) (assign-xid *backend*)))
+
+(defun get-current-xid ()
+  "Assign any writable savepoint ancestors and return the heap owner."
+  (let ((xid (get-current-top-xid)) (stack (backend-savepoints *backend*)))
+    (when (and stack (not (backend-savepoint-outcome-xid (first stack))))
+      (assign-savepoint-xids stack xid))
+    xid))
 
 (defun ensure-recovery-reader-identity (backend)
   "Register BACKEND's virtual reader ID, allocating one if needed.
@@ -553,23 +560,29 @@ Run outside publication locks, clean up the transaction, then handle the outcome
 
 (defun abort-transaction ()
   (ensure-exported-snapshot-scope-can-end *backend*)
-  (let ((b *backend*))
+  (let* ((b *backend*) (xid (backend-xid b)))
     (unwind-protect
          (prepare-backend-portal-transaction-end b)
       (sb-sys:without-interrupts
-        (when (backend-xid b)
-          (when (= (clog-get (backend-xid b)) +clog-in-progress+)
-            (clog-set (backend-xid b) +clog-aborted+ :fsync t))
-          (when (= (clog-get (backend-xid b)) +clog-aborted+)
-            (publish-maintenance-changes b nil))
-          (release-xid (backend-xid b)))
-        (finish-backend-transaction b nil))))
+        (unwind-protect
+             (when xid
+               (abort-savepoint-attempts b)
+               (cond
+                 (*wal-ready* (wal-publish-abort xid))
+                 ((= (clog-get xid) +clog-in-progress+)
+                  (clog-set xid +clog-aborted+ :fsync t)))
+               (when (and (not *wal-poisoned*) (= (clog-get xid) +clog-aborted+))
+                 (publish-maintenance-changes b nil)))
+          (unwind-protect
+               (when xid (release-xid xid))
+            (finish-backend-transaction b nil))))))
   (values))
 
 (defun abort-transaction-block ()
   "Abort resources immediately while retaining the explicit failed-block status."
   (let ((explicit (backend-explicit *backend*)))
     (when (and explicit (backend-savepoints *backend*))
+      (abort-savepoint-attempts *backend* (first (backend-savepoints *backend*)))
       (set-backend-state *backend* :aborted)
       (return-from abort-transaction-block (values)))
     (let ((*preserve-failed-extended-portals* explicit)

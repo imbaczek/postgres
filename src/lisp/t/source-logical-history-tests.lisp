@@ -233,7 +233,7 @@
       (call-with-fpw-wal-fixture
        (lambda ()
          (let* ((config (follow-binding-test-config)) (binding (fifth config))
-                                                      (record (pg::make-wal-record :version 8 :type 18 :start 63 :end 96 :xid 0
+                                                      (record (pg::make-wal-record :version pg::+wal-version+ :type 18 :start 63 :end 96 :xid 0
                                                                                    :payload (pg::wal-encode-logical-decoding-status-change enabled)))
                                                       (fact (pg::physical-logical-fact-next nil record 1 (pg::timeline-parse-history 1 "")))
                                                       (base (list :system-id 42 :timeline 1 :manifest-digest 77 :checkpoint 64 :end 64
@@ -315,7 +315,7 @@
              (binding (fifth config))
              (anchor (same-timeline-follow-anchor 128 555 456 2))
              (tuple (list 42 1 64 128 555 64 #xCBF29CE484222325 2 123 77 nil))
-             (record (pg::make-wal-record :version 8 :type 18 :start 0 :end 33 :xid 0
+             (record (pg::make-wal-record :version pg::+wal-version+ :type 18 :start 0 :end 33 :xid 0
                                           :payload (pg::wal-encode-logical-decoding-status-change enabled)))
              (fact (pg::physical-logical-fact-next nil record 1 (pg::timeline-parse-history 1 ""))))
         (setf (getf anchor :base) 64

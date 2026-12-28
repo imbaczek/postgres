@@ -3,7 +3,7 @@
 (defun source-logical-persistence-facts ()
   (let ((history (pg::timeline-parse-history 1 "")))
     (labels ((record (enabled start)
-               (pg::make-wal-record :version 8 :type 18 :xid 0 :start start :end (+ start 33)
+               (pg::make-wal-record :version pg::+wal-version+ :type 18 :xid 0 :start start :end (+ start 33)
                                     :payload (pg::wal-encode-logical-decoding-status-change enabled))))
       (let* ((off (pg::physical-logical-fact-next nil (record nil 32) 1 history))
              (on (pg::physical-logical-fact-next off (record t 112) 1 history))

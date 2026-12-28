@@ -40,6 +40,7 @@ Zero is valid when every registered snapshot is covered."
       (t (member type (list +wal-record-batch-start+ +wal-record-pages+
                             +wal-record-logical-changes+ +wal-record-xid-reservation+
                             +wal-record-running-xacts+ +wal-record-parameter-change+
+                            +wal-record-abort+ +wal-record-restore-point+
                             +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+))))))
 
 (defun physical-row-replay-check-covered-commit (record snapshots)
@@ -61,7 +62,7 @@ A violation is an error; the outer replay path fences recovery."
   ;; Unknown, maintenance and contributor-free images cannot pass a reader.
   ;; The horizon comes from incomplete snapshots only.  An old aborted page
   ;; contributor may be below a covered snapshot's xmax and absent from XIP;
-  ;; native ABORT has no WAL record.
+  ;; recovery can see an incomplete transaction at the end of WAL.
   (every (lambda (image)
            (let ((xids (wal-page-image-xids image)))
              (and (eq :row (wal-page-image-provenance image)) xids

@@ -35,6 +35,9 @@ def checkpoint(data):
     facts = dict(start=start, end=end, redo=redo, next_xid=xid,
                  reserved_through=reserved, next_oid=oid if known_oid else None,
                  time=timestamp, timeline=timeline, previous=previous, active=active)
+    if tail & 256:
+        offset = len(data) - (24 if tail & 128 else 8)
+        facts["outcome_max_time"], = struct.unpack_from("<q", data, offset)
     if resources is not None:
         facts["resource_fact"] = resources
     if commit_ts is not None:
@@ -74,7 +77,7 @@ def read_copy(pgdata):
         stream.seek(facts["start"] % 16777216)
         record = bytearray(stream.read(32 + len(data)))
     magic, wal_version, kind, size, start, xid, crc = struct.unpack_from("<4sHHIQQI", record)
-    assert wal_version == 8
+    assert wal_version == 9
     assert (magic, kind, size, start, xid) == (b"PGWL", 4, 32 + len(data), facts["start"], 0)
     struct.pack_into("<I", record, 28, 0)
     assert crc32c(record) == crc and record[32:] == data
@@ -107,7 +110,7 @@ def convert_fixture(pgdata, facts, payload, fixture):
         with segment.open("r+b") as stream:
             stream.seek(offset)
             record = bytearray(stream.read(facts["end"] - facts["start"]))
-            struct.pack_into("<H", record, 4, 7)
+            struct.pack_into("<H", record, 4, 8)
             struct.pack_into("<I", record, 28, 0)
             struct.pack_into("<I", record, 28, crc32c(record))
             stream.seek(offset)

@@ -129,6 +129,9 @@ ordered source evidence, not target CLOG or later WAL."
   (running-xacts-check (getf state :next-xid) (getf state :running)
                        (getf state :complete)))
 
+;;; Historical note on the WAL8 algorithm below. WAL9 introduces an
+;;; ordered abort record, so both outcomes now retire their identity.
+
 ;;; Return a new state without changing STATE.  Advance monotonically through
 ;;; WAL positions and actual next-XID values, adding newly assigned XIDs to a
 ;;; conservative set.  If the bound is exceeded, discard the set and mark it
@@ -138,14 +141,15 @@ ordered source evidence, not target CLOG or later WAL."
 ;;; record, so aborted XIDs can remain in the set; a later exact anchor clears
 ;;; that stale membership.
 
-(defun running-xacts-advance (state next through &key committed-xid)
-  "Preserve complete coverage as a conservative superset, not exact live membership.
-NIL state stays unknown until an anchor. Inferred XIDs may already have aborted."
+(defun running-xacts-advance (state next through &key finished-xid)
+  "Remove only ordered commits and aborts from the conservative superset.
+NIL stays unknown until an anchor. Released children need no independent
+terminal and can remain in the set until the next exact anchor."
   (unless (and (running-xacts-next-p next)
                (typep through '(unsigned-byte 64))
-               (or (null committed-xid)
-                   (and (running-xacts-normal-xid-p committed-xid)
-                        (< committed-xid next))))
+               (or (null finished-xid)
+                   (and (running-xacts-normal-xid-p finished-xid)
+                        (< finished-xid next))))
     (error "invalid source transaction progress"))
   (unless state (return-from running-xacts-advance nil))
   (running-xacts-check-state state)
@@ -153,7 +157,7 @@ NIL state stays unknown until an anchor. Inferred XIDs may already have aborted.
                (>= through (getf state :through)))
     (error "source transaction progress moved backwards"))
   (let* ((result (copy-list state))
-         (running (remove committed-xid (getf state :running)))
+         (running (remove finished-xid (getf state :running)))
          (count (length running))
          (added nil)
          (complete (getf state :complete)))
@@ -161,7 +165,7 @@ NIL state stays unknown until an anchor. Inferred XIDs may already have aborted.
       (loop for xid = (getf state :next-xid)
               then (canonical-next-full-xid (1+ xid))
             while (< xid next)
-            unless (eql xid committed-xid)
+            unless (eql xid finished-xid)
               do (incf count)
                  (when (> count +running-xacts-limit+)
                    (setf complete nil)
@@ -219,14 +223,13 @@ NIL state stays unknown until an anchor. Inferred XIDs may already have aborted.
 (defun wal-append-running-xacts-under-lock (committer)
   "Append a bounded running-XID snapshot for a registered COMMITTER.
 The caller holds WAL; keep the XID lock through capture and insertion. Exclude
-logically committed XIDs, including accepted async commits: their COMMIT records
-precede this anchor in WAL. Keep their registry ownership until normal cleanup.
-Bound the eligible running set, rather than all registered owners."
+finished XIDs, including accepted asynchronous commits. Their outcome
+records precede this anchor. Registration ownership lasts until cleanup."
   (sb-thread:with-mutex (*xid-lock*)
     (when (member committer *active-xids* :test #'eql)
       (let ((running nil) (count 0) (complete t))
         (loop for xid in *active-xids*
-              unless (= (clog-get xid) +clog-committed+)
+              when (clog-outcome-pending-p xid)
                 do (push xid running)
                    (when (> (incf count) +running-xacts-limit+)
                      (setf complete nil)
