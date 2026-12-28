@@ -279,6 +279,7 @@
       :depends-on ("tcop")
       :serial t
       :components ((:file "../replication/walsender-shutdown")
+                   (:file "../replication/recovery-target")
                    (:file "../utils/startup-config")
                    (:file "../libpq/auth-policy")
                    (:file "../utils/session-config")

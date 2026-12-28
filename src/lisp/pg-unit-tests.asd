@@ -118,6 +118,7 @@
                (:file "t/rove/wal-accepted-clog-tests")
                (:file "t/rove/wal-page-publication-tests")
                (:file "t/rove/wal-record-tests")
+               (:file "t/rove/recovery-target-tests")
                (:file "t/rove/wal-catalog-storage-tests")
                (:file "t/rove/wal-dirty-page-tests")
                (:file "t/rove/wal-commit-receipt-tests")

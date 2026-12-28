@@ -1,0 +1,70 @@
+;;;; PITR selection must follow WAL order, including aborted transactions.
+
+(in-package #:pg)
+
+(cl-spec:defproperty recovery-time-includes-all-equal-outcomes
+    ((boundary (range integer -4611686018427387904 4611686018427387903))
+     (other (range integer -4611686018427387904 4611686018427387903)))
+  (:about recovery-target-decision)
+  (:trials (:normal 512))
+  (loop for inclusive in '(t nil)
+        for target = (make-recovery-target :kind :time :value boundary :inclusive-p inclusive)
+        always
+        (loop for stamp in (list boundary other (1- boundary) (1+ boundary))
+              for keep = (if inclusive (<= stamp boundary) (< stamp boundary))
+              always
+              (loop for outcome in '(:commit :abort)
+                    always (eq (if keep :continue :before)
+                               (recovery-target-decision target 1 :outcome outcome :timestamp stamp))))))
+
+(rove:deftest recovery-target-wal-order
+    (unit-check-property 'recovery-time-includes-all-equal-outcomes :seed 2001 :profile :normal :expected-trials 512)
+  (dolist (inclusive '(t nil))
+    (let ((side (if inclusive :after :before)))
+      (dolist (row (list (list :lsn 10 10 nil side)
+                         (list :lsn 11 10 nil :continue)
+                         (list :xid 8 10 '(:outcome :commit :xid 9) :continue)
+                         (list :xid 8 10 '(:outcome :abort :xid 8) side)
+                         (list :xid 8 10 '(:outcome :commit :xid #x100000008) side)
+                         (list :xid 8 10 '(:outcome :restore-point :name "8") :continue)
+                         (list :name "A" 10 '(:outcome :restore-point :name "a") :continue)
+                         (list :name "A" 10 '(:outcome :restore-point :name "A") :after)
+                         (list :time 8 10 '(:outcome :restore-point :timestamp 9) :continue)
+                         (list :immediate :immediate 10 nil :before)))
+        (destructuring-bind (kind value start fields answer) row
+          (let ((target (make-recovery-target :kind kind :value value :inclusive-p inclusive)))
+            (rove:ok (eq answer (apply #'recovery-target-decision target start fields))))))))
+  (let ((target (make-recovery-target :kind :time :value 4)))
+    (rove:ok (= 3 (position :before (loop for stamp in '(4 2 4 5 1)
+                                          collect (recovery-target-decision target 12 :outcome :abort
+                                                                                      :timestamp stamp))))))
+  (rove:ok (rove:signals (recovery-target-decision (make-recovery-target :kind :lsn :value 7) 8))))
+
+(rove:deftest recovery-target-startup-values
+    (let ((settings (startup-default-settings "/")))
+      (flet ((put (key text)
+               (setf (gethash key settings) (list :value (startup-normalize-setting key text)))))
+        (rove:ok (null (startup-recovery-target settings)))
+        (put "recovery_target_lsn" "a/2f")
+        (rove:ok (equalp (make-recovery-target :kind :lsn :value #xa0000002f)
+                         (startup-recovery-target settings)))
+        (put "recovery_target_action" "PaUsE")
+        (put "hot_standby" "off")
+        (put "recovery_target_inclusive" "off")
+        (put "recovery_target_timeline" "current")
+        (rove:ok (equalp (make-recovery-target :kind :lsn :value #xa0000002f :timeline :current
+                                               :inclusive-p nil :action :shutdown)
+                         (startup-recovery-target settings)))
+        (put "recovery_target_xid" "4294967303")
+        (rove:ok (rove:signals (startup-recovery-target settings)))
+        (put "recovery_target_lsn" "")
+        (rove:ok (= 7 (recovery-target-value (startup-recovery-target settings))))
+        (rove:ok (rove:signals (put "recovery_target_action" "restart")))))
+  (rove:ok (= 0 (recovery-target-value-from-text :time "Jan 1 2000 00:00:00 UTC")))
+  (rove:ok (= -1 (recovery-target-value-from-text :time "1999-12-31 23:59:59.999999Z")))
+  (rove:ok (= 1 (recovery-target-value-from-text :time "2000-01-01 01:00:00.000001+01")))
+  (dolist (pair (list '(:lsn "0/0") '(:lsn "not-a-position") '(:xid "-1") '(:xid "2")
+                      '(:xid "4294967297") '(:time "now") '(:immediate "later")
+                      '(:immediate "IMMEDIATE") '(:time " Today 12:00:00Z") '(:time "infinity")
+                      (list :name (make-string 32 :initial-element #\é))))
+    (rove:ok (rove:signals (apply #'recovery-target-value-from-text pair)))))

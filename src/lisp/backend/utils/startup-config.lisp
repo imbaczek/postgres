@@ -279,6 +279,8 @@ synchronous configuration plan against the same source and generation."
    (make-startup-setting-descriptor "autovacuum_vacuum_max_threshold" :sighup :integer "100000000" -1 2147483647 nil)
    (make-startup-setting-descriptor "max_prepared_transactions" :postmaster :integer "0" 0 262143 nil)
    (make-startup-setting-descriptor "track_commit_timestamp" :postmaster :boolean "off")
+   (make-startup-setting-descriptor "recovery_target_action" :postmaster :target-action "pause")
+   (make-startup-setting-descriptor "recovery_target_inclusive" :postmaster :boolean "on")
    (make-startup-setting-descriptor "recovery_target" :postmaster :string "")
    (make-startup-setting-descriptor "recovery_target_lsn" :postmaster :string "")
    (make-startup-setting-descriptor "recovery_target_name" :postmaster :string "")
@@ -399,6 +401,7 @@ synchronous configuration plan against the same source and generation."
   (case (and spec (startup-setting-descriptor-kind spec))
     (:wal-level '("minimal" "replica" "logical"))
     (:archive-mode '("always" "on" "off"))
+    (:target-action '("pause" "promote" "shutdown"))
     (:synchronous-commit '("local" "remote_write" "remote_apply" "on" "off"))
     (:bytea-output '("hex" "escape"))
     (:statement-tracking '("none" "top" "all"))))
@@ -453,6 +456,11 @@ original spelling. Synchronous commit values use the session normalizer."
                  (t (error "invalid value for configuration parameter archive_mode: ~s" text)))))
         (:boolean (startup-parse-boolean-setting text))
         (:timeline (startup-parse-recovery-timeline text) text)
+        (:target-action
+         (let ((value (string-downcase text)))
+           (unless (member value (setting-descriptor-enum-choices spec) :test #'equal)
+             (error "invalid recovery_target_action ~s" text))
+           value))
         (:standby-names (parse-sync-standby-names text) text)
         (:synchronous-commit (session-normalize-synchronous-commit text))
         (:string
@@ -709,6 +717,27 @@ other values request configuration output. The last -C selects between these use
   "Report the active ordinary autovacuum setting; mandatory freeze ignores it."
   (or (null *startup-server-settings*)
       (startup-setting-value *startup-server-settings* "autovacuum")))
+
+(defun startup-recovery-target (&optional (settings *startup-server-settings*))
+  "Resolve one selector after configuration precedence. The action is
+effective at startup, including C's shutdown fallback without hot standby."
+  (when settings
+    (let ((kind nil) (value nil))
+      (flet ((setting (name) (startup-setting-value settings name)))
+        (loop for name in *startup-recovery-target-settings*
+              for selector in '(:immediate :lsn :name :time :xid)
+              for text = (setting name)
+              when (and text (plusp (length text)))
+                do (when kind (error "multiple recovery targets specified"))
+                   (setf kind selector value (recovery-target-value-from-text selector text)))
+        (when kind
+          (let ((action (setting "recovery_target_action")))
+            (make-recovery-target
+             :kind kind :value value :inclusive-p (setting "recovery_target_inclusive")
+             :timeline (startup-parse-recovery-timeline (setting "recovery_target_timeline"))
+             :action (cond ((equal action "promote") :promote)
+                           ((or (equal action "shutdown") (not (setting "hot_standby"))) :shutdown)
+                           (t :pause)))))))))
 
 (defun startup-recovery-timeline-goal ()
   "Return the active cold-start timeline goal, defaulting to latest.
@@ -1324,7 +1353,7 @@ strings and enums use boot values. These are not runtime or -C defaults."
         for minimum = (startup-setting-descriptor-minimum spec)
         for maximum = (startup-setting-descriptor-maximum spec)
         for type = (case kind
-                     (:integer "INTEGER") (:boolean "BOOLEAN") ((:wal-level :archive-mode :synchronous-commit) "ENUM")
+                     (:integer "INTEGER") (:boolean "BOOLEAN") ((:wal-level :archive-mode :synchronous-commit :target-action) "ENUM")
                      (t "STRING"))
         for default = (case kind
                         ;; C GucInfoMain builds the registry without initializing reset fields.
