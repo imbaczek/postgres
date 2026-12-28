@@ -2570,6 +2570,9 @@ def verify_vacuum_clean_page_retry(fixture):
               (defvar *clean-page-first-result* :pending)
               (let ((publish (symbol-function 'try-vacuum-page-publication))
                     (node (pg-class-relfilenode {table})))
+                ;; DELETE can leave the written page in the clean cache
+                ;; even after CHECKPOINT. Force the scratch read under test.
+                (with-smgr-lock (smgr-invalidate-clean-relation-locked node :main))
                 (setf *wal-test-pause-at* "{point}"
                       (symbol-function 'try-vacuum-page-publication)
                       (lambda (relfilenode block source &rest options)

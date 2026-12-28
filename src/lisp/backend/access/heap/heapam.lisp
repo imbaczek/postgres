@@ -2018,6 +2018,9 @@ supplies distinct blocks in order and returns NIL at end of scan."
                      0))
          (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
     (flet ((scan-block (block)
+             ;; A full page of dead rows or raw-filter misses never calls
+             ;; the executor. Poll here as in heap_fetch_next_buffer.
+             (check-for-interrupts)
              (unwind-protect
                   (multiple-value-bind (page visible)
                       (if (< block mapped)

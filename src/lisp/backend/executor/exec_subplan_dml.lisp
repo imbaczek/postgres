@@ -2099,23 +2099,21 @@ so a private page is never published twice from the same validation."
     published))
 (defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
   "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
-  (let (;; A sparse DELETE can dirty one page per row. Recycle a private
-        ;; spill buffer even if no TOAST chunk requires a second write.
-        (*wal-dirty-page-recycle-pool* (or *wal-dirty-page-recycle-pool*
-                                           (make-array 2 :fill-pointer 0 :initial-element nil)))
-        (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
-        (cid (backend-command-id *backend*))
-        (toast-columns (when toast-demand (pg-class-columns table))))
-    (map-dml-page-batches
-     prepared table scalar
-     (lambda (block candidates)
-       (multiple-value-bind (accepted pointers)
-           (heapam-delete-page-candidates relfilenode block candidates xid cid :toast-columns toast-columns)
-         (when pointers
-           (delete-batched-toast-pointers table pointers xid cid))
-         accepted))
-     toast-demand :delete-tids-p t :decode-through
-     (when (< (1+ last-slot) (length (pg-class-columns table))) last-slot))))
+  ;; A sparse DELETE can dirty one page per row. Recycle spilled pages
+  ;; even if no TOAST chunk requires a second write.
+  (with-wal-write-scratch
+    (let ((cid (backend-command-id *backend*))
+          (toast-columns (when toast-demand (pg-class-columns table))))
+      (map-dml-page-batches
+       prepared table scalar
+       (lambda (block candidates)
+         (multiple-value-bind (accepted pointers)
+             (heapam-delete-page-candidates relfilenode block candidates xid cid :toast-columns toast-columns)
+           (when pointers
+             (delete-batched-toast-pointers table pointers xid cid))
+           accepted))
+       toast-demand :delete-tids-p t :decode-through
+       (when (< (1+ last-slot) (length (pg-class-columns table))) last-slot)))))
 
 (defun claim-merge-target (prepared table rel xid cid kind candidate source arm environment prepare-change claim-snapshot)
   "Claim a target for UPDATE or DELETE, selecting the arm again on a newer version.

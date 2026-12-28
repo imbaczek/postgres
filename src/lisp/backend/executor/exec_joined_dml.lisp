@@ -574,7 +574,7 @@ using ordinary deformation for NULLs and missing attributes."
               (multiple-value-bind (match handled)
                   (when direct (funcall direct page start limit infomask))
                 (if handled
-                    (progn (check-for-interrupts) (not (null match)))
+                    (not (null match))
                     (funcall accept
                              (or (and read-prefix (funcall read-prefix page start limit infomask))
                                  (deform-heap-tuple page columns :start start :limit limit :metadata :none

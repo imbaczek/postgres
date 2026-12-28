@@ -253,6 +253,81 @@
                   (rove:ok (equal matches (list (list 8 7 value))))
                   (rove:ok (= 1 decoded) (format nil "~s then ~s decoded ~d" type suffix decoded))))))))
 
+(rove:deftest sparse-delete-reuses-pages-after-wal-spill
+    (call-with-queued-clog-test
+     (lambda ()
+       (with-joined-dml-test-catalog
+           (let* ((*wal-fpw-state* nil)
+                  (*session-dml-scratch* (make-dml-scratch))
+                  (*wal-transaction-buffers* (make-wal-transaction-buffers))
+                  (*wal-dirty-resident-limit-pages* 0)
+                  (*wal-dirty-page-recycle-pool* nil)
+                  (*smgr-clean-limit-pages* 0)
+                  (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
+                  (table (gethash "dst" (database-tables database)))
+                  (columns (pg-class-columns table))
+                  (node (pg-class-relfilenode table))
+                  (prepared (prepare-dml-subqueries
+                             (first (parse-statements "DELETE FROM dst WHERE id % 3 = 0"))))
+                  (validate (symbol-function 'validate-heap-page-claims))
+                  (seen nil))
+             (setf (backend-xid *backend*) 44)
+             (smgr-create node)
+             (dotimes (block 3)
+               (let ((page (page-init)))
+                 (loop for slot from 1 to 3
+                       for row = (vector (+ block slot) block)
+                       do (heap-page-add-tuple page (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)
+                                               block nil))
+                 (smgr-write node block page)))
+             (unwind-protect
+                  (progn
+                    (setf (symbol-function 'validate-heap-page-claims)
+                          (lambda (&rest args)
+                            (multiple-value-bind (items page) (apply validate args)
+                              (push page seen)
+                              (values items page))))
+                    (rove:ok (= 3 (delete-dml-page-batches
+                                   prepared table node 44
+                                   (lambda (&rest args) (error "Unexpected scalar DELETE ~s" args)) 0))))
+               (setf (symbol-function 'validate-heap-page-claims) validate))
+             (rove:ok (and (= 3 (length seen)) (first seen)
+                           (eq (first seen) (second seen)) (eq (first seen) (third seen))))
+             (rove:ok (null *wal-dirty-page-recycle-pool*))
+             (rove:ok (eq (first seen) (wal-take-recycled-dirty-page (dml-scratch-pages *session-dml-scratch*))))
+             ;; Each spilled image must retain its own deleted slot after reuse.
+             (wal-commit-transaction 44 #'identity :source-id :test-source)
+             (dotimes (block 3)
+               (let ((page (smgr-read node block)))
+                 (loop for slot from 1 to 3
+                       for offset = (page-get-lp page slot)
+                       do (rove:ok (= (if (zerop (mod (+ block slot) 3)) 44 0)
+                                      (page-u32 page (+ offset +heap-tuple-xmax-off+))))))))))))
+
+(rove:deftest heap-scan-polls-between-pages-without-matches
+    (with-smgr-test-store
+        (let* ((*wal-ready* nil)
+               (*backend* (make-backend :xid 44))
+               (snapshot (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
+               (columns (vector (make-pg-column :attnum 1 :type :int4)))
+               (checked 0))
+          (smgr-create 9001)
+          (dotimes (block 2)
+            (let ((page (page-init)))
+              (heap-page-add-tuple page (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 0) block nil)
+              (smgr-write 9001 block page)))
+          (flet ((reject (page start limit infomask)
+                   (declare (ignore page start limit infomask))
+                   (incf checked)
+                   (setf (backend-cancel-pending *backend*) t)
+                   nil))
+            (rove:ok (signals-sqlstate-p
+                      "57014"
+                      (heapam-scan 9001 columns snapshot
+                                   (lambda (&rest args) (error "Unexpected match ~s" args))
+                                   :raw-filter #'reject :tid-only-p t)))
+            (rove:ok (= 1 checked))))))
+
 (rove:deftest delete-requalifies-lossy-index-heap-pages
     (with-smgr-test-store
         (with-joined-dml-test-catalog
