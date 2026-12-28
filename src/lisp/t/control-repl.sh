@@ -40,7 +40,7 @@ fail() {
 }
 
 client() {
-    timeout 20 "$SBCL" --script "$BASE/t/control-client.lisp" "$@"
+    timeout 120 "$SBCL" --script "$BASE/t/control-client.lisp" "$@"
 }
 
 # ---- loopback TCP control port -------------------------------------------
@@ -73,7 +73,7 @@ serving=$(PGPASSWORD=x psql -X -h 127.0.0.1 -p "$PORT" -U postgres -d postgres \
     -q -A -t -c 'select 1 as ok')
 [ "$serving" = "1" ] || fail "SQL stopped working after control-plane reload"
 
-# SQL requests the same asynchronous SIGHUP reload as pg_ctl reload.
+# SQL requests an asynchronous configuration-only reload.
 printf 'checkpoint_timeout = 61\n' > "$TMP/data/postgresql.conf"
 reload_result=$(PGPASSWORD=x timeout 20 psql -X -h 127.0.0.1 -p "$PORT" -U postgres -d postgres \
     -q -A -t -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()')

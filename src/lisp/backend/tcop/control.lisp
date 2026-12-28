@@ -157,7 +157,15 @@ Concurrent requests remain pending for their consumers."
           return t))
 
 (defun request-configuration-reload ()
+  "Queue a configuration reload without taking a lock or draining code owners."
   (request-reload-bits +reload-request-configuration+))
+
+(defun handle-configuration-reload-signal (signum info context)
+  "Queue a SIGVTALRM configuration reload without touching code owners.
+SBCL reserves SIGUSR2 for stop-the-world GC.  Neither this server nor the
+pinned SBCL runtime arms ITIMER_VIRTUAL, which would also emit SIGVTALRM."
+  (declare (ignore signum info context))
+  (request-configuration-reload))
 
 (defun request-reload (&rest signal-info)
   "Record configuration and code requests without taking a lock."
@@ -1085,9 +1093,10 @@ Join outside the locks with a bounded wait; a timeout prevents finalization."
   (values))
 
 (defun enable-reload ()
-  "Install the SIGHUP handler and start one configuration and code worker."
+  "Install code and configuration signals and start their workers."
   (start-reload-workers)
   (sb-sys:enable-interrupt sb-unix:sighup #'request-reload)
+  (sb-sys:enable-interrupt sb-unix:sigvtalrm #'handle-configuration-reload-signal)
   (values))
 
 ;;; ---- control REPL ----

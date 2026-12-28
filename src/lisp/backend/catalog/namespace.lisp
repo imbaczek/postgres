@@ -473,16 +473,21 @@ Report its captured priority and synchronous state; unknown positions and lag ar
     ("sender_port" :int4) ("conninfo" :text)))
 
 (defun wal-receiver-result ()
-  "Return C's nullable scalar record; the native pin is not a physical slot."
-  (let ((statistics (physical-follow-statistics)))
+  "Return C's nullable receiver record; show only PID without pg_read_all_stats.
+The conninfo includes a passfile path for Patroni, so its status fields need C's
+role gate. The native pin is not a physical slot."
+  (let ((statistics (physical-follow-statistics))
+        (privileged-p (nth-value 1 (activity-viewer))))
     (when statistics
       (flet ((value (key &optional zero-is-null)
                (let ((value (getf statistics key)))
-                 (if (or (null value) (and zero-is-null (zerop value))) +null+ value))))
+                 (if (or (not privileged-p) (null value)
+                         (and zero-is-null (zerop value)))
+                     +null+ value))))
         (return-from wal-receiver-result
           (make-sql-record
            :fields +wal-receiver-result-fields+
-           :values (vector (value :pid) (value :status)
+           :values (vector (or (getf statistics :pid) +null+) (value :status)
                            (value :receive-start-lsn t) (value :receive-start-tli)
                            (value :written-lsn t) (value :flushed-lsn t) (value :received-tli)
                            (value :last-send-time t) (value :last-receipt-time t)

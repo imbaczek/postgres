@@ -8,14 +8,10 @@ OwnedLisp, Connection, wait = api['OwnedLisp'], api['Connection'], api['wait']
 
 
 def configure(server, connection, names):
-    log = server.root / 'server.log'
-    baseline = log.read_text(errors='replace').count('pg-lisp: reload complete')
     (server.data / 'postgresql.conf').write_text(f"synchronous_standby_names='{names}'\n")
     assert connection.query('SELECT pg_reload_conf()') == [['t']]
     wait(server, lambda: connection.query('SHOW synchronous_standby_names') == [[names]],
          'public synchronous standby configuration')
-    wait(server, lambda: log.read_text(errors='replace').count('pg-lisp: reload complete') > baseline,
-         'code reload before sender observations', timeout=60)
 
 
 def rows(connection):

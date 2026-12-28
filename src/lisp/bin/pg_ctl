@@ -2,8 +2,8 @@
 """Request promotion or configuration reload from a native pg-lisp server.
 
 Use C pg_ctl's promote file and SIGUSR1 interface, with native control files.
-A Linux pidfd binds each signal to the validated postmaster process; a reused
-PID must not redirect the request. Reload sends SIGHUP without waiting for it to
+  A Linux pidfd binds each signal to the validated postmaster process; a reused
+  PID must not redirect the request. Reload sends SIGVTALRM without waiting for it to
 complete.
 """
 import argparse
@@ -319,12 +319,17 @@ def promote(root, wait, timeout, quiet):
 
 
 def reload(root, quiet):
-    """Signal the verified PGDATA owner after rechecking its PID metadata."""
+    """Signal the verified owner only when it catches the native reload signal."""
     handle, metadata = open_postmaster(root)
     try:
         if metadata != read_regular(root / "postmaster.pid", 8192):
             raise ValueError("postmaster changed before reload signal")
-        signal.pidfd_send_signal(handle, signal.SIGHUP)
+        pid = int(metadata.splitlines()[0])
+        status = pathlib.Path(f"/proc/{pid}/status").read_text()
+        caught = re.search(r"^SigCgt:\s*([0-9a-fA-F]+)\s*$", status, re.MULTILINE)
+        if not caught or not int(caught.group(1), 16) & (1 << (signal.SIGVTALRM - 1)):
+            raise ValueError("postmaster lacks the native configuration reload handler; restart required")
+        signal.pidfd_send_signal(handle, signal.SIGVTALRM)
         if not quiet:
             print("server signaled")
     finally:

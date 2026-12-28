@@ -2777,11 +2777,11 @@ and leaves all 22 captured storage files unchanged
 
 ### SQL configuration reload
 
-`pg_reload_conf()` now requests SIGHUP instead of returning an unconditional
-success without reloading. It shares the signal helper with `pg_reload_code()`.
-As in C `signalfuncs.c:285-296`, true means the signal was accepted; it does
-not mean configuration validation or application has completed. The existing
-Lisp reload thread reloads code and then configuration under quiescence.
+At this checkpoint, `pg_reload_conf()` requested SIGHUP instead of returning
+an unconditional success without reloading. P21 now queues a configuration
+request directly, without code reload or a code-owner drain. As in C
+`signalfuncs.c:285-296`, true means the request was accepted; it does not mean
+configuration validation or application has completed.
 
 The control-REPL regression changes `checkpoint_timeout`, calls
 `pg_reload_conf()` through SQL, and checks eventual application while SQL

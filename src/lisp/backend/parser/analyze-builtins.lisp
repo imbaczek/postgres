@@ -543,7 +543,7 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                ("pg_control_checkpoint" nil '(:record . +control-checkpoint-result-fields+) 'native-control-checkpoint-result :volatility :volatile)
                (make-named-volatile-builtin
                 "pg_promote" '(("wait" :bool t) ("wait_seconds" :int4 60)) :bool 'pg-promote)
-               ("pg_reload_conf" nil :bool 'admin-request-reload :volatility :volatile)
+               ("pg_reload_conf" nil :bool 'admin-request-configuration-reload :volatility :volatile)
                ("pg_reload_code" nil :bool 'admin-request-reload :volatility :volatile)
                ("pg_get_replica_identity_index" '(:regclass) :regclass 'sql-replica-identity-index :volatility :stable :implicit-arguments-p t :defer-decorated-coercion-p nil)
                ("pg_get_expr" '(:pg-node-tree :oid) :text 'sql-get-catalog-expression :volatility :stable :implicit-arguments-p t :defer-decorated-coercion-p nil)

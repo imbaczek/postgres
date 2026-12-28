@@ -584,14 +584,20 @@ are killed abruptly."
            (wait-until-termination pid timeout)
            t)))))
 
-(defun admin-request-reload ()
-  "Send SIGHUP to the owning process and return whether the signal was accepted.
-On error, issue a warning and return NIL. Reload runs asynchronously after the
-caller can leave operation admission."
+(defun admin-request-postmaster-signal (signum)
+  "Return whether the owning process accepted SIGNUM; report failure as a warning."
   (handler-case
       (progn
-        (sb-posix:kill (sb-posix:getpid) sb-unix:sighup)
+        (sb-posix:kill (sb-posix:getpid) signum)
         t)
     (error (condition)
       (warning-notice "failed to send signal to postmaster: ~a" condition)
       nil)))
+
+(defun admin-request-reload ()
+  "Request asynchronous configuration and code reload from the owning process."
+  (admin-request-postmaster-signal sb-unix:sighup))
+
+(defun admin-request-configuration-reload ()
+  "Queue a configuration reload in this postmaster's reload worker."
+  (request-configuration-reload))

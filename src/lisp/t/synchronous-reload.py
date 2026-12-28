@@ -27,13 +27,10 @@ def wait(server, predicate, label, timeout=30):
 def commit_default_reload(server, witness, writer, contender):
     config = server.data / 'postgresql.conf'
     log = server.root / 'server.log'
-    baseline = log.read_text(errors='replace').count('pg-lisp: reload complete')
     config.write_text("synchronous_standby_names='FIRST 1 (peer)'\nsynchronous_commit=on\n")
     assert witness.query('SELECT pg_reload_conf()') == [['t']]
     wait(server, lambda: witness.query('SHOW synchronous_standby_names')
          == [['FIRST 1 (peer)']], 'standby names for commit-default reload')
-    wait(server, lambda: log.read_text(errors='replace').count('pg-lisp: reload complete') > baseline,
-         'code reload before commit-default test', timeout=60)
     baseline = log.read_text(errors='replace').count('pg-lisp: reload complete')
     writer.send(b'Q', b'UPDATE reload_rows SET n=3 WHERE id=1\0')
     api['api']['wait_for_commit'](server)
@@ -99,8 +96,6 @@ def run():
         assert witness.query('SELECT pg_reload_conf()') == [['t']]
         wait(server, lambda: witness.query('SHOW synchronous_standby_names')
              == [['FIRST 1 (peer)']], 'public standby names')
-        wait(server, lambda: 'pg-lisp: reload complete' in log.read_text(errors='replace'),
-             'initial configuration and code reload', timeout=60)
         assert witness.query("SELECT context,vartype,source,pending_restart FROM pg_settings "
                              "WHERE name='synchronous_standby_names'") == [
                                  ['sighup', 'string', 'configuration file', 'f']]

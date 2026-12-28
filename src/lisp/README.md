@@ -394,7 +394,7 @@ helper for this Lisp server:
 SELECT pg_backend_pid();
 SELECT pg_cancel_backend(pid);                 -- ERROR 57014 in the target
 SELECT pg_terminate_backend(pid [, timeout]);  -- FATAL 57P01, connection ends
-SELECT pg_reload_conf();                       -- config reload (currently a no-op)
+SELECT pg_reload_conf();                       -- asynchronous configuration reload
 SELECT pg_reload_code();                       -- recompile and reload the Lisp system
 ```
 

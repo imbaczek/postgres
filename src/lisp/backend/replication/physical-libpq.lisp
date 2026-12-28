@@ -137,7 +137,8 @@ opaque because the supplied settings may contain credentials."
            :database database :user user :parameters parameters))))))
 
 (defun physical-libpq-public-connection-info (info)
-  "Render only allowlisted options for status, escaping nonprintable bytes."
+  "Render safe status options, including the passfile path Patroni compares.
+The receiver status function restricts these details to pg_read_all_stats."
   (with-output-to-string (out)
     (loop with firstp = t
           for (key value) in (physical-libpq-connection-info-parameters info)
@@ -145,7 +146,7 @@ opaque because the supplied settings may contain credentials."
                     (member key '("host" "hostaddr" "port" "dbname" "user" "application_name"
                                   "fallback_application_name"
                                   "sslmode" "sslnegotiation" "channel_binding" "gssencmode"
-                                  "connect_timeout" "target_session_attrs" "load_balance_hosts")
+                                  "connect_timeout" "target_session_attrs" "load_balance_hosts" "passfile")
                             :test #'equal))
             do (unless firstp (write-char #\Space out))
                (setf firstp nil)

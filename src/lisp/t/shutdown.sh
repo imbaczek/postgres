@@ -213,25 +213,42 @@ out=$(q 'select pg_backend_pid(1)' 2>&1 || true)
 echo "$out" | grep -q 'function pg_backend_pid(integer) does not exist' \
     || fail "arity error did not name the argument type"
 
-check_reload() {
-    function_name=$1
+check_configuration_reload() {
+    before=$(grep -c 'reloading code...' "$LOG" 2>/dev/null || true)
+    printf 'checkpoint_timeout = 61\n' > "$TMP/data/postgresql.conf"
+    [ "$(q 'select pg_reload_conf()')" = "t" ] \
+        || fail "pg_reload_conf did not return true"
+    i=0
+    while [ "$i" -lt 100 ]; do
+        [ "$(q 'show checkpoint_timeout')" = "61s" ] && break
+        kill -0 "$SRV" 2>/dev/null || fail "server exited during pg_reload_conf"
+        i=$((i + 1))
+        sleep 0.2
+    done
+    [ "$i" -lt 100 ] || fail "pg_reload_conf did not apply configuration"
+    sleep 0.5
+    now=$(grep -c 'reloading code...' "$LOG" 2>/dev/null || true)
+    [ "$now" = "$before" ] || fail "pg_reload_conf started code reload"
+}
+
+check_code_reload() {
     before=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-    [ "$(q "select $function_name()")" = "t" ] \
-        || fail "$function_name did not return true"
-    # SIGHUP reloads Lisp definitions, which can require a cold compilation.
+    [ "$(q 'select pg_reload_code()')" = "t" ] \
+        || fail "pg_reload_code did not return true"
+    # Code reload can require a cold compilation.
     i=0
     while [ "$i" -lt 600 ]; do
         now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
         [ "$now" -gt "$before" ] && return
-        kill -0 "$SRV" 2>/dev/null || fail "server exited during $function_name"
+        kill -0 "$SRV" 2>/dev/null || fail "server exited during pg_reload_code"
         i=$((i + 1))
         sleep 0.2
     done
-    fail "$function_name did not complete a reload"
+    fail "pg_reload_code did not complete a reload"
 }
 
-check_reload pg_reload_conf
-check_reload pg_reload_code
+check_configuration_reload
+check_code_reload
 
 # ---- remote cancel and terminate -----------------------------------------
 
