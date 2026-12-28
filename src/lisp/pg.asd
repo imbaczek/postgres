@@ -164,7 +164,8 @@
                    (:file "ginvacuum")))
      (:module "access/brin"
       :serial t
-      :components ((:file "brin_minmax")))
+      :components ((:file "brin_minmax")
+                   (:file "brinpage")))
      (:module "replication"
       :serial t
       :components ((:file "logical" :pathname "logical-stream")

@@ -54,3 +54,79 @@
       (rove:ng (brin-consistent-p summary (list (cons 1 lo))))
       (rove:ng (brin-consistent-p summary (list (cons 5 hi))))
       (rove:ok (brin-consistent-p summary (list (cons 2 lo) (cons 4 hi)))))))
+
+(defun call-with-test-brin (function)
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (with-test-wal-env ()
+       (let* ((*btree-split-generations* (make-hash-table))
+              (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 50 :curcid 1))
+              (index (make-pg-index :method :brin :columns '(1) :opclass 10099
+                                    :pages-per-range 2 :relfilenode 2401))
+              (columns (vector (make-pg-column :attnum 1 :name "v" :type :int8 :typmod -1)))
+              (table (make-pg-class :relfilenode 2402 :columns columns)))
+         (unwind-protect
+              (progn
+                (initialize-index-storage index)
+                (smgr-create 2402)
+                (funcall function index table))
+           (smgr-close-all)))))))
+
+(defun brin-test-extend (table block values)
+  (let ((page (page-init))
+        (node (pg-class-relfilenode table)))
+    (loop for value in values for slot from 1
+          for tuple = (form-heap-tuple (vector value) (pg-class-columns table) +frozen-xid+ 0 0 block slot)
+          do (unless (page-add-item page tuple) (error "invalid BRIN test fixture")))
+    (smgr-extend node (wal-stamp-page page 99 node block))))
+
+(rove:deftest brin-map-page-checks-identity-and-state
+    (let* ((index (make-pg-index :method :brin :opclass 10099 :relfilenode 2403))
+           (page (brin-new-page index 1))
+           (last (1- +brin-slots-per-page+))
+           (summary (make-brin-summary :building-p t :has-nulls-p t
+                                       :minimum -9223372036854775808 :maximum 9223372036854775807)))
+      (rove:ok (= 128 (brin-pages-per-range index)))
+      (rove:ok (eq page (brin-check-page index 1 page)))
+      (rove:ok (signals-sqlstate-p "XX001" (brin-check-page index 2 page)))
+      (setf (pg-index-opclass index) 10102)
+      (rove:ok (signals-sqlstate-p "XX001" (brin-check-page index 1 page)))
+      (setf (pg-index-opclass index) 10099 (pg-index-pages-per-range index) 8)
+      (rove:ok (signals-sqlstate-p "XX001" (brin-check-page index 1 page)))
+      (brin-store-summary page last summary)
+      (rove:ok (equalp summary (brin-page-summary page last)))
+      (rove:ok (signals-sqlstate-p "XX001" (brin-page-summary page (+ last +brin-slots-per-page+))))
+      (brin-store-summary page last nil)
+      (rove:ng (brin-page-summary page last))
+      (page-set-u32 page (brin-slot-offset last) 3)
+      (rove:ok (signals-sqlstate-p "XX001" (brin-page-summary page last)))))
+
+(rove:deftest brin-build-reopens-ranges-across-map-pages
+    (call-with-test-brin
+     (lambda (index table)
+       (let ((last (* 2 +brin-slots-per-page+)))
+         (loop for block from 0 to last
+               do (brin-test-extend table block
+                                    (case block
+                                      ((0 1) nil)
+                                      ((2 3) (list +null+))
+                                      (4 (list +null+ -455))
+                                      (t (list block (- block))))))
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (smgr-close-all)
+         (rove:ok (pg-index-valid-p index))
+         (call-with-btree-relation-read-lock
+          (pg-index-relfilenode index)
+          (lambda ()
+            (rove:ok (= 3 (buf-nblocks (brin-check-meta index))))
+            (rove:ok (equalp (make-brin-summary) (brin-read-summary index 0)))
+            (rove:ok (equalp (make-brin-summary :has-nulls-p t) (brin-read-summary index 1)))
+            (rove:ok (equalp (make-brin-summary :minimum -455 :maximum 5 :has-nulls-p t)
+                             (brin-read-summary index 2)))
+            (rove:ok (loop for range from 3 to +brin-slots-per-page+
+                           for high = (min last (1+ (* 2 range)))
+                           always (equalp (make-brin-summary :minimum (- high) :maximum high)
+                                          (brin-read-summary index range))))
+            (rove:ng (brin-read-summary index (1+ +brin-slots-per-page+)))
+            (rove:ng (brin-read-summary index (* 2 +brin-slots-per-page+)))))))))

@@ -727,6 +727,34 @@ method. Use the ordinary build's removal horizon and TOAST ownership."
         (funcall add value (btree-tid-key block offset)))))
    :building-p t))
 
+(defun build-brin-index (index table snapshot removal-horizon)
+  "Scan in heap order as in brinbuild. Seal each range, including
+empty ranges and a partial last one. Only the current map page needs
+to be private. The table DDL gate protects the heap extent."
+  (let* ((node (pg-index-relfilenode index))
+         (width (brin-pages-per-range index))
+         (ranges (max 1 (ceiling (buf-nblocks (pg-class-relfilenode table)) width)))
+         (range 0)
+         (summary (make-brin-summary))
+         (page nil))
+    (labels ((finish-range ()
+               (let ((block (brin-map-block range)))
+                 (unless page (setf page (brin-new-page index block)))
+                 (brin-store-summary page range summary)
+                 (incf range)
+                 (when (or (= range ranges) (/= block (brin-map-block range)))
+                   (with-btree-relation-lock (node)
+                     (with-index-page-update (node)
+                       (buf-write node block page :main :take-ownership)))
+                   (setf page nil))
+                 (setf summary (make-brin-summary))))
+             (accept (block offset value)
+               (declare (ignore offset))
+               (loop while (>= block (* (1+ range) width)) do (finish-range))
+               (brin-add-value summary value)))
+      (map-lossy-index-build-values index table snapshot removal-horizon #'accept)
+      (loop while (< range ranges) do (finish-range)))))
+
 (defun build-index-entries (idx table &key unique name detached-p (removal-horizon (vacuum-data-oldest-xmin)))
   "Populate IDX with heap versions retained by REMOVAL-HORIZON.
 DETACHED-P identifies the unpublished, freshly allocated CREATE INDEX target.
