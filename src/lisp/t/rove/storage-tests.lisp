@@ -933,8 +933,9 @@
               (with-query-temp-files
                 (btree-init node)
                 (setf (symbol-function 'map-index-build-entries)
-                      (lambda (idx table snapshot horizon emit &key keys-only)
-                        (declare (ignore idx table snapshot horizon keys-only))
+                      (lambda (idx table snapshot horizon emit &key keys-only detached-p)
+                        (declare (ignore idx table snapshot horizon))
+                        (rove:ok (and keys-only detached-p))
                         (dotimes (i 6144)
                           (when (= i 3073)
                             (setf spilled (first *query-temp-files*))

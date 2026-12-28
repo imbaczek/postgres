@@ -147,6 +147,18 @@ the ordinary copy-on-write path."
           (note-wal-page-change key)
           (values page offset (dpb status (byte 2 shift) (aref page offset))))))))
 
+(defun visibilitymap-extend-page (node vm-block page)
+  "Fill holes before appending the caller's private PAGE. The enclosing
+WAL batch serializes extension. Explicit block numbers avoid rescanning
+the growing batch to find the fork size for each page."
+  (let ((size (buf-nblocks node :visibility)))
+    (when (< vm-block size)
+      (error "visibility map page ~a is missing" vm-block))
+    (loop for block from size below vm-block
+          do (check-for-interrupts)
+             (buf-write node block (page-init) :visibility :take-ownership))
+    (buf-write node vm-block page :visibility :take-ownership)))
+
 (defun visibilitymap-set-status (relfilenode heap-block status &optional workspace)
   "Set the visibility bits after checking the heap page.
 WORKSPACE is a private page buffer whose contents WAL copies before retaining them."
@@ -167,18 +179,9 @@ WORKSPACE is a private page buffer whose contents WAL copies before retaining th
                     (dpb status (byte 2 bit-shift) (aref page byte-offset)))
               (buf-write relfilenode vm-block page :visibility
                          (unless workspace :take-ownership) (not (null workspace))))
-            (let ((nblocks (buf-nblocks relfilenode :visibility)))
-              (when (< vm-block nblocks)
-                (error "visibility map page ~a is missing" vm-block))
-              ;; Earlier map pages can be absent when no heap page in their range was visible.
-              ;; The WAL batch serializes extension. Explicit block numbers avoid
-              ;; rescanning the growing batch to find the fork size for each page.
-              (loop for map-block from nblocks to vm-block
-                    do (check-for-interrupts)
-                       (let ((new-page (page-init)))
-                         (when (= map-block vm-block)
-                           (setf (aref new-page byte-offset) (ash status bit-shift)))
-                         (buf-write relfilenode map-block new-page :visibility :take-ownership))))))))
+            (let ((new-page (page-init)))
+              (setf (aref new-page byte-offset) (ash status bit-shift))
+              (visibilitymap-extend-page relfilenode vm-block new-page))))))
   (values))
 
 (defun visibilitymap-stage-update (node block status workspace outer)

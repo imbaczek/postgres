@@ -273,8 +273,9 @@ def brin_performance(work, runs):
     assert work.db.query(f"SELECT count(*) FROM events WHERE v<{literal(0)}") == [[str(moved)]]
     yield work.measure("vacuum", "VACUUM events", operations=rows + added, write=True)
     assert work.db.query(f"SELECT count(*) FROM events WHERE v<{literal(0)}") == [[str(moved)]]
-    # Repeat from established visibility maps. C can set visibility bits
-    # during the initial read scans, while pg-lisp first does so in VACUUM.
+    # Repeat from the maps established by VACUUM. The first pass can
+    # already inherit visibility bits from C scans and native index builds.
+    # The newly appended tail has not had a native index build.
     work.db.query(f"UPDATE events SET v={literal(-2*step)} WHERE id>={rows + added - moved}")
     yield work.measure("repeat-vacuum", "VACUUM events", operations=rows + added, write=True)
     assert work.db.query(f"SELECT count(*) FROM events WHERE v={literal(-2*step)}") == [[str(moved)]]

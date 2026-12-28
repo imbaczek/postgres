@@ -957,6 +957,54 @@
               (symbol-function 'buf-acquire-read-page) read-page
               (symbol-function 'try-vacuum-page-publication) publish))))
 
+(rove:deftest ordinary-index-build-proves-every-visible-slot
+    (let* ((*next-xid* 1000)
+           (columns (vector (make-pg-column :type :int4)))
+           (committed (symbol-function 'xid-committed-p)))
+      (flet ((rows (xmin &optional (xmax 0))
+               (let ((page (page-init)))
+                 (loop for slot from 1 to 3
+                       do (page-add-item page (form-heap-tuple (vector slot) columns xmin xmax 0 0 slot)))
+                 page)))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'xid-committed-p) (lambda (xid) (member xid '(100 101))))
+               (rove:ok (index-build-visible-page-p (rows 100) 101))
+               (rove:ng (index-build-visible-page-p (rows 100) 100))
+               (rove:ng (index-build-visible-page-p (rows 102) 150))
+               (rove:ng (index-build-visible-page-p (rows 100 101) 150))
+               (let* ((page (rows 100)) (offset (page-get-lp page 2)))
+                 (page-set-u32 page (+ offset +heap-tuple-xmin-off+) 101)
+                 (rove:ng (index-build-visible-page-p page 150))
+                 (page-set-u32 page (+ offset +heap-tuple-xmin-off+) 100)
+                 (page-set-u16 page (+ offset +heap-tuple-infomask-off+) +heap-xmin-invalid+)
+                 (rove:ng (index-build-visible-page-p page 150))
+                 (page-mark-dead page 2)
+                 (rove:ng (index-build-visible-page-p page 150))
+                 (page-mark-unused page 2)
+                 (rove:ok (index-build-visible-page-p page 150)))
+               (call-with-wal-scan-test-files
+                nil 0
+                (lambda ()
+                  (with-test-wal-env ()
+                    (unwind-protect
+                         (let ((boundary +vm-heap-blocks-per-page+))
+                           (smgr-create 2711)
+                           (visibilitymap-mark-visible 2711 1 t)
+                           (multiple-value-bind (observe finish) (make-index-build-visibility-writer 2711 150)
+                             (funcall observe 0 (rows 100))
+                             (funcall observe 1 (rows 100))
+                             (funcall observe 2 (rows 102))
+                             (funcall observe boundary (rows 100 101))
+                             (funcall observe (* 2 boundary) (rows 100))
+                             (funcall finish))
+                           (smgr-close-all)
+                           (rove:ok (equal '(1 3 0 0 1)
+                                           (loop for block in (list 0 1 2 boundary (* 2 boundary))
+                                                 collect (visibilitymap-status 2711 block)))))
+                      (smgr-close-all))))))
+          (setf (symbol-function 'xid-committed-p) committed)))))
+
 (rove:deftest vacuum-reuses-visible-inserter-only-for-undeleted-siblings
     (let* ((*next-xid* 1000)
            (*vacuum-redo-actions* nil)

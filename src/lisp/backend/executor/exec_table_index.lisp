@@ -489,8 +489,57 @@ version. Defer those headers to the ordinary index build horizon check."
               (when mask
                 (read-visible-scalar-value reader fallback page off (+ off len) mask)))))))))
 
+(defun index-build-visible-page-p (page horizon)
+  "Certify an insert-only page without pruning or freezing it. An index
+build visits only retained versions. Setting ALL_VISIBLE requires a
+separate check of every slot, including any pending LP_DEAD cleanup.
+Leave mixed inserters and uncertain headers to VACUUM."
+  (declare (inline heap-page-xid-fields page-u16) (optimize (speed 3)))
+  (let ((inserter nil)
+        (reference *next-xid*))
+    (do-page-items (page slot offset flags len)
+      (unless (= flags +lp-unused+)
+        (unless (= flags +lp-normal+) (return-from index-build-visible-page-p nil))
+        (check-heap-edit-bounds page offset len)
+        (when (logtest (logior +heap-xmin-invalid+ +heap-xmax-committed+
+                               +heap-xmax-locked-only+ +heap-xmax-is-multi+)
+                       (page-u16 page (+ offset +heap-tuple-infomask-off+)))
+          (return-from index-build-visible-page-p nil))
+        (multiple-value-bind (xmin xmax) (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
+          (unless (and (zerop xmax) (or (not inserter) (eql xmin inserter)))
+            (return-from index-build-visible-page-p nil))
+          (setf inserter xmin))))
+    (and inserter
+         (vacuum-visible-inserter-p inserter (full-xid-from-32 inserter reference)
+                                    horizon +first-normal-xid+))))
+
+(defun make-index-build-visibility-writer (node horizon)
+  "Accumulate visibility hints while the ordinary build gate excludes
+writers and VACUUM. As in on-access pruning, only old committed rows
+can justify a bit. Preserve existing bits and write each changed VM
+page once. Its proof remains valid even if index publication fails."
+  (let ((current nil) (map nil) (new-p nil) (changed nil))
+    (labels ((flush ()
+               (when changed
+                 (with-wal-page-batch
+                   (if new-p (visibilitymap-extend-page node current map)
+                       (buf-write node current map :visibility :take-ownership)))
+                 (setf changed nil)))
+             (observe (block page)
+               (multiple-value-bind (vm-block offset shift) (visibilitymap-location block)
+                 (unless (eql current vm-block)
+                   (flush)
+                   (setf current vm-block map (buf-read node current :visibility) new-p (not map))
+                   (when new-p (setf map (page-init))))
+                 (let ((mask (ash +vm-all-visible-bit+ shift)))
+                   (when (and (not (logtest mask (aref map offset)))
+                              (index-build-visible-page-p page horizon))
+                     (setf (aref map offset) (logior (aref map offset) mask)
+                           changed t))))))
+      (values #'observe #'flush))))
+
 (defun map-index-build-entries (idx table snapshot removal-horizon function
-                                &key keys-only value-slot (first-block 0) past-block)
+                                &key keys-only value-slot detached-p (first-block 0) past-block)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values.
 VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
   (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
@@ -500,34 +549,42 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
          (handle (make-buf-page-handle))
          (end (or past-block (buf-nblocks heap)))
          (*smgr-read-window* (when value-slot (make-sequential-scan-window end first-block)))
+         (replacement (current-relation-replacement heap :main))
          (scratch (cond (*smgr-read-window* (smgr-read-window-scratch *smgr-read-window*))
-                        ((current-relation-replacement heap :main) (make-page))))
+                        (replacement (make-page))))
          (reader (cond (value-slot (make-index-build-column-reader table value-slot snapshot my-xid))
                        (keys-only (make-index-build-key-reader idx columns my-xid))))
          (filter (unless reader (index-build-raw-filter idx columns)))
          (predicate-columns (index-build-predicate-columns idx)))
-    (loop for block from first-block below end
-          do (check-for-interrupts)
-             (when *vacuum-stop-requested-p* (check-vacuum-stop block))
-             (with-buf-read-page (page heap block :main scratch handle)
-               (when page
-                 (do-live-page-items (page offnum off len)
-                   (let ((key (and reader (funcall reader page off len))))
-                     (if key
-                         (cond (value-slot (funcall function block offnum key))
-                               ((not (eq key :excluded)) (funcall function block offnum key nil nil)))
-                         (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
-                           (when (and tuple
-                                      (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
-                                          (not (tuple-prunable-p (htup-xmin tuple)
-                                                                 (htup-xmax tuple)
-                                                                 removal-horizon))))
-                             (if value-slot
-                                 (funcall function block offnum
-                                          (index-build-column-value idx table tuple snapshot value-slot))
-                                 (multiple-value-bind (key vals)
-                                     (index-build-key idx table tuple snapshot predicate-columns)
-                                   (when key (funcall function block offnum key tuple vals))))))))))))))
+    (multiple-value-bind (observe finish)
+        (when (and detached-p *wal-ready* (not replacement)
+                   (not (or (pg-index-predicate idx) (pg-index-expression-keys idx)
+                            (current-relation-replacement heap :visibility))))
+          (make-index-build-visibility-writer heap removal-horizon))
+      (loop for block from first-block below end
+            do (check-for-interrupts)
+               (when *vacuum-stop-requested-p* (check-vacuum-stop block))
+               (with-buf-read-page (page heap block :main scratch handle)
+                 (when page
+                   (when observe (funcall observe block page))
+                   (do-live-page-items (page offnum off len)
+                     (let ((key (and reader (funcall reader page off len))))
+                       (if key
+                           (cond (value-slot (funcall function block offnum key))
+                                 ((not (eq key :excluded)) (funcall function block offnum key nil nil)))
+                           (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
+                             (when (and tuple
+                                        (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
+                                            (not (tuple-prunable-p (htup-xmin tuple)
+                                                                   (htup-xmax tuple)
+                                                                   removal-horizon))))
+                               (if value-slot
+                                   (funcall function block offnum
+                                            (index-build-column-value idx table tuple snapshot value-slot))
+                                   (multiple-value-bind (key vals)
+                                       (index-build-key idx table tuple snapshot predicate-columns)
+                                     (when key (funcall function block offnum key tuple vals))))))))))))
+      (when finish (funcall finish)))))
 
 (defun sort-private-index-entries (entries budget)
   "Preserve physical TID order within each key. Relink the existing conses for
@@ -724,29 +781,30 @@ precede the first page write so the ordinary scan starts on an empty tree."
       (with-query-temp-files
         (unwind-protect
              (progn
-               (map-index-build-entries idx table snapshot removal-horizon #'collect-key :keys-only t)
+               (map-index-build-entries idx table snapshot removal-horizon #'collect-key :keys-only t :detached-p detached-p)
                (cond (runs (spill) (load-index-build-runs node runs width count))
                      (entries (btree-build-private node (sorted) :detached-p detached-p)))
                t)
           (dolist (path runs) (delete-query-temp-file path)))))))
 
 (defun map-lossy-index-build-values (index table snapshot removal-horizon function
-                                     &key (first-block 0) past-block)
+                                     &key detached-p (first-block 0) past-block)
   (map-index-build-entries index table snapshot removal-horizon function
-                           :value-slot (1- (first (pg-index-columns index)))
+                           :detached-p detached-p :value-slot (1- (first (pg-index-columns index)))
                            :first-block first-block :past-block past-block))
 
-(defun build-gin-index (index table snapshot removal-horizon)
+(defun build-gin-index (index table snapshot removal-horizon &optional detached-p)
   (call-with-gin-accumulator
    index
    (lambda (add)
      (map-lossy-index-build-values
       index table snapshot removal-horizon
       (lambda (block offset value)
-        (funcall add value (btree-tid-key block offset)))))
+        (funcall add value (btree-tid-key block offset)))
+      :detached-p detached-p))
    :building-p t))
 
-(defun build-brin-index (index table snapshot removal-horizon)
+(defun build-brin-index (index table snapshot removal-horizon &optional detached-p)
   "Scan in heap order as in brinbuild. Seal each range, including
 empty ranges and a partial last one. Only the current map page needs
 to be private. The table DDL gate protects the heap extent."
@@ -771,7 +829,7 @@ to be private. The table DDL gate protects the heap extent."
                (declare (ignore offset))
                (loop while (>= block (* (1+ range) width)) do (finish-range))
                (brin-add-value summary value)))
-      (map-lossy-index-build-values index table snapshot removal-horizon #'accept)
+      (map-lossy-index-build-values index table snapshot removal-horizon #'accept :detached-p detached-p)
       (loop while (< range ranges) do (finish-range)))))
 
 (defun build-index-entries (idx table &key unique name detached-p (removal-horizon (vacuum-data-oldest-xmin)))
@@ -789,9 +847,9 @@ before this removal horizon is captured."
             (call-with-index-build-inserter
              idx table snapshot unique name
              (lambda (insert)
-               (map-index-build-entries idx table snapshot removal-horizon insert :keys-only (not unique)))))
+               (map-index-build-entries idx table snapshot removal-horizon insert :keys-only (not unique) :detached-p detached-p))))
           (funcall (index-am-build (index-access-method (pg-index-method idx)))
-                   idx table snapshot removal-horizon))
+                   idx table snapshot removal-horizon detached-p))
       (setf (pg-index-valid-p idx) t))
     (values)))
 

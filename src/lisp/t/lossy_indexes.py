@@ -210,6 +210,42 @@ def brin_maintenance(db):
     print("PASS BRIN boundaries, manual summary controls, staged storage, rollback and restart", flush=True)
 
 
+def brin_build_visibility(db, port):
+    """A plain build may certify a committed page only below every old snapshot."""
+    db("CREATE TABLE br_visible(v bigint) WITH (autovacuum_enabled=false)")
+    [[node]] = db.local.query("SELECT relfilenode FROM pg_class WHERE relname='br_visible'")
+
+    def check_bit(expected):
+        control = ControlClient(db.server.control_socket).control
+        reply = control(f'(format t "~&VM=~d~%" (visibilitymap-status {int(node)} 0))')
+        assert f"VM={expected}" in reply.splitlines(), reply
+
+    build = "CREATE INDEX br_visible_idx ON br_visible USING brin(v)"
+    count = "SELECT count(*) FROM br_visible"
+    with closing(Connection(db.server.port)) as local, closing(Connection(port)) as reference:
+        for reader in (local, reference):
+            # Retain this query's snapshot without holding a transaction-wide
+            # schema lease, which would serialize the build behind COMMIT.
+            reader.query("BEGIN")
+            reader.query("DECLARE held CURSOR FOR " + count)
+        db("INSERT INTO br_visible SELECT i FROM generate_series(1,100) s(i)")
+        db(build)
+        check_bit(0)
+        for reader in (local, reference):
+            assert reader.query("FETCH ALL FROM held") == [["0"]]
+            reader.query("COMMIT")
+    db("DROP INDEX br_visible_idx")
+    db(build)
+    check_bit(1)
+    db.restart()
+    check_bit(1)
+    db("INSERT INTO br_visible VALUES (101)")
+    check_bit(0)
+    assert db(count) == [["101"]]
+    db("DROP TABLE br_visible")
+    print("PASS BRIN build visibility horizon, restart and writer invalidation", flush=True)
+
+
 def brin_writer_race(server, writer):
     """Stop after the scan, then widen both ends and add a NULL before publication."""
     point = "brin-before-publication"
@@ -567,6 +603,7 @@ def main():
             gin_catalog(db)
             brin_catalog(db)
             brin_maintenance(db)
+            brin_build_visibility(db, port)
             brin_writer_race(server, db.local)
             brin_checks(db)
             brin_portal(db, port)
