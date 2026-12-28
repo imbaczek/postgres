@@ -634,7 +634,20 @@ def mixed_indexes(db):
     db("SELECT brin_desummarize_range('mixed_rng', 6)")
     both("""UPDATE TABLE_NAME SET v=-1,body='{"moved":true}' WHERE id=400""")
     both("DELETE FROM TABLE_NAME WHERE id%200=0 AND id<>400")
+
+    # A heap recheck can hide stale postings. Every version here has
+    # exactly two GIN entries, one key and one Boolean value.
+    control = ControlClient(db.server.control_socket).control
+    control(f'(load "{Path(__file__).resolve().with_name("lossy-index-measurement.lisp")}")')
+    [[node]] = db.local.query("SELECT relfilenode FROM pg_class WHERE relname='mixed_docs'")
+
+    def check_postings(versions):
+        reply = control(f'(format t "~&POSTINGS=~d~%" (/ (gin-posting-payload-bytes {int(node)}) +gin-tid-width+))')
+        assert f"POSTINGS={2 * versions}\n" in reply, reply
+
+    check_postings(15001)
     both("VACUUM TABLE_NAME")
+    check_postings(15000 - 74)
     assert db("SELECT brin_summarize_range('mixed_rng', 6)") == [["0"]]
     both("""INSERT INTO TABLE_NAME SELECT i,i*10,'{"new":true}'::jsonb
             FROM generate_series(200,15000,200) s(i) WHERE i<>400""")

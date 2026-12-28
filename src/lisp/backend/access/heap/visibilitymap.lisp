@@ -167,11 +167,7 @@ WORKSPACE is a private page buffer whose contents WAL copies before retaining th
     (multiple-value-bind (vm-block byte-offset bit-shift)
         (visibilitymap-location heap-block)
       (let ((page (if workspace
-                      (with-buf-read-page (source relfilenode vm-block :visibility workspace)
-                        (when source
-                          (unless (eq source workspace)
-                            (replace workspace source))
-                          workspace))
+                      (buf-read-private-page relfilenode vm-block :visibility workspace)
                       (buf-read relfilenode vm-block :visibility))))
         (if page
             (progn

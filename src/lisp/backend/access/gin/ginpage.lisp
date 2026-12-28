@@ -62,7 +62,7 @@ installs all split downlinks with their target pages."
   "Own one leaf per posting cursor. A seek can overwrite the previous
 page after its last use. A writer instead retains every changed block."
   (if (integerp source)
-      (read-index-scan-page source block scratch)
+      (buf-read-private-page source block :main scratch)
       (let ((pages (gin-writer-pages source)))
         (cdr (or (gethash block pages)
                  (setf (gethash block pages)

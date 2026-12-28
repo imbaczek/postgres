@@ -221,12 +221,18 @@
            (scan-select-path table 2402 path *current-snapshot*
                              (lambda (tuple) (declare (ignore tuple)) (incf calls) :stop))
            (rove:ok (= 1 calls)))
-         ;; Force a refill under a fresh lease, including an interval
-         ;; past the map's last page. Block six and seven are absent.
+         ;; Fill the first chunk, then change a later slot on the same
+         ;; map page. A new lease must see the empty summary for 600–601
+         ;; and still return the unsummarized tail beyond the map.
          (multiple-value-bind (pull retire) (make-index-block-puller path 1507)
            (unwind-protect
-                (rove:ok (equal (append '(2 3 4 5) (loop for i from 8 below 1507 collect i))
-                                (loop for block = (funcall pull) while block collect block)))
+                (progn
+                  (rove:ok (= 2 (funcall pull)))
+                  (brin-finish-summaries index 300 (brin-begin-summaries index 300 301))
+                  (rove:ok (equal (append '(3 4 5)
+                                          (loop for i from 8 below 600 collect i)
+                                          (loop for i from 602 below 1507 collect i))
+                                  (loop for block = (funcall pull) while block collect block))))
              (funcall retire)))))))
 
 (rove:deftest brin-scalar-reduction-rechecks-inline-and-null-layouts

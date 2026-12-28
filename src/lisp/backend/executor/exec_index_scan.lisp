@@ -357,7 +357,8 @@ A TID scan returns one packed TID. A block scan needs HEAP-BLOCKS
 and returns a start block and an exclusive end. The buffer stores
 either TIDs or consecutive pairs of block numbers. Reuse the cursor while
 its original group lease is active. A park may release the entire group,
-so seek past the last buffered position under the next ordered group.
+so reopen under the next ordered group. GIN resumes after the last
+buffered TID. BRIN starts at the exclusive end of the last interval.
 The registered snapshot protects every still-visible heap version."
   (let* ((index (select-scan-path-index path))
          (node (pg-index-relfilenode index))
@@ -366,7 +367,7 @@ The registered snapshot protects every still-visible heap version."
          (items (make-array (if ranges-p (* 2 +select-index-tid-chunk-size+) +select-index-tid-chunk-size+) :element-type '(unsigned-byte 64)))
          (cursor nil)
          (lease nil)
-         (after 0)
+         (resume-position 0)
          (pos 0)
          (count 0)
          (finished nil))
@@ -381,13 +382,13 @@ The registered snapshot protects every still-visible heap version."
                    (retire)
                    (setf lease current
                          cursor (if ranges-p
-                                    (funcall (index-am-open method) index (select-scan-path-key path) after heap-blocks)
-                                    (funcall (index-am-open method) index (select-scan-path-key path) after)))))
+                                    (funcall (index-am-open method) index (select-scan-path-key path) resume-position heap-blocks)
+                                    (funcall (index-am-open method) index (select-scan-path-key path) resume-position)))))
                (setf pos 0 count 0)
                (loop repeat +select-index-tid-chunk-size+
                      do (multiple-value-bind (item end) (funcall (index-am-next method) cursor)
                           (unless item (return))
-                          (setf (aref items count) item after (if ranges-p end item))
+                          (setf (aref items count) item resume-position (if ranges-p end item))
                           (incf count)
                           (when ranges-p
                             (setf (aref items count) end)

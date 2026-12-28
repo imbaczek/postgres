@@ -183,13 +183,6 @@ Only mark the relation dirty after installing the batch."
          (unless (zerop (buf-nblocks ,node)) (error "expected empty index relation"))
          ,@body))))
 
-(defun read-index-scan-page (node block &optional scratch)
-  "Keep a private main-fork page after releasing the buffer handle.
-A cursor can overwrite its previous page once it has consumed the last
-item. BUF-READ alone cannot reuse that storage on a cache miss."
-  (with-buf-read-page (page node block :main scratch)
-    (when page (if (eq scratch page) page (copy-private-page page scratch)))))
-
 (defun initialize-index-storage (index)
   (if (btree-index-p index)
       (btree-init (pg-index-relfilenode index))

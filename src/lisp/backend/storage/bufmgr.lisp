@@ -516,6 +516,14 @@ Supply an empty, caller-owned HANDLE for exclusive use across acquisitions."
        (let ((,page (buf-acquire-read-page ,lease ,relfilenode ,block ,fork ,scratch)))
          ,@body))))
 
+(defun buf-read-private-page (node block fork scratch)
+  "Return an owned page that survives release of the buffer handle.
+SCRATCH is NIL or a private page whose old contents are expendable.
+Unlike BUF-READ, this can reuse that page for a clean miss as well as a
+copy. Never hand a borrowed cache page to a cursor or a writer."
+  (with-buf-read-page (page node block fork scratch)
+    (when page (if (eq scratch page) page (copy-private-page page scratch)))))
+
 (defun call-with-buf-read-page-cache (relfilenode function &optional scratch)
   "Call FUNCTION with a reader retaining one borrowed page of RELFILENODE.
 The caller establishes that retaining a page across reads satisfies its
