@@ -52,9 +52,10 @@ page or a mismatched catalog entry fails before any range is skipped."
       (brin-check-page index 0 page))
     node))
 
-(defun brin-page-summary (page range)
-  "Return an owned summary from a checked map page. An all-zero slot
-is unsummarized and cannot exclude any heap block."
+(defun brin-page-summary (page range &optional scratch)
+  "Decode a checked map slot into SCRATCH or a fresh summary. Consume
+SCRATCH before decoding another slot. A missing summary returns NIL
+and cannot exclude any heap block."
   (let* ((offset (brin-slot-offset range))
          (flags (page-u32 page offset)))
     (unless (zerop flags)
@@ -66,9 +67,12 @@ is unsummarized and cannot exclude any heap block."
                      (= (page-u32 page (+ offset 4)) range)
                      (if values-p (<= low high) (= low high 0)))
           (ereport "XX001" "invalid BRIN summary in range ~d" range))
-        (make-brin-summary :building-p (= state +brin-building+)
-                           :has-nulls-p (logtest flags +brin-has-nulls+)
-                           :minimum (and values-p low) :maximum (and values-p high))))))
+        (let ((summary (or scratch (make-brin-summary))))
+          (setf (brin-summary-building-p summary) (= state +brin-building+)
+                (brin-summary-has-nulls-p summary) (logtest flags +brin-has-nulls+)
+                (brin-summary-minimum summary) (and values-p low)
+                (brin-summary-maximum summary) (and values-p high))
+          summary)))))
 
 (defun brin-store-summary (page range summary)
   "Replace one slot on a private page. NIL removes the summary."

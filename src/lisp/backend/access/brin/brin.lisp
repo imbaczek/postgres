@@ -9,7 +9,9 @@ map pages. Group consecutive TIDs by page and range without assuming
 that all writes, in particular UPDATEs, arrive in physical order."
   (let* ((node (brin-check-meta index))
          (size (buf-nblocks node))
-         (width (brin-pages-per-range index)))
+         (width (brin-pages-per-range index))
+         (scratch (make-brin-summary)))
+    (declare (dynamic-extent scratch))
     (flet ((current-range () (floor (caar tids) width)))
       (loop while tids
             for block = (brin-map-block (current-range))
@@ -18,7 +20,7 @@ that all writes, in particular UPDATEs, arrive in physical order."
             for dirty = nil
             do (loop while (and tids (= block (brin-map-block (current-range))))
                      for range = (current-range)
-                     for summary = (when page (brin-page-summary page range))
+                     for summary = (when page (brin-page-summary page range scratch))
                      for changed = nil
                      do (loop while (and tids (= range (current-range)))
                               do (when (and summary (brin-add-value summary (svref keys position)))
@@ -73,9 +75,10 @@ can be restarted. Return fresh accumulators only for ranges to scan."
   (brin-edit-map
    index (brin-map-block start) t
    (lambda (page)
-     (let ((pending nil))
+     (let ((pending nil) (scratch (make-brin-summary)))
+       (declare (dynamic-extent scratch))
        (loop for range from start below end
-             for summary = (brin-page-summary page range)
+             for summary = (brin-page-summary page range scratch)
              when (or (not summary) (brin-summary-building-p summary))
                do (unless pending
                     (setf pending (make-array (- end start) :initial-element nil)))
@@ -112,7 +115,9 @@ bringetbitmap. A missing map tail is a single unfiltered interval.
 The registered snapshot and the original predicate apply to every row."
   (let* ((index (brin-scan-index scan))
          (width (brin-pages-per-range index))
-         (limit (brin-scan-limit scan)))
+         (limit (brin-scan-limit scan))
+         (summary (make-brin-summary)))
+    (declare (dynamic-extent summary))
     (loop for start = (brin-scan-block scan)
           while (< start limit)
           for range = (floor start width)
@@ -122,11 +127,13 @@ The registered snapshot and the original predicate apply to every row."
                (return (values start limit)))
              (unless (eql block (brin-scan-page-block scan))
                (check-for-interrupts)
-               (setf (brin-scan-page scan)
-                     (brin-check-page index block (buf-read (pg-index-relfilenode index) block))
+               (setf (brin-scan-page-block scan) nil
+                     (brin-scan-page scan)
+                     (brin-check-page
+                      index block (read-index-scan-page (pg-index-relfilenode index) block (brin-scan-page scan)))
                      (brin-scan-page-block scan) block))
              (setf (brin-scan-block scan) (min limit (* (1+ range) width)))
-             (when (brin-consistent-p (brin-page-summary (brin-scan-page scan) range)
+             (when (brin-consistent-p (brin-page-summary (brin-scan-page scan) range summary)
                                       (brin-scan-keys scan))
                (return (values start (brin-scan-block scan)))))))
 
