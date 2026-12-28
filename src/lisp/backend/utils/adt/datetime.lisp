@@ -1105,12 +1105,15 @@ SESSION-ZONE and UNIX-MICROSECONDS can be providers for the session defaults."
         result))))
 
 (defun sql-timestamptz-add-interval (timestamp interval subtract-p zone)
-  "Apply calendar fields in ZONE and the time field on the UTC timeline."
+  "Apply calendar fields in ZONE and the time field on the UTC timeline.
+A session-zone thunk is needed only for a calendar adjustment."
   (when subtract-p
     (setf interval (sql-interval-add (make-sql-interval 0 0 0) interval t)))
-  (when (or (sql-interval-infinity-sign interval)
+  (when (or (and (zerop (sql-interval-months interval)) (zerop (sql-interval-days interval)))
+            (sql-interval-infinity-sign interval)
             (member timestamp '(#x7fffffffffffffff -9223372036854775808)))
     (return-from sql-timestamptz-add-interval (sql-timestamp-add-interval timestamp interval nil)))
+  (when (functionp zone) (setf zone (funcall zone)))
   (labels ((calendar-step (months days)
              (unless (and (zerop months) (zerop days))
                (let* ((local (sql-timezone-instant-to-local zone timestamp))

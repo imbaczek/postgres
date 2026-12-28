@@ -350,6 +350,13 @@ def brin_checks(db):
     assert recheck["Actual Rows"] == 1 and recheck["Rows Removed by Filter"] == scan["Actual Rows"] - 1
     assert "Rows Removed by Index Recheck" not in scan
     db("SET TIME ZONE 'America/New_York'")
+    # Exercise the generated temporal projections used to populate BRIN keys.
+    # A calendar day and 24 hours stop agreeing at the spring transition.
+    times = db("SELECT i,date '2024-03-09' + i,"
+               "timestamptz '2024-03-09 12:00:00-05' + i * interval '1 day',"
+               "timestamptz '2024-03-09 12:00:00-05' + i * interval '24 hours' "
+               "FROM generate_series(-1,2) s(i)")
+    assert times[2] == ["1", "2024-03-10", "2024-03-10 12:00:00-04", "2024-03-10 13:00:00-04"]
     for term in ("d=timestamp '2019-02-25'", "ts=date '2016-10-25'", "tz=timestamp '2015-03-12 20:00:00'",
                  "v=42 OR v=77", "v IS NULL OR v<11"):
         compare_scan(db, "readings", term)

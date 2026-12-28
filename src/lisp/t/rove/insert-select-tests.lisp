@@ -563,6 +563,41 @@
                       (rove:ok (equalp (nth-value 1 (form-heap-tuple row columns 3 0 0 0 0 t))
                                        (third prepared))))))))))))
 
+(cl-spec:defproperty bound-temporal-offsets-match-interpreter
+    ((n (range integer -90000 90000)) (micros (range integer -1000000000 1000000000)))
+  (:about bind-scalar-projection)
+  (:trials (:normal 256))
+  (let* ((span (list :const (make-sql-interval 0 0 micros) :type :interval))
+         (scaled (list :binop "*" '(:cast (:col 1 :type :int4) :type :float8 :typmod -1)
+                       span :type :interval))
+         (exprs (list '(:binop "+" (:const 30 :type :date) (:col 1 :type :int4) :type :date)
+                      (list :binop "-" '(:const 0 :type :timestamp) scaled :type :timestamp)
+                      (list :binop "+" scaled '(:col 2 :type :timestamptz) :type :timestamptz)))
+         (project (bind-scalar-projection (mapcar (lambda (expr) (list :expr expr)) exprs))))
+    (and project
+         (loop for row in (list (vector n 0) (vector +null+ 5) (vector n +null+)
+                                (vector n #x7fffffffffffffff))
+               always (equalp (map 'vector (lambda (expr) (eval-expr expr row)) exprs)
+                              (car (funcall project row)))))))
+
+(rove:deftest temporal-projections-retain-errors-and-calendar-days
+    (unit-check-property 'bound-temporal-offsets-match-interpreter :profile :normal :expected-trials 256 :seed 2411)
+  (let* ((division '(:binop "/" (:const 7 :type :int4) (:col 1 :type :int4) :type :int4))
+         (expr (list :binop "+" (list :const +null+ :type :date) division :type :date))
+         (read (bind-scalar-target expr)))
+    (rove:ok (eq +null+ (funcall read #(2))))
+    (rove:ok (signals-sqlstate-p "22012" (funcall read #(0)))))
+  (let* ((zone (sql-load-timezone "Europe/Warsaw"))
+         (start (sql-timestamp-input "2024-03-30 12:00" -1 t zone))
+         (calls 0)
+         (load-zone (lambda () (incf calls) zone)))
+    (rove:ok (= (+ start +sql-microseconds-per-day+)
+                (sql-timestamptz-add-interval start (make-sql-interval 0 0 +sql-microseconds-per-day+) nil load-zone)))
+    (rove:ok (zerop calls))
+    (rove:ok (= (+ start (* 23 3600 1000000))
+                (sql-timestamptz-add-interval start (make-sql-interval 0 1 0) nil load-zone)))
+    (rove:ok (= calls 1))))
+
 (cl-spec:defproperty bound-jsonb-case-matches-interpreter
     ((n (range integer -90000 90000)) (width (range integer 0 128)))
   (:about bind-scalar-projection)

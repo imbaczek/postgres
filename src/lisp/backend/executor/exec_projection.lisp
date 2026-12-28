@@ -446,6 +446,27 @@ arithmetic. Share the interpreter's operator checks for these projections."
                       (arithmetic-projection-expression-p (third expression))
                       (arithmetic-projection-expression-p (fourth expression)))))))
 
+(defun bind-temporal-projection (expr)
+  "Bind analyzed date, time and interval arithmetic to the existing
+operators. Both operands must run before the NULL test. Resolve the
+session zone at evaluation time, including on a resumed portal."
+  (let ((type (expr-type expr)) (operator (second expr)))
+    (when (and (eq (first expr) :binop)
+               (member type '(:date :time :timetz :timestamp :timestamptz :interval))
+               (member operator '("+" "-" "*" "/") :test #'string=))
+      (let* ((left (third expr))
+             (right (fourth expr))
+             (a-type (expr-type left))
+             (b-type (expr-type right))
+             (a (bind-scalar-target left))
+             (b (bind-scalar-target right)))
+        (when (and a b)
+          (lambda (row)
+            (sql-strict-let ((x (funcall a row)) (y (funcall b row)))
+              (if (eq type :date)
+                  (sql-date-arithmetic operator x y a-type b-type)
+                  (sql-temporal-arithmetic operator x y a-type b-type #'sql-session-timezone)))))))))
+
 (defun bind-scalar-target (expr)
   "Prebind simple projections without evaluating unused CASE arms.
 A general expression anywhere in the target list keeps normal evaluation."
@@ -476,8 +497,9 @@ A general expression anywhere in the target list keeps normal evaluation."
                     when (eq t (funcall test row)) return (funcall evaluate row)
                       finally (return (funcall otherwise row)))))))
     (t
-     (when (arithmetic-projection-expression-p expr)
-       (make-simple-routine-expression-evaluator expr :row)))))
+     (if (arithmetic-projection-expression-p expr)
+         (make-simple-routine-expression-evaluator expr :row)
+         (bind-temporal-projection expr)))))
 
 (defun bind-scalar-projection (targets)
   "Bind operators and typed casts once for a scalar target list.
