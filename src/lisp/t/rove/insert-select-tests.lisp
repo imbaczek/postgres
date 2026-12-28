@@ -275,6 +275,9 @@
             (gethash "dst" (database-tables database)) table)
       (dolist (case '(("INSERT INTO dst SELECT generate_series(1, 100)" t)
                       ("INSERT INTO dst SELECT id FROM generate_series(1, 100) AS input(id)" t)
+                      ("INSERT INTO dst SELECT (id::bigint * 671) % 103 FROM generate_series(1, 100) AS input(id)" t)
+                      ("INSERT INTO dst SELECT (date '2026-01-01' + id) - date '2026-02-01' FROM generate_series(1, 100) AS input(id)" t)
+                      ("INSERT INTO dst SELECT 1 + random()::int FROM generate_series(1, 100) AS input(id)" nil)
                       ("INSERT INTO dst SELECT CASE WHEN id % 2 = 0 THEN id ELSE 1 END FROM generate_series(1, 100) AS input(id)" t)
                       ("INSERT INTO dst SELECT CASE WHEN id % 0 = 0 THEN id ELSE 1 END FROM generate_series(1, 100) AS input(id)" nil)
                       ("INSERT INTO dst SELECT CASE WHEN id % 2 = 0 THEN random()::integer ELSE 1 END FROM generate_series(1, 100) AS input(id)" nil)
@@ -412,7 +415,8 @@
             (gethash "dst" (database-tables database)) table)
       (flet ((insert-state (sql)
                (let* ((prepared (prepare-dml-subqueries (first (parse-statements sql))))
-                      (source (getf prepared :insert-source-plan)))
+                      (source (getf prepared :insert-source-plan))
+                      (*subquery-registered-relations* (getf (query-plan-prepared source) :relations)))
                  (handler-case
                      (insert-inline-row-batches source prepared table 9001 1 '(:index))
                    (pg-error (condition) (pg-error-sqlstate condition))))))
@@ -426,6 +430,11 @@
                (rove:ok (equal "23505"
                                (insert-state "INSERT INTO dst SELECT generate_series(32767,32768)::smallint")))
                (rove:ok (equal writes '(32767)))
+               ;; The conflict in row one precedes the zero divisor in row two.
+               (setf writes nil)
+               (rove:ok (equal "23505"
+                               (insert-state "INSERT INTO dst SELECT 17 / (2-i) FROM generate_series(1,2) s(i)")))
+               (rove:ok (equal writes '(17)))
                (setf writes nil
                      (symbol-function 'publish-indexed-insert-batch)
                      (lambda (target relation xid indexes prepared &key branch-scratch inline-toast-p)
