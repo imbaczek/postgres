@@ -117,7 +117,7 @@ def benchmark(port, server, case, rows, sample, work_mem_kib, analyze=False, mea
         assert ready == (1,)
         _, _, ready_rss_kib = SUPPORT["resources"](pid)
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
-                          capture_allocations=True, ready_rss_kib=ready_rss_kib)
+                          capture_allocations=True, capture_gc=True, ready_rss_kib=ready_rss_kib)
         load_rows = partial(populate, case=case, rows=rows, work_mem_kib=work_mem_kib)
         if measure_setup:
             measure("setup", load_rows)

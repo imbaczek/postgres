@@ -1130,12 +1130,13 @@
                      (funcall finish)
                      150))
              (let ((*query-temp-file-limit-bytes* (when (eq mode :finite-quota) (* 1024 1024)))
-                   (spool (make-compact-query-row-spool 4096))
+                   ;; Permit one compact writer and a separate leased run.
+                   (spool (make-compact-query-row-spool 16384))
                    (store nil))
                (with-query-temp-files ()
                                       (unwind-protect
                                            (let ((packed (spool-extended-fetch-rows
-                                                          portal nil cursor spool '((:type :text)) t)))
+                                                          portal nil cursor spool '((:type :text)) t nil)))
                                              (rove:ok (query-row-spool-pathname spool))
                                              (query-row-spool-seal spool)
                                              (if (eq mode :packed)

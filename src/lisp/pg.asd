@@ -529,7 +529,8 @@
                    (:file "../replication/worker.hot")
                    (:file "../replication/worker")
                    (:file "../replication/standard-subscriber")
-                   (:file "extended-query")))
+                   (:file "extended-query")
+                   (:file "extended-fetch")))
      (:module "logical-slot-runtime"
       :pathname "replication"
       :depends-on ("wire-runtime")

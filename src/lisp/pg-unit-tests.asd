@@ -80,6 +80,7 @@
                (:file "t/rove/protocol-tests")
                (:file "t/rove/extended-binary-tests")
                (:file "t/rove/postgres-tests")
+               (:file "t/rove/fetch-tests")
                (:file "t/rove/logical-tests")
                (:file "t/rove/logical-wire-tests")
                (:file "t/rove/logical-control-codec-tests")

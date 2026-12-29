@@ -2244,14 +2244,10 @@ Every frame still goes to disk and through the normal quota checks."
                                    :stream stream :pathname (query-row-spool-pathname spool))))
         (format output "~16,'0x~%" start)))))
 
-(defun query-row-spool-spill (spool &optional write-retained)
-  "Move buffered rows to a query temporary file.
-WRITE-RETAINED can encode the buffered rows in order once the spill is open.
-If it changes the number of records, it must update the spool count.
-
+(defun query-row-spool-spill (spool)
+  "Move buffered rows to a query temporary file in their original order.
 Publish the pathname and stream with interrupts masked so spool cleanup owns
 both before writing can be interrupted."
-  (declare (dynamic-extent write-retained))
   (unless (query-row-spool-output-stream spool)
     (sb-sys:without-interrupts
       (multiple-value-bind (pathname stream) (open-query-temp-output (query-row-spool-compact-p spool)
@@ -2267,10 +2263,8 @@ both before writing can be interrupted."
           (complete nil))
       (unwind-protect
            (progn
-             (if write-retained
-                 (funcall write-retained rows)
-                 (dolist (row rows)
-                   (query-row-spool-write-row spool row)))
+             (dolist (row rows)
+               (query-row-spool-write-row spool row))
              (setf complete t))
         ;; A partially written prefix is not a suffix of the resident rows.
         (unless complete
