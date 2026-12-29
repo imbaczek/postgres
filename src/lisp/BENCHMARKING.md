@@ -2,6 +2,335 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## Native index-only scans
+
+See [P27](TODO-indexes.md#p27-index-only-scans) for the return format
+and the [visibility contract](LOCKING.md#index-only-visibility). Set
+`PG_C_BINDIR` to the absolute bin directory of the matching C build.
+Install contrib/pg_visibility and contrib/pgstattuple there first. The
+benchmark creates both extensions. Pick an available CPU in place of
+6. The [RAM workspace launcher](t/test-ramdisk.sh) sets `TMPDIR` and
+`PG_LISP_TEST_RUN_DIR` together so the servers, temporary data and checked
+image all use the same private run directory.
+
+```sh
+cd src/lisp
+./t/test-ramdisk.sh setup 4G
+./t/test-ramdisk.sh run bash -eu <<'SH'
+  : "${PG_C_BINDIR:?set PG_C_BINDIR to the C installation bin directory}"
+  image="$PG_LISP_TEST_RUN_DIR/checked-server"
+  python3 t/build-performance-core.py --server-image --strict "$image"
+  export PG_LISP_CORE="$image/pg.core"
+  export ASDF_OUTPUT_TRANSLATIONS="(:output-translations (t \"$image/fasl/\") :ignore-inherited-configuration)"
+  python3 -u t/index_only.py --postgres-bin "$PG_C_BINDIR"
+  python3 -u t/index_only_recovery.py
+  python3 -u t/btree-range.py --reference-bin "$PG_C_BINDIR"
+  ./t/unique-index-concurrency.sh
+  taskset -c 6 python3 -u t/index-only-performance.py \
+    --postgres-bin "$PG_C_BINDIR" --rows 100000 --samples 6 --queries 60
+SH
+```
+
+Each pair loads 98,000 wide rows, builds a B-tree on `tenant_id`,
+appends 2,000 rows and runs VACUUM ANALYZE. The plain index supplies
+the write control. The covering variant adds `INCLUDE (id,status)`.
+The projected status cycles through int4, int8, UUID, numeric with four
+decimal places and varchar(127) filled with ASCII. Every nineteenth
+status is NULL. Keys use smallint, integer or bigint. Compare exact
+text results across engines, both indexes and all scan choices.
+
+* The point query returns `id,status` for tenant 42. The range computes
+  `count(status),min(id)` for tenants 42 through 45. Neither has an
+  ORDER BY or LIMIT. Each timed result includes execution and delivery.
+* The read-mostly run starts at 100% visibility and deletes one row
+  in 16 in successively larger physical prefixes to reach 75%, 25%
+  and 0%. The churn run changes status instead, accounting for the new
+  versions appended to the heap. It ends at 100% after another vacuum.
+  A second connection retains a snapshot during the transitions to
+  prevent opportunistic pruning from certifying the new versions.
+* Check the actual map against nonempty heap pages. C may reserve
+  unused pages which VACUUM leaves uncertified. Intermediate coverage
+  must be within one percentage point and both endpoints must match
+  exactly. At zero, force a leaf read with the previous estimate before
+  ANALYZE to exercise every fallback. Automatic decisions use the
+  refreshed estimate. A forced heap-index run disables index-only scans.
+* An untimed SELECT measures distinct heap blocks, leaf decodes and
+  scalar reduction use independently of EXPLAIN. This catches accidental
+  heap reads and generic aggregation that produce correct answers.
+  The hooks are removed before timing. A forced leaf scan still decodes
+  the leased leaf after a successful heap visibility check.
+
+### Which changes helped
+
+The first 100,000-row matrix used one pair and 16 executions per read.
+It identified problems to investigate. Use the independent final samples
+below to evaluate the result. The host speed varied substantially.
+
+* Building the read-mostly int4 index took 26.63× C CPU, allocated
+  538.71 MiB and used 1,318 leaves against 483 on C. At 4 MiB of
+  work_mem, profiling attributed 89% of build CPU to insertion one row
+  at a time after a failed in-memory sort. Bounded sort runs keep
+  eligible builds on the bulk path. The smaller return image also
+  reduced WAL bytes by 7–27% across the five data types in alternating
+  runs. Returning retired staging pages to the private pool saved
+  35.6 MB of allocation per 240,000-row ASCII build.
+* Fully visible read-mostly int4 point and range queries began at 3.28×
+  and 7.45× C CPU. The range allocated 129.91 KiB per execution. The
+  scalar reduction now decodes only its inputs after proving all
+  filters, and plain projections can omit an unused comparison key.
+  A live leaf can supply output after a successful heap recheck.
+  Alternating tests at 75% coverage cut allocation by 85–88% for the
+  range and improved CPU in 22 of 24 pairs.
+* With churn and no visibility coverage, the first int4 range plan
+  scanned the whole table at 17.32× C CPU. A bounded bitmap path
+  reduced visits from 5,313 to 2,015 heap blocks. Four alternating
+  pairs measured 17.1 and 1.54 ms per query before and after the
+  change. This saves heap work even when index-only scans are disabled.
+* Splitting packed leaves directly preserved per-TID payloads and
+  avoided rebuilding the full leaf as Lisp objects. Appending 16,000
+  rows to an 84,000-row index used 12–22% less CPU and 36–49% less
+  allocation. All 25 pairs improved. A separate DELETE change copied
+  current pages from the scan window and roughly halved physical read
+  calls. Its CPU results varied. It leaves the WAL format unchanged.
+
+### Final read costs
+
+The frozen tree `d3e39393254` ran 120 fresh pairs of servers and
+produced 5,400 records. Each engine executed 86,400 timed reads.
+Six samples alternate engine and index order. Each read sample timed
+60 executions. Use the median paired CPU ratio within each case, then
+the median across cases. Other columns show the median for each engine
+or counter separately. All timings include GC. Native and C count
+server CPU. Elapsed time also includes the client reading the result.
+
+| Strategy | ≤2× C CPU | ≤3× C CPU | Median | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 32/80 | 80/80 | 2.13× | 2.72× |
+| Forced index-only | 35/80 | 80/80 | 2.07× | 2.70× |
+| Forced heap index | 11/80 | 68/80 | 2.34× | 3.73× |
+
+The slowest automatic case was the fully visible UUID point query
+after churn. Of the 12 heap controls over 3×, seven used numeric,
+four used varchar and one used int4. The maximum was a fully visible
+numeric range. The table below reports CPU ratios for all three scan
+choices. Absolute times, native GC and allocation refer to one automatic
+execution. The final column divides native heap control CPU by native
+automatic CPU.
+
+| VM | Query | CPU × C auto / leaf / heap | CPU µs native / C | Elapsed µs native / C | GC µs | KiB | Heap / auto |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100% | Point | 2.25 / 2.33 / 2.24 | 347 / 138 | 2064 / 1815 | 0 | 32.3 | 1.73× |
+| 100% | Range | 2.54 / 2.45 / 2.64 | 421 / 163 | 608 / 330 | 0 | 27.2 | 3.00× |
+| 75% | Point | 2.24 / 2.21 / 2.20 | 394 / 163 | 2098 / 1847 | 0 | 34.6 | 1.47× |
+| 75% | Range | 2.25 / 2.21 / 2.65 | 537 / 239 | 740 / 412 | 0 | 29.6 | 2.21× |
+| 25% | Point | 1.99 / 1.94 / 2.49 | 463 / 215 | 2133 / 1873 | 0 | 34.1 | 1.29× |
+| 25% | Range | 0.97 / 1.91 / 2.33 | 776 / 807 | 983 / 1002 | 5 | 29.6 | 1.41× |
+| 0% | Point | 1.64 / 1.81 / 2.04 | 571 / 345 | 2190 / 1951 | 26 | 215.2 | 0.97× |
+| 0% | Range | 1.85 / 1.82 / 2.37 | 1563 / 798 | 1800 / 1001 | 40 | 948.9 | 0.81× |
+
+Each forced index-only scan read one VM page. Measured coverage was within
+0.02 percentage points of each intermediate target. At 100% all 240
+native index-only observations made zero heap fetches, including
+automatic execution.
+At zero coverage all 120 forced observations checked every candidate.
+Here each fetch required a separate heap block. A candidate can be an
+invisible version, so fetches plus direct returns can exceed scan rows.
+Half units come from medians across the two activity patterns.
+
+| VM | Query | Scan rows | Direct returns | Heap fetches | Distinct blocks, heap control |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100% | Point | 474 | 474 | 0 | 474 |
+| 100% | Range | 1896 | 1896 | 0 | 1896 |
+| 75% | Point | 470.5 | 358.5 | 119 | 477.5 |
+| 75% | Range | 1881 | 1432.5 | 477.5 | 1910 |
+| 25% | Point | 463 | 121.5 | 363.5 | 485 |
+| 25% | Range | 1851.5 | 485 | 1455 | 1940 |
+| 0% | Point | 459 | 0 | 489 | 489 |
+| 0% | Range | 1836.5 | 0 | 1955.5 | 1955.5 |
+
+Native planning chose index-only scans at every positive coverage.
+C chose the same paths except for ranges at 25%, where it used a
+bitmap. At zero C used bitmaps for both queries. Native planning
+chose an ordinary index scan except on the range after churn. That
+bitmap visited 2,015 blocks and took 1.79 ms of CPU against 1.17 ms
+for the forced heap index. The forced leaf plan took 0.87 ms and
+allocated 29.7 KiB against 1,122 KiB for the bitmap. The current
+planner requires some estimated heap savings to consider index-only
+execution. A future cost comparison should also measure the value of
+narrow decoding when every candidate needs a visibility check.
+
+For comparison with the first int4 run, the final read-mostly build
+took 3.12× C CPU and allocated 33.55 MiB. Fully visible point and
+range queries took 2.05× and 2.50× C CPU. The range allocated 26.18
+KiB per execution. The zero-coverage range after churn took 1.96× C.
+
+### Cost of storing included columns
+
+The control has the same key and no included columns. COPY loads
+98,000 rows before index creation. Append adds the last 2,000 with
+the index live. DELETE and UPDATE each touch 6,250 rows in three
+steps. Sum the three phase medians per type before taking the median
+across types. For this table CPU and WAL ratios use each engine's
+phase medians. A ratio of medians can differ from the median paired
+ratio above. GC time and allocation are native covering costs.
+
+| Phase | CPU × C plain / cover | Cover CPU ms native / C | Cover elapsed ms native / C | GC ms | Alloc MiB | Cover WAL MiB native / C | Native cover / plain CPU | Native cover / plain WAL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| COPY | 2.44 / 2.46 | 255.8 / 107.2 | 271.1 / 124.1 | 12.0 | 121.5 | 40.56 / 36.65 | 1.00 | 1.00 |
+| Build | 1.88 / 3.17 | 109.9 / 32.1 | 110.4 / 37.9 | 3.3 | 36.7 | 5.38 / 3.45 | 2.22 | 8.26 |
+| Append | 2.93 / 2.22 | 17.1 / 7.7 | 18.2 / 8.8 | 0 | 5.1 | 2.54 / 0.90 | 1.64 | 1.73 |
+| VACUUM ANALYZE | 1.07 / 1.07 | 29.1 / 27.4 | 29.5 / 28.0 | 0 | 1.5 | 0.01 / 0.02 | 0.99 | 1.00 |
+| DELETE | 7.41 / 7.56 | 126.5 / 16.7 | 127.6 / 17.5 | 0 | 9.0 | 41.31 / 0.38 | 1.01 | 1.00 |
+| UPDATE | 4.54 / 5.53 | 200.1 / 35.7 | 201.2 / 36.9 | 2.8 | 26.0 | 50.72 / 4.27 | 1.19 | 1.08 |
+| VACUUM after churn | 3.27 / 3.44 | 146.7 / 42.8 | 147.2 / 43.2 | 3.5 | 61.5 | 89.52 / 0.69 | 1.06 | 1.05 |
+
+Counting the transitions and ANALYZE steps separately gives 105 cases
+per definition. The 3× CPU target held for 61 covering and 63 plain
+cases. All 30 separate ANALYZE steps per definition passed, with
+covering medians of 0.40–0.45× C. Seven covering builds exceeded the
+target, reaching 3.52× for numeric. Both UUID appends exceeded it at
+3.53× and 3.65×. Every sparse mutation and all five covering cleanup
+vacuums exceeded it.
+
+Full-page logging dominates sparse writes. DELETE already logged
+41.34 MiB on the plain index. With INCLUDE the paired WAL ratio
+against C was 110.13× for DELETE, 11.44× for UPDATE and 129.74× for
+cleanup. The corresponding plain ratios were 110.20×, 13.14× and
+130.41×. Reducing this overhead would require work on WAL and replay.
+
+Leaf counts and total index sizes after append show the extra space
+needed to retain each TID's values. Counts below are native / C.
+
+| Status | Plain leaves | Covering leaves | Plain MiB | Covering MiB |
+| --- | ---: | ---: | ---: | ---: |
+| int4 | 80 / 85 | 580 / 483 | 0.64 / 0.68 | 4.57 / 3.81 |
+| int8 | 106 / 85 | 681 / 483 | 0.84 / 0.68 | 5.36 / 3.81 |
+| UUID | 80 / 85 | 681 / 584 | 0.64 / 0.68 | 5.36 / 4.60 |
+| numeric | 80 / 85 | 570 / 468 | 0.64 / 0.68 | 4.48 / 3.70 |
+| varchar | 106 / 85 | 2388 / 2322 | 0.84 / 0.68 | 18.73 / 18.24 |
+
+### Resident memory
+
+Each pair starts fresh. Subtract each process's own ready RSS from
+its Linux high-water mark over the complete fixture, including setup
+and maintenance. The plain control checks results without the timed
+read sweep. The difference between these runs includes that extra work.
+
+| Definition | Native ready / peak / growth MiB | C ready / peak / growth MiB | Growth ratio |
+| --- | ---: | ---: | ---: |
+| Plain, read-mostly | 93.71 / 174.25 / 80.56 | 14.35 / 83.11 / 68.72 | 1.19× |
+| Plain, churn | 93.71 / 202.52 / 108.78 | 14.35 / 85.51 / 71.25 | 1.56× |
+| Covering, read-mostly | 93.70 / 192.17 / 98.48 | 14.39 / 86.54 / 72.14 | 1.37× |
+| Covering, churn | 93.71 / 238.74 / 144.99 | 14.32 / 90.47 / 76.17 | 1.90× |
+
+Across the ten covering fixtures, median growth was 1.57× C.
+All 20 plain and covering medians met the 3× target. Only covering
+numeric after churn exceeded 2×, with 93.73 / 255.28 / 161.51 MiB
+against 14.32 / 89.67 / 75.31 MiB, or 2.14×.
+
+### Earlier workloads on the final tree
+
+The 100,000-row trigram repeat matched C in all 189 pairs. With
+three samples, 56 of 63 CPU medians fell within 3× C. The short and
+broad searches used two executions each. Other indexed searches used
+20. The unindexed loads took 3.68–3.95× C CPU. Product and random
+deletes took 3.16× and 3.17×. The random build took 3.29×. Since the
+original run its median CPU fell from 2.53 to 2.18 s while C fell
+from 1.01 to 0.66 s. The broad name query took 4.36×. For the two
+executions, median native CPU was 18.58 ms, including 10.09 ms of GC.
+Separate warm ASDF processes used the same startup policy as the
+original trigram measurement.
+
+| Corpus | Native ready / peak / growth MiB | C ready / peak / growth MiB | Growth ratio |
+| --- | ---: | ---: | ---: |
+| Products | 154.62 / 281.35 / 126.73 | 19.28 / 57.83 / 38.51 | 3.29× |
+| Names | 154.58 / 228.22 / 73.64 | 19.36 / 41.30 / 21.93 | 3.36× |
+| Random | 154.63 / 337.38 / 182.75 | 19.38 / 88.88 / 69.50 | 2.63× |
+
+The one-million-row bitmap repeat used the P26 command below.
+All 720 pairs matched. Native plans, visited pages, exact and lossy
+counts, rechecks and candidate storage were unchanged from the P26
+run. The two C runs differed in some costing and page counts. There
+were 63 of 64 automatic medians within 3× C CPU, 64 of 64 sequential,
+28 of 32 forced single-index and 59 of 64 forced bitmap. The four
+unindexed loads took 3.40–4.89× C. The slowest forced bitmap measured
+18.12× on the wide intersection below 10. GC accounted for 89 of
+97 ms and 97 of 107 ms in two of the three samples.
+
+The sole automatic miss was the wide equality intersection at 4 MiB.
+It took 3.82× C CPU. It allocated 1.95 MB per query against 0.14 MB
+at 64 KiB. Both used the same two indexes and touched one exact page.
+
+| Heap | Native ready / peak / growth MiB | C ready / peak / growth MiB | Growth ratio |
+| --- | ---: | ---: | ---: |
+| Clustered | 154.57 / 268.86 / 114.29 | 14.34 / 99.79 / 85.52 | 1.34× |
+| Scattered | 154.58 / 299.63 / 145.05 | 14.42 / 99.93 / 85.58 | 1.69× |
+| Correlated | 153.57 / 300.99 / 147.42 | 14.46 / 99.07 / 84.60 | 1.74× |
+| Wide | 153.55 / 452.13 / 298.57 | 14.48 / 158.77 / 144.25 | 2.07× |
+
+### Verification time and memory
+
+On the final tree, the 24 correctness and build jobs took 161.85 s
+elapsed and 303.16 s summed. The unit runner spent 32.47 s loading
+production, 44.06 s loading tests and 30.76 s in execution. Its cold
+cache was separate from the parallel strict compiler and checked server
+image. The slowest SQL schedules were the two DROP waits at 24.27 s
+combined and the GIN and BRIN recovery suite at 18.45 s. The separate
+covering benchmark took 511.35 s. Its 120 pairs include fresh database
+creation, startup, validation, timing and shutdown. Including the
+short bitmap check, trigram repeat and full bitmap repeat, all 28
+jobs took 1,122.94 s elapsed and 1,263.77 s summed. Sampling the
+verification jobs and their descendants every 50 ms observed at
+most four simultaneous Lisp images.
+
+The recovery suite starts an isolated server 44 times. Repeating the same
+selection with a warm ASDF cache took 55.8 s median in a no-init SBCL,
+with 46.6 s in server startup. A preloaded image reduced this to 12.7 s
+including 3.3 s of startup, plus a one-time 34.1 s image build. The
+database, connection and recovery cut still start fresh each time.
+
+Use the strict server image command above for cold qualification. Its
+independent compiler must exit successfully and report completion. Only
+its new private cache feeds the second, fresh image builder. A real
+undefined constant, a missing completion marker and an incompatible mode
+each failed closed. An alternating cold comparison on CPU 6 included
+strict compilation, image creation, 412 paired statements and the
+identical recovery tests. The original cold workflow compiled the backend
+twice and took 98.54 and 85.48 s end to end. Sharing the checked cache
+took 60.11 and 56.31 s. The second process compiled ten support files and
+zero of the 546 backend files. Peak observed concurrency was three Lisp
+images. Keep Quicklisp test caches separate from these no-init server
+caches.
+
+The harness now waits for the control socket before checking process
+ownership and SQL readiness. Short control requests use the existing
+Python client. The interactive client still exercises recovery after a
+crash. With an already built server image the same suite took 14.65 and
+13.97 s before these changes and 11.21 and 10.56 s after. Time in control
+requests fell from 2.48–2.55 s to 0.43–0.50 s. Shutdown still took about
+1.2 s.
+
+A second comparison used eight fresh pairs, int8 and varchar(127), both
+activity patterns, both indexes, 12 queries per measurement and 360
+records per run. A warm no-init ASDF launch took 30.39 and 30.05 s, a
+preloaded launch 22.46 and 21.82 s. The eight Lisp starts fell from
+8.06–8.34 s to 0.35–0.44 s. Loading the two fixtures took 7.1–7.3 s,
+measured reads 3.6–3.8 s, C initialization and startup 2.7–2.8 s, and
+both shutdowns together 1.8–1.9 s. Ready and peak RSS also changed. Warm
+launches measured 154 and 284 MiB, preloaded launches 93 and 239 MiB.
+Growth was about 130 and 147 MiB respectively. C used 14 and 86 MiB.
+Compare RSS deltas only within one launch policy.
+
+A final check kept the same client, 36 queries per measurement and the
+same two types while changing just the preloaded server. The last round
+of leaf decoding and buffer reuse improvements reduced CPU or allocation
+for individual operations. Wall time for this mixed suite was essentially
+unchanged at 29.91 and 28.10 s before, 30.07 and 29.23 s after. The next
+verification experiment should target cold test loading and measure a
+full suite with and without a populated test-only cache. The unit runner
+can overlap the server checks while it uses an independent cache and
+private data directory.
+
 ## Native bitmap scans
 
 See [P26](TODO-indexes.md#p26-bitmap-scans) for the candidate budget,
@@ -22,7 +351,7 @@ Independent integer columns cover the Cartesian product of 1,000 values.
 One layout clusters on a, another scatters the same rows. The holdouts
 use bigint keys with 90% agreement, and scattered smallint keys with
 a 127-byte varchar. Each comparison uses the same work_mem on both
-engines. The benchmark disables C parallelism and index-only scans.
+engines. It disables parallelism on C and index-only scans on both engines.
 It compares normal planning, sequential scans, single indexes for AND,
 and forced bitmaps. One index cannot cover the disjunction. The Lisp
 harness checks the physical scan used for plain COUNT separately from

@@ -114,8 +114,10 @@ links. The inclusive descent replaces that step. Following the
 [MVCC interlock](../backend/access/nbtree/README#L443), VACUUM cannot
 remove an entry for a snapshot-visible tuple. A dead, recycled TID
 can be absent or reference an insertion invisible to this snapshot.
-The heap live-slot and per-tuple MVCC tests still run. An index-only
-consumer would need a different protocol.
+The heap live-slot and per-tuple MVCC tests still run on buffered TIDs.
+An [index-only scan](LOCKING.md#index-only-visibility) can use a leaf
+value only while the original descent still owns its position under
+the same read lease. A later descent cannot certify a detached TID.
 
 ## Reusing an unchanged path
 

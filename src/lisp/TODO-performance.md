@@ -771,8 +771,8 @@ The timed scan still came close to the limit at 2.998× worst.
   [Avoiding overflow and batching home reads](BENCHMARKING-diagnostics.md#p03-wide-delete-overflow-and-home-reads)
   did not help across layouts. Row claims made no duplicate home
   reads. Keep the 8 MiB limit and target bytes moved per dirty page.
-  Revisit index-only projection when the pages actually
-  visited have enough visibility coverage to avoid heap fetches.
+  [P27](BENCHMARKING.md#native-index-only-scans) measures index-only
+  projection and heap fallback across four levels of visibility coverage.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

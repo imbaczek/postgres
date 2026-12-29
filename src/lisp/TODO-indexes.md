@@ -316,6 +316,198 @@ and SQL suites. Production load, test load and execution took 69.4,
 the focused suite. Test compilation dominated this run. Reuse its
 qualified cache on unchanged trees before adding more processes.
 
+## P27 Index-only scans
+
+```sql
+CREATE TABLE events (tenant_id int, id bigint, status text, pad text);
+INSERT INTO events
+  SELECT i % 173, i, 'open', 'A sample payload that stays in the heap'
+  FROM generate_series(1, 20000) AS s(i);
+CREATE INDEX events_tenant_cover ON events (tenant_id) INCLUDE (id, status);
+VACUUM ANALYZE events;
+EXPLAIN (ANALYZE, FORMAT JSON)
+  SELECT id, status FROM events WHERE tenant_id = 42;
+UPDATE events SET status = 'closed' WHERE id = 42;
+EXPLAIN (ANALYZE, FORMAT JSON)
+  SELECT id, status FROM events WHERE tenant_id = 42;
+```
+
+Look for `Index Only Scan` and zero `Heap Fetches` after VACUUM. Both
+queries returned the same 116 rows as C, with the change to row 42 in
+the second result. The update clears visibility bits. The second scan
+made two heap fetches, one for each version, and returned the other 115
+rows directly from the index. A later VACUUM can certify the pages again.
+Use `SET LOCAL enable_indexonlyscan = off` inside a transaction to compare
+ordinary plans. See the [measurements](BENCHMARKING.md#native-index-only-scans)
+for coverage sweeps, read cost and the cost of storing extra values.
+
+### Keys and return values
+
+Ordinary and concurrent B-tree indexes, table-level PRIMARY KEY and UNIQUE
+constraints, and ALTER TABLE USING INDEX preserve INCLUDE. Included entries
+must be plain columns. They count toward the 32-attribute limit. A repeated
+attribute occupies a separate index position. The catalog records key and
+included positions in order in `pg_index.indkey` and exposes each through
+`pg_attribute`. `indnatts` counts both groups and `indnkeyatts` counts only
+the first. Internally `pg-index-columns` remains the key list.
+`pg-index-include-columns` supplies the extra attributes for storage,
+dependencies, deparsing and logical schema replication.
+
+Only keys determine comparisons, scan bounds, order, conflicts and
+replica identity. A change to an included value still creates a new leaf
+entry for the new heap TID. A statement that waits across concurrent index
+creation must supply values for any live definition that can become ready.
+Catalog restore checks the stored format. Start with a new data directory.
+
+| Format | Leaf contents | Return rule |
+| --- | --- | --- |
+| `:key-v1` | Lossless comparison bytes and a single TID or posting | Decode tagged fixed components, UUID or escaped text, name and bytea. |
+| `:tuple-v1` | Comparison key, one TID and a typed image | Read INCLUDE values and any representation missing from the key. |
+| No return format | Ordinary index representation | Visit the heap. |
+
+[btreturn.lisp](backend/access/btree/btreturn.lisp) decodes a live
+cursor into heap column order. Returned values can outlive the private leaf page.
+The scratch row itself is reusable only by synchronous consumers. The
+decoder never assigns an invented heap TOAST origin. It checks lengths,
+the format tag, column count and supported key tags. Fixed fields and one
+trailing inline text, varchar, bytea or numeric datum can use precomputed
+offsets. NULLs and compressed values use ordinary heap deformation.
+
+The image supports fixed-width attributes plus text, varchar, bytea and
+numeric. A numeric key stores ordered digits and its own display scale.
+Equal keys can return `2.0` and `2.000` separately. Included numerics keep
+their full typed representation. Other normalized keys retain the value
+needed for output, including the sign of floating-point zero.
+The codec uses the heap attribute layout with the first 16 bytes omitted.
+The tag occupies the two bytes immediately before the attribute count.
+Offsets still refer to the original alignment origin. There is no heap
+transaction header to read.
+
+The leaf length word reserves bits 15, 14 and 13 for a segmented key,
+posting or typed image respectively. A posting cannot carry a per-TID
+image. Internal downlinks carry only the comparison key. Splits, bulk
+builds, bounded sort runs, compaction and VACUUM preserve the image with
+its TID. External values are materialized and eligible datums can use
+inline compression. The leaf never stores an external heap pointer.
+The native key, TID and image must fit a 2,704-byte item on an 8 KiB page.
+Oversized entries fail with SQLSTATE 54000 on build or write. Wide numeric
+keys also check the PostgreSQL size of the original attributes. Unsupported
+covering types fail with 0A000.
+
+A detached nonunique build can merge checksummed sort runs when all
+comparison keys have the same encoded width of at most 24 bytes and
+no compressed segments. Return images can vary in length. The build
+reserves 64 KiB for output and metadata, allows 128 KiB per input and
+merges at most 32 runs. A finite temporary file quota disables this
+choice to preserve space for WAL scratch files.
+If the limits are exceeded, the build switches to ordinary insertion
+before publishing any pages. A merge error aborts the build.
+
+### Eligibility and instrumentation
+
+The planner requires a usable plain B-tree on the primary and a positive
+all-visible estimate. It checks every input including residual filters,
+sort keys and aggregate arguments. A single-table query can use equality,
+range, ordered and full-index paths. Expression and partial indexes can
+store included values but cannot supply this scan. Joins, partition
+append, windows, sublinks, set-returning functions, DISTINCT ON,
+system columns and unknown requirements retain heap access. GIN, BRIN,
+bitmap scans and standby execution always visit the heap.
+
+The last VACUUM or ANALYZE estimate divided by the current heap size
+discounts expected heap accesses. The cost still includes leaf pages
+and tuple work. The executor checks the current visibility map under
+the [snapshot and lease rules](LOCKING.md#index-only-visibility). Both
+push and pull execution require a live descent. On a miss, the heap
+must prove that the tuple is visible. The same leased leaf can still
+supply the value, as in PostgreSQL's `tableam_index_fill_ios_slot`.
+A parked cursor loses this privilege for any detached TIDs. A terminal
+projection of included columns can skip key decoding only after admission
+has proved that the scan enforces every filter. A scalar aggregate can
+use the same proof to omit unused values.
+
+EXPLAIN ANALYZE JSON reports the following work per scan. Plain
+EXPLAIN omits these runtime counts.
+
+| Field | Count |
+| --- | --- |
+| Heap Fetches | Candidate TIDs that require heap visibility checks, including invisible versions. |
+| Native Heap Page Reads | Heap page acquisitions. Multiple TIDs can share one acquisition. |
+| Native VM Page Reads | Visibility page acquisitions, including an unsuccessful lookup. |
+| Native Index Returns | Candidates returned with no heap fetch after a successful VM test. |
+
+Page acquisitions include cache hits. A residual predicate can remove
+a row after these counts advance. The benchmark separately counts
+distinct heap blocks and every actual leaf decode on the plain SELECT.
+
+### Verification
+
+* [The paired corpus](t/index_only.py) adapts PostgreSQL's
+  [INCLUDE](../test/regress/sql/index_including.sql) and
+  [index](../test/regress/sql/create_index.sql) cases. It compares
+  NULLs, repeated attributes, numeric scale, negative zero, escaped
+  bytea, compression, size failures, unique conflicts, rollback, splits,
+  partition rewrites and concurrent builds. COPY checks cover split
+  protocol frames, the 1,000-row and 65,535-byte flush boundaries,
+  failure order and cleanup.
+* The same named statement runs with its original index, after DROP,
+  with an incomplete replacement and with reordered covering columns.
+  Only the two complete definitions avoid all heap visits. The
+  [concurrent DDL schedule](t/concurrent-index-ddl.py) makes an UPDATE
+  wait across readiness of a new index on an external value.
+* [Ordered range tests](t/btree-range.py) check forward and backward
+  scans on the same data with index-only scans enabled and disabled.
+  Both bounds and NULL placement survive restart. The independent heap
+  control needs a non-indexed column because even an unbounded scan can
+  use a covering index. The [DROP schedule](t/unique-index-concurrency.sh)
+  closes the EXPLAIN connection, then observes the dropper waiting on
+  the actual SELECT transaction for each scan type.
+* A suspended portal fetches one row across concurrent writes and
+  VACUUM. The test observes physical slot reuse in the native heap and
+  compares the complete result with C. A second schedule keeps an old
+  snapshot. [Lease tests](t/index_only_recovery.py) hold a VM page
+  through a concurrent DELETE, queue a B-tree writer and cancel a
+  reader blocking VACUUM. They check release of the pin, snapshot and
+  lease. The spill test compares 4,513 values after restart.
+* [A spilled cursor](t/index-scan-parking.sh) and a
+  [pair of nested scans](t/executor-parking.sh) resume after replay,
+  promotion and further page splits. Only the intentional pause can
+  capture resources. The standby may also park a reader during output
+  or while sending the observer's replay position. Keep autovacuum off
+  on the large fixture tables so this schedule contains only row changes.
+  A catalog update from maintenance must wait for parked snapshots.
+* Fourteen process-crash cuts cover the private build, page and catalog
+  publication, VM clear, leaf mutation, commit flush, VACUUM cleanup,
+  VM set, rewrite and checkpoint. Each cut checks two restarts, including
+  the expected VM state where the index survives. These are RAM-disk
+  process failures. They do not simulate loss of power to storage.
+* Physical backup and interrupted redo test both directions of the VM
+  transition. Standbys use the heap until promotion. Logical copy
+  checks key-only identity with different included values, NULL,
+  unchanged external data, UPDATE, DELETE and streamed DROP and CREATE
+  followed by restart.
+
+The final build passed 2,891 Rove tests and 1,180 checks in 163 legacy
+cases. The paired SQL runs matched PostgreSQL on 449 covering statements,
+144 B-tree range queries, 98 bitmap statements, 197 trigram statements
+and 254 GIN and BRIN statements. The portal test observed 147 reused
+heap slots. All 14 covering crash cases and 36 GIN and BRIN schedules
+passed two restarts. The separate concurrent index suites passed SQL,
+crash, physical and logical replication checks.
+
+Six cl-spec properties passed 4,384 trials with seed 27559. They cover
+owned return values, compression size, numeric prefix and full-key order,
+required scan inputs and COPY framing. The runner did not measure
+input coverage or rejection counts. A separate exhaustive check covered
+1,728 combinations of projection, filter, order and available columns.
+
+One protocol difference remains outside normal COPY input. On a short
+malformed line immediately followed by CopyFail, PostgreSQL's SIMD reader
+can request another frame early and report cancellation (57014) first.
+The native parser follows scalar error order. It reports an already
+known format or conversion error (22P04 or 22P02) without waiting for
+vector padding. Incomplete input still waits for the next frame.
+
 ## P24 BRIN min/max
 
 ```sql

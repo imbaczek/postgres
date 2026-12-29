@@ -56,6 +56,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Boolean combinations and candidate limits](TODO-indexes.md#p26-bitmap-scans) · [Measurements](BENCHMARKING.md#native-bitmap-scans)
 
+## P27 — Index-only scans
+
+[Covering indexes and heap fallback](TODO-indexes.md#p27-index-only-scans) · [Visibility rules](LOCKING.md#index-only-visibility) · [Measurements](BENCHMARKING.md#native-index-only-scans)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

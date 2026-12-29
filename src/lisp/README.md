@@ -853,21 +853,21 @@ ALTER TABLE events DETACH PARTITION recent;
 ALTER TABLE events ATTACH PARTITION recent FOR VALUES FROM (0) TO (1000);
 DROP TABLE [IF EXISTS] t;
 TRUNCATE TABLE t [, ...];
-CREATE UNIQUE INDEX name ON t (cols);
-CREATE UNIQUE INDEX name ON t (cols) NULLS NOT DISTINCT;
-CREATE INDEX name ON t (cols);
+CREATE UNIQUE INDEX name ON t (cols) [INCLUDE (cols)];
+CREATE UNIQUE INDEX name ON t (cols) [INCLUDE (cols)] NULLS NOT DISTINCT;
+CREATE INDEX name ON t (cols) [INCLUDE (cols)];
 CREATE INDEX name ON t (lower(b)) WHERE a > 0;
 DROP INDEX [IF EXISTS] name;
-CREATE [UNIQUE] INDEX CONCURRENTLY [IF NOT EXISTS] name ON t (cols);
+CREATE [UNIQUE] INDEX CONCURRENTLY [IF NOT EXISTS] name ON t (cols) [INCLUDE (cols)];
 DROP INDEX CONCURRENTLY [IF EXISTS] name [RESTRICT];
 ALTER INDEX name RENAME TO new_name;
 CREATE [IF NOT EXISTS] SEQUENCE name [START [WITH] n] [INCREMENT [BY] n]
   [MINVALUE n] [MAXVALUE n];
 ALTER SEQUENCE name INCREMENT [BY] n | RESTART [WITH] n;
 DROP SEQUENCE [IF EXISTS] name [, ...];
-ALTER TABLE t ADD PRIMARY KEY (cols);
+ALTER TABLE t ADD PRIMARY KEY (cols) [INCLUDE (cols)];
 ALTER TABLE t ADD PRIMARY KEY USING INDEX name;
-ALTER TABLE t ADD UNIQUE [NULLS NOT DISTINCT] (cols);
+ALTER TABLE t ADD UNIQUE [NULLS NOT DISTINCT] (cols) [INCLUDE (cols)];
 ALTER TABLE t ADD UNIQUE USING INDEX name;
 ALTER TABLE t ALTER COLUMN a SET DEFAULT expression;
 ALTER TABLE t ALTER COLUMN a DROP DEFAULT;
@@ -909,9 +909,15 @@ If a build fails after its first catalog commit, it can leave an invalid index.
 An invalid unique index that has reached `indisready` still enforces uniqueness.
 Drop the invalid index before retrying CREATE.
 
+B-tree INCLUDE stores extra columns in leaf tuples. Keys alone control
+uniqueness, ordering, scan bounds and replica identity. Included values
+must fit the native leaf limit. See
+[covering indexes](TODO-indexes.md#p27-index-only-scans) for supported
+types, a worked example and runtime counters.
+
 SELECT can use a multicolumn B-tree for a leading equality prefix and a range
-on the next key. The original predicate is still applied to visible heap
-tuples. For an ordered LIMIT, the planner can omit sorting if the index
+on the next key. The executor checks visibility and any remaining filters.
+For an ordered LIMIT, the planner can omit sorting if the index
 supplies the requested order and NULL placement. Native B-trees store NULLs
 first in forward order and last in reverse order. A non-NULL restriction on
 the ordered key can make either traversal compatible with SQL's default NULL
@@ -2296,10 +2302,12 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   It discards the raw sample. These estimates guide sequential and index
   scan selection, parameterized INNER/LEFT nested-loop inputs and greedy
   INNER/CROSS join order. Statistics can become stale between manual and
-  automatic refreshes. Index scans recheck visibility and the full predicate.
-  B-tree and GIN supply tuple locations. BRIN supplies heap block ranges.
-  [Bitmap scans](TODO-indexes.md#p26-bitmap-scans) combine these sources
-  for AND and OR under a bounded work_mem budget. Index-only scans are deferred.
+  automatic refreshes. B-trees and GIN supply tuple locations. BRIN supplies
+  heap block ranges. [Bitmap scans](TODO-indexes.md#p26-bitmap-scans) combine
+  these sources for AND and OR under a bounded work_mem budget. On a primary,
+  a B-tree that covers a single-table query can supply an Index Only Scan.
+  The scan checks heap visibility for each candidate on a page without a
+  proven all-visible bit. Compare plans with `enable_indexonlyscan` off.
 - Manual and automatic VACUUM remove dead index TIDs before making safe dead heap slots
   reusable, freeze eligible tuples, and update the visibility map and volatile
   free-space map. The first FSM rebuild after restart scans the existing heap

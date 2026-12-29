@@ -740,6 +740,20 @@ replacement token proves that a buffered TID still has its original owner.
   proof. Storage errors still propagate. Physical standby reads stay on
   ordinary paths because replay does not take the primary's index leases.
 
+A VM miss decides whether the heap must establish visibility. A live
+cursor can still return the values of that exact entry if the heap
+confirms the row. A detached TID carries no leaf position. Both the
+visibility check and the values then come from the heap.
+
+A DELETE collecting TIDs can copy a page from its private read window
+after a WAL miss. Under the storage lock the window must still match the
+storage domain, file and generation, with no deferred overwrite owner.
+The copy goes through the normal page integrity checks. Dirty page reuse
+is separate. A page must be free of borrowers before recycling. Only a
+private page that never reached a reader, or an exclusive staging buffer
+whose bytes have reached the spill file, may bypass the borrower check.
+A new heap or B-tree page clears the entire recycled vector before use.
+
 ## Partition reader admission
 
 A [parent scan](backend/executor/exec_partition.lisp) can have no matching
