@@ -1,0 +1,336 @@
+"""Crash cuts, standby restrictions and logical copy of covering B-trees."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import random
+import re
+
+from bitmap import analyze, load_hooks, plans
+from index_only import index_only_node
+from index_recovery import COUNT, crash, index_state, logical_copy, recovery, replay_changes
+from partitioning import Connection, copy_into, fixture, owned_server, wait_for
+
+
+CREATE = "CREATE INDEX events_cover ON events(tenant_id) INCLUDE(id,status)"
+LOOKUP = "SELECT id,status FROM events WHERE id=1"
+GROUP = "SELECT id,status FROM events WHERE tenant_id=1 ORDER BY id"
+UPDATE = "UPDATE events SET status='changed' WHERE id=1"
+DELETE = "DELETE FROM events WHERE id=2"
+NEW = "INSERT INTO events VALUES(4002,1,NULL,'new')"
+
+
+def seed(db, *, external=False):
+    status = "text" if external else "varchar(127)"
+    db.query(f"CREATE TABLE events(id int, tenant_id int, status {status}, note varchar(192), "
+             "PRIMARY KEY(id) INCLUDE(status)) WITH (autovacuum_enabled=false)")
+    if external:
+        db.query("ALTER TABLE events ALTER COLUMN status SET STORAGE EXTERNAL")
+    data = "".join(f"{i}\t{i%101}\t" + (r"\N" if i % 2 else "old") +
+                   "\t" + "x"*190 + "\n" for i in range(1, 4002))
+    assert copy_into(db, "events", data.encode()) == b"COPY 4001\0"
+    db.query("VACUUM ANALYZE events")
+
+
+def metadata(db, name="events_cover"):
+    for index, row in (("events_pkey", ["2", "1", "1 3", "t"]),
+                       (name, ["3", "1", "2 1 3", "f"])):
+        attrs = db.query("SELECT indnatts,indnkeyatts,indkey,indisunique FROM pg_index "
+                         f"WHERE indexrelid='{index}'::regclass")
+        assert attrs == [row], (index, attrs)
+
+
+def check(db, *, changed=False, deleted=False, added=False, name="events_cover",
+          standby=False, clean=None):
+    """Check the primary key, duplicated prefix and all matching values before maintenance."""
+    metadata(db, name)
+    expected = [[str(i), "old" if i % 2 == 0 else None] for i in range(1, 4002, 101)]
+    if changed:
+        expected[0][1] = "changed"
+    if added:
+        expected.append(["4002", None])
+    assert db.query(COUNT) == [[str(4001 + added - deleted)]]
+    assert db.query("SELECT status FROM events WHERE id=2") == ([] if deleted else [["old"]])
+    for sql, index, result in ((LOOKUP, "events_pkey", expected[:1]), (GROUP, name, expected)):
+        got = db.query(sql)
+        assert got == result, (sql, got, result)
+        if standby:
+            tree = list(plans(analyze(db, sql)))
+            assert all(p["Node Type"] != "Index Only Scan" for p in tree), tree
+            assert any(p.get("Index Name") == index and p["Node Type"] == "Index Scan" for p in tree), tree
+        elif clean is not None:
+            node = index_only_node(db, sql, index, zero=clean)
+            if not clean:
+                assert node["Heap Fetches"] >= 1, (sql, node)
+
+
+def relation(db, name):
+    return int(db.query(f"SELECT relfilenode FROM pg_class WHERE relname='{name}'")[0][0])
+
+
+def assert_vm(server, db, visible):
+    node = relation(db, "events")
+    assert f"VM={int(visible)}" in server.control(
+        f'(format t "~&VM=~d~%" (logand 1 (visibilitymap-status {node} 0)))')
+
+
+def load_coverage_hooks(server):
+    control = load_hooks(server)
+    control(f'(load "{fixture["LISP"]}/t/index-only-measurement.lisp")')
+    return control
+
+
+def pause_on_page(server, db, point):
+    control = load_coverage_hooks(server)
+    heap, index = relation(db, "events"), relation(db, "events_cover")
+    control(f"(index-only-test-crash :{point} {heap} {index})")
+
+
+def lease_race(cancel):
+    """Observe a copied VM page, then block a real index writer behind a live return."""
+    with owned_server() as server, closing(Connection(server.port)) as writer, \
+            closing(Connection(server.port)) as reader, closing(Connection(server.port)) as observer, \
+            ThreadPoolExecutor(2) as pool:
+        seed(writer)
+        writer.query(CREATE)
+        expected = writer.query(GROUP)
+        [[pid]] = reader.query("SELECT pg_backend_pid()")
+        control = load_coverage_hooks(server)
+        node = relation(writer, "events_pkey")
+        output = control(f"""(format t "~&BLOCK=~d~%"
+                        (caar (btree-search {node} (encode-index-key '(102) '(:int4)))))""")
+        block = int(re.search(r"BLOCK=(\d+)", output)[1])
+        assert block > 0
+        # Bound both strings to avoid a TOAST index. Leave only the
+        # covering index so the actual writer queues on that lease.
+        writer.query("ALTER TABLE events DROP CONSTRAINT events_pkey")
+        writer.query("VACUUM ANALYZE events")
+        if cancel:
+            # This older deletion is already reclaimable at the reader's snapshot.
+            writer.query("DELETE FROM events WHERE id=4001")
+        index_only_node(reader, GROUP, "events_cover", zero=not cancel)
+        marker, resume = [server.data / "pg_wal" / f"test-{op}-index-only-return" for op in ("paused", "resume")]
+        control("(index-only-test-arm)")
+        pending = pool.submit(reader.observe, GROUP)
+        try:
+            wait_for("live index return", lambda: marker.exists() or pending.done(), timeout=12)
+            assert marker.exists(), pending.result()[:2]
+            inspect = f"(index-only-test-inspect {block})"
+            assert "VM=1" in control(inspect)
+            pool.submit(writer.query, "DELETE FROM events WHERE id=102").result(timeout=8)
+            assert "VM=0" in control(inspect)
+            action = "VACUUM events" if cancel else UPDATE
+            queued = pool.submit(writer.query, action)
+            wait_for(action + " blocked on the read lease",
+                     lambda: queued.done() or "WAITING=1" in control(inspect), timeout=8)
+            assert not queued.done(), queued.result()
+            if cancel:
+                assert observer.query(f"SELECT pg_cancel_backend({pid})") == [["t"]]
+        finally:
+            resume.touch()
+        result = pending.result(10)
+        queued.result(10)
+        if cancel:
+            assert result == ("error", "57014"), result[:2]
+        else:
+            assert result[0] == "rows" and result[2] == expected, result
+            expected[0][1] = "changed"
+        assert "CLOSED" in control("(index-only-test-check)")
+        del expected[1]
+        assert reader.query(GROUP) == expected
+        writer.query("VACUUM events")
+        index_only_node(reader, GROUP, "events_cover")
+        assert reader.query(GROUP) == expected
+        print(f"PASS pinned VM across DELETE and queued {action}, cancel={cancel}", flush=True)
+
+
+def leases():
+    for cancel in (False, True):
+        lease_race(cancel)
+
+
+def crashes():
+    def absent(db):
+        assert not index_state(db, "events_cover")
+        assert db.query(LOOKUP) == [["1", None]] and db.query(COUNT) == [["4001"]]
+
+    def original(db):
+        check(db, clean=True)
+        assert_vm(server, db, True)
+
+    def committed(db):
+        check(db, changed=True, deleted=True, clean=False)
+        assert_vm(server, db, False)
+
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            seed(db)
+            db.query("CHECKPOINT")
+            crash(server, db, "after-ordinary-index-build", CREATE, absent)
+        for point, verify in (("after-page-images", absent),
+                              ("after-catalog-transaction-wal-flush", original)):
+            with closing(Connection(server.port)) as db:
+                db.query("BEGIN")
+                db.query(CREATE)
+                crash(server, db, point, "COMMIT", verify)
+
+        for point, action in (("after-visibility-clear", DELETE), ("after-cover-leaf", UPDATE),
+                              ("after-page-stage", UPDATE)):
+            with closing(Connection(server.port)) as db:
+                if point != "after-page-stage":
+                    pause_on_page(server, db, point)
+                crash(server, db, point, action, original)
+
+        for point, verify in (("after-page-images", original), ("after-wal-flush", committed)):
+            with closing(Connection(server.port)) as db:
+                db.query("VACUUM events")
+                original(db)
+                db.query("BEGIN")
+                db.query(UPDATE)
+                db.query(DELETE)
+                crash(server, db, point, "COMMIT", verify)
+
+        def pruned(db):
+            assert_vm(server, db, False)
+            check(db, changed=True, deleted=True)
+
+        for point in ("after-vacuum-dead-tids", "after-vacuum-index-cleanup",
+                      "after-vacuum-indexes-before-reuse", "after-visibility-set"):
+            with closing(Connection(server.port)) as db:
+                if point == "after-visibility-set":
+                    assert_vm(server, db, False)
+                    pause_on_page(server, db, point)
+                crash(server, db, point, "VACUUM events", pruned)
+
+        def preserved(db):
+            assert_vm(server, db, True)
+            check(db, changed=True, deleted=True, clean=True)
+
+        with closing(Connection(server.port)) as db:
+            db.query("VACUUM events")
+            preserved(db)
+            crash(server, db, "after-vacuum-full-build", "VACUUM FULL events", preserved)
+
+        def visible(db):
+            assert_vm(server, db, True)
+            check(db, changed=True, deleted=True, added=True, clean=True)
+
+        with closing(Connection(server.port)) as db:
+            db.query(NEW)
+            db.query("VACUUM events")
+            crash(server, db, "after-checkpoint-control", "CHECKPOINT", visible)
+    print("PASS covering B-tree catalog, leaf, VM clear/set, cleanup and checkpoint", flush=True)
+
+
+def replay_cover(replay_set):
+    with owned_server() as source, closing(Connection(source.port)) as writer:
+        seed(writer)
+        writer.query(CREATE)
+        check(writer, clean=True)
+        with recovery["backup"](source, "cover_base") as standby:
+            with closing(Connection(standby.port)) as reader:
+                assert reader.query("SELECT pg_is_in_recovery()") == [["t"]]
+                assert_vm(standby, reader, True)
+                check(reader, standby=True)
+
+            def change():
+                writer.query("BEGIN")
+                for statement in (UPDATE, DELETE, NEW):
+                    writer.query(statement)
+                writer.query("COMMIT")
+                if replay_set:
+                    writer.query("VACUUM events")
+
+            replay_changes(source, standby, change)
+            delta = dict(changed=True, deleted=True, added=True)
+            with closing(Connection(standby.port)) as reader:
+                assert reader.query("SELECT pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()") == [["t"]]
+                assert_vm(standby, reader, replay_set)
+                check(reader, standby=True, **delta)
+                reader.query("CHECKPOINT")
+            standby.stop(immediate=True)
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                check(reader, standby=True, **delta)
+                assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
+                assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
+                if not replay_set:
+                    check(reader, clean=False, **delta)
+                    reader.query("VACUUM events")
+                check(reader, clean=True, **delta)
+
+
+def physical():
+    for replay_set in (False, True):
+        replay_cover(replay_set)
+    print("PASS covering physical backup, heap-only standby, redo crash, restartpoint and promotion", flush=True)
+
+
+def logical():
+    with owned_server() as source, owned_server() as target, closing(Connection(source.port)) as writer:
+        seed(writer, external=True)
+        status = "SELECT status FROM events WHERE id=4"
+        publisher = random.Random(1704).randbytes(1150).hex()
+        subscriber = random.Random(2704).randbytes(1150).hex()
+        writer.query(CREATE)
+        delta = dict(changed=True, deleted=True, added=True, name="streamed_cover")
+
+        def verify(reader, until):
+            check(reader)
+            reader.query("VACUUM ANALYZE events")
+            check(reader, clean=True)
+            # Diverge only the included columns locally. Matching on the old
+            # included value would miss both these changes.
+            reader.query("UPDATE events SET status='local' WHERE id=1 OR id=2")
+            writer.query(UPDATE)
+            until(LOOKUP, [["1", "changed"]])
+            writer.query("UPDATE events SET status=NULL WHERE id=1")
+            until(LOOKUP, [["1", None]])
+            writer.query(UPDATE)
+            writer.query(DELETE)
+            until("SELECT id FROM events WHERE id=2", [])
+            # An unchanged-TOAST marker must preserve the subscriber's
+            # local value. A full UPDATE image would replace it instead.
+            writer.query(f"UPDATE events SET status='{publisher}' WHERE id=4")
+            until(status, [[publisher]])
+            reader.query(f"UPDATE events SET status='{subscriber}' WHERE id=4")
+            writer.query("UPDATE events SET note='unchanged' WHERE id=4")
+            until("SELECT note FROM events WHERE id=4", [["unchanged"]])
+            assert writer.query(status) == [[publisher]]
+            assert reader.query(status) == [[subscriber]]
+            writer.query("DROP INDEX events_cover")
+            writer.query(CREATE.replace("events_cover", "streamed_cover"))
+            writer.query(NEW)
+            until("SELECT status FROM events WHERE id=4002", [[None]])
+            assert not index_state(reader, "events_cover")
+            check(reader, **delta)
+            reader.query("VACUUM ANALYZE events")
+            check(reader, clean=True, **delta)
+            index_only_node(reader, status, "events_pkey")
+            assert reader.query(status) == [[subscriber]]
+
+        logical_copy(source, target, verify)
+        target.stop(immediate=True)
+        target.start()
+        with closing(Connection(target.port)) as reader:
+            check(reader, clean=True, **delta)
+            index_only_node(reader, status, "events_pkey")
+            assert reader.query(status) == [[subscriber]]
+    print("PASS covering logical clone, key-only UPDATE/DELETE, NULL, unchanged TOAST, streamed DROP/CREATE and restart", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases", nargs="*")
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("enable assertions")
+    cases = {"leases": leases, "crashes": crashes, "physical": physical, "logical": logical}
+    for selected in args.cases or cases:
+        if selected not in cases:
+            parser.error(f"choose from {', '.join(cases)}")
+        cases[selected]()
+
+
+if __name__ == "__main__":
+    main()

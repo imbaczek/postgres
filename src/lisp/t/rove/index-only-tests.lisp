@@ -256,6 +256,34 @@
             (let ((row (vector -42 n (make-string 8000 :initial-element #\x) 5)))
               (rove:ok (equalp row (index-only-leaf-roundtrip table index row)))))))))
 
+(defun index-only-numeric-prefix-p (prefix zeros scale delta)
+  "Keep a nontrivial common prefix. Reverse the trailing column's order
+so a missing group or misplaced terminator reverses the comparison."
+  (let* ((coefficient (* prefix (expt 10 zeros)))
+         (a (make-sql-decimal coefficient scale))
+         (b (make-sql-decimal (+ coefficient delta) scale))
+         (equivalent (make-sql-decimal (* 100 coefficient) (+ scale 2)))
+         (types '(:numeric :int4))
+         (ka (encode-index-key (list a 1) types))
+         (kb (encode-index-key (list b -1) types)))
+    (and (key= ka (encode-index-key (list equivalent 1) types))
+         (= (signum (key-compare ka kb)) (if (plusp delta) -1 1)))))
+
+(cl-spec:defproperty numeric-index-prefix-order
+    ((prefix (range integer -999999999 999999999))
+     (zeros (range integer 0 56))
+     (scale (range integer 0 60))
+     (delta (range integer -2 2)))
+  (:about append-numeric-index-key)
+  (:trials (:normal 1024))
+  (index-only-numeric-prefix-p prefix zeros scale delta))
+
+(rove:deftest index-only-numeric-prefix
+    (dolist (prefix '(-1000001 -99 -9 0 1 11 9999999 10000000))
+      (rove:ok (loop for places from 0 to 40
+                     always (loop for delta from -1 to 1
+                                  always (index-only-numeric-prefix-p prefix places 17 delta))))))
+
 (rove:deftest index-only-built-tree
     (call-with-bitmap-heap
      (lambda (table path)

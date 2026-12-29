@@ -2,16 +2,9 @@
 
 import argparse
 from contextlib import closing
-from pathlib import Path
-import runpy
-import subprocess
-
-from partitioning import Connection, fixture, owned_server, wait_for
+from index_recovery import COUNT, crash, index_state, logical_copy, recovery, replay_changes
+from partitioning import Connection, fixture, owned_server
 from lossy_indexes import access_path
-
-
-recovery = runpy.run_path(str(Path(__file__).with_name("partition-recovery.py")))
-COUNT = "SELECT count(*) FROM events"
 
 
 class GinCase:
@@ -52,30 +45,13 @@ class GinCase:
             access_path(db, query, name)
             assert sorted(db.query(query)) == expected, ids
         # The unindexed OR arm forces a heap recheck independent of GIN.
-        heap = self.probe + " OR id=-99999"
+        heap = self.probe + " OR id+0=-99999"
         access_path(db, heap)
         assert sorted(db.query(heap)) == expected
 
 
 JSONB = GinCase()
 TRIGRAM = GinCase(trigram=True)
-
-
-def index_state(db, name):
-    return db.query("SELECT c.relam,i.indclass::text,i.indisvalid,i.indisready,i.indislive "
-                    "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
-                    f"WHERE c.relname='{name}'")
-
-
-def crash(server, db, point, statement, verify):
-    fixture["crash_during_statement"](server, db, point, statement)
-    for attempt in range(2):
-        server.start()
-        with closing(Connection(server.port)) as recovered:
-            verify(recovered)
-        if not attempt:
-            server.stop(immediate=True)
-    print(f"PASS {point} with two restarts", flush=True)
 
 
 def gin_crashes(case=JSONB):
@@ -173,7 +149,7 @@ def check_brin(db, ids=(4001,), count=4001, name="events_brin", null_ids=()):
         expected = sorted([[str(i)] for i in keys])
         actual = sorted(db.query(query))
         assert actual == expected, (query, expected, actual)
-        heap = query + " OR id=-99999"
+        heap = query + " OR id+0=-99999"
         access_path(db, heap)
         assert sorted(db.query(heap)) == expected, heap
     assert db.query(COUNT) == [[str(count)]], count
@@ -267,22 +243,6 @@ def brin_crash_with_writer(server, tail, summarize):
     print("PASS BRIN committed writer in BUILDING range, two restarts and retry", flush=True)
 
 
-def replay_changes(source, standby, change):
-    """Apply one complete transaction and crash the native replica in redo."""
-    for server in (source, standby):
-        hooks = fixture["LISP"] / "t/physical-replay-native.lisp"
-        server.control(f'(load "{hooks}")')
-    standby.control("(physical-recovery-enable-streaming)")
-    with closing(Connection(standby.port)) as reader:
-        assert reader.query("SELECT pg_is_in_recovery()") == [["t"]]
-        [[cursor]] = reader.query("SELECT pg_last_wal_replay_lsn()::text")
-    change()
-    frames = source.root / "events.bin"
-    source.control(f'(physical-test-export-wal (parse-replication-lsn "{cursor}") "{frames}")')
-    standby.control(f'(physical-test-receive-file "{frames}")')
-    recovery["crash_replay"](standby)
-
-
 def gin_physical(case=JSONB):
     with owned_server() as source, closing(Connection(source.port)) as writer:
         case.seed(writer)
@@ -308,28 +268,6 @@ def gin_physical(case=JSONB):
             with closing(Connection(standby.port)) as reader:
                 case.check(reader, range(5000, 7301), 6302)
         print(f"PASS {case.opclass} physical backup, redo crash, restartpoint and restart", flush=True)
-
-
-def logical_copy(source, target, verify):
-    """Use the actual extension worker, including its initial schema bootstrap."""
-    command = [str(fixture["LISP"] / "pg-lisp-subscribe"), "--slot", "events_slot",
-               "--source-port", str(source.port), "--target-port", str(target.port),
-               "--table", "events"]
-    with (source.root / "worker.log").open("wb") as log, \
-            subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as worker, \
-            closing(Connection(target.port)) as reader:
-        def until(query, rows):
-            wait_for(query, lambda: worker.poll() is not None or
-                     reader.observe(query)[2:3] == (rows,), timeout=40)
-            assert worker.poll() is None, (source.root / "worker.log").read_text()[-2000:]
-
-        try:
-            until(COUNT, [["4001"]])
-            verify(reader, until)
-        finally:
-            if worker.poll() is None:
-                worker.terminate()
-            worker.wait(timeout=10)
 
 
 def gin_logical(case=JSONB):

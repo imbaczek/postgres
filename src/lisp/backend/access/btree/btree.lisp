@@ -3465,6 +3465,45 @@ the parent, while following a one skips the parent and the zero subtree."
      (when (stringp value)
        (encode-index-text-key value scratch)))))
 
+(defun append-numeric-index-key (value output)
+  "Order by sign, decimal exponent and significant digits, as in
+cmp_var_common. The heap's base-10000 representation preserves scale
+but cannot be compared bytewise. Pack the comparison digits so a wide
+key still fits beside its typed return tuple.
+
+A leading pair fits in one byte. Each further seven digits fit in three
+bytes with a nonzero first byte. Right-pad the last group with zeros.
+The zero terminator sorts before any further group, even in a composite
+key. Complement magnitude bytes, including the terminator, for negatives."
+  (vector-push-extend 4 output)
+  (case value
+    (:numeric-negative-infinity (vector-push-extend 0 output))
+    (:numeric-positive-infinity (vector-push-extend 4 output))
+    (:numeric-nan (vector-push-extend 5 output))
+    (otherwise
+     (let* ((coefficient (sql-numeric-coefficient value))
+            (negative (minusp coefficient)))
+       (when (zerop coefficient)
+         (return-from append-numeric-index-key (vector-push-extend 2 output)))
+       (vector-push-extend (if negative 1 3) output)
+       (let* ((digits (format nil "~d" (abs coefficient)))
+              (end (length digits))
+              (exponent (- end (sql-numeric-scale value))))
+         (loop while (char= (char digits (1- end)) #\0) do (decf end))
+         (flet ((emit (bits width)
+                  (loop for shift from (* 8 (1- width)) downto 0 by 8
+                        for byte = (ldb (byte 8 shift) bits)
+                        do (vector-push-extend (if negative (logxor byte #xff) byte) output)))
+                (group (start width)
+                  (loop with n = 0 for i from start below (+ start width)
+                        do (setf n (+ (* n 10) (if (< i end) (digit-char-p (char digits i)) 0)))
+                        finally (return n))))
+           (emit (signed-index-bits exponent 4) 4)
+           (emit (1+ (group 0 2)) 1)
+           (loop for start from 2 below end by 7
+                 do (emit (+ #x10000 (group start 7)) 3))
+           (emit 0 1)))))))
+
 (defun encode-index-key (values types &optional scratch)
   "Encode index column values so that byte-wise order matches SQL order for
 supported types. Null sorts before any non-null value; ints are sign-flipped.
@@ -3515,30 +3554,7 @@ closed scan. A singleton encoder can overwrite it even on fallback."
                     (multiple-value-bind (utc zone) (sql-timetz-comparison-values v)
                       (push-int-be (signed-index-bits utc 8) 8)
                       (push-int-be (signed-index-bits zone 4) 4)))
-                   ((eq ty :numeric)
-                    (push-byte 4)
-                    (cond ((eq v :numeric-negative-infinity) (push-byte 0))
-                          ((eq v :numeric-positive-infinity) (push-byte 4))
-                          ((eq v :numeric-nan) (push-byte 5))
-                          (t
-                           (let* ((coefficient (sql-numeric-coefficient v))
-                                  (negative (minusp coefficient)))
-                             (cond ((zerop coefficient) (push-byte 2))
-                                   (t
-                                    (push-byte (if negative 1 3))
-                                    (let* ((digits (format nil "~d" (abs coefficient)))
-                                           (exponent (- (length digits) (sql-numeric-scale v)))
-                                           (end (length digits))
-                                           (biased (logxor (logand exponent #xffffffff) #x80000000)))
-                                      (loop while (and (> end 1) (char= (char digits (1- end)) #\0))
-                                            do (decf end))
-                                      (labels ((ordered-byte (byte)
-                                                 (push-byte (if negative (logxor byte #xff) byte))))
-                                        (loop for shift from 24 downto 0 by 8
-                                              do (ordered-byte (ldb (byte 8 shift) biased)))
-                                        (loop for i below end
-                                              do (ordered-byte (1+ (digit-char-p (char digits i)))))
-                                        (ordered-byte 0)))))))))
+                   ((eq ty :numeric) (append-numeric-index-key v out))
                    ((member ty '(:pg-lsn-array :xid8-array :oid8-array))
                     (let* ((start (fill-pointer out))
                            (end (+ start (unsigned-array-index-key-size v))))

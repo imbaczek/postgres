@@ -121,6 +121,26 @@ def wide_checks(db):
     print("PASS incompressible wide comparison keys beside typed return values", flush=True)
 
 
+def wide_numeric(db):
+    """The normalized comparison value and exact numeric can share a leaf."""
+    digits = "1234567890"*200
+    other = "-" + "9876543210"*267
+    db("CREATE TABLE wide_num(n numeric, pad text) WITH (autovacuum_enabled=false)")
+    db("ALTER TABLE wide_num ALTER COLUMN n SET STORAGE PLAIN")
+    db(f"INSERT INTO wide_num VALUES ('{digits}.000','build')")
+    db(f"INSERT INTO wide_num SELECT i,'{'v'*170}' FROM generate_series(1,4001) s(i)")
+    db("CREATE UNIQUE INDEX wide_num_n ON wide_num(n)")
+    db(f"INSERT INTO wide_num VALUES ('{digits}','duplicate')", "23505")
+    db(f"INSERT INTO wide_num VALUES ('{other}.500','write')")
+    db("VACUUM ANALYZE wide_num")
+    for n in (digits + ".000", other + ".500"):
+        sql = f"SELECT n FROM wide_num WHERE n='{n}'::numeric"
+        assert db(sql) == [[n]]
+        index_only_node(db.local, sql, "wide_num_n")
+    db("DROP TABLE wide_num")
+    print("PASS wide numeric build, scale-insensitive uniqueness and exact leaf returns", flush=True)
+
+
 def compressed_checks(db):
     db("CREATE TABLE compressed_inc(k int, v text)")
     db(f"INSERT INTO compressed_inc VALUES(1,'{'abc' * 3000}')")
@@ -302,6 +322,162 @@ def covering_fixture(db):
     print("PASS build, COPY, duplicate-key splits, concurrent unique build, rewrite and restart", flush=True)
 
 
+def modifications(db):
+    """Changes to INCLUDE alone must suppress a previous all-visible return."""
+    by_id = "SELECT id,status FROM events WHERE id=42"
+    by_key = "SELECT id,status,price FROM events WHERE tenant_id=42 ORDER BY id"
+    before = db(by_key)
+    clean = index_only_node(db.local, by_key, "events_tenant_cover")
+    assert clean["Actual Rows"] == len(before)
+    db("BEGIN")
+    db("UPDATE events SET status='uncommitted',price=1.200 WHERE id=42")
+    assert db(by_id) == [["42", "uncommitted"]]
+    db("DELETE FROM events WHERE id=215")
+    assert len(db(by_key)) == len(before)-1
+    db("ROLLBACK")
+    assert db(by_key) == before
+    db("VACUUM events")
+    assert db(by_key) == before
+    index_only_node(db.local, by_key, "events_tenant_cover")
+    db("BEGIN")
+    db("SAVEPOINT before_change")
+    db("UPDATE events SET status='undone' WHERE id=42")
+    db("ROLLBACK TO before_change")
+    db("UPDATE events SET status='kept' WHERE id=388")
+    db("COMMIT")
+    data = db(by_key)
+    assert data[:2] == before[:2] and data[2][:2] == ["388", "kept"]
+    assert index_only_node(db.local, by_key, zero=False)["Heap Fetches"] > 0
+    db("VACUUM events")
+    assert db(by_key) == data
+    index_only_node(db.local, by_key, "events_tenant_cover")
+    db("SET synchronous_commit=off")
+    try:
+        db("UPDATE events SET status='changed' WHERE id=42")
+        dirty = index_only_node(db.local, by_id, "events_id", zero=False)
+        assert dirty["Heap Fetches"] >= 1 and dirty["Native Heap Page Reads"] >= 1, dirty
+        assert db(by_id) == [["42", "changed"]]
+        db("INSERT INTO events VALUES(777,42,NULL,0,'test') ON CONFLICT(id) "
+           "DO UPDATE SET status=excluded.status")
+        assert db(by_id) == [["42", None]]
+        db("UPDATE events SET price=1.200000 WHERE id=42")
+        db("DELETE FROM events WHERE id=215")
+    finally:
+        db("RESET synchronous_commit")
+    data = db(by_key)
+    assert data[0] == ["42", None, "1.200000"] and len(data) == len(before)-1
+    dirty = index_only_node(db.local, by_key, "events_tenant_cover", zero=False)
+    assert dirty["Heap Fetches"] > 0 and dirty["Native Index Returns"] > 0, dirty
+    heap_control(db, by_key, data)
+    db("VACUUM events")
+    index_only_node(db.local, by_key, "events_tenant_cover")
+    assert db(by_key) == data
+    db("UPDATE events SET status='bulk' WHERE tenant_id=42")
+    db("VACUUM events")
+    data = db(by_key)
+    assert data and all(row[1] == "bulk" for row in data)
+    index_only_node(db.local, by_key, "events_tenant_cover")
+    db("DROP INDEX events_tenant_cover")
+    assert db(by_key) == data
+    db("CREATE INDEX rebuilt_cover ON events(tenant_id) INCLUDE (price,status,id)")
+    index_only_node(db.local, by_key, "rebuilt_cover")
+    assert db(by_key) == data
+    db("VACUUM FULL events")
+    db("VACUUM ANALYZE events")
+    db.restart()
+    index_only_node(db.local, by_key, "rebuilt_cover")
+    assert db(by_key) == data
+    db("DROP TABLE events")
+    print("PASS INCLUDE-only UPDATE, abort, async commit, conflict, DELETE, bulk changes and rebuild", flush=True)
+
+
+def portal_race(port, server, *, old_snapshot):
+    """Suspend on the first covering row across a real VACUUM and slot reuse."""
+    from concurrent.futures import ThreadPoolExecutor
+    from partitioning import wait_for
+    from lossy_indexes import suspend_first
+    from binary_values import cycle, frame
+    from bitmap import index_tids
+    from interop.control_client import ControlClient
+
+    control = ControlClient(server.control_socket).control if server else None
+    with closing(Connection(port)) as reader, closing(Connection(port)) as writer, ThreadPoolExecutor(1) as pool:
+        writer.query("CREATE TABLE race (id int,a int,note text,pad text) WITH (autovacuum_enabled=false)")
+        data = "".join(f"{i}\t{i%101}\trow-{i}\t{'v'*127}\n" for i in range(1, 15001))
+        assert copy_into(writer, "race", data.encode()) == b"COPY 15000\0"
+        writer.query("CREATE INDEX race_a ON race(a) INCLUDE (id,note)")
+        writer.query("VACUUM ANALYZE race")
+        query = "SELECT id,note FROM race WHERE a=1"
+        if not server:
+            reader.query("SET enable_seqscan=off")
+            reader.query("SET enable_bitmapscan=off")
+        clean = index_only_node(reader, query, "race_a", native=bool(server))
+        assert clean["Actual Rows"] > 100, clean
+        expected = writer.query(query)
+        before = index_tids(control, writer) if control else None
+        if before is not None:
+            assert len(before) == len(expected)
+        delete = "DELETE FROM race WHERE id>102 AND a=1"
+        if not old_snapshot:
+            writer.query(delete)
+            expected = [["1", "row-1"], ["102", "row-102"]]
+            dirty = index_only_node(reader, query, "race_a", native=bool(server), zero=False)
+            assert dirty["Heap Fetches"] >= 1, dirty
+        waiting = None
+        refill = ("INSERT INTO race SELECT i,1,'fresh','" + "r"*127 +
+                  "' FROM generate_series(20001,21000) s(i)")
+        rows, _ = suspend_first(reader, query)
+        try:
+            assert rows == [["1", "row-1"]], rows
+            if old_snapshot:
+                writer.query(delete)
+                writer.query("UPDATE race SET note='new' WHERE id=102")
+            if not server and not old_snapshot:
+                # The C scan retains a leaf pin for index-only scans. Native
+                # detachment instead rechecks every unread TID on the heap.
+                waiting = pool.submit(writer.query, "VACUUM race")
+                with closing(Connection(port)) as observer:
+                    wait_for("C cleanup waiting for the leaf pin", lambda: observer.query(
+                        "SELECT wait_event_type, wait_event FROM pg_stat_activity "
+                        f"WHERE pid={writer.backend_pid}") == [["Buffer", "BufferCleanup"]])
+            else:
+                writer.query("VACUUM race")
+            if control:
+                after = index_tids(control, writer)
+                if old_snapshot:
+                    assert before < after, (len(before), len(after))
+                else:
+                    assert len(after) == 2, len(after)
+            if not waiting:
+                writer.query(refill)
+                writer.query("VACUUM race")
+            if control and not old_snapshot:
+                recycled = (before - after) & index_tids(control, writer)
+                assert recycled, "writer did not recycle any TIDs held by the portal"
+                print(f"PASS observed {len(recycled)} reused covering TIDs", flush=True)
+            packets = cycle(reader, [frame(b"E", b"active\0" + bytes(4))], portal_control=True)
+            rows.extend(reader.data_row(body) for kind, body in packets if kind == b"D")
+            assert packets[-1][0] == b"C" and sorted(rows) == sorted(expected), (rows[:4], len(rows))
+        finally:
+            reader.query("COMMIT")
+        if waiting:
+            waiting.result(timeout=10)
+            writer.query(refill)
+        writer.query("VACUUM race")
+        assert writer.query("SELECT count(*) FROM race WHERE a=1") == [["1002"]]
+        assert writer.query("SELECT note FROM race WHERE a=1 AND id=102") == [
+            ["new" if old_snapshot else "row-102"]]
+        index_only_node(reader, query, "race_a", native=bool(server))
+        writer.query("DROP TABLE race")
+
+
+def portal_checks(db, port):
+    for old in (True, False):
+        portal_race(port, None, old_snapshot=old)
+        portal_race(db.server.port, db.server, old_snapshot=old)
+    print("PASS one-row Execute across UPDATE/DELETE, VACUUM and physical slot reuse", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -314,11 +490,14 @@ def main():
             constraint_checks(db)
             partition_checks(db)
             wide_checks(db)
+            wide_numeric(db)
             compressed_checks(db)
             oversize_checks(db)
             covering_fixture(db)
             execution_checks(db)
             type_checks(db)
+            modifications(db)
+            portal_checks(db, port)
             print(f"PASS {db.count} paired SQL statements", flush=True)
 
 
