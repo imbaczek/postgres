@@ -233,6 +233,49 @@
           (when worker (sb-thread:join-thread worker :timeout 5 :default :timeout))
           (release-relation-writer-xid 991004)))))
 
+(rove:deftest deferred-foreign-key-checks-follow-constraint-identity
+    (with-test-catalog (db)
+      (let* ((fk (make-pg-foreign-key :name "fk" :oid 7 :referenced-index-oid 4
+                                      :referenced-table-oid 2 :columns '(1)))
+             (parent (make-pg-class :columns #() :name "a" :oid 2))
+             (child (make-pg-class :columns #() :name "b" :oid 3 :foreign-keys (list fk)))
+             (transaction (make-catalog-transaction db)))
+        (setf (gethash "a" (database-tables db)) parent
+              (gethash "b" (database-tables db)) child)
+        (rove:ok (eq fk (current-deferred-foreign-key child fk)))
+        (setf (backend-catalog-transaction *backend*) transaction)
+        (flet ((stage (oid name)
+                 (let ((replacement (copy-pg-class child))
+                       (new-key (copy-pg-foreign-key fk)))
+                   (setf (pg-foreign-key-oid new-key) oid
+                         (pg-foreign-key-name new-key) name
+                         (pg-class-foreign-keys replacement) (list new-key))
+                   (catalog-transaction-stage transaction :table "b" replacement)
+                   new-key)))
+          (let ((renamed (stage 7 "new_name")))
+            (rove:ok (eq renamed (current-deferred-foreign-key child fk)))
+            (rove:ok (eq renamed (cdar (drop-target-foreign-keys (list parent)))))
+            (rove:ok (null (drop-target-foreign-keys (list parent child)))))
+          (stage 8 "fk")
+          (rove:ok (null (current-deferred-foreign-key child fk)))
+          (catalog-transaction-stage transaction :table "b" nil)
+          (rove:ok (null (current-deferred-foreign-key child fk)))))))
+
+(rove:deftest pending-foreign-key-events-guard-their-trigger-relation
+    (let ((*backend* (make-backend))
+          (parent (make-pg-class :name "p" :oid 2))
+          (child (make-pg-class :name "c" :oid 3)))
+      (flet ((blocked (table trigger-only-p)
+               (signals-sqlstate-p "55006"
+                                   (check-no-pending-foreign-key-events table :trigger-only-p trigger-only-p))))
+        (dolist (tid '(nil (1 . 2)))
+          (setf (backend-deferred-foreign-key-checks *backend*) nil)
+          (queue-deferred-foreign-key-check child parent nil nil nil tid)
+          (rove:ok (blocked (if tid child parent) t))
+          (rove:ok (not (blocked (if tid parent child) t)))
+          (rove:ok (blocked parent nil))
+          (rove:ok (blocked child nil))))))
+
 (rove:deftest foreign-key-savepoint-restores-events-and-grants
     (let* ((*backend* (make-backend :xid 991006))
            (key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7))

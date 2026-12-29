@@ -8,6 +8,9 @@ PYTHON=${PYTHON:-python3}
 PORT=${PORT:-6732}
 REFERENCE_PORT=${REFERENCE_PORT:-6733}
 test_require_disk_space "${TMPDIR:-/tmp}" /tmp
+export LD_LIBRARY_PATH="${PG_C_LIBDIR:-$PG_C_BINDIR/../lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Exercise failure and rollback paths in their own disposable pair.
+"$PYTHON" "$BASE/t/execution-paths.py" --postgres-bin "$PG_C_BINDIR"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-defaults-checks-aggregates.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 NATIVE= C_RUNNING=
@@ -44,7 +47,6 @@ trap 'exit 130' HUP INT TERM
 CONTROL_DIR=$(mktemp -d /tmp/pg-wire-control.XXXXXX)
 CONTROL_SOCKET=$CONTROL_DIR/native.sock
 export PG_TEST_NATIVE_DATA="$ROOT/native"
-export LD_LIBRARY_PATH="${PG_C_LIBDIR:-$PG_C_BINDIR/../lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 "$PG_C_BINDIR/initdb" -D "$ROOT/c" -U postgres -A trust --no-locale -E UTF8 >"$ROOT/c-init.log"
 C_RUNNING=1
 "$PG_C_BINDIR/pg_ctl" -D "$ROOT/c" -l "$ROOT/c.log" \

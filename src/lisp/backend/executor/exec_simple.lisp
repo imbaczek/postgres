@@ -140,12 +140,15 @@ registrations and gates before waiting for a different group."
                (check-for-interrupts))
           finally (ereport "40001" "relation set changed repeatedly during DDL"))))
 
-(defun check-no-pending-foreign-key-events (table)
-  "Protect tuple identities in pending events from storage replacement."
+(defun check-no-pending-foreign-key-events (table &key trigger-only-p)
+  "Protect pending events against changes on their trigger relation.
+Storage replacement also invalidates the other relation captured by the event."
   (let ((oid (pg-class-oid table)))
-    (when (loop for (child parent) in (backend-deferred-foreign-key-checks *backend*)
-                  thereis (or (eql oid (pg-class-oid child)) (eql oid (pg-class-oid parent))))
-      (ereport "55006" "cannot change storage of table ~s because it has pending foreign key checks"
+    (when (loop for (child parent nil nil nil child-tid) in (backend-deferred-foreign-key-checks *backend*)
+                  thereis (if trigger-only-p
+                              (eql oid (pg-class-oid (if child-tid child parent)))
+                              (or (eql oid (pg-class-oid child)) (eql oid (pg-class-oid parent)))))
+      (ereport "55006" "cannot change table ~s because it has pending foreign key checks"
                (pg-class-name table)))))
 
 (defun check-table-not-in-use (table command)

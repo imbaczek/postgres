@@ -204,8 +204,20 @@ An omitted column list uses the primary key's order."
            (htup-visible-p tuple snapshot)
            (eql cid (htup-cid tuple))))))
 
+(defun current-deferred-foreign-key (child constraint)
+  "As in AfterTriggerExecute, a dropped trigger no longer fires.
+Use the OID so a rename keeps the event and a same-name replacement does not."
+  (if (backend-catalog-transaction *backend*)
+      (with-write-lock
+        (let ((table (find-table-by-oid (pg-class-oid child))))
+          (when table
+            (find (pg-foreign-key-oid constraint) (pg-class-foreign-keys table) :key #'pg-foreign-key-oid))))
+      constraint))
+
 (defun check-deferred-foreign-key-event (event latest retained)
   (destructuring-bind (child parent constraint index key child-tid) event
+    (unless (setf constraint (current-deferred-foreign-key child constraint))
+      (return-from check-deferred-foreign-key-event))
     (when (if child-tid
               (foreign-key-queued-child-visible-p child child-tid latest)
               (foreign-key-child-visible-p child parent constraint index key latest))
@@ -220,15 +232,8 @@ An omitted column list uses the primary key's order."
                             (not (foreign-key-child-visible-p child parent constraint index key retained)))))
           (ereport "40001" "could not serialize access due to concurrent update"))
         (unless (and latest-parent (or (null retained) (null child-tid) retained-parent))
-          (let ((name (with-write-lock
-                        (let* ((table (find-table-by-oid (pg-class-oid child)))
-                               (current (when table
-                                          (find (pg-foreign-key-oid constraint)
-                                                (pg-class-foreign-keys table)
-                                                :key #'pg-foreign-key-oid))))
-                          (pg-foreign-key-name (or current constraint))))))
-            (ereport "23503" "foreign key constraint ~s on table ~s has no referenced row in ~s"
-                     name (pg-class-name child) (pg-class-name parent))))))))
+          (ereport "23503" "foreign key constraint ~s on table ~s has no referenced row in ~s"
+                   (pg-foreign-key-name constraint) (pg-class-name child) (pg-class-name parent)))))))
 
 (defun run-deferred-foreign-key-checks (&optional constraint-oids)
   "Check surviving references for selected constraints, or all pending checks."

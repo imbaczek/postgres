@@ -187,36 +187,63 @@
                    (member attnum (index-build-input-columns index)))
                  (table-indexes table)))
 
-(defun foreign-keys-dependent-on-column-indexes (table attnum indexes)
-  "Collect index dependents beyond foreign keys owned by the dropped attribute."
-  (when indexes
-    (let ((oids (mapcar #'pg-index-oid indexes))
-          (table-oid (pg-class-oid table)))
-      (loop for (child . constraint) in (referencing-foreign-keys-locked table)
-            when (and (member (pg-foreign-key-referenced-index-oid constraint) oids)
-                      (not (and (eql (pg-class-oid child) table-oid)
-                                (member attnum (pg-foreign-key-columns constraint)))))
-              collect (cons child constraint)))))
+(defun surviving-self-reference-p (constraint table attnum)
+  "Check the current ALTER TABLE descriptor. A prior action may already
+have dropped the key and this action drops any constraint on ATTNUM."
+  (and (not (member attnum (pg-foreign-key-columns constraint)))
+       (find (pg-foreign-key-oid constraint)
+             (pg-class-foreign-keys table) :key #'pg-foreign-key-oid)))
 
-(defun stage-column-index-foreign-key-drops (transaction table column indexes cascade-p)
-  "Remove referencing constraints using the same relation gates as other column dependents."
-  (dolist (entry (foreign-keys-dependent-on-column-indexes table (pg-column-attnum column) indexes))
-    (destructuring-bind (child . constraint) entry
-      (unless cascade-p
-        (ereport "2BP01" "foreign key ~s on table ~s depends on column ~s"
-                 (pg-foreign-key-name constraint) (pg-class-name child) (pg-column-name column)))
-      (let* ((oid (pg-class-oid child))
-             (local-p (eql oid (pg-class-oid table)))
-             (current (if local-p table (find-table-by-oid oid)))
-             (replacement (copy-pg-class current)))
-        (unless (transaction-held-relation-lock-p (pg-class-relfilenode current) *backend*)
-          (ereport "40001" "column cascade dependencies changed while acquiring relation locks"))
-        (setf (pg-class-foreign-keys replacement)
-              (remove constraint (pg-class-foreign-keys current)))
-        (if local-p
-            (setf table replacement)
-            (catalog-transaction-stage transaction :table (pg-class-name current) replacement)))))
-  table)
+(defun drop-target-foreign-keys (tables &optional indexes attnum)
+  "Collect the foreign keys which survive removal of their referenced key.
+For an index drop, restrict the search to INDEXES. When dropping a column
+or whole tables, omit constraints removed with the owning attribute or table."
+  (when (or indexes (null attnum))
+    (loop for table in tables
+          append (loop for entry in (referencing-foreign-keys-locked table)
+                       for (child . constraint) = entry
+                       for oid = (pg-class-oid child)
+                       when (cond
+                              ((not indexes) (not (find oid tables :key #'pg-class-oid)))
+                              ((not (find (pg-foreign-key-referenced-index-oid constraint)
+                                          indexes :key #'pg-index-oid)) nil)
+                              ((and attnum (eql oid (pg-class-oid table)))
+                               (surviving-self-reference-p constraint table attnum))
+                              (t t))
+                         collect entry))))
+
+(defun stage-dependent-foreign-key-drops (transaction dependents cascade-p &optional descriptor)
+  "Remove each dependent constraint from its current owning descriptor.
+DESCRIPTOR holds unpublished changes from the current ALTER TABLE action."
+  (when dependents
+    (unless cascade-p
+      (destructuring-bind (child . constraint) (first dependents)
+        (ereport "2BP01" "foreign key ~s on table ~s depends on the object being dropped"
+                 (pg-foreign-key-name constraint) (pg-class-name child))))
+    (when *applying-transaction-ddl*
+      (ereport "0A000" "cannot cascade foreign keys during logical apply"))
+    (admit-staged-foreign-key-ddl transaction)
+    (let ((by-child (make-hash-table))
+          (order nil))
+      (loop for (child . constraint) in dependents
+            for oid = (pg-class-oid child)
+            do (unless (gethash oid by-child) (push oid order))
+               (push (pg-foreign-key-oid constraint) (gethash oid by-child)))
+      (dolist (oid (nreverse order))
+        (let* ((local-p (and descriptor (eql oid (pg-class-oid descriptor))))
+               (current (if local-p descriptor (find-table-by-oid oid)))
+               (removed (gethash oid by-child)))
+          (unless (and current (transaction-held-relation-lock-p (pg-class-relfilenode current) *backend*))
+            (ereport "40001" "foreign key dependencies changed while acquiring relation locks"))
+          (check-dml-target-idle current)
+          (let ((replacement (copy-pg-class current)))
+            (setf (pg-class-foreign-keys replacement)
+                  (remove-if (lambda (key) (member (pg-foreign-key-oid key) removed))
+                             (pg-class-foreign-keys current)))
+            (if local-p
+                (setf descriptor replacement)
+                (catalog-transaction-stage transaction :table (pg-class-name current) replacement)))))))
+  descriptor)
 
 (defun prepare-staged-column-drop (transaction table ast)
   "Keep the physical layout and retire the dropped attribute's owned dependencies."
@@ -235,7 +262,8 @@
            (cascade-p (getf ast :cascade)))
       (setf table (stage-routine-column-drop-dependencies transaction table original cascade-p indexes))
       (stage-dependent-view-drops transaction (list table) cascade-p attnum)
-      (setf table (stage-column-index-foreign-key-drops transaction table original indexes cascade-p))
+      (setf table (stage-dependent-foreign-key-drops
+                   transaction (drop-target-foreign-keys (list table) indexes attnum) cascade-p table))
       (dolist (index indexes)
         (stage-dependent-view-drops transaction (list index) cascade-p)
         (catalog-transaction-stage transaction :index (pg-index-name index) nil))
@@ -579,7 +607,7 @@ Complete constraints and TOAST writes before evaluating the next row."
             (let* ((attnum (pg-column-attnum column))
                    (roots (routines-dependent-on-column database oid attnum))
                    (indexes (indexes-dependent-on-column table attnum)))
-              (dolist (entry (foreign-keys-dependent-on-column-indexes table attnum indexes))
+              (dolist (entry (drop-target-foreign-keys (list table) indexes attnum))
                 (pushnew (pg-class-relfilenode (car entry)) nodes))
               (multiple-value-bind (routines views dependencies dependent-indexes)
                   (plan-bound-column-cascade transaction table attnum roots indexes)
@@ -612,6 +640,8 @@ Complete constraints and TOAST writes before evaluating the next row."
            (with-write-catalog-locks
              (ensure-current-table table)
              (check-table-not-in-use table "ALTER TABLE")
+             (unless (every (lambda (action) (eq :rename-constraint (getf action :action))) actions)
+               (check-no-pending-foreign-key-events table :trigger-only-p t))
              (prepare-staged-table-actions transaction table actions))
          (unless (eq descriptor table)
            (when validate
@@ -658,10 +688,13 @@ Dropping the parent itself already owns the complete descendant set."
                                      (remove-if (lambda (bound) (gethash (partition-bound-oid bound) dropped))
                                                 ranges)))))
 
-(defun object-drop-dependencies (transaction roots)
+(defun object-drop-dependencies (transaction tables &optional indexes)
   "Include every affected storage gate before starting a cascading drop."
-  (let ((plan (multiple-value-list (plan-stored-regclass-cascade transaction roots))))
-    (values (append (cascade-index-relation-locks (fourth plan))
+  (let* ((roots (or indexes (append tables (loop for table in tables append (table-indexes table)))))
+         (plan (multiple-value-list (plan-stored-regclass-cascade transaction roots))))
+    (values (append (loop for (child) in (drop-target-foreign-keys tables indexes)
+                          collect (pg-class-relfilenode child))
+                    (cascade-index-relation-locks (fourth plan))
                     (loop for dependency in (third plan)
                           for table = (first dependency)
                           append (if (pg-class-partitioning table)
@@ -683,9 +716,7 @@ also edits its parent, even for an autocommit DROP of one table."
       (lock-table-families roots :include-parents t
                                  :dependencies (when cascade-p
                                                  (lambda (tables)
-                                                   (object-drop-dependencies
-                                                    transaction
-                                                    (append tables (loop for table in tables append (table-indexes table)))))))
+                                                   (object-drop-dependencies transaction tables))))
     (declare (ignore heaps trees))
     (let ((database (catalog-transaction-database transaction)))
       (with-write-catalog-locks
@@ -694,10 +725,7 @@ also edits its parent, even for an autocommit DROP of one table."
         (dolist (table tables)
           (reject-logical-transaction-ddl-private-table (pg-class-name table))
           (check-table-not-in-use table "DROP TABLE")
-          (loop for (child . constraint) in (referencing-foreign-keys-locked table)
-                unless (find (pg-class-oid child) tables :key #'pg-class-oid)
-                  do (ereport "2BP01" "foreign key ~s on table ~s depends on table ~s"
-                              (pg-foreign-key-name constraint) (pg-class-name child) (pg-class-name table)))
+          (check-no-pending-foreign-key-events table :trigger-only-p t)
           (when (catalog-explicit-publication-table-p database table)
             (ereport "0A000" "transactional DROP TABLE does not yet support explicit publication membership")))
         (admit-staged-catalog-change transaction)
@@ -705,6 +733,7 @@ also edits its parent, even for an autocommit DROP of one table."
               (objects (append tables (loop for table in tables append (table-indexes table)))))
           (when hierarchy (admit-partition-ddl transaction))
           (stage-object-drop-dependencies transaction objects cascade-p cascade)
+          (stage-dependent-foreign-key-drops transaction (drop-target-foreign-keys tables) cascade-p)
           (when hierarchy (stage-removed-partitions transaction tables)))
         (dolist (table tables)
           (catalog-transaction-stage transaction :table (pg-class-name table) nil)))
@@ -750,7 +779,8 @@ also edits its parent, even for an autocommit DROP of one table."
     (with-write-catalog-locks
       (setf table (admitted-partition-table table))
       (dolist (owner (or family (list table)))
-        (check-table-not-in-use owner "CREATE INDEX"))
+        (check-table-not-in-use owner "CREATE INDEX")
+        (check-no-pending-foreign-key-events owner :trigger-only-p t))
       (reject-logical-transaction-ddl-private-table (pg-class-name table))
       (let ((definition
               (if (expression-index-definition-p ast)
@@ -808,7 +838,7 @@ CONSTRAINT is the constraint index requested by ALTER TABLE, if any."
                              :dependencies
                              (when cascade-p
                                (lambda (tables)
-                                 (object-drop-dependencies transaction (index-drop-objects roots tables)))))
+                                 (object-drop-dependencies transaction tables (index-drop-objects roots tables)))))
       (declare (ignore heaps trees))
       (with-write-catalog-locks
         (unless (table-family-current-p captured)
@@ -816,13 +846,7 @@ CONSTRAINT is the constraint index requested by ALTER TABLE, if any."
         (let ((indexes (index-drop-objects roots tables constraint)))
           (dolist (table tables)
             (check-table-not-in-use table "DROP INDEX")
-            (reject-logical-transaction-ddl-private-table (pg-class-name table))
-            (loop for (child . foreign-key) in (referencing-foreign-keys-locked table)
-                  for oid = (pg-foreign-key-referenced-index-oid foreign-key)
-                  for index = (find oid indexes :key #'pg-index-oid)
-                  when index
-                    do (ereport "2BP01" "foreign key ~s on table ~s depends on index ~s"
-                                (pg-foreign-key-name foreign-key) (pg-class-name child) (pg-index-name index))))
+            (reject-logical-transaction-ddl-private-table (pg-class-name table)))
           (dolist (index indexes)
             (when (and (pg-index-constraint-p index)
                        (not (and constraint
@@ -833,6 +857,7 @@ CONSTRAINT is the constraint index requested by ALTER TABLE, if any."
           (admit-staged-catalog-change transaction)
           (when (some #'partition-index-p indexes) (admit-partition-ddl transaction))
           (stage-object-drop-dependencies transaction indexes cascade-p cascade)
+          (stage-dependent-foreign-key-drops transaction (drop-target-foreign-keys tables indexes) cascade-p)
           (dolist (index indexes)
             (catalog-transaction-stage transaction :index (pg-index-name index) nil))
           (accept-relation-catalog-changes))))))
