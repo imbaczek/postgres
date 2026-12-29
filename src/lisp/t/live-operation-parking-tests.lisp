@@ -175,6 +175,51 @@
              (ok (zerop (pg::live-operation-parked-count))))))
        (ok (zerop pg::*live-operation-count*)))))
 
+(deftest standby-select-socket-write-parks-only-its-admitted-frontend
+    (call-with-parking-test-state
+     (lambda ()
+       (with-output-to-string (stream)
+         (setf (pg::backend-stream pg::*backend*) stream)
+         (let ((pg::*physical-recovery-state* '(:verified t))
+               (pg::*select-frontend-output-p* t))
+           (pg::with-live-operation
+             (ok (eq :parked
+                     (pg::call-with-select-frontend-write
+                      stream (lambda ()
+                               (ok (zerop pg::*live-operation-count*))
+                               (ok (= 1 (pg::live-operation-parked-count)))
+                               :parked))))
+             (ok (= 1 pg::*live-operation-count*))
+             (ok (eq :admitted
+                     (pg::call-with-select-frontend-write
+                      (make-string-output-stream)
+                      (lambda ()
+                        (ok (= 1 pg::*live-operation-count*))
+                        :admitted))))
+             (let ((pg::*select-frontend-output-p* nil))
+               (ok (eq :unparked
+                       (pg::call-with-select-frontend-write
+                        stream (lambda ()
+                                 (ok (= 1 pg::*live-operation-count*))
+                                 :unparked)))))))))))
+
+(deftest standby-indexed-select-write-preserves-its-unread-cursor
+    (call-with-parking-test-state
+     (lambda ()
+       (with-output-to-string (stream)
+         (setf (pg::backend-stream pg::*backend*) stream)
+         (let ((pg::*physical-recovery-state* '(:verified t))
+               (pg::*select-frontend-output-p* t)
+               (pg::*select-index-scans* (list :unread)))
+           (pg::with-live-operation
+             (ok (eq :admitted
+                     (pg::call-with-select-frontend-write
+                      stream (lambda ()
+                               (ok (= 1 pg::*live-operation-count*))
+                               (ok (zerop (pg::live-operation-parked-count)))
+                               :admitted))))
+             (ok (equal '(:unread) pg::*select-index-scans*))))))))
+
 (deftest parked-operation-restores-before-nonlocal-cleanup
     (call-with-parking-test-state
      (lambda ()

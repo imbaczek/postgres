@@ -1350,6 +1350,7 @@ Detach active index scans before a suspended execution releases its leases.
 Close the iterators before unwinding the group. A simple range can finish
 inside a private prefix after it has already released its read lease."
   (let ((count 0)
+        (*select-frontend-output-p* (and stream (null row-receiver)))
         (*select-routine-evaluator-cache* :empty)
         (*select-plpgsql-body-cache* :empty)
         (*select-plpgsql-template-cache* :pending)
@@ -1783,7 +1784,8 @@ without repeating admission or sending a second description."
 
 (defun exec-select (stream ast)
   "Run a simple query to completion, opening a portal only for general execution."
-  (let ((*query-parameter-values* nil) (*query-parameter-types* nil) (*select-result-formats* nil))
+  (let ((*query-parameter-values* nil) (*query-parameter-types* nil)
+                                       (*select-result-formats* nil) (*select-frontend-output-p* t))
     (multiple-value-bind (count admitted) (try-simple-index-result stream ast (simple-scan-cache-slot ast))
       (when count (return-from exec-select (send-command-complete stream "SELECT" count)))
       (let ((portal (make-extended-portal :statement (make-extended-statement :ast ast :types (and admitted *query-parameter-types*))

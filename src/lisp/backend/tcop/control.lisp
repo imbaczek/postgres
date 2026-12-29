@@ -515,6 +515,25 @@ ownership on every exit."
               (sb-sys:allow-with-interrupts
                 (sb-sys:with-local-interrupts (values))))))))))
 
+(defun call-with-select-frontend-write (stream function)
+  "Park a lease-free standby SELECT while its own socket write may block.
+The caller must finish all storage access and row encoding before FUNCTION.
+An indexed SELECT keeps its live B-tree cursor: detaching at a buffered write
+would spool the entire unread tail and could violate temp_file_limit. Other
+frontend messages and mutations retain ordinary admission ownership."
+  (if (and *select-frontend-output-p*
+           (recovery-in-progress-p)
+           *backend*
+           (eq stream (backend-stream *backend*))
+           (null *select-index-scans*)
+           (null *btree-read-leases*)
+           (live-operation-token-p *live-operation-current-token*)
+           (plusp *live-operation-depth*)
+           (not *live-operation-parked-p*)
+           (eq :active (live-operation-token-state *live-operation-current-token*)))
+      (call-with-live-operation-parked function)
+      (funcall function)))
+
 (defun leave-live-operation (&optional backend token)
   (unwind-protect
        (when (and token (eq :parked (live-operation-token-state token)))

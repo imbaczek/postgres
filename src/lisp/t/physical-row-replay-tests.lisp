@@ -18,6 +18,8 @@
                       pg::+wal-record-logical-catalog-event+ pg::+wal-record-maintenance+
                       pg::+wal-record-clog-reset+ pg::+wal-record-end-of-recovery+))
     (ok (not (pg::physical-row-replay-allowed-p (row-replay-test-record type 100) 3))))
+  (ok (pg::physical-row-replay-allowed-p
+       (row-replay-test-record pg::+wal-record-checkpoint+ 0) 100))
   (dolist (type (list pg::+wal-record-batch-start+ pg::+wal-record-pages+
                       pg::+wal-record-logical-changes+ pg::+wal-record-xid-reservation+))
     (ok (pg::physical-row-replay-allowed-p (row-replay-test-record type) 100))))

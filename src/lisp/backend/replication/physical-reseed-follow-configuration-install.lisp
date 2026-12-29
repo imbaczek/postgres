@@ -58,12 +58,13 @@
 (defun physical-reseed-follow-installation-point (context check event)
   (funcall check)
   (physical-reseed-follow-check-active-attempt (physical-reseed-follow-installation-context-owner context))
-  (physical-reseed-follow-test-point
-   event (physical-image-fd-path
-          (physical-reseed-follow-configuration-role-fd
-           (physical-reseed-follow-installation-context-descriptors context) :root)))
-  (funcall check)
-  (physical-reseed-follow-check-active-attempt (physical-reseed-follow-installation-context-owner context)))
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     event (physical-image-fd-path
+            (physical-reseed-follow-configuration-role-fd
+             (physical-reseed-follow-installation-context-descriptors context) :root)))
+    (funcall check)
+    (physical-reseed-follow-check-active-attempt (physical-reseed-follow-installation-context-owner context))))
 
 ;; A move may already be one ahead of its journal after a crash.  Otherwise use
 ;; an atomic no-replace rename and update the in-memory prefix only on success.

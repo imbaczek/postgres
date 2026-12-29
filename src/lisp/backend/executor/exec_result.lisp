@@ -61,6 +61,21 @@
 
 (defvar *select-expected-result-columns* nil)
 
+(defvar *select-frontend-output-p* nil
+  "True while a read-only SELECT sends result rows to its frontend.
+Only frontend I/O, not row construction, may park standby replay admission.")
+
+(defmacro with-select-frontend-write ((stream) &body body)
+  "Pair a standby SELECT socket park with its ClientWrite timing.
+The generic wait wrapper also covers non-SELECT writes; this narrower scope
+starts the wait after row encoding and ends it before admission is restored."
+  (let ((output-stream (gensym "SELECT-STREAM-")))
+    `(let ((,output-stream ,stream))
+       (flet ((write-now ()
+                (with-backend-client-write-wait (,output-stream) ,@body)))
+         (declare (dynamic-extent #'write-now))
+         (call-with-select-frontend-write ,output-stream #'write-now)))))
+
 (defun select-row-binary-bytea-write (value sink &optional (limit #x7fffffff))
   "Count, checksum and optionally emit a bytea value in bounded blocks."
   (check-type value (vector (unsigned-byte 8)))
@@ -443,7 +458,7 @@ END can be zero for a flush alone. Close STREAM if transmission fails."
     (sb-sys:without-interrupts
       (unwind-protect
            (sb-sys:with-local-interrupts
-             (with-backend-client-write-wait (stream)
+             (with-select-frontend-write (stream)
                (when (plusp end) (write-sequence buffer stream :end end))
                (when flush-p (force-output stream)))
              (setf complete t))
@@ -521,7 +536,7 @@ Close the stream on a failed write, since a partial frame cannot be retried."
                                      (make-select-data-row-frame size (length targets) fields))))
       (labels ((emit (octets)
                  (when (plusp (length octets))
-                   (with-backend-client-write-wait (stream)
+                   (with-select-frontend-write (stream)
                      (when last-byte (write-byte last-byte stream))
                      (when (> (length octets) 1)
                        (write-sequence octets stream :end (1- (length octets)))))
@@ -530,7 +545,7 @@ Close the stream on a failed write, since a partial frame cannot be retried."
           (unwind-protect
                (sb-sys:with-local-interrupts
                  (if frame
-                     (with-backend-client-write-wait (stream)
+                     (with-select-frontend-write (stream)
                        (write-sequence frame stream))
                      (progn
                        (emit (vector (char-code #\D)))
@@ -547,10 +562,11 @@ Close the stream on a failed write, since a partial frame cannot be retried."
                                     (unless (and (= length actual) (= checksum actual-checksum))
                                       (error "DataRow field changed during output")))))))
                        (unless last-byte (error "empty DataRow frame"))
-                       (with-backend-client-write-wait (stream)
+                       (with-select-frontend-write (stream)
                          (write-byte last-byte stream))))
                  (when (or flush-p (null frame))
-                   (with-backend-client-write-wait (stream) (force-output stream)))
+                   (with-select-frontend-write (stream)
+                     (force-output stream)))
                  (setf complete t))
             (unless complete (ignore-errors (close stream :abort t))))))))
   (values))

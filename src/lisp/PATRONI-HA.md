@@ -330,3 +330,153 @@ about 196 KiB per three scans; varchar hits and misses allocated about
 The latter includes seed growth, while the timed varchar probe itself grew
 about 0.9–1.0 MiB. No M5 hot-path tuning change was indicated by these
 holdouts.
+
+## P21.6. Repeated disturbance soak
+
+`--scenario soak` runs two fault rounds on the same three-node Patroni 4.1.5
+and Consul 1.22.1 cluster. In each round it holds a standby's 16,384-row
+SELECT at `ClientWrite`, requests a primary checkpoint, and requires that
+checkpoint's flush LSN to replay while the SELECT is still blocked. It cuts
+both replication sessions through a local TCP forwarder, checks that the
+primary has zero WAL senders, writes one marker while disconnected, and
+requires both standbys to recover that marker from the archived segment with
+restore receipts. A second marker must wait for the healed live stream. The
+query then drains its exact result. Bounded UPDATE, DELETE and VACUUM ANALYZE
+work replays on both standbys. The harness kills a different standby database
+process in each round through a held pidfd, observes its replacement, and
+requires both receiver sessions and a fresh checkpoint replay on both replicas
+before proceeding. A further blocked SELECT transfers 64 DataRows of at least
+70,000 bytes each while a checkpoint replays, exercising the large-row socket
+path. The ordinary Patroni API switchover, former-primary rejoin, client ledger,
+independent cold open, and owned-process cleanup finish the scenario.
+
+Native SELECT response writes park only the admitted, lease-free standby
+SELECT's actual socket write. Row generation and encoding remain under
+admission. A parked writer does not block checkpoint replay, and the admission
+token is restored before the stack unwinds. An indexed SELECT with a live
+B-tree cursor remains admitted while writing: parking it would spool its
+unread index tail and could violate `temp_file_limit=0`. A sequential scan
+can also hold a registered TOAST index lease and remains admitted. The soak
+uses an integer-only table with `reltoastrelid=0` and typed SQL text literals
+for its parked 1 KiB and 70 KiB output; separate indexed text probes require
+`temp_file_limit=0`. A client that blocks leased output can delay replay.
+Row replay admits zero-XID checkpoint
+terminals after the same resource, page and outcome-time checks used by full
+replay. A direct positive checkpoint replay and a mismatched outcome-time
+rejection are covered in Rove. The C run uses its normal hot-standby machinery;
+both engines use the same fault and SQL checks.
+
+The remote rewind path can encounter a READY child image that omits WAL before
+its checkpoint and a stopped former primary that has pruned part of the shared
+interval beginning at its original export base. The stopped target's durable
+physical export-origin receipt contains an independently advanced prefix
+digest through its proven LSN. Under the stopped owner, rewind
+extends that digest over the target's remaining WAL to the exact fork and asks
+the source's retained root to prove the same base-to-fork digest under its
+READY lease and capture. It rechecks the target control, history, origin
+receipt and staged image around the source proof. The offline supplied-image
+comparator still requires literal shared WAL equality. The remote digest is
+FNV-1a-64 for cooperative integrity and accidental damage detection; it is
+not authentication against crafted WAL. An origin receipt beyond the fork or
+an unavailable local suffix fails closed. The separate multi-segment CLI case
+crosses a WAL segment boundary, verifies the old shared segment is absent from
+both the READY stage and the stopped target's quarantine, and requires
+successful rewind, rejoin and process cleanup. Its final RAM-disk run had
+export base 1,816,738, receipt proven LSN and fork 19,958,372, and 4,000
+padding rows. This run exercises a pruned prefix; its receipt reaches the fork,
+so the local remaining-suffix scan is empty.
+
+Follow activation originally ran the same full image and journal checks twice
+around each inactive test fault hook. The production path now keeps one check
+at every move, fsync and publication boundary and repeats it after a callback
+when a hook is installed, including one that clears itself. A multi-segment
+CLI run before this change timed out at 900 seconds after more than 80 GiB of
+repeated reads. With the guarded checks and held source descriptor restored,
+the final CLI completed in 224 seconds (263 seconds including setup and
+rejoin), with 2.93 million read calls, about 88 GiB read through the process
+and 350 MiB peak RSS. The remaining
+read amplification is in full image revalidation during follow activation.
+A smaller CLI rewind completed in 126 seconds (193 seconds overall), and the
+offline shared-history comparator completed in 85 seconds. Both had clean
+owned-process accounting.
+
+Use a fresh private RAM-disk root and unused port range for every run, with
+the pinned C build, SBCL, venv and Consul from P21.1:
+
+```sh
+TMPDIR="$RAM/tmp" PG_LISP_HA_CACHE_HOME="$RAM/cache" \
+  "$VENV/bin/python" -u t/patroni-ha.py --root "$RAM/native-soak" \
+  --consul "$CONSUL" --patroni "$VENV/bin/patroni" --c-bin "$C_BIN" \
+  --engine native --scenario soak --base-port 25300 --settle-seconds 60
+```
+
+Replace `native` with `c` and use a disjoint root and base port for the C
+comparison. `events.jsonl` records each checkpoint, link cut and heal,
+archived segment, standby restart, switchover, ledger and cold open;
+`cleanup.json` records database pidfd exit checks, controller and DCS exits,
+and aggregate forwarder thread exit checks. A 503 REST response is accepted
+as pending only when its body is Patroni's exact `Switchover status unknown`
+response. The harness still requires the candidate's actual primary role, the
+former primary's replica role, successful SQL on all nodes and cold
+reconciliation.
+
+Run the retained-root rewind and offline comparator separately on RAM:
+
+```sh
+TMPDIR="$RAM/tmp" PG_LISP_HA_CACHE_HOME="$RAM/cache" \
+  "$VENV/bin/python" t/interop/patroni-reseed.py \
+  --case rewind-cli-multi-segment --output "$RAM/rewind-multi"
+TMPDIR="$RAM/tmp" "$VENV/bin/python" t/interop/patroni-reseed.py \
+  --case rewind-shared-history --output "$RAM/rewind-shared"
+```
+
+The strict RAM-disk soak passed on both engines, including two native runs.
+Each had two archive catch-ups, two database SIGKILL/restarts, the wide
+DataRow check, switchover,
+no missing acknowledged writes, exact cold ledger counts and clean owned
+process teardown. Two earlier paired runs per engine also passed before the
+indexed and TOAST lease fixture was tightened. Durations include Patroni
+scheduling, standby restart and native utility startup, so they are not
+steady-state SQL CPU ratios.
+
+| Engine/run | Standby restarts | Switchover role transition | Acknowledged/cold rows | Missing acknowledgments |
+| --- | ---: | ---: | ---: | ---: |
+| C strict | 10.35 / 8.99 s | 6.29 s | 399 / 399 | 0 |
+| Native strict 1 | 14.82 / 18.98 s | 58.17 s | 704 / 704 | 0 |
+| Native strict final | 14.67 / 18.60 s | 57.43 s | 700 / 700 | 0 |
+
+The ledger also reconciled rejected and unknown client outcomes by unique ID;
+unknown responses were never counted as acknowledged. The final native run had
+189 unknown responses during the transition, compared with 9 in the final C
+run. This async-replication test does not promise zero acknowledged
+loss under arbitrary primary failure; its observed runs had none.
+
+Final-tree `pg-unit-tests/all` passed on RAM disk: 2,839 Rove tests with zero
+failures or pending tests, followed by 163 legacy cases and 1,180 checks with
+zero failures or skips. Focused post-fix rewind, source-scope and self-clearing
+hook checks passed 6/6. The larger activation/configuration fault selection
+reached its 20-minute tool limit while processing fixtures; the configured
+cancellation selection was stopped at 10 minutes without individual verdicts.
+The complete suite, two strict soaks, multi-segment rewind and smaller rewind
+holdout supplied the final pass criteria.
+
+The post-milestone paired client holdout used the same RAM disk and C build,
+three samples per engine, and measured server CPU plus peak RSS growth from
+each server's ready state. Median native/C CPU ratios at 5,000 rows were 2.09
+for binary int4, 2.24 for binary int8, 2.62 for ASCII-127, and 3.92 for
+UTF-8-127. Native peak RSS growth was 0.24–0.44 MiB across these cases, versus
+4.3–5.8 MiB for C; native allocations were 1.5–3.8 MiB per client probe.
+At 20,000 rows, ASCII-127 and UTF-8-127 medians were 5.42 and 4.96 times C,
+with native peak RSS growth about 7 MiB versus about 11 MiB for C and about
+14.8 MiB native allocations per probe. These text CPU ratios miss the 3×
+target. The archived pre-M6 build, run against the same C binary and workload,
+also measured 4.07–4.88× C for ASCII-127 and 3.72–6.65× C for UTF-8-127 in
+two samples. The text-cursor gap predates standby output parking; it remains a
+general client-output tuning item. No M6-specific CPU or RSS regression is
+established by these samples.
+
+| Status | Boundary |
+| --- | --- |
+| Passed | Same-host three-node Patroni/Consul, two repeated link and database faults, archive and live-stream catch-up, SELECT/checkpoint overlap, maintenance replay, switchover, cold ledger, owned-process accounting. |
+| Unsupported | A maliciously crafted WAL collision is outside the cooperative FNV digest proof. No upgrade or compatibility path is provided. |
+| Untested | Independent hosts, real network partitions, power-loss cuts during this soak, and multi-day operation. Earlier journal publication SIGKILL tests cover process crashes, not power loss. |

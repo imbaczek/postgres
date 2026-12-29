@@ -45,7 +45,7 @@
           "--eval" registry
           "--eval"
           "(setf uiop:*compile-file-warnings-behaviour* :error uiop:*compile-file-failure-behaviour* :error)"
-          "--eval" "(asdf:load-system \"pg\" :force t)")))
+          "--eval" "(asdf:load-system \"pg\")")))
 
 (defun pg-format-files (files check-only)
   (let (changed)
@@ -90,7 +90,8 @@
                    :coding-system utf-8-unix))
         slime-default-lisp 'pg-lisp)
   (slime)
-  (pg-format-wait-for-connection 60)
+  ;; A cold ASDF load can outlast the default minute while compiling FASLs.
+  (pg-format-wait-for-connection 300)
   (pg-format-wait-for-indentation 60)
   (pg-format-files files check-only))
 

@@ -207,7 +207,8 @@
               store start (pg::wal-encode-record pg::+wal-record-checkpoint+ 0 start
                                                  (pg::wal-encode-checkpoint-snapshot snapshot)))
              (pg::physical-store-flush store)
-             (ok (= end (pg::physical-replay-from begin)))
+             (ok (= end (if reader-safe (pg::physical-row-replay-prefix 0)
+                            (pg::physical-replay-from begin))))
              (let ((fact (copy-list (getf pg::*physical-recovery-state* :source-fpw-fact))))
                (ok (pg::physical-fpw-fact-at-p fact end 1))
                (ok (eql enabled (getf fact :enabled)))
@@ -247,6 +248,38 @@
                  (ok (= 1 (getf next :witness-timeline) (getf next :coverage-timeline)))
                  (ok (equal next (getf (pg::physical-recovery-read-control root) :fpw-fact)))))
              (ok (eq primary-state pg::*wal-fpw-state*))))))))
+
+(deftest source-fpw-reader-replay-rejects-mismatched-checkpoint-outcome-time
+    (call-with-resource-restartpoint-fixture
+     (lambda (root store)
+       (declare (ignore root))
+       (let* ((begin (pg::physical-store-flushed-lsn store))
+              (facts (append (pg::wal-copy-control-resource-fields
+                              (getf pg::*physical-recovery-state* :source-resource-fact))
+                             (list :outcome-max-time 8)))
+              (end (+ begin (pg::wal-checkpoint-record-size facts)))
+              (snapshot (append (list :version 2 :start begin :end end :redo begin
+                                      :next-xid pg::*next-xid* :xid-reserved-through 1002
+                                      :next-oid nil :time 0 :timeline 1 :prev-timeline 1
+                                      :oldest-active-xid 0) facts))
+              (redone nil))
+         (setf (getf pg::*physical-recovery-state* :outcome-max-time) 7)
+         (pg::physical-store-input
+          store begin (pg::wal-encode-record pg::+wal-record-checkpoint+ 0 begin
+                                             (pg::wal-encode-checkpoint-snapshot snapshot)))
+         (pg::physical-store-flush store)
+         (let ((pg::*physical-replay-test-hook*
+                 (lambda (point record)
+                   (declare (ignore record))
+                   (when (eq point :after-redo) (setf redone t)))))
+           (let ((reason (handler-case
+                             (progn (pg::physical-row-replay-prefix 0) nil)
+                           (error (condition) (princ-to-string condition)))))
+             (ok (and reason
+                      (search "checkpoint transaction outcome coverage differs"
+                              reason)))))
+         (ok (not redone))
+         (ok (= begin pg::*last-replay-lsn*))))))
 
 (defun call-with-source-fpw-restartpoint-fixture (enabled function)
   (call-with-resource-restartpoint-fixture

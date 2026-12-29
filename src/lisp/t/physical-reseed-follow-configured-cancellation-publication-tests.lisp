@@ -38,9 +38,28 @@
         (let* ((before (pg::physical-reseed-follow-read-configured-cancellation owner))
                (expected (pg::physical-reseed-follow-cancellation-begin-record before))
                (connect (symbol-function 'pg::physical-libpq-connect-frozen))
-               (point (symbol-function 'pg::physical-reseed-follow-test-point))
                (published-checks 0)
-               (connections 0) (record nil) (snapshot nil) (failure nil))
+               (connections 0) (record nil) (snapshot nil) (failure nil)
+               (pg::*physical-reseed-follow-test-hook*
+                 (lambda (event path)
+                   (declare (ignore path))
+                   (when (eq event :after-follow-rename)
+                     (incf published-checks)
+                     (let ((context (pg::physical-reseed-follow-installation-context owner)))
+                       (ok (equal expected
+                                  (pg::physical-reseed-follow-installation-context-record context)))
+                       (ok (equal expected
+                                  (getf (pg::physical-reseed-follow-installation-context-snapshot context)
+                                        :record)))
+                       (ok (signals (pg::physical-reseed-follow-begin-cancellation owner) 'error))
+                       (ok (sb-thread:join-thread
+                            (sb-thread:make-thread
+                             (lambda ()
+                               (handler-case
+                                   (progn
+                                     (pg::physical-reseed-follow-cancellation-publication-record owner expected)
+                                     nil)
+                                 (error () t)))))))))))
           (unwind-protect
                (progn
                  (setf (symbol-function 'pg::physical-libpq-connect-frozen)
@@ -48,26 +67,6 @@
                          (declare (ignore arguments))
                          (incf connections)
                          (error "local configured cancellation contacted its source")))
-                 (setf (symbol-function 'pg::physical-reseed-follow-test-point)
-                       (lambda (event path)
-                         (funcall point event path)
-                         (when (eq event :after-follow-rename)
-                           (incf published-checks)
-                           (let ((context (pg::physical-reseed-follow-installation-context owner)))
-                             (ok (equal expected
-                                        (pg::physical-reseed-follow-installation-context-record context)))
-                             (ok (equal expected
-                                        (getf (pg::physical-reseed-follow-installation-context-snapshot context)
-                                              :record)))
-                             (ok (signals (pg::physical-reseed-follow-begin-cancellation owner) 'error))
-                             (ok (sb-thread:join-thread
-                                  (sb-thread:make-thread
-                                   (lambda ()
-                                     (handler-case
-                                         (progn
-                                           (pg::physical-reseed-follow-cancellation-publication-record owner expected)
-                                           nil)
-                                       (error () t))))))))))
                  (handler-case
                      (setf record (pg::physical-reseed-follow-begin-cancellation owner))
                    (error (condition) (setf failure (princ-to-string condition))))
@@ -90,8 +89,7 @@
                  (ok (= 1 published-checks))
                  (ok (equal expected
                             (pg::physical-reseed-follow-read-configured-cancellation owner))))
-            (setf (symbol-function 'pg::physical-libpq-connect-frozen) connect
-                  (symbol-function 'pg::physical-reseed-follow-test-point) point))))))))
+            (setf (symbol-function 'pg::physical-libpq-connect-frozen) connect))))))))
 
 (deftest reseed-configured-cancellation-begin-publishes-pending-and-adopts-the-journal
     (check-configured-cancellation-publication-geometry :same-timeline))
@@ -114,8 +112,7 @@
      (lambda (owner root workspace) (declare (ignore owner root workspace)))
      (lambda (root workspace)
        (declare (ignore workspace))
-       (let ((expected nil) (escaped nil) (fired 0)
-                            (point (symbol-function 'pg::physical-reseed-follow-test-point)))
+       (let ((expected nil) (escaped nil) (fired 0))
          (ok (signals
               (pg::call-with-physical-reseed-follow-cancellation-owner
                root
@@ -123,16 +120,13 @@
                  (setf escaped owner
                        expected (pg::physical-reseed-follow-cancellation-begin-record
                                  (pg::physical-reseed-follow-read-configured-cancellation owner)))
-                 (unwind-protect
-                      (progn
-                        (setf (symbol-function 'pg::physical-reseed-follow-test-point)
-                              (lambda (event path)
-                                (funcall point event path)
-                                (when (eq event :after-follow-rename)
-                                  (incf fired)
-                                  (error "injected configured cancellation rename exit"))))
-                        (pg::physical-reseed-follow-begin-cancellation owner))
-                   (setf (symbol-function 'pg::physical-reseed-follow-test-point) point))))
+                 (let ((pg::*physical-reseed-follow-test-hook*
+                         (lambda (event path)
+                           (declare (ignore path))
+                           (when (eq event :after-follow-rename)
+                             (incf fired)
+                             (error "injected configured cancellation rename exit")))))
+                   (pg::physical-reseed-follow-begin-cancellation owner))))
               'error))
          (ok (= fired 1))
          (ok (and escaped (pg::physical-reseed-follow-owner-uncertain-p escaped)))
@@ -163,8 +157,7 @@
        (let* ((path (merge-pathnames "physical-reseed.follow" root))
               (temporary (merge-pathnames "physical-reseed.follow.tmp" root))
               (before (lineage-test-bytes path))
-              (expected nil) (escaped nil) (fired 0) (admitted nil)
-              (point (symbol-function 'pg::physical-reseed-follow-test-point)))
+              (expected nil) (escaped nil) (fired 0) (admitted nil))
          (ok (signals
               (pg::call-with-physical-reseed-follow-cancellation-owner
                root
@@ -172,16 +165,13 @@
                  (setf escaped owner
                        expected (pg::physical-reseed-follow-cancellation-begin-record
                                  (pg::physical-reseed-follow-read-configured-cancellation owner)))
-                 (unwind-protect
-                      (progn
-                        (setf (symbol-function 'pg::physical-reseed-follow-test-point)
-                              (lambda (event actual-path)
-                                (funcall point event actual-path)
-                                (when (eq event :before-follow-rename)
-                                  (incf fired)
-                                  (error "injected configured cancellation temporary exit"))))
-                        (pg::physical-reseed-follow-begin-cancellation owner))
-                   (setf (symbol-function 'pg::physical-reseed-follow-test-point) point))))
+                 (let ((pg::*physical-reseed-follow-test-hook*
+                         (lambda (event path)
+                           (declare (ignore path))
+                           (when (eq event :before-follow-rename)
+                             (incf fired)
+                             (error "injected configured cancellation temporary exit")))))
+                   (pg::physical-reseed-follow-begin-cancellation owner))))
               'error))
          (ok (= fired 1))
          (ok (pg::physical-reseed-follow-owner-uncertain-p escaped))

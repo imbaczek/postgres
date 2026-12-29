@@ -972,15 +972,17 @@
   t)
 
 (defun physical-reseed-follow-activation-move-point (context check guard event)
-  ;; Run the scope and held-file guards around each move fault point.
+  ;; Check the scope and held file at each move boundary.
+  ;; Repeat the checks if a fault hook ran.
   (funcall check)
   (funcall guard)
-  (physical-reseed-follow-test-point
-   event (physical-image-fd-path
-          (physical-reseed-follow-configuration-role-fd
-           (physical-reseed-follow-activation-context-descriptors context) :root)))
-  (funcall check)
-  (funcall guard))
+  (when *physical-reseed-follow-test-hook*
+    (physical-reseed-follow-test-point
+     event (physical-image-fd-path
+            (physical-reseed-follow-configuration-role-fd
+             (physical-reseed-follow-activation-context-descriptors context) :root)))
+    (funcall check)
+    (funcall guard)))
 
 (defun physical-reseed-follow-activation-next-move (context check)
   ;; Keep the file descriptor open through the move and sync both directories.

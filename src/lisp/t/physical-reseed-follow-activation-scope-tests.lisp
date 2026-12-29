@@ -223,17 +223,23 @@
        (declare (ignore workspace settled))
        (let* ((path (merge-pathnames "physical-reseed.follow" root))
               (before (lineage-test-bytes path))
-              (hit nil)
+              (replaced nil)
               (pg::*physical-reseed-follow-test-hook*
                 (lambda (event where)
                   (declare (ignore where))
                   (when (eq event :before-follow-temporary-create)
-                    (setf hit t)
+                    (setf pg::*physical-reseed-follow-test-hook* nil)
                     (let ((replacement (merge-pathnames "replacement-follow" root)))
                       (reseed-follow-owner-test-write replacement before)
-                      (sb-posix:rename replacement path))))))
-         (ok (intake-fails-p (lambda () (activation-test-call 'pg::physical-reseed-follow-begin-activation owner))))
-         (ok hit)
+                      (sb-posix:rename replacement path)
+                      (setf replaced t))))))
+         (let ((rejection (handler-case
+                              (progn
+                                (activation-test-call 'pg::physical-reseed-follow-begin-activation owner)
+                                nil)
+                            (error (condition) (princ-to-string condition)))))
+           (ok (equal "target follow final generation changed" rejection)))
+         (ok replaced)
          (ok (not (probe-file (merge-pathnames "physical-reseed.follow.tmp" root))))
          (ok (equalp before (lineage-test-bytes path)))))))
 

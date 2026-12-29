@@ -49,13 +49,17 @@ CommitLedger = load_driver("manual_failover_ledger", "failover-ledger.py").Commi
 
 class Acceptance(cancellation.Acceptance):
     label = "patroni-reseed"
+    shared_cache = False
 
     def native_arguments(self):
         registry = "(asdf:initialize-source-registry '(:source-registry (:tree " + cancellation.lisp_string(str(cancellation.LISP) + "/") + ") :inherit-configuration))"
-        cache = "(asdf:initialize-output-translations '(:output-translations (t " + cancellation.lisp_string(str(self.output / "cache") + "/") + ") :ignore-inherited-configuration))"
-        return [self.sbcl, "--noinform", "--no-sysinit", "--no-userinit", "--non-interactive",
-                "--eval", "(require :asdf)", "--eval", registry, "--eval", cache,
-                "--eval", '(asdf:load-system "pg")', "--load", str(HERE / "patroni-reseed-native.lisp")]
+        arguments = [self.sbcl, "--noinform", "--no-sysinit", "--no-userinit", "--non-interactive",
+                     "--eval", "(require :asdf)", "--eval", registry]
+        if not self.shared_cache:
+            cache = "(asdf:initialize-output-translations '(:output-translations (t " + cancellation.lisp_string(str(self.output / "cache") + "/") + ") :ignore-inherited-configuration))"
+            arguments += ["--eval", cache]
+        return arguments + ["--eval", '(asdf:load-system "pg")',
+                            "--load", str(HERE / "patroni-reseed-native.lisp")]
 
     def prepare_active(self, target, workspace, port):
         arguments = self.native_arguments()
@@ -804,6 +808,79 @@ class RewindCliAcceptance(RewindInstallAcceptance):
         self.check_rejoined(target, port)
 
 
+class RewindMultiSegmentAcceptance(RewindCliAcceptance):
+    label = "rewind-cli-multi-segment"
+
+    def __init__(self, output):
+        super().__init__(output)
+        self.padding_rows = 0
+        cache = os.environ.get("PG_LISP_HA_CACHE_HOME")
+        self.shared_cache = bool(cache)
+        if cache:
+            os.environ.pop("ASDF_OUTPUT_TRANSLATIONS", None)
+            os.environ["XDG_CACHE_HOME"] = cache
+
+    def create_rewind_target(self):
+        follow.query(self.server.port,
+                     "CREATE TABLE rewind_shared_padding(id integer,payload text)")
+        return super().create_rewind_target()
+
+    def fence_original(self, node, port):
+        payload = "".join(hashlib.sha512(str(i).encode()).hexdigest()
+                          for i in range(32))
+        origins = list((self.server.data / "pg_physical_origins").glob("*.origin"))
+        assert len(origins) == 1, origins
+        base = int(origins[0].stem.split("-")[2], 16)
+        boundary = (base // (16 * 1024 * 1024) + 1) * 16 * 1024 * 1024
+        while lsn_number(identity(self.server.port)["position"]) <= boundary + 1024 * 1024:
+            assert self.padding_rows < 20000, "WAL did not cross the next segment"
+            first = self.padding_rows + 1
+            self.padding_rows += 500
+            follow.query(self.server.port, "INSERT INTO rewind_shared_padding "
+                         f"SELECT i,'{payload}' FROM generate_series({first},{self.padding_rows}) s(i)")
+        follow.wait_for(lambda: follow.query(
+            port, "SELECT count(*) FROM rewind_shared_padding") == [(self.padding_rows,)])
+        super().fence_original(node, port)
+
+    def execute_rewind(self, target, conninfo):
+        output = super().execute_rewind(target, conninfo)
+        workspace = Path(re.search(rb"^pg_rewind workspace: (.+)$", output, re.M)[1].decode())
+        stage_wal = workspace / "stage/pg_wal"
+        assert list(stage_wal.glob("*.wal"))
+        origins = list((workspace / "quarantine/pg_physical_origins").glob("*.origin"))
+        assert len(origins) == 1, origins
+        base = int(origins[0].stem.split("-")[2], 16)
+        fork = self.result["former_primary"]["fork_lsn"]
+        segment_bytes = 16 * 1024 * 1024
+        first_segment = base // segment_bytes
+        fork_segment = fork // segment_bytes
+        assert fork_segment > first_segment, (base, fork)
+        receipt = origins[0].read_text().split()
+        assert len(receipt) == 8 and receipt[0] == "PGPHYSORIGIN1", receipt
+        assert int(receipt[3]) == base and int(receipt[2]) == 1, receipt
+        proven = int(receipt[5])
+        assert (first_segment + 1) * segment_bytes <= proven <= fork, (base, proven, fork)
+        missing_target_segments = []
+        for segment in range(first_segment, fork_segment):
+            name = f"00000001{segment // 256:08X}{segment % 256:08X}.wal"
+            assert not (stage_wal / name).exists(), name
+            if segment < proven // segment_bytes:
+                assert not (workspace / "quarantine/pg_wal" / name).exists(), name
+                missing_target_segments.append(segment)
+        assert missing_target_segments
+        self.result["multi_segment_proof"] = {
+            "base_lsn": base, "proven_lsn": proven, "fork_lsn": fork,
+            "padding_rows": self.padding_rows,
+            "omitted_old_segments": list(range(first_segment, fork_segment)),
+            "missing_target_segments": missing_target_segments,
+        }
+        return output
+
+    def check_standby(self, port, expected):
+        super().check_standby(port, expected)
+        assert follow.query(port, "SELECT count(*) FROM rewind_shared_padding") == [(self.padding_rows,)]
+
+
 class RewindArchiveCliAcceptance(RewindCliAcceptance):
     label = "rewind-cli-target-archive"
 
@@ -1430,6 +1507,7 @@ def main():
                "rewind-page-reuse": RewindPageReuseAcceptance,
              "rewind-install": RewindInstallAcceptance,
              "rewind-cli": RewindCliAcceptance,
+               "rewind-cli-multi-segment": RewindMultiSegmentAcceptance,
                "rewind-cli-target-archive": RewindArchiveCliAcceptance,
                 "rewind-worker-target-archive": RewindWorkerArchiveAcceptance,
              "rewind-cli-capture-resume": RewindCaptureResumeCliAcceptance,

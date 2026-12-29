@@ -37,6 +37,7 @@ Zero is valid when every registered snapshot is covered."
       ((= type +wal-record-commit+)
        (and (typep xid '(integer 3 18446744073709551615))
             (>= (xid32-of xid) 3) (>= xid horizon)))
+      ((= type +wal-record-checkpoint+) (eql xid 0))
       (t (member type (list +wal-record-batch-start+ +wal-record-pages+
                             +wal-record-logical-changes+ +wal-record-xid-reservation+
                             +wal-record-running-xacts+ +wal-record-parameter-change+
@@ -190,6 +191,8 @@ A violation is an error; the outer replay path fences recovery."
                      (physical-recovery-replay-timeline)
                      (physical-replay-resolve-boundary-history
                       history record resource-fact fpw-fact logical-fact t))
+                  (when (= (wal-record-type record) +wal-record-checkpoint+)
+                    (wal-next-outcome-time (getf *physical-recovery-state* :outcome-max-time) record))
                   (wal-replay-record record)
                   (setf resource-fact candidate fpw-fact fpw-candidate logical-fact logical-candidate))
                 (apply #'physical-row-replay-publish-terminal record next-xid reservation source-xids
@@ -199,8 +202,8 @@ A violation is an error; the outer replay path fences recovery."
   (if *physical-resource-pause* :resource-paused *last-replay-lsn*))
 
 (defun physical-replay-with-readers ()
-  ;; Run between statements under closed admission, retaining idle snapshots and
-  ;; their storage state. Active SQL has already drained from the gate.
+  ;; Run under closed admission, retaining idle and parked SELECT snapshots
+  ;; and their storage state. Active SQL has already drained from the gate.
   (unless (and (zerop *live-operation-depth*)
                (eq *live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
                (not *live-operation-drain-open*) (not *swank-listener-enabled-p*)

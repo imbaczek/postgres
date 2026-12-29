@@ -359,8 +359,10 @@ durability nor authority of ORIGIN. The caller must verify both independently."
 (defun physical-prove-clean-primary-origin (state identity check-owner &key allow-controller-signal)
   "Read the source's durable origin and hash its WAL suffix to clean endpoint E.
 Reinspect the primary, require the same system and original timeline, and recheck
-control and origin after hashing. This evidence grants no installation or writer
-authority; mutable facts need revalidation before a future installation."
+control and origin after hashing. Return the proof plist, verified origin
+receipt, and its pathname so callers can reread it under the same owner. This
+evidence grants no installation or writer authority; mutable facts need
+revalidation before a future installation."
   (let* ((owner (getf state :owner))
          (*pgdata* (physical-adoption-owner-directory (funcall check-owner owner)))
          (fresh (physical-inspect-clean-primary owner check-owner
@@ -386,10 +388,11 @@ authority; mutable facts need revalidation before a future installation."
           (unless (and (equalp (getf fresh :capture) (native-control-capture))
                        (equalp origin (physical-export-origin-read path)))
             (error "offline adoption origin or primary control changed during proof"))
-          (list :identity (physical-export-origin-identity origin)
-                :proven-lsn (physical-export-origin-proven-lsn origin)
-                :prefix-digest (physical-export-origin-prefix-digest origin)
-                :end end :end-digest digest))))))
+          (values (list :identity (physical-export-origin-identity origin)
+                        :proven-lsn (physical-export-origin-proven-lsn origin)
+                        :prefix-digest (physical-export-origin-prefix-digest origin)
+                        :end end :end-digest digest)
+                  origin path))))))
 
 (defun physical-adoption-prove-primary-origin (state identity)
   (physical-prove-clean-primary-origin state identity #'physical-adoption-check-owner))

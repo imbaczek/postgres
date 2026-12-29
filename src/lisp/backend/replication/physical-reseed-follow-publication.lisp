@@ -26,8 +26,9 @@
                (physical-reseed-follow-store-fd-check root-fd fd name fixed))
              (point (event)
                (guard)
-               (physical-reseed-follow-test-point event path)
-               (guard)))
+               (when *physical-reseed-follow-test-hook*
+                 (physical-reseed-follow-test-point event path)
+                 (guard))))
       (point :before-follow-temporary-fsync)
       (sb-posix:fsync fd)
       (point :after-follow-temporary-fsync)
@@ -81,9 +82,10 @@
          (progn
            (funcall check)
            (physical-reseed-follow-check-snapshot root-fd previous)
-           (physical-reseed-follow-test-point :before-follow-temporary-create path)
-           (funcall check)
-           (physical-reseed-follow-check-snapshot root-fd previous)
+           (when *physical-reseed-follow-test-hook*
+             (physical-reseed-follow-test-point :before-follow-temporary-create path)
+             (funcall check)
+             (physical-reseed-follow-check-snapshot root-fd previous))
            (physical-adoption-require-absent path "target follow temporary requires reconciliation")
            (setf (physical-reseed-follow-owner-uncertain-p owner) t)
            (sb-sys:without-interrupts

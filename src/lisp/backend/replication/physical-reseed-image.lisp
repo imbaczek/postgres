@@ -213,95 +213,120 @@
                     (physical-image-copy-file source target name size digest)))))
          :if-does-not-exist nil :element-type '(unsigned-byte 8) :append-only append)))))
 
-(defun physical-rewind-prove-shared-history (owner source-root source-image origin-identity)
-  "Compare shared WAL from the target's export base up to the fork.
-Hold the stopped target's lock and the verified source image's descriptor scope.
-Require matching cluster identities and a source timeline descended from the
-target timeline. Return the verified interval, endpoints and source manifest
-digest. Establish the source's ancestry before the export base separately."
+(defun physical-rewind-check-target-observation (owner target)
+  "Recheck the stopped target control and history under its owner."
+  (let ((*pgdata* (physical-adoption-owner-directory owner))
+        (*physical-image-context* nil))
+    (physical-rewind-check-reader owner)
+    (unless (and (equalp (getf target :capture) (native-control-capture))
+                 (equalp (getf target :history)
+                         (timeline-read-history (getf target :timeline))))
+      (error "native rewind target changed during shared WAL inspection"))))
+
+(defun physical-rewind-check-origin-observation (owner receipt path)
+  "Recheck the stopped target's exact durable origin receipt under its owner.
+The clean-primary origin prover hashes through the target endpoint. Repeating
+that full divergent suffix scan around a remote lease proof is unnecessary;
+this narrow reread detects a changed receipt without weakening its first proof."
+  (let ((*pgdata* (physical-adoption-owner-directory owner))
+        (*physical-image-context* nil))
+    (physical-rewind-check-reader owner)
+    (unless (equalp receipt (physical-export-origin-read path))
+      (error "native rewind target origin changed during shared WAL inspection"))))
+
+(defun physical-rewind-shared-history-observation (owner source-root source-image origin-identity)
+  "Validate the stopped target, verified source image and their shared fork.
+The READY child checkpoint image can omit historical WAL before its base. The
+leased remote path proves that interval against the source's retained root."
   (unless (and source-image *physical-image-context*)
     (error "native rewind requires a previously verified source image and its descriptor scope"))
-  (let* ((target (let ((*physical-image-context* nil))
-                   (physical-rewind-inspect-primary owner)))
-         (origin (let ((*physical-image-context* nil))
-                   (physical-prove-clean-primary-origin
-                    target origin-identity #'physical-rewind-check-reader
-                    :allow-controller-signal t)))
-         (manifest (getf (physical-reseed-image-check source-root source-image) :manifest))
-         (source-timeline (getf manifest :timeline))
-         (start (third (getf origin :identity)))
-         (source-history (timeline-read-history source-timeline source-root))
-         (source-namespace
-           (let ((*pgdata* source-root))
-             (nth-value 5 (wal-read-control-fields)))))
-    (unless (and (= (getf target :system-id) (getf manifest :system-id))
-                 (equalp (getf target :cluster-identity) (getf manifest :cluster-identity))
-                 (/= (getf target :timeline) source-timeline))
-      (error "native rewind requires matching cluster identities on different timelines"))
-    (multiple-value-bind (common-timeline fork)
-        (timeline-common-ancestor (getf target :history) source-history)
-      (unless (and (= common-timeline (getf target :timeline))
-                   fork (< start fork (getf target :end)) (< fork (getf manifest :end)))
-        (error "native rewind requires retained shared WAL and complete divergent endpoints"))
+  (let ((target (let ((*physical-image-context* nil))
+                  (physical-rewind-inspect-primary owner))))
+    (multiple-value-bind (origin receipt path)
+        (let ((*physical-image-context* nil))
+          (physical-prove-clean-primary-origin
+           target origin-identity #'physical-rewind-check-reader
+           :allow-controller-signal t))
+      (let* ((manifest (getf (physical-reseed-image-check source-root source-image) :manifest))
+             (source-timeline (getf manifest :timeline))
+             (start (third (getf origin :identity)))
+             (source-history (timeline-read-history source-timeline source-root)))
+        (unless (and (= (getf target :system-id) (getf manifest :system-id))
+                     (equalp (getf target :cluster-identity) (getf manifest :cluster-identity))
+                     (/= (getf target :timeline) source-timeline))
+          (error "native rewind requires matching cluster identities on different timelines"))
+        (multiple-value-bind (common-timeline fork)
+            (timeline-common-ancestor (getf target :history) source-history)
+          (unless (and (= common-timeline (getf target :timeline))
+                       fork (< start fork (getf target :end)) (< fork (getf manifest :end)))
+            (error "native rewind requires retained shared WAL and complete divergent endpoints"))
+          (physical-rewind-check-target-observation owner target)
+          (values (list :system-id (getf target :system-id)
+                        :cluster-identity (getf target :cluster-identity)
+                        :common-timeline common-timeline :start start :fork fork
+                        :target-end (getf target :end) :source-end (getf manifest :end)
+                        :source-manifest-digest (getf source-image :manifest-digest))
+                  target source-history receipt path))))))
+
+(defun physical-rewind-prove-shared-history (owner source-root source-image origin-identity)
+  "Compare the locked target and a supplied offline image byte for byte.
+Unlike a remote READY checkpoint image, this offline comparator requires that
+SOURCE-ROOT contain the complete historical interval through the fork."
+  (multiple-value-bind (proof target source-history)
+      (physical-rewind-shared-history-observation
+       owner source-root source-image origin-identity)
+    (let ((source-namespace (let ((*pgdata* source-root))
+                              (nth-value 5 (wal-read-control-fields)))))
       (let ((*pgdata* (physical-adoption-owner-directory owner))
             (*physical-image-context* nil))
         (wal-check-shared-lineage-prefix
-         (getf target :history) source-root source-history start fork
-         :left-namespace (getf target :namespace) :right-namespace source-namespace)
-        (physical-rewind-check-reader owner)
-        (unless (and (equalp (getf target :capture) (native-control-capture))
-                     (equalp (getf target :history) (timeline-read-history (getf target :timeline))))
-          (error "native rewind target changed during shared WAL inspection")))
-      (physical-reseed-image-check source-root source-image)
-      (list :system-id (getf target :system-id)
-            :cluster-identity (getf target :cluster-identity)
-            :common-timeline common-timeline :start start :fork fork
-            :target-end (getf target :end) :source-end (getf manifest :end)
-            :source-manifest-digest (getf source-image :manifest-digest)))))
+         (getf target :history) source-root source-history
+         (getf proof :start) (getf proof :fork)
+         :left-namespace (getf target :namespace)
+         :right-namespace source-namespace)))
+    (physical-rewind-check-target-observation owner target)
+    (physical-reseed-image-check source-root source-image)
+    proof))
 
 (defun physical-rewind-prove-leased-origin
     (owner source-root source-image origin-identity client request)
-  "Prove shared WAL for the locked target and a verified source image.
-Hold the image's descriptor scope and use the admitted source connection.
-Bind the image to the source's READY lease and match the shared interval and
-digest against the retained root. Recheck the target owner and source image.
-Return the interval proof with the retained root ID and fork digest.
-Installation requires separate checks."
-  (let* ((proof (physical-rewind-prove-shared-history owner source-root source-image origin-identity))
-         (manifest (getf source-image :manifest))
-         (fork (getf proof :fork))
-         (history-text (bytes->string (timeline-history-bytes (getf manifest :timeline) source-root)))
-         (digest #xCBF29CE484222325))
-    (let* ((*pgdata* (physical-adoption-owner-directory owner))
-           (*physical-image-context* nil)
-           (target (physical-rewind-inspect-primary owner))
-           (capture (getf target :capture)))
-      (unless (= (getf target :end) (getf proof :target-end))
-        (error "rewind target changed before hashing shared WAL"))
-      (multiple-value-bind (cursor files complete)
-          (wal-scan-lineage
-           (lambda (record timeline carrier bytes)
-             (declare (ignore record timeline carrier))
-             (setf digest (physical-store-update-digest digest bytes))
-             nil)
-           (getf target :history) (getf proof :start) fork
-           :namespace (getf target :namespace) :include-raw t)
-        (declare (ignore files))
-        (unless (and complete (= cursor fork))
-          (error "rewind target did not reach the shared fork")))
-      (physical-rewind-check-reader owner)
-      (unless (equalp capture (native-control-capture))
-        (error "rewind target changed while hashing shared WAL")))
-    (let ((root
-            (pg-client-native-backup-lease-rewind-proof
-             client request manifest (getf source-image :manifest-digest)
-             (list :system-id (getf proof :system-id)
-                   :base-timeline (getf proof :common-timeline) :base (getf proof :start)
-                   :manifest-digest (fourth origin-identity) :end fork)
-             history-text digest)))
-      (physical-rewind-check-reader owner)
-      (physical-reseed-image-check source-root source-image)
-      (append proof (list :root-id root :fork-digest digest)))))
+  "Prove the stopped target's shared WAL against the READY retained root.
+The target's durable export-origin receipt covers its pruned prefix. Local WAL
+from that receipt through the fork is hashed under the stopped target owner;
+the exact source lease independently proves the resulting base-to-fork digest.
+This cooperative integrity proof does not claim literal remote byte equality."
+  (multiple-value-bind (proof target source-history receipt path)
+      (physical-rewind-shared-history-observation
+       owner source-root source-image origin-identity)
+    (declare (ignore source-history))
+    (let* ((manifest (getf source-image :manifest))
+           (fork (getf proof :fork))
+           (proven (physical-export-origin-proven-lsn receipt))
+           (history-text (bytes->string
+                          (timeline-history-bytes (getf manifest :timeline) source-root))))
+      (unless (<= (getf proof :start) proven fork)
+        (error "rewind target origin proof extends beyond the shared fork"))
+      (physical-rewind-check-target-observation owner target)
+      (physical-rewind-check-origin-observation owner receipt path)
+      (let ((digest (let ((*pgdata* (physical-adoption-owner-directory owner))
+                          (*physical-image-context* nil))
+                      (physical-adoption-hash-origin-suffix
+                       receipt fork (getf target :history)
+                       :namespace (getf target :namespace)))))
+        (physical-rewind-check-target-observation owner target)
+        (physical-rewind-check-origin-observation owner receipt path)
+        (let ((root
+                (pg-client-native-backup-lease-rewind-proof
+                 client request manifest (getf source-image :manifest-digest)
+                 (list :system-id (getf proof :system-id)
+                       :base-timeline (getf proof :common-timeline)
+                       :base (getf proof :start)
+                       :manifest-digest (fourth origin-identity) :end fork)
+                 history-text digest)))
+          (physical-rewind-check-target-observation owner target)
+          (physical-rewind-check-origin-observation owner receipt path)
+          (physical-reseed-image-check source-root source-image)
+          (append proof (list :root-id root :fork-digest digest)))))))
 
 (defun physical-rewind-relation-offer (directory name)
   (let ((path (pgdata-resolve-path name directory)))

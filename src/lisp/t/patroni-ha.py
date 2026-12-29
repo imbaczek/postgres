@@ -18,9 +18,11 @@ import sys
 import threading
 import time
 from urllib.parse import quote
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from pitr import wait_for
+import pitr
+from pitr import Connection, wait_for
 
 
 SQL_PROBE = """
@@ -86,8 +88,8 @@ def sql_query(port, sql, timeout=5):
     return json.loads(result.stdout)
 
 
-def require_query(port, sql):
-    result = sql_query(port, sql)
+def require_query(port, sql, timeout=5):
+    result = sql_query(port, sql, timeout)
     if "error" in result:
         raise RuntimeError(f"SQL on {port} failed: {result}")
     return result["rows"]
@@ -95,12 +97,17 @@ def require_query(port, sql):
 
 def wait_for_sql(label, predicate, timeout):
     deadline = time.monotonic() + timeout
+    last_error = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0.2:
-            raise TimeoutError(label)
-        if predicate(min(5, remaining)):
-            return
+            raise TimeoutError(label) from last_error
+        try:
+            if predicate(min(5, remaining)):
+                return
+            last_error = None
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            last_error = error
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 
@@ -119,6 +126,109 @@ def reload_counts(root):
 def start(command, log, *, env=None):
     with log.open("wb") as stream:
         return subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, env=env)
+
+
+class LinkProxy:
+    """Owned TCP forwarder for the advertised database address in soak runs."""
+
+    def __init__(self, advertised_port, database_port):
+        self.database_port = database_port
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", advertised_port))
+        self.listener.listen(32)
+        self.listener.settimeout(0.2)
+        self.lock = threading.Lock()
+        self.sessions = set()
+        self.workers = []
+        self.running = True
+        self.enabled = True
+        self.accepted = 0
+        self.forwarded = 0
+        self.thread = threading.Thread(target=self.accept_loop, name=f"link-{advertised_port}")
+        self.thread.start()
+
+    @staticmethod
+    def close_pair(pair):
+        for connection in pair:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
+
+    def accept_loop(self):
+        while self.running:
+            try:
+                downstream, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self.lock:
+                enabled = self.enabled
+            if not enabled:
+                downstream.close()
+                continue
+            try:
+                upstream = socket.create_connection(("127.0.0.1", self.database_port),
+                                                    timeout=2)
+            except OSError:
+                downstream.close()
+                continue
+            downstream.settimeout(2)
+            pair = downstream, upstream
+            with self.lock:
+                if not self.enabled:
+                    self.close_pair(pair)
+                    continue
+                self.sessions.add(pair)
+                self.accepted += 1
+                worker = threading.Thread(target=self.forward, args=(pair,),
+                                          name=f"link-session-{self.database_port}")
+                self.workers.append(worker)
+                worker.start()
+
+    def forward(self, pair):
+        try:
+            while self.running:
+                readable, _, _ = select.select(pair, [], [], 0.2)
+                for source in readable:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    target = pair[1] if source is pair[0] else pair[0]
+                    target.sendall(data)
+                    with self.lock:
+                        self.forwarded += len(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                self.sessions.discard(pair)
+            self.close_pair(pair)
+
+    def cut(self):
+        with self.lock:
+            self.enabled = False
+            pairs = list(self.sessions)
+        for pair in pairs:
+            self.close_pair(pair)
+        return len(pairs)
+
+    def heal(self):
+        with self.lock:
+            self.enabled = True
+
+    def stop(self):
+        self.running = False
+        self.cut()
+        self.listener.close()
+        self.thread.join(timeout=5)
+        for worker in self.workers:
+            worker.join(timeout=5)
+        assert not self.thread.is_alive() and not any(
+            worker.is_alive() for worker in self.workers), "link proxy thread survived"
 
 
 def alive(process):
@@ -271,7 +381,7 @@ def warm_native_cache(root, source, sbcl, cache):
 
 
 def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base,
-                sync_mode=None, logical_mode=False):
+                sync_mode=None, logical_mode=False, proxy_port=None):
     name = f"n{index}"
     port, api = db_base + index, api_base + index
     config = {
@@ -288,7 +398,8 @@ def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base,
         "postgresql": {
             "bin_dir": str(bin_dir), "data_dir": str(root / f"data-{index}"),
             "pgpass": str(root / f"pgpass-{index}"),
-            "listen": f"127.0.0.1:{port}", "connect_address": f"127.0.0.1:{port}",
+            "listen": f"127.0.0.1:{port}",
+            "connect_address": f"127.0.0.1:{proxy_port or port}",
             "authentication": {
                 "superuser": {"username": "postgres", "password": "test"},
                 "replication": {"username": "replicator", "password": "test"},
@@ -305,6 +416,20 @@ def node_config(root, index, consul_port, bin_dir, scope, db_base, api_base,
         dcs["postgresql"]["parameters"].update({
             "wal_level": "logical", "hot_standby_feedback": "on",
             "wal_receiver_status_interval": 1})
+    if proxy_port is not None:
+        archive = shlex.quote(str(root / "soak-archive"))
+        pending = shlex.quote(str(root / "soak-archive-temp"))
+        allowed = shlex.quote(str(root / "soak-allow"))
+        receipts = shlex.quote(str(root / f"soak-restores-{index}.log"))
+        config["bootstrap"]["dcs"]["postgresql"]["parameters"].update({
+            "archive_mode": "on",
+            "archive_command": (f'cp -- "%p" {pending}/"%f.$$" && '
+                                f'mv -- {pending}/"%f.$$" {archive}/"%f"'),
+            "autovacuum": "off"})
+        config["postgresql"]["recovery_conf"] = {
+            "restore_command": (f'test -f {allowed}/"%f" && '
+                                f'cp -- {archive}/"%f" "%p" && '
+                                f'echo "%f" >> {receipts}')}
     path = root / f"{name}.json"
     path.write_text(json.dumps(config, indent=2))
     return path, port, api
@@ -538,8 +663,17 @@ def switchover(root, apis, ports, old, database_handles, cut=None,
     if record_fault:
         record_event(root, "fault_injected", scenario="switchover" if not cut else f"cut-{cut}",
                      node=old)
-    with urlopen(request, timeout=60) as response:
-        assert response.status == 200, response.status
+    try:
+        with urlopen(request, timeout=60) as response:
+            assert response.status == 200, response.status
+    except HTTPError as error:
+        response = error.read().decode()
+        if error.code != 503 or response != "Switchover status unknown":
+            raise
+        # Patroni's REST poll ends after 20 seconds at loop_wait=1. A clean
+        # checkpoint and archiver drain may finish later; observe roles and SQL.
+        record_event(root, "switchover_rest_poll_expired", old=old,
+                     candidate=candidate, response=response)
     wait_for("candidate becomes primary", lambda: roles(apis)[candidate] in
              ("leader", "primary"), timeout=80)
     wait_for("former primary follows", lambda: roles(apis)[old] == "replica",
@@ -987,7 +1121,7 @@ def divergent_dcs_rejoin(root, apis, ports, old, nodes, consuls,
 
 
 def cold_open_leader(root, postgres, candidate, port, expected, cache=None,
-                     logical_position=None, sync_rows=False):
+                     logical_position=None, sync_rows=False, soak_rounds=0):
     """Reopen the survivor without Patroni or Consul and check exact ledger IDs."""
     environment = dict(os.environ)
     if cache is not None:
@@ -1023,6 +1157,15 @@ def cold_open_leader(root, postgres, candidate, port, expected, cache=None,
                 ["1"], ["2"]], "cold-opened logical source missed a committed row"
             assert logical_slot_position(port) == logical_position, \
                 "cold-opened logical slot changed the acknowledged position"
+        if soak_rounds:
+            assert require_query(port, "SELECT round,phase FROM ha_archive_markers "
+                                 "ORDER BY round,phase") == [
+                [str(round_number), str(phase)]
+                for round_number in range(1, soak_rounds + 1)
+                for phase in (1, 2)]
+            assert require_query(port, "SELECT id,value FROM ha_maint ORDER BY id") == [
+                [str(index), "1" if index <= soak_rounds else "0"]
+                for index in range(1, 15)]
         record_event(root, "cold_open_reconciled", node=candidate, count=len(rows),
                      process_pid=process.pid, port=port)
     finally:
@@ -1147,6 +1290,335 @@ def logical_consumer_transition(root, apis, ports, old, database_handles,
     return candidate, second
 
 
+WAL_SEGMENT_BYTES = pitr.SEGMENT
+wal_position = pitr.lsn
+
+
+def archived_segment_name(position, engine):
+    segment = (position - 1) // WAL_SEGMENT_BYTES
+    if engine == "native":
+        return pitr.segment_name(segment)
+    return f"00000001{segment // 256:08X}{segment % 256:08X}"
+
+
+def wait_for_archived_marker(root, port, engine, position):
+    """Rotate the marker segment via Patroni's SQL probe and await its archive.
+
+    pitr.close_segment owns a native Connection and its own filler table; this
+    case also drives C's pg_switch_wal and checks both engines' archive path.
+    """
+    name = archived_segment_name(position, engine)
+    if engine == "c":
+        require_query(port, "SELECT pg_switch_wal()")
+    else:
+        for _ in range(24):
+            current = wal_position(require_query(port, "SELECT pg_current_wal_flush_lsn()")[0][0])
+            if current // WAL_SEGMENT_BYTES > (position - 1) // WAL_SEGMENT_BYTES:
+                break
+            require_query(port, "INSERT INTO ha_filler SELECT i,'" + "p" * 900 +
+                          "' FROM generate_series(1,1000) s(i)")
+        else:
+            raise AssertionError("native WAL did not cross a segment boundary")
+    archive = root / "soak-archive"
+    wait_for(f"archived marker WAL {name}",
+             lambda: (archive / name).is_file() and
+                     (engine == "c" or (archive / (name + ".proof")).is_file()),
+             timeout=60)
+    return name, position
+
+
+def start_long_standby_query(port, statement=None):
+    db = Connection(port)
+    try:
+        db.socket.settimeout(30)
+        db.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        statement = statement or ("SELECT '" + "q" * 1024 +
+                                  "'::text FROM ha_query a CROSS JOIN ha_query b LIMIT 16384")
+        db.send(b"Q", statement.encode() + b"\0")
+        wait_for_sql("long standby SELECT blocked on client write",
+                     lambda limit: sql_query(
+                         port, "SELECT state,wait_event_type,wait_event FROM pg_stat_activity "
+                         f"WHERE pid={db.backend_pid}", limit).get("rows") ==
+                         [["active", "Client", "ClientWrite"]], timeout=15)
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def finish_long_standby_query(db, expected_rows=16384, expected_payload="q" * 1024):
+    rows = 0
+    completed = None
+    try:
+        while True:
+            kind, body = db.receive()
+            if kind == b"D":
+                rows += 1
+                assert db.data_row(body) == [expected_payload], (rows, len(body))
+            elif kind == b"C":
+                completed = body.rstrip(b"\0").decode()
+            elif kind == b"E":
+                raise AssertionError(f"long standby SELECT failed: {db.error_fields(body)}")
+            elif kind == b"Z":
+                break
+        assert rows == expected_rows and completed == f"SELECT {expected_rows}", (rows, completed)
+    finally:
+        db.close()
+    return rows
+
+
+def soak_marker_count(port, round_number, phase, limit):
+    result = sql_query(port, "SELECT count(*) FROM ha_archive_markers "
+                       f"WHERE round={round_number} AND phase={phase}", limit)
+    rows = result.get("rows")
+    if rows is None:
+        return None
+    assert len(rows) == 1 and len(rows[0]) == 1, result
+    return int(rows[0][0])
+
+
+def soak_round(root, ports, apis, leader, replicas, forwarders, database_handles,
+               current_pids, writers, engine, consul_port, number):
+    standby = replicas[number - 1]
+    scope = f"p21-{root.name}"
+    sender = "pg_stat_replication" if engine == "c" else "pg_stat_get_wal_senders()"
+    wait_for_sql("both replication links established before the cut",
+                 lambda limit: sql_query(ports[leader],
+                                         f"SELECT count(*) FROM {sender}", limit
+                                         ).get("rows") == [["2"]], timeout=30)
+    query = start_long_standby_query(ports[standby])
+    try:
+        require_query(ports[leader], "CHECKPOINT", timeout=60)
+        record_event(root, "soak_checkpoint", round=number, leader=leader)
+        def still_waiting(limit):
+            try:
+                result = sql_query(ports[standby],
+                                   "SELECT wait_event FROM pg_stat_activity "
+                                   f"WHERE pid={query.backend_pid}", limit)
+            except subprocess.TimeoutExpired:
+                return False
+            return result.get("rows") == [["ClientWrite"]]
+        wait_for_sql("long standby SELECT survives checkpoint", still_waiting,
+                     timeout=30)
+        checkpoint_lsn = wal_position(require_query(
+            ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+        wait_for_sql("checkpoint replays while standby SELECT is blocked",
+                     lambda limit: wal_position(sql_query(
+                         ports[standby], "SELECT pg_last_wal_replay_lsn()", limit
+                     )["rows"][0][0]) >= checkpoint_lsn and still_waiting(limit),
+                     timeout=30)
+        record_event(root, "soak_checkpoint_replayed", round=number,
+                     node=standby, checkpoint_lsn=checkpoint_lsn)
+        closed = forwarders[leader].cut()
+        record_event(root, "soak_link_cut", round=number, leader=leader,
+                     sessions_closed=closed, forwarded_bytes=forwarders[leader].forwarded)
+        wait_for_sql("cut replication sender connections",
+                     lambda limit: sql_query(ports[leader],
+                                             f"SELECT count(*) FROM {sender}", limit
+                                             ).get("rows") == [["0"]], timeout=15)
+        before_marker = wal_position(require_query(
+            ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+        require_query(ports[leader],
+                      f"INSERT INTO ha_archive_markers VALUES ({number},1)")
+        marker_lsn = wal_position(require_query(
+            ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+        assert before_marker // WAL_SEGMENT_BYTES == (marker_lsn - 1) // WAL_SEGMENT_BYTES, (
+            before_marker, marker_lsn)
+        for index in replicas:
+            assert soak_marker_count(ports[index], number, 1, 5) == 0
+        archived, marker_lsn = wait_for_archived_marker(root, ports[leader], engine,
+                                                         marker_lsn)
+        assert not forwarders[leader].enabled
+        for index in replicas:
+            assert soak_marker_count(ports[index], number, 1, 5) == 0
+        archive = root / "soak-archive"
+        backlog = [(path.name, path.stat().st_size) for path in archive.iterdir()
+                   if path.is_file()]
+        assert any(name == archived for name, _ in backlog), backlog
+        record_event(root, "soak_archive_blocked", round=number, segment=archived,
+                     marker_lsn=marker_lsn, backlog=backlog)
+        for path in archive.iterdir():
+            if path.is_file():
+                (root / "soak-allow" / path.name).touch()
+        for index in replicas:
+            wait_for_sql(f"round {number} archive marker on standby {index}",
+                         lambda limit, i=index: soak_marker_count(
+                             ports[i], number, 1, limit) == 1, timeout=80)
+            receipt = root / f"soak-restores-{index}.log"
+            wait_for(f"standby {index} restored archived segment {archived}",
+                     lambda p=receipt: p.is_file() and archived in p.read_text().splitlines(),
+                     timeout=10)
+        record_event(root, "soak_archive_replayed", round=number, segment=archived,
+                     receivers=replicas)
+        require_query(ports[leader],
+                      f"INSERT INTO ha_archive_markers VALUES ({number},2)")
+        live_position = wal_position(require_query(
+            ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+        live_segment = archived_segment_name(live_position, engine)
+        assert live_segment != archived and not (archive / live_segment).exists()
+        for index in replicas:
+            assert soak_marker_count(ports[index], number, 2, 5) == 0
+        forwarders[leader].heal()
+        receiver = ("pg_stat_wal_receiver" if engine == "c" else
+                    "pg_stat_get_wal_receiver()")
+        for index in replicas:
+            wait_for_sql(f"round {number} live stream on standby {index}",
+                         lambda limit, i=index: sql_query(
+                             ports[i], f"SELECT status,slot_name FROM {receiver}", limit
+                         ).get("rows") == [["streaming", f"n{i}"]], timeout=60)
+            wait_for_sql(f"round {number} live marker on standby {index}",
+                         lambda limit, i=index: soak_marker_count(
+                             ports[i], number, 2, limit) == 1, timeout=60)
+        record_event(root, "soak_link_healed", round=number, segment=live_segment,
+                     forwarded_bytes=forwarders[leader].forwarded)
+    except BaseException:
+        query.socket.close()
+        raise
+    finally:
+        forwarders[leader].heal()
+    rows = finish_long_standby_query(query)
+    record_event(root, "soak_long_query", round=number, node=standby, rows=rows)
+    require_query(ports[leader], f"UPDATE ha_maint SET value=value+1 WHERE id={number}")
+    require_query(ports[leader], f"DELETE FROM ha_maint WHERE id={17-number}")
+    require_query(ports[leader], "VACUUM (ANALYZE) ha_maint", timeout=60)
+    maintenance_lsn = wal_position(require_query(
+        ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+    for index in replicas:
+        wait_for_sql(f"round {number} maintenance replay on standby {index}",
+                     lambda limit, i=index: wal_position(sql_query(
+                         ports[i], "SELECT pg_last_wal_replay_lsn()", limit
+                     )["rows"][0][0]) >= maintenance_lsn, timeout=60)
+    old_pid = current_pids[standby]
+    old_handle = database_handles[standby]
+    assert int((root / f"data-{standby}" / "postmaster.pid").read_text().splitlines()[0]) == old_pid
+    started = time.monotonic()
+    signal.pidfd_send_signal(old_handle, signal.SIGKILL)
+    wait_for(f"round {number} killed standby exited", lambda: pidfd_exited(old_handle),
+             timeout=20)
+    replacement = capture_restarted_database(root / f"data-{standby}", old_pid,
+                                             database_handles,
+                                             f"round {number} standby restarted", 90)
+    current_pids[standby] = replacement
+    wait_for_sql(f"round {number} restarted standby reads live marker",
+                 lambda limit: soak_marker_count(ports[standby], number, 2, limit) == 1,
+                 timeout=60)
+    receiver = ("pg_stat_wal_receiver" if engine == "c" else
+                "pg_stat_get_wal_receiver()")
+    for index in replicas:
+        wait_for_sql(f"round {number} restored live receiver on standby {index}",
+                     lambda limit, i=index: sql_query(
+                         ports[i], f"SELECT status,slot_name FROM {receiver}", limit
+                     ).get("rows") == [["streaming", f"n{i}"]], timeout=60)
+    wait_for_sql("both replication links restored after standby restart",
+                 lambda limit: sql_query(ports[leader],
+                                         f"SELECT count(*) FROM {sender}", limit
+                                         ).get("rows") == [["2"]], timeout=30)
+    require_query(ports[leader], "CHECKPOINT", timeout=60)
+    rejoin_lsn = wal_position(require_query(
+        ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+    for index in replicas:
+        wait_for_sql(f"round {number} fresh replay on standby {index}",
+                     lambda limit, i=index: wal_position(sql_query(
+                         ports[i], "SELECT pg_last_wal_replay_lsn()", limit
+                     )["rows"][0][0]) >= rejoin_lsn, timeout=60)
+        expected_maintenance = [[str(i), "1" if i <= number else "0"]
+                                for i in range(1, 17) if i not in (16, 15)[:number]]
+        wait_for_sql(f"round {number} maintenance rows on standby {index}",
+                     lambda limit, i=index: sql_query(
+                         ports[i], "SELECT id,value FROM ha_maint ORDER BY id", limit
+                     ).get("rows") == expected_maintenance, timeout=60)
+    record_event(root, "soak_rejoin_replayed", round=number, lsn=rejoin_lsn,
+                 replicas=replicas)
+    wait_for("soak keeps original Patroni leader",
+             lambda: ready_roles(apis, consul_port, scope) is not None and
+                     dcs_leader(consul_port, scope) == f"n{leader}", timeout=45)
+    recovered_acks = sum(entry["status"] == "acknowledged"
+                         for entry in writers[0].attempts)
+    def new_acknowledgments():
+        writers[0].check()
+        return sum(entry["status"] == "acknowledged"
+                   for entry in writers[0].attempts) >= recovered_acks + 2
+    wait_for("new acknowledged writes after soak recovery", new_acknowledgments, timeout=15)
+    record_event(root, "soak_round_complete", round=number, restarted_node=standby,
+                 old_pid=old_pid, new_pid=replacement,
+                 rejoin_seconds=time.monotonic() - started)
+
+
+def soak_wide_query(root, ports, leader):
+    candidate = (leader + 1) % 3
+    query = start_long_standby_query(
+        ports[candidate], "SELECT '" + "w" * 70000 + "'::text FROM ha_query LIMIT 64")
+    try:
+        require_query(ports[leader], "CHECKPOINT", timeout=60)
+        checkpoint_lsn = wal_position(require_query(
+            ports[leader], "SELECT pg_current_wal_flush_lsn()")[0][0])
+        wait_for_sql("wide standby SELECT stays blocked through checkpoint",
+                     lambda limit: sql_query(
+                         ports[candidate], "SELECT wait_event FROM pg_stat_activity "
+                         f"WHERE pid={query.backend_pid}", limit
+                     ).get("rows") == [["ClientWrite"]], timeout=30)
+        wait_for_sql("wide standby SELECT permits checkpoint replay",
+                     lambda limit: wal_position(sql_query(
+                         ports[candidate], "SELECT pg_last_wal_replay_lsn()", limit
+                     )["rows"][0][0]) >= checkpoint_lsn and sql_query(
+                         ports[candidate], "SELECT wait_event FROM pg_stat_activity "
+                         f"WHERE pid={query.backend_pid}", limit
+                     ).get("rows") == [["ClientWrite"]], timeout=30)
+    except BaseException:
+        query.socket.close()
+        raise
+    rows = finish_long_standby_query(query, 64, "w" * 70000)
+    record_event(root, "soak_wide_query", node=candidate, rows=rows,
+                 minimum_frame_bytes=70000)
+
+
+def soak_transition(root, ports, apis, leader, forwarders, database_handles,
+                    initial_pids, writers, engine, consul_port):
+    replicas = [index for index in range(3) if index != leader]
+    require_query(ports[leader],
+                  "CREATE TABLE ha_archive_markers (round integer, phase integer, "
+                  "PRIMARY KEY (round,phase))")
+    require_query(ports[leader], "CREATE TABLE ha_filler (id integer,payload text)")
+    require_query(ports[leader], "CREATE TABLE ha_maint (id integer PRIMARY KEY,value integer)")
+    require_query(ports[leader],
+                  "INSERT INTO ha_maint SELECT i,0 FROM generate_series(1,16) s(i)")
+    require_query(ports[leader], "CREATE TABLE ha_query (id integer)")
+    require_query(ports[leader], "INSERT INTO ha_query SELECT i "
+                  "FROM generate_series(1,128) s(i)")
+    assert require_query(ports[leader],
+                         "SELECT reltoastrelid FROM pg_class WHERE relname='ha_query'") == [["0"]]
+    assert require_query(ports[leader], "SELECT count(*) FROM ha_query") == [["128"]]
+    require_query(ports[leader], "CREATE TABLE ha_query_indexed "
+                  "(id integer PRIMARY KEY,payload text)")
+    require_query(ports[leader], "INSERT INTO ha_query_indexed SELECT i,'" + "q" * 1024 +
+                  "' FROM generate_series(1,128) s(i)")
+    for index in replicas:
+        wait_for_sql(f"soak standby {index} received indexed query rows",
+                     lambda limit, i=index: sql_query(
+                         ports[i], "SELECT count(*) FROM ha_query_indexed", limit
+                     ).get("rows") == [["128"]], timeout=45)
+        db = Connection(ports[index])
+        try:
+            db.query("SET temp_file_limit=0")
+            statement = "SELECT payload FROM ha_query_indexed WHERE id>=1 ORDER BY id LIMIT 1"
+            plan = db.query("EXPLAIN " + statement)
+            assert any("Index" in row[0] for row in plan), plan
+            assert db.query(statement) == [["q" * 1024]]
+        finally:
+            db.close()
+        record_event(root, "soak_indexed_no_spill", node=index)
+    current_pids = list(initial_pids)
+    for number in (1, 2):
+        soak_round(root, ports, apis, leader, replicas, forwarders, database_handles,
+                   current_pids, writers, engine, consul_port, number)
+    soak_wide_query(root, ports, leader)
+    assert require_query(ports[leader],
+                         "SELECT id,value FROM ha_maint ORDER BY id") == [
+        [str(i), "1" if i in (1, 2) else "0"] for i in range(1, 15)]
+    switchover(root, apis, ports, leader, database_handles)
+    return (leader + 1) % 3
+
+
 def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_seconds):
     cut = scenario.removeprefix("cut-") if scenario.startswith("cut-") else None
     if cut and engine != "native":
@@ -1156,9 +1628,14 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
     sync_mode = ("priority" if scenario == "sync-priority" else
                  "quorum" if scenario == "sync-quorum" else None)
     logical_mode = scenario == "logical-consumer"
+    soak_mode = scenario == "soak"
     root.mkdir(mode=0o700)
+    if soak_mode:
+        (root / "soak-archive").mkdir(mode=0o700)
+        (root / "soak-archive-temp").mkdir(mode=0o700)
+        (root / "soak-allow").mkdir(mode=0o700)
     bin_dir = native_bin(root, source, cbin, cut) if engine == "native" else cbin
-    consuls, nodes, database_handles = [], [], []
+    consuls, nodes, database_handles, forwarders = [], [], [], []
     leader = None
     cold_candidate, cold_expected, cold_logical = None, None, None
     manifest = {"engine": engine, "scenario": scenario, "root": str(root),
@@ -1246,10 +1723,13 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         print("Consul quorum 3/3 PASS", flush=True)
         ports, apis = [], []
         for index in range(3):
+            if soak_mode:
+                forwarders.append(LinkProxy(base + 120 + index, base + 100 + index))
             path, port, api = node_config(root, index, base + index, bin_dir,
                                           f"p21-{root.name}", base + 100, base + 110,
                                           "on" if sync_mode == "priority" else sync_mode,
-                                          logical_mode)
+                                          logical_mode,
+                                          base + 120 + index if soak_mode else None)
             ports.append(port)
             apis.append(api)
             environment = {key: value for key, value in os.environ.items()
@@ -1270,7 +1750,8 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             nonlocal current
             current = ready_roles(apis, base, f"p21-{root.name}")
             return current is not None
-        wait_for("Patroni leader and two replicas", ready, timeout=130)
+        wait_for("Patroni leader and two replicas", ready,
+                 timeout=240 if engine == "native" and scenario == "soak" else 130)
         manifest["database_pids"] = [int((root / f"data-{index}" / "postmaster.pid")
                                            .read_text().splitlines()[0]) for index in range(3)]
         for pid in manifest["database_pids"]:
@@ -1292,7 +1773,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             record_event(root, "read", node=index, row=1)
         print(f"Patroni 3/3 role and read after write PASS leader=n{leader}", flush=True)
         if scenario in ("switchover", "primary-crash", "dcs-loss", "dcs-divergent",
-                       "sync-priority", "sync-quorum", "logical-consumer") or cut:
+                       "sync-priority", "sync-quorum", "logical-consumer", "soak") or cut:
             writers = [LedgerWriter(root, apis, ports),
                        LedgerWriter(root, apis, ports, fixed_node=leader)]
             for writer in writers:
@@ -1363,6 +1844,12 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             cold_candidate = candidate
             cold_expected = finish_ledger(root, writers, ports, leader, candidate)
             cold_logical = confirmed
+        elif soak_mode:
+            candidate = soak_transition(root, ports, apis, leader, forwarders,
+                                        database_handles, manifest["database_pids"],
+                                        writers, engine, base + (leader + 1) % 3)
+            cold_candidate = candidate
+            cold_expected = finish_ledger(root, writers, ports, leader, candidate)
         if cold_candidate is not None:
             require_checksum_control(root, bin_dir, cold_candidate)
     finally:
@@ -1399,6 +1886,11 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
                 consul_signaled[index] = stop(process)
             except Exception as error:
                 cleanup_errors.append(f"Consul {process.pid}: {error}")
+        for forwarder in forwarders:
+            try:
+                forwarder.stop()
+            except Exception as error:
+                cleanup_errors.append(f"link proxy: {error}")
         database_exited = []
         for handle in database_handles:
             try:
@@ -1415,6 +1907,12 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
             "patroni_signaled": patroni_signaled,
             "consul_exits": [process.returncode for process in consuls],
             "consul_signaled": consul_signaled,
+            "link_proxies": [{"accepted": proxy.accepted,
+                              "forwarded_bytes": proxy.forwarded,
+                              "threads_exited": not proxy.thread.is_alive() and
+                                                not any(worker.is_alive()
+                                                        for worker in proxy.workers)}
+                             for proxy in forwarders],
             "errors": cleanup_errors}, indent=2))
         record_event(root, "cleanup", patroni_exits=[process.returncode for process in nodes],
                      database_pids=database_pids, database_exited=database_exited,
@@ -1432,7 +1930,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
     expected_database_processes = (4 if scenario in ("switchover", "dcs-loss",
                                                  "dcs-divergent", "sync-priority",
                                                  "sync-quorum") or cut else
-                                       6 if logical_mode else 3)
+                                       6 if logical_mode or soak_mode else 3)
     assert len(database_exited) == expected_database_processes and all(database_exited), \
         "a held postmaster process survived"
     assert len(consuls) == 3 and all(consul_signaled), "Consul exited before shutdown"
@@ -1448,7 +1946,7 @@ def smoke(root, consul, patroni, source, cbin, engine, base, scenario, settle_se
         cold_open_leader(root, cold_postgres, cold_candidate, unused_loopback_port(),
                          cold_expected,
                          cache if engine == "native" else None, cold_logical,
-                         bool(sync_mode))
+                         bool(sync_mode), 2 if soak_mode else 0)
 
 
 def observed(port, count=1, timeout=5):
@@ -1473,7 +1971,7 @@ def main():
     parser.add_argument("--scenario", choices=("smoke", "switchover", "primary-crash",
                                                 "dcs-loss", "dcs-divergent",
                                                 "sync-priority", "sync-quorum",
-                                                 "logical-consumer",
+                                                 "logical-consumer", "soak",
                                               "cut-after-evacuation-rename",
                                               "cut-after-installation-rename",
                                               "cut-after-follow-journal-rename"),
