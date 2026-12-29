@@ -490,20 +490,24 @@ def verify_copy_foreign_keys(server):
             [str(i), word, str(len(data) + 1)]
             for i, word in enumerate(("é猫🚲\tZ", None, "ab\\end"), 1)
         ]
-        for malformed, state in ((b"4\t\xff\n", "22021"), (b"4\t\\000\n", "22021"),
-                                 (b"\\N\tfield\n", "23502"), (b"4\n", "22P04")):
-            try:
-                copy_input(command, [b"4\tgood\n" * 75, malformed])
-            except WireError as error:
-                assert error.sqlstate == state, error
-            else:
-                raise AssertionError("COPY retained a partial batch")
-            assert connection.query("SELECT count(*) FROM copy_chunks WHERE id=4") == [["0"]]
-        # Only the published batch of 64 can leave dead rows. The last 11
-        # are still pending when each malformed row aborts the command.
         maintenance = runpy.run_path(str(Path(__file__).with_name("autovacuum-freeze.py")))
-        dead = maintenance["read_dead_counter"](server, maintenance["table_form"]("copy_chunks"))
-        assert dead == 4 * 64, dead
+        table = maintenance["table_form"]("copy_chunks")
+        # Narrow unindexed COPY publishes every 512 rows. Unpublished
+        # input must leave neither visible rows nor dead-tuple charges.
+        expected_dead = 0
+        for good_rows, published in ((511, 0), (512, 512), (523, 512)):
+            for malformed, state in ((b"4\t\xff\n", "22021"), (b"4\t\\000\n", "22021"),
+                                     (b"\\N\tfield\n", "23502"), (b"4\n", "22P04")):
+                try:
+                    copy_input(command, [b"4\tgood\n" * good_rows, malformed])
+                except WireError as error:
+                    assert error.sqlstate == state, error
+                else:
+                    raise AssertionError("COPY retained a partial batch")
+                assert connection.query("SELECT count(*) FROM copy_chunks WHERE id=4") == [["0"]]
+                expected_dead += published
+                dead = maintenance["read_dead_counter"](server, table)
+                assert dead == expected_dead, (good_rows, state, dead, expected_dead)
         for value, state in ((b"1", None), (b"999", "23503"), (b"invalid", "22P02")):
             connection.socket.sendall(
                 parse("COPY copy_child (parent_id) FROM STDIN") + bind()
