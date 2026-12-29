@@ -199,10 +199,14 @@ physical two-way nested loop can apply checked integer comparisons at the join."
            (unless physical-only-p
              (let ((seq-paths (loop repeat (length relations)
                                     collect (make-select-scan-path :kind :seq-scan))))
-               (if (some (lambda (path) (eq (select-scan-path-kind path) :index-scan)) selected)
+               (if (some (lambda (path) (member (select-scan-path-kind path) '(:index-scan :bitmap-heap-scan))) selected)
                    (list selected seq-paths)
                    (list seq-paths))))))
     (values selected alternatives)))
+
+(defun bitmap-input-plan (input)
+  (let ((index (select-scan-path-index input)))
+    (list :bitmap-index-scan (pg-index-oid index) (pg-index-name index) (pg-index-method index))))
 
 (defun select-scan-plan-form (relation-index relation path physical-p)
   (let ((table (getf relation :table)))
@@ -214,6 +218,9 @@ physical two-way nested loop can apply checked integer comparisons at the join."
              (getf relation (if physical-p :subquery-physical :subquery-logical))))
       ((not physical-p) (list :scan relation-index (pg-class-oid table)))
       ((getf relation :partition-append))
+      ((eq (select-scan-path-kind path) :bitmap-heap-scan)
+       (list :bitmap-heap-scan relation-index (pg-class-oid table)
+             (bitmap-input-plan (select-scan-path-key path))))
       ((eq (select-scan-path-kind path) :index-scan)
        (let ((range (select-scan-path-range path)))
          (list* :index-scan relation-index (pg-class-oid table)
@@ -834,7 +841,8 @@ sorting and adjacent equality. The remaining key order controls sort priority."
     (case (first node)
       ((:scan :seq-scan :index-scan :cte-scan :worktable-scan)
        (values :leaf t))
-      (:subquery-scan (values :fourth t))
+      ((:subquery-scan :bitmap-heap-scan) (values :fourth t))
+      (:bitmap-index-scan :leaf)
       (:result :leaf)
       ((:with-ctes :window-input :window :filter :project :sort :limit
          :distinct :hash-distinct :sorted-distinct :distinct-on :hash-distinct-on :project-set :set-op)

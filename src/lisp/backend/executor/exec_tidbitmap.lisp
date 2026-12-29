@@ -25,7 +25,10 @@ A new scan, including a sibling partition, always gets its own identity."
 ;; for one-based offsets. A larger line pointer makes its whole page lossy.
 (defconstant +tbm-words+ 10)
 (defconstant +tbm-stride+ (1+ +tbm-words+))
-(defconstant +tbm-offset-limit+ (* 32 +tbm-words+))
+(defconstant +tbm-offset-limit+
+  (1+ (floor (- +blcksz+ +size-of-page-header+)
+             (+ (maxalign +size-of-heap-tuple-header+) +size-of-item-id+)))
+  "One past MaxHeapTuplesPerPage. Only offsets below this bound use the packed slots.")
 
 (defstruct (tid-bitmap (:constructor %make-tid-bitmap (owner pages entries capacity bytes)))
   owner (pages nil :type (or null simple-bit-vector))
@@ -108,7 +111,13 @@ inserts cannot make a partial offset set look complete."
     (setf (aref entries index) (logior (aref entries index) (ash 1 (logand offset 31))))))
 
 (defun tbm-add-tid (map block offset &optional recheck)
-  (let ((slot (tbm-insert-page map block (< 0 offset +tbm-offset-limit+))))
+  "Reject impossible offsets. Native compaction can retain LP_DEAD
+holes pending index cleanup. Unlike C's MaxHeapTuplesPerPage cap on
+line pointers, these can leave a higher physical offset, so fall back
+to a page recheck for that case."
+  (unless (<= 1 offset (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+))
+    (ereport "XX001" "tuple offset out of range: ~d" offset))
+  (let ((slot (tbm-insert-page map block (< offset +tbm-offset-limit+))))
     (when slot
       (tbm-set-offset (tid-bitmap-entries map) slot offset)
       (when recheck (tbm-set-offset (tid-bitmap-entries map) slot 0)))))

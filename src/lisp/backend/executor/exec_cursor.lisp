@@ -206,17 +206,6 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
   (declare (dynamic-extent consume))
   (map-visible-fixed-heap-key-batches table snapshot keys consume #'map-visible-interval-page-key-batches))
 
-(defun reset-heap-page-visibility (visibility)
-  "Keep visibility scratch but discard its proofs when a scan changes heap pages."
-  (if visibility
-      (progn
-        (setf (heap-page-visibility-cached-xmin visibility) nil
-              (heap-page-visibility-cached-xmax visibility) nil
-              (heap-page-visibility-cached-reference visibility) nil
-              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
-        visibility)
-      (make-heap-page-visibility)))
-
 (declaim (inline inline-varlena-field-cursor))
 
 (defun inline-varlena-field-cursor (page start limit prefix aligned)
@@ -1589,10 +1578,44 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
      :row-destination destination :rejector rejector :project-visible project-visible
      :only-slot (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot))))
 
+(defun make-bitmap-heap-iterator (node relations relation &optional scratch)
+  "Own one finished bitmap and at most one borrowed heap page. Preserve
+the same TOAST provenance, partition slot mapping and presence as IndexScan."
+  (let* ((table (getf relation :table))
+         (path (physical-scan-path node relation))
+         (columns (pg-class-columns table))
+         (snapshot *current-snapshot*)
+         (environment (copy-query-sort-value *lateral-outer-environment*))
+         (capture-p *datum-origin-capture*)
+         (demand (unless (getf relation :partition-slots) *select-toast-demand*))
+         (presence (vector (ensure-select-source-identity relation)))
+         (placement (make-select-scan-row-placement relations relation))
+         (destination (and scratch (not placement) (not capture-p)
+                           (= (length (car scratch)) (length columns)) (car scratch)))
+         (wire (unless (getf relation :partition-slots) (wire-text-slots-for-scan node)))
+         (reader (index-scan-row-reader columns destination nil capture-p wire))
+         (scan nil))
+    (make-sql-iterator
+     (lambda ()
+       (unless scan
+         (setf scan (open-bitmap-heap table path snapshot environment (effective-query-work-memory-bytes))))
+       (multiple-value-bind (page offset length infomask) (bitmap-heap-next scan)
+         (when page
+           (let ((*datum-origin-capture* capture-p))
+             (multiple-value-bind (row origins)
+                 (decode-visible-index-row page offset (+ offset length) infomask table columns snapshot reader
+                                           :destination destination :demand demand :wire-text-slots wire)
+               (multiple-value-bind (projected placed)
+                   (if placement (funcall placement row origins) (values row origins))
+                 (values projected t placed nil presence)))))))
+     nil (lambda () (close-bitmap-heap scan)))))
+
 (defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch toast-count-p pattern-slot ephemeral-slot)
   "Initialize only the chosen scan."
   (let ((relation (physical-scan-relation node relations)))
     (ecase (first node)
+      (:bitmap-heap-scan
+       (unless accept-value (make-bitmap-heap-iterator node relations relation scratch)))
       (:index-scan
        (unless accept-value
          (make-physical-index-iterator node relations relation :scratch scratch :ephemeral-slot ephemeral-slot)))
@@ -6389,7 +6412,7 @@ to plain columns so no expression can retain the scan environment."
     (:result
      (let ((done nil))
        (make-sql-iterator (lambda () (unless done (setf done t) (values #() t nil nil #()))))))
-    ((:seq-scan :index-scan) (make-select-scan-iterator node relations))
+    ((:seq-scan :index-scan :bitmap-heap-scan) (make-select-scan-iterator node relations))
     (:cte-scan (make-cte-scan-iterator (physical-scan-relation node relations)))
     (:worktable-scan (make-cte-worktable-iterator (physical-scan-relation node relations)))
     (:recursive-union (make-recursive-union-iterator node relations))

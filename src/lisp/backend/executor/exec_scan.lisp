@@ -76,11 +76,30 @@ Only the caller evaluates the full predicate on each visible tuple."
                          return :stop)
               (funcall retire)))))))
 
+(defun scan-select-bitmap (table path snapshot callback environment)
+  "The push executor expects a heap tuple with its original physical identity."
+  (let ((scan nil))
+    (unwind-protect
+         (progn
+           (setf scan (open-bitmap-heap table path snapshot environment (effective-query-work-memory-bytes)))
+           (loop
+             (multiple-value-bind (page offset length infomask block offnum) (bitmap-heap-next scan)
+               (declare (ignore infomask))
+               (unless page (return))
+               (let* ((tuple (heapam-deform-page-item page block offnum offset length (pg-class-columns table)
+                                                      nil nil (and *backend* (backend-xid *backend*))))
+                      (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*))
+                      (*select-toast-demand* nil))
+                 (when (eq :stop (funcall callback row)) (return :stop))))))
+      (close-bitmap-heap scan))))
+
 (defun scan-select-path (table relfilenode path snapshot callback
                          &optional environment)
   (ecase (select-scan-path-kind path)
     (:seq-scan
      (scan-select-heap table relfilenode snapshot callback))
+    (:bitmap-heap-scan
+     (scan-select-bitmap table path snapshot callback environment))
     (:index-scan
      (scan-select-index table path snapshot callback environment))))
 

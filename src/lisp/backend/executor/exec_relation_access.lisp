@@ -91,6 +91,15 @@ Otherwise probe the exact catalog key used by PUBLISH-INDEX*."
     (when (eq (select-scan-path-kind path) :index-scan)
       (select-scan-path-index path))))
 
+(defun map-selected-index-paths (function path)
+  "Visit every input requiring registration, including bitmap probes
+that finish before the first heap row. Ignore non-index paths."
+  (declare (dynamic-extent function))
+  (when path
+    (case (select-scan-path-kind path)
+      (:index-scan (funcall function path))
+      (:bitmap-heap-scan (funcall function (select-scan-path-key path))))))
+
 (defun toast-storage-nodes (toast)
   "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
   (when toast (list (pg-toast-relfilenode toast) (pg-toast-index-relfilenode toast))))
@@ -107,9 +116,11 @@ Capture all three before registration without modifying the shared SPEC."
   (let* ((table (getf spec :table))
          (toast (pg-class-toast table))
          (toast-nodes (toast-storage-nodes toast))
-         (index (select-reader-index spec)))
-    (values (cons (table-admission-node table)
-                  (append toast-nodes (when index (list (pg-index-relfilenode index)))))
+         (nodes nil))
+    (map-selected-index-paths
+     (lambda (path) (pushnew (pg-index-relfilenode (select-scan-path-index path)) nodes))
+     (getf spec :path))
+    (values (cons (table-admission-node table) (append toast-nodes nodes))
             toast toast-nodes)))
 
 (defun select-relation-reader-relfilenodes (relations)
@@ -145,14 +156,18 @@ reader registration."
   "Revalidate a physical reader under the catalog write lock.
 Signal an error for a changed table, columns or TOAST identity. Return NIL
 for a stale index so only a private description is downgraded to a sequential scan."
-  (let* ((table (getf spec :table))
-         (index (select-reader-index spec)))
+  (let ((table (getf spec :table)))
     (admitted-partition-table table)
     (unless (toast-storage-current-p table captured-toast toast-nodes)
       (ereport "0A000" "TOAST storage changed during query planning"))
     (unless (eq (getf spec :columns) (pg-class-columns table))
       (ereport "0A000" "table definition changed during query planning"))
-    (or (null index) (select-index-current-p table index))))
+    (map-selected-index-paths
+     (lambda (path)
+       (unless (select-index-current-p table (select-scan-path-index path))
+         (return-from revalidate-select-relation nil)))
+     (getf spec :path))
+    t))
 
 (defun revalidate-select-relations (relations)
   "Revalidate registered RELATIONS under the caller's write lock.

@@ -40,3 +40,65 @@ Only the complete TID set crosses a portal or executor callback."
     (check-for-interrupts)
     (ecase (pg-index-method index)
       (:btree (bitmap-collect-btree map table path environment)))))
+
+(defstruct (bitmap-heap (:constructor %make-bitmap-heap (map)))
+  map (handle (make-buf-page-handle)) (next-block 0) slot (from 1)
+  (limit 0) visibility (terminal-cache (make-clog-terminal-status-cache)))
+
+(defun open-bitmap-heap (table path snapshot environment budget)
+  "Finish construction before exposing the first TID, including on
+ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
+  (let* ((owner (make-tbm-owner table snapshot (buf-nblocks (pg-class-relfilenode table))))
+         (map (tbm-create owner budget))
+         (ready nil))
+    (unwind-protect
+         (progn
+           (bitmap-collect-index map table (select-scan-path-key path) snapshot environment)
+           (prog1 (%make-bitmap-heap map) (setf ready t)))
+      (unless ready (tbm-close map)))))
+
+(defun close-bitmap-heap (scan)
+  (when scan
+    (sb-sys:without-interrupts
+      (buf-release-page (bitmap-heap-handle scan))
+      (tbm-close (bitmap-heap-map scan)))))
+
+(defun bitmap-heap-next-page (scan)
+  (with-slots (map handle next-block slot from limit visibility) scan
+    (let ((owner (tid-bitmap-owner map)))
+      (when (buf-page-handle-page handle) (buf-release-page handle))
+      (loop
+        (check-for-interrupts)
+        (multiple-value-bind (block exact) (tbm-next-page map next-block)
+          (unless block (return nil))
+          (setf next-block (1+ block))
+          (let ((page (buf-acquire-read-page handle (tbm-owner-node owner) block)))
+            (when page
+              (setf slot exact from 1 limit (page-lp-count page)
+                    visibility (reset-heap-page-visibility visibility))
+              (return page))))))))
+
+(defun bitmap-heap-next (scan)
+  "Return one visible tuple span, valid until the next pull. Even
+an exact page can contain a deleted and subsequently recycled TID.
+Check the line pointer and MVCC every time, regardless of VM state."
+  (with-slots (map handle next-block slot from limit visibility terminal-cache) scan
+    (let ((owner (tid-bitmap-owner map)))
+      (loop
+        (when (> from limit)
+          (unless (bitmap-heap-next-page scan) (return)))
+        (let ((offnum (if slot (tbm-next-offset map slot from) from))
+              (page (buf-page-handle-page handle)))
+          (if (or (not offnum) (> offnum limit))
+              (setf from (1+ limit))
+              (progn
+                (setf from (1+ offnum))
+                (with-live-page-item (page offnum offset length limit)
+                  (when (< length +size-of-heap-tuple-header+)
+                    (ereport "XX001" "invalid heap tuple bounds"))
+                  (multiple-value-bind (visible infomask)
+                      (heap-page-item-visibility page offset (tbm-owner-snapshot owner)
+                                                 (and *backend* (backend-xid *backend*))
+                                                 visibility terminal-cache)
+                    (when visible
+                      (return (values page offset length infomask (1- next-block) offnum))))))))))))

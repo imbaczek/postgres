@@ -505,13 +505,15 @@ build full child plans in their own relation domains."
 
 (defun matching-physical-index-path (node relation)
   "Return the registered index path if it still matches the resolved scan."
-  (let* ((path (getf relation :path))
-         (index (and path (eq (select-scan-path-kind path) :index-scan)
-                     (select-scan-path-index path))))
-    (and index
-         (= (pg-index-oid index) (fourth node))
-         (= (pg-index-table-oid index) (third node))
-         path)))
+  (let ((path (getf relation :path)))
+    (when (and path (eq (select-scan-path-kind path) (first node)))
+      (ecase (first node)
+        (:bitmap-heap-scan
+         (when (equal (fourth node) (bitmap-input-plan (select-scan-path-key path))) path))
+        (:index-scan
+         (let ((index (select-scan-path-index path)))
+           (and index (= (pg-index-oid index) (fourth node))
+                (= (pg-index-table-oid index) (third node)) path)))))))
 
 (defun checked-physical-index-path (node relation)
   "Require a matching path once admission can no longer downgrade the scan."
@@ -528,6 +530,7 @@ Treat the result as read-only. Matching expressions can share the registered pat
       (error "Physical scan relation does not match its registered table")))
   (case (first node)
     (:seq-scan (make-select-scan-path :kind :seq-scan))
+    (:bitmap-heap-scan (checked-physical-index-path node relation))
     (:index-scan
      (let ((path (checked-physical-index-path node relation)))
        (when (and (eq (select-scan-path-qual path) (fifth node))
@@ -592,7 +595,7 @@ Include selected scan indexes and registered TOAST indexes, signalling an error
 if a registered TOAST index is missing."
   (map-query-plan-nodes
    (lambda (node)
-     (when (eq (first node) :index-scan)
+     (when (member (first node) '(:index-scan :bitmap-heap-scan))
        (checked-physical-index-path node (physical-scan-relation node registered-relations))))
    (query-plan-physical plan))
   (let ((nodes nil))
@@ -602,9 +605,11 @@ if a registered TOAST index is missing."
         (when toast-nodes
           (check-plan-toast-index (second toast-nodes))
           (pushnew (second toast-nodes) nodes))
-        (when (and path (eq (select-scan-path-kind path) :index-scan)
-                   (not (and *select-can-suspend-p* (trigram-heap-fallback-required-p path))))
-          (pushnew (pg-index-relfilenode (select-scan-path-index path)) nodes))))
+        (map-selected-index-paths
+         (lambda (input)
+           (unless (and *select-can-suspend-p* (trigram-heap-fallback-required-p input))
+             (pushnew (pg-index-relfilenode (select-scan-path-index input)) nodes)))
+         path)))
     (sort nodes #'<)))
 
 ;; Plain vectors use the same representation in memory and in a spill run.

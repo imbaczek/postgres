@@ -282,7 +282,7 @@ exact native binding because only that evaluator accepts their private value."
                  (or (getf relation :fallback-order) t))))
            (visit (node &optional parent)
              (when (consp node)
-               (if (eq (first node) :index-scan)
+               (if (member (first node) '(:index-scan :bitmap-heap-scan))
                    (downgrade-scan node parent)
                    (let ((fallback nil))
                      (dolist (child (physical-plan-node-children node))

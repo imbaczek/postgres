@@ -1506,6 +1506,17 @@ state on the first successful heap-page acquisition and reset it before
 reading tuples from each replacement page."
   committed-xid-cache cached-xmin cached-xmax cached-reference)
 
+(defun reset-heap-page-visibility (visibility)
+  "Keep visibility scratch but discard its proofs when a scan changes heap pages."
+  (if visibility
+      (progn
+        (setf (heap-page-visibility-cached-xmin visibility) nil
+              (heap-page-visibility-cached-xmax visibility) nil
+              (heap-page-visibility-cached-reference visibility) nil
+              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
+        visibility)
+      (make-heap-page-visibility)))
+
 (defun heap-page-item-visibility (page offset snapshot my-xid state &optional terminal-status-cache)
   "Return visibility, the tuple's infomask and the XID reference used for this check.
 Within a page and snapshot, remember visible insertions with no deleter

@@ -40,7 +40,7 @@ table.  With no query owner there is no persistent executor to record."
                       (:append
                        (when (fourth node)
                          (pushnew (fourth node) *query-executor-tables* :test #'eq)))
-                      ((:seq-scan :index-scan)
+                      ((:seq-scan :index-scan :bitmap-heap-scan)
                        (let ((relation (physical-scan-relation node relations)))
                          (unless (getf relation :virtual-p)
                            (pushnew (getf relation :table) *query-executor-tables* :test #'eq))))
