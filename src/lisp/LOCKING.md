@@ -699,6 +699,47 @@ Each reader holds at most one borrowed heap page. Close on completion,
 early termination, cancellation and error. The maps are private executor
 state. Restart reconstructs only the underlying relations from WAL.
 
+## Index-only visibility
+
+Only a live, admitted primary B-tree descent can use an all-visible bit.
+[exec_index_only.lisp](backend/executor/exec_index_only.lisp) binds the
+observation to one registered snapshot, registration generation, heap
+identity and generation, WAL storage incarnation and read lease. A lease
+belongs to the current thread. Neither a writer's reentrant lease nor a
+replacement token proves that a buffered TID still has its original owner.
+
+* INSERT, COPY and the new versions of UPDATE clear both bits with the
+  heap write in `publish-heap-page`. Heap claims, including DELETE and
+  updates of the previous version, do the same in `install-heap-claims`.
+  VACUUM FULL starts with fresh storage and clears the target page when
+  restoring a surviving deleter. Rewrites invalidate the old identity.
+* `with-wal-page-batch` publishes heap and VM changes under the WAL lock.
+  A deferred byte edit is legal only for an unborrowed page and completes
+  before releasing the lock. Other readers get immutable page images.
+  A failed batch leaves the old image intact. The VM clear precedes the
+  new index TID and release of the index writer lease.
+* A DELETE need not insert an index tuple. Its VM clear precedes commit
+  visibility and snapshot acquisition, including with asynchronous
+  commit. A later delete cannot hide the tuple from a reader that already
+  holds that snapshot. Saving WAL flush time does not change this ordering.
+* VACUUM certifies committed survivors below the protected horizon.
+  Uncommitted insertions, live deletions and dead offsets awaiting index
+  cleanup block certification. It publishes dead line pointers, removes
+  every index reference durably, then permits reuse. A detached ordinary
+  build can certify a page of one old committed inserter without deleters
+  while writers and maintenance are excluded. Both paths use the data
+  removal horizon. Whole-relation rewrites and replay install new images.
+* As in PostgreSQL's `heapam_indexscan.c`, the scan can reuse one VM
+  buffer. Here the index lease excludes publication of new entries and
+  removal of old ones for the entire observation. The page cache also
+  preserves a borrowed VM image across copy-on-write. These mechanisms
+  supply the ordering described in C's `visibilitymap_get_status`.
+* A clear or missing bit, private replacement, uncertain registration,
+  changed identity, lease loss or recovery requires ordinary heap MVCC.
+  Closing drops the VM pin. Buffered tails and bitmaps cannot use an old
+  proof. Storage errors still propagate. Physical standby reads stay on
+  ordinary paths because replay does not take the primary's index leases.
+
 ## Partition reader admission
 
 A [parent scan](backend/executor/exec_partition.lisp) can have no matching

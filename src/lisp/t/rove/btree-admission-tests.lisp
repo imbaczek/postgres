@@ -44,7 +44,8 @@
 (defun btree-admission-test-worker (locks state mode entered release)
   (sb-thread:make-thread
    (lambda ()
-     (let ((*btree-relation-locks* locks))
+     (let ((*btree-relation-locks* locks)
+           (node (btree-relation-lock-state-node state)))
        (flet ((hold ()
                 (sb-thread:signal-semaphore entered)
                 (unless (sb-thread:wait-on-semaphore release :timeout 15)
@@ -53,10 +54,10 @@
          (handler-case
              (catch 'leave-btree-wait
                (ecase mode
-                 (:write (call-with-btree-relation-write-lock 7 #'hold))
-                 (:read (call-with-btree-relation-read-lock 7 #'hold))
+                 (:write (call-with-btree-relation-write-lock node #'hold))
+                 (:read (call-with-btree-relation-read-lock node #'hold))
                  (:stop (call-with-btree-relation-write-lock
-                         7 #'hold :stop-requested-p
+                         node #'hold :stop-requested-p
                          (lambda () (not (btree-relation-lock-state-writer-owner state)))))))
            (error (condition) condition)))))
    :name (format nil "B-tree test ~A" mode)))
