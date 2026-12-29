@@ -94,7 +94,11 @@
                          (sb-thread:interrupt-thread worker (lambda () (throw 'cancel :cancelled)))
                          (rove:ok (eq :cancelled (sb-thread:join-thread
                                                   worker :timeout 5 :default :timeout))))
-                       (sleep 0.002)))
+                       ;; The contender signalled after starting its wait timer.
+                       ;; A fixed sleep can fall within one tick of the SBCL clock.
+                       (let ((start (get-internal-real-time)))
+                         (unless (sb-ext:wait-for (> (get-internal-real-time) start) :timeout 5)
+                           (error "Lock observation clock did not advance")))))
                  (unless cancel
                    (rove:ok (eq :entered (sb-thread:join-thread worker :timeout 5 :default :timeout)))))
             (when (and worker (sb-thread:thread-alive-p worker))
