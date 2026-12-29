@@ -2,13 +2,19 @@
 
 (in-package #:pg)
 
-(defun partition-lossy-qual (child qual)
+(defun partition-scan-qual (child qual)
   "Translate just the index operand into leaf attribute numbers. The
 filter above Append still evaluates the original parent expression."
+  (when (member (first qual) '(:and :or))
+    (let ((left (partition-scan-qual child (second qual)))
+          (right (partition-scan-qual child (third qual))))
+      (return-from partition-scan-qual
+        (cond ((and left right) (list (first qual) left right))
+              ((eq (first qual) :and) (or left right))))))
   (let ((column (trigram-qual-operands qual)))
     (when column
       (let ((attnum (partition-child-attnum (pg-class-partition-bound child) (second column))))
-        (return-from partition-lossy-qual (subst (list* :col attnum (cddr column)) column qual)))))
+        (return-from partition-scan-qual (subst (list* :col attnum (cddr column)) column qual)))))
   (when (or (jsonb-column-literal qual) (planner-constant-filter-term qual))
     (let* ((position (cond ((eq (first qual) :is-null) 1)
                            ((eq (first (third qual)) :col) 2)
@@ -20,16 +26,18 @@ filter above Append still evaluates the original parent expression."
       local)))
 
 (defun partition-member-path (child conjuncts)
-  "Choose lossy paths per leaf as in set_append_rel_pathlist. A parent
+  "Choose candidate paths per leaf as in set_append_rel_pathlist. A parent
 index has no storage. Register and revalidate the selected leaf index
 exactly like an ordinary heap scan. Never infer order across Append."
   (or (when (and conjuncts (pg-class-indexes child))
         (let ((terms (loop for qual in conjuncts
-                           for local = (partition-lossy-qual child qual)
+                           for local = (partition-scan-qual child qual)
                            when local collect local)))
           (when terms
             (with-write-lock
-              (let ((indexes (table-indexes child nil (complement #'btree-index-p))))
+              (let ((indexes (table-indexes child nil
+                                            (unless (or (rest terms) (eq :or (caar terms)))
+                                              (complement #'btree-index-p)))))
                 (when indexes (choose-filtered-scan-path child indexes terms nil)))))))
       (make-select-scan-path :kind :seq-scan)))
 

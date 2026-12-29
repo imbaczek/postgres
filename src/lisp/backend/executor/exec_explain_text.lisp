@@ -17,6 +17,11 @@
             (table (getf relation :table))
             (path (physical-scan-path node relation)))
        (select-path-description table path)))
+    (:bitmap-heap-scan
+     (format nil "Bitmap Heap Scan on ~a" (pg-class-name (getf (physical-scan-relation node relations) :table))))
+    (:bitmap-index-scan (format nil "Bitmap Index Scan on ~a" (third node)))
+    (:bitmap-and "BitmapAnd")
+    (:bitmap-or "BitmapOr")
     (:result "Result")
     (:append "Append")
     (:set-op
@@ -117,7 +122,8 @@
                     (kind (first node)))
                (list kind
                      (case kind
-                       (:seq-scan (third node))
+                       ((:seq-scan :bitmap-heap-scan) (third node))
+                       (:bitmap-index-scan (second node))
                        (:index-scan (list (third node) (fourth node)))
                        (:nested-loop-join (getf (second node) :type)))
                      (mapcar #'node-shape (cdr tree)))))
@@ -185,6 +191,18 @@ halfway cases, for larger magnitudes, signed values and other types."
           (return-from write-explain-decimal))))
     (format stream "~,vf" places value)))
 
+(defun write-explain-bitmap-stats (stream stats json-p)
+  "Report total page visits and candidate rows, with the largest build's
+array charge across rescans. An exact offset still requires recheck."
+  (with-slots (exact lossy rechecked bytes all-pages-p) stats
+    (if json-p
+        (format stream ",~s:~d,~s:~d,~s:~d,~s:~d,~s:~a"
+                "Exact Heap Blocks" exact "Lossy Heap Blocks" lossy
+                "Native Rechecked Rows" rechecked "Native Bitmap Bytes" bytes
+                "Native All Pages" (if all-pages-p "true" "false"))
+        (format stream "Heap Blocks: exact=~d lossy=~d  Rechecked Rows: ~d  Bitmap Bytes: ~d~:[~;  ALL_PAGES~]"
+                exact lossy rechecked bytes all-pages-p))))
+
 (defun format-query-plan (plan &optional registered-relations analyze-p
                                  execution-time nested-p)
   "Format the selected physical tree for EXPLAIN, with run stats if requested."
@@ -241,6 +259,9 @@ halfway cases, for larger magnitudes, signed values and other types."
                                   (plusp (plan-node-metadata-filtered-row-count metadata)))
                          (format stream " (~a: ~d)" label
                                  (round (plan-node-metadata-filtered-row-count metadata) loops))))
+                     (when (and metadata (plan-node-metadata-bitmap-stats metadata))
+                       (format stream "~%~v@T" (+ 2 (* depth 2)))
+                       (write-explain-bitmap-stats stream (plan-node-metadata-bitmap-stats metadata) nil))
                      (when (and metadata (plan-node-metadata-sort-methods metadata))
                        (format stream "~%~v@T" (+ 2 (* depth 2)))
                        (write-explain-sort-methods stream (plan-node-metadata-sort-methods metadata) nil))

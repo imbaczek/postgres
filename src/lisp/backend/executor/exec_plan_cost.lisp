@@ -5,7 +5,7 @@
 (defun explain-sort-input-table (node relations)
   "Find the base scan for an input whose width can be approximated from its heap."
   (case (first node)
-    ((:seq-scan :index-scan)
+    ((:seq-scan :index-scan :bitmap-heap-scan)
      (getf (nth (second node) relations) :table))
     (:project
      (when (every (lambda (target) (eq (first (getf target :expr)) :col)) (second node))
@@ -963,7 +963,7 @@ as cost_qual_eval does even when execution can short-circuit."
   "Estimate the separate filter on a base scan and charge its CPU cost."
   (let* ((child (third node))
          (kind (first child)))
-    (when (and rows total (member kind '(:seq-scan :index-scan)))
+    (when (and rows total (member kind '(:seq-scan :index-scan :bitmap-heap-scan)))
       (when (implied-equality-filter-p node)
         (return-from explain-scan-filter-estimates
           (values (implied-equality-rows rows) startup
@@ -982,7 +982,7 @@ as cost_qual_eval does even when execution can short-circuit."
                (cond (covered-p rows)
                      (table
                       (let ((selectivity (planner-filter-selectivity-with-routines table conjuncts))
-                            (base-rows (if indexed-p (table-row-estimate table) rows)))
+                            (base-rows (if (eq kind :seq-scan) rows (table-row-estimate table))))
                         (when selectivity (min rows (max 1 (round (* base-rows selectivity)))))))))
              (adjustment (planner-routine-filter-cost-adjustment conjuncts index-quals)))
         (if adjustment
@@ -995,7 +995,7 @@ as cost_qual_eval does even when execution can short-circuit."
   "Cost base filters and routine predicates evaluated on another node's output."
   (let ((child (third node))
         (qual (second node)))
-    (if (member (first child) '(:seq-scan :index-scan))
+    (if (member (first child) '(:seq-scan :index-scan :bitmap-heap-scan))
         (explain-scan-filter-estimates node rows startup total relations)
         (when rows
           (let ((selectivity (explain-boolean-qual-estimates qual)))
@@ -1219,6 +1219,19 @@ input cost. Nodes with unmodeled work do not publish a total cost."
                (reduce #'+ children :key accessor))))
     (visit (query-plan-physical plan))))
 
+(defun explain-bitmap-input-estimates (plan table node input)
+  "Each subtree finishes before the heap can return a row. Its estimated
+total covers all index work below it and no heap reads."
+  (let ((meta (gethash node (query-plan-metadata plan)))
+        (cost (bitmap-input-cost table input)))
+    (setf (plan-node-metadata-estimated-rows meta) (max 1 (round (* (table-row-estimate table)
+                                                                    (select-scan-path-selectivity input))))
+          (plan-node-metadata-estimated-startup-cost meta) cost
+          (plan-node-metadata-estimated-cost meta) cost)
+    (unless (eq (first node) :bitmap-index-scan)
+      (loop for child in (rest node) for path in (select-scan-path-key input)
+            do (explain-bitmap-input-estimates plan table child path)))))
+
 (defun finish-query-plan (prepared registered logical physical alternatives)
   "Install one relation domain and metadata map after all child trees are rebased."
   ;; Registration IDs identify relations across local child handles; metadata
@@ -1239,25 +1252,30 @@ input cost. Nodes with unmodeled work do not publish a total cost."
     ;; Uninstrumented portal plans omit their logical trees.
     ;; Admission still consults the map when it downgrades an index scan.
     (unless logical (return-from finish-query-plan plan))
-    (dolist (node (collect-query-plan-nodes physical))
-      (let ((metadata (make-plan-node-metadata)))
-        (when (member (first node) '(:seq-scan :index-scan) :test #'eq)
-          (let* ((relation (nth (second node) registered))
-                 (path (getf relation :path)))
-            (when (and *explain-estimates-p* (not (getf relation :virtual-p)))
-              (multiple-value-bind (cost rows startup)
-                  (select-scan-path-cost (getf relation :table) path)
-                (setf (plan-node-metadata-estimated-rows metadata) (max 1 (round rows))
-                      (plan-node-metadata-estimated-cost metadata) cost
-                      (plan-node-metadata-estimated-startup-cost metadata) startup)))
-            (setf (plan-node-metadata-selection-rule metadata)
-                  (cond ((eq (select-scan-path-kind path) :seq-scan) :sequential-fallback)
-                        ((select-scan-path-range path)
-                         (if (select-index-range-ordered-p (select-scan-path-range path))
-                             :ordered-index :range-index))
-                        ((select-scan-path-parameter-expr path) :parameterized-equality-index)
-                        (t :equality-index)))))
-        (setf (gethash node (query-plan-metadata plan)) metadata)))
+    (let ((nodes (collect-query-plan-nodes physical)))
+      (dolist (node nodes)
+        (setf (gethash node (query-plan-metadata plan)) (make-plan-node-metadata)))
+      (dolist (node nodes)
+        (let ((metadata (gethash node (query-plan-metadata plan))))
+          (when (member (first node) '(:seq-scan :index-scan :bitmap-heap-scan) :test #'eq)
+            (let* ((relation (nth (second node) registered))
+                   (path (getf relation :path)))
+              (when (and *explain-estimates-p* (not (getf relation :virtual-p)))
+                (when (eq (first node) :bitmap-heap-scan)
+                  (explain-bitmap-input-estimates plan (getf relation :table) (fourth node) (select-scan-path-key path)))
+                (multiple-value-bind (cost rows startup)
+                    (select-scan-path-cost (getf relation :table) path)
+                  (setf (plan-node-metadata-estimated-rows metadata) (max 1 (round rows))
+                        (plan-node-metadata-estimated-cost metadata) cost
+                        (plan-node-metadata-estimated-startup-cost metadata) startup)))
+              (setf (plan-node-metadata-selection-rule metadata)
+                    (cond ((eq (select-scan-path-kind path) :seq-scan) :sequential-fallback)
+                          ((eq (select-scan-path-kind path) :bitmap-heap-scan) :bitmap)
+                          ((select-scan-path-range path)
+                           (if (select-index-range-ordered-p (select-scan-path-range path))
+                               :ordered-index :range-index))
+                          ((select-scan-path-parameter-expr path) :parameterized-equality-index)
+                          (t :equality-index))))))))
     (when *explain-estimates-p* (propagate-explain-plan-estimates plan))
     plan))
 

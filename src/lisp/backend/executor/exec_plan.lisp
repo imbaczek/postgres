@@ -19,6 +19,7 @@
   resources
   sort-methods
   hash-join-stats
+  bitmap-stats
   (actual-loops 0)
   (actual-startup-time-ticks 0)
   (actual-total-time-ticks 0)
@@ -206,7 +207,9 @@ physical two-way nested loop can apply checked integer comparisons at the join."
 
 (defun bitmap-input-plan (input)
   (let ((index (select-scan-path-index input)))
-    (list :bitmap-index-scan (pg-index-oid index) (pg-index-name index) (pg-index-method index))))
+    (if index
+        (list :bitmap-index-scan (pg-index-oid index) (pg-index-name index) (pg-index-method index))
+        (cons (select-scan-path-kind input) (mapcar #'bitmap-input-plan (select-scan-path-key input))))))
 
 (defun select-scan-plan-form (relation-index relation path physical-p)
   (let ((table (getf relation :table)))
@@ -843,6 +846,7 @@ sorting and adjacent equality. The remaining key order controls sort priority."
        (values :leaf t))
       ((:subquery-scan :bitmap-heap-scan) (values :fourth t))
       (:bitmap-index-scan :leaf)
+      ((:bitmap-and :bitmap-or) :bitmap-inputs)
       (:result :leaf)
       ((:with-ctes :window-input :window :filter :project :sort :limit
          :distinct :hash-distinct :sorted-distinct :distinct-on :hash-distinct-on :project-set :set-op)
@@ -864,6 +868,7 @@ CTE definitions and expression subplans belong to their own plan domains."
       (:third (visit (third node)))
       (:fourth (visit (fourth node)))
       (:pair (visit (third node)) (visit (fourth node)))
+      (:bitmap-inputs (dolist (child (rest node)) (visit child)))
       (:append (dolist (arm (second node)) (visit (second arm)))))))
 
 (defun map-query-plan-nodes (function tree)

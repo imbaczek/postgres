@@ -105,6 +105,65 @@
                         (when (eql (aref (htup-values row) 1) 1) (push (aref (htup-values row) 0) result))))
     (sort result #'<)))
 
+(rove:deftest bitmap-nested-budget
+    (call-with-bitmap-heap
+     (lambda (table leaf)
+       (setf (select-scan-path-selectivity leaf) 0.3d0)
+       (let* ((both (bitmap-pair :bitmap-and leaf leaf))
+              (nested (bitmap-pair :bitmap-or leaf both))
+              (direct (bitmap-pair :bitmap-or both leaf)))
+         (loop for tree in (list nested direct) for copies in '(3 2)
+               for path = (make-select-scan-path :kind :bitmap-heap-scan :key tree)
+               for stats = (make-bitmap-scan-stats)
+               for scan = (open-bitmap-heap table path *current-snapshot* nil (* 96 copies) stats)
+               do (unwind-protect
+                       (progn
+                         (rove:ok (= (bitmap-scan-stats-bytes stats) (* 96 copies)))
+                         (rove:ok (= 64 (tid-bitmap-count (bitmap-heap-map scan)))))
+                    (close-bitmap-heap scan)))))))
+
+(rove:deftest bitmap-boolean-fallback
+    (call-with-bitmap-heap
+     (lambda (table left)
+       (let ((right (copy-select-scan-path left))
+             (*sql-open-iterators* (make-sql-iterator-registry)))
+         (remhash "work_mem" (backend-settings *backend*))
+         (setf (select-scan-path-selectivity left) 0.3d0
+               (select-scan-path-selectivity right) 0.3d0
+               (select-scan-path-key right) (encode-index-key '(2) '(:int4)))
+         (loop for op in '(:and :or)
+               for tree = (bitmap-pair (if (eq op :and) :bitmap-and :bitmap-or) left right)
+               for path = (make-select-scan-path :kind :bitmap-heap-scan :key tree)
+               for relation = (list :table table :path path :columns (pg-class-columns table) :offset 0 :width 2)
+               for node = (select-scan-plan-form 0 relation path t)
+               for qual = (list op '(:binop "=" (:col 2 :type :int4) (:const 1 :type :int4) :type :bool)
+                                '(:binop "=" (:col 2 :type :int4) (:const 2 :type :int4) :type :bool))
+               for filter = (list :filter qual node)
+               do (loop for bytes in '(65536 192 64 0)
+                        for *query-work-memory-bytes* = bytes
+                        for *query-plan-instrumentation-p* = :rows
+                        for *cte-active-plan* = (%make-query-plan :physical filter)
+                        for meta = (query-plan-metadata *cte-active-plan*)
+                        do (map-query-plan-nodes
+                            (lambda (part) (setf (gethash part meta) (make-plan-node-metadata))) filter)
+                        do (let* ((iterator (make-physical-plan-iterator filter (list relation)))
+                                  (ids (unwind-protect
+                                            (loop for row = (sql-iterator-next iterator) while row
+                                                  collect (aref row 0))
+                                         (close-sql-iterator iterator)))
+                                  (stats (plan-node-metadata-bitmap-stats (gethash node meta))))
+                             (rove:ok (equal ids (when (eq op :or)
+                                                   (loop for i from 1 to 3072
+                                                         unless (or (zerop (mod i 11)) (zerop (mod i 3)))
+                                                           collect i))))
+                             (rove:ok (<= (bitmap-scan-stats-bytes stats) bytes))
+                             (rove:ok (eq (zerop bytes) (bitmap-scan-stats-all-pages-p stats)))
+                             (rove:ok (if (> bytes 192)
+                                          (= (length ids) (bitmap-scan-stats-rechecked stats))
+                                          (< (length ids) (bitmap-scan-stats-rechecked stats))))
+                             (rove:ok (null *btree-read-leases*))
+                             (rove:ok (zerop (sql-iterator-registry-count *sql-open-iterators*))))))))))
+
 (rove:deftest bitmap-btree-bounds-and-rebinding
     (call-with-bitmap-heap
      (lambda (table path)

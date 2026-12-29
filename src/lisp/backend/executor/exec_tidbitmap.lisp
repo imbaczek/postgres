@@ -35,22 +35,28 @@ A new scan, including a sibling partition, always gets its own identity."
   (entries nil :type (or null (simple-array (unsigned-byte 32) (*))))
   (capacity 0 :type fixnum) (count 0 :type fixnum) (bytes 0 :type fixnum))
 
+(defun tbm-layout (blocks budget)
+  "Return exact page capacity and total charged bytes for plan or execution."
+  (let ((directory (+ 16 (align-up (ceiling blocks 8) 16))))
+    (if (or (zerop blocks) (< budget directory))
+        (values 0 0)
+        (let* ((available (max 0 (logandc2 (- budget directory 16) 15)))
+               (capacity (min blocks (floor available (* 4 +tbm-stride+))))
+               (words (* capacity +tbm-stride+)))
+          (values capacity (+ directory (if (plusp capacity) (+ 16 (align-up (* 4 words) 16)) 0)))))))
+
 (defun tbm-create (owner budget)
   "Charge both candidate arrays, including their two-word SBCL headers
 and alignment, before allocation. The fixed scan descriptors have no
 per-candidate state. VACUUM's growable offset sets cannot bound the
 directory or discard offsets, since removing a live TID is never safe."
-  (let* ((blocks (tbm-owner-blocks owner))
-         (directory (+ 16 (align-up (ceiling blocks 8) 16))))
-    (if (or (zerop blocks) (< budget directory))
-        (%make-tid-bitmap owner nil nil 0 0)
-        (let* ((available (max 0 (logandc2 (- budget directory 16) 15)))
-               (capacity (min blocks (floor available (* 4 +tbm-stride+))))
-               (words (* capacity +tbm-stride+)))
-          (%make-tid-bitmap
-           owner (make-array blocks :element-type 'bit :initial-element 0)
-           (when (plusp capacity) (make-array words :element-type '(unsigned-byte 32) :initial-element 0))
-           capacity (+ directory (if (plusp capacity) (+ 16 (align-up (* 4 words) 16)) 0)))))))
+  (let ((blocks (tbm-owner-blocks owner)))
+    (multiple-value-bind (capacity bytes) (tbm-layout blocks budget)
+      (%make-tid-bitmap
+       owner (when (plusp bytes) (make-array blocks :element-type 'bit :initial-element 0))
+       (when (plusp capacity)
+         (make-array (* capacity +tbm-stride+) :element-type '(unsigned-byte 32) :initial-element 0))
+       capacity bytes))))
 
 (defun tbm-close (map)
   (setf (tid-bitmap-pages map) nil (tid-bitmap-entries map) nil

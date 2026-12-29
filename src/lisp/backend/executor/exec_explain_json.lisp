@@ -22,6 +22,13 @@
              (unless (btree-index-p index)
                (format stream ",\"Native Index Method\":\"~(~a~)\",\"Native Candidate\":\"~a\""
                        (pg-index-method index) (if (block-range-index-p index) "Block Range" "TID")))))))
+      (:bitmap-heap-scan
+       (write-string "\"Node Type\":\"Bitmap Heap Scan\",\"Relation Name\":" stream)
+       (sql-jsonb-write-string (pg-class-name (getf (physical-scan-relation node relations) :table)) stream))
+      (:bitmap-index-scan
+       (format stream "\"Node Type\":\"Bitmap Index Scan\",\"Native Index Method\":\"~(~a~)\",\"Index Name\":"
+               (fourth node))
+       (sql-jsonb-write-string (third node) stream))
       ((:cte-scan :worktable-scan :subquery-scan)
        (let* ((relation (physical-scan-relation node relations))
               (node-type (ecase kind
@@ -105,6 +112,8 @@
                                (if (plusp loops)
                                    (round (plan-node-metadata-filtered-row-count metadata) loops)
                                    0))))
+                   (when (and metadata (plan-node-metadata-bitmap-stats metadata))
+                     (write-explain-bitmap-stats stream (plan-node-metadata-bitmap-stats metadata) t))
                    (when (and metadata (plan-node-metadata-sort-methods metadata))
                      (write-explain-sort-methods stream (plan-node-metadata-sort-methods metadata) t))
                    (when (and metadata (plan-node-metadata-resources metadata))
@@ -142,7 +151,7 @@
                                       child-root-p child-relationship child-label)))
                    (loop for child in (cdr tree)
                          for position from 0
-                         for role = (cond ((eq (first node) :append) "Member")
+                         for role = (cond ((member (first node) '(:append :bitmap-and :bitmap-or)) "Member")
                                           ((eq (first node) :subquery-scan) "Subquery")
                                           ((zerop position) "Outer")
                                           ((= position 1) "Inner"))

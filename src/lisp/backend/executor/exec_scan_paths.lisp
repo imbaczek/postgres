@@ -45,10 +45,14 @@
              (values result t))))))))
 
 (defun equality-column-constant (qual)
+  "Only use constants already in the column's units. Mixed datetime
+bounds need the range planner's conversion, even for equality."
   (when (and (eq (first qual) :binop)
              (string= (second qual) "="))
     (let ((left (third qual))
           (right (fourth qual)))
+      (when (mixed-datetime-comparison-p (expr-type left) (expr-type right))
+        (return-from equality-column-constant nil))
       (multiple-value-bind (value constant-p)
           (simple-equality-constant right)
         (when (and (eq (first left) :col) constant-p)
@@ -271,12 +275,72 @@ ordinary filter above the scan charges for the complete recheck."
         (visited (ceiling (* pages selectivity))))
     (values (+ index-pages visited (* candidates 0.01d0)) candidates index-pages)))
 
+(defun bitmap-direct-union-p (input)
+  "As in MultiExecBitmapOr, insert an index arm into the existing map."
+  (and (eq (select-scan-path-kind input) :bitmap-or)
+       (eq (select-scan-path-kind (second (select-scan-path-key input))) :index-scan)))
+
+(defun bitmap-map-count (input)
+  "Reserve one share of the candidate budget per materialized input.
+Direct OR arms share the same bitmap."
+  (if (eq (select-scan-path-kind input) :index-scan)
+      1
+      (destructuring-bind (left right) (select-scan-path-key input)
+        (+ (bitmap-map-count left) (if (bitmap-direct-union-p input) 0 (bitmap-map-count right))))))
+
+(defun bitmap-leaf-count (input)
+  "Count probes against the planner's limit, including direct OR arms."
+  (if (eq (select-scan-path-kind input) :index-scan)
+      1
+      (loop for child in (select-scan-path-key input) sum (bitmap-leaf-count child))))
+
+(defun bitmap-input-cost (table input)
+  "Return the index work before heap access and the largest input
+in heap pages. The latter estimates pressure on each exact offset array."
+  (let* ((rows (table-row-estimate table))
+         (pages (table-page-estimate table))
+         (candidates (* rows (select-scan-path-selectivity input)))
+         (visited (planner-random-heap-page-estimate pages candidates)))
+    (case (select-scan-path-kind input)
+      (:index-scan
+       (let* ((index (select-scan-path-index input))
+              (size (max 1 (planner-relation-pages (pg-index-relfilenode index))))
+              (levels (max 1 (ceiling (log size 100)))))
+         (values (+ (* 4.0d0 levels) (* size (select-scan-path-selectivity input))
+                    (* 0.0075d0 candidates))
+                 visited)))
+      (otherwise
+       (loop with cost = 0.25d0 and largest = visited
+             for child in (select-scan-path-key input)
+             do (multiple-value-bind (subtotal width) (bitmap-input-cost table child)
+                  (incf cost subtotal)
+                  (setf largest (max largest width)))
+             finally (return (values cost largest)))))))
+
+(defun bitmap-heap-cost (table input)
+  "Charge all index collection at startup. As in cost_bitmap_heap_scan,
+interpolate the heap I/O price and include lossy rechecks. The ordinary
+filter adds predicate CPU for each row delivered by this node."
+  (let* ((rows (table-row-estimate table))
+         (pages (table-page-estimate table))
+         (matches (* rows (select-scan-path-selectivity input)))
+         (budget (floor (effective-query-work-memory-bytes) (bitmap-map-count input))))
+    (multiple-value-bind (startup largest) (bitmap-input-cost table input)
+      (multiple-value-bind (capacity bytes) (tbm-layout pages budget)
+        (let* ((extra (if (zerop bytes) pages (max 0 (- largest capacity))))
+               (visited (min pages (+ extra (planner-random-heap-page-estimate pages matches))))
+               (candidates (min rows (+ matches (* rows (/ extra pages)))))
+               (price (if (< visited 2) 4.0d0 (- 4.0d0 (* 3.0d0 (sqrt (/ (float visited 1.0d0) pages)))))))
+          (values (+ startup (* visited price) (* 0.01d0 candidates)) candidates startup))))))
+
 (defun select-scan-path-cost (table path)
   "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
 
 The constants intentionally follow costsize.c's default sequential page,
 random page, and tuple CPU costs; this is a stable first choice model rather
 than a configurable cost GUC surface."
+  (when (eq (select-scan-path-kind path) :bitmap-heap-scan)
+    (return-from select-scan-path-cost (bitmap-heap-cost table (select-scan-path-key path))))
   (let* ((rows (table-row-estimate table))
          (pages (table-page-estimate table)))
     (if (eq (select-scan-path-kind path) :seq-scan)
@@ -307,7 +371,7 @@ than a configurable cost GUC surface."
 
 (defun select-scan-path-row-estimate (table path)
   (* (table-row-estimate table)
-     (if (eq (select-scan-path-kind path) :index-scan)
+     (if (member (select-scan-path-kind path) '(:index-scan :bitmap-heap-scan))
          (or (select-scan-path-selectivity path) 0.1d0)
          1.0d0)))
 
@@ -1258,8 +1322,91 @@ zoned timestamps across types by their internal representations."
                                      :kind :index-scan :index index :qual qual :key query
                                      :selectivity (gin-query-selectivity table attnum query)))))))
 
+(defun bitmap-pair (op left right)
+  "An AND can use either necessary restriction. An OR needs both arms.
+As in cost_bitmap_{and,or}_node, estimate independent intersections
+and disjoint unions. Never use these estimates to discard candidates."
+  (cond ((and left right)
+         (let ((a (select-scan-path-selectivity left))
+               (b (select-scan-path-selectivity right)))
+           (make-select-scan-path :kind op :key (list left right)
+                                  :selectivity (if (eq op :bitmap-and) (* a b)
+                                                   (min 1.0d0 (+ a b))))))
+        ((eq op :bitmap-and) (or left right))))
+
+(defun bitmap-simple-input (table indexes qual)
+  "Plan one arm with the ordinary equality and range proofs. A partial
+or expression index would need implication in that arm's own context."
+  ;; A portal can change TimeZone after collection. A later recheck
+  ;; cannot recover offsets skipped using the earlier local midnight.
+  (when (and (eq (first qual) :binop)
+             (eq :stable (btree-comparison-volatility (expr-type (third qual)) (expr-type (fourth qual)))))
+    (return-from bitmap-simple-input nil))
+  (let* ((terms (list qual))
+         (equalities (index-paths-for-equality table qual 0 indexes))
+         (comparisons (and (not equalities) (index-range-comparisons-needed-p indexes terms)
+                           (index-range-comparisons terms 0)))
+         (candidates (or equalities
+                         (when comparisons
+                           (loop for index in indexes
+                                 for path = (index-path-for-range table index comparisons)
+                                 when path collect path)))))
+    (first candidates)))
+
+(defun bitmap-combinations (table indexes conjuncts)
+  "Bound the search to eight inputs and a small Boolean tree. Keep
+complete ORs and consider successively more selective AND subsets.
+An unindexed conjunct is still checked by the full filter."
+  (when (or (rest conjuncts) (eq (caar conjuncts) :or))
+    (let ((indexes (remove-if-not
+                    (lambda (index)
+                      (and (usable-plain-index-p index) (btree-index-p index)
+                           (null (rest (pg-index-columns index)))
+                           (pg-index-relfilenode index)))
+                    indexes))
+          (remaining 24))
+      (unless (or (rest indexes)
+                  (and indexes (some (lambda (qual) (eq (first qual) :or)) conjuncts)))
+        (return-from bitmap-combinations nil))
+      (labels ((arm (qual)
+                 (when (minusp (decf remaining)) (return-from bitmap-combinations nil))
+                 (case (first qual)
+                   ((:or :and)
+                    (bitmap-pair (if (eq (first qual) :or) :bitmap-or :bitmap-and)
+                                 (arm (second qual)) (arm (third qual))))
+                   (otherwise (bitmap-simple-input table indexes qual)))))
+        (let ((inputs nil) (leaves 0) (paths nil))
+          (dolist (qual conjuncts)
+            (let ((input (arm qual)))
+              (when (and input (not (find qual inputs :test #'equal :key #'select-scan-path-qual)))
+                (when (> (incf leaves (bitmap-leaf-count input)) 8) (return-from bitmap-combinations nil))
+                (push input inputs))))
+          (let ((combined nil))
+            (dolist (input (sort inputs #'< :key #'select-scan-path-selectivity) paths)
+              (setf combined (bitmap-pair :bitmap-and combined input))
+              (unless (eq (select-scan-path-kind combined) :index-scan)
+                (push (make-select-scan-path :kind :bitmap-heap-scan :key combined
+                                             :selectivity (select-scan-path-selectivity combined))
+                      paths)))))))))
+
+(defun bitmap-limit-fraction (table candidates conjuncts limit)
+  "Compare all paths at one output fraction, as in
+compare_fractional_path_costs. When the complete filter has no estimate,
+use the most selective candidate tree as an upper estimate."
+  (when limit
+    (let ((bound (loop for path in candidates
+                       when (eq (select-scan-path-kind path) :bitmap-heap-scan)
+                         minimize (select-scan-path-selectivity path))))
+      (when (plusp bound)
+        (let ((rows (* (table-row-estimate table)
+                       (or (planner-filter-selectivity-with-routines table conjuncts) bound))))
+          (when (< limit rows) (/ limit rows)))))))
+
+(defun fractional-scan-cost (total startup fraction)
+  (if fraction (+ startup (* fraction (- total startup))) total))
+
 (defun choose-filtered-scan-path (table indexes conjuncts comparisons
-                                  &key (column-offset 0) join-relation-p outer-relations)
+                                  &key (column-offset 0) join-relation-p outer-relations limit)
   "Return the best unordered path and its filter cost when already computed."
   (let ((candidates
           (cons (make-select-scan-path :kind :seq-scan)
@@ -1273,7 +1420,8 @@ zoned timestamps across types by their internal representations."
                                when path collect path))
                        (unless (or join-relation-p (null conjuncts))
                          (nconc (expression-index-equality-paths table conjuncts indexes)
-                                (lossy-index-paths table indexes conjuncts)))))))
+                                (lossy-index-paths table indexes conjuncts)
+                                (unless outer-relations (bitmap-combinations table indexes conjuncts))))))))
     (when outer-relations
       (dolist (path (rest candidates))
         (let ((range (select-scan-path-range path)))
@@ -1283,11 +1431,14 @@ zoned timestamps across types by their internal representations."
     (cond
       ((null (rest candidates)) (first candidates))
       ((and (not join-relation-p) conjuncts)
-       (let ((best nil) (best-cost nil))
+       (let ((best nil) (best-cost nil)
+                        (fraction (bitmap-limit-fraction table candidates conjuncts limit)))
          (dolist (path candidates (values best best-cost))
-           (let ((cost (select-scan-filter-cost table path conjuncts)))
-             (when (or (null best-cost) (< cost best-cost))
-               (setf best path best-cost cost))))))
+           (multiple-value-bind (total rows startup) (select-scan-filter-cost table path conjuncts)
+             (declare (ignore rows))
+             (let ((cost (fractional-scan-cost total startup fraction)))
+               (when (or (null best-cost) (< cost best-cost))
+                 (setf best path best-cost cost)))))))
       (t (choose-cheapest-select-path table candidates)))))
 
 (defun planner-order-expression (entry targets)
@@ -1343,9 +1494,7 @@ bounds and quals. A shallow path copy alone would alter the original scan."
 
 (defun ordered-select-scan-cost (table path limit residual-p conjuncts)
   (multiple-value-bind (total rows startup) (select-scan-filter-cost table path conjuncts)
-    (if (or residual-p (>= limit rows))
-        total
-        (+ startup (* (- total startup) (/ limit rows))))))
+    (fractional-scan-cost total startup (and (not residual-p) (< limit rows) (/ limit rows)))))
 
 (defconstant +select-index-tid-bytes+ 6)
 
@@ -1457,7 +1606,7 @@ A longer order serves any aggregate whose keys form a prefix of that order."
         (shared-aggregate-index-order (getf prepared :aggregates)))))
   (let ((order (getf prepared :order))
         (limit (getf prepared :limit)))
-    (when (and order (not (getf prepared :with-ties-p))
+    (when (and (or order limit) (not (getf prepared :with-ties-p))
                (or (null limit) (typep limit '(integer 1))) (not (getf prepared :offset))
                (not (or (getf prepared :distinct) (getf prepared :has-having)
                         (getf prepared :windows) (getf prepared :set-functions))))
@@ -1477,7 +1626,7 @@ the immediate parent of a dependent LATERAL scan."
         (multiple-value-bind (fallback input-cost)
             (choose-filtered-scan-path table indexes conjuncts (when ranges-p comparisons)
                                        :column-offset column-offset :join-relation-p join-relation-p
-                                       :outer-relations outer-relations)
+                                       :outer-relations outer-relations :limit (unless order limit))
           (if order
               (choose-index-path-for-order table fallback order :targets targets :limit limit
                                                                 :conjuncts conjuncts :input-cost input-cost

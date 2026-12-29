@@ -1594,11 +1594,18 @@ the same TOAST provenance, partition slot mapping and presence as IndexScan."
                            (= (length (car scratch)) (length columns)) (car scratch)))
          (wire (unless (getf relation :partition-slots) (wire-text-slots-for-scan node)))
          (reader (index-scan-row-reader columns destination nil capture-p wire))
+         (metadata-map (and *query-plan-instrumentation-p* *cte-active-plan*
+                            (query-plan-metadata *cte-active-plan*)))
+         (metadata (and metadata-map (gethash node metadata-map)))
+         (stats (when metadata
+                  (or (plan-node-metadata-bitmap-stats metadata)
+                      (setf (plan-node-metadata-bitmap-stats metadata) (make-bitmap-scan-stats)))))
          (scan nil))
     (make-sql-iterator
      (lambda ()
        (unless scan
-         (setf scan (open-bitmap-heap table path snapshot environment (effective-query-work-memory-bytes))))
+         (setf scan (open-bitmap-heap table path snapshot environment (effective-query-work-memory-bytes)
+                                      stats (fourth node) (when stats (bitmap-input-observer metadata-map)))))
        (multiple-value-bind (page offset length infomask) (bitmap-heap-next scan)
          (when page
            (let ((*datum-origin-capture* capture-p))
@@ -2661,6 +2668,21 @@ The dynamic binding follows nested pulls without allocating per row."
     (incf (plan-node-metadata-actual-total-time-ticks metadata) elapsed)
     (when first-p
       (incf (plan-node-metadata-actual-startup-time-ticks metadata) elapsed))))
+
+(defun bitmap-input-observer (metadata-map)
+  "Account synchronous producers like pull nodes, with startup covering
+the entire collection and zero rows for Boolean map operations."
+  (lambda (node collect)
+    (let ((metadata (gethash node metadata-map))
+          (started (when (eq *query-plan-instrumentation-p* t)
+                     (funcall *statement-observation-clock*))))
+      (incf (plan-node-metadata-actual-loops metadata))
+      (unwind-protect
+           (incf (plan-node-metadata-actual-row-count metadata)
+                 (if *statement-resource-usage*
+                     (with-plan-resource-target (metadata *statement-resource-usage*) (funcall collect))
+                     (funcall collect)))
+        (when started (record-plan-pull-time metadata started t))))))
 
 (defun instrument-physical-plan-iterator (node input)
   "Count and time pulls from INPUT when execution instrumentation is enabled."

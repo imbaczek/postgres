@@ -98,7 +98,9 @@ that finish before the first heap row. Ignore non-index paths."
   (when path
     (case (select-scan-path-kind path)
       (:index-scan (funcall function path))
-      (:bitmap-heap-scan (funcall function (select-scan-path-key path))))))
+      (:bitmap-heap-scan (map-selected-index-paths function (select-scan-path-key path)))
+      ((:bitmap-and :bitmap-or)
+       (dolist (input (select-scan-path-key path)) (map-selected-index-paths function input))))))
 
 (defun toast-storage-nodes (toast)
   "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
