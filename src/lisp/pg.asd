@@ -155,6 +155,7 @@
                    (:file "partmaint")
                    (:file "partprune")))
      (:file "utils/adt/array-storage")
+     (:file "utils/adt/trigram")
      (:file "utils/adt/jsonb-gin")
      (:module "access/gin"
       :serial t
