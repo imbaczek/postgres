@@ -95,19 +95,20 @@ For :RELEASED verify that the final input's files disappeared before output."
       (format output "files=~d~%readers=~d~%writers=~d~%io=~d~%pages-before=~d~%"
               (length *resource-parking-paths*) readers writers io *resource-parking-page-prefix*))))
 
-(defun resource-parking-install (root after budget arena sql-promotion-p &rest minima)
+(defun resource-parking-install (root after budget arena promotion-backend-pid &rest minima)
   "Install test-only wrappers for the selected backend and parking point.
 Record executor resources and replace the setting call used to park the query.
 A later HUP reload restores the production functions."
   (parking-native-install root)
-  (let ((setting (symbol-function 'sql-setting-value))
-        (input-files nil)
-        (plan (symbol-function 'run-select-portal))
-        (heap (symbol-function 'heapam-scan))
-        (read-page (symbol-function 'buf-acquire-read-page))
-        (sort-arena (symbol-function 'call-with-query-sort-arena))
-        (finish-match (symbol-function 'query-match-map-finish))
-        (leases (symbol-function 'call-with-btree-relation-read-leases)))
+  (let* ((setting (symbol-function 'sql-setting-value))
+         (input-files nil)
+         (capture (lambda () (resource-parking-capture minima input-files)))
+         (plan (symbol-function 'run-select-portal))
+         (heap (symbol-function 'heapam-scan))
+         (read-page (symbol-function 'buf-acquire-read-page))
+         (sort-arena (symbol-function 'call-with-query-sort-arena))
+         (finish-match (symbol-function 'query-match-map-finish))
+         (leases (symbol-function 'call-with-btree-relation-read-leases)))
     (setf *resource-parking-visits* 0
           *resource-parking-index-node* nil
           *resource-parking-resumed* nil
@@ -188,8 +189,9 @@ A later HUP reload restores the production functions."
                     (assert (every #'probe-file input-files)))
                   (cond
                     ((/= *resource-parking-after* *resource-parking-visits*) "visited")
-                    (sql-promotion-p "promote")
-                    (t (prog1 (parking-native-wait) (setf *resource-parking-resumed* t)))))
+                    (promotion-backend-pid "promote")
+                    (t (prog1 (parking-native-wait-with-capture capture)
+                         (setf *resource-parking-resumed* t)))))
                 (funcall setting name missing-ok)))
           (symbol-function 'sql-setting-value) *parking-native-wrapper*
           (symbol-function 'run-select-portal) *resource-parking-plan-wrapper*
@@ -197,11 +199,9 @@ A later HUP reload restores the production functions."
           (symbol-function 'buf-acquire-read-page) *resource-parking-read-wrapper*
           (symbol-function 'call-with-query-sort-arena) *resource-parking-arena-wrapper*
           (symbol-function 'query-match-map-finish) *resource-parking-match-wrapper*
-          (symbol-function 'call-with-btree-relation-read-leases) *resource-parking-lease-wrapper*
-          *live-operation-parking-test-hook*
-          (lambda (point token)
-            (declare (ignore token))
-            (when (eq point :after-park) (resource-parking-capture minima input-files)))))
+          (symbol-function 'call-with-btree-relation-read-leases) *resource-parking-lease-wrapper*)
+    (when promotion-backend-pid
+      (resource-parking-install-sql-promotion root promotion-backend-pid capture)))
   t)
 
 (defun resource-parking-verify-cleanup ()
@@ -262,17 +262,27 @@ Clear the test hooks after verification."
   (assert (>= *resource-parking-repairs* minimum-repairs))
   (resource-parking-verify-cleanup))
 
-(defun resource-parking-install-sql-promotion (root backend-pid)
-  (let ((capture *live-operation-parking-test-hook*)
-        (open *live-operation-before-open-hook*)
-        (wait (symbol-function 'physical-promotion-wait-for-sql)))
+(defun resource-parking-install-sql-promotion (root backend-pid capture)
+  "Record the park that follows the selected reader's promotion request.
+A buffered output write can also park that reader before it calls pg_promote."
+  (let ((open *live-operation-before-open-hook*)
+        (wait (symbol-function 'physical-promotion-wait-for-sql))
+        (backend (lookup-backend backend-pid))
+        (promotion-token nil))
     (sql-promotion-test-install root backend-pid :normal)
-    (let ((park *live-operation-parking-test-hook*))
-      (setf *live-operation-parking-test-hook*
+    (let ((park *live-operation-parking-test-hook*)
+          (request *physical-promotion-test-hook*))
+      (setf *physical-promotion-test-hook*
+            (lambda (point)
+              (funcall request point)
+              (when (and (eq point :after-sql-request-close-before-wake)
+                         (eq *backend* backend))
+                (setf promotion-token *live-operation-current-token*)))
+            *live-operation-parking-test-hook*
             (lambda (point token)
-              (funcall park point token)
-              (when (and (eq point :after-park) (resource-parking-backend-p))
-                (funcall capture point token)
+              (when (and (eq point :after-park) (eq token promotion-token))
+                (funcall park point token)
+                (funcall capture)
                 (incf *parking-native-calls*)
                 (setf *parking-native-captured*
                       (list *backend* (backend-transaction-snapshot *backend*)
@@ -282,7 +292,7 @@ Clear the test hooks after verification."
     (setf (symbol-function 'physical-promotion-wait-for-sql)
           (lambda (deadline)
             (let ((result (funcall wait deadline)))
-              (when (and result (resource-parking-backend-p))
+              (when (and result (eq *backend* backend))
                 (parking-native-marker "sql-wait-completed")
                 (loop repeat 3000
                       until (probe-file (merge-pathnames "release" root))

@@ -514,60 +514,77 @@ while [ "$i" -le 2000 ]; do
     i=$((i + 1))
 done
 run -c "insert into drop_index_reader values $values" >/dev/null
-run -c "create index drop_index_reader_idx on drop_index_reader (i)" >/dev/null
-run -c "analyze drop_index_reader" >/dev/null
-{
-    printf "begin; explain select i from drop_index_reader where i = 1; select i from drop_index_reader where i = 1; select 'index-reader-ready';\n"
-    sleep 2
-    printf 'commit;\n'
-} | run > "$TMP/drop-index-reader.out" 2>&1 &
-READER=$!
-
-i=0
-while [ "$i" -lt 50 ]; do
-    if [ -f "$TMP/drop-index-reader.out" ] \
-            && grep -q index-reader-ready "$TMP/drop-index-reader.out"; then
-        break
-    fi
-    i=$((i + 1))
-    sleep 0.1
-done
-if [ "$i" -ge 50 ]; then
-    echo "unique-index-concurrency: index reader did not reach ready state" >&2
-    cat "$TMP/drop-index-reader.out" >&2
-    cat "$LOG" >&2
-    exit 1
-fi
-drop_reader_output=$(cat "$TMP/drop-index-reader.out")
-plan_contains_indented_node "$drop_reader_output" \
-    "Index Scan using drop_index_reader_idx on drop_index_reader" \
-    || {
-        echo "unique-index-concurrency: reader did not use the index" >&2
-        cat "$TMP/drop-index-reader.out" >&2
-        cat "$LOG" >&2
+check_drop_index_reader() {
+    setting=$1
+    expected=$2
+    reader_out="$TMP/drop-index-reader-$setting.out"
+    release="$TMP/commit-reader-$setting"
+    run -c "create index drop_index_reader_idx on drop_index_reader (i)" >/dev/null
+    run -c "vacuum analyze drop_index_reader" >/dev/null
+    # EXPLAIN also registers readers. Close that connection so the
+    # transaction holding up DROP has admitted only the real SELECT.
+    plan=$(run -v ON_ERROR_STOP=1 -c "set enable_indexonlyscan = $setting" \
+        -c "explain select i from drop_index_reader where i = 1")
+    plan_contains_indented_node "$plan" "$expected using drop_index_reader_idx on drop_index_reader" || {
+        echo "unique-index-concurrency: expected $expected, got $plan" >&2
         exit 1
     }
+    {
+        printf 'begin; set local enable_indexonlyscan = %s;\n' "$setting"
+        printf "select i from drop_index_reader where i = 1; select 'index-reader-ready';\n"
+        while [ -d "$TMP" ] && [ ! -f "$release" ]; do sleep 0.1; done
+        printf 'commit;\n'
+    } | run -v ON_ERROR_STOP=1 > "$reader_out" 2>&1 &
+    READER=$!
 
-run -c "drop index drop_index_reader_idx" > "$TMP/drop-index-reader-ddl.out" 2>&1 &
-DROPPER=$!
-assert_blocked "$DROPPER" "DROP INDEX behind an index reader" \
-    "$TMP/drop-index-reader-ddl.out"
-wait "$READER"
-READER=
-if ! wait "$DROPPER"; then
-    echo "unique-index-concurrency: DROP INDEX failed after the reader committed" >&2
-    cat "$TMP/drop-index-reader-ddl.out" >&2
-    cat "$LOG" >&2
-    exit 1
-fi
-DROPPER=
-plan=$(run -c "explain select i from drop_index_reader where i = 1")
-plan_contains_indented_node "$plan" "Seq Scan on drop_index_reader" \
-    || {
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if [ -f "$reader_out" ] && grep -qx index-reader-ready "$reader_out"; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ "$i" -ge 50 ] || ! grep -qx 1 "$reader_out"; then
+        echo "unique-index-concurrency: expected $expected to read row 1" >&2
+        cat "$reader_out" "$LOG" >&2
+        exit 1
+    fi
+
+    PGAPPNAME=drop-index-reader-ddl run -v ON_ERROR_STOP=1 -c "drop index drop_index_reader_idx" \
+        > "$TMP/drop-index-reader-ddl.out" 2>&1 &
+    DROPPER=$!
+    i=0
+    while [ "$i" -lt 50 ]; do
+        waiting=$(run -v ON_ERROR_STOP=1 -c "select wait_event_type, wait_event from pg_stat_activity
+            where application_name = 'drop-index-reader-ddl'")
+        if [ "$waiting" = 'Lock|transactionid' ]; then break; fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    if [ "$i" -ge 50 ]; then
+        echo "unique-index-concurrency: no transaction wait behind $expected, got $waiting" >&2
+        cat "$TMP/drop-index-reader-ddl.out" "$LOG" >&2
+        exit 1
+    fi
+    : > "$release"
+    wait "$READER"
+    READER=
+    if ! wait "$DROPPER"; then
+        echo "unique-index-concurrency: DROP INDEX failed after the reader committed" >&2
+        cat "$TMP/drop-index-reader-ddl.out" "$LOG" >&2
+        exit 1
+    fi
+    DROPPER=
+    plan=$(run -c "explain select i from drop_index_reader where i = 1")
+    plan_contains_indented_node "$plan" "Seq Scan on drop_index_reader" || {
         echo "unique-index-concurrency: dropped index remained in the SELECT path: $plan" >&2
         cat "$LOG" >&2
         exit 1
     }
+}
+check_drop_index_reader off "Index Scan"
+check_drop_index_reader on "Index Only Scan"
 run -c "drop table drop_index_reader" >/dev/null
 
 run -c "create table drop_reader_race (i int)" >/dev/null

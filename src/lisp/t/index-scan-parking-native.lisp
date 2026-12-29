@@ -12,6 +12,26 @@
 
 (defvar *index-parking-detached-leaves* 0)
 
+(defun index-parking-capture-tail (root expected)
+  (assert (notany #'btree-read-lease-active-p *btree-read-leases*))
+  (setf *index-parking-detached-leaves*
+        (count *index-parking-node* *index-parking-leaves* :key #'car))
+  (assert (>= *index-parking-detached-leaves* 2))
+  (assert (= 1 (length *select-index-scans*)))
+  (let* ((scan (first *select-index-scans*))
+         (spool (select-index-scan-spool scan))
+         (path (query-row-spool-pathname spool)))
+    (assert (null (select-index-scan-cursor scan)))
+    (assert (query-row-spool-sealed-p spool))
+    (assert (= (ceiling (* (1- expected) +select-index-tid-bytes+)
+                        +select-index-tid-chunk-bytes+)
+               (query-row-spool-count spool)))
+    (assert (probe-file path))
+    (setf *index-parking-paths* (list path))
+    (with-open-file (out (merge-pathnames "spools" root)
+                         :direction :output :if-exists :error)
+      (write-line (namestring path) out))))
+
 (defun index-parking-install (root expected)
   (parking-native-install root)
   (let ((original (symbol-function 'sql-setting-value))
@@ -39,32 +59,11 @@
                         (setf *index-parking-node*
                               (btree-equal-cursor-relfilenode
                                (select-index-scan-cursor (first *select-index-scans*))))
-                        (parking-native-wait))
+                        (parking-native-wait-with-capture
+                         (lambda () (index-parking-capture-tail root expected))))
                       "visited"))
                 (funcall original name missing-ok)))
-          (symbol-function 'sql-setting-value) *parking-native-wrapper*
-          *live-operation-parking-test-hook*
-          (lambda (point token)
-            (declare (ignore token))
-            (when (eq point :after-park)
-              (assert (notany #'btree-read-lease-active-p *btree-read-leases*))
-              (setf *index-parking-detached-leaves*
-                    (count *index-parking-node* *index-parking-leaves* :key #'car))
-              (assert (>= *index-parking-detached-leaves* 2))
-              (assert (= 1 (length *select-index-scans*)))
-              (let* ((scan (first *select-index-scans*))
-                     (spool (select-index-scan-spool scan))
-                     (path (query-row-spool-pathname spool)))
-                (assert (null (select-index-scan-cursor scan)))
-                (assert (query-row-spool-sealed-p spool))
-                (assert (= (ceiling (* (1- expected) +select-index-tid-bytes+)
-                                    +select-index-tid-chunk-bytes+)
-                           (query-row-spool-count spool)))
-                (assert (probe-file path))
-                (setf *index-parking-paths* (list path))
-                (with-open-file (out (merge-pathnames "spools" root)
-                                     :direction :output :if-exists :error)
-                  (write-line (namestring path) out)))))))
+          (symbol-function 'sql-setting-value) *parking-native-wrapper*))
   t)
 
 (defun index-parking-index-blocks ()
@@ -76,5 +75,5 @@
   (assert (>= *index-parking-detached-leaves* 2))
   (assert (not (eq *index-parking-load-wrapper* (symbol-function 'btree-equal-cursor-load-node))))
   (assert (every (lambda (path) (not (probe-file path))) *index-parking-paths*))
-  (setf *live-operation-parking-test-hook* nil)
+  (assert *index-parking-paths*)
   t)

@@ -106,8 +106,13 @@ def wait_until(predicate):
 
 def setup_indexed(connection):
     pads = ",".join(f"p{i} varchar(120)" for i in range(24))
-    query(connection, f"CREATE TABLE resource_outer_indexed (id integer PRIMARY KEY,label varchar(120),{pads})")
-    query(connection, f"CREATE TABLE resource_inner_indexed (id integer PRIMARY KEY,owner_id integer,tag varchar(120),{pads})")
+    # A maintenance catalog record must wait for parked snapshots.
+    # This schedule exercises replay of row changes through a live join.
+    query(connection, f"CREATE TABLE resource_outer_indexed (id integer PRIMARY KEY,label varchar(120),{pads}) "
+                      "WITH (autovacuum_enabled=false)")
+    query(connection, "CREATE TABLE resource_inner_indexed "
+                      f"(id integer PRIMARY KEY,owner_id integer,tag varchar(120),{pads}) "
+                      "WITH (autovacuum_enabled=false)")
     query(connection, "INSERT INTO resource_outer_indexed (id,label) VALUES " +
           ",".join(f"({i},'{MATCH_LABEL}')" for i in range(1, 97)))
     query(connection, "INSERT INTO resource_inner_indexed (id,owner_id,tag) VALUES " +
@@ -263,17 +268,16 @@ def run(base, root, source_port, target_port, target_pid):
                 assert any(index in row[0] for row in plan), (name, index, plan)
         query(reader, "SELECT set_config('pg_lisp.resource_effects','trace',false)")
         backend_pid = int(scalar(reader, "SELECT pg_backend_pid()"))
-        control(f'(load "{base}/t/live-operation-parking-native.lisp")')
-        control(f'(load "{base}/t/executor-parking-native.lisp")')
         sql_promotion = os.environ.get("RESOURCE_SQL_PROMOTION") == "1"
+        control(f'(load "{base}/t/live-operation-parking-native.lisp")')
+        if sql_promotion:
+            control(f'(load "{base}/t/promotion-sql-native.lisp")')
+        control(f'(load "{base}/t/executor-parking-native.lisp")')
         options = [case.get(key, 0) for key in ("files", "readers", "writers", "io")]
         arena = str(case["arena"]) if case.get("arena") else "nil"
         control(f'(resource-parking-install #p"{root}/" {case["after"]} '
-                f'{case.get("budget", 1)} {arena} {"t" if sql_promotion else "nil"} ' + " ".join(map(str, options)) +
+                f'{case.get("budget", 1)} {arena} {backend_pid if sql_promotion else "nil"} ' + " ".join(map(str, options)) +
                 f' {case.get("match_phase", ":any")} {case.get("index_scans", 0)})')
-        if sql_promotion:
-            control(f'(load "{base}/t/promotion-sql-native.lisp")')
-            control(f'(resource-parking-install-sql-promotion #p"{root}/" {backend_pid})')
         future = pool.submit(query, reader, case["query"])
         wait_until(lambda: (root / "parked").exists() or future.done())
         if future.done():

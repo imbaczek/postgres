@@ -30,25 +30,32 @@ def populate(connection):
         connection.query("INSERT INTO bounds VALUES " + tuples)
     connection.query("INSERT INTO bounds VALUES (12, NULL, 'null key')")
     connection.query("CREATE INDEX bounds_ix ON bounds (tenant, seq)")
-    connection.query("ANALYZE bounds")
+    connection.query("VACUUM ANALYZE bounds")
 
 
-def verify_bounds(connection):
+def verify_ordered_scan(connection, query, node, index, direction, count):
+    plan = explain_text(connection, "EXPLAIN " + query)
+    assert plan.startswith("Limit") and f"{node} using {index}" in plan, plan
+    scan = json.loads(connection.query("EXPLAIN (ANALYZE, FORMAT JSON) " + query)[0][0])[0]["Plan"]
+    while scan["Node Type"] != node:
+        [scan] = scan["Plans"]
+    assert scan["Scan Direction"] == ("Forward" if direction == "ASC" else "Backward")
+    assert scan["Actual Rows"] == count, scan
+    if node == "Index Only Scan":
+        assert scan["Heap Fetches"] == 0 and scan["Native Index Returns"] == count, scan
+
+
+def verify_bounds(connection, node):
     base = "SELECT seq FROM bounds WHERE tenant = 12"
     bounded = base + " AND 30 <= seq AND seq < 35"
-    assert "Index Scan using bounds_ix" in explain_text(connection, "EXPLAIN " + bounded)
+    assert f"{node} using bounds_ix" in explain_text(connection, "EXPLAIN " + bounded)
     assert sorted(connection.query(bounded)) == [[str(n)] for n in range(30, 35)]
     assert connection.query(bounded + " AND seq <= 29") == []
 
     for direction, expected in (("ASC", [["30"], ["31"]]), ("DESC", [["34"], ["33"]])):
         query = bounded + f" ORDER BY seq {direction} LIMIT 2"
-        plan = explain_text(connection, "EXPLAIN " + query)
-        assert "Index Scan using bounds_ix" in plan and plan.startswith("Limit"), plan
+        verify_ordered_scan(connection, query, node, "bounds_ix", direction, len(expected))
         assert connection.query(query) == expected
-        scan = json.loads(connection.query("EXPLAIN (FORMAT JSON) " + query)[0][0])[0]["Plan"]
-        while scan["Node Type"] != "Index Scan":
-            [scan] = scan["Plans"]
-        assert scan["Scan Direction"] == ("Forward" if direction == "ASC" else "Backward")
 
     nullable = base + " ORDER BY seq DESC LIMIT 2"
     assert connection.query(nullable) == [[None], ["99"]]
@@ -60,7 +67,7 @@ def verify_bounds(connection):
     ):
         query = base + f" ORDER BY seq {order} LIMIT 2"
         plan = explain_text(connection, "EXPLAIN " + query)
-        assert "Index Scan using bounds_ix" in plan and plan.startswith("Limit"), plan
+        assert f"{node} using bounds_ix" in plan and plan.startswith("Limit"), plan
         assert connection.query(query) == expected
 
 
@@ -127,7 +134,7 @@ def populate_split_ranges(connection):
     connection.query("ANALYZE range_changes")
 
 
-def verify_split_ranges(connection):
+def verify_split_ranges(connection, node):
     keys = [
         seq + (100 if marker < 600 else 0)
         for tenant, seq, marker in split_fixture_rows() if tenant == 2 and marker < 2500
@@ -139,9 +146,11 @@ def verify_split_ranges(connection):
             )[:7]]
             query = (f"SELECT seq FROM range_changes WHERE tenant = 2 AND seq >= {lower} AND seq < {upper} "
                      f"ORDER BY seq {direction} LIMIT 7")
-            plan = explain_text(connection, "EXPLAIN " + query)
-            assert plan.startswith("Limit") and "Index Scan using range_changes_ix" in plan, plan
-            heap_query = query.replace("tenant = 2", "tenant + 0 = 2").replace("ORDER BY seq", "ORDER BY seq + 0")
+            verify_ordered_scan(connection, query, node, "range_changes_ix", direction, len(expected))
+            # Every fixture marker is non-NULL and absent from the index.
+            # An expression on tenant alone still permits a full covering scan.
+            heap_query = query.replace("tenant = 2", "marker IS NOT NULL AND tenant + 0 = 2")
+            heap_query = heap_query.replace("ORDER BY seq", "ORDER BY seq + 0")
             assert "Seq Scan" in explain_text(connection, "EXPLAIN " + heap_query)
             assert connection.query(query) == connection.query(heap_query) == expected, query
 
@@ -256,6 +265,14 @@ def verify_reference(connection, reference):
             assert connection.query(query) == reference.query(query), query
 
 
+def verify_range_plans(connection):
+    for setting, node in (("off", "Index Scan"), ("on", "Index Only Scan")):
+        connection.query("SET enable_indexonlyscan = " + setting)
+        verify_bounds(connection, node)
+        verify_split_ranges(connection, node)
+    connection.query("RESET enable_indexonlyscan")
+
+
 def main(reference_bin=None):
     server = OwnedLisp()
     try:
@@ -263,11 +280,10 @@ def main(reference_bin=None):
         connection = Connection(server.port)
         try:
             populate(connection)
-            verify_bounds(connection)
+            populate_split_ranges(connection)
+            verify_range_plans(connection)
             verify_suspended_range(connection)
             verify_parameter_ranges(connection)
-            populate_split_ranges(connection)
-            verify_split_ranges(connection)
             verify_timestamp_acceptance(connection)
         finally:
             connection.close()
@@ -275,8 +291,7 @@ def main(reference_bin=None):
         server.start()
         connection = Connection(server.port)
         try:
-            verify_bounds(connection)
-            verify_split_ranges(connection)
+            verify_range_plans(connection)
             if reference_bin:
                 with reference_server(reference_bin) as reference:
                     verify_reference(connection, reference)

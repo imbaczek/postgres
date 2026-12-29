@@ -45,6 +45,15 @@ an extensionless destination."
     (assert (not (recovery-in-progress-p))))
   "resumed")
 
+(defun parking-native-wait-with-capture (capture)
+  "Inspect only the deliberate park. A standby can also park for a
+socket write by the replay observer or by the same reader on an earlier row."
+  (let ((*live-operation-parking-test-hook*
+          (lambda (point token)
+            (declare (ignore token))
+            (when (eq point :after-park) (funcall capture)))))
+    (parking-native-wait)))
+
 (defun parking-native-install (root)
   (let ((original (symbol-function 'sql-setting-value)))
     (setf *parking-native-root* root

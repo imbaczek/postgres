@@ -17,8 +17,9 @@ fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp = fixture["OwnedLisp"]
 Connection = fixture["Connection"]
 wait_for_file = fixture["wait_for_file"]
-WireError = import_module("parking_wire").WireError
-explain_text = import_module("parking_wire").explain_text
+wire = import_module("parking_wire")
+WireError = wire.WireError
+explain_text = wire.explain_text
 LISP = fixture["LISP"]
 parse, bind, frame = (fixture[name] for name in ("parse", "bind", "frame"))
 
@@ -886,11 +887,19 @@ def logical_rejects_missing_transactional_ddl(endpoint):
             Connection(target.port)
         ) as subscriber, (source.root / "unsupported-worker.log").open("wb") as log:
             writer.query("CREATE TABLE copy_rows (id int primary key)")
-            writer.query("SELECT pg_create_logical_replication_slot('copy_worker','pgoutput')")
-            slot_query = ("SELECT plugin, confirmed_flush_lsn FROM pg_replication_slots "
+            # Publisher preflight rejects a foreign slot before contacting the
+            # target. Give the target case an eligible native slot to protect.
+            if endpoint == "source":
+                plugin = "pgoutput"
+                writer.query("SELECT pg_create_logical_replication_slot('copy_worker','pgoutput')")
+            else:
+                plugin = "pg_lisp_transactional"
+                with contextlib.closing(wire.RawConnection(source.port, replication="database")) as client:
+                    client.query("CREATE_REPLICATION_SLOT copy_worker LOGICAL pg_lisp_transactional")
+            slot_query = ("SELECT plugin, confirmed_flush_lsn, restart_lsn FROM pg_replication_slots "
                           "WHERE slot_name='copy_worker'")
             original = writer.query(slot_query)
-            assert len(original) == 1 and original[0][0] == "pgoutput"
+            assert len(original) == 1 and original[0][0] == plugin
             command = [str(LISP / "pg-lisp-subscribe"), "--slot", "copy_worker",
                        "--source-port", str(source.port), "--target-port", str(target.port),
                        "--table", "copy_rows"]
