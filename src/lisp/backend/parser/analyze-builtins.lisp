@@ -927,13 +927,16 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
                         :result-type :bool :volatility :stable :strict-p t :implicit-arguments-p t
                         :evaluator evaluator)
                        (gethash name registry)))))
-    (loop for (type operator nil nil nil nil nil nil name nil nil nil nil nil right) in +sql-catalog-jsonb-predicates+
-          do (let ((op operator))
-               (push (make-scalar-builtin
-                      :name name :argument-types (list type (or right type)) :result-type :bool
-                      :volatility :immutable :strict-p t :implicit-arguments-p t
-                      :evaluator (lambda (a b) (sql-jsonb-predicate op a b)))
-                     (gethash name registry))))
+    (flet ((register-predicates (entries evaluator)
+             (loop for (type operator nil nil nil nil nil nil name nil nil nil nil nil right) in entries
+                   do (let ((op operator))
+                        (push (make-scalar-builtin
+                               :name name :argument-types (list type (or right type)) :result-type :bool
+                               :volatility :immutable :strict-p t :implicit-arguments-p t
+                               :evaluator (lambda (a b) (funcall evaluator op a b)))
+                              (gethash name registry))))))
+      (register-predicates +sql-catalog-jsonb-predicates+ 'sql-jsonb-predicate)
+      (register-predicates +sql-catalog-text-pattern-operators+ 'sql-like-operator))
     (loop for (type operator nil nil nil nil nil nil name) in +sql-catalog-array-predicate-operators+
           do (let ((op operator))
                (push (make-scalar-builtin
@@ -1224,7 +1227,7 @@ These identities let pg_proc expose the support references of admitted routines.
      (15996 "plpgsql_call_handler" () :language-handler :c :volatile nil #\u)
      (15997 "plpgsql_inline_handler" (:internal) :void :c :volatile t #\u)
      (15998 "plpgsql_validator" (:oid) :void :c :volatile t #\u))
-   (loop for (nil oid name types result) in (append +gin-jsonb-support+ +brin-minmax-support+)
+   (loop for (nil oid name types result) in (append +gin-jsonb-support+ (rest +gin-trigram-support+) +brin-minmax-support+)
          collect (list oid name types result :internal :immutable t #\s)))
   "Catalog-only support routines. PL/pgSQL callbacks use reserved virtual OIDs.")
 
@@ -1232,7 +1235,8 @@ These identities let pg_proc expose the support references of admitted routines.
   (append
    (loop for (oid name types nil language nil nil parallel) in +catalog-only-procedures+
          collect (list name types oid name parallel nil language))
-   (loop for (type nil nil nil nil oid nil nil name source nil nil nil nil right) in +sql-catalog-jsonb-predicates+
+   (loop for (type nil nil nil nil oid nil nil name source nil nil nil nil right)
+           in (append +sql-catalog-jsonb-predicates+ +sql-catalog-text-pattern-operators+)
          collect (list name (list type (or right type)) oid source))
    (loop for (oid name) in +sql-ri-trigger-procedures+
          collect (list name nil oid name))

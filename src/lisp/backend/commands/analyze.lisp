@@ -425,11 +425,11 @@ NULLs are excluded and equal keys keep physical order, as in analyze.c."
           (/ (float (- (* count xy) sum-squared) 1.0d0)
              (- (* count squares) sum-squared)))))))
 
-(defun analyze-jsonb-token-counts (counts value)
+(defun analyze-gin-token-counts (counts class value)
   "Count document frequencies, including structural false positives.
 Use bounded hash buckets for costing only. A collision can bias the
 planner toward a sequential scan but cannot remove a candidate."
-  (dolist (token (jsonb-gin-tokens value))
+  (dolist (token (gin-value-tokens class value))
     (let ((key (postgres-hash-octets token)))
       (when (or (< (hash-table-count counts) 4096) (gethash key counts))
         (incf (gethash key counts 0))))))
@@ -459,7 +459,13 @@ REMAINING limits decoded distribution values retained across all columns."
                             (analyze-physical-column-value table item index snapshot scratch))))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-p (planner-scalar-range-type-p type))
-         (tokens (when (eq type :jsonb) (make-hash-table)))
+         (token-class (cond ((eq type :jsonb) +gin-jsonb-opclass+)
+                            ((and (member type '(:text :varchar))
+                                  (some (lambda (item)
+                                          (and (trigram-index-p item) (eql (first (pg-index-columns item)) (1+ index))))
+                                        (table-indexes table)))
+                             +gin-trigram-opclass+)))
+         (tokens (when token-class (make-hash-table)))
          ;; Plain strings and byte vectors are bounded by the raw datum
          ;; cutoff. Reuse them for equality rechecks and MCVs. Decoded
          ;; arrays can be much larger, so keep just their row indexes.
@@ -480,7 +486,7 @@ REMAINING limits decoded distribution values retained across all columns."
                                          (analyze-statistics-value-equal-p
                                           value (value-at (car candidate))))
                                        (gethash key buckets))))
-                          (when tokens (analyze-jsonb-token-counts tokens value))
+                          (when tokens (analyze-gin-token-counts tokens token-class value))
                           (if entry (incf (cdr entry))
                               (let ((new (cons row-index 1)))
                                 (push new entries)

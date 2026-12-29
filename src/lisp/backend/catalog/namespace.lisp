@@ -2435,7 +2435,8 @@ handler result type, method description, and handler description.")
          when strategy
            collect (vector oid family (sql-native-signature-type-oid type)
                            (sql-native-signature-type-oid (or right type)) strategy (char-code #\s)
-                           operator (if (= family 4036) +sql-gin-access-method-oid+ +sql-btree-access-method-oid+) 0))
+                           operator (if (find family +lossy-index-classes+ :key #'third)
+                                        +sql-gin-access-method-oid+ +sql-btree-access-method-oid+) 0))
    (loop for (left nil operator nil nil nil nil nil nil nil nil nil strategy nil right)
            in +sql-catalog-comparison-operators+
          for (nil family nil base . types) = (assoc left +brin-minmax-members+)
@@ -2454,6 +2455,9 @@ handler result type, method description, and handler description.")
    (loop for (number procedure) in +gin-jsonb-support+
          for oid from 10289
          collect (vector oid 4036 (type-oid :jsonb) (type-oid :jsonb) number procedure))
+   (loop for (number procedure) in +gin-trigram-support+
+         for oid from 16026
+         collect (vector oid 16018 (type-oid :text) (type-oid :text) number procedure))
    (loop for (type family first) in +brin-minmax-members+
          for input = (type-oid type)
          append (loop for (number procedure) in +brin-minmax-support+
@@ -2471,9 +2475,9 @@ handler result type, method description, and handler description.")
    (loop for (oid name family nil type) in +sql-btree-operator-classes+
          collect (vector oid +sql-btree-access-method-oid+ name 11
                          +bootstrap-role-oid+ family type t (or (sql-btree-key-storage-description type) 0)))
-   (loop for (oid name family nil type method storage) in +lossy-index-classes+
+   (loop for (oid name family nil type method storage explicit) in +lossy-index-classes+
          collect (vector oid (index-am-oid (index-access-method method)) name 11
-                         +bootstrap-role-oid+ family (type-oid type) t (type-oid storage)))))
+                         +bootstrap-role-oid+ family (type-oid type) (not explicit) (type-oid storage)))))
 
 (defun sql-operator-family-rows ()
   (let ((seen (make-hash-table)))
@@ -3074,6 +3078,10 @@ and synthesized array coercions without a pg_cast row are omitted.")
   (or (pg-column-collation-oid column)
       (sql-type-collation-oid (pg-column-type column))))
 
+(defun trigram-column-collation-p (column)
+  (member (sql-column-collation-oid column)
+          (list +sql-default-collation-oid+ +sql-c-collation-oid+ +sql-posix-collation-oid+)))
+
 (defun sql-type-is-visible (oid)
   "Report whether the effective path resolves the type's catalog name to OID."
   (let* ((type (sql-type-from-oid oid))
@@ -3420,11 +3428,13 @@ Ordinary indexes have no predicate and need no table lookup."
            (loop for key in (index-key-specifications index) for number from 1
                  for names = (pg-index-key-names index) then (cdr names)
                  for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
+                 for storage = (and (eq :gin (pg-index-method index))
+                                    (seventh (assoc (pg-index-opclass index) +lossy-index-classes+)))
                  do (push (if column
                               (sql-attribute-row (pg-index-oid index) (or (car names) (pg-column-name column))
-                                                 (if (eq :gin (pg-index-method index)) :text (pg-column-type column))
-                                                 number (pg-column-typmod column)
-                                                 nil (pg-column-effective-storage column) nil nil nil
+                                                 (or storage (pg-column-type column))
+                                                 number (if storage -1 (pg-column-typmod column))
+                                                 nil (unless storage (pg-column-effective-storage column)) nil nil nil
                                                  (sql-column-collation-oid column) t)
                               (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
                                                  number (expr-typmod key) nil nil nil nil nil

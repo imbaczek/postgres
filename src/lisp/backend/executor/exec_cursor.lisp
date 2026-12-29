@@ -1566,18 +1566,19 @@ Projection and slice demands use parent attribute numbers."
 Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
   (let* ((table (getf relation :table))
          (path (physical-scan-path node relation))
+         (block-path (and (block-range-index-p (select-scan-path-index path)) path))
          (destination (and scratch (not (getf relation :join-order-base))
                            (not (getf relation :row-source))
                            (= (length (car scratch)) (length (pg-class-columns table)))
                            (car scratch))))
-    (when (block-range-index-p (select-scan-path-index path))
+    (when (or block-path (gin-full-scan-required-p path))
       ;; A fused TID projection cannot run on whole pages. Decline the
       ;; shortcut so its caller keeps the ordinary filter and projection.
       (return-from make-physical-index-iterator
         (unless project-visible
           (if (getf relation :partition-slots)
-              (make-partition-heap-iterator node relations relation :block-path path)
-              (make-sequential-select-scan-iterator node relations relation :block-path path
+              (make-partition-heap-iterator node relations relation :block-path block-path)
+              (make-sequential-select-scan-iterator node relations relation :block-path block-path
                                                                             :rejector rejector :scratch scratch
                                                                             :ephemeral-slot ephemeral-slot)))))
     (make-select-index-scan-iterator

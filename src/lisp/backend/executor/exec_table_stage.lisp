@@ -435,7 +435,7 @@ Classify the result as reloptions only when every effective edit permits reuse."
             (pg-column-storage column) nil)
       (dolist (index indexes)
         (when (and (not (btree-index-p index)) (member attnum (pg-index-columns index)))
-          (setf (pg-index-opclass index) (lossy-index-class (pg-index-method index) target-type))))
+          (setf (pg-index-opclass index) (lossy-index-class (pg-index-method index) column (index-opclass-name index)))))
       (loop for copy across columns do (setf (pg-column-missing-value copy) +null+))
       (let ((raw (or using (list :column name))))
         (let ((expression (analyze-stored-expression raw :check source)))

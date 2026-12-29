@@ -128,3 +128,52 @@ uninterrupted interior literal so a missing extractor fails every trial."
   (dolist (pattern '("A\\%b" "a\\_B" "a\\\\b" "a!B" "a猫b"))
     (rove:ok (equalp (trigram-set pattern t) (trigram-set "a b")) pattern))
   (rove:ok (null (trigram-set "abc\\" t))))
+
+(defun trigram-test-posting (tids)
+  "Use the normal inline TID encoding without opening a relation."
+  (let* ((token (index-key-buffer 1 nil))
+         (item (gin-leaf-entry token tids nil)))
+    (make-gin-posting-cursor :page item :position (+ 2 (length token)) :end (length item))))
+
+(cl-spec:defproperty gin-posting-cutoff-matches-direct-count
+    ((seed (range integer 1 65536)) (count (range integer 1 12))
+                                    (percent (range integer 1 100)) (after (range integer 0 16)))
+  (:about gin-next-tid)
+  (:trials (:normal 1024))
+  (let* ((threshold (/ percent 100d0))
+         (minimum (trigram-minimum-matches count threshold))
+         (counts (make-array 34 :initial-element 0))
+         (postings
+           (loop repeat count
+                 for keys = (loop for i from 1 to 33
+                                  do (setf seed (mod (+ (* seed 1103515245) 12345) #x80000000))
+                                  when (or (= i 33) (logbitp 18 seed))
+                                    collect i and do (incf (aref counts i)))
+                 collect (trigram-test-posting keys)))
+         (scan (make-gin-scan :cursors postings :minimum minimum :after after))
+         (expected (loop for i from (1+ after) to 33
+                         when (>= (/ (float (aref counts i) 1f0) (float count 1f0)) threshold)
+                           collect i)))
+    (unwind-protect
+         (equal expected (loop repeat 34 for tid = (gin-next-tid scan) while tid collect tid))
+      (gin-close-scan scan))))
+
+(rove:deftest gin-trigram-posting-merge
+    (unit-check-property 'gin-posting-cutoff-matches-direct-count
+                         :seed 2504 :profile :normal :expected-trials 1024)
+  (rove:ok (= 1 (trigram-minimum-matches 3 0.33333334d0)))
+  (rove:ok (= 2 (trigram-minimum-matches 3 0.33333335d0)))
+  (rove:ok (= 0 (trigram-minimum-matches 12 0d0)))
+  (rove:ok (null (trigram-gin-query "%ab%" nil)))
+  (rove:ok (null (trigram-gin-query "" t)))
+  (rove:ok (null (trigram-gin-tokens +null+)))
+  (let ((query (trigram-gin-query "abcabcabc" t)))
+    (rove:ok (= 6 (length (gin-query-tokens query))))
+    (rove:ok (= 2 (gin-query-minimum query))))
+  (dolist (collation '(100 950 951))
+    (dolist (type '(:text :varchar))
+      (let ((column (make-pg-column :type type :collation-oid collation)))
+        (rove:ok (= +gin-trigram-opclass+ (lossy-index-class :gin column "gin_trgm_ops")))
+        (rove:ok (signals-sqlstate-p "42704" (lossy-index-class :gin column))))))
+  (rove:ok (signals-sqlstate-p "0A000"
+                               (lossy-index-class :gin (make-pg-column :type :text :collation-oid 962) "gin_trgm_ops"))))

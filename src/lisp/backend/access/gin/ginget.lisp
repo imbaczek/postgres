@@ -63,46 +63,60 @@ right links past pages emptied by VACUUM."
                                    (gin-read-page node right page)))
              (setf may-jump nil))))
 
-(defstruct gin-scan node mode cursors after)
+(defstruct gin-scan node minimum cursors after)
 
-(defun gin-open-scan (index query &optional (after 0))
+(defun gin-query-minimum (query)
+  "Resolve the number of matching postings once per logical scan. Count
+all query keys, including those absent from the index."
+  (let ((count (length (gin-query-tokens query))))
+    (ecase (gin-query-mode query)
+      (:and count)
+      (:or 1)
+      (:similarity (trigram-minimum-matches count (session-trigram-threshold))))))
+
+(defun gin-open-scan (index query &optional (after 0) (minimum (gin-query-minimum query)))
   "Open under an index read lease. AFTER is the last candidate handed
 to the heap layer, whether or not its tuple passed the recheck."
+  (assert (plusp minimum))
   (let* ((node (gin-check-meta index))
-         (mode (gin-query-mode query))
+         (all-p (= minimum (length (gin-query-tokens query))))
          (cursors
            (loop for token in (gin-query-tokens query)
                  for cursor = (gin-open-posting node token (1+ after))
                  when cursor collect cursor
-                   else when (eq mode :and) do (return nil))))
-    (make-gin-scan :node node :mode mode :cursors cursors :after after)))
+                   else when all-p do (return nil))))
+    (make-gin-scan :node node :minimum minimum :after after
+                   :cursors (when (>= (length cursors) minimum) cursors))))
 
 (defun gin-next-tid (scan)
-  "Return one distinct candidate. OR advances all equal inputs on the
-next call. AND keeps raising the lower bound until every input agrees."
-  (let ((node (gin-scan-node scan))
-        (cursors (gin-scan-cursors scan))
-        (target (1+ (gin-scan-after scan))))
+  "Emit the least remaining TID in at least MINIMUM postings. If every
+cursor must agree, jump directly to the greatest lower bound. Otherwise
+count equal minima and advance all their cursors together."
+  (let* ((node (gin-scan-node scan))
+         (cursors (gin-scan-cursors scan))
+         (minimum (gin-scan-minimum scan))
+         (all-p (= minimum (length cursors)))
+         (target (1+ (gin-scan-after scan))))
     (when cursors
-      (let ((next
-              (ecase (gin-scan-mode scan)
-                (:or
-                 (let ((best nil))
-                   (dolist (cursor cursors best)
-                     (let ((tid (gin-posting-seek node cursor target)))
-                       (when (and tid (or (null best) (< tid best)))
-                         (setf best tid))))))
-                (:and
-                 (loop for attempt from 1
-                       for start = target
-                       ;; An interleaved but disjoint pair may never emit a TID.
-                       do (when (zerop (logand attempt 127)) (check-for-interrupts))
-                          (dolist (cursor cursors)
-                            (let ((tid (gin-posting-seek node cursor target)))
-                              (unless tid (return-from gin-next-tid nil))
-                              (setf target tid)))
-                       when (= start target) return target)))))
-        (when next (setf (gin-scan-after scan) next))))))
+      (loop for attempt from 1
+            do (when (zerop (logand attempt 127)) (check-for-interrupts))
+               (if all-p
+                   (let ((start target))
+                     (dolist (cursor cursors)
+                       (let ((tid (gin-posting-seek node cursor target)))
+                         (unless tid (return-from gin-next-tid nil))
+                         (setf target tid)))
+                     (when (= start target) (return (setf (gin-scan-after scan) target))))
+                   (let ((best nil) (matches 0) (live 0))
+                     (dolist (cursor cursors)
+                       (let ((tid (gin-posting-seek node cursor target)))
+                         (when tid
+                           (incf live)
+                           (cond ((or (null best) (< tid best)) (setf best tid matches 1))
+                                 ((= tid best) (incf matches))))))
+                     (when (< live minimum) (return nil))
+                     (when (>= matches minimum) (return (setf (gin-scan-after scan) best)))
+                     (setf target (1+ best))))))))
 
 (defun gin-close-scan (scan)
   "Release the scan's references to its owned posting pages."

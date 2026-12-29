@@ -128,6 +128,13 @@ already in TID order. A batch writer may reuse slots on older pages."
             (gin-insert-groups-unlocked index groups))
           (gin-insert-groups-unlocked index groups)))))
 
+(defun gin-value-tokens (class value)
+  "One ordered set for the single-row writer and ANALYZE. The bulk
+writer streams unsorted JSONB through its own duplicate elimination."
+  (ecase class
+    (#.+gin-jsonb-opclass+ (jsonb-gin-tokens value))
+    (#.+gin-trigram-opclass+ (trigram-gin-tokens value))))
+
 (defun call-with-gin-accumulator (index scan &key building-p)
   "Accumulate one posting per token and TID in bounded memory. Testing
 the most recent TID avoids a per-document sort. A flush can split one
@@ -135,7 +142,7 @@ large document, so merging with existing postings also removes duplicates."
   (let* ((groups (make-hash-table :test #'equalp))
          (capacity (min (effective-query-work-memory-bytes) (* 1024 1024)))
          (available capacity))
-    (flet ((add (jsonb tid)
+    (flet ((add (value tid)
              (flet ((emit (token)
                       (let ((group (gethash token groups)))
                         (cond ((not group)
@@ -148,14 +155,16 @@ large document, so merging with existing postings also removes duplicates."
                         (gin-flush-accumulator index groups building-p)
                         (setf available capacity))))
                (declare (dynamic-extent #'emit))
-               (map-jsonb-gin-tokens jsonb #'emit))))
+               (if (trigram-index-p index)
+                   (mapc #'emit (trigram-gin-tokens value))
+                   (map-jsonb-gin-tokens value #'emit)))))
       (declare (dynamic-extent #'add))
       (funcall scan #'add))
     (gin-flush-accumulator index groups building-p)))
 
 (defun gin-insert-unlocked (index value block offset)
   (let ((tid (btree-tid-key block offset)))
-    (gin-insert-groups-unlocked index (loop for token in (jsonb-gin-tokens value) collect (list token tid)))))
+    (gin-insert-groups-unlocked index (loop for token in (gin-value-tokens (pg-index-opclass index) value) collect (list token tid)))))
 
 (defun gin-insert-batch-unlocked (index keys position stride tids)
   (call-with-gin-accumulator

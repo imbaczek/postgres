@@ -474,13 +474,20 @@ defaults to the left input type.")
   "pg_operator and pg_amop identities for jsonb_ops. The commutator
 of containment is callable but cannot use the index with a column on the left.")
 
+(defparameter +sql-catalog-text-pattern-operators+
+  '((:text "~~" 1209 0 1210 850 1819 1825 "textlike" "textlike" 16020 16018 3)
+    (:text "!~~" 1210 0 1209 851 1822 1828 "textnlike" "textnlike")
+    (:text "~~*" 1627 0 1628 1633 1814 1816 "texticlike" "texticlike" 16021 16018 4)
+    (:text "!~~*" 1628 0 1627 1634 1815 1817 "texticnlike" "texticnlike"))
+  "Only the positive text pattern operators are gin_trgm_ops strategies.")
+
 (defparameter +sql-catalog-binary-operators+
   (append '((:aclitem "=" 974 974 0 1062 101 105 "aclitemeq" "aclitem_eq" nil nil nil t)
             (:aclitem-array "+" 966 0 0 1035 0 0 "aclinsert" "aclinsert" nil nil nil nil :aclitem :aclitem-array)
             (:aclitem-array "-" 967 0 0 1036 0 0 "aclremove" "aclremove" nil nil nil nil :aclitem :aclitem-array)
             (:aclitem-array "@>" 968 0 0 1037 0 0 "aclcontains" "aclcontains" nil nil nil nil :aclitem)
             (:text "^@" 3877 0 0 3696 3437 3438 "starts_with" "text_starts_with")
-            (:text "%" 16016 16016 0 16015 5040 5041 "similarity_op" "similarity_op")
+            (:text "%" 16016 16016 0 16015 5040 5041 "similarity_op" "similarity_op" 16019 16018 1)
             (:pg-lsn "-" 3228 0 0 3237 0 0 "pg_lsn_mi" "pg_lsn_mi" nil nil nil nil :pg-lsn :numeric)
             (:pg-lsn "+" 5025 5026 0 5022 0 0 "pg_lsn_pli" "pg_lsn_pli" nil nil nil nil :numeric :pg-lsn)
             (:numeric "+" 5026 5025 0 5023 0 0 "numeric_pl_pg_lsn" "" nil nil nil nil :pg-lsn :pg-lsn)
@@ -489,6 +496,7 @@ of containment is callable but cannot use the index with a column on the left.")
           +sql-catalog-bit-binary-operators+
           +sql-catalog-array-predicate-operators+
           +sql-catalog-jsonb-predicates+
+          +sql-catalog-text-pattern-operators+
           +sql-catalog-comparison-operators+)
   "Binary operator catalog rows share the comparison metadata layout.
 An optional result type after the right input type overrides the default BOOL.")

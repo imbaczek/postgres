@@ -32,15 +32,28 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
 (defun block-range-index-p (index)
   (eq (index-am-candidates (index-access-method (pg-index-method index))) :block-range))
 
+(defconstant +gin-jsonb-opclass+ 10091)
+
+(defconstant +gin-trigram-opclass+ 16017)
+
+(defstruct (gin-query (:constructor make-gin-query (mode tokens)))
+  "Unique search tokens and the rule for admitting a candidate. Similarity
+depends on a session threshold read at execution. A successful probe still
+requires a visible heap tuple and the full SQL predicate."
+  (mode :and :type (member :and :or :similarity) :read-only t)
+  (tokens nil :type list :read-only t))
+
 (defparameter +lossy-index-classes+
   '((10091 "jsonb_ops" 4036 "jsonb_ops" :jsonb :gin :text)
+    (16017 "gin_trgm_ops" 16018 "gin_trgm_ops" :text :gin :int4 :explicit)
     (10099 "int8_minmax_ops" 4054 "integer_minmax_ops" :int8 :brin :int8)
     (10102 "int2_minmax_ops" 4054 "integer_minmax_ops" :int2 :brin :int2)
     (10105 "int4_minmax_ops" 4054 "integer_minmax_ops" :int4 :brin :int4)
     (10137 "date_minmax_ops" 4059 "datetime_minmax_ops" :date :brin :date)
     (10140 "timestamp_minmax_ops" 4059 "datetime_minmax_ops" :timestamp :brin :timestamp)
     (10143 "timestamptz_minmax_ops" 4059 "datetime_minmax_ops" :timestamptz :brin :timestamptz))
-  "Default class and family OIDs and names, input type, method and stored key type.")
+  "Class and family OIDs and names, input type, method and stored key type.
+An optional :explicit marks a nondefault class.")
 
 (declaim (inline btree-index-p))
 
@@ -55,6 +68,14 @@ cursor returns. A lossy candidate never supplies order or proves a qual."
     (6 3488 "gin_triconsistent_jsonb" (:internal :int2 :jsonb :int4 :internal :internal :internal) :char))
   "Support numbers and catalog signatures for the GIN jsonb_ops family.
 The native token and consistency routines use Lisp calling conventions.")
+
+(defparameter +gin-trigram-support+
+  '((1 351)
+    (2 16022 "gin_extract_value_trgm" (:text :internal) :internal)
+    (3 16023 "gin_extract_query_trgm" (:text :internal :int2 :internal :internal :internal :internal) :internal)
+    (4 16024 "gin_trgm_consistent" (:internal :int2 :text :int4 :internal :internal :internal :internal) :bool)
+    (6 16025 "gin_trgm_triconsistent" (:internal :int2 :text :int4 :internal :internal :internal) :char))
+  "pg_trgm reuses the existing btint4cmp procedure for support number 1.")
 
 (defparameter +brin-minmax-support+
   '((1 3383 "brin_minmax_opcinfo" (:internal) :internal)
@@ -80,6 +101,24 @@ right types in pg_amop.dat order. Each pair uses B-tree strategies 1–5.")
   (find-if (lambda (entry) (and (eq (sixth entry) method) (string= name (second entry))))
            +lossy-index-classes+))
 
+(defun trigram-index-p (index)
+  (eql (pg-index-opclass index) +gin-trigram-opclass+))
+
+(defun index-opclass-name (index &optional include-default)
+  "Keep explicit classes in deparsed and rebuilt indexes. A default
+class can be reselected for the new column type during ALTER TYPE."
+  (let ((entry (assoc (pg-index-opclass index) +lossy-index-classes+)))
+    (when (or include-default (eighth entry)) (second entry))))
+
+(defun lossy-index-column-compatible-p (entry column)
+  "Use the same input and locale test at definition and recovery. Varchar
+relabels to text without changing bytes. Only C character semantics have
+been qualified for trigram extraction."
+  (let ((type (pg-column-type column)))
+    (if (= (first entry) +gin-trigram-opclass+)
+        (and (member type '(:text :varchar)) (trigram-column-collation-p column))
+        (eq type (fifth entry)))))
+
 (defun supported-index-options-p (ast)
   "Check the method-specific part of a parsed or replicated CREATE INDEX."
   (let ((method (getf ast :method :btree))
@@ -97,19 +136,23 @@ right types in pg_amop.dat order. Each pair uses B-tree strategies 1–5.")
                      (named-lossy-index-class method class)))
             (or (null pages) (and (eq method :brin) (valid-pages-per-range-p pages))))))))
 
-(defun lossy-index-class (method type &optional name)
+(defun lossy-index-class (method column &optional name)
   "Resolve a default or explicitly named class for a single attribute."
-  (let ((entry (if name
-                   (named-lossy-index-class method name)
-                   (find-if (lambda (entry) (and (eq (sixth entry) method) (eq type (fifth entry))))
-                            +lossy-index-classes+))))
+  (let* ((type (pg-column-type column))
+         (entry (if name
+                    (named-lossy-index-class method name)
+                    (find-if (lambda (item)
+                               (and (eq (sixth item) method) (not (eighth item)) (eq type (fifth item))))
+                             +lossy-index-classes+))))
     (unless entry
       (if name
           (ereport "42704" "operator class ~s does not exist for access method ~a"
                    name (string-downcase method))
           (ereport "42704" "data type ~a has no default operator class for access method ~a"
                    (string-downcase type) (string-downcase method))))
-    (unless (eq (fifth entry) type)
+    (unless (lossy-index-column-compatible-p entry column)
+      (when (and (= (first entry) +gin-trigram-opclass+) (member type '(:text :varchar)))
+        (ereport "0A000" "gin_trgm_ops requires a C collation"))
       (ereport "42804" "operator class ~s does not accept data type ~a" name (string-downcase type)))
     (first entry)))
 
@@ -119,7 +162,7 @@ right types in pg_amop.dat order. Each pair uses B-tree strategies 1–5.")
     (if (eq method :btree)
         (progn (check-index-definition table columns) nil)
         (lossy-index-class method
-                           (pg-column-type (aref (pg-class-columns table) (1- (first columns))))
+                           (aref (pg-class-columns table) (1- (first columns)))
                            (getf ast :opclass)))))
 
 (defun make-plain-index-definition (table ast columns)
@@ -153,7 +196,8 @@ The catalog and relfile carry independent identities. Check the latter on page a
                                        (index-has-expressions-p index)))
                               (consp (pg-index-columns index)) (null (rest (pg-index-columns index)))
                               (catalog-index-owner-compatible-p index owner)
-                              (eq (fifth entry) (first (index-types index owner))))
+                              (lossy-index-column-compatible-p
+                               entry (aref (pg-class-columns owner) (1- (first (pg-index-columns index))))))
                    (ereport "XX001" "invalid access method or operator class for index ~s"
                             (pg-index-name index)))))))
 

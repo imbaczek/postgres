@@ -351,6 +351,13 @@ A temporary repair group would release its leases before the next iterator pull.
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 
+(defun gin-full-scan-required-p (path)
+  "A bound or cached similarity plan may start at threshold zero. Rows
+without any postings must then reach the scalar predicate as well."
+  (and (trigram-index-p (select-scan-path-index path))
+       (eq (gin-query-mode (select-scan-path-key path)) :similarity)
+       (zerop (session-trigram-threshold))))
+
 (defun make-lossy-index-puller (path &optional heap-blocks)
   "Return NEXT and CLOSE for heap candidates in physical order.
 A TID scan returns one packed TID. A block scan needs HEAP-BLOCKS
@@ -364,6 +371,9 @@ The registered snapshot protects every still-visible heap version."
          (node (pg-index-relfilenode index))
          (method (index-access-method (pg-index-method index)))
          (ranges-p (eq (index-am-candidates method) :block-range))
+         ;; Reopening after a lease change must preserve the initial
+         ;; threshold, even if SET LOCAL ran while a portal was parked.
+         (minimum (unless ranges-p (gin-query-minimum (select-scan-path-key path))))
          (items (make-array (if ranges-p (* 2 +select-index-tid-chunk-size+) +select-index-tid-chunk-size+) :element-type '(unsigned-byte 64)))
          (cursor nil)
          (lease nil)
@@ -381,9 +391,8 @@ The registered snapshot protects every still-visible heap version."
                  (unless (and cursor (eq current lease))
                    (retire)
                    (setf lease current
-                         cursor (if ranges-p
-                                    (funcall (index-am-open method) index (select-scan-path-key path) resume-position heap-blocks)
-                                    (funcall (index-am-open method) index (select-scan-path-key path) resume-position)))))
+                         cursor (funcall (index-am-open method) index (select-scan-path-key path)
+                                         resume-position (if ranges-p heap-blocks minimum)))))
                (setf pos 0 count 0)
                (loop repeat +select-index-tid-chunk-size+
                      do (multiple-value-bind (item end) (funcall (index-am-next method) cursor)

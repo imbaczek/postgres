@@ -1173,7 +1173,11 @@ This configuration path does not take live admission or the code reload lock."
                 return (format nil "~d~a" (/ value multiplier) unit)))))
 
 (defun startup-check-session-setting (name)
-  "Reject SQL changes to POSTMASTER, SIGHUP and internal settings with 55P02."
+  "Check reserved names and SQL changes to server-only settings."
+  ;; pg_trgm calls MarkGUCPrefixReserved after installing its descriptors.
+  (when (and (uiop:string-prefix-p "pg_trgm." name) (not (find-session-setting name)))
+    (ereport "42602" "invalid configuration parameter name ~s" name
+             :detail "\"pg_trgm\" is a reserved prefix."))
   (when (and *backend* (string= name "temp_file_limit"))
     (let* ((user (backend-startup-user *backend*))
            (role (and user (authentication-committed-role user))))

@@ -1114,10 +1114,50 @@ SQL at plan time or capture a parameter from an earlier Bind."
                     (every (lambda (item) (eq (first item) :const)) (second right)))
            (map 'vector #'second (second right))))))))
 
-(defun gin-constant-query (qual attnum)
+(defun trigram-column-p (expression attnum)
+  "Recognize a bare column or the binary-compatible varchar relabel."
+  (let ((column (varchar-text-column-argument expression)))
+    (and (eq (first column) :col) (eql (second column) attnum)
+         (member (expr-type column) '(:text :varchar)))))
+
+(defun trigram-literal-pattern (expression)
+  "Normalize the parser's ESCAPE call only for two literal text inputs.
+Leave invalid escapes to the scalar predicate at execution."
+  (case (first expression)
+    (:const (and (stringp (second expression)) (second expression)))
+    (:func
+     (when (and (string= (second expression) "like_escape")
+                (equal (getf (cdddr expression) :builtin-argument-types) '(:text :text))
+                (every (lambda (item) (and (eq (first item) :const) (stringp (second item))))
+                       (third expression)))
+       (handler-case
+           (sql-like-escape (second (first (third expression))) (second (second (third expression))))
+         (pg-error () nil))))))
+
+(defun trigram-constant-query (qual attnum)
+  "LIKE and ILIKE are directional. Similarity is commutative. Never
+capture an earlier Bind's parameter or recognize a user-defined function."
+  (case (first qual)
+    (:binop
+     (when (and (member (second qual) '("~~" "~~*") :test #'equal)
+                (trigram-column-p (third qual) attnum))
+       (let ((pattern (trigram-literal-pattern (fourth qual))))
+         (when pattern (trigram-gin-query pattern nil)))))
+    (:func
+     (when (getf (cdddr qual) :trigram-operator-p)
+       (destructuring-bind (left right) (third qual)
+         (when (eq (first left) :const) (rotatef left right))
+         (when (and (trigram-column-p left attnum)
+                    (eq (first right) :const) (stringp (second right)))
+           (trigram-gin-query (second right) t)))))))
+
+(defun gin-constant-query (qual index)
   "Opening a posting cursor retains up to one page per token."
-  (let* ((value (jsonb-column-literal qual))
-         (query (and value (eql (second (third qual)) attnum) (jsonb-gin-query (second qual) value))))
+  (let* ((attnum (first (pg-index-columns index)))
+         (query (if (trigram-index-p index)
+                    (trigram-constant-query qual attnum)
+                    (let ((value (jsonb-column-literal qual)))
+                      (and value (eql (second (third qual)) attnum) (jsonb-gin-query (second qual) value))))))
     (when (and query (<= (* +blcksz+ (length (gin-query-tokens query))) (effective-query-work-memory-bytes)))
       query)))
 
@@ -1128,8 +1168,12 @@ at most its shortest posting. A disjunction may visit every input row."
          (frequencies (and stats (pg-column-statistics-gin-token-frequencies stats))))
     (flet ((frequency (token)
              (or (cdr (assoc (postgres-hash-octets token) frequencies)) 0.001d0)))
-      (min 1.0d0 (reduce (if (eq (gin-query-mode query) :and) #'min #'+)
-                         (gin-query-tokens query) :key #'frequency)))))
+      (let ((tokens (gin-query-tokens query)))
+        (if (eq (gin-query-mode query) :and)
+            (reduce #'min tokens :key #'frequency)
+            ;; Each surviving TID accounts for at least MINIMUM hits.
+            (min 1.0d0 (/ (reduce #'+ tokens :key #'frequency)
+                          (max 1 (gin-query-minimum query)))))))))
 
 (defun brin-candidate-fraction (table index selectivity)
   "Estimate whole ranges, as in brincostestimate. Use the absolute
@@ -1187,7 +1231,7 @@ zoned timestamps across types by their internal representations."
                    (:gin
                     (loop with attnum = (first (pg-index-columns index))
                           for qual in conjuncts
-                          for query = (gin-constant-query qual attnum)
+                          for query = (gin-constant-query qual index)
                           when query
                             collect (make-select-scan-path
                                      :kind :index-scan :index index :qual qual :key query

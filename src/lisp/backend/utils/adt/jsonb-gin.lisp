@@ -77,12 +77,6 @@ absent from these keys, so candidates require the original predicate recheck."
     (map-jsonb-gin-tokens jsonb (lambda (token) (push token tokens)))
     (gin-sort-unique-tokens tokens)))
 
-(defstruct (gin-query (:constructor make-gin-query (mode tokens)))
-  "The supported strategies each need a single AND or OR of token leaves.
-A successful probe only admits a candidate for the original SQL predicate."
-  (mode :and :type (member :and :or) :read-only t)
-  (tokens nil :type list :read-only t))
-
 (defun jsonb-gin-query (operator value)
   "Return NIL for a full heap scan, including GIN_SEARCH_MODE_ALL queries.
 Skip NULL array members just as the JSONB existence operators do."

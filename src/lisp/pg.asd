@@ -159,7 +159,8 @@
      (:file "utils/adt/jsonb-gin")
      (:module "access/gin"
       :serial t
-      :components ((:file "ginpage")
+      :components ((:file "trigram-opclass")
+                   (:file "ginpage")
                    (:file "ginbtree")
                    (:file "gininsert")
                    (:file "ginget")

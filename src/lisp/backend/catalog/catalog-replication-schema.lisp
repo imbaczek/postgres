@@ -794,7 +794,7 @@ An explicitly disabled autovacuum option is represented by NIL."
   "Spell out the operator class in bootstrap DDL. As in ruleutils.c,
 the display form omits a default class and quotes option values."
   (let ((identifier (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident))
-        (class (and (not display-p) (pg-index-opclass index)))
+        (class (index-opclass-name index (not display-p)))
         (pages (pg-index-pages-per-range index)))
     (format nil "CREATE ~aINDEX ~a~a ON ~a~a~a (~{~a~^, ~})~a~@[ WHERE ~a~]"
             (if (pg-index-unique-p index) "UNIQUE " "")
@@ -807,7 +807,7 @@ the display form omits a default class and quotes option values."
             (mapcar (lambda (key)
                       (let ((sql (catalog-index-key-sql key table display-p pretty)))
                         (if class
-                            (format nil "~a ~a" sql (second (assoc class +lossy-index-classes+)))
+                            (format nil "~a ~a" sql class)
                             sql)))
                     (index-key-specifications index))
             (cond (pages
