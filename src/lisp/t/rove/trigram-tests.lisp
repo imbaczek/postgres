@@ -56,6 +56,31 @@
         do (rove:ok (eq :float4 (expr-type expr)))
            (rove:ok (eql (if (eq expected :null) +null+ expected) (eval-expr expr nil)))))
 
+(cl-spec:defproperty trigram-keys-keep-sorted-unique-codes
+    ((seed (range integer 1 65536)) (width (range integer 0 192)))
+  (:about sort-unique-trigrams)
+  (:trials (:normal 512))
+  (let* ((value (trigram-test-word seed width))
+         (scratch (make-array +short-trigram-count+ :element-type '(unsigned-byte 32) :fill-pointer 0))
+         (expected (sort (map 'list (lambda (word)
+                                      (trigram-code (char-code (char word 0))
+                                                    (char-code (char word 1))
+                                                    (char-code (char word 2))))
+                              (trigram-test-reference value)) #'<))
+         (actual (trigram-set value nil scratch)))
+    (and (eq (eq actual scratch) (< width +short-trigram-count+))
+         (equalp actual (coerce expected 'vector))
+         (eql (sql-similarity "sample" value) (sql-similarity "sample" value actual)))))
+
+(rove:deftest trigram-scratch-covers-prefix-and-fallback
+    (unit-check-property 'trigram-keys-keep-sorted-unique-codes
+                         :seed 2804 :profile :normal :expected-trials 512)
+  ;; Exercise the cutoff with the maximum possible count before deduplication.
+  (loop for n from (1- +short-trigram-count+) to (1+ +short-trigram-count+)
+        for text = (make-string (1- n) :initial-element #\a)
+        do (rove:ok (equalp (trigram-set text) #(#x202061 #x206161 #x616120 #x616161)))
+           (rove:ok (eql 1f0 (sql-similarity text "aaa")))))
+
 (rove:deftest trigram-multibyte-compact-c-differential
     ;; C.UTF-8 reference values exercise compact_trigram separately. Under
     ;; LC_CTYPE=C these characters split words before compaction.

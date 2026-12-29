@@ -146,6 +146,56 @@
                         for query = (make-gin-query :and (list (gin-test-key i)))
                         always (equal (list (btree-tid-key i 2)) (gin-test-read index query))))))))
 
+(rove:deftest gin-writer-recycles-only-private-search-pages
+    (call-with-test-gin
+     (lambda (index)
+       (let ((node (pg-index-relfilenode index))
+             (key (gin-test-key 52))
+             (tid (btree-tid-key 129 1)))
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked index
+                                       (loop for i below 128 collect (list (gin-test-key i) (btree-tid-key i 1))))
+           (let* ((*wal-dirty-page-recycle-pool* (make-array 8 :fill-pointer 0))
+                  (writer (make-gin-writer node))
+                  (root (gin-read-page writer +gin-entry-root+)))
+             (gin-insert-token writer key (list tid))
+             (gin-publish-pages writer)
+             (rove:ok (find root *wal-dirty-page-recycle-pool*))
+             ;; Poison every retired page while the index still has dirty leaves.
+             (map nil (lambda (page) (fill page 170)) *wal-dirty-page-recycle-pool*)
+             (setf (fill-pointer *wal-dirty-page-recycle-pool*) 0)
+             (vector-push root *wal-dirty-page-recycle-pool*)
+             (let ((new (gin-new-page +gin-posting-leaf+)))
+               (rove:ok (eq new root))
+               (rove:ok (zerop (gin-posting-count new)))
+               (rove:ok (zerop (page-u32 new +gin-posting-right-off+))))))
+         (rove:ok (equal (gin-test-read index (make-gin-query :and (list key)))
+                         (list (btree-tid-key 52 1) tid)))))))
+
+(rove:deftest gin-promotion-preserves-the-entry-descent
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (key (gin-test-key 96))
+              (tids (loop for i from 256 repeat (* 4 +gin-posting-capacity+)
+                          collect (btree-tid-key i 1))))
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked index
+                                       (loop for i below 256 collect (list (gin-test-key i) (btree-tid-key i 1))))
+           (let* ((writer (make-gin-writer node))
+                  (parents (copy-seq (nth-value 2 (gin-descend writer +gin-entry-root+ key)))))
+             (rove:ok (plusp (length parents)))
+             ;; The posting root must split and descend again before the
+             ;; promotion installs its downlink in the existing entry leaf.
+             (rove:ok (null (gin-insert-token writer key tids)))
+             (rove:ok (gin-writer-posting-path writer))
+             (rove:ok (equalp parents (gin-writer-entry-path writer)))
+             (gin-publish-pages writer)))
+         (rove:ok (equal (gin-test-read index (make-gin-query :and (list key)))
+                         (cons (btree-tid-key 96 1) tids)))
+         (rove:ok (equal (gin-test-read index (make-gin-query :and (list (gin-test-key 97))))
+                         (list (btree-tid-key 97 1))))))))
+
 (rove:deftest gin-build-reopens-bounded-token-runs
     (call-with-test-gin
      (lambda (index)

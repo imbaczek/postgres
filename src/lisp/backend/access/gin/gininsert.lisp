@@ -2,6 +2,8 @@
 
 (in-package #:pg)
 
+(declaim (inline gin-leaf-entry))
+
 (defun gin-leaf-entry (token tids root &optional prefix start (count 0))
   "Encode one token. For an append to an inline entry, copy its packed
 prefix in one span. A posting tree entry contains only its root block."
@@ -89,6 +91,12 @@ its split downlinks before publishing and descending again.")
         when (>= (hash-table-count (gin-writer-pages writer)) +gin-writer-page-target+)
           return tids))
 
+(defun gin-run-exceeds-p (items limit)
+  "Stop at the shorter of the list and LIMIT + 1. LENGTH would rescan long
+posting suffixes at every flush. SBCL's NTHCDR walks all LIMIT steps even
+for a singleton, the common case when indexing many distinct keys."
+  (loop for tail on items for n from 0 thereis (= n limit)))
+
 (defun gin-insert-token (writer token tids)
   "Consume a sorted, distinct run up to the writer's page target. Return
 the remaining new TIDs. Publication must retain *all* old TIDs, including
@@ -96,18 +104,22 @@ an inline tail that sorts after the first batch of new postings."
   (multiple-value-bind (page block path) (gin-descend writer +gin-entry-root+ token)
     (multiple-value-bind (slot found) (gin-search-page page token)
       (let ((root nil) (rest nil))
-        (flet ((insert-entry (item)
-                 (multiple-value-bind (left right) (gin-splice-item page slot item found)
-                   (gin-finish-split writer block path left right))))
+        (flet ((insert-entry (&optional start (count 0))
+                 ;; The splice copies the whole entry before any page is staged.
+                 ;; Only an inline run or a posting root fits here.
+                 (let ((item (gin-leaf-entry token tids root (when start page) start count)))
+                   (declare (dynamic-extent item))
+                   (multiple-value-bind (left right) (gin-splice-item page slot item found)
+                     (gin-finish-split writer block path left right)))))
           (when found
             (multiple-value-bind (start count end tree) (gin-entry-postings page slot)
               (when tree
                 (return-from gin-insert-token (gin-insert-postings writer tree tids)))
               (when (and (plusp count) (< (gin-read-tid page (- end +gin-tid-width+)) (car tids))
-                         (not (nthcdr (- +gin-inline-limit+ count) tids)))
-                (insert-entry (gin-leaf-entry token tids nil page start count))
+                         (not (gin-run-exceeds-p tids (- +gin-inline-limit+ count))))
+                (insert-entry start count)
                 (return-from gin-insert-token nil))
-              (if (nthcdr +gin-inline-limit+ tids)
+              (if (gin-run-exceeds-p tids +gin-inline-limit+)
                   ;; Seed the root before merging a multi-batch run. A page
                   ;; splice preserves every old TID even on the first split.
                   (let ((leaf (gin-new-page +gin-posting-leaf+)))
@@ -117,34 +129,42 @@ an inline tail that sorts after the first batch of new postings."
                   (let ((old (loop repeat count for pos from start by +gin-tid-width+
                                    collect (gin-read-tid page pos))))
                     (setf tids (gin-unique-entries (merge 'list old tids #'<)))))))
-          (when (or root (nthcdr +gin-inline-limit+ tids))
+          (when (or root (gin-run-exceeds-p tids +gin-inline-limit+))
             (unless root (setf root (gin-append-page writer (gin-new-page +gin-posting-leaf+))))
             (setf rest (gin-insert-postings writer root tids))
             (wal-test-pause :gin-posting-promotion))
-          (insert-entry (gin-leaf-entry token tids root))
+          (insert-entry)
           rest)))))
 
 (defun gin-insert-groups-unlocked (index groups)
   "Consume groups of (token . sorted-tids) under the caller's index
-writer lease. A document has no duplicate tokens. Reusing an old TID
+writer lease. Packed trigram codes borrow one key buffer. The descent
+and page splice consume its bytes before processing the next code.
+A document has no duplicate tokens. Reusing an old TID
 requires VACUUM to have removed it from all postings first. Each batch
 can exceed its 64-page target when a posting leaf split and an entry
 leaf split with their downlink paths complete during promotion."
   (let ((node (gin-check-meta index))
-        ;; Keep one writer's worth of retired pages for the next group.
-        ;; Small, single-row updates already use the session's scratch.
-        (*wal-dirty-page-recycle-pool*
-          (if (nthcdr +gin-writer-page-target+ groups)
-              (make-array +gin-writer-page-target+ :fill-pointer 0 :initial-element nil)
-              *wal-dirty-page-recycle-pool*)))
+        (scratch nil)
+        (*wal-dirty-page-recycle-pool* *wal-dirty-page-recycle-pool*))
     (loop while groups
           for writer = (make-gin-writer node)
           do (loop for group from 0
                    while (and groups (< (hash-table-count (gin-writer-pages writer)) +gin-writer-page-target+))
                    for (token . tids) = (car groups)
                    do (when (zerop (logand group 63)) (check-for-interrupts))
-                      (let ((rest (gin-insert-token writer token tids)))
+                      (let* ((key (if (integerp token)
+                                      (setf scratch (trigram-gin-token token scratch))
+                                      token))
+                             (rest (gin-insert-token writer key tids)))
                         (if rest (setf (cdar groups) rest) (pop groups))))
+             ;; Keep one writer's worth of retired pages only if a second
+             ;; batch is needed. A single posting run can span many batches.
+             (when (and groups
+                        (or (not *wal-dirty-page-recycle-pool*)
+                            (< (array-total-size *wal-dirty-page-recycle-pool*) +gin-writer-page-target+)))
+               (setf *wal-dirty-page-recycle-pool*
+                     (make-array +gin-writer-page-target+ :fill-pointer 0 :initial-element nil)))
              (gin-publish-pages writer))))
 
 (defun gin-flush-accumulator (index table building-p)
@@ -159,12 +179,7 @@ already in TID order. A batch writer may reuse slots on older pages."
     (when groups
       ;; trgm2int keys are nonnegative. Their numeric order equals
       ;; that of the int4 storage bytes needed by the entry tree.
-      (if (trigram-index-p index)
-          (progn
-            (setf groups (sort groups #'< :key #'car))
-            (dolist (group groups)
-              (setf (car group) (trigram-gin-token (car group)))))
-          (setf groups (sort groups #'key< :key #'car)))
+      (setf groups (sort groups (if (trigram-index-p index) #'< #'key<) :key #'car))
       (if building-p
           (with-btree-relation-lock ((pg-index-relfilenode index))
             (gin-insert-groups-unlocked index groups))

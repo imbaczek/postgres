@@ -1,8 +1,8 @@
 ;;;; trigram-opclass.lisp -- pg_trgm's GIN token and consistency rules.
 (in-package #:pg)
 
-(defun trigram-gin-token (code)
-  (encode-single-index-component code :int4 nil))
+(defun trigram-gin-token (code &optional scratch)
+  (encode-single-index-component code :int4 scratch))
 
 (defun trigram-gin-tokens (value &optional pattern-p)
   "Order the packed trgm2int keys with the same int4 encoder as B-tree.

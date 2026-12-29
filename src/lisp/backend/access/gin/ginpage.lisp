@@ -19,7 +19,7 @@ with a maximum-width key the tuple remains below one third of a page.")
 (defconstant +gin-posting-capacity+ (floor (- +blcksz+ +gin-posting-start+) +gin-tid-width+))
 
 (defun gin-new-page (kind)
-  (let ((page (page-init)))
+  (let ((page (wal-init-private-page)))
     (page-set-u16 page +pd-flags-off+ kind)
     (when (= kind +gin-posting-leaf+)
       (setf (page-lower page) +gin-posting-start+))
@@ -56,7 +56,7 @@ at block one, even when a split adds a level. Both trees use the main fork."
   "One batch under the index writer lease. Keep one owned copy
 of each visited page and emit each changed block only once. The WAL batch
 installs all split downlinks with their target pages."
-  node next-block
+  node next-block entry-path posting-path
   (pages (make-hash-table))
   dirty)
 
@@ -88,12 +88,19 @@ even when subsequent changes replace its staged page."
     (gin-stage-page writer block page)))
 
 (defun gin-publish-pages (writer)
-  "Stage new blocks in allocation order for transaction-private replacements."
-  (let ((node (gin-writer-node writer)))
+  "Finish this batch. Publish changed blocks in allocation order for
+transaction-private replacements. The other pages are private copies
+of the search paths. Only these may go back to the pool here."
+  (let ((node (gin-writer-node writer))
+        (pages (gin-writer-pages writer)))
     (when (gin-writer-dirty writer)
       (with-index-page-update (node)
         (dolist (block (nreverse (gin-writer-dirty writer)))
-          (buf-write node block (cdr (gethash block (gin-writer-pages writer))) :main :recycle))))))
+          (buf-write node block (cdr (gethash block pages)) :main :recycle))))
+    (when *wal-dirty-page-recycle-pool*
+      (loop for entry being the hash-values of pages
+            unless (car entry)
+              do (wal-recycle-retired-dirty-page (shiftf (cdr entry) nil) t)))))
 
 (declaim (inline gin-read-tid gin-posting-position))
 
@@ -172,6 +179,19 @@ exclusive end, or only a posting root in the fourth value."
                        (t (setf high mid))))))
     (values low nil)))
 
+(defconstant +gin-max-depth+ 32)
+
+(defun gin-writer-descent-stack (writer posting-p)
+  "Reuse the path of parent block and downlink pairs. Promotion descends
+a posting tree while the corresponding entry path is still live. The
+next descent of the same kind always starts at its root."
+  (let ((stack (if posting-p (gin-writer-posting-path writer) (gin-writer-entry-path writer))))
+    (cond (stack (setf (fill-pointer stack) 0))
+          (t (setf stack (make-array +gin-max-depth+ :fill-pointer 0))
+             (if posting-p (setf (gin-writer-posting-path writer) stack)
+                 (setf (gin-writer-entry-path writer) stack))))
+    stack))
+
 (defun gin-descend (source root key &optional scratch)
   "Return the leaf and its block. A writer also needs a parent stack
 and the exclusive upper TID fence, which can be several levels above
@@ -181,7 +201,7 @@ the leaf. Entries and posting branches both store inclusive low keys."
         (upper nil)
         (leaf (if (integerp key) +gin-posting-leaf+ +gin-entry-leaf+))
         (branch (if (integerp key) +gin-posting-branch+ +gin-entry-branch+)))
-    (loop repeat 32
+    (loop repeat +gin-max-depth+
           for page = (gin-read-page source block scratch)
           for kind = (gin-page-kind page)
           do (when (= kind leaf)
@@ -192,7 +212,8 @@ the leaf. Entries and posting branches both store inclusive low keys."
                (let ((slot (if found position (1- position))))
                  (when (zerop slot) (ereport "XX001" "missing GIN downlink"))
                  (unless (integerp source)
-                   (push (cons block slot) path)
+                   (unless path (setf path (gin-writer-descent-stack source (integerp key))))
+                   (vector-push (btree-tid-key block slot) path)
                    (when (and (integerp key) (< slot (page-lp-count page)))
                      (setf upper (gin-item-key page (1+ slot)))))
                  (setf block (page-u32 page (gin-item page slot))))))

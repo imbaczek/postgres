@@ -70,20 +70,46 @@ Return NIL on a dangling escape so the scalar matcher handles 22025."
       (when (and b (/= b 32)) (emit 32)))
     t))
 
-(defun trigram-set (text &optional pattern-p)
+(defconstant +short-trigram-count+ 64
+  "Bound both the insertion sort and the stack buffers used by scalar calls.")
+
+(defun sort-unique-trigrams (codes)
+  "Sort and compact a private vector with a fill pointer, as in generate_trgm.
+SBCL SORT spends most of a short recheck in generic vector access. Use
+insertion sort on the unboxed prefix only while its cost is bounded."
+  (declare (type (vector (unsigned-byte 32)) codes)
+           (optimize (speed 3)))
+  (let ((data (sb-ext:array-storage-vector codes))
+        (count (length codes))
+        (unique 0))
+    (declare (type (simple-array (unsigned-byte 32) (*)) data))
+    (if (> count +short-trigram-count+)
+        (sort codes #'<)
+        (loop for i from 1 below count
+              for x = (aref data i)
+              do (loop for j from i downto 1
+                       for prior = (aref data (1- j))
+                       while (> prior x)
+                       do (setf (aref data j) prior)
+                       finally (setf (aref data j) x))))
+    (dotimes (i count)
+      (let ((code (aref data i)))
+        (unless (and (plusp unique) (= code (aref data (1- unique))))
+          (setf (aref data unique) code)
+          (incf unique))))
+    (setf (fill-pointer codes) unique))
+  codes)
+
+(defun trigram-set (text &optional pattern-p scratch)
   "Return the sorted unique trgm2int codes. A word contributes at most
-one more code than characters. Separators pay for all but the first."
-  (let ((codes (make-array (1+ (length text)) :element-type '(unsigned-byte 32)
-                                              :fill-pointer 0)))
-    (unless (map-trigram-codes text (lambda (code) (vector-push code codes)) pattern-p)
-      (return-from trigram-set nil))
-    (sort codes #'<)
-    (let ((n 0))
-      (loop for code across codes
-            unless (and (plusp n) (= code (aref codes (1- n))))
-              do (setf (aref codes n) code) (incf n))
-      (setf (fill-pointer codes) n))
-    codes))
+one more code than characters. Separators pay for all but the first.
+SCRATCH is an optional empty vector borrowed until the caller consumes the set."
+  (let ((codes (if (and scratch (< (length text) (array-total-size scratch)))
+                   scratch
+                   (make-array (1+ (length text)) :element-type '(unsigned-byte 32)
+                                                  :fill-pointer 0))))
+    (when (map-trigram-codes text (lambda (code) (vector-push code codes)) pattern-p)
+      (sort-unique-trigrams codes))))
 
 (defun trigram-set-similarity (left right)
   "Merge sorted sets and round the intersection/union score as C float4."
@@ -103,7 +129,13 @@ one more code than characters. Separators pay for all but the first."
     (/ (float common 1f0) (float (- (+ n m) common) 1f0))))
 
 (defun sql-similarity (left right &optional right-set)
-  (trigram-set-similarity (trigram-set left) (or right-set (trigram-set right))))
+  "Neither trigram set escapes this comparison. Scan filters may supply
+the precomputed right-hand key, which can live across many rechecks."
+  (let ((a (make-array +short-trigram-count+ :element-type '(unsigned-byte 32) :fill-pointer 0))
+        (b (unless right-set
+             (make-array +short-trigram-count+ :element-type '(unsigned-byte 32) :fill-pointer 0))))
+    (declare (dynamic-extent a b))
+    (trigram-set-similarity (trigram-set left nil a) (or right-set (trigram-set right nil b)))))
 
 (defun sql-similarity-op (left right &optional right-set)
   (>= (sql-similarity left right right-set) (session-trigram-threshold)))
