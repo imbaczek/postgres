@@ -18,6 +18,7 @@ LISP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LISP / "t/interop"))
 from subqueries import QueryConnection
 from binary_values import parse, bind, frame
+from control_client import ControlClient
 from test_disk_space import require_test_disk_space
 
 class Connection(QueryConnection):
@@ -61,6 +62,12 @@ class OwnedLisp:
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError(f"test server exited; see {self.root / 'server.log'}")
+            # The private control socket appears near the end of startup.
+            # Use it only to defer ss. Require both the owned SQL listener
+            # and a successful query before handing the port to the test.
+            if not self.control_socket.exists():
+                time.sleep(0.005)
+                continue
             listener = subprocess.check_output(
                 ["ss", "-H", "-ltnp", f"sport = :{self.port}"], text=True)
             if f"pid={self.process.pid}," in listener:
@@ -73,7 +80,7 @@ class OwnedLisp:
                     return
                 except (OSError, EOFError):
                     pass
-            time.sleep(0.05)
+            time.sleep(0.01)
         raise TimeoutError(f"test server not ready; see {self.root / 'server.log'}")
 
     def control(self, expression, append_quit=True, timeout=15):
@@ -116,7 +123,7 @@ def wait_for_file(path, process):
 def crash_during_statement(server, connection, point, statement):
     marker = server.data / f"pg_wal/test-paused-{point}"
     marker.unlink(missing_ok=True)
-    server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
+    ControlClient(server.control_socket).control(f'(setf pg::*wal-test-pause-at* "{point}")')
     connection.send(b"Q", statement.encode() + b"\0")
     wait_for_file(marker, server.process)
     server.stop(immediate=True)

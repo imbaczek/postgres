@@ -836,7 +836,7 @@ cgroups, ports) still apply; listing a harness here does not claim it was run.
 
 | File | Disposition / coverage |
 | --- | --- |
-| [`compile.sh`](compile.sh) | Tool: strict fresh compilation |
+| [`compile.sh`](compile.sh) | Run the [strict compiler](strict-compile.lisp) used by system tests and the optional checked server image build. |
 | [`control-repl.sh`](control-repl.sh) | Retain process test: the out-of-band control REPL over TCP and Unix sockets. |
 | [`format.sh`](format.sh) | Tool: Emacs/SLIME formatting |
 | [`hot-reload.sh`](hot-reload.sh) | Retain process test: SIGHUP recompiles and reloads code in the running server. |

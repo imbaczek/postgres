@@ -25,19 +25,7 @@
               '(:source-registry (:directory ,source) :ignore-inherited-configuration))
             `(asdf:initialize-output-translations
               '(:output-translations (t ,(namestring cache)) :ignore-inherited-configuration))
-            '(setf uiop:*compile-file-warnings-behaviour* :error
-              uiop:*compile-file-failure-behaviour* :error)
-            '(let ((start (get-internal-real-time)) (cpu (get-internal-run-time)))
-              (handler-bind
-                  ((warning (lambda (condition)
-                              (if (typep condition 'sb-kernel:redefinition-warning)
-                                  (muffle-warning condition)
-                                  (error "Compiler warning: ~a" condition)))))
-                (asdf:compile-system "pg" :force t))
-              (format t "~&TEST-PHASE strict-compile wall=~,6f cpu=~,6f~%"
-               (/ (- (get-internal-real-time) start) internal-time-units-per-second)
-               (/ (- (get-internal-run-time) cpu) internal-time-units-per-second))
-              (format t "~&TEST-STRICT-COMPILE-PASS~%"))))
+            `(load ,(merge-pathnames "t/strict-compile.lisp" source))))
          (arguments
            (let ((*package* (find-package :cl-user))
                  (*print-length* nil) (*print-level* nil) (*print-readably* t))
@@ -68,6 +56,7 @@
     (sb-ext:process-close process)))
 
 (defun pg-test-compiler-cache-action (source action cache &optional log)
+  ;; Qualification belongs to the checked campaign image and its cache.
   (unless (and (uiop:getenv "PG_LISP_TEST_CAMPAIGN")
                (uiop:getenv "PG_LISP_TEST_IDENTITY_OUT"))
     (error "Compiler qualification requires a checked campaign image"))

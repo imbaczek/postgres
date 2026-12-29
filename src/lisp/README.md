@@ -1442,6 +1442,32 @@ durable target validation, sequence alignment and post-cutover writes.
 
 ## Testing
 
+For repeated server tests, run the following in a fresh test workspace
+with `PG_LISP_TEST_RUN_DIR` set to its absolute path.
+The first process force-compiles `pg` with the same warning checks as
+`t/compile.sh`. A second process
+loads those files and Swank to save the image. Both use the selected
+SBCL without init files. Check `build.log` for the strict compiler's
+timing and completion marker.
+
+```sh
+(
+  set -eu
+  image="$PG_LISP_TEST_RUN_DIR/checked-server"
+  python3 t/build-performance-core.py --server-image --strict "$image"
+  export PG_LISP_CORE="$image/pg.core"
+  export ASDF_OUTPUT_TRANSLATIONS="(:output-translations (t \"$image/fasl/\") :ignore-inherited-configuration)"
+  python3 -u t/index_only_recovery.py
+)
+```
+
+The subscriber starts in a plain image. The output translation lets it
+load the same compiled files without rebuilding during the initial copy.
+Use the same immutable source path, executable and contrib tree, and
+keep the directory private. Leave these settings local to the server
+tests. Quicklisp and system-test campaigns manage their own caches and
+qualification records.
+
 For an opt-in fast-compilation physical campaign, set the same policy when
 creating and running it. From `src/lisp` run:
 

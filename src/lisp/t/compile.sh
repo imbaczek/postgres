@@ -15,10 +15,4 @@ fi
 exec "$LISP" --noinform --disable-debugger --non-interactive \
     --eval '(require :asdf)' \
     --eval "(push #p\"$BASE/\" asdf:*central-registry*)" \
-    --eval '(setf uiop:*compile-file-warnings-behaviour* :error
-                 uiop:*compile-file-failure-behaviour* :error)' \
-    --eval '(handler-bind ((warning (lambda (condition)
-                                     (if (typep condition (quote sb-kernel:redefinition-warning))
-                                         (muffle-warning condition)
-                                         (error "Compiler warning: ~a" condition)))))
-              (asdf:compile-system "pg" :force t))'
+    --load "$BASE/t/strict-compile.lisp"

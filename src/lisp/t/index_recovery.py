@@ -5,6 +5,7 @@ from pathlib import Path
 import runpy
 import subprocess
 
+from interop.control_client import ControlClient
 from partitioning import Connection, fixture, wait_for
 
 
@@ -31,17 +32,18 @@ def crash(server, db, point, statement, verify):
 
 def replay_changes(source, standby, change):
     """Apply one complete transaction and crash the native replica in redo."""
-    for server in (source, standby):
-        hooks = fixture["LISP"] / "t/physical-replay-native.lisp"
-        server.control(f'(load "{hooks}")')
-    standby.control("(physical-recovery-enable-streaming)")
+    primary, replica = (ControlClient(server.control_socket) for server in (source, standby))
+    hooks = fixture["LISP"] / "t/physical-replay-native.lisp"
+    for client in (primary, replica):
+        client.control(f'(load "{hooks}")')
+    replica.control("(physical-recovery-enable-streaming)")
     with closing(Connection(standby.port)) as reader:
         assert reader.query("SELECT pg_is_in_recovery()") == [["t"]]
         [[cursor]] = reader.query("SELECT pg_last_wal_replay_lsn()::text")
     change()
     frames = source.root / "events.bin"
-    source.control(f'(physical-test-export-wal (parse-replication-lsn "{cursor}") "{frames}")')
-    standby.control(f'(physical-test-receive-file "{frames}")')
+    primary.control(f'(physical-test-export-wal (parse-replication-lsn "{cursor}") "{frames}")')
+    replica.control(f'(physical-test-receive-file "{frames}")')
     recovery["crash_replay"](standby)
 
 

@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().with_name("interop")))
 from test_disk_space import require_test_disk_space
 
 
-def run_image_build(command, environment, output, append=False):
-    with (output / "build.log").open("a" if append else "w") as log:
+def run_image_build(command, environment, output):
+    # The caller created a new directory. Preserve the log from each phase.
+    with (output / "build.log").open("a") as log:
         try:
             subprocess.run(command, env=environment, stdout=log, stderr=subprocess.STDOUT, check=True)
         except (subprocess.CalledProcessError, KeyboardInterrupt):
@@ -29,6 +30,8 @@ def main():
                         help="SBCL executable, preferably with a compact dynamic-space build")
     parser.add_argument("--server-image", action="store_true",
                         help="Build pg and Swank for PG_LISP_CORE with ordinary compiler settings")
+    parser.add_argument("--strict", action="store_true",
+                        help="Force a strict production build first, in a separate no-init image")
     parser.add_argument("--defer-simd", action="store_true",
                         help="Omit SB-SIMD from a supported server image after compiling native kernels")
     parser.add_argument("--heap-mib", type=int,
@@ -38,6 +41,8 @@ def main():
     args = parser.parse_args()
     if args.server_image and args.heap_mib is not None:
         parser.error("--heap-mib applies to the dedicated benchmark launcher")
+    if args.strict and not args.server_image:
+        parser.error("--strict requires --server-image")
     if args.defer_simd and not args.server_image:
         parser.error("--defer-simd requires --server-image")
     heap_mib = 72 if args.heap_mib is None else args.heap_mib
@@ -74,6 +79,14 @@ def main():
         "--eval", "(push (pathname (sb-ext:posix-getenv \"PG_PERF_SOURCE\")) "
         "asdf:*central-registry*)",
     ]
+    if args.strict:
+        # Both processes use the same SBCL, read-time features and private
+        # FASL directory. Never import an earlier qualification or a test cache.
+        run_image_build(command + ["--load", str(source / "t" / "strict-compile.lisp")],
+                        environment, output)
+        with (output / "build.log").open("rb") as log:
+            if not any(line.strip() == b"TEST-STRICT-COMPILE-PASS" for line in log):
+                raise RuntimeError(f"strict compiler did not finish in {log.name}")
     if args.server_image:
         command += [
             "--eval", '(push (merge-pathnames "vendor/swank/" (pathname (sb-ext:posix-getenv '
@@ -111,7 +124,7 @@ def main():
                 "--eval", gc_hook,
                 "--eval", save_core,
             ]
-            run_image_build(replay_command, environment, output, append=True)
+            run_image_build(replay_command, environment, output)
     else:
         run_image_build(command + ["--eval", save_core], environment, output)
 
