@@ -25,6 +25,32 @@
 (defun gin-test-key (i)
   (jsonb-gin-text-token 1 (format nil "~100,'0d" i)))
 
+(rove:deftest gin-publish-partial-posting-run
+    (call-with-test-gin
+     (lambda (index)
+       (let* ((node (pg-index-relfilenode index))
+              (key (jsonb-gin-text-token 1 "hot"))
+              (query (jsonb-gin-query "?" "hot"))
+              (limit (* 2 +gin-posting-capacity+ +gin-writer-page-target+))
+              (high (btree-tid-key (1+ limit) 1))
+              (incoming (loop for i from 1 to limit collect (btree-tid-key i 1)))
+              (writer (make-gin-writer node))
+              rest)
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked index (list (list key (first incoming) high)))
+           (setf rest (gin-insert-token writer key incoming))
+           (gin-publish-pages writer))
+         (rove:ok (and rest (< (length rest) limit)))
+         (rove:ok (<= +gin-writer-page-target+ (hash-table-count (gin-writer-pages writer))
+                      (+ 2 +gin-writer-page-target+)))
+         ;; A stop after promotion must preserve both original postings.
+         (rove:ok (equal (gin-test-read index query)
+                         (append (ldiff incoming rest) (list high))))
+         (with-btree-relation-lock (node)
+           (gin-insert-groups-unlocked index (list (cons key rest))))
+         (smgr-close-all)
+         (rove:ok (equal (gin-test-read index query) (append incoming (list high))))))))
+
 (rove:deftest gin-posting-promotion-preserves-tid-order
     (call-with-test-gin
      (lambda (index)
@@ -56,6 +82,53 @@
            (let ((foreign (copy-pg-index index)))
              (setf (pg-index-opclass foreign) 10105)
              (rove:ok (signals-sqlstate-p "XX001" (gin-test-read foreign query)))))))))
+
+(cl-spec:defproperty gin-private-entry-replacement
+    ((seed (range integer 0 65535)) (count (range integer 1 36))
+                                    (width (range integer 1 512)))
+  (:about page-index-tuple-overwrite)
+  (:trials (:normal 512))
+  (let ((page (page-init))
+        (items (make-array count)))
+    (flet ((choose (limit)
+             (setf seed (mod (+ (* seed 1103515245) 12345) #x80000000))
+             (mod (ash seed -8) limit))
+           (item (size byte)
+             (make-array size :element-type '(unsigned-byte 8) :initial-element byte)))
+      ;; Physical order need not match line pointer order.
+      (dotimes (i count)
+        (let ((position (choose (1+ i)))
+              (bytes (item (1+ (choose 120)) i)))
+          (replace items items :start1 (1+ position) :start2 position :end2 i)
+          (setf (aref items position) bytes)
+          (assert (page-add-item page bytes :offset-number (1+ position)))))
+      (let* ((position (choose count))
+             (prior (length (aref items position)))
+             (slot (1+ position)))
+        (loop for size in (list prior width 1 120)
+              for replacement = (item size (1+ (choose 254)))
+              do (setf (aref items position) replacement)
+              always (and (page-index-tuple-overwrite page slot replacement)
+                          (= (page-lp-count page) count)
+                          (= (page-upper page)
+                             (- +blcksz+ (loop for bytes across items sum (maxalign (length bytes)))))
+                          (loop for bytes across items for i from 1
+                                always (equalp bytes (page-item-data page i)))))))))
+
+(rove:deftest gin-entry-replacement-preserves-slots
+    (unit-check-property 'gin-private-entry-replacement :seed 2505 :profile :normal :expected-trials 512)
+  (let* ((page (page-init))
+         (item (index-key-buffer 100 nil)))
+    (page-add-item page item)
+    (let ((before (copy-seq page)))
+      (rove:ok (null (page-index-tuple-overwrite page 1 (make-page))))
+      (rove:ok (equalp before page)))
+    (rove:ok (signals-sqlstate-p "XX001" (page-index-tuple-overwrite page 2 item)))
+    (let ((bad (copy-seq page)))
+      (page-mark-dead bad 1)
+      (rove:ok (signals-sqlstate-p "XX001" (page-index-tuple-overwrite bad 1 item))))
+    (setf (page-upper page) 0)
+    (rove:ok (signals-sqlstate-p "XX001" (page-index-tuple-overwrite page 1 item)))))
 
 (rove:deftest gin-entry-splits-preserve-every-token
     (call-with-test-gin

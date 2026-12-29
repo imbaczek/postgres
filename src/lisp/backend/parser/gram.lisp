@@ -2889,10 +2889,13 @@ Qualified names use catalog cast syntax, with admission checked against the heap
         (ereport "0A000" "this access method requires a plain column"))
       (setf (getf ast :columns) (list key)))
     (when (and (eq (pkind p) :ident) (not (or (kw-p p "asc") (kw-p p "desc"))))
-      (let ((class (pident p)))
-        (unless (named-lossy-index-class method class)
-          (ereport "42704" "operator class ~s does not exist for access method ~a"
-                   class (string-downcase method)))
+      (let* ((name (pident p))
+             (schema (when (match-punct p #\.) name))
+             (class (if schema (pident p) name)))
+        (unless (and (or (not schema) (string= schema "pg_catalog"))
+                     (named-lossy-index-class method class))
+          (ereport "42704" "operator class ~@[~a.~]~s does not exist for access method ~a"
+                   schema class (string-downcase method)))
         (setf (getf ast :opclass) class)))
     (when (or (kw-p p "asc") (kw-p p "desc") (punct-p p #\,))
       (ereport "0A000" "only a single unordered column is supported by this access method")))

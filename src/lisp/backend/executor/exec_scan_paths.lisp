@@ -1114,11 +1114,29 @@ SQL at plan time or capture a parameter from an earlier Bind."
                     (every (lambda (item) (eq (first item) :const)) (second right)))
            (map 'vector #'second (second right))))))))
 
-(defun trigram-column-p (expression attnum)
-  "Recognize a bare column or the binary-compatible varchar relabel."
-  (let ((column (varchar-text-column-argument expression)))
-    (and (eq (first column) :col) (eql (second column) attnum)
-         (member (expr-type column) '(:text :varchar)))))
+(defvar *trigram-planning-context* nil
+  "Outermost prepared SELECT, replaced lazily by :STABLE or :MUTABLE.
+DML cannot prove the threshold stable while executing RETURNING,
+defaults or triggers between input rows.")
+
+(defun trigram-qual-operands (qual)
+  "Return the column, search operand and similarity flag. LIKE operators
+are directional. Similarity is commutative. Strip a byte-preserving
+varchar relabel for matching or remapping a partition key."
+  (multiple-value-bind (left right similarity-p)
+      (case (first qual)
+        (:binop
+         (when (member (second qual) '("~~" "~~*") :test #'equal)
+           (values (third qual) (fourth qual) nil)))
+        (:func
+         (when (getf (cdddr qual) :trigram-operator-p)
+           (destructuring-bind (left right) (third qual)
+             (if (eq (first left) :const)
+                 (values right left t)
+                 (values left right t))))))
+    (let ((column (varchar-text-column-argument left)))
+      (when (and (eq (first column) :col) (member (expr-type column) '(:text :varchar)))
+        (values column right similarity-p)))))
 
 (defun trigram-literal-pattern (expression)
   "Normalize the parser's ESCAPE call only for two literal text inputs.
@@ -1134,22 +1152,25 @@ Leave invalid escapes to the scalar predicate at execution."
            (sql-like-escape (second (first (third expression))) (second (second (third expression))))
          (pg-error () nil))))))
 
+(defun trigram-stable-threshold-p ()
+  "Inspect potentially volatile work only once for a set of candidate
+paths, even when a partitioned table has many matching indexes."
+  (when (consp *trigram-planning-context*)
+    (setf *trigram-planning-context*
+          (if (cte-query-volatile-p *trigram-planning-context*) :mutable :stable)))
+  (eq *trigram-planning-context* :stable))
+
 (defun trigram-constant-query (qual attnum)
-  "LIKE and ILIKE are directional. Similarity is commutative. Never
-capture an earlier Bind's parameter or recognize a user-defined function."
-  (case (first qual)
-    (:binop
-     (when (and (member (second qual) '("~~" "~~*") :test #'equal)
-                (trigram-column-p (third qual) attnum))
-       (let ((pattern (trigram-literal-pattern (fourth qual))))
-         (when pattern (trigram-gin-query pattern nil)))))
-    (:func
-     (when (getf (cdddr qual) :trigram-operator-p)
-       (destructuring-bind (left right) (third qual)
-         (when (eq (first left) :const) (rotatef left right))
-         (when (and (trigram-column-p left attnum)
-                    (eq (first right) :const) (stringp (second right)))
-           (trigram-gin-query (second right) t)))))))
+  "Never capture a previous Bind's parameter. A volatile target or
+predicate can lower the threshold after the scan has skipped postings."
+  (multiple-value-bind (column expression similarity-p) (trigram-qual-operands qual)
+    (when (eql (second column) attnum)
+      (if similarity-p
+          (when (and (eq (first expression) :const) (stringp (second expression))
+                     (trigram-stable-threshold-p))
+            (trigram-gin-query (second expression) t))
+          (let ((pattern (trigram-literal-pattern expression)))
+            (when pattern (trigram-gin-query pattern nil)))))))
 
 (defun gin-constant-query (qual index)
   "Opening a posting cursor retains up to one page per token."

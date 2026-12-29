@@ -453,10 +453,27 @@ truncate and interpret the result at TYPE's signed width."
           do (incf token))
     (= token (length pattern))))
 
-(defun sql-like-operator (operator value pattern)
-  (when (find #\* operator)
-    (setf value (sql-lower-c value) pattern (sql-lower-c pattern)))
-  (let ((matches (sql-like-match-p value pattern)))
+(defun like-infix-literal (pattern fold-p)
+  "Prepare a text search key only for %literal%. The scalar matcher
+retains patterns with more wildcards, escape handling or errors."
+  (let ((end (1- (length pattern))))
+    (when (and (plusp end) (char= (char pattern 0) #\%) (char= (char pattern end) #\%)
+               (loop for i from 1 below end never (member (char pattern i) '(#\_ #\\ #\%))))
+      (let ((literal (subseq pattern 1 end)))
+        (if fold-p (sql-lower-c literal) literal)))))
+
+(defun sql-like-operator (operator value pattern &optional literal)
+  "LITERAL is a pre-folded key from LIKE-INFIX-LITERAL for a bound scan.
+ILIKE under C can test that key without allocating a lowercased row."
+  (let* ((fold-p (find #\* operator))
+         (matches
+           (cond (literal
+                  (not (null (if fold-p
+                                 (search literal value
+                                         :test (lambda (a b) (= (char-code a) (ascii-lower-code (char-code b)))))
+                                 (search literal value :test #'char=)))))
+                 (fold-p (sql-like-match-p (sql-lower-c value) (sql-lower-c pattern)))
+                 (t (sql-like-match-p value pattern)))))
     (if (char= (char operator 0) #\!) (not matches) matches)))
 
 (defun eval-typed-sql-comparison (operator left right left-expression right-expression)

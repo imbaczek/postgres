@@ -43,7 +43,7 @@ parameter before restoring domain coverage because evaluation can park.
 Only the caller evaluates the full predicate on each visible tuple."
   (let ((index (select-scan-path-index path))
         (node (pg-class-relfilenode table)))
-    (when (gin-full-scan-required-p path)
+    (when (trigram-heap-fallback-required-p path)
       (return-from scan-select-index (scan-select-heap table node snapshot callback)))
     (when (block-range-index-p index)
       (return-from scan-select-index

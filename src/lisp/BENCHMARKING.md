@@ -2,6 +2,140 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## Native trigram search
+
+See the [P25 contract](TODO-indexes.md#p25-trigram-search). Install the
+matching C build of contrib/pg_trgm. Use a fresh RAM test workspace and a
+free CPU. The measurement harness creates the C extension.
+
+```sh
+cd src/lisp
+python3 -u t/trigram.py --postgres-bin "$PG_C_BINDIR"
+python3 -u t/lossy-index-recovery.py trgm-crashes trgm-physical trgm-logical
+taskset -c 6 python3 -u t/trigram-performance.py \
+  --postgres-bin "$PG_C_BINDIR" --rows 100000 --samples 3 --queries 20
+```
+
+The P25 qualification tree `128535edb0d` ran against PostgreSQL 20devel
+with C parallelism disabled and GIN fastupdate off. Each paired sample
+starts fresh servers, loads 100,000 rows and verifies counts and ordered
+top tens. Products and random strings use varchar(127), names use text.
+The seed is 2505. Each thousand rows contains one exact needle and ten
+lowercase variants with an extra word. Random alphanumerics hold out a
+much larger vocabulary. All figures below are medians, with CPU ratios
+calculated within each pair before taking the median.
+
+### Search cost
+
+Wall time and Lisp allocations are per query over 20 repetitions, two
+for short and broad LIKE. Short uses two literal characters and a heap
+scan. Folded uses ILIKE. The exact, one-typo and two-typo probes use
+thresholds 1, 0.65 and 0.3. Ordered uses the two-typo filter and sorts
+by the original needle's similarity and ID with LIMIT 10. Its separate
+timing includes sorting and returning the ten rows.
+
+Candidates, posting seeks and scalar CPU come from one additional
+instrumented native EXPLAIN ANALYZE. For indexed filters the harness
+requires one scalar call per candidate. Timing each call adds overhead,
+especially for the short sequential control. That diagnostic CPU is
+outside the timed latency and CPU columns.
+
+| Data | Probe | Wall ms Lisp / C | CPU ratio | Lisp KiB | Candidates / hits | Seeks | Scalar µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| products | short | 9.31 / 5.67 | 1.68 | 119.8 | 100000 / 100 | 0 | 40643 |
+| products | infix | 1.27 / 0.75 | 1.91 | 144.2 | 1100 / 100 | 8405 | 448 |
+| products | folded | 1.33 / 0.87 | 1.67 | 145.8 | 1100 / 1100 | 8405 | 320 |
+| products | broad | 6.45 / 2.83 | 2.50 | 1087.0 | 12390 / 12390 | 46695 | 4885 |
+| products | exact | 5.60 / 3.17 | 1.89 | 497.5 | 1100 / 100 | 46224 | 2866 |
+| products | one-typo | 6.94 / 3.08 | 2.26 | 497.5 | 1100 / 100 | 39900 | 2898 |
+| products | two-typos | 6.10 / 3.02 | 2.12 | 496.7 | 1100 / 1100 | 33600 | 2855 |
+| products | ordered | 11.26 / 4.39 | 2.71 | 983.5 |  |  |  |
+| people | short | 6.79 / 4.53 | 1.55 | 124.7 | 100000 / 100 | 0 | 31090 |
+| people | infix | 1.12 / 0.71 | 2.01 | 135.8 | 1100 / 100 | 6298 | 429 |
+| people | folded | 1.23 / 0.93 | 1.63 | 160.3 | 1100 / 1100 | 12595 | 389 |
+| people | broad | 8.50 / 2.97 | 3.03 | 826.4 | 10849 / 10849 | 61807 | 3502 |
+| people | exact | 3.46 / 2.05 | 1.80 | 420.9 | 1100 / 100 | 31486 | 1889 |
+| people | one-typo | 3.98 / 1.94 | 2.19 | 419.1 | 1100 / 100 | 25200 | 1910 |
+| people | two-typos | 4.10 / 1.94 | 2.20 | 419.3 | 1100 / 1100 | 18900 | 2023 |
+| people | ordered | 7.83 / 2.98 | 2.84 | 853.1 |  |  |  |
+| random | short | 10.81 / 6.12 | 1.78 | 144.9 | 100000 / 2870 | 0 | 43246 |
+| random | infix | 1.54 / 0.76 | 2.33 | 128.5 | 1101 / 1101 | 4211 | 393 |
+| random | folded | 1.59 / 0.79 | 2.23 | 137.3 | 1100 / 1100 | 6301 | 328 |
+| random | broad | 0.68 / 0.39 | 2.91 | 95.9 | 56 / 56 | 113 | 26 |
+| random | exact | 4.55 / 2.33 | 1.91 | 437.7 | 1100 / 100 | 35702 | 2165 |
+| random | one-typo | 5.12 / 2.22 | 2.45 | 438.5 | 1100 / 100 | 35275 | 2211 |
+| random | two-typos | 6.18 / 2.27 | 2.87 | 436.8 | 1100 / 1100 | 35343 | 2143 |
+| random | ordered | 9.01 / 3.30 | 2.97 | 892.0 |  |  |  |
+
+Before building the index the two-typo probes took 315.0, 122.5 and
+286.3 ms on Lisp and 177.0, 67.5 and 139.0 ms on C in the same corpus
+order. After churn and VACUUM they took 3.44, 2.75 and 2.92 ms on Lisp
+and 2.22, 1.57 and 1.58 ms on C. The live posting cutoff permits seeking
+to the first position that can still satisfy the required count. In the
+50,000-product development fixture this cut two-typo seeks from 549,280
+to 16,800.
+
+### Build and write cost
+
+COPY precedes index creation. Update suffixes are the divisor selecting
+every thousandth, hundredth or twentieth ID, for 0.1%, 1% and 5% churn.
+The insert and delete each affect 1,000 rows. Build and VACUUM rates use
+100,000 input rows. Allocation and GC CPU are for the whole Lisp phase.
+
+| Data | Phase | CPU ms Lisp / C | Ratio | Alloc MiB | GC ms | WAL MiB Lisp / C | krows/s Lisp / C |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| products | copy | 115.5 / 25.9 | 4.46 | 40.8 | 3.2 | 6.0 / 3.9 | 836.7 / 3422.0 |
+| products | build | 307.5 / 263.9 | 1.17 | 108.1 | 31.1 | 20.7 / 2.9 | 324.5 / 377.6 |
+| products | update-1000 | 7.2 / 14.0 | 0.56 | 2.9 | 0.0 | 1.0 / 3.2 | 13.1 / 6.9 |
+| products | update-100 | 107.9 / 63.8 | 1.60 | 134.4 | 10.4 | 8.8 / 9.9 | 9.2 / 15.3 |
+| products | update-20 | 237.0 / 360.3 | 0.66 | 284.9 | 29.6 | 10.5 / 37.8 | 21.1 / 13.8 |
+| products | insert | 4.2 / 57.5 | 0.07 | 3.8 | 0.0 | 0.3 / 20.3 | 220.6 / 17.1 |
+| products | delete | 16.7 / 4.7 | 3.58 | 2.3 | 0.0 | 6.1 / 0.1 | 58.4 / 199.7 |
+| products | vacuum | 64.9 / 30.3 | 2.14 | 22.3 | 2.4 | 32.3 / 3.0 | 1531.5 / 3188.8 |
+| people | copy | 93.8 / 22.6 | 4.15 | 33.7 | 2.8 | 4.6 / 2.5 | 1034.4 / 3916.9 |
+| people | build | 132.6 / 93.1 | 1.46 | 58.8 | 11.1 | 8.3 / 1.3 | 751.8 / 1066.6 |
+| people | update-1000 | 6.4 / 7.9 | 0.88 | 1.9 | 0.0 | 0.9 / 2.5 | 14.7 / 12.1 |
+| people | update-100 | 48.7 / 33.9 | 1.44 | 61.9 | 4.3 | 5.7 / 5.8 | 20.3 / 29.0 |
+| people | update-20 | 111.3 / 145.5 | 0.76 | 148.4 | 14.1 | 6.3 / 17.0 | 44.7 / 33.9 |
+| people | insert | 3.3 / 57.0 | 0.06 | 2.5 | 0.0 | 0.2 / 23.0 | 270.8 / 17.3 |
+| people | delete | 13.8 / 4.6 | 2.95 | 1.4 | 0.0 | 4.6 / 0.1 | 70.8 / 197.8 |
+| people | vacuum | 38.8 / 14.8 | 2.60 | 18.5 | 0.0 | 18.8 / 1.3 | 2542.0 / 6312.6 |
+| random | copy | 112.1 / 27.9 | 3.81 | 40.4 | 3.3 | 5.8 / 3.7 | 867.3 / 3133.5 |
+| random | build | 2528.6 / 1005.4 | 2.48 | 547.4 | 115.0 | 22.4 / 7.5 | 39.5 / 99.1 |
+| random | update-1000 | 8.1 / 10.9 | 0.74 | 2.4 | 0.0 | 1.0 / 3.2 | 11.7 / 8.9 |
+| random | update-100 | 195.0 / 69.7 | 2.86 | 80.5 | 8.0 | 25.3 / 10.5 | 5.1 / 14.2 |
+| random | update-20 | 811.6 / 338.5 | 2.54 | 288.8 | 89.3 | 28.2 / 37.1 | 6.2 / 14.7 |
+| random | insert | 5.5 / 61.6 | 0.09 | 2.8 | 0.0 | 0.2 / 19.1 | 170.7 / 16.1 |
+| random | delete | 16.5 / 4.9 | 3.38 | 4.5 | 0.0 | 5.8 / 0.1 | 59.0 / 189.8 |
+| random | vacuum | 97.2 / 54.6 | 1.67 | 20.8 | 5.1 | 35.6 / 7.6 | 1023.2 / 1782.3 |
+
+### Space and remaining costs
+
+All sizes are MiB. Posting payload counts the packed TIDs. Index size
+includes the rest of the trees. The high-water mark spans the entire
+run. Growth subtracts each process's own ready RSS within the sample.
+
+| Data | Built index Lisp / C | Lisp postings | Ready Lisp / C | Peak Lisp / C | Growth Lisp / C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| products | 18.66 / 5.18 | 15.34 | 152.8 / 19.4 | 280.0 / 57.9 | 127.1 / 38.5 |
+| people | 8.30 / 2.52 | 6.89 | 152.8 / 19.4 | 223.5 / 41.3 | 70.6 / 22.1 |
+| random | 20.17 / 14.35 | 14.29 | 152.9 / 19.4 | 338.1 / 88.9 | 185.2 / 69.5 |
+
+Of 63 phase medians, 57 were within 3× C CPU. The misses were the three
+unindexed COPYs, two scattered deletes and the broad people search.
+Random-string RSS growth was 2.67× C. Product and name growth missed the
+target at 3.29× and 3.22×. The native format spends six bytes per posting
+and logs page images. The remaining costs include that space and WAL,
+repeated page visits on broad searches and the writer's transient pages.
+
+Packed token grouping and in-page tuple replacement brought a 50,000-row
+random build from 10.49 s and 11,003 MiB allocated to 2.76 s and 1,813 MiB
+in development. Retiring private writer pages for reuse reduced a 100,000-row
+random 5% update from 1,020 to about 289 MiB allocated. As a cross-class
+check, one paired run on each 50,000-row JSONB workload gave 1.76× and
+1.58× C build CPU and 46.7 and 47.4 MiB RSS growth. Their deletes still
+cost 4.70× and 4.65× C, and VACUUM on the varied layout cost 4.20×.
+
 ## Native JSONB GIN
 
 Run inside a leased RAM test workspace with the pinned C installation

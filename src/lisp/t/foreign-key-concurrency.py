@@ -479,6 +479,31 @@ def verify_copy_foreign_keys(server):
         else:
             raise AssertionError("COPY accepted mixed line endings")
         assert connection.query("SELECT id FROM copy_lines ORDER BY id") == [["1"]] * 3 + [["2"]] * 3
+        connection.query("CREATE TABLE copy_chunks (id integer NOT NULL, v text)"
+                         " WITH (autovacuum_enabled=false)")
+        command = "COPY copy_chunks FROM STDIN"
+        data = "1\té猫🚲\\tZ\r\n2\t\\N\r\n3\t\\141\\x62\\\\end\r\n".encode()
+        # Split inside UTF-8, numeric escapes, the null marker and each CRLF.
+        for cut in range(len(data) + 1):
+            assert copy_input(command, [data[:cut], b"", data[cut:]]) == b"COPY 3\0"
+        assert connection.query("SELECT id,v,count(*) FROM copy_chunks GROUP BY id,v ORDER BY id") == [
+            [str(i), word, str(len(data) + 1)]
+            for i, word in enumerate(("é猫🚲\tZ", None, "ab\\end"), 1)
+        ]
+        for malformed, state in ((b"4\t\xff\n", "22021"), (b"4\t\\000\n", "22021"),
+                                 (b"\\N\tfield\n", "23502"), (b"4\n", "22P04")):
+            try:
+                copy_input(command, [b"4\tgood\n" * 75, malformed])
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError("COPY retained a partial batch")
+            assert connection.query("SELECT count(*) FROM copy_chunks WHERE id=4") == [["0"]]
+        # Only the published batch of 64 can leave dead rows. The last 11
+        # are still pending when each malformed row aborts the command.
+        maintenance = runpy.run_path(str(Path(__file__).with_name("autovacuum-freeze.py")))
+        dead = maintenance["read_dead_counter"](server, maintenance["table_form"]("copy_chunks"))
+        assert dead == 4 * 64, dead
         for value, state in ((b"1", None), (b"999", "23503"), (b"invalid", "22P02")):
             connection.socket.sendall(
                 parse("COPY copy_child (parent_id) FROM STDIN") + bind()

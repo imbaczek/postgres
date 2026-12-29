@@ -22,36 +22,41 @@ multibyte word characters, so the codec is qualified separately."
 
 (declaim (inline trigram-word-code trigram-code))
 
+(declaim (inline ascii-lower-code))
+
+(defun ascii-lower-code (code)
+  "C/POSIX case folding is identical on Unicode scalar values and UTF-8 bytes."
+  (if (<= 65 code 90) (+ code 32) code))
+
 (defun trigram-word-code (character)
   "Fold ASCII letters in place while scanning. Other C word characters are digits."
-  (let ((code (char-code character)))
-    (cond ((<= 65 code 90) (+ code 32))
-          ((or (<= 97 code 122) (<= 48 code 57)) code))))
+  (let ((code (ascii-lower-code (char-code character))))
+    (when (or (<= 97 code 122) (<= 48 code 57)) code)))
 
 (defun trigram-code (a b c)
   (if (< (logior a b c) 128)
       (logior (ash a 16) (ash b 8) c)
       (trigram-compact-code (string->bytes (map 'string #'code-char (list a b c))))))
 
-(defun trigram-set (text &optional pattern-p)
-  "Return the sorted unique trgm2int codes. A word contributes at most
-one more code than characters. Separators pay for all but the first.
-For a LIKE pattern require only codes shared by every matching string.
-A dangling escape forces scalar evaluation, which may signal 22025."
+(declaim (inline map-trigram-codes))
+
+(defun map-trigram-codes (text function &optional pattern-p)
+  "Emit packed trigrams in input order, including duplicates. A bulk
+writer groups by code and TID, so it needs neither a sorted set nor an
+encoded index key per occurrence. A LIKE wildcard breaks a word boundary.
+Return NIL on a dangling escape so the scalar matcher handles 22025."
   (declare (type string text))
-  (let ((codes (make-array (1+ (length text)) :element-type '(unsigned-byte 32)
-                                              :fill-pointer 0))
-        (a 32)
+  (let ((a 32)
         (b 32))
     (flet ((emit (c)
-             (when a (vector-push (trigram-code a b c) codes))
+             (when a (funcall function (trigram-code a b c)))
              (setf a b b c)))
       (loop for index from 0 below (length text)
             for character = (char text index)
             for escaped-p = (and pattern-p (char= character #\\))
             do (when escaped-p
                  (when (= (incf index) (length text))
-                   (return-from trigram-set nil))
+                   (return-from map-trigram-codes nil))
                  (setf character (char text index)))
                (let ((code (trigram-word-code character)))
                  (cond (code (emit code))
@@ -63,6 +68,15 @@ A dangling escape forces scalar evaluation, which may signal 22025."
                         (when (and b (/= b 32)) (emit 32))
                         (setf a 32 b 32)))))
       (when (and b (/= b 32)) (emit 32)))
+    t))
+
+(defun trigram-set (text &optional pattern-p)
+  "Return the sorted unique trgm2int codes. A word contributes at most
+one more code than characters. Separators pay for all but the first."
+  (let ((codes (make-array (1+ (length text)) :element-type '(unsigned-byte 32)
+                                              :fill-pointer 0)))
+    (unless (map-trigram-codes text (lambda (code) (vector-push code codes)) pattern-p)
+      (return-from trigram-set nil))
     (sort codes #'<)
     (let ((n 0))
       (loop for code across codes
@@ -88,8 +102,8 @@ A dangling escape forces scalar evaluation, which may signal 22025."
                    (t (incf i) (incf j) (incf common))))
     (/ (float common 1f0) (float (- (+ n m) common) 1f0))))
 
-(defun sql-similarity (left right)
-  (trigram-set-similarity (trigram-set left) (trigram-set right)))
+(defun sql-similarity (left right &optional right-set)
+  (trigram-set-similarity (trigram-set left) (or right-set (trigram-set right))))
 
-(defun sql-similarity-op (left right)
-  (>= (sql-similarity left right) (session-trigram-threshold)))
+(defun sql-similarity-op (left right &optional right-set)
+  (>= (sql-similarity left right right-set) (session-trigram-threshold)))

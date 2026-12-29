@@ -48,6 +48,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [JSONB GIN](TODO-indexes.md#p19-jsonb-gin) · [BRIN min/max](TODO-indexes.md#p24-brin-minmax) · [GIN measurements](BENCHMARKING.md#native-jsonb-gin) · [BRIN measurements](BENCHMARKING.md#native-brin-minmax)
 
+## P25 — Trigram search
+
+[Similarity, LIKE and ILIKE](TODO-indexes.md#p25-trigram-search) · [Measurements](BENCHMARKING.md#native-trigram-search)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

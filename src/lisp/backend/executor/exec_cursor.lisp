@@ -1571,7 +1571,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
                            (not (getf relation :row-source))
                            (= (length (car scratch)) (length (pg-class-columns table)))
                            (car scratch))))
-    (when (or block-path (gin-full-scan-required-p path))
+    (when (or block-path (trigram-heap-fallback-required-p path))
       ;; A fused TID projection cannot run on whole pages. Decline the
       ;; shortcut so its caller keeps the ordinary filter and projection.
       (return-from make-physical-index-iterator
@@ -5363,13 +5363,48 @@ unsupported patterns, older rows, NULLs and compressed or external data."
       (values (lambda (row) (accept (aref row slot))) slot #'accept
               (when heap-p (make-jsonb-span-test operator value))))))
 
+(defun make-like-infix-span-test (literal fold-p)
+  "On validated UTF-8 a literal cannot begin in a continuation byte.
+ILIKE under C folds only ASCII, leaving multibyte sequences unchanged."
+  (let ((key (string->bytes literal)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) key))
+    (make-text-span-comparison
+     (lambda (page start limit)
+       (declare (type (simple-array (unsigned-byte 8) (*)) page) (type fixnum start limit)
+                (optimize (speed 3)))
+       (when (%utf8-span-valid-p page start limit)
+         (values
+          (not (null (if fold-p
+                         (search key page :start2 start :end2 limit
+                                          :test (lambda (a b) (= a (ascii-lower-code b))))
+                         (search key page :start2 start :end2 limit))))
+          t))))))
+
+(defun make-trigram-column-filter (slot pattern operator similarity-p heap-p)
+  "Reuse the constant key within this scan. Read the threshold on each
+exact recheck since a volatile expression or a later Execute can change it."
+  (let* ((fold-p (string= operator "~~*"))
+         (key (if similarity-p (trigram-set pattern) (like-infix-literal pattern fold-p))))
+    (flet ((accept (value)
+             (unless (eq value +null+)
+               (if similarity-p
+                   (sql-similarity-op value pattern key)
+                   (sql-like-operator operator value pattern key)))))
+      (values (lambda (row) (accept (aref row slot))) slot #'accept
+              (when (and heap-p key (not similarity-p))
+                (make-like-infix-span-test key fold-p))))))
+
 (defun bind-scan-column-filter (qual heap-p)
   "Share the operator dispatch for row scans and reductions."
   (let ((jsonb (jsonb-column-literal qual)))
-    (cond (jsonb (make-jsonb-column-filter qual jsonb heap-p))
-          ((and (eq (first qual) :binop) (member (second qual) '("@>" "<@" "&&") :test #'equal))
-           (make-array-column-filter qual heap-p))
-          (t (make-scalar-column-comparison-filter qual heap-p)))))
+    (multiple-value-bind (column expression similarity-p) (trigram-qual-operands qual)
+      (cond (jsonb (make-jsonb-column-filter qual jsonb heap-p))
+            ((and column (eq (first expression) :const) (stringp (second expression)))
+             (make-trigram-column-filter (1- (second column)) (second expression)
+                                         (second qual) similarity-p heap-p))
+            ((and (eq (first qual) :binop) (member (second qual) '("@>" "<@" "&&") :test #'equal))
+             (make-array-column-filter qual heap-p))
+            (t (make-scalar-column-comparison-filter qual heap-p))))))
 
 (defun bind-implied-hash-equality (qual)
   "A NULL first key stops HASH-JOIN-ROW-HASH before the second operand.

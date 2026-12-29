@@ -416,7 +416,7 @@ to replica. Feature admission separately rejects minimal."
 
 (defun parse-real-setting (spec text)
   "Use the same finite double range check for startup and session real GUCs."
-  (let ((value (sql-float-input text :float8)))
+  (let ((value (sql-float-input text :float8 t)))
     (unless (and (not (sb-ext:float-nan-p value))
                  (<= (startup-setting-descriptor-minimum spec) value
                      (startup-setting-descriptor-maximum spec)))

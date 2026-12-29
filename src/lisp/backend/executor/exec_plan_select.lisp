@@ -345,7 +345,8 @@ of evaluation. Preserve the original tree if a negator is unavailable."
     (walk qual nil)))
 
 (defun plan-prepared-select (prepared &key outer-relations physical-only-p
-                             &aux (*planner-relation-sizes* nil) (*select-planning-depth* (1+ *select-planning-depth*)))
+                             &aux (*trigram-planning-context* (or *trigram-planning-context* prepared))
+                               (*planner-relation-sizes* nil) (*select-planning-depth* (1+ *select-planning-depth*)))
   "Build child plans without the catalog lock, then flatten their registration.
 OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
 The resulting scan range retains only the estimated probe count.
@@ -601,7 +602,8 @@ if a registered TOAST index is missing."
         (when toast-nodes
           (check-plan-toast-index (second toast-nodes))
           (pushnew (second toast-nodes) nodes))
-        (when (and path (eq (select-scan-path-kind path) :index-scan))
+        (when (and path (eq (select-scan-path-kind path) :index-scan)
+                   (not (and *select-can-suspend-p* (trigram-heap-fallback-required-p path))))
           (pushnew (pg-index-relfilenode (select-scan-path-index path)) nodes))))
     (sort nodes #'<)))
 

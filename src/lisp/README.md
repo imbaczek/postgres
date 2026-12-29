@@ -2264,7 +2264,9 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   rows, and limits retained decoded most-common values across columns to about
   4 MiB. It persists row count, NULL fraction, distinct-count estimate,
   up to ten most-common values per column and, for supported types, histogram
-  bounds and correlation. It also tracks frequent JSONB tokens for GIN.
+  bounds and correlation. It also tracks frequent JSONB and trigram tokens
+  for GIN. [Trigram search](TODO-indexes.md#p25-trigram-search) covers
+  `similarity`, text `%`, LIKE and ILIKE under UTF8/C.
   It discards the raw sample. These estimates guide sequential and index
   scan selection, parameterized INNER/LEFT nested-loop inputs and greedy
   INNER/CROSS join order. Statistics can become stale between manual and

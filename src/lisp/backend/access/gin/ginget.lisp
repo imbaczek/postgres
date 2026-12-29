@@ -63,7 +63,7 @@ right links past pages emptied by VACUUM."
                                    (gin-read-page node right page)))
              (setf may-jump nil))))
 
-(defstruct gin-scan node minimum cursors after)
+(defstruct gin-scan node minimum cursors after heads)
 
 (defun gin-query-minimum (query)
   "Resolve the number of matching postings once per logical scan. Count
@@ -88,10 +88,25 @@ to the heap layer, whether or not its tuple passed the recheck."
     (make-gin-scan :node node :minimum minimum :after after
                    :cursors (when (>= (length cursors) minimum) cursors))))
 
+(defun gin-posting-pivot (scan target)
+  "Seek directly to the Kth smallest live posting head. Below that TID
+fewer than K cursors could possibly match. Only a failed partial match
+needs this ordering. An exhausted cursor has no TID at or above TARGET."
+  (let* ((cursors (gin-scan-cursors scan))
+         (heads (or (gin-scan-heads scan)
+                    (setf (gin-scan-heads scan) (make-array (length cursors) :element-type 'fixnum)))))
+    (declare (type (simple-array fixnum (*)) heads))
+    (loop for cursor in cursors
+          for i from 0
+          for tid = (gin-posting-cursor-current cursor)
+          do (setf (aref heads i) (if (< tid target) most-positive-fixnum tid)))
+    (sort heads #'<)
+    (aref heads (1- (gin-scan-minimum scan)))))
+
 (defun gin-next-tid (scan)
   "Emit the least remaining TID in at least MINIMUM postings. If every
 cursor must agree, jump directly to the greatest lower bound. Otherwise
-count equal minima and advance all their cursors together."
+advance the union or jump past heads that cannot meet the cutoff."
   (let* ((node (gin-scan-node scan))
          (cursors (gin-scan-cursors scan))
          (minimum (gin-scan-minimum scan))
@@ -116,8 +131,8 @@ count equal minima and advance all their cursors together."
                                  ((= tid best) (incf matches))))))
                      (when (< live minimum) (return nil))
                      (when (>= matches minimum) (return (setf (gin-scan-after scan) best)))
-                     (setf target (1+ best))))))))
+                     (setf target (gin-posting-pivot scan target))))))))
 
 (defun gin-close-scan (scan)
   "Release the scan's references to its owned posting pages."
-  (setf (gin-scan-cursors scan) nil))
+  (setf (gin-scan-cursors scan) nil (gin-scan-heads scan) nil))

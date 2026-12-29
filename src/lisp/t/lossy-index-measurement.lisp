@@ -66,3 +66,46 @@ query in this fixture. The timed workload always uses the original factory."
   (setf (symbol-function 'make-lossy-index-puller) *candidate-puller-factory*
         *candidate-puller-factory* nil)
   (format t "~&CANDIDATES=~d:~d~%" *candidate-row-count* *candidate-page-count*))
+
+(defvar *trigram-measurement-functions* nil)
+(defvar *trigram-posting-seeks* 0)
+(defvar *trigram-recheck-count* 0)
+(defvar *trigram-recheck-cpu* 0)
+
+(defun begin-trigram-measurement ()
+  "Count posting seeks and time scalar calls in a separate diagnostic
+execution. The timed trials use the original functions. Process CPU
+includes the timer overhead and any concurrent server work."
+  (when *trigram-measurement-functions* (error "trigram measurement already active"))
+  (setf *trigram-posting-seeks* 0 *trigram-recheck-count* 0 *trigram-recheck-cpu* 0)
+  (flet ((wrap (name factory)
+           (let ((original (symbol-function name)))
+             (push (cons name original) *trigram-measurement-functions*)
+             (setf (symbol-function name) (funcall factory original))))
+         (measure (start)
+           (incf *trigram-recheck-cpu* (- (get-internal-run-time) start))
+           (incf *trigram-recheck-count*)))
+    (wrap 'gin-posting-seek
+          (lambda (original)
+            (lambda (node cursor target)
+              (incf *trigram-posting-seeks*)
+              (funcall original node cursor target))))
+    (wrap 'sql-similarity-op
+          (lambda (original)
+            (lambda (left right &optional right-set)
+              (let ((start (get-internal-run-time)))
+                (prog1 (funcall original left right right-set) (measure start))))))
+    (wrap 'sql-like-operator
+          (lambda (original)
+            (lambda (operator value pattern &optional literal)
+              (let ((start (get-internal-run-time)))
+                (prog1 (funcall original operator value pattern literal) (measure start)))))))
+  t)
+
+(defun end-trigram-measurement ()
+  (unless *trigram-measurement-functions* (error "no active trigram measurement"))
+  (loop while *trigram-measurement-functions*
+        for (name . original) = (pop *trigram-measurement-functions*)
+        do (setf (symbol-function name) original))
+  (format t "~&TRIGRAM=~d:~d:~d~%" *trigram-posting-seeks* *trigram-recheck-count*
+          (round (* *trigram-recheck-cpu* 1000000000) internal-time-units-per-second)))

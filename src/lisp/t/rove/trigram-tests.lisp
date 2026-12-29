@@ -129,6 +129,37 @@ uninterrupted interior literal so a missing extractor fails every trial."
     (rove:ok (equalp (trigram-set pattern t) (trigram-set "a b")) pattern))
   (rove:ok (null (trigram-set "abc\\" t))))
 
+(cl-spec:defproperty trigram-infix-span-matches-scalar
+    ((seed (range integer 1 65536)) (width (range integer 0 96)))
+  (:about make-like-infix-span-test)
+  (:trials (:normal 512))
+  (let* ((word (substitute #\X #\_ (trigram-test-word seed width)))
+         (pattern (concatenate 'string "%" word "%")))
+    (loop for fold in '(nil t)
+          for operator = (if fold "~~*" "~~")
+          for key = (like-infix-literal pattern fold)
+          for test = (when key (make-like-infix-span-test key fold))
+          always (and test
+                      (loop for text in (list word (sql-lower-c word) (trigram-test-word (+ seed 5) width)
+                                              (concatenate 'string "λ%" word "é!"))
+                            for bytes = (string->bytes (concatenate 'string word "?" text "?" word))
+                            for start = (1+ (length (string->bytes word)))
+                            always (multiple-value-bind (found handled)
+                                       (funcall (text-span-comparison-compare test) bytes start (- (length bytes) start))
+                                     (and handled
+                                          (eql found (sql-like-operator operator text pattern key))
+                                          (eql found (sql-like-operator operator text pattern)))))))))
+
+(rove:deftest trigram-infix-validates-heap-text
+    (unit-check-property 'trigram-infix-span-matches-scalar :seed 2506 :profile :normal :expected-trials 512)
+  (dolist (pattern '("%" "x%" "%x" "%x_%" "%x\\%%" "%x%y%"))
+    (rove:ok (null (like-infix-literal pattern nil)) pattern))
+  (let* ((compare (text-span-comparison-compare (make-like-infix-span-test "foo" t)))
+         (bytes (string->bytes "aFoob")))
+    (rove:ok (equal '(t t) (multiple-value-list (funcall compare bytes 0 5))))
+    (setf (aref bytes 4) #xff)
+    (rove:ok (null (nth-value 1 (funcall compare bytes 0 5))))))
+
 (defun trigram-test-posting (tids)
   "Use the normal inline TID encoding without opening a relation."
   (let* ((token (index-key-buffer 1 nil))
@@ -147,7 +178,7 @@ uninterrupted interior literal so a missing extractor fails every trial."
            (loop repeat count
                  for keys = (loop for i from 1 to 33
                                   do (setf seed (mod (+ (* seed 1103515245) 12345) #x80000000))
-                                  when (or (= i 33) (logbitp 18 seed))
+                                  when (or (= i 1) (logbitp 18 seed))
                                     collect i and do (incf (aref counts i)))
                  collect (trigram-test-posting keys)))
          (scan (make-gin-scan :cursors postings :minimum minimum :after after))

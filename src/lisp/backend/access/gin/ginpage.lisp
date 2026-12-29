@@ -10,7 +10,9 @@
 (defconstant +gin-posting-branch+ #x4714)
 (defconstant +gin-entry-root+ 1)
 (defconstant +gin-tree-tag+ 255)
-(defconstant +gin-inline-limit+ 32)
+(defconstant +gin-inline-limit+ (1- +gin-tree-tag+)
+  "Use the full one-byte count before dedicating a posting page. Even
+with a maximum-width key the tuple remains below one third of a page.")
 (defconstant +gin-tid-width+ 6)
 (defconstant +gin-posting-right-off+ 28)
 (defconstant +gin-posting-start+ 32)
@@ -51,7 +53,7 @@ at block one, even when a split adds a level. Both trees use the main fork."
     node))
 
 (defstruct (gin-writer (:constructor make-gin-writer (node)))
-  "One bounded update under the index writer lease. Keep one owned copy
+  "One batch under the index writer lease. Keep one owned copy
 of each visited page and emit each changed block only once. The WAL batch
 installs all split downlinks with their target pages."
   node next-block
@@ -59,8 +61,9 @@ installs all split downlinks with their target pages."
   dirty)
 
 (defun gin-read-page (source block &optional scratch)
-  "Own one leaf per posting cursor. A seek can overwrite the previous
-page after its last use. A writer instead retains every changed block."
+  "Read into cursor-owned SCRATCH when supplied. A seek can reuse it
+after the previous page's last use. A writer caches every visited block
+for the batch and retains changed pages until publication."
   (if (integerp source)
       (buf-read-private-page source block :main scratch)
       (let ((pages (gin-writer-pages source)))
@@ -90,7 +93,7 @@ even when subsequent changes replace its staged page."
     (when (gin-writer-dirty writer)
       (with-index-page-update (node)
         (dolist (block (nreverse (gin-writer-dirty writer)))
-          (buf-write node block (cdr (gethash block (gin-writer-pages writer))) :main :take-ownership))))))
+          (buf-write node block (cdr (gethash block (gin-writer-pages writer))) :main :recycle))))))
 
 (declaim (inline gin-read-tid gin-posting-position))
 

@@ -351,12 +351,16 @@ A temporary repair group would release its leases before the next iterator pull.
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 
-(defun gin-full-scan-required-p (path)
-  "A bound or cached similarity plan may start at threshold zero. Rows
-without any postings must then reach the scalar predicate as well."
+(defvar *select-can-suspend-p* nil
+  "A bounded Execute, FETCH or routine scan can see SET between rows.")
+
+(defun trigram-heap-fallback-required-p (path)
+  "A cached plan can start at zero. A suspended portal can later lower
+its threshold to zero. Use the heap from the start in both cases so
+even rows with no postings can reach the live scalar recheck."
   (and (trigram-index-p (select-scan-path-index path))
        (eq (gin-query-mode (select-scan-path-key path)) :similarity)
-       (zerop (session-trigram-threshold))))
+       (or *select-can-suspend-p* (zerop (session-trigram-threshold)))))
 
 (defun make-lossy-index-puller (path &optional heap-blocks)
   "Return NEXT and CLOSE for heap candidates in physical order.

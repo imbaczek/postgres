@@ -5,6 +5,10 @@
 (defun partition-lossy-qual (child qual)
   "Translate just the index operand into leaf attribute numbers. The
 filter above Append still evaluates the original parent expression."
+  (let ((column (trigram-qual-operands qual)))
+    (when column
+      (let ((attnum (partition-child-attnum (pg-class-partition-bound child) (second column))))
+        (return-from partition-lossy-qual (subst (list* :col attnum (cddr column)) column qual)))))
   (when (or (jsonb-column-literal qual) (planner-constant-filter-term qual))
     (let* ((position (cond ((eq (first qual) :is-null) 1)
                            ((eq (first (third qual)) :col) 2)

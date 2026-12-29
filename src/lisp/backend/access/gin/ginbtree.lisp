@@ -45,12 +45,13 @@ policy with the exact aligned sizes of GIN entries and line pointers."
         (values left right)))))
 
 (defun gin-splice-item (page slot item &optional replace-p)
-  "Return one or two owned pages. A plain insertion can usually shift
-only the line pointers. Repack a replacement to leave no unused tuples."
-  (if (and (not replace-p)
-           (>= (page-free-space page) (+ +size-of-item-id+ (maxalign (length item))))
-           (page-add-item page item :offset-number slot))
-      page
+  "Keep the writer's private page while the new tuple fits. A growing
+inline posting can reuse its slot. Only overflow requires split planning."
+  (or (if replace-p
+          (page-index-tuple-overwrite page slot item)
+          (when (and (>= (page-free-space page) (+ +size-of-item-id+ (maxalign (length item))))
+                     (page-add-item page item :offset-number slot))
+            page))
       (gin-repack-slots page slot item replace-p)))
 
 (defun gin-finish-split (writer block path left right)

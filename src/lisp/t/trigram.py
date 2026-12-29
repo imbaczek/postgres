@@ -31,6 +31,21 @@ def scalar_checks(db):
                  " similarity(word,'Mathematics'),similarity(word,word) FROM words ORDER BY id")
     assert len(answers) == len(words)
     print(f"PASS {len(words)} words, four C float4 comparisons each", flush=True)
+    # A literal backslash in a corpus must survive the COPY frame boundary.
+    db("CREATE TABLE escaped_input (word text)")
+    for chunks, result in (
+        ((b"a\\", b".b\n"), "22P04"),
+        ((b"abc\\", b".\n"), "22P04"),
+        ((b"\\", b"."), "22P04"),
+        ((b"abc\n\\", b".\r\n"), "22P04"),
+        ((b"\\\\", b".\n\\", b".\nignored\n"), b"COPY 1\0"),
+        ((b"a\r\\", b".\r\n"), b"COPY 1\0"),
+        ((b"ab\r\n\\", b".\r", b"\n"), b"COPY 1\0"),
+    ):
+        for peer in (db.local, db.reference):
+            actual = copy_into(peer, "escaped_input", *chunks)
+            assert actual == result, (chunks, actual, result)
+    assert db("SELECT word FROM escaped_input ORDER BY word") == [["\\."], ["a"], ["ab"]]
 
 
 def threshold_checks(db):
@@ -86,7 +101,11 @@ def threshold_checks(db):
     db("SELECT 'abc' % 'xyz', '' % '', '---' % 'abc', NULL % 'x'")
     db("ROLLBACK")
     check("f")
-    for value in ("-0.1", "1.01", "oops", "NaN", "Infinity", "-Infinity"):
+    db("SELECT '1e-310'::float8")
+    db("SET pg_trgm.similarity_threshold = '0x1p-1074'")
+    check("t")
+    db("SET pg_trgm.similarity_threshold = 1")
+    for value in ("-0.1", "1.01", "oops", "NaN", "Infinity", "-Infinity", "1e-310"):
         db(f"SET pg_trgm.similarity_threshold TO '{value}'", "22023")
     check("f")
     db("RESET pg_trgm.similarity_threshold")
@@ -171,6 +190,19 @@ def rescan_checks(db):
             packets = cycle(peer, [bind([], statement=name), frame(b"E", b"\0" * 5)], portal_control=True)
             rows = [peer.data_row(body) for kind, body in packets if kind == b"D"]
             assert rows == expected, ("native" if peer is db.local else "C", value, rows, expected)
+    # Bind with a usable index, then lower the GUC before the very first Execute.
+    for value in ("0", "0.5"):
+        db("BEGIN")
+        db("SET LOCAL pg_trgm.similarity_threshold=1")
+        for peer in (db.local, db.reference):
+            assert not cycle(peer, [bind([], statement=name, portal=b"stale")])
+        db("SET LOCAL pg_trgm.similarity_threshold=" + value)
+        expected = db(sql.replace("FROM names", "FROM plain_names"))
+        assert int(expected[0][0]) > 1
+        for peer in (db.local, db.reference):
+            packets = cycle(peer, [frame(b"E", b"stale\0" + b"\0" * 4)], portal_control=True)
+            assert [peer.data_row(body) for kind, body in packets if kind == b"D"] == expected
+        db("COMMIT")
     db("RESET pg_trgm.similarity_threshold")
     # Prove case-folded and partially matching postings survive to heap recheck.
     for predicate in ("word LIKE '%postgre%'", "word % 'postgress'"):
@@ -195,7 +227,10 @@ def index_checks(db):
     db("CREATE INDEX bad ON names USING gin (word)", "42704")
     db("CREATE INDEX bad ON names USING gin (id gin_trgm_ops)", "42804")
     db("CREATE INDEX bad ON names USING gin (word jsonb_ops)", "42804")
-    db("CREATE INDEX names_gin ON names USING gin (word gin_trgm_ops)")
+    db("CREATE INDEX bad ON names USING gin (word public.jsonb_ops)", "42704")
+    # pg_trgm is native in pg_catalog. C installs its extension in public.
+    for peer, schema in ((db.local, "pg_catalog"), (db.reference, "public")):
+        peer.query(f"CREATE INDEX names_gin ON names USING gin (word {schema}.gin_trgm_ops)")
     opclass_checks(db)
     db("ANALYZE names")
     rescan_checks(db)
@@ -230,6 +265,20 @@ def index_checks(db):
     db("SET work_mem = '64kB'")
     compare_scan(db, "names", "word % 'postgress'")
     db("RESET work_mem")
+    # An overlong successor in the first batch must leave every row unchanged.
+    before = db("SELECT id,word FROM names WHERE id<=39 ORDER BY id")
+    db("UPDATE names SET word=word || ' Mk2' WHERE id<=39", "22001")
+    assert db("SELECT id,word FROM names WHERE id<=39 ORDER BY id") == before
+    db("BEGIN")
+    db("SAVEPOINT s")
+    db("UPDATE names SET word='Quokka ' || word WHERE id%20=0")
+    assert int(db("SELECT count(*) FROM names WHERE word LIKE '%Quokka%'")[0][0]) > 500
+    db("ROLLBACK TO s")
+    db("COMMIT")
+    assert db("SELECT count(*) FROM names WHERE word LIKE '%Quokka%'") == [["0"]]
+    for table in tables:
+        db(f"UPDATE {table} SET word=word || ' lantern' WHERE id%50=0")
+    compare_scan(db, "names", "word ILIKE '%Lantern%'", "names_gin")
     for table in tables:
         db(f"INSERT INTO {table} VALUES (17000,'postgres'),(17001,NULL),(17002,'PostgreSQL')")
         db(f"UPDATE {table} SET word='A_postgre' WHERE id IN (0,1,39,850)")
@@ -250,6 +299,137 @@ def index_checks(db):
     print("PASS text and varchar GIN, heap rechecks, writes, VACUUM and restart", flush=True)
 
 
+def lower_threshold(port, native):
+    """The unvisited heap suffix includes rows with no matching postings."""
+    from binary_values import cycle, frame
+    from lossy_indexes import access_path, suspend_first
+
+    query = "SELECT id FROM live_names WHERE word % 'sunrise' LIMIT 6"
+    for value, expected in (("0.5", [1, 3, 5, 6, 7, 8]), ("0", [1, 2, 3, 4, 5, 6])):
+        with closing(Connection(port)) as reader:
+            reader.query("SELECT similarity('abc','abc')")
+            reader.query("SET pg_trgm.similarity_threshold = 1")
+            if native:
+                access_path(reader, query, "live_gin")
+            else:
+                reader.query("SET enable_bitmapscan=off")
+            rows, _ = suspend_first(reader, query)
+            assert rows == [["1"]], rows
+            reader.query(f"SET LOCAL pg_trgm.similarity_threshold = {value}")
+            packet = cycle(reader, [frame(b"E", b"active\0" + b"\0" * 4)], portal_control=True)
+            rows.extend(reader.data_row(row) for kind, row in packet if kind == b"D")
+            assert packet[-1][0] == b"C" and [int(row[0]) for row in rows] == expected, (native, value, rows)
+            reader.query("COMMIT")
+
+    with closing(Connection(port)) as reader:
+        if not native:
+            reader.query("SET enable_bitmapscan=off")
+        reader.query("SET pg_trgm.similarity_threshold = 1")
+        rows = reader.query("SELECT id,set_config('pg_trgm.similarity_threshold','0',false)"
+                            " FROM live_names WHERE word % 'sunrise' LIMIT 6")
+        assert rows == [[str(i), "0"] for i in range(1, 7)], (native, rows)
+
+
+def cancel_spilling_scan(db):
+    """Cancel after a real sort run was written with the GIN cursor active."""
+    from concurrent.futures import ThreadPoolExecutor
+    from interop.control_client import ControlClient
+    from lossy_indexes import access_path
+    from partitioning import wait_for
+
+    server = db.server
+    control = ControlClient(server.control_socket).control
+    ready = server.root / "sort-ready"
+    release = server.root / "sort-release"
+    files = server.data / "pgsql_tmp"
+    predicate = " FROM live_names WHERE word LIKE '%unr%'"
+    with closing(Connection(server.port)) as reader, ThreadPoolExecutor(max_workers=1) as pool:
+        [[pid]] = reader.query("SELECT pg_backend_pid()")
+        reader.query("SET work_mem = '64kB'")
+        sql = "SELECT id" + predicate + " ORDER BY word || '" + "x" * 768 + "',id"
+        access_path(reader, sql, "live_gin")
+        control(f'(setf *query-temp-test-pause-initialized-p* t *query-temp-test-pause-done-p* nil '
+                f'*query-temp-test-ready-file* "{ready}" *query-temp-test-release-file* "{release}")')
+        try:
+            task = pool.submit(reader.observe, sql)
+            wait_for("trigram sort spill", lambda: ready.exists() or task.done())
+            assert ready.exists() and any(p.is_file() for p in files.rglob("*")), files
+            assert db.local.query(f"SELECT pg_cancel_backend({pid})") == [["t"]]
+        finally:
+            release.touch()
+            try:
+                result = task.result(15)
+            finally:
+                control("(setf *query-temp-test-ready-file* nil *query-temp-test-release-file* nil)")
+        assert result == ("error", "57014"), result[:2]
+        assert not any(p.is_file() for p in files.rglob("*"))
+        assert reader.query("SELECT count(*)" + predicate) == [["600"]]
+        failure = "SELECT 1 / (id - 410)" + predicate + " ORDER BY 1"
+        access_path(reader, failure, "live_gin")
+        assert reader.observe(failure) == ("error", "22012")
+        assert reader.query("SELECT count(*)" + predicate) == [["600"]]
+        assert not any(p.is_file() for p in files.rglob("*"))
+    print("PASS cancellation during spilled sort and scalar error cleanup", flush=True)
+
+
+def lifecycle_checks(db, port):
+    from lossy_indexes import suspended_scan
+
+    db("CREATE TABLE live_names(id int, word text) WITH (autovacuum_enabled=false)")
+    db("INSERT INTO live_names SELECT i, CASE WHEN i=2 THEN 'midday' WHEN i=3 THEN 'sunrisex' "
+       "WHEN i=4 THEN '☃' WHEN i<=602 THEN 'sunrise' ELSE 'weekday market' END "
+       "FROM generate_series(1,18000) s(i)")
+    db("CREATE INDEX live_gin ON live_names USING gin(word gin_trgm_ops)")
+    cancel_spilling_scan(db)
+    for target in (port, db.server.port):
+        lower_threshold(target, target == db.server.port)
+    db("CREATE TABLE sink (id int)")
+    db("SET pg_trgm.similarity_threshold = 1")
+    db.reference.query("SET enable_bitmapscan=off")
+    returned = db("INSERT INTO sink SELECT id FROM live_names WHERE word % 'sunrise' LIMIT 6"
+                  " RETURNING id,set_config('pg_trgm.similarity_threshold','0',false)")
+    assert returned == [[str(i), "0"] for i in range(1, 7)], returned
+    db.reference.query("RESET enable_bitmapscan")
+    db("RESET pg_trgm.similarity_threshold")
+    db("DROP TABLE sink")
+    query = "SELECT id FROM live_names WHERE word LIKE '%unr%'"
+    changes = ["UPDATE live_names SET word='midday' WHERE id=410",
+               "DELETE FROM live_names WHERE id=520",
+               "INSERT INTO live_names SELECT i,'sunrise' FROM generate_series(20000,22000) s(i)",
+               "VACUUM live_names"]
+    expected = [[str(i)] for i in range(1, 603) if i not in (2, 4)]
+    for target in (port, db.server.port):
+        suspended_scan(target, query, expected, "live_gin", changes, target == db.server.port)
+    assert db("SELECT count(*) FROM live_names WHERE word LIKE '%unr%'") == [["2599"]]
+    db("DROP TABLE live_names")
+    print("PASS live threshold, suspended postings, split, VACUUM and DROP", flush=True)
+
+
+def partition_checks(db):
+    from lossy_indexes import access_path, check_index_identity
+
+    db("CREATE TABLE timeline (id bigint, word varchar(127)) PARTITION BY RANGE(id)")
+    db("CREATE TABLE early PARTITION OF timeline FOR VALUES FROM (0) TO (10000)")
+    db("CREATE INDEX timeline_gin ON timeline USING gin(word gin_trgm_ops)")
+    db("CREATE TABLE late (word varchar(127), id bigint)")
+    db("CREATE INDEX late_gin ON late USING gin(word gin_trgm_ops)")
+    db("ALTER TABLE timeline ATTACH PARTITION late FOR VALUES FROM (10000) TO (20000)")
+    db("INSERT INTO timeline SELECT i,'weekday market' FROM generate_series(1,19999) s(i)")
+    db("UPDATE timeline SET id=10000+id,word='Sunrise' WHERE id=2")
+    db("VACUUM timeline")
+    db.restart()
+    for name in ("timeline_gin", "late_gin"):
+        check_index_identity(db, name, "gin", "gin_trgm_ops")
+    assert db("SELECT count(*) FROM pg_inherits WHERE inhparent='timeline_gin'::regclass "
+              "AND inhrelid='late_gin'::regclass") == [["1"]]
+    for predicate in ("word % 'sunrise'", "'sunrise' % word", "word ILIKE '%sunr%'"):
+        sql = "SELECT id FROM timeline WHERE " + predicate
+        access_path(db.local, sql, "late_gin")
+        assert db(sql) == [["10002"]]
+    db("DROP TABLE timeline")
+    print("PASS trigram parent, reordered leaf, row movement and restart", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -262,6 +442,8 @@ def main():
             scalar_checks(db)
             threshold_checks(db)
             index_checks(db)
+            lifecycle_checks(db, port)
+            partition_checks(db)
             print(f"PASS {db.count} paired SQL statements", flush=True)
 
 

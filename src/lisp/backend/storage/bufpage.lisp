@@ -398,6 +398,41 @@ The second value indicates slot reuse. The third gives the new item's byte offse
       (page-set-lp page slot newoff +lp-normal+ len)
       (values slot reused-p newoff))))
 
+(defun page-index-tuple-overwrite (page slot item)
+  "Replace one normal item on a private, compact index page. Unlike
+PAGE-ADD-ITEM, preserve the line pointer number and reuse the old item's
+space. As in PageIndexTupleOverwrite, move just the bytes below that
+item and adjust offsets by the aligned size delta. Return NIL without
+modifying PAGE if the larger item would not fit."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page item)
+           (inline page-set-lp page-set-u32 maxalign))
+  (let* ((lower (page-lower page))
+         (upper (page-upper page))
+         (special (page-u16 page +pd-special-off+))
+         (size (length item)))
+    (unless (and (<= +size-of-page-header+ lower upper special +blcksz+)
+                 (= special (maxalign special))
+                 (<= 1 slot (line-pointer-count-for-lower lower)))
+      (ereport "XX001" "invalid index page or slot on replacement"))
+    (multiple-value-bind (start flags old-size) (page-get-lp page slot)
+      (unless (and (= flags +lp-normal+) (plusp old-size)
+                   (<= upper start (+ start old-size) special) (= start (maxalign start)))
+        (ereport "XX001" "invalid index item on replacement"))
+      (let* ((delta (- (maxalign old-size) (maxalign size)))
+             (position (+ start delta)))
+        (when (< (+ upper delta) lower) (return-from page-index-tuple-overwrite nil))
+        (unless (zerop delta)
+          (replace page page :start1 (+ upper delta) :start2 upper :end2 start)
+          (setf (page-upper page) (+ upper delta))
+          (do-page-items (page i offset state length)
+            (when (< offset start)
+              (unless (and (= state +lp-normal+) (<= upper offset (+ offset length) start))
+                (ereport "XX001" "invalid relocated index item"))
+              (page-set-lp page i (+ offset delta) state length))))
+        (replace page item :start1 position)
+        (page-set-lp page slot position flags size)
+        page))))
+
 (defun page-item-data (page offnum)
   "Return a copy of the tuple bytes at 1-based OFFNUM, or NIL if not live."
   (multiple-value-bind (off flags len) (page-get-lp page offnum)

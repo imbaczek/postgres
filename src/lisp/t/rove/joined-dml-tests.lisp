@@ -154,6 +154,28 @@
                 (rove:ok (equalp values #(3 9)))
                 (rove:ok (equalp bytes (form-heap-tuple #(3 9) columns 3 0 0 0 0)))))))))
 
+(rove:deftest update-batches-only-direct-text-concatenation
+    (with-joined-dml-test-catalog
+        (let* ((table (gethash "dst" (database-tables database)))
+               (column (aref (pg-class-columns table) 1)))
+          (setf (pg-column-type column) :varchar
+                (pg-column-typmod column) 12)
+          (flet ((assignments (sql)
+                   (getf (prepare-dml-subqueries (first (parse-statements sql))) :sets)))
+            (let* ((sets (assignments "UPDATE dst SET v=v||' hi'"))
+                   (a (make-htup :values (vector 1 "café")))
+                   (b (make-htup :values (vector 2 "longer"))))
+              (rove:ok (every #'inline-update-assignment-p sets))
+              (rove:ok (equalp (caar (prepare-inline-update-rows table (list a) sets 3)) #(1 "café hi")))
+              ;; Reject the batch with its input intact for scalar replay.
+              (rove:ok (null (prepare-inline-update-rows table (list a b) sets 3)))
+              (rove:ok (equalp (htup-values a) #(1 "café"))))
+            (rove:ok (every #'inline-update-assignment-p (assignments "UPDATE dst SET v='hi '||v")))
+            (rove:ok (not (every #'inline-update-assignment-p
+                                 (assignments "UPDATE dst SET v=lower(v)||'hi'"))))
+            (rove:ok (not (every #'inline-update-assignment-p
+                                 (assignments "UPDATE dst SET v=v||current_setting('work_mem')"))))))))
+
 (rove:deftest delete-batches-with-nonthrowing-integer-qualifications
     (with-joined-dml-test-catalog
         (flet ((batchable-p (sql)

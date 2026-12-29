@@ -1374,6 +1374,9 @@ inside a private prefix after it has already released its read lease."
                (relations *subquery-registered-relations*)
                (targets (extended-select-execution-targets execution))
                (iterator (extended-select-execution-iterator execution))
+               ;; Later unbounded FETCH can still open lazy children of
+               ;; the execution that paused. Decide before taking leases.
+               (*select-can-suspend-p* (or *select-can-suspend-p* (plusp limit) (not (null iterator))))
                (terminal-slot (portal-wire-column-slot (query-plan-physical plan)))
                ;; Both wire encoders consume the complete row before pulling again.
                ;; Other receivers can keep a vector beyond the current Execute.

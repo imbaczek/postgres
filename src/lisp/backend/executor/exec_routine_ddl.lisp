@@ -1475,7 +1475,8 @@ Weak keys allow replaced descriptors to be collected."
   (call-with-query-execution-owner
    owner
    (lambda ()
-     (let ((relations *subquery-registered-relations*))
+     (let ((relations *subquery-registered-relations*)
+           (*select-can-suspend-p* (or *select-can-suspend-p* suspendable-p)))
        (call-with-select-index-lease-domain
         (unless no-index-leases-p (query-plan-index-relfilenodes plan relations))
         (lambda ()

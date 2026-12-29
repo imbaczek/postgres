@@ -35,7 +35,7 @@ Expression and partial indexes, concurrent builds, JSONPath operators,
 ### Storage, visibility and maintenance
 
 - The metapage identifies the format and operator class. Block 1 is the
-  stable entry root. Each token has a sorted list of up to 32 six-byte
+  stable entry root. Each token has a sorted list of up to 254 six-byte
   TIDs, or a root for its own posting tree. A split keeps the root block
   stable. A posting leaf retains its right link even if it becomes empty.
   The trees occupy one checksummed main fork. DROP, TRUNCATE, rewrites,
@@ -48,6 +48,9 @@ Expression and partial indexes, concurrent builds, JSONPath operators,
 - A build uses the index-build removal horizon. A bounded accumulator
   coalesces postings, including duplicates split across flushes. Ordinary
   writers stage page changes and downlinks under the index writer lease.
+  A writer targets 64 private pages per batch. A split must finish, including
+  its downlinks and any new entry-tree path, before publication. A long run
+  for one token can resume at the next leaf under the same lease.
   VACUUM removes obsolete postings before a dead line pointer becomes
   reusable. A mutation generation detects interference during cleanup.
 - AND seeks lagging cursors to the greatest candidate. OR advances past
@@ -86,6 +89,114 @@ with no overlap and a sampled peak of four Lisp processes in the test
 workspace. The unit suite uses its own build cache. Keep a warm
 development image for focused checks between full runs.
 See [workload measurements](BENCHMARKING.md#native-jsonb-gin).
+
+## P25 Trigram search
+
+```sql
+CREATE TABLE products (id bigint, name text);
+INSERT INTO products VALUES (1,'Postgres'), (2,'Pocket radio'), (3,NULL);
+CREATE INDEX products_name_trgm ON products USING gin (name gin_trgm_ops);
+ANALYZE products;
+SELECT id FROM products WHERE name ILIKE '%postgre%';
+BEGIN;
+SET LOCAL pg_trgm.similarity_threshold = 0.5;
+SELECT id, similarity(name,'postgress') AS score FROM products
+WHERE name % 'postgress' ORDER BY score DESC, id;
+COMMIT;
+```
+
+This small example illustrates the result. A larger table with selective
+probes makes an index worthwhile. Check the chosen path and the number of
+rows removed by recheck with EXPLAIN ANALYZE. For cost and storage examples
+see the [measurements](BENCHMARKING.md#native-trigram-search).
+
+### Installation and scope
+
+The native image includes these objects in `pg_catalog` on every start.
+There is no shared library, extension membership or installation step.
+Use `CREATE EXTENSION pg_trgm` only on the C reference server.
+
+| Object | Native identity | Contract |
+| --- | --- | --- |
+| `similarity(text,text)` | 16014 | Strict, immutable, returns real |
+| `similarity_op(text,text)` | 16015 | Strict, stable, returns boolean |
+| `%(text,text)` | 16016 | Calls similarity_op, commutative |
+| `gin_trgm_ops` | class 16017, family 16018 | One plain text or varchar column, int4 storage |
+| `pg_trgm.similarity_threshold` | session setting | Real from 0 to 1 inclusive, default displayed as 0.3 |
+
+The class is explicit. Index definitions, partition attachment, rebuilds
+and logical cloning retain it. Strategies 1, 3 and 4 cover `%`, LIKE and
+ILIKE. The planner needs a constant probe and a compatible column. A
+byte-preserving varchar coercion can still use the index. The index has
+no similarity order. ORDER BY uses the ordinary sorter, including its
+spill and cancellation handling. There is no GiST, KNN, regular expression
+acceleration, word similarity, partial or expression index support here.
+
+The qualified database is UTF8 with C character classification. The native
+default, C and POSIX use that classification. Reject incompatible collation
+identities at index creation (`0A000`). ASCII letters fold to lowercase,
+digits stay unchanged, and punctuation, whitespace and multibyte characters
+separate words. Each word has two leading spaces and one trailing space.
+Deduplicate triples before scoring. The multibyte compact code itself was
+checked against C with C.UTF-8 character classification. That separate
+codec check does not enable C.UTF-8 word classification in the native server.
+
+### Predicate and posting rules
+
+- Similarity divides the size of the intersection by the size of the union
+  using float4 arithmetic. An empty set on either side scores zero. NULL
+  propagates. The operator compares that score with the live real setting
+  using `>=`. At one, equal nonempty sets pass. At zero, all non-NULL pairs
+  pass, even two empty strings. Numeric `%` remains remainder.
+- LIKE and ILIKE require only triples common to every possible match.
+  Escapes are literal after ESCAPE normalization. Wildcards break known
+  spans. An empty requirement, as for `'%ab%'`, gives a heap scan. The
+  case-insensitive posting keys can admit extra rows for case-sensitive LIKE.
+- For similarity, divide the number of matched query tokens by the query
+  set size for an upper bound. Find the first passing count using the same
+  float4 rounding as the score. The merge can skip to the corresponding
+  ordered cursor position. Recheck every visible candidate against the
+  full predicate and emit a given TID at most once.
+- A prepared statement stores no fixed threshold. Recompute the posting
+  cutoff on open. A zero threshold, empty probe, excessive cursor memory
+  or a command that can change the threshold takes the heap path. A
+  suspendable portal also uses the heap for similarity because a later
+  FETCH can see a lower setting. LIKE cursors can suspend and resume on
+  their posting lists. SET LOCAL, rollback to a savepoint, RESET and
+  set_config follow ordinary GUC lifetime.
+- The C peer's forced GIN plan for `k % 'abc'` on `'abc'`, `'zero'`, `''`,
+  `'###'` and NULL returns one row at zero. C sequential evaluation and
+  both native paths return four. A posting intersection can never produce
+  a row that has no posting. The scalar result defines correctness here.
+
+### Qualification
+
+The paired suite covers 1,057 input strings and 4,228 float4 results,
+including long words, punctuation, non-ASCII input and repeated triples.
+It checks 197 SQL statements, including prepared execution, threshold
+boundaries, escapes, scalar errors, cancellation during a real sort spill,
+reordered partitions and restart. A suspended LIKE reader sees its original
+600 rows through updates, deletion, posting splits and VACUUM while DROP
+waits. Generated properties exercise set scores, wildcard witnesses,
+posting cutoffs, packed tuple replacement and direct infix comparisons.
+
+The same eleven GIN process-crash cuts passed twice through restart for
+each of the two classes, including build publication, promotion, both
+split types and cleanup before TID reuse. Both classes passed interrupted
+physical redo and restart, initial logical clone and streamed DROP/CREATE
+followed by writes and restart. A separate dense-token test stops at the
+first published batch and verifies that the largest old inline TID is
+still searchable before continuing the run. These RAM disk runs check
+process recovery and WAL ordering.
+
+The qualification tree `128535edb0d` passed strict compilation, 2,848
+Rove tests, 1,180 checks in 163 legacy cases and the existing 254 paired
+JSONB/BRIN statements. Nine batches including the benchmarks took 239.9 s
+elapsed and 353.6 s summed. The 113.9 s unit run overlapped compilation
+and the native tests. Its production load, test load and execution took
+33.5, 48.0 and 31.2 s. The two classes' crash and replication checks took
+86.6 s. Reuse an identical compiled image for repeated restarts before
+adding more concurrency to these tests.
 
 ## P24 BRIN min/max
 

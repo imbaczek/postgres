@@ -1,13 +1,16 @@
 ;;;; trigram-opclass.lisp -- pg_trgm's GIN token and consistency rules.
 (in-package #:pg)
 
+(defun trigram-gin-token (code)
+  (encode-single-index-component code :int4 nil))
+
 (defun trigram-gin-tokens (value &optional pattern-p)
   "Order the packed trgm2int keys with the same int4 encoder as B-tree.
 SQL NULL and values with no words have no posting."
   (unless (eq value +null+)
     (let ((codes (trigram-set value pattern-p)))
       (when codes
-        (loop for code across codes collect (encode-single-index-component code :int4 nil))))))
+        (loop for code across codes collect (trigram-gin-token code))))))
 
 (defun trigram-gin-query (value similarity-p)
   "An empty search or zero threshold can match a row without a posting.

@@ -968,7 +968,8 @@ or an omitted column's default, even for an ordinary target."
              (view-query-attribute-dependencies prepared t))
      :test #'equal)))
 
-(defun plan-dml-subqueries (prepared &aux (*select-planning-depth* (1+ *select-planning-depth*)))
+(defun plan-dml-subqueries (prepared &aux (*select-planning-depth* (1+ *select-planning-depth*))
+                                       (*trigram-planning-context* :mutable))
   ;; Joined sources and CTEs can be guarded by the enclosing DML predicate.
   (setf prepared (include-dml-routine-partition-reads prepared))
   (plan-query-ctes prepared)
@@ -1551,6 +1552,16 @@ rows before reporting a later arithmetic error."
                       (inline-insert-scalar-p (third expr))
                       (inline-insert-scalar-p (fourth expr)))))))
 
+(defun inline-text-concat-p (expression operand-p)
+  "Recognize native text concatenation with operands that may run before
+earlier writes. The INSERT and UPDATE paths have different input proofs."
+  (and (eq (first expression) :concat)
+       (eq (expr-type expression) :text)
+       (eq (expr-type (second expression)) :text)
+       (eq (expr-type (third expression)) :text)
+       (funcall operand-p (second expression))
+       (funcall operand-p (third expression))))
+
 (defun inline-insert-select-plan-p (node)
   "Recognize generated input whose evaluation cannot observe delayed heap writes.
 Text concatenation and integer-to-text conversion use built-in evaluation and
@@ -1566,12 +1577,7 @@ can batch with generated rows without invoking a routine or reading a table."
                                       (value-p (second clause))))
                                (second expression))
                         (or (null (third expression)) (value-p (third expression)))))
-               (:concat
-                (and (eq (expr-type expression) :text)
-                     (eq (expr-type (second expression)) :text)
-                     (eq (expr-type (third expression)) :text)
-                     (value-p (second expression))
-                     (value-p (third expression))))
+               (:concat (inline-text-concat-p expression #'value-p))
                (:cast
                 (and (member (expr-type expression) '(:int2 :int4 :int8 :text))
                      (member (expr-type (second expression)) '(:int2 :int4 :int8))
@@ -1647,8 +1653,9 @@ and internal failures propagate immediately."
              (and (>= (length state) 2)
                   (string= state "22" :end1 2))))))
 
-(defun insert-inline-row-batches (source prepared table relfilenode xid &optional indexes by-target)
-  "Publish bounded batches from an independent SELECT or routed VALUES.
+(defun call-with-inline-insert-batches (table relfilenode xid indexes by-target produce)
+  "Publish bounded batches of input rows already coerced to target types.
+PRODUCE calls its argument with each row and optional compressed values.
 Flush before changing the target so errors and index probes follow input order.
 Replay rejected batches in input order. A later source error must allow the
 pending prefix to report an earlier scalar error. The publisher copies tuple
@@ -1656,11 +1663,7 @@ bytes before releasing the batch, so tuple buffers can be reused. Pending
 indexed rows are (values tuple) publisher entries. Unindexed batches retain
 value vectors for replay and tuples in a separate list."
   (let* ((columns (pg-class-columns table))
-         (direct (and source (complete-insert-target-p (getf prepared :attnums) columns)))
-         (readers nil)
          (target nil)
-         (capture (and source (some (lambda (c) (heap-varlena-type-p (pg-column-type c))) columns)
-                       (not (inline-insert-select-plan-p (query-plan-physical source)))))
          (branch-scratch (and (or indexes by-target) (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
          (width (length columns))
@@ -1704,61 +1707,74 @@ value vectors for replay and tuples in a separate list."
                        (progn
                          (setf batching-p nil)
                          (replay-rows publish-rows))))))
-             (append-row (expressions environment)
-               (check-for-interrupts)
-               (multiple-value-bind (values compressed)
-                   (if (or (not direct) (and capture (some #'identity *query-row-origins*)))
-                       (project-insert-row prepared columns expressions environment nil)
-                       (progn
-                         (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))
-                         (map 'vector (lambda (reader) (funcall reader environment)) readers)))
-                 (when by-target
-                   (let ((next (route-partition-row *partition-routing* values)))
-                     (unless (eq target next)
+             (append-row (values &optional compressed)
+               (when by-target
+                 (let ((next (route-partition-row *partition-routing* values)))
+                   (unless (eq target next)
+                     (flush)
+                     (setf target next table (partition-target-table next)
+                           relfilenode (pg-class-relfilenode table)
+                           indexes (gethash target by-target)))))
+               (check-not-null values (pg-class-columns table))
+               (let ((tuple
+                       (when (and batching-p (null compressed)
+                                  (inline-insert-values-p values t))
+                         (flet ((form-tuple ()
+                                  (funcall write-row values (svref tuple-buffers pending))))
+                           (if indexes
+                               (handler-case (form-tuple)
+                                 (pg-error (condition)
+                                   (unless (batch-replayable-row-error-p condition)
+                                     (error condition))
+                                   (fill (cdr layout) nil)
+                                   nil))
+                               (form-tuple))))))
+                 (if (and tuple (<= (length tuple) +toast-tuple-target+))
+                     (progn
+                       (setf (svref tuple-buffers pending) tuple)
+                       (if indexes
+                           (push (list values tuple) pending-rows)
+                           (progn
+                             (push values pending-rows)
+                             (push tuple unindexed-tuples)))
+                       (when (= (incf pending) batch-size) (flush)))
+                     (progn
+                       (when tuple (fill (cdr layout) nil))
                        (flush)
-                       (setf target next table (partition-target-table next)
-                             relfilenode (pg-class-relfilenode table)
-                             indexes (gethash target by-target)))))
-                 (check-not-null values (pg-class-columns table))
-                 (let ((tuple
-                         (when (and batching-p (null compressed)
-                                    (inline-insert-values-p values t))
-                           (flet ((form-tuple ()
-                                    (funcall write-row values (svref tuple-buffers pending))))
-                             (if indexes
-                                 (handler-case (form-tuple)
-                                   (pg-error (condition)
-                                     (unless (batch-replayable-row-error-p condition)
-                                       (error condition))
-                                     (fill (cdr layout) nil)
-                                     nil))
-                                 (form-tuple))))))
-                   (if (and tuple (<= (length tuple) +toast-tuple-target+))
-                       (progn
-                         (setf (svref tuple-buffers pending) tuple)
-                         (if indexes
-                             (push (list values tuple) pending-rows)
-                             (progn
-                               (push values pending-rows)
-                               (push tuple unindexed-tuples)))
-                         (when (= (incf pending) batch-size) (flush)))
-                       (progn
-                         (when tuple (fill (cdr layout) nil))
-                         (flush)
-                         (insert-scalar values compressed)))))))
-      (flet ((produce ()
-               (if source
-                   (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p capture)
-                   (map-insert-values-rows prepared #'append-row))))
-        (if (or indexes by-target)
-            (handler-case (produce)
-              (pg-error (condition)
-                (when (and pending-rows (batch-replayable-row-error-p condition))
-                  (replay-rows (nreverse pending-rows)))
-                (error condition)))
-            (produce)))
+                       (insert-scalar values compressed))))))
+      (declare (dynamic-extent #'append-row))
+      (if (or indexes by-target)
+          (handler-case (funcall produce #'append-row)
+            (pg-error (condition)
+              (when (and pending-rows (batch-replayable-row-error-p condition))
+                (replay-rows (nreverse pending-rows)))
+              (error condition)))
+          (funcall produce #'append-row))
       (flush))
     count))
+
+(defun insert-inline-row-batches (source prepared table relfilenode xid &optional indexes by-target)
+  "Project a SELECT or VALUES input, preserving origins for scalar retry."
+  (let* ((columns (pg-class-columns table))
+         (direct (and source (complete-insert-target-p (getf prepared :attnums) columns)))
+         (readers nil)
+         (capture (and source (some (lambda (c) (heap-varlena-type-p (pg-column-type c))) columns)
+                       (not (inline-insert-select-plan-p (query-plan-physical source))))))
+    (call-with-inline-insert-batches
+     table relfilenode xid indexes by-target
+     (lambda (emit)
+       (flet ((project (expressions environment)
+                (check-for-interrupts)
+                (multiple-value-bind (values compressed)
+                    (if (or (not direct) (and capture (some #'identity *query-row-origins*)))
+                        (project-insert-row prepared columns expressions environment nil)
+                        (progn
+                          (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))
+                          (map 'vector (lambda (reader) (funcall reader environment)) readers)))
+                  (funcall emit values compressed))))
+         (if source
+             (map-insert-select-rows source prepared relfilenode #'project :capture-origins-p capture)
+             (map-insert-values-rows prepared #'project)))))))
 
 (defun insert-dml-row (table values compressed &optional command-id)
   "Insert a checked row and record its logical change using the selected publications."
@@ -2534,17 +2550,25 @@ were already retired at statement start. Return a count or NIL for replay."
                   (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
 
 (defun inline-update-assignment-p (assignment)
-  "Allow pure integer expressions and direct assignments of other inline
-types. Leave typmod errors to scalar replay in the original row order."
-  (or (batch-integer-update-assignment-p assignment)
-      (let* ((expr (cdr assignment))
-             (input (and (consp expr) (eq :assignment (first expr)) (second expr)))
-             (type (pg-column-type (car assignment))))
-        (and (consp input) (member (first input) '(:col :const))
-             (or (and (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea :jsonb))
-                      (eq type (expr-type input)))
-                 (and (member type '(:text :varchar :bpchar))
-                      (member (expr-type input) '(:text :varchar :bpchar))))))))
+  "Speculate only on pure expressions over inline inputs. A text append
+or prepend may read columns and small literals. Leave typmod errors and
+out-of-line results to scalar replay in the original row order."
+  (flet ((concat-input-p (operand)
+           (or (eq (first (varchar-text-column-argument operand)) :col)
+               (and (eq (first operand) :const) (stringp (second operand))
+                    (<= (length (second operand)) +toast-tuple-target+)))))
+    (or (batch-integer-update-assignment-p assignment)
+        (let* ((expr (cdr assignment))
+               (input (and (consp expr) (eq :assignment (first expr)) (second expr)))
+               (type (pg-column-type (car assignment))))
+          (and (consp input)
+               (if (member type '(:text :varchar :bpchar))
+                   (or (and (member (first input) '(:col :const))
+                            (member (expr-type input) '(:text :varchar :bpchar)))
+                       (inline-text-concat-p input #'concat-input-p))
+                   (and (member (first input) '(:col :const))
+                        (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea :jsonb))
+                        (eq type (expr-type input)))))))))
 
 (defun publish-inline-partition-moves (rel block xid candidates rows destination scratch)
   "Move a homogeneous page group. Validate the entire source page first.

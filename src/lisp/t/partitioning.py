@@ -439,11 +439,12 @@ def verify_binds(db):
     assert fetch(10, 11) == [["10", "new"]]
 
 
-def copy_into(conn, name, data):
+def copy_into(conn, name, data, *chunks):
     conn.send(b"Q", f"COPY {name} FROM STDIN".encode() + b"\0")
     kind, payload = conn.receive()
     assert kind == b"G", (kind, payload)
-    conn.send(b"d", data)
+    for chunk in (data, *chunks):
+        conn.send(b"d", chunk)
     conn.send(b"c", b"")
     result = None
     while True:

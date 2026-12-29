@@ -50,7 +50,7 @@
                    do (setf coefficient (truncate coefficient 10)) (decf scale))
              (make-sql-decimal coefficient scale))))))
 
-(defun sql-float-from-number (value type)
+(defun sql-float-from-number (value type &optional reject-underflow-p)
   "Convert a finite integer, numeric, or float to the requested IEEE width."
   (let* ((one (if (eq type :float4) 1.0f0 1.0d0))
          (number (if (sql-decimal-p value) (sql-numeric-rational value) value))
@@ -61,11 +61,15 @@
     (when (and (or (not (floatp number))
                    (not (or (sb-ext:float-infinity-p number) (sb-ext:float-nan-p number))))
                (or (sb-ext:float-infinity-p result)
+                   ;; GUC parse_real rejects libc ERANGE even when the
+                   ;; nearest float is nonzero. Exact subnormals are valid.
+                   (and reject-underflow-p (sb-ext:float-denormalized-p result)
+                        (/= (rational result) number))
                    (and (not (zerop number)) (zerop result))))
       (ereport "22003" "floating-point value out of range"))
     result))
 
-(defun sql-float-hex-input (text type)
+(defun sql-float-hex-input (text type &optional reject-underflow-p)
   "Read the hexadecimal significand and binary exponent accepted by strtod."
   (let* ((length (length text)) (position 0) (sign 1) (coefficient 0)
                                 (fraction-digits 0) (digit-count 0) (point nil) (exponent 0))
@@ -107,14 +111,14 @@
                  (not (<= -1200 (+ exponent (integer-length coefficient)) 1100)))
         (out-of-range))
       (let ((value (if (zerop coefficient) 0 (* sign coefficient (expt 2 exponent)))))
-        (let ((result (handler-case (sql-float-from-number value type)
+        (let ((result (handler-case (sql-float-from-number value type reject-underflow-p)
                         (pg-error (condition)
                           (if (string= (pg-error-sqlstate condition) "22003")
                               (out-of-range) (error condition))))))
           (unless (= position length) (bad))
           (if (and (zerop coefficient) (minusp sign)) (- result) result))))))
 
-(defun sql-float-decimal-input (text type)
+(defun sql-float-decimal-input (text type &optional reject-underflow-p)
   "Read decimal float syntax without applying numeric's scale limits."
   (let ((length (length text)) (position 0) (sign 1) (coefficient 0)
                                (fraction-digits 0) (digit-count 0) (point nil) (exponent 0))
@@ -152,14 +156,14 @@
                  (not (<= -400 (+ exponent (length (format nil "~d" coefficient))) 400)))
         (out-of-range))
       (let* ((value (if (zerop coefficient) 0 (* sign coefficient (expt 10 exponent))))
-             (result (handler-case (sql-float-from-number value type)
+             (result (handler-case (sql-float-from-number value type reject-underflow-p)
                        (pg-error (condition)
                          (if (string= (pg-error-sqlstate condition) "22003")
                              (out-of-range) (error condition))))))
         (unless (= position length) (bad))
         (if (and (zerop coefficient) (minusp sign)) (- result) result)))))
 
-(defun sql-float-input (text type)
+(defun sql-float-input (text type &optional reject-underflow-p)
   "Read a PostgreSQL float value directly at TYPE's precision.
 As in float4in_internal and float8in_internal, a range failure in the recognized
 number precedes rejection of trailing junk and quotes only that number; syntax
@@ -180,8 +184,8 @@ behavior of the supported C peer's libc and is not portable across all hosts."
                (let ((start (if (and (plusp (length lower)) (find (char lower 0) "+-")) 1 0)))
                  (when (and (<= (+ start 2) (length lower))
                             (string= lower "0x" :start1 start :end1 (+ start 2)))
-                   (return-from sql-float-input (sql-float-hex-input input type))))
-               (sql-float-decimal-input input type))))
+                   (return-from sql-float-input (sql-float-hex-input input type reject-underflow-p))))
+               (sql-float-decimal-input input type reject-underflow-p))))
     (pg-error (condition)
       ;; float4in/float8in preserve original invalid input, but range
       ;; errors quote only the number, without surrounding whitespace.

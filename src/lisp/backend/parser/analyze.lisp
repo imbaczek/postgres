@@ -403,10 +403,7 @@ NIL means no collatable input and zero means conflicting implicit inputs."
 
 (defun sql-lower-c (value)
   "Match formatting.c:asc_tolower for the supported C/POSIX collation."
-  (map 'string (lambda (character)
-                 (let ((code (char-code character)))
-                   (if (<= 65 code 90) (code-char (+ code 32)) character)))
-       value))
+  (map 'string (lambda (character) (code-char (ascii-lower-code (char-code character)))) value))
 
 (defun check-case-mapping-collation (call name)
   "Report an indeterminate collation for a strict text case-mapping call."
