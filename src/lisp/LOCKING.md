@@ -675,6 +675,30 @@ the caller's SELECT leases before admission and rechecks both physical
 identities after waiting. An autovacuum stop withdraws a queued request
 before committing earlier edits outside the queue mutex.
 
+## Bitmap scans
+
+Before a bitmap scan starts, register every selected index and the heap
+under the same admission as an ordinary scan. Acquire lease groups in
+relfilenode order. A stale input invalidates the combination. Use the
+full heap predicate if a source can no longer be trusted. Each scan binds
+its map to the heap descriptor, relfilenode, heap generation, storage
+incarnation, initial block count and the registered MVCC snapshot.
+
+An input cursor finishes and closes before heap output. Lease groups
+follow normal query and portal rules. A parked portal retains snapshot
+and relation ownership even after giving up read leases. VACUUM cannot
+recycle a version visible to that snapshot. It can recycle an invisible
+candidate after collection. A later all-visible bit says nothing about
+the old index entry. Check line pointer, snapshot visibility and the
+full predicate on every visit. Native UPDATE indexes each new version,
+even if the key is unchanged. Heap-only updates would also need chain
+traversal. The [paired schedules](t/bitmap.py) exercise both sides of
+the DELETE snapshot boundary and observe reuse directly.
+
+Each reader holds at most one borrowed heap page. Close on completion,
+early termination, cancellation and error. The maps are private executor
+state. Restart reconstructs only the underlying relations from WAL.
+
 ## Partition reader admission
 
 A [parent scan](backend/executor/exec_partition.lisp) can have no matching

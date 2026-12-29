@@ -607,7 +607,9 @@ if a registered TOAST index is missing."
           (pushnew (second toast-nodes) nodes))
         (map-selected-index-paths
          (lambda (input)
-           (unless (and *select-can-suspend-p* (trigram-heap-fallback-required-p input))
+           ;; Only a suspendable similarity scan is certain to bypass its
+           ;; index for the entire query. Work memory can change before open.
+           (unless (and *select-can-suspend-p* (trigram-similarity-path-p input))
              (pushnew (pg-index-relfilenode (select-scan-path-index input)) nodes)))
          path)))
     (sort nodes #'<)))

@@ -31,6 +31,44 @@ Only the complete TID set crosses a portal or executor callback."
                     finally (return seen))))))
         0)))
 
+(defun bitmap-collect-lossy (map path)
+  "Drain the access method directly under one ordered lease group. The
+ordinary puller buffers a chunk to cross portal suspensions. Bitmap
+construction ends before the first row and needs no lookahead buffer."
+  (let* ((index (select-scan-path-index path))
+         (method (index-access-method (pg-index-method index)))
+         (ranges-p (eq (index-am-candidates method) :block-range))
+         (key (select-scan-path-key path))
+         (blocks (tbm-owner-blocks (tid-bitmap-owner map))))
+    (when (or (gin-heap-fallback-required-p path)
+              (and (not ranges-p) (null (tid-bitmap-pages map))))
+      (tbm-mark-all map)
+      (return-from bitmap-collect-lossy 0))
+    (call-with-select-index-lease-domain
+     (list (pg-index-relfilenode index))
+     (lambda ()
+       (let ((cursor (funcall (index-am-open method) index key 0 (if ranges-p blocks (gin-query-minimum key))))
+             (seen 0))
+         (unwind-protect
+              (loop
+                (multiple-value-bind (item end) (funcall (index-am-next method) cursor)
+                  (unless item (return seen))
+                  (cond (ranges-p
+                         ;; BRIN emits half-open ranges, including any
+                         ;; unsummarized range. Every page is lossy.
+                         (loop for block from item below end
+                               do (when (zerop (logand seen 255)) (check-for-interrupts))
+                                  (incf seen)
+                                  (tbm-add-page map block)
+                                  (when (tbm-all-pages-p map) (return))))
+                        (t
+                         (when (zerop (logand seen 255)) (check-for-interrupts))
+                         (incf seen)
+                         (let ((block (packed-tid-block item)))
+                           (when (< block blocks) (tbm-add-tid map block (packed-tid-offset item) t)))))
+                  (when (tbm-all-pages-p map) (return seen))))
+           (funcall (index-am-close method) cursor)))))))
+
 (defun bitmap-collect-index (map table path snapshot &optional environment)
   (check-tbm-owner (tid-bitmap-owner map) table snapshot)
   (let ((index (select-scan-path-index path)))
@@ -39,16 +77,18 @@ Only the complete TID set crosses a portal or executor callback."
       (error "bitmap index belongs to a different heap"))
     (check-for-interrupts)
     (ecase (pg-index-method index)
-      (:btree (bitmap-collect-btree map table path environment)))))
+      (:btree (bitmap-collect-btree map table path environment))
+      ((:gin :brin) (bitmap-collect-lossy map path)))))
 
 (defstruct bitmap-scan-stats
   (exact 0) (lossy 0) (rechecked 0) (bytes 0) all-pages-p)
 
-(defun bitmap-collect-input (map table input snapshot environment share stats node observer)
+(defun bitmap-collect-input (map table input snapshot environment share scratch stats node observer)
   "Collect a complete index or Boolean subtree. Only index leaves may
-append to an already populated map. Close each temporary map on every
-exit, including a failed key expression or an interrupted descent."
-  (let ((allocated (tid-bitmap-bytes map)))
+append to an already populated map. Direct OR leaves share the target.
+Close each temporary map on every exit, including a failed key expression
+or an interrupted descent."
+  (let ((allocated (if (tid-bitmap-pages map) (+ scratch (tid-bitmap-bytes map)) 0)))
     (labels ((visit (target source physical)
                (flet ((collect ()
                         (case (select-scan-path-kind source)
@@ -80,17 +120,17 @@ exit, including a failed key expression or an interrupted descent."
 (defun open-bitmap-heap (table path snapshot environment budget &optional stats node observer)
   "Finish construction before exposing the first TID, including on
 ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
-  (let* ((owner (make-tbm-owner table snapshot (buf-nblocks (pg-class-relfilenode table))))
-         (input (select-scan-path-key path))
-         (share (floor budget (bitmap-map-count input)))
-         (map (tbm-create owner share))
-         (ready nil))
-    (unwind-protect
-         (progn
-           (bitmap-collect-input map table input snapshot environment share stats node observer)
-           (when (and stats (tbm-all-pages-p map)) (setf (bitmap-scan-stats-all-pages-p stats) t))
-           (prog1 (%make-bitmap-heap map stats) (setf ready t)))
-      (unless ready (tbm-close map)))))
+  (let ((owner (make-tbm-owner table snapshot (buf-nblocks (pg-class-relfilenode table))))
+        (input (select-scan-path-key path)))
+    (multiple-value-bind (share scratch) (bitmap-workspace input budget)
+      (let ((map (tbm-create owner share))
+            (ready nil))
+        (unwind-protect
+             (progn
+               (bitmap-collect-input map table input snapshot environment share scratch stats node observer)
+               (when (and stats (tbm-all-pages-p map)) (setf (bitmap-scan-stats-all-pages-p stats) t))
+               (prog1 (%make-bitmap-heap map stats) (setf ready t)))
+          (unless ready (tbm-close map)))))))
 
 (defun close-bitmap-heap (scan)
   (when scan
@@ -143,3 +183,19 @@ heapam_handler.c before treating an exact offset as exhausted."
                     (when visible
                       (when (bitmap-heap-stats scan) (incf (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))
                       (return (values page offset length infomask (1- next-block) offnum))))))))))))
+
+(defmacro do-visible-bitmap-tuples ((page offset length infomask block offnum) (table path snapshot environment)
+                                    &body body)
+  "Keep a synchronous consumer's page and candidate arrays inside a single
+cleanup boundary. A suspended portal instead owns a resumable bitmap heap."
+  (let ((scan (gensym)))
+    `(let ((,scan nil))
+       (unwind-protect
+            (progn
+              (setf ,scan (open-bitmap-heap ,table ,path ,snapshot ,environment (effective-query-work-memory-bytes)))
+              (loop
+                (multiple-value-bind (,page ,offset ,length ,infomask ,block ,offnum) (bitmap-heap-next ,scan)
+                  (declare (ignorable ,infomask ,block ,offnum))
+                  (unless ,page (return))
+                  ,@body)))
+         (close-bitmap-heap ,scan)))))

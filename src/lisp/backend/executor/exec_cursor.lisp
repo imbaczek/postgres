@@ -1560,7 +1560,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
                            (not (getf relation :row-source))
                            (= (length (car scratch)) (length (pg-class-columns table)))
                            (car scratch))))
-    (when (or block-path (trigram-heap-fallback-required-p path))
+    (when (or block-path (gin-heap-fallback-required-p path))
       ;; A fused TID projection cannot run on whole pages. Decline the
       ;; shortcut so its caller keeps the ordinary filter and projection.
       (return-from make-physical-index-iterator
@@ -5760,6 +5760,8 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
 
 (defun make-aggregate-value-reader (table slot qual snapshot)
   "Decline unsupported filters before opening the scalar scan."
+  (when (and (null slot) (eq (first qual) :or))
+    (return-from make-aggregate-value-reader (make-integer-union-reader table qual)))
   (when (eq (first qual) :and)
     (return-from make-aggregate-value-reader (make-integer-scalar-reader table slot qual)))
   (if qual
@@ -5926,6 +5928,29 @@ use the same bound tests on a deformed row."
                                                                :metadata :none :decode-through last
                                                                :destination (or scratch (setf scratch (make-array (length columns)))))))
                       (and (funcall test row) (aref row slot))))))))))
+
+(defun make-integer-union-reader (table qual)
+  "Combine two fully checked integer conditions for WHERE. NULL and
+false both reject one arm, so this is valid for a match marker only.
+Decline the fast path if either operand might raise an error or has
+side effects. Deform noncanonical rows in the existing scalar readers."
+  (labels ((arm (term)
+             (if (eq (first term) :or)
+                 (make-integer-union-reader table term)
+                 (make-integer-scalar-reader table nil term))))
+    (multiple-value-bind (left left-fallback) (arm (second qual))
+      (when left
+        (multiple-value-bind (right right-fallback) (arm (third qual))
+          (when right
+            (values
+             (lambda (page start limit infomask)
+               (multiple-value-bind (value handled) (funcall left page start limit infomask)
+                 (if (and handled (not value))
+                     (funcall right page start limit infomask)
+                     (values value handled))))
+             (lambda (page start limit)
+               (or (funcall left-fallback page start limit)
+                   (funcall right-fallback page start limit))))))))))
 
 (defun make-scalar-sort-source (project relations scratch)
   "Fuse a terminal integer projection with its filter. Both paths use
@@ -6204,6 +6229,20 @@ tuples use the ordinary decoder through the same last required column."
      (aggregate-prefix-fallback columns row layout)
      slots)))
 
+(defun make-bitmap-count-iterator (table path snapshot reader fallback)
+  "Apply the full scalar predicate to each visible candidate. As with
+the heap reduction, return one count to the plain COUNT(*) consumer."
+  (let ((environment (copy-query-sort-value *lateral-outer-environment*)))
+    (make-sql-iterator
+     (lambda ()
+       (when reader
+         (let ((count 0))
+           (do-visible-bitmap-tuples (page start length infomask block offnum) (table path snapshot environment)
+             (when (read-visible-scalar-value reader fallback page start (+ start length) infomask)
+               (incf count)))
+           (setf reader nil fallback nil environment nil)
+           (values count t)))))))
+
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
   "Consume an admitted scan directly. Block-range candidates use the
 same visible row tests as a full scan. With no descriptors the caller
@@ -6211,16 +6250,18 @@ accepts COUNT(*) markers."
   (let* ((filtered (eq (first child) :filter))
          (scan (if filtered (third child) child))
          (indexed (and filtered (eq (first scan) :index-scan)))
-         (relation (when (or indexed (eq (first scan) :seq-scan)) (physical-scan-relation scan relations)))
+         (bitmap-count (and filtered (null descriptors) (eq (first scan) :bitmap-heap-scan)))
+         (relation (when (or bitmap-count indexed (eq (first scan) :seq-scan)) (physical-scan-relation scan relations)))
          (block-path (when indexed
                        (let ((path (physical-scan-path scan relation)))
                          (when (block-range-index-p (select-scan-path-index path)) path))))
          (index-count (and indexed (not block-path) (not descriptors)
-                           (jsonb-column-literal (second child))))
+                           (or (jsonb-column-literal (second child))
+                               (btree-index-p (select-scan-path-index (physical-scan-path scan relation))))))
          ;; Instrumented filters need the row count before rejection.
          (metadata (and *query-plan-instrumentation-p* (not filtered)
                         *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
-    (when (and (or filtered descriptors) (or block-path index-count (eq (first scan) :seq-scan))
+    (when (and (or filtered descriptors) (or block-path bitmap-count index-count (eq (first scan) :seq-scan))
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))
       (let* ((column (if filtered (shared-aggregate-column descriptors)
@@ -6253,6 +6294,9 @@ accepts COUNT(*) markers."
                          (make-aggregate-value-reader table slot (and filtered (second child)) snapshot))
                         (layout (make-fixed-aggregate-reader columns layout arguments)))
                 (when reader
+                  (when bitmap-count
+                    (return-from make-scalar-heap-reduction
+                      (make-bitmap-count-iterator table (physical-scan-path scan relation) snapshot reader fallback)))
                   (when index-count
                     (return-from make-scalar-heap-reduction
                       (make-physical-index-iterator

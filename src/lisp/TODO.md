@@ -52,6 +52,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Similarity, LIKE and ILIKE](TODO-indexes.md#p25-trigram-search) · [Measurements](BENCHMARKING.md#native-trigram-search)
 
+## P26 — Bitmap scans
+
+[Boolean combinations and candidate limits](TODO-indexes.md#p26-bitmap-scans) · [Measurements](BENCHMARKING.md#native-bitmap-scans)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

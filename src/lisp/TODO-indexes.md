@@ -1,6 +1,6 @@
-# Native GIN and BRIN indexes
+# Native index access paths
 
-Both methods use ordinary index creation, catalog and logical-schema
+GIN and BRIN use ordinary index creation, catalog and logical-schema
 replay, relation lifetime registration and the native page WAL. A partitioned
 index has storage on the leaves. An access path can return a superset of
 the result. The executor checks visibility and the original predicate on
@@ -197,6 +197,124 @@ and the native tests. Its production load, test load and execution took
 33.5, 48.0 and 31.2 s. The two classes' crash and replication checks took
 86.6 s. Reuse an identical compiled image for repeated restarts before
 adding more concurrency to these tests.
+
+## P26 Bitmap scans
+
+```sql
+CREATE INDEX events_tenant ON events (tenant_id);
+CREATE INDEX events_status ON events (status);
+ANALYZE events;
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT id FROM events WHERE tenant_id = 42 OR status = 'active';
+SELECT id FROM events WHERE tenant_id = 42 AND status = 'active';
+```
+
+With selective keys, look for a Bitmap Heap Scan above BitmapOr or
+BitmapAnd and the contributing Bitmap Index Scan nodes. The planner
+compares sequential and single-index alternatives. It charges the entire
+index traversal and set construction before the first row. Small LIMITs
+can favor an early result from another path. A bitmap visits heap blocks
+in ascending order and provides no SQL ordering.
+
+The planner considers at most eight probes and visits at most 24 Boolean
+expression nodes. It can use either necessary restriction of an AND.
+Every OR arm must have a complete candidate source. For example, an
+indexed `a = 1 OR b = 2` can combine two B-trees. Adding `OR c = 3`
+without an index on c rules out that union. A separate indexed conjunct
+can still narrow the scan. Use single-key plain indexes. Supported inputs
+include B-tree equality and ranges, JSONB and trigram GIN searches and
+BRIN min/max ranges. TimeZone-dependent comparisons stay out of completed
+bitmaps because the setting can change between fetches.
+
+### Candidate sets and memory
+
+[exec_tidbitmap.lisp](backend/executor/exec_tidbitmap.lisp) owns the
+following operations. All inputs to one combination must share one
+`tbm-owner`. Each partition gets a separate owner.
+
+* `tbm-create` reserves aligned arrays for a fixed heap extent. A bit per
+  block records membership. A block can have an exact set of one-based
+  offsets and a recheck flag. Where a bitset for every block would be
+  too large, a one- or two-byte slot per block can retain a single
+  offset. One-byte slots cover offsets 1 through 127. Larger offsets
+  and a second distinct offset use a bitset if possible.
+* `tbm-add-tid` merges duplicate offsets. The bitset directory uses
+  direct mapping. A displaced block retains its membership bit and
+  becomes lossy. A native line pointer above PostgreSQL's 291-tuple
+  limit also makes its page lossy. `tbm-add-page` admits a whole page.
+* `tbm-combine` updates its left input. OR keeps any uncertainty. AND
+  can retain the known offsets against a lossy input and marks them
+  for recheck. An exact empty intersection drops the block.
+* `tbm-next-page` returns the next block, an exact slot or NIL, and the
+  recheck flag. `tbm-next-offset` walks an exact slot. Both starts are
+  inclusive. `tbm-close` drops references to all storage and the owner.
+
+[exec_bitmap_scan.lisp](backend/executor/exec_bitmap_scan.lisp) collects
+B-tree pairs under the ordinary cursor lease, GIN TIDs with recheck,
+and half-open BRIN intervals as whole pages. It completes the build
+before delivering any tuples. The budget for one build is `work_mem`.
+Reserve the largest GIN posting workspace first. Only one collector
+runs at a time. Divide the balance among materialized inputs. A right
+index arm of OR writes directly into the left set. If even the page
+directory does not fit, a nonempty set can become ALL_PAGES. A GIN
+scan that cannot fit skips opening postings and admits the entire
+heap. No bitmap spills. This policy bounds candidate storage differently
+from PostgreSQL's chunk allocator. Fixed scan objects, traversal stacks,
+executor rows and the buffer cache have separate lifetimes.
+
+The [admission rules](LOCKING.md#bitmap-scans) protect the snapshot
+through suspension. Every candidate goes through heap visibility and
+the complete SQL filter, including exact TIDs and integer COUNT
+reductions. There is no bitmap visibility-map shortcut or parallel scan.
+
+### Instrumentation
+
+`EXPLAIN ANALYZE` reports exact and lossy heap blocks actually read.
+`Native Rechecked Rows` counts visible candidates passed up for the full
+filter, including rejected rows. `Native Bitmap Bytes` is the maximum
+charge for a build across loops, including array headers, padding and
+the GIN workspace reservation. It can exceed live bytes if an input
+finishes early. `Native All Pages` records a full-heap fallback. Each
+index member reports its access method and input TIDs or BRIN blocks
+processed, before deduplication. Use the heap node's startup time to
+measure construction plus the search for the first visible candidate.
+See [measurements](BENCHMARKING.md#native-bitmap-scans).
+
+### Differential and concurrency checks
+
+[t/bitmap.py](t/bitmap.py) uses the 53 and 59 periods and wide row from
+PostgreSQL's bitmapops regression. It checks row multiplicities against
+the C server and an unindexed copy. It also exercises NULLs, repeated
+arms, unsupported disjunctions, range bounds, residual expressions,
+reordered partition leaves, prepared plan invalidation and live GUC
+changes. A forced 2,816-byte allowance forces mixed pages for both
+union and intersection. Zero bytes forces ALL_PAGES. A 14-key
+GIN arm fits beside its map at 120,000 bytes. It opens no postings at
+64 KiB, even after Bind accepted the search at 4 MiB.
+
+A suspended portal runs the DELETE and VACUUM schedules from
+`index-only-bitmapscan.spec` and verifies 148 reused index TIDs on
+refill. DROP, TRUNCATE and rewrite wait for admission. Cancellation
+during collection and after acquiring a heap page checks the actual
+lease owners, source cursors, page handle and candidate arrays. A
+SIGKILL with a live scan followed by two restarts verifies committed
+rows. This is process-crash evidence on a RAM disk.
+
+Rove exercises both execution routes, exact singleton promotion,
+boundary offsets, owner mismatches and actual SBCL allocation sizes.
+The algebra check enumerates 204,800 combinations of two six-bit sets,
+budgets and operators. The generated property also passed 1,024 trials
+per seed with 2601, 4247400950616208830 and 3060452104231564083.
+Input coverage and rejection counts were unmeasured.
+
+Tree `122f475bb17` passed strict compilation, 2,858 Rove tests, 1,180
+checks in 163 legacy cases and 98 bitmap, 197 trigram and 254 GIN/BRIN
+paired SQL statements. The five correctness jobs took 283.2 s elapsed
+and 491.4 s summed. The unit job overlapped the sequential strict build
+and SQL suites. Production load, test load and execution took 69.4,
+175.4 and 35.7 s. A separate disjoint-singleton assertion passed in
+the focused suite. Test compilation dominated this run. Reuse its
+qualified cache on unchanged trees before adding more processes.
 
 ## P24 BRIN min/max
 

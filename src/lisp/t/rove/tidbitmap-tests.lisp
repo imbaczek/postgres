@@ -27,9 +27,9 @@
       (incf (pg-class-heap-generation table))
       (rove:ok (rove:signals (check-tbm-owner owner table snapshot) 'error))
       (rove:ok
-       (loop for budget in '(0 159 160 161 207 224 256 512 4096 65536)
+       (loop for budget in '(0 159 160 161 207 224 256 512 1536 4096 65536)
              for map = (tbm-create owner budget)
-             for actual = (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-entries map))
+             for actual = (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-singles map) (tid-bitmap-entries map))
                                 when array sum (sb-ext:primitive-object-size array))
              always (and (= actual (tid-bitmap-bytes map)) (<= actual budget))))))
 
@@ -98,6 +98,53 @@
                 (funcall function table path))
            (smgr-close-all)))))))
 
+(rove:deftest tid-bitmap-singleton-promotion
+    (let* ((owner (test-tbm-owner 1025))
+           (map (tbm-create owner 4096))
+           (other (tbm-create owner 65536)))
+      (dotimes (i 1025) (tbm-add-tid map i 291))
+      (rove:ok (loop for i below 1025
+                     always (multiple-value-bind (block slot again) (tbm-next-page map i)
+                              (and (= i block) slot (not again) (= 291 (tbm-next-offset map slot 1))))))
+      (tbm-add-tid map 0 291 t)
+      (tbm-add-tid map 0 1)
+      (multiple-value-bind (block slot again) (tbm-next-page map 0)
+        (rove:ok (and (zerop block) slot (not (minusp slot)) again
+                      (= 1 (tbm-next-offset map slot 1))
+                      (= 291 (tbm-next-offset map slot 2))
+                      (null (tbm-next-offset map slot 292)))))
+      (tbm-add-tid other 0 291)
+      (tbm-add-page other 1)
+      (tbm-combine map other :and)
+      (rove:ok (= 2 (tid-bitmap-count map)))
+      (dolist (i '(0 1))
+        (multiple-value-bind (block slot again) (tbm-next-page map i)
+          (rove:ok (and (= i block) slot again (= 291 (tbm-next-offset map slot 1))
+                        (null (tbm-next-offset map slot 292))))))
+      (tbm-add-page map 0)
+      (tbm-add-tid map 0 2)
+      (rove:ok (equal '(0 nil t) (multiple-value-list (tbm-next-page map 0))))
+      (tbm-close map)
+      (rove:ok (null (tid-bitmap-singles map)))
+      (let ((compact (tbm-create owner 1536)))
+        (rove:ok (typep (tid-bitmap-singles compact) '(simple-array (unsigned-byte 8) (*))))
+        (dotimes (i 1025) (tbm-add-tid compact i 127 t))
+        (let ((different (tbm-create owner 1536)))
+          (tbm-add-tid different 0 126)
+          (tbm-combine different compact :and)
+          (rove:ok (null (tbm-next-page different 0))))
+        (tbm-add-tid compact 0 128)
+        (multiple-value-bind (block slot again) (tbm-next-page compact 0)
+          (rove:ok (and (zerop block) slot again (= 127 (tbm-next-offset compact slot 1))
+                        (= 128 (tbm-next-offset compact slot 128)))))
+        (tbm-drop-page compact 1 (tbm-exact-slot compact 1))
+        (tbm-add-tid compact 1 291)
+        (rove:ok (= 291 (tbm-next-offset compact (tbm-exact-slot compact 1) 1)))
+        (rove:ok (loop for i from 2 below 1025 always
+                                               (let ((slot (tbm-exact-slot compact i)))
+                                                 (and slot (minusp slot) (tbm-recheck-p compact slot)
+                                                      (= 127 (tbm-next-offset compact slot 1)))))))))
+
 (defun bitmap-fixture-ids (table path)
   (let ((result nil))
     (scan-select-path table 1960 path *current-snapshot*
@@ -121,6 +168,23 @@
                          (rove:ok (= (bitmap-scan-stats-bytes stats) (* 96 copies)))
                          (rove:ok (= 64 (tid-bitmap-count (bitmap-heap-map scan)))))
                     (close-bitmap-heap scan)))))))
+
+(rove:deftest bitmap-gin-workspace
+    (let* ((key (trigram-gin-query "%abcdefghijklmnop%" nil))
+           (leaf (make-select-scan-path :kind :index-scan :selectivity 0.1d0 :key key
+                                        :index (make-pg-index :method :gin)))
+           (tree (bitmap-pair :bitmap-and (bitmap-pair :bitmap-or leaf leaf) leaf))
+           (tokens (length (gin-query-tokens key)))
+           (cursor (make-gin-posting-cursor :page (make-array +blcksz+ :element-type '(unsigned-byte 8))))
+           (actual (+ (sb-ext:primitive-object-size (make-gin-scan))
+                      (sb-ext:primitive-object-size (make-array tokens :element-type 'fixnum))
+                      (* tokens (+ (sb-ext:primitive-object-size (gin-posting-cursor-page cursor))
+                                   (sb-ext:primitive-object-size cursor)
+                                   (sb-ext:primitive-object-size (list cursor)))))))
+      (rove:ok (equal '(0 0) (multiple-value-list (bitmap-workspace tree 65536))))
+      (multiple-value-bind (share scratch) (bitmap-workspace tree 120000)
+        (rove:ok (<= actual scratch))
+        (rove:ok (and (plusp share) (= 120000 (+ scratch (* 2 share))))))))
 
 (rove:deftest bitmap-boolean-fallback
     (call-with-bitmap-heap
@@ -274,8 +338,8 @@
     (let ((owner (test-tbm-owner 3)))
       ;; Two offsets on each of three blocks. Include the empty set and
       ;; every ordered pair of exact, mixed, page-only and all-pages inputs.
-      (dolist (a '(4096 96 32 0))
-        (dolist (b '(4096 96 32 0))
+      (dolist (a '(4096 128 96 32 0))
+        (dolist (b '(4096 128 96 32 0))
           (dolist (op '(:and :or))
             (rove:ok (loop for x below 64
                            always (loop for y below 64

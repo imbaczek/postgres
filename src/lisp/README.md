@@ -2272,7 +2272,8 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   INNER/CROSS join order. Statistics can become stale between manual and
   automatic refreshes. Index scans recheck visibility and the full predicate.
   B-tree and GIN supply tuple locations. BRIN supplies heap block ranges.
-  Bitmap and index-only scans are deferred.
+  [Bitmap scans](TODO-indexes.md#p26-bitmap-scans) combine these sources
+  for AND and OR under a bounded work_mem budget. Index-only scans are deferred.
 - Manual and automatic VACUUM remove dead index TIDs before making safe dead heap slots
   reusable, freeze eligible tuples, and update the visibility map and volatile
   free-space map. The first FSM rebuild after restart scans the existing heap

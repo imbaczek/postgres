@@ -2,6 +2,100 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## Native bitmap scans
+
+See [P26](TODO-indexes.md#p26-bitmap-scans) for the candidate budget,
+counter definitions and snapshot rules. Use the same RAM workspace and
+C installation as the trigram checks. The C build needs contrib/pg_trgm
+for the mixed predicates in the correctness suite.
+
+```sh
+cd src/lisp
+python3 -u t/bitmap.py --postgres-bin "$PG_C_BINDIR"
+taskset -c 6 python3 -u t/bitmap-performance.py \
+  --postgres-bin "$PG_C_BINDIR" --rows 1000000 --queries 5 --samples 3 \
+  --cases clustered wide scattered correlated
+```
+
+Each pair loads a million rows, builds two B-trees and runs ANALYZE.
+Independent integer columns cover the Cartesian product of 1,000 values.
+One layout clusters on a, another scatters the same rows. The holdouts
+use bigint keys with 90% agreement, and scattered smallint keys with
+a 127-byte varchar. Each comparison uses the same work_mem on both
+engines. The benchmark disables C parallelism and index-only scans.
+It compares normal planning, sequential scans, single indexes for AND,
+and forced bitmaps. One index cannot cover the disjunction. The Lisp
+harness checks the physical scan used for plain COUNT separately from
+EXPLAIN. It changes cost and planner hooks only in the disposable server.
+
+Sweep both keys together through `= 1`, `< 10`, `< 50`, `< 500`.
+Each sample times five uninstrumented counts per query, one for the
+broadest term. Reverse the strategy order on even samples. All counts
+must agree across engines and methods. EXPLAIN ANALYZE is a separate
+execution. Its startup and total scan times include instrumentation and
+can exceed plain query time. Single-index page counts are distinct
+blocks over a separate run. C uses the matching CTIDs on a static heap.
+
+The search used the placement of the heap, the selectivity of each
+candidate and the number of pages that fit in memory. In the first
+million-row run, the clustered `a<10 AND b<10` at 64 KiB picked a
+single index that touched 1,001 blocks when the other needed only 55.
+Pricing each single scan with its measured correlation brought the
+median paired CPU ratio from 9.19× to 2.14× and native CPU from 6.69
+to 1.13 ms. Repeated parameterized scans in joins still use a separate
+random-page model. On the wide heap, the compact singleton offsets cut
+`a=1 AND b=1` from 28 heap visits and 948 rechecks to one of each at
+64 KiB. At 4 MiB the two exact arrays cost 1,877,792 bytes for that
+same one match. A broad disjunction still favors sequential scans.
+
+The following medians cover the wide heap. Time is in milliseconds per
+query. Heap pages and candidate counts come from the native path.
+The startup and total columns are instrumented. CPU and elapsed pairs
+give native / C. Allocation is native decimal MB per timed query.
+
+| Query and method | KiB | Exact / lossy | Rechecks | Candidate bytes | Startup / total | CPU | Elapsed | Alloc |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AND =1 auto bitmap | 64 | 1 / 0 | 1 | 65,536 | 0.18 / 0.18 | 0.37 / 0.22 | 0.63 / 0.41 | 0.145 |
+| AND =1 auto bitmap | 4096 | 1 / 0 | 1 | 1,877,792 | 0.56 / 0.56 | 0.60 / 0.23 | 0.84 / 0.47 | 1.949 |
+| OR <10 bitmap | 64 | 9,193 / 2,561 | 130,247 | 65,520 | 0.67 / 64.93 | 27.01 / 34.98 | 27.46 / 35.49 | 0.131 |
+| OR <10 bitmap | 4096 | 11,754 / 0 | 19,900 | 938,896 | 1.07 / 38.90 | 17.12 / 10.97 | 17.61 / 11.48 | 1.002 |
+| OR <500 auto sequential | 64 | 21,277 heap pages | 1,000,000 rows | 0 | 0.04 / 316.64 | 73.74 / 50.29 | 74.36 / 62.09 | 0.370 |
+
+For the scattered heap at 4 MiB, `a<10 AND b<10` read 100 pages via
+BitmapAnd, 5,400 through the single native index and 5,406 sequentially.
+The corresponding native CPU times were 7.07, 45.96 and 82.43 ms.
+The correlated case visited 6,312 blocks through either bitmap budget.
+At 4 MiB all were exact, with 9,900 rechecks. At 64 KiB 3,161 became
+lossy and the executor rechecked 499,855 rows.
+
+The six final jobs on tree `122f475bb17` took 1,787.6 s elapsed,
+2,063.7 s summed. All 1,440 records passed, including setup and three
+pairs per comparison. Use the median of the three paired CPU ratios.
+Absolute CPU and wall times varied substantially during this run,
+especially on the scattered and correlated heaps. Compare within pairs.
+
+| Method | ≤2× C | ≤3× C | Median | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 53/64 | 64/64 | 1.42× | 2.83× |
+| Sequential | 63/64 | 64/64 | 1.29× | 2.30× |
+| Single index | 28/32 | 30/32 | 1.47× | 5.85× |
+| Bitmap | 34/64 | 62/64 | 1.92× | 3.22× |
+
+All four misses were forced plans. At 64 KiB, the clustered bitmap
+intersection below 50 took 3.02× and the scattered bitmap union below
+500 took 3.22×. The wide single-index intersection below 50 took
+5.56× at 4 MiB and 5.85× at 64 KiB.
+
+Median ready / high-water / growth RSS in MiB over the whole run of
+each fixture, including loading and building both indexes, was as follows.
+
+| Heap | Native | C | Growth ratio |
+| --- | ---: | ---: | ---: |
+| Clustered | 153.02 / 280.72 / 127.67 | 14.35 / 99.83 / 85.52 | 1.49× |
+| Scattered | 152.96 / 279.22 / 126.23 | 14.36 / 99.87 / 85.58 | 1.47× |
+| Correlated | 152.95 / 286.16 / 133.29 | 14.48 / 99.08 / 84.65 | 1.57× |
+| Wide | 152.96 / 449.10 / 296.11 | 14.35 / 158.58 / 144.23 | 2.05× |
+
 ## Native trigram search
 
 See the [P25 contract](TODO-indexes.md#p25-trigram-search). Install the

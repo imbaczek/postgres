@@ -21,12 +21,16 @@ def access_path(db, sql, index=None):
     return plan
 
 
-def compare_scan(pair, table, condition, index=None):
+def compare_scan(pair, table, condition, index=None, *, bitmap_or=None):
     """Check actual rows, independent of physical heap order."""
     query = "SELECT id FROM " + table + " WHERE " + condition
     plain = "SELECT id FROM plain_" + table + " WHERE " + condition
     access_path(pair.local, plain)
-    access_path(pair.local, query, index)
+    if bitmap_or:
+        plan = explain_text(pair.local, "EXPLAIN (COSTS OFF) " + query)
+        assert "BitmapOr" in plan and plan.count(f"Bitmap Index Scan on {bitmap_or}") == 2, plan
+    else:
+        access_path(pair.local, query, index)
     results = [sorted(db.query(sql)) for db, sql in
                ((pair.local, plain), (pair.local, query), (pair.reference, query))]
     assert results[0] == results[1] == results[2], (condition, [r[:6] for r in results], list(map(len, results)))
@@ -357,9 +361,10 @@ def brin_checks(db):
                "timestamptz '2024-03-09 12:00:00-05' + i * interval '24 hours' "
                "FROM generate_series(-1,2) s(i)")
     assert times[2] == ["1", "2024-03-10", "2024-03-10 12:00:00-04", "2024-03-10 13:00:00-04"]
-    for term in ("d=timestamp '2019-02-25'", "ts=date '2016-10-25'", "tz=timestamp '2015-03-12 20:00:00'",
-                 "v=42 OR v=77", "v IS NULL OR v<11"):
+    for term in ("d=timestamp '2019-02-25'", "ts=date '2016-10-25'", "tz=timestamp '2015-03-12 20:00:00'"):
         compare_scan(db, "readings", term)
+    for term in ("v=42 OR v=77", "v IS NULL OR v<11"):
+        compare_scan(db, "readings", term, bitmap_or="br_v")
     db("SET TIME ZONE 'UTC'")
     for sql in ("INSERT INTO {} (id,v) VALUES(12000,-1000),(12001,NULL)",
                 "UPDATE {} SET v=80000 WHERE id=1234", "DELETE FROM {} WHERE id=11999",

@@ -24,17 +24,20 @@ precede scanning. Registration and locking remain the caller's responsibility."
                     ,@(when raw-filter `(:raw-filter ,raw-filter))
                     ,@(when decode-through `(:decode-through ,decode-through))))))
 
+(defun deliver-select-tuple (table tuple snapshot callback)
+  "Keep any TOAST slice bound to its source row. The next producer in
+a joined scan installs its own demand and slice context."
+  (let* ((*toast-slice-current*
+           (and *select-toast-slice-plan*
+                (select-row-toast-slice-context *select-toast-slice-plan* table (htup-values tuple) snapshot)))
+         (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*))
+         (*select-toast-demand* nil)
+         (*select-toast-slice-plan* nil))
+    (funcall callback row)))
+
 (defun scan-select-heap (table relfilenode snapshot callback &optional (blocks :all))
   (heapam-scan relfilenode (pg-class-columns table) snapshot
-               (lambda (tuple)
-                 (let* ((*toast-slice-current*
-                          (and *select-toast-slice-plan*
-                               (select-row-toast-slice-context *select-toast-slice-plan* table
-                                                               (htup-values tuple) snapshot)))
-                        (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
-                   (let ((*select-toast-demand* nil)
-                         (*select-toast-slice-plan* nil))
-                     (funcall callback row))))
+               (lambda (tuple) (deliver-select-tuple table tuple snapshot callback))
                :blocks blocks))
 
 (defun scan-select-index (table path snapshot callback &optional environment)
@@ -43,7 +46,7 @@ parameter before restoring domain coverage because evaluation can park.
 Only the caller evaluates the full predicate on each visible tuple."
   (let ((index (select-scan-path-index path))
         (node (pg-class-relfilenode table)))
-    (when (trigram-heap-fallback-required-p path)
+    (when (gin-heap-fallback-required-p path)
       (return-from scan-select-index (scan-select-heap table node snapshot callback)))
     (when (block-range-index-p index)
       (return-from scan-select-index
@@ -54,9 +57,7 @@ Only the caller evaluates the full predicate on each visible tuple."
              (check-for-interrupts)
              (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
                (when (and tuple (htup-visible-p tuple snapshot))
-                 (let ((row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
-                   (let ((*select-toast-demand* nil))
-                     (funcall callback row)))))))
+                 (deliver-select-tuple table tuple snapshot callback)))))
       (if (btree-index-p index)
           (let ((key (select-scan-index-key table path environment)))
             (when key
@@ -78,20 +79,10 @@ Only the caller evaluates the full predicate on each visible tuple."
 
 (defun scan-select-bitmap (table path snapshot callback environment)
   "The push executor expects a heap tuple with its original physical identity."
-  (let ((scan nil))
-    (unwind-protect
-         (progn
-           (setf scan (open-bitmap-heap table path snapshot environment (effective-query-work-memory-bytes)))
-           (loop
-             (multiple-value-bind (page offset length infomask block offnum) (bitmap-heap-next scan)
-               (declare (ignore infomask))
-               (unless page (return))
-               (let* ((tuple (heapam-deform-page-item page block offnum offset length (pg-class-columns table)
-                                                      nil nil (and *backend* (backend-xid *backend*))))
-                      (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*))
-                      (*select-toast-demand* nil))
-                 (when (eq :stop (funcall callback row)) (return :stop))))))
-      (close-bitmap-heap scan))))
+  (do-visible-bitmap-tuples (page offset length infomask block offnum) (table path snapshot environment)
+    (let ((tuple (heapam-deform-page-item page block offnum offset length (pg-class-columns table)
+                                          nil nil (and *backend* (backend-xid *backend*)))))
+      (when (eq :stop (deliver-select-tuple table tuple snapshot callback)) (return :stop)))))
 
 (defun scan-select-path (table relfilenode path snapshot callback
                          &optional environment)

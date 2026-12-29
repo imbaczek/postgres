@@ -354,13 +354,18 @@ A temporary repair group would release its leases before the next iterator pull.
 (defvar *select-can-suspend-p* nil
   "A bounded Execute, FETCH or routine scan can see SET between rows.")
 
-(defun trigram-heap-fallback-required-p (path)
-  "A cached plan can start at zero. A suspended portal can later lower
-its threshold to zero. Use the heap from the start in both cases so
-even rows with no postings can reach the live scalar recheck."
+(defun trigram-similarity-path-p (path)
   (and (trigram-index-p (select-scan-path-index path))
-       (eq (gin-query-mode (select-scan-path-key path)) :similarity)
-       (or *select-can-suspend-p* (zerop (session-trigram-threshold)))))
+       (eq (gin-query-mode (select-scan-path-key path)) :similarity)))
+
+(defun gin-heap-fallback-required-p (path)
+  "Check the live budget before opening the posting cursors of a cached
+plan. A similarity search must also include rows with no postings if
+its threshold is zero or can become zero while the portal is parked."
+  (and (eq (pg-index-method (select-scan-path-index path)) :gin)
+       (or (not (gin-query-fits-work-memory-p (select-scan-path-key path)))
+           (and (trigram-similarity-path-p path)
+                (or *select-can-suspend-p* (zerop (session-trigram-threshold)))))))
 
 (defun make-lossy-index-puller (path &optional heap-blocks)
   "Return NEXT and CLOSE for heap candidates in physical order.

@@ -255,17 +255,20 @@ B-tree descent CPU follows btcostestimate and is paid on every probe."
     (values (+ startup (* 4.0d0 (/ heap-reads loops)) (* 0.015d0 index-rows))
             index-rows startup)))
 
-(defun gin-scan-cost (query pages candidates levels)
-  "Charge one entry search per token and the packed posting pages.
-Like cost_bitmap_heap_scan, interpolate heap I/O from random to
-sequential as the TID-ordered stream visits more of the heap."
+(defun gin-collection-cost (query candidates levels)
+  "Charge the entry tree descent per key and each packed posting page."
   (let* ((searches (length (gin-query-tokens query)))
          (startup (* 4.0d0 levels searches))
-         (postings (ceiling candidates +gin-posting-capacity+))
-         (heap-pages (planner-random-heap-page-estimate pages candidates))
+         (postings (ceiling candidates +gin-posting-capacity+)))
+    (values (+ startup (* 4.0d0 postings) (* 0.005d0 candidates)) startup)))
+
+(defun gin-scan-cost (query pages candidates levels)
+  "The TID-ordered stream visits each heap page at most once."
+  (let* ((heap-pages (planner-random-heap-page-estimate pages candidates))
          (page-cost (- 4.0d0 (* 3.0d0 (sqrt (/ (float heap-pages 1.0d0) pages))))))
-    (values (+ startup (* 4.0d0 postings) (* heap-pages page-cost) (* 0.015d0 candidates))
-            candidates startup)))
+    (multiple-value-bind (cost startup) (gin-collection-cost query candidates levels)
+      (values (+ cost (* heap-pages page-cost) (* 0.01d0 candidates))
+              candidates startup))))
 
 (defun brin-scan-cost (pages rows index-pages selectivity)
   "Summaries reside in the sequential range map, so pay for the index
@@ -280,13 +283,29 @@ ordinary filter above the scan charges for the complete recheck."
   (and (eq (select-scan-path-kind input) :bitmap-or)
        (eq (select-scan-path-kind (second (select-scan-path-key input))) :index-scan)))
 
-(defun bitmap-map-count (input)
-  "Reserve one share of the candidate budget per materialized input.
-Direct OR arms share the same bitmap."
-  (if (eq (select-scan-path-kind input) :index-scan)
-      1
-      (destructuring-bind (left right) (select-scan-path-key input)
-        (+ (bitmap-map-count left) (if (bitmap-direct-union-p input) 0 (bitmap-map-count right))))))
+(defun gin-query-workspace-bytes (query)
+  "Bound storage retained by GIN as the number of posting cursors grows.
+On 64-bit SBCL the scan and pivot vector header cost 64 bytes. Allow
+for an owned page with header, cursor, list cell and aligned pivot slot
+per token, even when some postings are absent."
+  (+ 64 (* (+ +blcksz+ 16 64 16 16) (length (gin-query-tokens query)))))
+
+(defun bitmap-workspace (input budget)
+  "Return the allowance per map and the reservation for posting cursors.
+The collectors run serially. Only the largest GIN query overlaps the
+maps. With no room for a directory, skip the GIN open entirely."
+  (let ((maps 1) (scratch 0))
+    (labels ((visit (path)
+               (if (eq (select-scan-path-kind path) :index-scan)
+                   (when (eq :gin (pg-index-method (select-scan-path-index path)))
+                     (setf scratch (max scratch (gin-query-workspace-bytes (select-scan-path-key path)))))
+                   (progn
+                     (unless (bitmap-direct-union-p path) (incf maps))
+                     (mapc #'visit (select-scan-path-key path))))))
+      (visit input))
+    (if (< scratch budget)
+        (values (floor (- budget scratch) maps) scratch)
+        (values 0 0))))
 
 (defun bitmap-leaf-count (input)
   "Count probes against the planner's limit, including direct OR arms."
@@ -306,9 +325,14 @@ in heap pages. The latter estimates pressure on each exact offset array."
        (let* ((index (select-scan-path-index input))
               (size (max 1 (planner-relation-pages (pg-index-relfilenode index))))
               (levels (max 1 (ceiling (log size 100)))))
-         (values (+ (* 4.0d0 levels) (* size (select-scan-path-selectivity input))
-                    (* 0.0075d0 candidates))
-                 visited)))
+         (ecase (pg-index-method index)
+           (:btree (values (+ (* 4.0d0 levels) (* size (select-scan-path-selectivity input))
+                              ;; Charge two more operators per TID for locating
+                              ;; the page and merging the offset into its set.
+                              (* 0.0125d0 candidates))
+                           visited))
+           (:gin (values (gin-collection-cost (select-scan-path-key input) candidates levels) visited))
+           (:brin (values size 0)))))
       (otherwise
        (loop with cost = 0.25d0 and largest = visited
              for child in (select-scan-path-key input)
@@ -324,7 +348,7 @@ filter adds predicate CPU for each row delivered by this node."
   (let* ((rows (table-row-estimate table))
          (pages (table-page-estimate table))
          (matches (* rows (select-scan-path-selectivity input)))
-         (budget (floor (effective-query-work-memory-bytes) (bitmap-map-count input))))
+         (budget (bitmap-workspace input (effective-query-work-memory-bytes))))
     (multiple-value-bind (startup largest) (bitmap-input-cost table input)
       (multiple-value-bind (capacity bytes) (tbm-layout pages budget)
         (let* ((extra (if (zerop bytes) pages (max 0 (- largest capacity))))
@@ -362,10 +386,9 @@ than a configurable cost GUC surface."
                    (<= (+ pages index-pages) *smgr-clean-limit-pages*))
               (repeated-index-scan-cost rows pages index-pages levels selectivity index-rows
                                         (select-index-range-loop-count range))
-              (let ((heap-cost
-                      (if ordered
-                          (planner-ordered-index-heap-cost table index pages index-rows selectivity)
-                          (* 4.0d0 (planner-random-heap-page-estimate pages index-rows)))))
+              ;; cost_index interpolates by physical correlation even
+              ;; when the caller has no ORDER BY requirement.
+              (let ((heap-cost (planner-ordered-index-heap-cost table index pages index-rows selectivity)))
                 (values (+ startup-cost heap-cost (* 0.01d0 index-rows))
                         index-rows startup-cost)))))))
 
@@ -1236,6 +1259,11 @@ predicate can lower the threshold after the scan has skipped postings."
           (let ((pattern (trigram-literal-pattern expression)))
             (when pattern (trigram-gin-query pattern nil)))))))
 
+(defun gin-query-fits-work-memory-p (query)
+  "Posting cursors retain up to one page per token. Check both the
+planning setting and the setting at a later Bind."
+  (<= (gin-query-workspace-bytes query) (effective-query-work-memory-bytes)))
+
 (defun gin-constant-query (qual index)
   "Opening a posting cursor retains up to one page per token."
   (let* ((attnum (first (pg-index-columns index)))
@@ -1243,7 +1271,7 @@ predicate can lower the threshold after the scan has skipped postings."
                     (trigram-constant-query qual attnum)
                     (let ((value (jsonb-column-literal qual)))
                       (and value (eql (second (third qual)) attnum) (jsonb-gin-query (second qual) value))))))
-    (when (and query (<= (* +blcksz+ (length (gin-query-tokens query))) (effective-query-work-memory-bytes)))
+    (when (and query (gin-query-fits-work-memory-p query))
       query)))
 
 (defun gin-query-selectivity (table attnum query)
@@ -1351,7 +1379,7 @@ or expression index would need implication in that arm's own context."
                            (loop for index in indexes
                                  for path = (index-path-for-range table index comparisons)
                                  when path collect path)))))
-    (first candidates)))
+    (first (or candidates (lossy-index-paths table indexes terms)))))
 
 (defun bitmap-combinations (table indexes conjuncts)
   "Bound the search to eight inputs and a small Boolean tree. Keep
@@ -1360,7 +1388,7 @@ An unindexed conjunct is still checked by the full filter."
   (when (or (rest conjuncts) (eq (caar conjuncts) :or))
     (let ((indexes (remove-if-not
                     (lambda (index)
-                      (and (usable-plain-index-p index) (btree-index-p index)
+                      (and (usable-plain-index-p index)
                            (null (rest (pg-index-columns index)))
                            (pg-index-relfilenode index)))
                     indexes))
