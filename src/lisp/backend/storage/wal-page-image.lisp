@@ -646,6 +646,29 @@ scope. Only return the private destination after verifying the full page."
   (and (>= size +size-of-heap-tuple-header+)
        (<= (page-upper page) offset (+ offset size) +blcksz+)))
 
+(defconstant +wal-vacuum-mark-dead+ 1)
+
+(defconstant +wal-vacuum-mark-unused+ 2)
+
+(defconstant +wal-vacuum-freeze-xmin+ 4)
+
+(defconstant +wal-vacuum-clear-xmax+ 8)
+
+(defconstant +wal-vacuum-result-crc-offset+ 20)
+
+(defstruct wal-vacuum-edit
+  "One heap edit from staging to durable publication. The weak reference
+qualifies a dirty version without pinning its backing page. END is set only
+after apply, for edits needed again after the indexes have been cleaned."
+  key reference address redo retain-for-reap-p end)
+
+(declaim (inline wal-set-vacuum-action))
+
+(defun wal-set-vacuum-action (actions index slot operation)
+  "Store one operation and return the next free byte offset."
+  (page-set-u16 actions index (logior slot (ash operation 12)))
+  (+ index 2))
+
 (defun wal-map-vacuum-actions (payload start end slots function)
   "Check the ordered edit list. A lineage scan without page access passes NIL."
   (declare (dynamic-extent function))
@@ -657,10 +680,12 @@ scope. Only return the private destination after verifying the full page."
         for action = (page-u16 payload index)
         for slot = (logand action #x0fff)
         for operation = (ash action -12)
-        do (unless (and (< previous slot (1+ slots)) (member operation '(1 2 4 8 12)))
+        do (unless (and (< previous slot (1+ slots)) (member operation '(#.+wal-vacuum-mark-dead+ #.+wal-vacuum-mark-unused+
+                                                                         #.+wal-vacuum-freeze-xmin+ #.+wal-vacuum-clear-xmax+
+                                                                         #.(logior +wal-vacuum-freeze-xmin+ +wal-vacuum-clear-xmax+))))
              (error "unordered or invalid vacuum WAL action"))
            (setf previous slot)
-           (when function (funcall function slot operation))))
+           (when function (funcall function slot operation index))))
 
 (defun wal-apply-vacuum-page-actions (source destination payload start end compact-p &optional compaction-page)
   "Reconstruct a prune or freeze edit from an authenticated heap predecessor.
@@ -675,23 +700,24 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
   (replace destination source)
   (wal-map-vacuum-actions
    payload start end (page-lp-count source)
-   (lambda (slot operation)
+   (lambda (slot operation index)
+     (declare (ignore index))
      (multiple-value-bind (offset flags size) (page-get-lp source slot)
        (when (and (= flags +lp-normal+)
                   (not (wal-heap-tuple-bounds-p source offset size)))
          (error "invalid vacuum WAL tuple bounds"))
        (case operation
-         (1 (unless (= flags +lp-normal+) (error "invalid vacuum WAL dead slot"))
+         (#.+wal-vacuum-mark-dead+ (unless (= flags +lp-normal+) (error "invalid vacuum WAL dead slot"))
           (page-mark-dead destination slot))
-         (2 (unless (or (= flags +lp-normal+) (= flags +lp-dead+))
-              (error "invalid vacuum WAL unused slot"))
+         (#.+wal-vacuum-mark-unused+ (unless (or (= flags +lp-normal+) (= flags +lp-dead+))
+                                       (error "invalid vacuum WAL unused slot"))
           (page-mark-unused destination slot))
-         ((4 8 12)
+         (t
           (unless (= flags +lp-normal+)
             (error "invalid vacuum WAL normal slot"))
-          (when (logtest 4 operation)
+          (when (logtest +wal-vacuum-freeze-xmin+ operation)
             (page-set-u32 destination (+ offset +heap-tuple-xmin-off+) +frozen-xid+))
-          (when (logtest 8 operation)
+          (when (logtest +wal-vacuum-clear-xmax+ operation)
             (page-set-u32 destination (+ offset +heap-tuple-xmax-off+) +invalid-xid+)))))))
   (when compact-p
     (when (and compaction-page
@@ -733,22 +759,21 @@ ACTION-BUFFER is private storage whose used prefix is overwritten on every call.
                    (return-from wal-encode-vacuum-page-actions nil))
                  (let ((operation
                          (cond ((/= old-flags new-flags)
-                                (cond ((and (= old-flags +lp-normal+) (= new-flags +lp-dead+)) 1)
+                                (cond ((and (= old-flags +lp-normal+) (= new-flags +lp-dead+)) +wal-vacuum-mark-dead+)
                                       ((and (or (= old-flags +lp-normal+) (= old-flags +lp-dead+))
-                                            (= new-flags +lp-unused+)) 2)
+                                            (= new-flags +lp-unused+)) +wal-vacuum-mark-unused+)
                                       (t (return-from wal-encode-vacuum-page-actions nil))))
                                ((= old-flags +lp-normal+)
                                 (unless (= old-size new-size)
                                   (return-from wal-encode-vacuum-page-actions nil))
                                 (logior
                                  (if (= (page-u32 source (+ old-offset +heap-tuple-xmin-off+))
-                                        (page-u32 result (+ new-offset +heap-tuple-xmin-off+))) 0 4)
+                                        (page-u32 result (+ new-offset +heap-tuple-xmin-off+))) 0 +wal-vacuum-freeze-xmin+)
                                  (if (= (page-u32 source (+ old-offset +heap-tuple-xmax-off+))
-                                        (page-u32 result (+ new-offset +heap-tuple-xmax-off+))) 0 8)))
+                                        (page-u32 result (+ new-offset +heap-tuple-xmax-off+))) 0 +wal-vacuum-clear-xmax+)))
                                (t 0))))
                    (unless (zerop operation)
-                     (page-set-u16 actions end (logior slot (ash operation 12)))
-                     (incf end 2))))))
+                     (setf end (wal-set-vacuum-action actions end slot operation)))))))
     (when (and (or (plusp end) compact-p)
                (let ((replayed (wal-apply-vacuum-page-actions source scratch actions 0 end compact-p compaction-page)))
                  (zerop (compare-octet-vector-to-span result replayed 0 (length replayed)))))
@@ -756,6 +781,19 @@ ACTION-BUFFER is private storage whose used prefix is overwritten on every call.
 
 (defconstant +wal-vacuum-redo-header-size+ 34
   "Bytes for predecessor record and batch addresses, page CRCs, and flags.")
+
+(defun wal-make-vacuum-redo (batch-start anchor-start anchor-end source-crc compact-p actions action-bytes)
+  "Frame an edit against a certified full image. Publication fills the
+result checksum after it assigns the compact record's final LSN."
+  (let ((payload (make-array (+ +wal-vacuum-redo-header-size+ action-bytes)
+                             :element-type '(unsigned-byte 8))))
+    (wal-set-u64 payload 0 anchor-start)
+    (wal-set-u64 payload 8 anchor-end)
+    (wal-set-u32 payload 16 source-crc)
+    (page-set-u16 payload 24 (if compact-p 1 0))
+    (wal-set-u64 payload 26 batch-start)
+    (replace payload actions :start1 +wal-vacuum-redo-header-size+ :end2 action-bytes)
+    payload))
 
 (defun wal-encode-vacuum-page-redo (source result scratch node block batch-start anchor-start anchor-end &optional lsn source-crc action-buffer compaction-page derived-action-bytes)
   "Encode a candidate main-fork redo payload, or return NIL for a full image.
@@ -773,28 +811,29 @@ constructed from SOURCE by WAL-APPLY-VACUUM-PAGE-ACTIONS with compaction."
             (values action-buffer t derived-action-bytes)
             (wal-encode-vacuum-page-actions source result scratch action-buffer compaction-page))
       (when actions
-        (let ((payload (make-array (+ +wal-vacuum-redo-header-size+ action-bytes)
-                                   :element-type '(unsigned-byte 8))))
-          (wal-set-u64 payload 0 anchor-start)
-          (wal-set-u64 payload 8 anchor-end)
-          (wal-set-u32 payload 16 (or source-crc (wal-crc32 source)))
+        (let ((payload (wal-make-vacuum-redo batch-start anchor-start anchor-end
+                                             (or source-crc (wal-crc32 source))
+                                             compact-p actions action-bytes)))
           (when lsn
             (wal-stamp-page scratch lsn node block)
-            (wal-set-u32 payload 20 (wal-crc32 scratch)))
-          (page-set-u16 payload 24 (if compact-p 1 0))
-          (wal-set-u64 payload 26 batch-start)
-          (replace payload actions :start1 +wal-vacuum-redo-header-size+ :end2 action-bytes)
+            (wal-set-u32 payload +wal-vacuum-result-crc-offset+ (wal-crc32 scratch)))
           payload)))))
 
+(defun wal-vacuum-page-record-size (edits)
+  "Plan the record before computing LSN-dependent page checksums."
+  (+ 4 (loop for edit in edits sum (+ 12 (length (wal-vacuum-edit-redo edit))))))
+
 (defun wal-encode-vacuum-page-record (entries)
-  "Frame qualified (NODE BLOCK REDO) entries for one compact maintenance record."
+  "Frame qualified edits for one compact maintenance record."
   (unless (<= 1 (length entries) +wal-max-page-images-per-record+)
     (error "invalid vacuum WAL page count"))
-  (let ((payload (make-array (+ 4 (loop for (nil nil redo) in entries sum (+ 12 (length redo))))
+  (let ((payload (make-array (wal-vacuum-page-record-size entries)
                              :element-type '(unsigned-byte 8)))
         (offset 4))
     (wal-set-u32 payload 0 (length entries))
-    (loop for (node block redo) in entries
+    (loop for edit in entries
+          for (node nil block) = (wal-vacuum-edit-key edit)
+          for redo = (wal-vacuum-edit-redo edit)
           for size = (length redo)
           do (unless (<= +wal-vacuum-redo-header-size+ size +blcksz+)
                (error "invalid vacuum WAL page payload size"))

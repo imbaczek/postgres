@@ -473,10 +473,10 @@ verified addresses until their combined entry budget is exhausted."
       (error "invalid vacuum WAL redo header"))
     (values batch-start anchor-start anchor-end (= flags 1))))
 
-(defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination &optional (start 0) (end (length payload)))
+(defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination &optional (start 0) (end (length payload)) (anchor-limit lsn))
   "Restore a main-fork redo payload via a reader scoped to authorized WAL."
   (multiple-value-bind (batch-start anchor-start anchor-end compact-p)
-      (wal-vacuum-redo-header payload start end lsn)
+      (wal-vacuum-redo-header payload start end anchor-limit)
     (let* ((anchor (funcall anchor-reader batch-start anchor-start anchor-end node :main block))
            (source (when anchor (wal-page-image-page anchor))))
       (unless (and source (= (wal-u32 payload (+ start 16)) (wal-crc32 source)))
@@ -484,19 +484,21 @@ verified addresses until their combined entry budget is exhausted."
       (wal-apply-vacuum-page-actions source destination payload (+ start +wal-vacuum-redo-header-size+)
                                      end compact-p)
       (wal-stamp-page destination lsn node block)
-      (unless (= (wal-u32 payload (+ start 20)) (wal-crc32 destination))
+      (unless (= (wal-u32 payload (+ start +wal-vacuum-result-crc-offset+)) (wal-crc32 destination))
         (error "vacuum WAL redo result mismatch"))
       destination)))
 
-(defun wal-decode-vacuum-page-record (anchor-reader payload lsn &key locations-p)
+(defun wal-decode-vacuum-page-record (record anchor-reader &key locations-p)
   "Return reconstructed maintenance images, or only identities for WAL scans.
 A location scan validates every header and action without accessing storage."
-  (when (< (length payload) 4)
-    (error "truncated vacuum WAL page count"))
-  (let ((count (wal-u32 payload 0))
-        (offset 4)
-        (seen (make-hash-table :test #'equal))
-        (images nil))
+  (let* ((payload (wal-record-payload record))
+         (limit (wal-record-start record))
+         (count (if (< (length payload) 4)
+                    (error "truncated vacuum WAL page count")
+                    (wal-u32 payload 0)))
+         (offset 4)
+         (seen (make-hash-table :test #'equal))
+         (images nil))
     (unless (<= 1 count +wal-max-page-images-per-record+)
       (error "invalid vacuum WAL page count"))
     (dotimes (index count)
@@ -513,13 +515,14 @@ A location scan validates every header and action without accessing storage."
         (setf (gethash key seen) t)
         (if locations-p
             (progn
-              (wal-vacuum-redo-header payload start end lsn)
+              (wal-vacuum-redo-header payload start end limit)
               (wal-map-vacuum-actions payload (+ start +wal-vacuum-redo-header-size+) end
                                       (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+) nil)
               (push (list node block :main) images))
             (push (make-wal-page-image
                    :relfilenode node :block block :fork :main :provenance :maintenance
-                   :page (wal-reconstruct-vacuum-page anchor-reader node block lsn payload (make-page) start end))
+                   :page (wal-reconstruct-vacuum-page anchor-reader node block (wal-record-end record) payload
+                                                      (make-page) start end limit))
                   images))
         (setf offset end)))
     (unless (= offset (length payload))
@@ -531,7 +534,7 @@ A location scan validates every header and action without accessing storage."
   (ecase (wal-record-type record)
     (#.+wal-record-heap-claims+ (wal-read-heap-claims record :locations))
     (#.+wal-record-vacuum-pages+
-     (wal-decode-vacuum-page-record nil (wal-record-payload record) (wal-record-end record) :locations-p t))
+     (wal-decode-vacuum-page-record record nil :locations-p t))
     (#.+wal-record-pages+
      (wal-read-page-image-record (wal-record-payload record) (wal-record-end record) 0 :locations))))
 
@@ -555,8 +558,7 @@ scan may omit the storage reader and check the record structure alone."
   (cond ((= (wal-record-type record) +wal-record-vacuum-pages+)
          (unless (and (eql (wal-record-xid record) 0) (null *wal-recovery-heap-claim-xid*))
            (error "unexpected transaction ID for compact vacuum WAL"))
-         (prog1 (wal-decode-vacuum-page-record anchor-reader (wal-record-payload record) (wal-record-end record)
-                                               :locations-p logical-policy-only-p)
+         (prog1 (wal-decode-vacuum-page-record record anchor-reader :locations-p logical-policy-only-p)
            (setf *wal-recovery-vacuum-pages-seen-p* t)))
         ((= (wal-record-type record) +wal-record-heap-claims+)
          (wal-recovery-check-heap-claims record (unless logical-policy-only-p anchor-reader)))

@@ -2009,9 +2009,17 @@ repairs or truncates a segment."
       (wal-dirty-reference-certified-zero-gap reference)
       0))
 
-(defun wal-encode-certified-page-gap (payload offset key reference xids lsn gap scratch)
+(defun wal-page-gap-savings (keys)
+  "Each omitted zero interval costs four bytes for its position and length."
+  (loop for key in keys
+        for gap = (wal-certified-page-gap (gethash key *wal-page-cache*))
+        when (> gap 4) sum (- gap 4)))
+
+(defun wal-encode-certified-page-gap (payload offset key reference xids lsn gap scratch &optional redo)
   "Stamp a compact image without changing the resident dirty page.
-Eligible gaps that consist entirely of zeros can be checksummed in the encoded payload."
+Eligible gaps that consist entirely of zeros can be checksummed in the encoded payload.
+Compact redo also needs a checksum of the complete stamped page, so stamp
+its private scratch copy before removing the gap."
   (destructuring-bind (relfilenode fork block) key
     (unless (and lsn (eq fork :main) (> gap 4))
       (error "invalid certified WAL page gap"))
@@ -2019,9 +2027,9 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
       (error 'wal-dirty-store-error :cause "scratch page key mismatch"))
     (let* ((resident (wal-dirty-reference-page reference))
            (encoded-crc-table
-             (when (and (or (wal-large-encoded-gap-p gap)
-                            #+linux
-                            (wal-split-encoded-gap-p gap))
+             (when (and (null redo) (or (wal-large-encoded-gap-p gap)
+                                        #+linux
+                                        (wal-split-encoded-gap-p gap))
                         (typep resident '(simple-array (unsigned-byte 8) (*)))
                         (= (length resident) +blcksz+)
                         (typep payload '(simple-array (unsigned-byte 8) (*))))
@@ -2044,6 +2052,8 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
           (setf page scratch encoded-crc-table nil))
         (unless encoded-crc-table
           (wal-stamp-page page lsn relfilenode block fork))
+        (when redo
+          (wal-set-u32 redo +wal-vacuum-result-crc-offset+ (wal-crc32 page)))
         (page-set-u16 payload start lower)
         (page-set-u16 payload (+ start 2) gap)
         (replace payload page :start1 (+ start 4) :end2 lower)
@@ -2066,9 +2076,11 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
          (wal-dirty-fill-spilled-page key reference payload start))
         (t (replace payload (wal-dirty-read-reference key reference) :start1 start))))
 
-(defun wal-encode-primary-page-images (keys image-bytes lsn prefix-length &optional buffer gap-scratch)
+(defun wal-encode-primary-page-images (keys image-bytes lsn prefix-length &optional buffer gap-scratch vacuum-edits)
   "Encode primary pages into their final payload spans, reusing an exact-size BUFFER.
-IMAGE-BYTES accounts for certified gaps when GAP-SCRATCH is supplied."
+IMAGE-BYTES accounts for certified gaps when GAP-SCRATCH is supplied.
+VACUUM-EDITS parallels KEYS for compact WAL. Fill each result checksum
+while the private stamped page is still available."
   (let* ((size (+ prefix-length 4 image-bytes))
          (payload (if (and buffer (= (length buffer) size))
                       buffer
@@ -2081,14 +2093,17 @@ IMAGE-BYTES accounts for certified gaps when GAP-SCRATCH is supplied."
         (let* ((reference (gethash key *wal-page-cache*))
                (xids (gethash key *wal-page-cache-xids*))
                (start (+ offset 12))
+               (redo (when vacuum-edits (wal-vacuum-edit-redo (pop vacuum-edits))))
                (gap (if gap-scratch (wal-certified-page-gap reference) 0)))
           (unless reference (error "planned WAL page disappeared"))
           (if (> gap 4)
-              (setf offset (wal-encode-certified-page-gap payload offset key reference xids lsn gap gap-scratch))
+              (setf offset (wal-encode-certified-page-gap payload offset key reference xids lsn gap gap-scratch redo))
               (progn
                 (wal-copy-dirty-page-into key reference payload start)
                 (when lsn
                   (wal-stamp-page payload lsn relfilenode block fork start (+ start +blcksz+)))
+                (when redo
+                  (wal-set-u32 redo +wal-vacuum-result-crc-offset+ (wal-crc32 payload start (+ start +blcksz+))))
                 (setf offset
                       (wal-put-page-image-fields payload offset relfilenode fork block xids :infer)))))))
     (unless (= offset (length payload))
@@ -2234,17 +2249,20 @@ Exclude buffers still held by a maintenance preflight."
                       +wal-min-resident-page-preflight-bytes+)
                   (< (hash-table-count entries) +wal-max-resident-page-preflights+))
              (setf (gethash event entries)
-                   (make-wal-resident-page-preflight :start start :end end :crc crc)))))))
+                   (make-wal-resident-page-preflight :start start :end end :crc (or crc (wal-crc32 event)))))))))
 
 (defun wal-check-resident-page-preflight (event proof lsn)
-  "Check the exact appended payload and its staged LSN before applying any page."
-  (let* ((prefix +wal-primary-page-spool-prefix-size+)
+  "Verify the appended record or the full image staged for compact redo.
+The latter has no full-image record header. Its checksum covers the entire
+private spool event, including its version and stamped record end."
+  (let* ((start (wal-resident-page-preflight-start proof))
+         (prefix +wal-primary-page-spool-prefix-size+)
          (length (+ +wal-header-size+ (- (length event) prefix)))
-         (header (wal-encode-record-header +wal-record-pages+ 0
-                                           (wal-resident-page-preflight-start proof)
-                                           length event prefix)))
+         (crc (if start
+                  (wal-u32 (wal-encode-record-header +wal-record-pages+ 0 start length event prefix) 28)
+                  (wal-crc32 event))))
     (unless (and (= lsn (wal-resident-page-preflight-end proof))
-                 (= (wal-u32 header 28) (wal-resident-page-preflight-crc proof)))
+                 (= crc (wal-resident-page-preflight-crc proof)))
       (error "validated primary WAL page record changed before apply"))))
 
 (declaim (ftype function wal-plan-claim-record wal-append-claim-record wal-note-claim-anchor))
@@ -2264,12 +2282,7 @@ Exclude buffers still held by a maintenance preflight."
      keys
      (lambda (chunk image-bytes)
        (unless (and claim-write (wal-append-claim-record claim-write chunk spool))
-         (let* ((gap-savings
-                  (if scan-gaps-p
-                      (loop for key in chunk
-                            for gap = (wal-certified-page-gap (gethash key *wal-page-cache*))
-                            when (> gap 4) sum (- gap 4))
-                      0))
+         (let* ((gap-savings (if scan-gaps-p (wal-page-gap-savings chunk) 0))
                 (gap-p (plusp gap-savings))
                 (image-bytes (- image-bytes gap-savings)))
            (multiple-value-bind (event start lsn event-end)

@@ -431,6 +431,44 @@ def claims():
         claim_after_backup(restartpoint)
 
 
+def claim_vacuum_crash(point):
+    """Recover a missing page in each durable state of the two heap passes."""
+    with owned_server((("autovacuum", "off"),)) as server:
+        with closing(Connection(server.port)) as db:
+            node = claim_table(db, load=False)
+            claim_data(db)
+            db.query("DELETE FROM events WHERE id%16=0")
+            check_claim_wal(server, node, "CLAIM")
+            if point:
+                fixture["crash_during_statement"](server, db, point, "VACUUM events")
+            else:
+                db.query("VACUUM events")
+                check_claim_wal(server, node, "VACUUM")
+                server.stop(immediate=True)
+        with (server.data / "base" / str(node)).open("r+b") as heap:
+            assert any(heap.read(8192))
+            heap.seek(0)
+            heap.write(bytes(8192))
+        for attempt in range(2):
+            server.start()
+            with closing(Connection(server.port)) as db:
+                check_claim_rows(db, "delete")
+                check_claim_wal(server, node, "VACUUM")
+                assert_vm(server, db, point is None)
+                if attempt:
+                    db.query("VACUUM events")
+                    check_claim_rows(db, "delete")
+                    assert_vm(server, db, True)
+            if not attempt:
+                server.stop(immediate=True)
+    print(f"PASS compact VACUUM, {point or 'after reaping'}, missing home page and two restarts", flush=True)
+
+
+def claim_vacuum():
+    for point in ("after-vacuum-dead-tids", "after-vacuum-index-cleanup", None):
+        claim_vacuum_crash(point)
+
+
 def claim_after_backup(restartpoint):
     with owned_server() as source, closing(Connection(source.port)) as writer:
         node = claim_table(writer, load=False)
@@ -450,6 +488,8 @@ def claim_after_backup(restartpoint):
                     claim_data(writer)
                 writer.query("UPDATE events SET status='new' WHERE id%16=0")
                 check_claim_wal(source, node, "CLAIM")
+                writer.query("VACUUM events")
+                check_claim_wal(source, node, "VACUUM")
 
             replay_changes(source, standby, change)
             with closing(Connection(standby.port)) as reader:
@@ -458,7 +498,7 @@ def claim_after_backup(restartpoint):
             standby.start()
             with closing(Connection(standby.port)) as reader:
                 check_claim_rows(reader, "update")
-    print(f"PASS compact UPDATE after backup, restartpoint={restartpoint}, redo crash and restart", flush=True)
+    print(f"PASS compact UPDATE and VACUUM after backup, restartpoint={restartpoint}, redo crash and restart", flush=True)
 
 
 def claim_slot():
@@ -478,6 +518,8 @@ def claim_slot():
                 "SELECT * FROM pg_create_logical_replication_slot('compact_wal_slot','pgoutput')")
             db.query("DELETE FROM events WHERE id%256=1")
             check_claim_wal(source, node, "CLAIM")
+            db.query("VACUUM events")
+            check_claim_wal(source, node, "VACUUM")
             [[active, restart, confirmed]] = db.query(slot)
             assert active == "f" and confirmed == start, (active, restart, confirmed, start)
             assert db.query(f"SELECT '{restart}'::pg_lsn >= '{before}'::pg_lsn") == [["t"]]
@@ -495,7 +537,7 @@ def claim_slot():
             assert active == "f"
             assert db.query(f"SELECT '{confirmed}'::pg_lsn = '{ack}'::pg_lsn") == [["t"]]
         verify_compact_wal_slot(source.port, start, [(b"I", [6001])])
-    print("PASS compact DELETE with later slot start, crash before ACK and restart after ACK", flush=True)
+    print("PASS compact DELETE and VACUUM with later slot start, crash before ACK and restart after ACK", flush=True)
 
 
 def claim_follow():
@@ -511,14 +553,26 @@ def claim_follow():
                 wait_for("claim replay through " + point, lambda: reader.query(predicate) == [["t"]], timeout=15)
 
             claim_data(writer)
-            with closing(Connection(standby.port)) as reader:
+            with closing(Connection(standby.port)) as reader, closing(Connection(standby.port)) as observer:
                 catch_up(reader)
                 check_claim_rows(reader, None)
                 reader.query("CHECKPOINT")
-            writer.query("DELETE FROM events WHERE id%16=0")
-            check_claim_wal(source, node, "CLAIM")
-            with closing(Connection(standby.port)) as reader:
-                catch_up(reader)
+                reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                check_claim_rows(reader, None)
+                writer.query("DELETE FROM events WHERE id%16=0")
+                check_claim_wal(source, node, "CLAIM")
+                catch_up(observer)
+                check_claim_rows(observer, "delete")
+                check_claim_rows(reader, None)
+                writer.query("VACUUM events")
+                check_claim_wal(source, node, "VACUUM")
+                [[end]] = writer.query("SELECT pg_current_wal_flush_lsn()")
+                received = f"SELECT pg_last_wal_receive_lsn() >= '{end}'::pg_lsn"
+                wait_for("standby received compact cleanup", lambda: observer.query(received) == [["t"]], timeout=15)
+                assert observer.query(f"SELECT pg_last_wal_replay_lsn() < '{end}'::pg_lsn") == [["t"]]
+                check_claim_rows(reader, None)
+                reader.query("COMMIT")
+                catch_up(observer)
                 check_claim_rows(reader, "delete")
             standby.stop(immediate=True)
             standby.start()
@@ -527,7 +581,7 @@ def claim_follow():
                 assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
                 assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
                 check_claim_rows(reader, "delete")
-    print("PASS compact DELETE, live follow, restartpoint, restart and promotion", flush=True)
+    print("PASS compact DELETE and VACUUM, live snapshot, restartpoint, restart and promotion", flush=True)
 
 
 def main():
@@ -537,7 +591,7 @@ def main():
     if not __debug__:
         parser.error("enable assertions")
     cases = {"leases": leases, "spill": spill, "crashes": crashes, "claims": claims,
-             "claim-slot": claim_slot, "claim-follow": claim_follow,
+             "claim-slot": claim_slot, "claim-follow": claim_follow, "claim-vacuum": claim_vacuum,
              "physical": physical, "logical": logical}
     for selected in args.cases or cases:
         if selected not in cases:

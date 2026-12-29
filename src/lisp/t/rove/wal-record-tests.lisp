@@ -227,7 +227,7 @@
                                       'error))
                (rove:ok (rove:signals (wal-reconstruct-vacuum-page reader node (1+ block) lsn redo destination)
                                       'error))
-               (let* ((body (wal-encode-vacuum-page-record (list (list node block redo))))
+               (let* ((body (wal-encode-vacuum-page-record (list (make-wal-vacuum-edit :key (wal-page-key node block) :redo redo))))
                       (page-record (wal-decode-record
                                     (wal-encode-record +wal-record-vacuum-pages+ 0 redo-start body)
                                     redo-start)))
@@ -507,12 +507,13 @@
              (original (make-wal-dirty-reference :backing page))
              (replacement (make-wal-dirty-reference :backing page))
              (redo (vector 1 2 3))
-             (candidate (list (sb-ext:make-weak-pointer original) address redo)))
+             (candidate (make-wal-vacuum-edit :key (wal-page-key 8110 4) :reference (sb-ext:make-weak-pointer original)
+                                              :address address :redo redo)))
         (setf (gethash 4 *vacuum-redo-candidates*) candidate)
         (rove:ok (null (vacuum-qualified-redo-candidate 4 replacement))
                  "equal bytes in another reference cannot authorize the staged edit")
         (setf (gethash 4 *vacuum-redo-candidates*) candidate)
-        (rove:ok (eq redo (vacuum-qualified-redo-candidate 4 original)))
+        (rove:ok (eq candidate (vacuum-qualified-redo-candidate 4 original)))
         (rove:ok (null (vacuum-qualified-redo-candidate 4 original))
                  "the accepted candidate is consumed"))
       (let ((different (copy-seq page)))
@@ -537,9 +538,22 @@
     (wal-set-u64 redo 26 64)
     (loop for action in actions for pos from +wal-vacuum-redo-header-size+ by 2
           do (page-set-u16 redo pos action))
-    (let* ((body (wal-encode-vacuum-page-record (list (list 201 2 redo))))
+    (let* ((body (wal-encode-vacuum-page-record (list (make-wal-vacuum-edit :key (wal-page-key 201 2) :redo redo))))
            (event (wal-encode-record +wal-record-vacuum-pages+ 0 2048 body)))
       (values (wal-decode-record event 2048) event))))
+
+(rove:deftest wal-vacuum-predecessor-must-precede-its-record
+    (let* ((record (wal-vacuum-test-record '(#x1001)))
+           (payload (wal-record-payload record))
+           (reads 0))
+      (dolist (delta '(0 1 32))
+        ;; Skip the count, page identity and the start of the full image.
+        (wal-set-u64 payload (+ 4 12 8) (+ (wal-record-start record) delta))
+        (rove:ok (rove:signals (wal-record-page-locations record) 'error))
+        (rove:ok (rove:signals (wal-decode-vacuum-page-record
+                                record (lambda (&rest args) (declare (ignore args)) (incf reads) nil))
+                               'error)))
+      (rove:ok (zerop reads))))
 
 (rove:deftest compact-vacuum-history-observes-only-maintenance
     (let ((record (wal-vacuum-test-record '(#x1001 #x2002 #x4003 #x8004 #xc005)))
@@ -1730,6 +1744,57 @@
       (rove:ok (equal '(10) (gethash 44 (wal-replication-slot-pending-xids slot))))
       (rove:ok (equal '(100) (gethash 55 (wal-replication-slot-pending-xids slot))))
       (rove:ok (null (gethash 66 (wal-replication-slot-pending-xids slot))))))
+
+(rove:deftest compact-vacuum-keeps-mixed-pruned-pages-deferrable
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (dolist (mixed '(nil t))
+         (let* ((*wal-page-cache* (make-wal-page-map 10))
+                (*wal-page-cache-xids* (make-wal-page-map 10))
+                (*logical-capture-memory-bytes* (* 16 +blcksz+))
+                (lsn 54321)
+                (prefix +wal-primary-page-spool-prefix-size+)
+                (page (page-init))
+                (actions (make-page))
+                (keys (loop for block below 10 collect (wal-page-key 111 block))))
+           (page-add-item page (make-array 88 :element-type '(unsigned-byte 8) :initial-element 67))
+           (page-add-item page (make-array 6770 :element-type '(unsigned-byte 8) :initial-element 87))
+           (page-mark-dead page 1)
+           (page-compact page)
+           (wal-set-vacuum-action actions 0 1 +wal-vacuum-mark-dead+)
+           (loop for key in keys
+                 for gap = (if (and mixed (oddp (third key))) 0 (- (page-upper page) (page-lower page)))
+                 do (setf (gethash key *wal-page-cache*)
+                          (make-wal-dirty-reference :key key :backing page :certified-zero-gap gap)
+                          (gethash key *wal-page-cache-xids*) '(0)))
+           (let* ((edits (loop for key in keys
+                               collect (make-wal-vacuum-edit :key key :redo
+                                                             (wal-make-vacuum-redo 0 32 1024 500 t actions 2))))
+                  (size (- (reduce #'+ keys :key #'wal-primary-page-key-image-size) (wal-page-gap-savings keys)))
+                  (event (wal-encode-primary-page-images keys size lsn prefix nil (make-page) edits)))
+             (wal-set-u32 event 0 +wal-version+)
+             (wal-set-u64 event 4 lsn)
+             (sb-thread:with-mutex (*wal-lock*)
+               (with-wal-primary-page-spool (spool)
+                 (let ((*wal-resident-page-preflights* (cons spool (make-hash-table :test #'eq))))
+                   (call-with-wal-spool-owner spool (lambda () (logical-spool-append spool event)))
+                   (wal-note-resident-page-preflight spool event nil lsn nil)
+                   (wal-primary-seal-page-spool spool)
+                   (let* ((proof (gethash event (cdr *wal-resident-page-preflights*)))
+                          (locations (wal-resident-page-preflight-locations proof)))
+                     (rove:ok (wal-resident-page-preflight-validated-p proof))
+                     (rove:ok (= (if mixed 5 10)
+                                 (count-if (lambda (span) (smgr-pruned-gap-span-p event span 111 10)) locations)))
+                     (loop for span in locations for edit in edits for block from 0
+                           for stamped = (wal-restore-primary-page-span (make-page) event span)
+                           do (rove:ok (= (wal-crc32 stamped)
+                                          (wal-u32 (wal-vacuum-edit-redo edit) +wal-vacuum-result-crc-offset+)))
+                              (rove:ok (equalp stamped (wal-stamp-page (copy-seq page) lsn 111 block))))
+                     (rove:ok (zerop (page-u64 page +pd-lsn-off+)))
+                     (wal-check-resident-page-preflight event proof lsn)
+                     (setf (aref event prefix) 9)
+                     (rove:ok (rove:signals (wal-check-resident-page-preflight event proof lsn) 'error))))))))))))
 
 (rove:deftest resident-page-preflight-binds-the-complete-record
     (dolist (use-gap-p '(nil t))

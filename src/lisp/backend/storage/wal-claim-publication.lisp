@@ -12,24 +12,31 @@
   (timeline *wal-insert-timeline*)
   (namespace *wal-segment-namespace*)
   (floor *wal-checkpoint-lsn*)
-  (records (make-hash-table :test #'eql)))
+  (records (make-hash-table :test #'eql))
+  (claims (make-hash-table :test #'eql))
+  (ranges (make-hash-table :test #'eql)))
 
 (defstruct wal-claim-anchor batch start end terminal identities)
 
 (defstruct wal-claim-write records xid start pending)
 
+(defun wal-current-claim-directory ()
+  "Read primary hints only in the same checkpoint, lineage and storage lifetime."
+  (let* ((owner (wal-transaction-buffers-under-lock))
+         (directory (when owner (wal-transaction-buffers-anchor-directory owner))))
+    (when (and directory (eq *wal-storage-incarnation* (wal-claim-directory-incarnation directory))
+               (eq *wal-segment-namespace* (wal-claim-directory-namespace directory))
+               (eql *wal-insert-timeline* (wal-claim-directory-timeline directory))
+               (eql *wal-checkpoint-lsn* (wal-claim-directory-floor directory)))
+      directory)))
+
 (defun wal-begin-claim-write (xid start keys)
-  "Use the primary's receipt directory only for its current WAL prefix.
-A new checkpoint, lineage or storage lifetime discards all hints."
+  "Use the primary's receipt directory only for its current WAL prefix."
   (let ((owner (wal-transaction-buffers-under-lock)))
     (when (and owner keys)
-      (let ((directory (wal-transaction-buffers-anchor-directory owner)))
-        (unless (and directory (eq *wal-storage-incarnation* (wal-claim-directory-incarnation directory))
-                     (eq *wal-segment-namespace* (wal-claim-directory-namespace directory))
-                     (eql *wal-insert-timeline* (wal-claim-directory-timeline directory))
-                     (eql *wal-checkpoint-lsn* (wal-claim-directory-floor directory)))
-          (setf directory (make-wal-claim-directory)
-                (wal-transaction-buffers-anchor-directory owner) directory))
+      (let ((directory (or (wal-current-claim-directory)
+                           (setf (wal-transaction-buffers-anchor-directory owner)
+                                 (make-wal-claim-directory)))))
         (make-wal-claim-write :records (wal-claim-directory-records directory) :xid xid :start start
                               :pending (when (> (length keys) (* +wal-transaction-images-per-record+
                                                                  +wal-anchor-record-address-limit+))
@@ -71,17 +78,23 @@ can reverse their order. A zero marker would mean uncertified writes."
          (or (and (eql (first xids) xid) (eql (second xids) 1))
              (and (eql (first xids) 1) (eql (second xids) xid))))))
 
-(defun wal-find-claim-anchor (write key claim)
-  (let ((anchor (gethash (wal-heap-claim-end claim) (wal-claim-write-records write))))
+(defun wal-matching-full-anchor (records node block end crc)
+  "Find a durable full image of this exact main-fork page."
+  (let ((anchor (gethash end records)))
     (when (and anchor (<= *wal-checkpoint-lsn* (wal-claim-anchor-batch anchor))
-               (<= (wal-claim-anchor-terminal anchor) *wal-durable-lsn* (wal-claim-write-start write))
-               (eq (second key) :main) (wal-claim-writer-p key (wal-claim-write-xid write)))
+               (<= (wal-claim-anchor-terminal anchor) *wal-durable-lsn*))
       (let ((ids (wal-claim-anchor-identities anchor)))
         (loop for i from 0 below (length ids) by 3
-              when (and (= (aref ids i) (first key))
-                        (= (aref ids (+ i 1)) (third key))
-                        (= (aref ids (+ i 2)) (wal-heap-claim-crc claim)))
+              when (and (= (aref ids i) node) (= (aref ids (+ i 1)) block)
+                        (= (aref ids (+ i 2)) crc))
                 return anchor)))))
+
+(defun wal-find-claim-anchor (write key claim)
+  (when (and (eq (second key) :main)
+             (<= *wal-durable-lsn* (wal-claim-write-start write))
+             (wal-claim-writer-p key (wal-claim-write-xid write)))
+    (wal-matching-full-anchor (wal-claim-write-records write) (first key) (third key)
+                              (wal-heap-claim-end claim) (wal-heap-claim-crc claim))))
 
 (defun wal-plan-claim-record (write keys)
   "Retain the ordinary spool chunk boundaries for admission accounting.
@@ -119,6 +132,55 @@ The same sealed record drives local apply from the owner's dirty versions."
         (logical-spool-append spool bytes :resident-prefix-bytes *wal-transaction-spool-memory-bytes*)
         t))))
 
+(defstruct wal-prune-source node block crc base-end base-crc)
+
+(defun wal-note-prune-sources (directory end claims)
+  "Keep stamped claims by record end. Each relation's range lets VACUUM
+predict pruning without a shared lookup on every clean page. Neither bound
+certifies an edit. WAL-PACKED-VACUUM-BASE checks the exact page under lock."
+  (let ((records (wal-claim-directory-claims directory))
+        (ranges (wal-claim-directory-ranges directory)))
+    (when (>= (hash-table-count records) +wal-claim-anchor-limit+)
+      (clrhash records)
+      (clrhash ranges))
+    (setf (gethash end records) claims)
+    ;; Pages in a receipt are ordered by relation, fork and block.
+    (loop with previous = nil
+          for claim in claims
+          for node = (wal-prune-source-node claim)
+          unless (eql previous node)
+            do (let ((range (gethash node ranges)))
+                 (if range
+                     (setf (cdr range) end)
+                     (setf (gethash node ranges) (cons end end))))
+               (setf previous node))))
+
+(defun wal-prune-source-range (node)
+  "Take a private copy. The primary can extend or discard the live range."
+  (with-wal-page-state-lock
+    (let* ((directory (wal-current-claim-directory))
+           (range (and directory (gethash node (wal-claim-directory-ranges directory)))))
+      (when range (cons (car range) (cdr range))))))
+
+(defun wal-packed-vacuum-base (node block source)
+  "Return the original full image behind SOURCE's last heap claim.
+Only a compaction that discarded every tuple with nonzero xmax can use
+this image. A claim sets a nonzero xmax and changes no bytes outside
+those tuple headers. The surviving items therefore match the full image."
+  (let* ((directory (wal-current-claim-directory))
+         (end (page-u64 source +pd-lsn-off+))
+         (claims (and directory (<= end *wal-durable-lsn*)
+                      (gethash end (wal-claim-directory-claims directory)))))
+    (dolist (entry claims)
+      (when (and (= node (wal-prune-source-node entry)) (= block (wal-prune-source-block entry))
+                 (= (wal-prune-source-crc entry) (wal-crc32 source)))
+        (let* ((crc (wal-prune-source-base-crc entry))
+               (anchor (wal-matching-full-anchor
+                        (wal-claim-directory-records directory) node block
+                        (wal-prune-source-base-end entry) crc)))
+          (when (and anchor (< (wal-claim-anchor-terminal anchor) end))
+            (return (values anchor crc))))))))
+
 (defun wal-visit-claim-receipt (event pages visitor scratch)
   "Use the sealed WAL record to name pages still owned by this transaction.
 Preflight checks the receipt against the version captured at staging. Apply
@@ -128,7 +190,10 @@ verifies the dirty bytes before handing a complete record to the write path."
          (lsn (wal-record-end record)))
     (unless (= (wal-record-type record) +wal-record-heap-claims+)
       (error "unexpected record in primary WAL spool"))
-    (let ((spans (wal-read-heap-claims record :locations)))
+    (let* ((spans (wal-read-heap-claims record :locations))
+           (directory (when (and visitor (sb-thread:holding-mutex-p *wal-lock*))
+                        (wal-current-claim-directory)))
+           (claims nil))
       (unless (<= (length spans) +wal-transaction-images-per-record+)
         (error "oversized WAL heap claim receipt"))
       (when (and visitor (not scratch))
@@ -151,6 +216,15 @@ verifies the dirty bytes before handing a complete record to the write path."
                               (/= crc (wal-dirty-checksum key scratch offset)))
                      (error "WAL heap claim changed before apply"))
                    (wal-stamp-page scratch lsn node block fork offset (+ offset +blcksz+))
+                   (when directory
+                     (let ((claim (wal-dirty-reference-redo-source ref)))
+                       (push (make-wal-prune-source
+                              :node node :block block :crc (wal-crc32 scratch offset (+ offset +blcksz+))
+                              :base-end (wal-heap-claim-end claim) :base-crc (wal-heap-claim-crc claim))
+                             claims)))
                    (setf (fourth span) offset))))
-      (when visitor (funcall visitor spans scratch))))
+      (when visitor (funcall visitor spans scratch))
+      ;; Only durable apply, never preflight, can supply a stamped result.
+      ;; Like the full-image directory this retains only bounded metadata.
+      (when claims (wal-note-prune-sources directory lsn claims))))
   scratch)

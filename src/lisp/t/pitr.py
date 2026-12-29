@@ -348,27 +348,47 @@ def check_compact_claims(root):
         inserted = flush(db)
         db.query("DELETE FROM events WHERE id%16=0")
         end = flush(db)
-        close_segment(db, archive, end)
-    wal = list(records(archive, base, end))
+        db.query("VACUUM events")
+        db.query("INSERT INTO events VALUES (5000, 'after cleanup')")
+        through = flush(db)
+        close_segment(db, archive, through)
+    wal = list(records(archive, base, through))
     [delete] = [item for item in outcomes(wal, base) if item["end"] == end]
     # XID reservation batches can commit between the INSERT and DELETE.
     prior = delete["before"]
     assert delete["kind"] == 2 and inserted <= prior < end, delete
-    claims = [payload for kind, start, _, _, payload in wal if kind == 23 and start >= prior]
+    claims = [payload for kind, start, _, _, payload in wal if kind == 23 and prior <= start < end]
     assert claims and all(struct.unpack_from("<Q", payload, 4)[0] == delete["xid"] for payload in claims)
-    target = ("recovery_target_lsn", position(delete["start"]))
-    for inclusive in (False, True):
+    [later] = [item for item in outcomes(wal, base) if item["end"] == through]
+    compact = [data for kind, start, _, _, data in wal if kind == 20 and end <= start < later["before"]]
+    assert len(compact) >= 2, "expected compact WAL in both heap passes"
+    # Both phases must depend on full images written before the DELETE.
+    pages = {}
+    for data in compact:
+        pos = 4
+        for _ in range(struct.unpack_from("<I", data)[0]):
+            node, block, size = struct.unpack_from("<III", data, pos)
+            pos += 12
+            address = struct.unpack_from("<QQI", data, pos)
+            assert base <= address[0] < address[1] <= prior
+            pages.setdefault((node, block), []).append(address)
+            pos += size
+        assert pos == len(data)
+    assert any(len(history) == 2 and history[0] == history[1] for history in pages.values())
+    for item, inclusive, expected in ((delete, False, prior), (delete, True, end), (later, True, through)):
+        target = ("recovery_target_lsn", position(item["start"]))
         with native(options(root, target, inclusive), root / "base") as server:
             for _ in range(2):
                 server.start()
                 with closing(Connection(server.port)) as db:
                     applied = lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0])
-                    assert applied == (end if inclusive else prior), applied
+                    assert applied == expected, applied
                     assert db.query("SELECT pg_is_wal_replay_paused()") == [["t"]]
                     ids = db.query("SELECT id FROM events ORDER BY id")
-                    assert ids == [[str(i)] for i in range(1, 4002) if not inclusive or i % 16]
+                    assert ids == ([[str(i)] for i in range(1, 4002) if not inclusive or i % 16]
+                                   + ([["5000"]] if item is later else []))
                 server.stop(immediate=True)
-    print("PASS compact DELETE in archive, before/after commit and crash restart", flush=True)
+    print("PASS archived DELETE and two-pass VACUUM, before/after commit and crash restart", flush=True)
 
 
 def check_lsn(root, info):
