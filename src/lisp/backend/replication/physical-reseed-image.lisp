@@ -376,8 +376,8 @@ Remove a reset fork and clear all candidates for catalog changes."
            (declare (ignore timeline carrier))
            (let ((type (wal-record-type record)))
              (cond
-               ((wal-page-contributor-record-p record)
-                (loop for (node block fork) in (wal-page-contributor-locations record)
+               ((wal-page-record-p record)
+                (loop for (node block fork) in (wal-record-page-locations record)
                       do (remhash (list (physical-rewind-page-name node fork) (* +blcksz+ block))
                                   candidates)))
                ((= type +wal-record-relation-reset+)

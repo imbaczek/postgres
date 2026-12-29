@@ -527,6 +527,71 @@
       (wal-stamp-page page 513 8110 4)
       (rove:ok (null (vacuum-page-committed-anchor 4 page)))))
 
+(defun wal-vacuum-test-record (actions &optional (compact-p t))
+  "Frame a compact WAL entry without supplying its earlier full-image file."
+  (let ((redo (make-array (+ +wal-vacuum-redo-header-size+ (* 2 (length actions)))
+                          :element-type '(unsigned-byte 8) :initial-element 0)))
+    (wal-set-u64 redo 0 128)
+    (wal-set-u64 redo 8 256)
+    (page-set-u16 redo 24 (if compact-p 1 0))
+    (wal-set-u64 redo 26 64)
+    (loop for action in actions for pos from +wal-vacuum-redo-header-size+ by 2
+          do (page-set-u16 redo pos action))
+    (let* ((body (wal-encode-vacuum-page-record (list (list 201 2 redo))))
+           (event (wal-encode-record +wal-record-vacuum-pages+ 0 2048 body)))
+      (values (wal-decode-record event 2048) event))))
+
+(rove:deftest compact-vacuum-history-observes-only-maintenance
+    (let ((record (wal-vacuum-test-record '(#x1001 #x2002 #x4003 #x8004 #xc005)))
+          (commit (make-wal-record :type +wal-record-commit+ :xid 9
+                                   :payload (wal-encode-commit-timestamp 0)))
+          (maintenance (make-wal-record :type +wal-record-maintenance+ :xid 0
+                                        :payload (make-array 0 :element-type '(unsigned-byte 8))))
+          (*wal-recovery-page-anchor-reader* nil))
+      (flet ((observe (record)
+               (physical-history-accept-record record nil nil :logical-policy-only-p t)))
+        (with-physical-replay-staging ()
+          (rove:ok (rove:signals (observe record) 'error) "missing batch start")
+          (wal-recovery-reset-batch t)
+          (rove:ok (rove:signals (physical-history-accept-record record nil nil) 'error)
+                   "physical history still requires the full image")
+          (rove:ok (equal '((201 2 :main)) (wal-record-page-locations (wal-vacuum-test-record nil))))
+          (rove:ok (rove:signals (wal-record-page-locations (wal-vacuum-test-record nil nil)) 'error)
+                   "an empty action list requires compaction")
+          (dolist (actions '((#x1000) (#x3001) (#x1002 #x4002) (#x1003 #x1001) (#x1fff)))
+            (wal-recovery-reset-batch t)
+            (rove:ok (rove:signals (observe (wal-vacuum-test-record actions)) 'error)))
+          (wal-recovery-reset-batch t)
+          (observe record)
+          (rove:ok *wal-recovery-vacuum-pages-seen-p*)
+          (rove:ok (null *wal-recovery-page-images*))
+          (rove:ok (null *wal-recovery-page-spool*))
+          (rove:ok (rove:signals (observe commit) 'error))
+          (observe maintenance)
+          (rove:ok (not *wal-recovery-group-active*))
+          (rove:ok (not *wal-recovery-vacuum-pages-seen-p*))))))
+
+(rove:deftest rewind-removes-only-the-heap-page-in-compact-vacuum-wal
+    (multiple-value-bind (record event) (wal-vacuum-test-record '(#x1001 #x4002))
+      (let ((limit (wal-record-end record)))
+        (call-with-wal-scan-test-files
+         (list (list 0 (make-array 2048 :element-type '(unsigned-byte 8) :initial-element 0) event))
+         limit
+         (lambda ()
+           (let ((candidates (make-hash-table :test #'equal)))
+             (dolist (fork '(:main :visibility))
+               (dolist (block '(1 2))
+                 (setf (gethash (list (physical-rewind-page-name 201 fork) (* +blcksz+ block))
+                                candidates) t)))
+             (physical-rewind-filter-changed-pages
+              (make-physical-adoption-owner :directory *pgdata*)
+              (list :history (list (make-timeline-history-entry :timeline 1 :begin 0))
+                    :namespace :timeline :end limit)
+              (wal-record-start record) candidates)
+             (rove:ok (= 3 (hash-table-count candidates)))
+             (rove:ok (not (gethash (list (physical-rewind-page-name 201 :main) (* 2 +blcksz+))
+                                    candidates)))))))))
+
 (rove:deftest wal-vacuum-slot-actions-reconstruct-both-indexed-transitions
     (let* ((source (page-init (make-page)))
            (destination (make-page))

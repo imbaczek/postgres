@@ -149,11 +149,8 @@ a decoded name map could hide a live node behind a repeated name."
   (cond
     ((wal-compact-page-record-p record)
      (wal-note-recovery-batch-record record)
-     (if (and logical-policy-only-p (= (wal-record-type record) +wal-record-heap-claims+))
-         (progn
-           (wal-recovery-note-page-record)
-           (wal-recovery-check-heap-claims record nil))
-         (wal-recovery-decode-compact-pages record *wal-recovery-page-anchor-reader*)))
+     (wal-recovery-decode-compact-pages record *wal-recovery-page-anchor-reader*
+                                        :logical-policy-only-p logical-policy-only-p))
     ((wal-recovery-stage-batch-record record #'physical-history-validate-pages) nil)
     ((wal-terminal-record-type-p (wal-record-type record))
      (physical-history-accept-terminal record identity removed))

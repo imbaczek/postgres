@@ -144,11 +144,9 @@ image and need just the contributor, so NIL checks the wire format only."
 (defun wal-compact-page-record-p (record)
   (member (wal-record-type record) (list +wal-record-vacuum-pages+ +wal-record-heap-claims+)))
 
-(defun wal-page-contributor-locations (record)
-  "Return the page identities changed by a full image or heap claim record."
-  (if (= (wal-record-type record) +wal-record-heap-claims+)
-      (wal-read-heap-claims record :locations)
-      (wal-read-page-image-record (wal-record-payload record) (wal-record-end record) 0 :locations)))
+(defun wal-page-record-p (record)
+  "Include maintenance changes even when they have no contributing XID."
+  (or (= (wal-record-type record) +wal-record-pages+) (wal-compact-page-record-p record)))
 
 (defun wal-map-page-contributor-xids (record function)
   "Report each writer after checking the whole record, without copying pages."

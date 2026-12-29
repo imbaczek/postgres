@@ -459,33 +459,38 @@ verified addresses until their combined entry budget is exhausted."
                                  collect (wal-u64 payload index))
                      :provenance (ecase flags (0 :unknown) (2 :row) (3 :maintenance)))))))))))))
 
-(defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination)
-  "Restore a main-fork redo payload via a reader scoped to authorized WAL."
-  (unless (>= (length payload) +wal-vacuum-redo-header-size+)
-    (error "truncated vacuum WAL redo header"))
-  (let ((anchor-start (wal-u64 payload 0))
-        (anchor-end (wal-u64 payload 8))
-        (source-crc (wal-u32 payload 16))
-        (result-crc (wal-u32 payload 20))
-        (flags (wal-u16 payload 24))
-        (batch-start (wal-u64 payload 26)))
-    (unless (and (< batch-start anchor-start anchor-end lsn)
-                 (<= 0 flags 1)
-                 (evenp (- (length payload) +wal-vacuum-redo-header-size+)))
+(defun wal-vacuum-redo-header (payload start end lsn)
+  "Check a single page's original full image address and action framing."
+  (unless (and (<= 0 start end (length payload))
+               (<= +wal-vacuum-redo-header-size+ (- end start) +blcksz+))
+    (error "invalid vacuum WAL redo bounds"))
+  (let ((anchor-start (wal-u64 payload start))
+        (anchor-end (wal-u64 payload (+ start 8)))
+        (flags (wal-u16 payload (+ start 24)))
+        (batch-start (wal-u64 payload (+ start 26))))
+    (unless (and (< batch-start anchor-start anchor-end lsn) (<= 0 flags 1)
+                 (or (= flags 1) (> (- end start) +wal-vacuum-redo-header-size+)))
       (error "invalid vacuum WAL redo header"))
+    (values batch-start anchor-start anchor-end (= flags 1))))
+
+(defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination &optional (start 0) (end (length payload)))
+  "Restore a main-fork redo payload via a reader scoped to authorized WAL."
+  (multiple-value-bind (batch-start anchor-start anchor-end compact-p)
+      (wal-vacuum-redo-header payload start end lsn)
     (let* ((anchor (funcall anchor-reader batch-start anchor-start anchor-end node :main block))
            (source (when anchor (wal-page-image-page anchor))))
-      (unless (and source (= source-crc (wal-crc32 source)))
+      (unless (and source (= (wal-u32 payload (+ start 16)) (wal-crc32 source)))
         (error "vacuum WAL redo predecessor mismatch"))
-      (wal-apply-vacuum-page-actions source destination payload +wal-vacuum-redo-header-size+
-                                     (length payload) (= flags 1))
+      (wal-apply-vacuum-page-actions source destination payload (+ start +wal-vacuum-redo-header-size+)
+                                     end compact-p)
       (wal-stamp-page destination lsn node block)
-      (unless (= result-crc (wal-crc32 destination))
+      (unless (= (wal-u32 payload (+ start 20)) (wal-crc32 destination))
         (error "vacuum WAL redo result mismatch"))
       destination)))
 
-(defun wal-decode-vacuum-page-record (anchor-reader payload lsn)
-  "Return owned maintenance images after validating every entry in a compact record."
+(defun wal-decode-vacuum-page-record (anchor-reader payload lsn &key locations-p)
+  "Return reconstructed maintenance images, or only identities for WAL scans.
+A location scan validates every header and action without accessing storage."
   (when (< (length payload) 4)
     (error "truncated vacuum WAL page count"))
   (let ((count (wal-u32 payload 0))
@@ -503,21 +508,32 @@ verified addresses until their combined entry budget is exhausted."
              (start (+ offset 12))
              (end (+ start size))
              (key (cons node block)))
-        (unless (and (<= +wal-vacuum-redo-header-size+ size +blcksz+)
-                     (<= end (length payload)))
-          (error "invalid vacuum WAL page payload size"))
-        (when (gethash key seen)
-          (error "duplicate vacuum WAL page identity"))
+        (when (or (zerop node) (gethash key seen))
+          (error "invalid or duplicate vacuum WAL page identity"))
         (setf (gethash key seen) t)
-        (push (make-wal-page-image
-               :relfilenode node :block block :fork :main :provenance :maintenance
-               :page (wal-reconstruct-vacuum-page
-                      anchor-reader node block lsn (subseq payload start end) (make-page)))
-              images)
+        (if locations-p
+            (progn
+              (wal-vacuum-redo-header payload start end lsn)
+              (wal-map-vacuum-actions payload (+ start +wal-vacuum-redo-header-size+) end
+                                      (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+) nil)
+              (push (list node block :main) images))
+            (push (make-wal-page-image
+                   :relfilenode node :block block :fork :main :provenance :maintenance
+                   :page (wal-reconstruct-vacuum-page anchor-reader node block lsn payload (make-page) start end))
+                  images))
         (setf offset end)))
     (unless (= offset (length payload))
       (error "trailing bytes in vacuum WAL page record"))
     (nreverse images)))
+
+(defun wal-record-page-locations (record)
+  "Identify every touched page for rewind, including XID-free maintenance."
+  (ecase (wal-record-type record)
+    (#.+wal-record-heap-claims+ (wal-read-heap-claims record :locations))
+    (#.+wal-record-vacuum-pages+
+     (wal-decode-vacuum-page-record nil (wal-record-payload record) (wal-record-end record) :locations-p t))
+    (#.+wal-record-pages+
+     (wal-read-page-image-record (wal-record-payload record) (wal-record-end record) 0 :locations))))
 
 (defun wal-recovery-check-heap-claims (record reader)
   "Check every edit and tie the batch to one committing FullXID.
@@ -530,18 +546,20 @@ physical replay and catalog history also verify both page fingerprints."
     (setf *wal-recovery-heap-claim-xid* xid)
     images))
 
-(defun wal-recovery-decode-compact-pages (record anchor-reader)
-  "Check the batch before decoding. History discards the reconstructed
-images after validation. Redo stages the same images for the terminal."
-  (unless anchor-reader (error "compact WAL requires an authorized redo reader"))
+(defun wal-recovery-decode-compact-pages (record anchor-reader &key logical-policy-only-p)
+  "Validate a compact record within its batch. Only a logical policy
+scan may omit the storage reader and check the record structure alone."
+  (unless (or anchor-reader logical-policy-only-p)
+    (error "compact WAL requires an authorized redo reader"))
   (wal-recovery-note-page-record)
   (cond ((= (wal-record-type record) +wal-record-vacuum-pages+)
          (unless (and (eql (wal-record-xid record) 0) (null *wal-recovery-heap-claim-xid*))
            (error "unexpected transaction ID for compact vacuum WAL"))
-         (prog1 (wal-decode-vacuum-page-record anchor-reader (wal-record-payload record) (wal-record-end record))
+         (prog1 (wal-decode-vacuum-page-record anchor-reader (wal-record-payload record) (wal-record-end record)
+                                               :locations-p logical-policy-only-p)
            (setf *wal-recovery-vacuum-pages-seen-p* t)))
         ((= (wal-record-type record) +wal-record-heap-claims+)
-         (wal-recovery-check-heap-claims record anchor-reader))
+         (wal-recovery-check-heap-claims record (unless logical-policy-only-p anchor-reader)))
         (t (error "expected compact WAL page record"))))
 
 (defun wal-recovery-stage-compact-page-record (record anchor-reader)
