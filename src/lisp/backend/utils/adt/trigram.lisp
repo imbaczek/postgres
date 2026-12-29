@@ -33,22 +33,36 @@ multibyte word characters, so the codec is qualified separately."
       (logior (ash a 16) (ash b 8) c)
       (trigram-compact-code (string->bytes (map 'string #'code-char (list a b c))))))
 
-(defun trigram-set (text)
-  "Return the sorted unique trgm2int codes. A word contributes one more
-code than characters. Separators between words pay for all but the first."
+(defun trigram-set (text &optional pattern-p)
+  "Return the sorted unique trgm2int codes. A word contributes at most
+one more code than characters. Separators pay for all but the first.
+For a LIKE pattern require only codes shared by every matching string.
+A dangling escape forces scalar evaluation, which may signal 22025."
   (declare (type string text))
   (let ((codes (make-array (1+ (length text)) :element-type '(unsigned-byte 32)
                                               :fill-pointer 0))
         (a 32)
         (b 32))
     (flet ((emit (c)
-             (vector-push (trigram-code a b c) codes)
+             (when a (vector-push (trigram-code a b c) codes))
              (setf a b b c)))
-      (loop for character across text
-            for code = (trigram-word-code character)
-            do (cond (code (emit code))
-                     ((/= b 32) (emit 32) (setf a 32))))
-      (unless (= b 32) (emit 32)))
+      (loop for index from 0 below (length text)
+            for character = (char text index)
+            for escaped-p = (and pattern-p (char= character #\\))
+            do (when escaped-p
+                 (when (= (incf index) (length text))
+                   (return-from trigram-set nil))
+                 (setf character (char text index)))
+               (let ((code (trigram-word-code character)))
+                 (cond (code (emit code))
+                       ((and pattern-p (not escaped-p) (find character "%_"))
+                        ;; Unknown word boundary on both sides. No padding
+                        ;; or window spanning this wildcard is mandatory.
+                        (setf a nil b nil))
+                       (t
+                        (when (and b (/= b 32)) (emit 32))
+                        (setf a 32 b 32)))))
+      (when (and b (/= b 32)) (emit 32)))
     (sort codes #'<)
     (let ((n 0))
       (loop for code across codes
