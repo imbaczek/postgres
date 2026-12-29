@@ -142,7 +142,7 @@
                             (setf seen-eor t))
                           (funcall visit record raw))
                         start))
-             t)
+             t :logical-policy-only-p t)
           (unless (and seen-eor (null (getf result :disposition))
                        (= child (getf result :timeline))
                        (= child (getf (getf final :source-checkpoint) :timeline 0))

@@ -304,8 +304,9 @@ Revoke before staging the first new page, even in a private batch.")
            (backing (error "missing dirty page storage") :type (or vector (integer 0 *)) :read-only t)
            checksum recyclable-p
            (certified-zero-gap 0 :type fixnum :read-only t)
-           ;; Last stamped version before a sequence of plain leaf insertions.
-           (leaf-base-lsn 0 :type (unsigned-byte 64) :read-only t))
+           ;; Either the last stamped leaf before insertions, a certified
+           ;; heap header edit, or zero. Subsequent writes replace the hint.
+           (redo-source 0 :type (or (unsigned-byte 64) wal-heap-claim) :read-only t))
 
 (declaim (inline wal-dirty-reference-page wal-dirty-reference-slot))
 
@@ -816,10 +817,7 @@ vectors separately from copies into caller-owned storage."
 (defun wal-prepare-dirty-page (page owned-p)
   "Clear persisted metadata on the vector WAL will own.
 OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
-  (let ((dirty (if owned-p page (copy-private-page page))))
-    (page-set-u64 dirty +pd-lsn-off+ 0)
-    (page-set-u16 dirty +pd-checksum-off+ 0)
-    dirty))
+  (wal-clear-page-stamp (if owned-p page (copy-private-page page))))
 
 (defun wal-copy-dirty-page (page)
   (wal-prepare-dirty-page page nil))
@@ -829,22 +827,6 @@ OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
   (:report (lambda (condition stream)
              (format stream "dirty page scratch failure: ~a"
                      (wal-dirty-store-error-cause condition)))))
-
-(defun wal-dirty-checksum (key page &optional (start 0))
-  "Bind scratch bytes to the exact relation, fork and block."
-  (let ((table *wal-crc32-table*))
-    (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
-               (<= 0 start (+ start +blcksz+) (length page))
-               (typep table '(simple-array (unsigned-byte 32) (256))))
-      (return-from wal-dirty-checksum
-        (wal-crc32-typed-range page start (+ start +blcksz+) table
-                               (wal-page-identity-crc-seed table (first key) (third key) (second key) t)))))
-  (let ((bytes (make-array (+ 12 +blcksz+) :element-type '(unsigned-byte 8))))
-    (wal-set-u32 bytes 0 (first key))
-    (wal-set-u32 bytes 4 (wal-page-fork-id (second key)))
-    (wal-set-u32 bytes 8 (third key))
-    (replace bytes page :start1 12 :start2 start :end2 (+ start +blcksz+))
-    (wal-crc32 bytes)))
 
 (defun wal-dirty-ensure-spool (store)
   "Adopt scratch before publishing it in STORE or opening its file."
@@ -875,7 +857,8 @@ contributor tables after the corresponding transaction has retired."
   (pages (make-array +wal-transaction-buffer-pages+ :fill-pointer 0 :initial-element nil))
   (events (cons 0 nil))
   (maps (cons nil nil))
-  control-template)
+  control-template
+  anchor-directory)
 
 (defvar *wal-transaction-buffers* (make-wal-transaction-buffers))
 
@@ -935,7 +918,7 @@ so a page can go directly into a WAL payload without resetting a stream cursor."
                                                      bytes +blcksz+ (* slot +blcksz+) write-p start))
          (error "truncated dirty page scratch"))))))
 
-(defun wal-dirty-new-reference (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
+(defun wal-dirty-new-reference (key page &optional recycling-mode (certified-zero-gap 0) (redo-source 0))
   "Own PAGE in memory or an immutable scratch slot before publishing it.
 T copies the workspace for a resident reference. :RECYCLE transfers a page
 directly and permits recycling. NIL transfers it without recycling."
@@ -959,7 +942,8 @@ directly and permits recycling. NIL transfers it without recycling."
                               (wal-copy-reusable-dirty-page page)
                               page)))
             (incf (wal-dirty-store-resident store))
-            (make-wal-dirty-reference :store store :key key :backing resident :leaf-base-lsn leaf-base-lsn
+            (make-wal-dirty-reference :store store :key key :backing resident :redo-source redo-source
+                                      :checksum (when (wal-heap-claim-p redo-source) (wal-dirty-checksum key resident))
                                       :certified-zero-gap certified-zero-gap
                                       :recyclable-p (not (null recycling-mode))))
           (handler-case
@@ -972,7 +956,7 @@ directly and permits recycling. NIL transfers it without recycling."
                 (wal-transfer-dirty-slot spool slot page (if free :rewrite :extend))
                 (incf (wal-dirty-store-disk-refs store))
                 (let ((reference (make-wal-dirty-reference :store store :key key :backing slot :checksum checksum
-                                                           :leaf-base-lsn leaf-base-lsn
+                                                           :redo-source redo-source
                                                            :certified-zero-gap certified-zero-gap))
                       (buffer *wal-insert-spill-buffer*))
                   (when (eq recycling-mode :recycle)
@@ -1060,12 +1044,12 @@ abort and pending owners can retire, so neither belongs in this index."
         (setf *wal-page-cache-extents* (cons *wal-page-cache* extents))))
     (or (cdr (assoc fork (gethash node (cdr *wal-page-cache-extents*)))) 0)))
 
-(defun wal-dirty-install-page (key page &optional recycling-mode (certified-zero-gap 0) (leaf-base-lsn 0))
+(defun wal-dirty-install-page (key page &optional recycling-mode (certified-zero-gap 0) (redo-source 0))
   "Publish a complete reference and transfer its ownership without interruption."
   (sb-sys:without-interrupts
     (wal-revoke-clean-token-under-lock)
     (handler-case
-        (let* ((reference (wal-dirty-new-reference key page recycling-mode certified-zero-gap leaf-base-lsn))
+        (let* ((reference (wal-dirty-new-reference key page recycling-mode certified-zero-gap redo-source))
                (map (if *wal-page-batch* *wal-page-batch* *wal-page-cache*))
                (old (gethash key map))
                (installed nil))
@@ -1237,6 +1221,10 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
                 (wal-copy-reusable-dirty-page page (when buffers (wal-transaction-buffers-pages buffers))))
               page)))))
 
+(defun wal-dirty-reference-leaf-base-lsn (reference)
+  (let ((hint (wal-dirty-reference-redo-source reference)))
+    (if (integerp hint) hint 0)))
+
 (defun wal-insert-leaf-base-lsn-under-lock (key page)
   "Return the stamped ancestor of a leaf read and extended in this batch.
 Dirty staging clears the stamp, so follow the exact private or shared
@@ -1250,14 +1238,15 @@ in the WAL record only. Discard the hint at that boundary."
               (wal-dirty-reference-leaf-base-lsn prior)
               0)))))
 
-(defun wal-buffer-write (relfilenode block page &optional (fork :main) owned-p reusable-p (certified-zero-gap 0))
+(defun wal-buffer-write (relfilenode block page &optional (fork :main) owned-p reusable-p (certified-zero-gap 0) heap-claim)
   (unless *wal-ready*
     (return-from wal-buffer-write (smgr-write relfilenode block page fork)))
   (let* ((key (wal-page-key relfilenode block fork))
          (insert-p (eq owned-p :insert-leaf))
-         (base (if (and insert-p *wal-page-batch* (eq fork :main))
-                   (wal-insert-leaf-base-lsn-under-lock key page)
-                   0))
+         (base (cond ((and insert-p *wal-page-batch* (eq fork :main))
+                      (wal-insert-leaf-base-lsn-under-lock key page))
+                     ((and heap-claim (eq fork :main) *wal-row-page-write-p*) heap-claim)
+                     (t 0)))
          (dirty (wal-prepare-dirty-page page (or owned-p reusable-p))))
     (with-wal-page-state-lock
       (wal-dirty-install-page key dirty
@@ -1980,6 +1969,18 @@ the transaction (see SnapBuildCommitTxn and CreateInitDecodingContext)."
 (defconstant +wal-primary-page-spool-prefix-size+ +wal-header-size+
   "Reserve the WAL header first, then reuse its bytes for spool version and end LSN.")
 
+(defun wal-verify-page-receipt (bytes start end crc)
+  "Match a complete page record to an address from a verified batch."
+  (unless (and (= (- end start) (length bytes))
+               (>= (length bytes) (+ +wal-header-size+ 4))
+               (wal-record-header-valid-p bytes (wal-u16 bytes 4) start)
+               (= (wal-u16 bytes 6) +wal-record-pages+)
+               (= (length bytes) (wal-u32 bytes 8))
+               (zerop (wal-u64 bytes 20))
+               (= crc (wal-u32 bytes 28) (wal-record-crc32 bytes)))
+    (wal-invalid-input "WAL page receipt mismatch at ~d" start))
+  bytes)
+
 (defun wal-read-primary-page-receipt (stream start end crc &optional buffer)
   "Read one local page record bound by its verified address and checksum.
 The caller supplies append or completed-batch evidence, selects the
@@ -1996,13 +1997,7 @@ repairs or truncates a segment."
       (unless (and (file-position stream offset)
                    (= (read-sequence bytes stream) length))
         (wal-invalid-input "short read of primary WAL page receipt at ~d" start))
-      (unless (and (wal-record-header-valid-p bytes (wal-u16 bytes 4) start)
-                   (= (wal-u16 bytes 6) +wal-record-pages+)
-                   (= length (wal-u32 bytes 8))
-                   (zerop (wal-u64 bytes 20))
-                   (= crc (wal-u32 bytes 28) (wal-record-crc32 bytes)))
-        (wal-invalid-input "primary WAL page receipt mismatch at ~d" start))
-      bytes)))
+      (wal-verify-page-receipt bytes start end crc))))
 
 (defvar *wal-certified-page-gaps-p* t
   "Omit certified zero gaps from rebuilt B-tree leaf images.")
@@ -2063,6 +2058,14 @@ Eligible gaps that consist entirely of zeros can be checksummed in the encoded p
         (wal-put-page-image-fields payload offset relfilenode fork block xids :infer
                                    (+ 4 (- +blcksz+ gap)) +wal-page-image-gap-flag+)))))
 
+(defun wal-copy-dirty-page-into (key reference payload start)
+  "Fill a full page span from the version held by the publication."
+  (cond ((and (wal-dirty-reference-p reference) (null (wal-dirty-reference-page reference)))
+         (unless (equal key (wal-dirty-reference-key reference))
+           (error 'wal-dirty-store-error :cause "scratch page key mismatch"))
+         (wal-dirty-fill-spilled-page key reference payload start))
+        (t (replace payload (wal-dirty-read-reference key reference) :start1 start))))
+
 (defun wal-encode-primary-page-images (keys image-bytes lsn prefix-length &optional buffer gap-scratch)
   "Encode primary pages into their final payload spans, reusing an exact-size BUFFER.
 IMAGE-BYTES accounts for certified gaps when GAP-SCRATCH is supplied."
@@ -2083,11 +2086,7 @@ IMAGE-BYTES accounts for certified gaps when GAP-SCRATCH is supplied."
           (if (> gap 4)
               (setf offset (wal-encode-certified-page-gap payload offset key reference xids lsn gap gap-scratch))
               (progn
-                (cond ((and (wal-dirty-reference-p reference) (null (wal-dirty-reference-page reference)))
-                       (unless (equal key (wal-dirty-reference-key reference))
-                         (error 'wal-dirty-store-error :cause "scratch page key mismatch"))
-                       (wal-dirty-fill-spilled-page key reference payload start))
-                      (t (replace payload (wal-dirty-read-reference key reference) :start1 start)))
+                (wal-copy-dirty-page-into key reference payload start)
                 (when lsn
                   (wal-stamp-page payload lsn relfilenode block fork start (+ start +blcksz+)))
                 (setf offset
@@ -2248,8 +2247,10 @@ Exclude buffers still held by a maintenance preflight."
                  (= (wal-u32 header 28) (wal-resident-page-preflight-crc proof)))
       (error "validated primary WAL page record changed before apply"))))
 
+(declaim (ftype function wal-plan-claim-record wal-append-claim-record wal-note-claim-anchor))
+
 (defun wal-primary-append-pages (keys spool &key transaction-p receipt-source compress-p receipt-observer
-                                              reuse-pool allow-certified-gaps-p)
+                                              claim-write reuse-pool allow-certified-gaps-p)
   "Append and stage bounded WAL page records in sorted key order."
   (let* ((buffers (and transaction-p (wal-transaction-buffers-under-lock)))
          (reuse-pool (if buffers (wal-transaction-buffers-events buffers) reuse-pool))
@@ -2262,69 +2263,74 @@ Exclude buffers still held by a maintenance preflight."
     (map-wal-primary-page-key-chunks
      keys
      (lambda (chunk image-bytes)
-       (let* ((gap-savings
-                (if scan-gaps-p
-                    (loop for key in chunk
-                          for gap = (wal-certified-page-gap (gethash key *wal-page-cache*))
-                          when (> gap 4) sum (- gap 4))
-                    0))
-              (gap-p (plusp gap-savings))
-              (image-bytes (- image-bytes gap-savings)))
-         (multiple-value-bind (event start lsn event-end)
-             (if compress-p
-                 (progn
-                   (setf buffer (wal-encode-primary-page-images chunk image-bytes nil prefix buffer))
-                   (multiple-value-bind (packed start lsn work-buffer packed-end)
-                       (wal-encode-lz4-primary-page-record buffer prefix compression-buffer receipt-source)
-                     (setf compression-buffer work-buffer)
-                     (values packed start lsn packed-end)))
-                 (let* ((length (+ +wal-header-size+ 4 image-bytes))
-                        (start (wal-next-record-start length))
-                        (lsn (+ start length)))
-                   (values (wal-encode-primary-page-images
-                            chunk image-bytes lsn prefix
-                            (if (and reuse-pool (not (logical-spool-stream spool)))
-                                (wal-take-recycled-page-event reuse-pool (+ prefix 4 image-bytes))
-                                buffer)
-                            (when gap-p (or gap-scratch (setf gap-scratch (make-page)))))
-                           start lsn)))
-           (multiple-value-bind (end crc)
-               (wal-append-record +wal-record-pages+ 0 event prefix
-                                  (or event-end (length event)) t)
-             (unless (= lsn end)
-               (error "WAL page-image LSN changed while appending"))
-             (when receipt-observer
-               (funcall receipt-observer chunk start end
-                        (unless compress-p
-                          (let ((fingerprints nil))
-                            (wal-map-stamped-primary-page-spans
-                             event prefix
-                             (lambda (start end) (push (wal-crc32 event start end) fingerprints)))
-                            (nreverse fingerprints)))))
-             (if receipt-source
-                 (logical-spool-append spool (wal-encode-primary-page-receipt start end crc))
-                 (progn
-                   (wal-set-u32 event 0 +wal-version+)
-                   (wal-set-u64 event 4 lsn)
-                   ;; Retain the bounded prefix for both validation and apply.
-                   ;; The caller recycles it only after the transaction spool closes.
-                   (logical-spool-append spool event
-                                         :resident-prefix-bytes (and transaction-p *wal-transaction-spool-memory-bytes*))
-                   ;; Preflight records the validated spans for both full and
-                   ;; gap images. Apply checks the appended record CRC first.
-                   (unless compress-p
-                     (wal-note-resident-page-preflight spool event start end crc)))))
-           (when (and (not compress-p) (or receipt-source (logical-spool-stream spool)))
-             (setf buffer event)))))
+       (unless (and claim-write (wal-append-claim-record claim-write chunk spool))
+         (let* ((gap-savings
+                  (if scan-gaps-p
+                      (loop for key in chunk
+                            for gap = (wal-certified-page-gap (gethash key *wal-page-cache*))
+                            when (> gap 4) sum (- gap 4))
+                      0))
+                (gap-p (plusp gap-savings))
+                (image-bytes (- image-bytes gap-savings)))
+           (multiple-value-bind (event start lsn event-end)
+               (if compress-p
+                   (progn
+                     (setf buffer (wal-encode-primary-page-images chunk image-bytes nil prefix buffer))
+                     (multiple-value-bind (packed start lsn work-buffer packed-end)
+                         (wal-encode-lz4-primary-page-record buffer prefix compression-buffer receipt-source)
+                       (setf compression-buffer work-buffer)
+                       (values packed start lsn packed-end)))
+                   (let* ((length (+ +wal-header-size+ 4 image-bytes))
+                          (start (wal-next-record-start length))
+                          (lsn (+ start length)))
+                     (values (wal-encode-primary-page-images
+                              chunk image-bytes lsn prefix
+                              (if (and reuse-pool (not (logical-spool-stream spool)))
+                                  (wal-take-recycled-page-event reuse-pool (+ prefix 4 image-bytes))
+                                  buffer)
+                              (when gap-p (or gap-scratch (setf gap-scratch (make-page)))))
+                             start lsn)))
+             (multiple-value-bind (end crc)
+                 (wal-append-record +wal-record-pages+ 0 event prefix (or event-end (length event)) t)
+               (unless (= lsn end)
+                 (error "WAL page-image LSN changed while appending"))
+               (when claim-write
+                 (wal-note-claim-anchor claim-write chunk start end event))
+               (when receipt-observer
+                 (funcall receipt-observer chunk start end
+                          (unless compress-p
+                            (let ((fingerprints nil))
+                              (wal-map-stamped-primary-page-spans
+                               event prefix
+                               (lambda (start end) (push (wal-crc32 event start end) fingerprints)))
+                              (nreverse fingerprints)))))
+               (cond
+                 (receipt-source
+                  (logical-spool-append spool (wal-encode-primary-page-receipt start end crc)))
+                 (t
+                  (wal-set-u32 event 0 +wal-version+)
+                  (wal-set-u64 event 4 lsn)
+                  ;; Retain the bounded prefix for both validation and apply.
+                  ;; The caller recycles it only after the transaction spool closes.
+                  (logical-spool-append spool event
+                                        :resident-prefix-bytes (and transaction-p *wal-transaction-spool-memory-bytes*))
+                  ;; Preflight records the validated spans for both full and
+                  ;; gap images. Apply checks the appended record CRC first.
+                  (unless compress-p
+                    (wal-note-resident-page-preflight spool event start end crc)))))
+             (when (and (not compress-p) (or receipt-source (logical-spool-stream spool)))
+               (setf buffer event))))))
      transaction-p))
   (values))
 
-(defun wal-primary-map-page-spool (spool visitor &optional defer-resident-p)
+(defun wal-primary-map-page-spool (spool visitor &optional defer-resident-p claim-pages)
   "Validate each staged record before VISITOR receives its page spans and bytes.
 VISITOR must consume the record bytes before returning because storage can be reused.
 During maintenance apply, SMGR can instead take ownership of an entire validated
 resident event. Only these immutable events survive the end of the spool."
-  (let ((preflights (and (eq spool (car *wal-resident-page-preflights*))
+  (declare (ftype function wal-visit-claim-receipt))
+  (let ((scratch nil)
+        (preflights (and (eq spool (car *wal-resident-page-preflights*))
                          (not (logical-spool-stream spool))
                          (cdr *wal-resident-page-preflights*))))
     (call-with-wal-spool-owner
@@ -2338,9 +2344,9 @@ resident event. Only these immutable events survive the end of the spool."
           (let ((version (wal-u32 event 0))
                 (lsn (wal-u64 event 4))
                 (proof (when preflights (gethash event preflights))))
-            (unless (= version +wal-version+)
-              (error "invalid primary WAL page spool version"))
-            (cond ((and visitor proof (wal-resident-page-preflight-validated-p proof))
+            (cond ((/= version +wal-version+)
+                   (setf scratch (wal-visit-claim-receipt event claim-pages visitor scratch)))
+                  ((and visitor proof (wal-resident-page-preflight-validated-p proof))
                    (wal-check-resident-page-preflight event proof lsn)
                    (let ((spans (wal-resident-page-preflight-locations proof)))
                      (if (and defer-resident-p (smgr-defer-resident-record event spans))
@@ -2405,7 +2411,7 @@ resident event. Only these immutable events survive the end of the spool."
   (call-with-wal-spool-owner spool (lambda () (logical-spool-seal spool)))
   (if receipt-source
       (wal-primary-map-page-receipts spool receipt-source nil)
-      (wal-primary-map-page-spool spool nil))
+      (wal-primary-map-page-spool spool nil nil *wal-page-cache*))
   (values))
 
 (defvar *wal-batch-page-writes-p* nil)
@@ -2562,7 +2568,7 @@ already superseded by the next publication."
                          (and (null (seventh span))
                               (not (smgr-deferred-prefix-header-p event (fourth span)))))))))
 
-(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages transaction-p successor-pages)
+(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages transaction-p successor-pages transaction-pages)
   "Apply validated page spans, preserving the batch's split fault point.
 Transaction runs write full images directly from the validated record.
 Single pages retain the caller's choice of buffered or positional writes.
@@ -2646,7 +2652,7 @@ The explicit batching flag retains its existing short-run and deferral policy."
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)
           (wal-primary-map-page-spool spool #'apply-record
-                                      (and *smgr-deferred-write-owner* (null cache-pages)))))
+                                      (and *smgr-deferred-write-owner* (null cache-pages)) transaction-pages)))
     (when (and page pool)
       (let ((*wal-dirty-page-recycle-pool* pool))
         (wal-recycle-retired-dirty-page page t))))

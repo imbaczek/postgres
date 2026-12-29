@@ -39,7 +39,8 @@ This helper does not flush the new owner or provide an acceptance receipt."
              (funcall 'publish-transaction-replacements-under-wal-lock
                       (when (boundp '*backend*) (symbol-value '*backend*)))))
          (keys (wal-primary-page-keys))
-         (split-p *wal-pending-btree-split*))
+         (split-p *wal-pending-btree-split*)
+         (claim-write nil))
     (wal-primary-preflight-page-keys keys)
     (multiple-value-bind (projection forced-p)
         ;; Only retained owners need an admission budget. An existing FIFO
@@ -48,11 +49,16 @@ This helper does not flush the new owner or provide an acceptance receipt."
           (wal-preflight-publication-pressure keys resets))
       (with-wal-primary-page-spool (spool publication)
         (wal-append-running-xacts-under-lock xid)
-        (wal-primary-record-page-xids keys (wal-append-batch-start))
+        (let ((start (wal-append-batch-start)))
+          (wal-primary-record-page-xids keys start)
+          ;; Splits keep their full images and the ordinary apply order.
+          ;; Only heap pages carry a header edit.
+          (unless (or resets catalog-payload)
+            (setf claim-write (wal-begin-claim-write xid start keys))))
         (dolist (reset resets)
           (wal-append-record +wal-record-relation-reset+ xid
                              (wal-encode-relation-reset (first reset) (second reset))))
-        (wal-primary-append-pages keys spool :transaction-p t)
+        (wal-primary-append-pages keys spool :transaction-p t :claim-write claim-write)
         (wal-primary-seal-page-spool spool)
         (wal-prepare-page-publication-under-lock publication xid resets split-p)
         (setf forced-p (or synchronous-p
@@ -79,6 +85,7 @@ This helper does not flush the new owner or provide an acceptance receipt."
             (clog-publish-reserved-commit-under-wal-lock completion publication end)
             (wal-test-pause :before-page-publication-transfer)
             (wal-publish-page-publication-under-lock publication end)
+            (wal-publish-claim-anchors claim-write end)
             (wal-test-pause :after-page-publication-transfer)
             (values publication end forced-p)))))))
 

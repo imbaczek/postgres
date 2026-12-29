@@ -86,7 +86,7 @@ until a status record or checkpoint establishes it."
        (let ((snapshot (wal-checkpoint-record-snapshot record)))
          (when snapshot
            (setf next-xid (max next-xid (getf snapshot :next-xid))))))
-      ((= (wal-record-type record) +wal-record-pages+)
+      ((wal-page-contributor-record-p record)
        (wal-map-page-contributor-xids record #'observe))
       ((= (wal-record-type record) +wal-record-clog-reset+)
        (setf next-xid (max next-xid (wal-read-u64-payload (wal-record-payload record))))))

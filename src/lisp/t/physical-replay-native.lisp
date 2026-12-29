@@ -53,7 +53,7 @@
     (setf *physical-replay-test-hook*
           (lambda (point record)
             (when (and (eq point :before-record)
-                       (= (wal-record-type record) +wal-record-pages+))
+                       (wal-page-contributor-record-p record))
               (setf saw-pages t))
             (when (and (eq point :after-redo) saw-pages)
               (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill))))))
@@ -63,7 +63,7 @@
     (setf *physical-replay-test-hook*
           (lambda (point record)
             (when (and (eq point :before-record)
-                       (= (wal-record-type record) +wal-record-pages+))
+                       (wal-page-contributor-record-p record))
               (setf saw-pages t))
             (when (and (eq point :after-redo) saw-pages)
               (error "injected redo failure after mutation"))))))

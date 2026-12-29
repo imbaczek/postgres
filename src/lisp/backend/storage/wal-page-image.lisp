@@ -225,6 +225,28 @@ TABLE must match the canonical CRC32C table and GAP must be eligible for encoded
                 (wal-page-checksum page relfilenode block fork start end))
   page)
 
+(defun wal-clear-page-stamp (page)
+  "Normalize the dirty image before checksumming it, both on primary and in redo."
+  (page-set-u64 page +pd-lsn-off+ 0)
+  (page-set-u16 page +pd-checksum-off+ 0)
+  page)
+
+(defun wal-dirty-checksum (key page &optional (start 0))
+  "Bind scratch bytes to the exact relation, fork and block."
+  (let ((table *wal-crc32-table*))
+    (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+               (<= 0 start (+ start +blcksz+) (length page))
+               (typep table '(simple-array (unsigned-byte 32) (256))))
+      (return-from wal-dirty-checksum
+        (wal-crc32-typed-range page start (+ start +blcksz+) table
+                               (wal-page-identity-crc-seed table (first key) (third key) (second key) t)))))
+  (let ((bytes (make-array (+ 12 +blcksz+) :element-type '(unsigned-byte 8))))
+    (wal-set-u32 bytes 0 (first key))
+    (wal-set-u32 bytes 4 (wal-page-fork-id (second key)))
+    (wal-set-u32 bytes 8 (third key))
+    (replace bytes page :start1 12 :start2 start :end2 (+ start +blcksz+))
+    (wal-crc32 bytes)))
+
 (defun wal-verify-page (page relfilenode block &optional (fork :main) (start 0) (end (length page)))
   (let ((lsn (page-u64 page (+ start +pd-lsn-off+)))
         (checksum (page-u16 page (+ start +pd-checksum-off+))))
@@ -299,6 +321,9 @@ PROVENANCE :INFER consumes the primary cache's private XID markers instead of wr
   "Flag in the on-wire fork word for a page image with an omitted zero gap.")
 
 (defconstant +wal-max-page-images-per-record+ 512)
+
+(defconstant +wal-anchor-record-address-limit+ 1024
+  "Bound scan-local page record addresses. Larger batches use complete rescans.")
 
 (defconstant +wal-page-image-lz4-flag+ #x40000000
   "Flag for an LZ4 block with an uncompressed page LSN and checksum.")
@@ -512,16 +537,6 @@ The second return value is reusable scratch whose contents are unspecified."
       (error "WAL page-image record has an invalid length"))
     (values (nreverse images) scratch)))
 
-(defun wal-map-page-contributor-xids (record function)
-  "Observe the writer XIDs after validating every image in RECORD.
-Redo needs the contributor spans for visibility before it applies the
-batch. Use the anchor reader's offsets without copying whole pages.
-FUNCTION receives scalar XIDs while RECORD's payload remains owned by the caller."
-  (let ((payload (wal-record-payload record)))
-    (loop for (nil begin end) in (wal-read-page-image-record payload (wal-record-end record) 0 :anchor-locations)
-          do (loop for offset from begin below end by 8
-                   do (funcall function (wal-u64 payload offset))))))
-
 (defun wal-decode-page-images (payload lsn &optional (start 0) validate-only-p scratch)
   "Decode or validate a record from START. Return reusable decompression scratch separately."
   (wal-read-page-image-record payload lsn start (if validate-only-p :validate :decode) scratch))
@@ -627,7 +642,7 @@ scope. Only return the private destination after verifying the full page."
             (error "WAL leaf reconstruction mismatch"))
           destination)))))
 
-(defun wal-vacuum-tuple-bounds-p (page offset size)
+(defun wal-heap-tuple-bounds-p (page offset size)
   (and (>= size +size-of-heap-tuple-header+)
        (<= (page-upper page) offset (+ offset size) +blcksz+)))
 
@@ -657,7 +672,7 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
              (setf previous slot)
              (multiple-value-bind (offset flags size) (page-get-lp source slot)
                (when (and (= flags +lp-normal+)
-                          (not (wal-vacuum-tuple-bounds-p source offset size)))
+                          (not (wal-heap-tuple-bounds-p source offset size)))
                  (error "invalid vacuum WAL tuple bounds"))
                (case operation
                  (1 (unless (= flags +lp-normal+) (error "invalid vacuum WAL dead slot"))
@@ -681,7 +696,7 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
         (error "invalid vacuum WAL compaction workspace"))
       (let ((required (page-lower destination)))
         (do-live-page-items (destination slot offset size)
-          (unless (wal-vacuum-tuple-bounds-p destination offset size)
+          (unless (wal-heap-tuple-bounds-p destination offset size)
             (error "invalid vacuum WAL compaction tuple bounds"))
           (incf required (maxalign size)))
         (unless (<= required +blcksz+)
@@ -707,9 +722,9 @@ ACTION-BUFFER is private storage whose used prefix is overwritten on every call.
           do (multiple-value-bind (old-offset old-flags old-size) (page-get-lp source slot)
                (multiple-value-bind (new-offset new-flags new-size) (page-get-lp result slot)
                  (when (or (and (= old-flags +lp-normal+)
-                                (not (wal-vacuum-tuple-bounds-p source old-offset old-size)))
+                                (not (wal-heap-tuple-bounds-p source old-offset old-size)))
                            (and (= new-flags +lp-normal+)
-                                (not (wal-vacuum-tuple-bounds-p result new-offset new-size))))
+                                (not (wal-heap-tuple-bounds-p result new-offset new-size))))
                    (return-from wal-encode-vacuum-page-actions nil))
                  (let ((operation
                          (cond ((/= old-flags new-flags)

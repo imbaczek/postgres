@@ -1529,16 +1529,14 @@ delete restores the self link, even after an aborted update or move."
     (write-heap-successor page offset (if moving-p +moved-partitions-block+ next-block)
                           (if moving-p +moved-partitions-offset+ next-offnum))))
 
-(defun heapam-set-xmax (relfilenode block offnum xmax cid &optional moving-p)
-  (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
-    (write-heap-delete-header page offset xmax cid block offnum moving-p)))
-
 (defun prepare-heap-claims (relfilenode block page items xid cid &optional successors moving-p)
   "Edit only the owned PAGE and a local undo list. Publish neither until
 the claim succeeds. An in-place UPDATE consumes one successor per item.
 MOVING-P marks all deletions as moves to another heap."
   (assert (not (and moving-p successors)))
   (let* ((update-p (not (null successors)))
+         (claim (when (and *wal-ready* *wal-row-page-write-p* *backend* (eql xid (backend-xid *backend*)))
+                  (wal-prepare-heap-claim page items xid)))
          (recording (heap-savepoint-recording-p))
          (journal (and recording (backend-heap-undo-log *backend*))))
     (dolist (item items)
@@ -1549,16 +1547,16 @@ MOVING-P marks all deletions as moves to another heap."
       (let ((tid (when update-p (pop successors))))
         (write-heap-delete-header page (cdr item) xid cid
                                   (if tid (car tid) block) (if tid (cdr tid) (car item)) moving-p)))
-    (values journal successors)))
+    (values journal successors (when claim (wal-finish-heap-claim claim page items)))))
 
-(defun install-heap-claims (node block page journal &optional lock generation)
+(defun install-heap-claims (node block page journal claim &optional lock generation)
   "Recheck the source under WAL just before staging. Build the map clear
 from its newest bytes so edits to a different heap page survive."
   (with-heap-publication (node journal)
     (with-visibilitymap-page-batch (node block 0)
       (when (or (not lock) (= generation (current-page-generation lock)))
         (buf-write node block page :main
-                   (if *wal-dirty-page-recycle-pool* :recycle :take-ownership))
+                   (if *wal-dirty-page-recycle-pool* :recycle :take-ownership) nil 0 claim)
         t))))
 
 (defun publish-heap-claims (relfilenode block page items xid cid &optional successors moving-p)
@@ -1567,14 +1565,14 @@ For UPDATE, consume one successor TID per item in order and return
 the remaining list tail as the second value.
 Keep undo entries local until publication succeeds so savepoint rollback only
 sees page edits that reached the buffer manager."
-  (multiple-value-bind (journal remaining)
+  (multiple-value-bind (journal remaining claim)
       (prepare-heap-claims relfilenode block page items xid cid successors moving-p)
-    (install-heap-claims relfilenode block page journal)
+    (install-heap-claims relfilenode block page journal claim)
     (values t remaining)))
 
-(defun heapam-set-page-xmax (relfilenode block offnums xmax cid)
-  "Mark prevalidated TOAST chunks in one publication. The parent claim and
-TOAST index lease protect the TIDs. Reread the block under its content lock
+(defun heapam-set-page-xmax (relfilenode block offnums xmax cid &optional moving-p)
+  "Mark a single deletion or prevalidated TOAST chunks in one publication.
+The caller holds the row or TOAST index lease. Reread under the page lock
 to preserve concurrent changes to neighboring chunks, including undo."
   (with-heap-page-lock (relfilenode block)
     (let ((page (buf-read relfilenode block))
@@ -1585,7 +1583,12 @@ to preserve concurrent changes to neighboring chunks, including undo."
                   (check-heap-item-bounds page offset length)
                   (push (cons offnum offset) items))
           (return-from heapam-set-page-xmax nil)))
-      (publish-heap-claims relfilenode block page (nreverse items) xmax cid))))
+      (publish-heap-claims relfilenode block page (nreverse items) xmax cid nil moving-p))))
+
+(defun heapam-set-xmax (relfilenode block offnum xmax cid &optional moving-p)
+  (let ((slots (list offnum)))
+    (declare (dynamic-extent slots))
+    (heapam-set-page-xmax relfilenode block slots xmax cid moving-p)))
 
 (declaim (inline heap-page-item-visibility))
 
@@ -1763,7 +1766,8 @@ private copy was superseded before any part of it was published."
     (multiple-value-bind (items page)
         (validate-heap-page-claims node block candidates xid nil t)
       (when items
-        (let ((journal (prepare-heap-claims node block page items xid cid nil moving-p)))
+        (multiple-value-bind (journal remaining claim) (prepare-heap-claims node block page items xid cid nil moving-p)
+          (declare (ignore remaining))
           (check-for-interrupts)
           (call-with-heap-page-content
            lock
@@ -1771,7 +1775,7 @@ private copy was superseded before any part of it was published."
              (check-for-interrupts)
              (unless (loop for (offnum) in items
                              thereis (on-conflict-row-lock-owner node block offnum xid))
-               (or (install-heap-claims node block page journal lock generation)
+               (or (install-heap-claims node block page journal claim lock generation)
                    :retry)))))))))
 
 (defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns moving-p)

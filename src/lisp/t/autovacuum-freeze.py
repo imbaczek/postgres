@@ -1546,61 +1546,14 @@ def verify_promotion_dispatch(fixture):
         source.stop()
 
 
-def verify_compact_vacuum_logical_wire(port, start, expected, *, acknowledge_with=None):
-    from parking_wire import RawConnection, WireError
-
-    sql = (f"START_REPLICATION SLOT compact_vacuum_slot LOGICAL {start} "
-           "(proto_version '1', publication_names 'compact_vacuum_pub')")
-    body = sql.encode() + b"\0"
-    with contextlib.closing(RawConnection(port, replication="database")) as connection:
-        connection.socket.settimeout(15)
-        connection.socket.sendall(b"Q" + struct.pack("!I", len(body) + 4) + body)
-        kind, payload = connection.receive()
-        if kind == b"E":
-            raise WireError(connection.error_fields(payload))
-        assert kind == b"W", (kind, payload)
-        counts = {b"D": 0, b"I": 0}
-        transactions = []
-        while len(transactions) < len(expected):
-            kind, body = connection.receive()
-            if kind == b"E":
-                raise WireError(connection.error_fields(body))
-            assert kind == b"d", kind
-            if body[:1] == b"k":
-                continue
-            assert body[:1] == b"w", body[:1]
-            payload = body[25:]
-            action = payload[:1]
-            if action in counts:
-                counts[action] += 1
-                if action == b"I":
-                    assert payload[5:] == b"N" + struct.pack("!HcI", 1, b"t", 4) + b"6001"
-            elif action == b"C":
-                transactions.append((counts[b"D"], counts[b"I"]))
-                if acknowledge_with is not None and len(transactions) == 1:
-                    point = struct.unpack_from("!Q", payload, 10)[0]
-                    status = struct.pack("!cQQQqB", b"r", point, point, point, 0, 0)
-                    connection.socket.sendall(b"d" + struct.pack("!I", len(status) + 4) + status)
-                    confirmed = f"{point >> 32:X}/{point & 0xFFFFFFFF:X}"
-                    query = (f"SELECT confirmed_flush_lsn = '{confirmed}'::pg_lsn "
-                             "FROM pg_replication_slots "
-                             "WHERE slot_name='compact_vacuum_slot'")
-                    deadline = time.monotonic() + 10
-                    while acknowledge_with.query(query) != [["t"]]:
-                        assert time.monotonic() < deadline, confirmed
-                        time.sleep(0.05)
-                counts = {b"D": 0, b"I": 0}
-        assert transactions == expected, transactions
-        if acknowledge_with is not None:
-            return confirmed
-
-
 def verify_compact_vacuum_standby_promotion(fixture):
+    from compact_wal_wire import verify_compact_wal_slot
+
     source = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
     target = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
     select = "SELECT count(*),sum(id) FROM compact_promotion_probe"
     expected = [["3001", "9006001"]]
-    read_slot = """(call-with-logical-replication-slot "compact_vacuum_slot"
+    read_slot = """(call-with-logical-replication-slot "compact_wal_slot"
       (lambda (slot)
         (declare (ignore slot))
         (call-with-logical-reader-spools
@@ -1608,7 +1561,7 @@ def verify_compact_vacuum_standby_promotion(fixture):
            (assert
              (equal '((:delete) (:insert))
                     (loop for transaction in
-                          (wal-logical-slot-read-transactions "compact_vacuum_slot")
+                          (wal-logical-slot-read-transactions "compact_wal_slot")
                           collect (let ((kinds nil))
                                     (logical-transaction-map-changes
                                      transaction (lambda (change)
@@ -1619,13 +1572,13 @@ def verify_compact_vacuum_standby_promotion(fixture):
         with contextlib.closing(fixture["Connection"](source.port)) as writer:
             writer.query("CREATE TABLE compact_promotion_probe (id integer PRIMARY KEY)")
             writer.query("INSERT INTO compact_promotion_probe SELECT generate_series(1,6000)")
-            writer.query("CREATE PUBLICATION compact_vacuum_pub FOR TABLE compact_promotion_probe")
+            writer.query("CREATE PUBLICATION compact_wal_pub FOR TABLE compact_promotion_probe")
             target.data.mkdir(mode=0o700)
             source.control(f'(physical-base-backup "{target.data}/" "compact_promotion")')
             target.start()
             target.control(f'(physical-follow-start "127.0.0.1" {source.port} "compact_promotion")')
             _, slot_start = writer.query(
-                "SELECT * FROM pg_create_logical_replication_slot('compact_vacuum_slot','pgoutput')"
+                "SELECT * FROM pg_create_logical_replication_slot('compact_wal_slot','pgoutput')"
             )[0]
             writer.query("DELETE FROM compact_promotion_probe WHERE id % 2 = 0")
             writer.query("CHECKPOINT")
@@ -1633,8 +1586,8 @@ def verify_compact_vacuum_standby_promotion(fixture):
             writer.query("VACUUM (FREEZE) compact_promotion_probe")
             writer.query("INSERT INTO compact_promotion_probe VALUES (6001)")
             source.control(read_slot)
-            confirmed = verify_compact_vacuum_logical_wire(
-                source.port, slot_start, [(3000, 0), (0, 1)], acknowledge_with=writer
+            confirmed = verify_compact_wal_slot(
+                source.port, slot_start, [(b"D", range(2, 6001, 2)), (b"I", [6001])], acknowledge_with=writer
             )
             position = writer.query("SELECT pg_current_wal_flush_lsn()")[0][0]
             source.control(
@@ -1665,9 +1618,9 @@ def verify_compact_vacuum_standby_promotion(fixture):
         with contextlib.closing(fixture["Connection"](source.port)) as writer:
             assert writer.query(
                 f"SELECT confirmed_flush_lsn = '{confirmed}'::pg_lsn FROM pg_replication_slots "
-                "WHERE slot_name='compact_vacuum_slot'"
+                "WHERE slot_name='compact_wal_slot'"
             ) == [["t"]]
-        verify_compact_vacuum_logical_wire(source.port, slot_start, [(0, 1)])
+        verify_compact_wal_slot(source.port, slot_start, [(b"I", [6001])])
     except Exception:
         for server in (source, target):
             log = server.root / "server.log"

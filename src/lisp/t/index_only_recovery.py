@@ -362,13 +362,183 @@ def logical():
     print("PASS covering logical clone, key-only UPDATE/DELETE, NULL, unchanged TOAST, streamed DROP/CREATE and restart", flush=True)
 
 
+def claim_table(db, load=True):
+    db.query("CREATE TABLE events(id int, tenant_id int, status varchar(127), note varchar(384)) "
+             "WITH (autovacuum_enabled=false)")
+    if load:
+        claim_data(db)
+    db.query(CREATE)
+    return relation(db, "events")
+
+
+def claim_data(db):
+    data = "".join(f"{i}\t{i%101}\told\t" + "x"*365 + "\n" for i in range(1, 4002))
+    assert copy_into(db, "events", data.encode()) == b"COPY 4001\0"
+
+
+def check_claim_rows(db, operation):
+    rows = db.query("SELECT id,status FROM events ORDER BY id")
+    expected = [[str(i), "new" if operation == "update" and i % 16 == 0 else "old"]
+                for i in range(1, 4002) if operation != "delete" or i % 16]
+    assert rows == expected, (len(rows), rows[:20])
+
+
+def check_claim_wal(server, node, expected):
+    control = ControlClient(server.control_socket)
+    control.control(f'(load "{fixture["LISP"]}/t/wal-heap-claims.lisp")')
+    result = control.control(f'(test-heap-first-block-wal {node})')
+    assert f"HEAP-FIRST-BLOCK={expected}" in result, result
+
+
+def claim_crash(operation, point, checkpoint=False):
+    """The first claimed page must be recoverable even with its tuple bytes lost."""
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            node = claim_table(db)
+            db.query("VACUUM ANALYZE events")
+            if checkpoint:
+                db.query("CHECKPOINT")
+            # Exercise mixed spilled receipts and full page images.
+            ControlClient(server.control_socket).control(
+                "(setf *wal-dirty-resident-limit-pages* 1 *wal-transaction-spool-memory-bytes* 1)")
+            action = ("UPDATE events SET status='new'" if operation == "update" else "DELETE FROM events")
+            fixture["crash_during_statement"](server, db, point, action + " WHERE id%16=0")
+        committed = point == "after-wal-flush"
+        if committed:
+            with (server.data / "base" / str(node)).open("r+b") as heap:
+                heap.seek(4096)
+                assert any(heap.read(4096))
+                heap.seek(4096)
+                heap.write(bytes(4096))
+        for attempt in range(2):
+            server.start()
+            with closing(Connection(server.port)) as db:
+                check_claim_rows(db, operation if committed else None)
+                if committed:
+                    check_claim_wal(server, node, "FULL" if checkpoint else "CLAIM")
+            if not attempt:
+                server.stop(immediate=True)
+    print(f"PASS {operation} {point}, checkpoint={checkpoint}, two restarts", flush=True)
+
+
+def claims():
+    for operation in ("delete", "update"):
+        claim_crash(operation, "after-page-images")
+        claim_crash(operation, "after-wal-flush")
+    claim_crash("delete", "after-wal-flush", checkpoint=True)
+
+    for restartpoint in (False, True):
+        claim_after_backup(restartpoint)
+
+
+def claim_after_backup(restartpoint):
+    with owned_server() as source, closing(Connection(source.port)) as writer:
+        node = claim_table(writer, load=False)
+        with recovery["backup"](source, "claims_base") as standby:
+            if restartpoint:
+                replay_changes(source, standby, lambda: claim_data(writer))
+                with closing(Connection(standby.port)) as reader:
+                    check_claim_rows(reader, None)
+                    reader.query("CHECKPOINT")
+                control = ControlClient(standby.control_socket)
+                result = control.control('(format t "AT-FLOOR=~a" '
+                                         '(= *last-replay-lsn* (physical-store-floor-lsn *physical-receive-store*)))')
+                assert "AT-FLOOR=T" in result, result
+
+            def change():
+                if not restartpoint:
+                    claim_data(writer)
+                writer.query("UPDATE events SET status='new' WHERE id%16=0")
+                check_claim_wal(source, node, "CLAIM")
+
+            replay_changes(source, standby, change)
+            with closing(Connection(standby.port)) as reader:
+                check_claim_rows(reader, "update")
+            standby.stop(immediate=True)
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                check_claim_rows(reader, "update")
+    print(f"PASS compact UPDATE after backup, restartpoint={restartpoint}, redo crash and restart", flush=True)
+
+
+def claim_slot():
+    """Start logical decoding after the full-image batch. Recover before ACK."""
+    from compact_wal_wire import verify_compact_wal_slot
+
+    slot = ("SELECT active,restart_lsn,confirmed_flush_lsn FROM pg_replication_slots "
+            "WHERE slot_name='compact_wal_slot'")
+    with owned_server((("autovacuum", "off"),)) as source:
+        with closing(Connection(source.port)) as db:
+            db.query("CREATE TABLE events (id integer PRIMARY KEY)")
+            node = relation(db, "events")
+            db.query("CREATE PUBLICATION compact_wal_pub FOR TABLE events")
+            db.query("INSERT INTO events SELECT generate_series(1,6000)")
+            [[before]] = db.query("SELECT pg_current_wal_flush_lsn()")
+            [[_, start]] = db.query(
+                "SELECT * FROM pg_create_logical_replication_slot('compact_wal_slot','pgoutput')")
+            db.query("DELETE FROM events WHERE id%256=1")
+            check_claim_wal(source, node, "CLAIM")
+            [[active, restart, confirmed]] = db.query(slot)
+            assert active == "f" and confirmed == start, (active, restart, confirmed, start)
+            assert db.query(f"SELECT '{restart}'::pg_lsn >= '{before}'::pg_lsn") == [["t"]]
+        source.stop(immediate=True)
+        source.start()
+        with closing(Connection(source.port)) as db:
+            assert db.query(slot) == [["f", restart, start]], db.query(slot)
+            db.query("INSERT INTO events VALUES (6001)")
+            ack = verify_compact_wal_slot(
+                source.port, start, [(b"D", range(1, 6001, 256)), (b"I", [6001])], acknowledge_with=db)
+        source.stop(immediate=True)
+        source.start()
+        with closing(Connection(source.port)) as db:
+            [[active, _, confirmed]] = db.query(slot)
+            assert active == "f"
+            assert db.query(f"SELECT '{confirmed}'::pg_lsn = '{ack}'::pg_lsn") == [["t"]]
+        verify_compact_wal_slot(source.port, start, [(b"I", [6001])])
+    print("PASS compact DELETE with later slot start, crash before ACK and restart after ACK", flush=True)
+
+
+def claim_follow():
+    """Reconnect live follow across a restartpoint, then promote the replayed standby."""
+    with owned_server((("autovacuum", "off"),)) as source, closing(Connection(source.port)) as writer:
+        node = claim_table(writer, load=False)
+        with recovery["backup"](source, "claims_follow") as standby:
+            standby.control(f'(physical-follow-start "127.0.0.1" {source.port} "claims_follow")')
+
+            def catch_up(reader):
+                [[point]] = writer.query("SELECT pg_current_wal_flush_lsn()")
+                predicate = f"SELECT pg_last_wal_replay_lsn() >= '{point}'::pg_lsn"
+                wait_for("claim replay through " + point, lambda: reader.query(predicate) == [["t"]], timeout=15)
+
+            claim_data(writer)
+            with closing(Connection(standby.port)) as reader:
+                catch_up(reader)
+                check_claim_rows(reader, None)
+                reader.query("CHECKPOINT")
+            writer.query("DELETE FROM events WHERE id%16=0")
+            check_claim_wal(source, node, "CLAIM")
+            with closing(Connection(standby.port)) as reader:
+                catch_up(reader)
+                check_claim_rows(reader, "delete")
+            standby.stop(immediate=True)
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                check_claim_rows(reader, "delete")
+                assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
+                assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
+                check_claim_rows(reader, "delete")
+    print("PASS compact DELETE, live follow, restartpoint, restart and promotion", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*")
     args = parser.parse_args()
     if not __debug__:
         parser.error("enable assertions")
-    cases = {"leases": leases, "spill": spill, "crashes": crashes, "physical": physical, "logical": logical}
+    cases = {"leases": leases, "spill": spill, "crashes": crashes, "claims": claims,
+             "claim-slot": claim_slot, "claim-follow": claim_follow,
+             "physical": physical, "logical": logical}
     for selected in args.cases or cases:
         if selected not in cases:
             parser.error(f"choose from {', '.join(cases)}")

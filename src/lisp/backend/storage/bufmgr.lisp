@@ -544,17 +544,18 @@ SCRATCH is private to this reader for that entire extent."
         (declare (dynamic-extent #'read-page))
         (funcall function #'read-page)))))
 
-(defun buf-write (relfilenode block page &optional (fork :main) owned-p reusable-p (certified-zero-gap 0))
+(defun buf-write (relfilenode block page &optional (fork :main) owned-p reusable-p (certified-zero-gap 0) heap-claim)
   "Stage PAGE. OWNED-P gives up the private vector at the call boundary.
 REUSABLE-P lets WAL normalize a private workspace and retain only a copy.
 OWNED-P of :RECYCLE also allows WAL to recycle the vector after retirement.
 :INSERT-LEAF transfers the same ownership and certifies that the only
 edits since the batch read were plain insertions preserving existing tuples.
 CERTIFIED-ZERO-GAP is the number of bytes the builder guarantees are zero
-between the line pointers and tuples of this exact page version."
+between the line pointers and tuples of this exact page version. HEAP-CLAIM describes
+the only changes made to a stamped heap page by this writer."
   (let ((replacement (current-relation-replacement relfilenode fork)))
     (if replacement (replacement-write-page replacement block page (and owned-p (not reusable-p)))
-        (wal-buffer-write relfilenode block page fork owned-p reusable-p certified-zero-gap))))
+        (wal-buffer-write relfilenode block page fork owned-p reusable-p certified-zero-gap heap-claim))))
 
 (defun buf-extend (relfilenode page &optional (fork :main) owned-p)
   "Append PAGE. OWNED-P gives up the private vector at the call boundary."

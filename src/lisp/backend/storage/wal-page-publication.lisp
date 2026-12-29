@@ -264,7 +264,7 @@ fail-stop handling."
                                             :fault-on-first-write fault-on-first-write
                                             :receipt-source source :cache-pages cache-pages
                                             :successor-pages (when next (wal-page-publication-pages next))
-                                            :transaction-p transaction-p))
+                                            :transaction-p transaction-p :transaction-pages (when transaction-p pages)))
       (setf (wal-page-publication-state owner) :applied))
     (let ((buffers (when (eq :transaction (wal-page-publication-kind owner))
                      (pg::wal-transaction-buffers-under-lock))))

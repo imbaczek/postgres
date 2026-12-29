@@ -5,6 +5,9 @@
 
 (defvar *wal-recovery-vacuum-pages-seen-p* nil)
 
+(defvar *wal-recovery-heap-claim-xid* nil
+  "FullXID required at the terminal of a batch containing heap claims.")
+
 (defvar *wal-recovery-page-spool* nil
   "Recovery page spool, with an ordinary cleanup owner rather than WAL's domain.")
 
@@ -119,6 +122,7 @@
         *wal-recovery-relation-resets* nil
         *wal-recovery-page-records-seen-p* nil
         *wal-recovery-vacuum-pages-seen-p* nil
+        *wal-recovery-heap-claim-xid* nil
         *wal-recovery-catalog-chunk-count* nil
         *wal-recovery-catalog-next-chunk* 0
         *wal-recovery-logical-catalog-event-p* nil)
@@ -183,6 +187,11 @@
   (when (and *wal-recovery-vacuum-pages-seen-p*
              (/= (wal-record-type record) +wal-record-maintenance+))
     (error "compact vacuum WAL requires a maintenance terminal"))
+  (when (and *wal-recovery-heap-claim-xid*
+             (or (/= (wal-record-type record) +wal-record-commit+)
+                 (not (eql (wal-record-xid record) *wal-recovery-heap-claim-xid*))
+                 *wal-recovery-relation-resets*))
+    (error "WAL heap claims require their writer's ordinary commit"))
   (multiple-value-bind (decoded length)
       (wal-decode-batch-terminal record *wal-recovery-group-active*
                                  *wal-recovery-reservation-batch-clean-p*
@@ -233,7 +242,7 @@
      (or (= type +wal-record-catalog-commit+)
          (= type +wal-record-catalog-transaction-commit+)))))
 
-(defvar *wal-recovery-vacuum-anchor-reader* nil
+(defvar *wal-recovery-page-anchor-reader* nil
   "Scoped predecessor reader for authorized compact-record recovery.")
 
 (defun wal-recovery-stage-batch-record (record page-handler)
@@ -250,8 +259,8 @@ Redo and history supply their own page handling after the common ordering checks
       ((= type +wal-record-pages+)
        (wal-recovery-note-page-record)
        (funcall page-handler record))
-      ((= type +wal-record-vacuum-pages+)
-       (error "compact vacuum WAL requires an authorized redo reader"))
+      ((wal-compact-page-record-p record)
+       (error "compact WAL requires an authorized redo reader"))
       ((= type +wal-record-logical-changes+)
        (wal-recovery-stage-logical-changes record))
       ((= type +wal-record-logical-catalog-event+)
@@ -271,12 +280,10 @@ Redo and history supply their own page handling after the common ordering checks
 
 (defun wal-replay-record (record)
   (when (> (wal-record-end record) *wal-checkpoint-lsn*)
-    (if (= (wal-record-type record) +wal-record-vacuum-pages+)
+    (if (wal-compact-page-record-p record)
         (progn
-          (unless *wal-recovery-vacuum-anchor-reader*
-            (error "compact vacuum WAL requires an authorized redo reader"))
           (wal-note-recovery-batch-record record)
-          (wal-recovery-stage-vacuum-page-record record *wal-recovery-vacuum-anchor-reader*))
+          (wal-recovery-stage-compact-page-record record *wal-recovery-page-anchor-reader*))
         (when (and (not (wal-recovery-stage-batch-record record #'wal-recovery-stage-redo-pages))
                    (wal-terminal-record-type-p (wal-record-type record)))
           (wal-replay-terminal record)))))
@@ -295,6 +302,7 @@ Redo and history supply their own page handling after the common ordering checks
          (*wal-recovery-relation-resets* nil)
          (*wal-recovery-page-records-seen-p* nil)
          (*wal-recovery-vacuum-pages-seen-p* nil)
+         (*wal-recovery-heap-claim-xid* nil)
          (*wal-recovery-page-spool* nil)
          (*wal-recovery-catalog-spool* nil)
          (*wal-recovery-catalog-chunk-count* nil)
@@ -325,7 +333,7 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
            (cond ((not *wal-recovery-group-active*)
                   (unless (and (= (wal-record-start record) batch-start)
                                (= type +wal-record-batch-start+))
-                    (error "invalid vacuum WAL predecessor batch start")))
+                    (error "invalid WAL predecessor batch start")))
                  ((= type +wal-record-batch-start+)
                   (return-from wal-find-completed-page-record nil)))
            ;; Predecessor receipts are only minted for batches of full page images.
@@ -362,9 +370,6 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
           (when (gethash key index)
             (error "ambiguous WAL page anchor"))
           (setf (gethash key index) entry))))))
-
-(defconstant +wal-anchor-record-address-limit+ 1024
-  "Bound scan-local page record addresses. Larger batches use complete rescans.")
 
 (defun wal-index-anchor-record (bytes end offset &optional scratch borrowed-p)
   "Keep validated page locations with the wire bytes that contain them."
@@ -514,14 +519,34 @@ verified addresses until their combined entry budget is exhausted."
       (error "trailing bytes in vacuum WAL page record"))
     (nreverse images)))
 
-(defun wal-recovery-stage-vacuum-page-record (record anchor-reader)
-  "Validate a compact maintenance record and stage ordinary owned page bytes.
-The existing batch terminal remains responsible for publishing every staged image."
-  (unless (eql (wal-record-xid record) 0)
-    (error "compact vacuum WAL record has a transaction ID"))
+(defun wal-recovery-check-heap-claims (record reader)
+  "Check every edit and tie the batch to one committing FullXID.
+Logical policy scans pass NIL. They need the writer and batch checks, while
+physical replay and catalog history also verify both page fingerprints."
+  (multiple-value-bind (images xid) (wal-read-heap-claims record reader)
+    (when (or *wal-recovery-vacuum-pages-seen-p* *wal-recovery-relation-resets*
+              (and *wal-recovery-heap-claim-xid* (/= xid *wal-recovery-heap-claim-xid*)))
+      (error "WAL heap claim outside its writer's batch"))
+    (setf *wal-recovery-heap-claim-xid* xid)
+    images))
+
+(defun wal-recovery-decode-compact-pages (record anchor-reader)
+  "Check the batch before decoding. History discards the reconstructed
+images after validation. Redo stages the same images for the terminal."
+  (unless anchor-reader (error "compact WAL requires an authorized redo reader"))
   (wal-recovery-note-page-record)
-  (let* ((lsn (wal-record-end record))
-         (images (wal-decode-vacuum-page-record anchor-reader (wal-record-payload record) lsn)))
+  (cond ((= (wal-record-type record) +wal-record-vacuum-pages+)
+         (unless (and (eql (wal-record-xid record) 0) (null *wal-recovery-heap-claim-xid*))
+           (error "unexpected transaction ID for compact vacuum WAL"))
+         (prog1 (wal-decode-vacuum-page-record anchor-reader (wal-record-payload record) (wal-record-end record))
+           (setf *wal-recovery-vacuum-pages-seen-p* t)))
+        ((= (wal-record-type record) +wal-record-heap-claims+)
+         (wal-recovery-check-heap-claims record anchor-reader))
+        (t (error "expected compact WAL page record"))))
+
+(defun wal-recovery-stage-compact-page-record (record anchor-reader)
+  (let ((lsn (wal-record-end record))
+        (images (wal-recovery-decode-compact-pages record anchor-reader)))
     (if *wal-recovery-page-spool-enabled*
         (let ((event (wal-encode-page-images images lsn :borrowed-pages-p t :prefix-length 12)))
           (wal-set-u32 event 0 (wal-record-version record))
@@ -529,7 +554,6 @@ The existing batch terminal remains responsible for publishing every staged imag
           (wal-append-recovery-spool *wal-recovery-page-spool* event))
         (setf *wal-recovery-page-images*
               (nconc (nreverse images) *wal-recovery-page-images*))))
-  (setf *wal-recovery-vacuum-pages-seen-p* t)
   (values))
 
 (defun wal-recovery-policy-incarnation (state incarnation record completed-p)
@@ -561,6 +585,26 @@ Return the rebound evidence and current token, or the unchanged pair."
           (error "transaction status file pg_xact is truncated (checkpoint requires ~d bytes)"
                  required))))))
 
+(defun wal-make-anchor-batch-scanner (floor scan)
+  "Seek from a proven record boundary before visiting a predecessor batch.
+Like XLogFindNextRecord, never decode a pointer into arbitrary payload as a
+record. Native records cannot span segments, so a segment begins at a record
+boundary unless FLOOR excludes its prefix. Keep one verified end for nearby
+forward requests. Rewind within the relevant segment for older batches.
+The caller owns a stable prefix and SCAN must stop when its visitor says :STOP."
+  (let ((cursor floor))
+    (lambda (visitor batch-start)
+      (let* ((origin (- batch-start (mod batch-start +wal-segment-size+)))
+             (start (max floor origin (if (<= cursor batch-start) cursor 0))))
+        (funcall scan
+                 (lambda (record)
+                   (setf cursor (wal-record-end record))
+                   (cond ((>= (wal-record-start record) batch-start)
+                          (funcall visitor record))
+                         ((> cursor batch-start)
+                          (error "WAL predecessor starts inside another record"))))
+                 start)))))
+
 (defun wal-make-startup-page-anchor-reader (limit-function)
   "Restrict predecessor lookup to the current local recovery storage and prefix."
   (let* ((incarnation *wal-storage-incarnation*)
@@ -568,8 +612,10 @@ Return the rebound evidence and current token, or the unchanged pair."
          (namespace *wal-segment-namespace*)
          (checkpoint *wal-checkpoint-lsn*)
          (reader (wal-make-completed-page-anchor-reader
-                  (lambda (visitor batch-start)
-                    (wal-scan visitor batch-start :end-lsn (funcall limit-function)))
+                  (wal-make-anchor-batch-scanner
+                   checkpoint
+                   (lambda (visitor start)
+                     (wal-scan visitor start :end-lsn (funcall limit-function))))
                   :read-exact-record
                   (lambda (start end crc buffer)
                     (with-open-file (stream (wal-segment-path (floor start +wal-segment-size+)
@@ -608,7 +654,7 @@ the checkpoint, or NIL when no reset was replayed."
          (reset-boundary nil)
          (anchor-limit nil)
          (anchor-incarnation nil)
-         (*wal-recovery-vacuum-anchor-reader* nil))
+         (*wal-recovery-page-anchor-reader* nil))
     (with-wal-replay-staging ()
       (wal-scan
        (lambda (record)
@@ -625,12 +671,12 @@ the checkpoint, or NIL when no reset was replayed."
                (when (getf snapshot :logical-on-start-lsn)
                  (timeline-check-resource-origin
                   snapshot (timeline-read-history *wal-insert-timeline*)))))
-           (when (and new-p (= (wal-record-type record) +wal-record-vacuum-pages+))
+           (when (and new-p (wal-compact-page-record-p record))
              (setf anchor-limit (wal-record-start record))
-             (unless (and *wal-recovery-vacuum-anchor-reader*
+             (unless (and *wal-recovery-page-anchor-reader*
                           (eq anchor-incarnation *wal-storage-incarnation*))
                (setf anchor-incarnation *wal-storage-incarnation*
-                     *wal-recovery-vacuum-anchor-reader*
+                     *wal-recovery-page-anchor-reader*
                      (wal-make-startup-page-anchor-reader (lambda () anchor-limit)))))
            (when (and new-p terminal-p)
              (setf maximum (wal-next-outcome-time maximum record)))

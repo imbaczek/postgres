@@ -124,6 +124,10 @@ rechecks after their final flush."
                         (getf *physical-recovery-state* :source-checkpoint)
                         (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact))
                         terminal timeline))
+         (anchor-scope (physical-make-page-anchor-scope
+                        store (lambda () (physical-recovery-resource-history store *physical-recovery-state*))
+                        (lambda () (getf *physical-recovery-state* :timeline-policy))))
+         (*wal-recovery-page-anchor-reader* nil)
          (removed (make-hash-table :test #'eql)))
     (when logical-fact
       (physical-logical-check-fact
@@ -133,6 +137,8 @@ rechecks after their final flush."
       (physical-recovery-map-permitted-records
        store
        (lambda (record raw)
+         (when (wal-compact-page-record-p record)
+           (setf *wal-recovery-page-anchor-reader* (funcall anchor-scope record timeline)))
          (if (= (wal-record-type record) +wal-record-end-of-recovery+)
              (setf timeline (physical-history-cross-eor store record raw terminal timeline))
              (progn

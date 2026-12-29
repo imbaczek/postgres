@@ -390,7 +390,7 @@
                           (declare (ignore raw))
                           (when (= batch (pg::wal-record-start record))
                             (let* ((history (getf (pg::physical-store-selection store) :history))
-                                   (reader (pg::physical-make-vacuum-anchor-reader
+                                   (reader (pg::physical-make-page-anchor-reader
                                             store 2 history (lambda () limit))))
                               (ok (equalp first-page (pg::wal-page-image-page
                                                       (funcall reader batch first-start second-start node :main 1))))

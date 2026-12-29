@@ -38,7 +38,7 @@ Zero is valid when every registered snapshot is covered."
        (and (typep xid '(integer 3 18446744073709551615))
             (>= (xid32-of xid) 3) (>= xid horizon)))
       ((= type +wal-record-checkpoint+) (eql xid 0))
-      (t (member type (list +wal-record-batch-start+ +wal-record-pages+
+      (t (member type (list +wal-record-batch-start+ +wal-record-pages+ +wal-record-heap-claims+
                             +wal-record-logical-changes+ +wal-record-xid-reservation+
                             +wal-record-running-xacts+ +wal-record-parameter-change+
                             +wal-record-abort+ +wal-record-restore-point+
@@ -152,14 +152,17 @@ A violation is an error; the outer replay path fences recovery."
   ;; C insertion-time index pruning is not implemented; adding it requires
   ;; revisiting row certification and conflicts.
   (with-physical-replay-staging ()
-    (let ((next-xid *next-xid*)
-          (resource-fact (copy-tree (getf *physical-recovery-state* :source-resource-fact)))
-          (fpw-fact (physical-fpw-copy-fact (getf *physical-recovery-state* :source-fpw-fact)))
-          (logical-fact (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact)))
-          (history (lambda () (physical-recovery-resource-history
-                               *physical-receive-store* *physical-recovery-state*)))
-          (source-xids (copy-tree (getf *physical-recovery-state* :source-xids)))
-          (reservation (copy-list (getf *physical-recovery-state* :source-reservation))))
+    (let* ((next-xid *next-xid*)
+           (resource-fact (copy-tree (getf *physical-recovery-state* :source-resource-fact)))
+           (fpw-fact (physical-fpw-copy-fact (getf *physical-recovery-state* :source-fpw-fact)))
+           (logical-fact (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact)))
+           (history (lambda () (physical-recovery-resource-history
+                                *physical-receive-store* *physical-recovery-state*)))
+           (anchor-scope (physical-make-page-anchor-scope *physical-receive-store* history
+                                                          (lambda () (getf *physical-recovery-state* :timeline-policy))))
+           (*wal-recovery-page-anchor-reader* nil)
+           (source-xids (copy-tree (getf *physical-recovery-state* :source-xids)))
+           (reservation (copy-list (getf *physical-recovery-state* :source-reservation))))
       (when (or fpw-fact logical-fact)
         (physical-replay-check-policy-seeds
          fpw-fact logical-fact (funcall history) *last-replay-lsn* (physical-recovery-replay-timeline)))
@@ -172,6 +175,8 @@ A violation is an error; the outer replay path fences recovery."
             (return-from physical-row-replay-prefix :resource-paused))
           (unless (physical-row-replay-allowed-p record horizon)
             (return-from physical-row-replay-prefix :deferred))
+          (when (wal-compact-page-record-p record)
+            (setf *wal-recovery-page-anchor-reader* (funcall anchor-scope record (physical-recovery-replay-timeline))))
           (when *physical-replay-test-hook*
             (funcall *physical-replay-test-hook* :before-record record))
           (multiple-value-setq (next-xid reservation source-xids)

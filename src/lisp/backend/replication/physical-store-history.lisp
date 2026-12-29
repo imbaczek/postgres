@@ -238,8 +238,9 @@ Return the timeline used for its receive segment."
   "Decode buffered bytes from CURSOR's timeline within one segment and history interval.
 Return the next scan cursor, leaving rotation-gap validation to the decoder."
   (let* ((history (getf (physical-store-selection store) :history))
-         (timeline (timeline-at-point cursor history))
+         (timeline (if history (timeline-at-point cursor history) (physical-store-timeline store)))
          (entry (find timeline history :key #'timeline-history-entry-timeline))
+         (fork (and entry (timeline-history-entry-end entry)))
          (segment (floor cursor +wal-segment-size+))
          (segment-start (* segment +wal-segment-size+))
          (path (physical-store-segment-path store segment timeline))
@@ -247,7 +248,7 @@ Return the next scan cursor, leaving rotation-gap validation to the decoder."
     (if (probe-file path)
         (with-open-file (stream path :element-type '(unsigned-byte 8))
           (let ((limit (min (+ segment-start (file-length stream)) flush
-                            (or (timeline-history-entry-end entry) flush))))
+                            (or fork flush))))
             (unless (<= 0 (file-length stream) +wal-segment-size+)
               (error "oversized receive history segment"))
             (when (< cursor limit)
@@ -260,7 +261,7 @@ Return the next scan cursor, leaving rotation-gap validation to the decoder."
                          (physical-wal-decode-input decoder cursor buffer :end count :on-record callback)
                          (incf cursor count))))
             (if (and (< cursor flush)
-                     (not (eql cursor (timeline-history-entry-end entry)))
+                     (not (eql cursor fork))
                      (< cursor (+ segment-start +wal-segment-size+)))
                 (+ segment-start +wal-segment-size+)
                 cursor)))

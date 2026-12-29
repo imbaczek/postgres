@@ -94,7 +94,7 @@
    #:wal-drain-page-publication-under-lock #:wal-drain-page-publications-through-under-lock #:wal-flush-core
    #:wal-format-lsn #:wal-fpw-state-from-checkpoint #:wal-install-dirty-cache-replacement-under-lock
    #:wal-invalid-input #:wal-logical-status-from-checkpoint #:wal-map-pending-publication-pages
-   #:wal-map-page-contributor-xids #:wal-page-publication #:wal-page-publication-completion
+   #:wal-page-contributor-record-p #:wal-map-page-contributor-xids #:wal-page-publication #:wal-page-publication-completion
    #:wal-page-publication-contributors #:wal-page-publication-incarnation #:wal-page-publication-kind
    #:wal-page-publication-next #:wal-page-publication-p #:wal-page-publication-pages
    #:wal-page-publication-prepared-p #:wal-page-publication-pressure-ticket
@@ -217,7 +217,7 @@
   (:import-from #:pg
                 #:+first-normal-xid+ #:+wal-record-checkpoint+ #:+wal-record-clog-reset+ #:wal-record-outcome
                 #:+wal-record-end-of-recovery+ #:+wal-record-full-page-writes-change+
-                #:+wal-record-logical-decoding-status-change+ #:+wal-record-pages+
+                #:+wal-record-logical-decoding-status-change+ #:wal-page-contributor-record-p
                 #:+wal-record-parameter-change+ #:+wal-record-running-xacts+ #:+wal-record-xid-reservation+
                 #:advance-full-xid #:canonical-next-full-xid #:physical-fpw-check-fact
                 #:physical-fpw-fact-from-state #:physical-fpw-fact-next #:physical-logical-check-fact

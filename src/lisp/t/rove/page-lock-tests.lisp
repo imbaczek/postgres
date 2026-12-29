@@ -420,18 +420,22 @@
 (rove:deftest page-delete-retries-the-original-candidates-on-a-hot-page
     (with-page-delete-store
         (let ((prepare (symbol-function 'prepare-heap-claims))
+              (writer *backend*)
               (attempts 0)
               (locked nil))
           (setf (backend-savepoints *backend*) (list :mark))
           (flet ((supersede (&rest arguments)
                    (multiple-value-prog1
                        (apply prepare arguments)
-                     (incf attempts)
-                     (rove:ok (not (sb-thread:holding-mutex-p *write-lock*)))
-                     (push (mapcar #'page-lock-block *held-heap-page-locks*) locked)
-                     (when (<= attempts 2)
-                       (let* ((other (+ 44 attempts)) (*backend* (make-backend :xid other)))
-                         (heapam-set-xmax 1 0 (1+ attempts) other 0))))))
+                     ;; Scalar edits share PREPARE. Inject a competing writer
+                     ;; only into the original backend's attempts.
+                     (when (eq writer *backend*)
+                       (incf attempts)
+                       (rove:ok (not (sb-thread:holding-mutex-p *write-lock*)))
+                       (push (mapcar #'page-lock-block *held-heap-page-locks*) locked)
+                       (when (<= attempts 2)
+                         (let* ((other (+ 44 attempts)) (*backend* (make-backend :xid other)))
+                           (heapam-set-xmax 1 0 (1+ attempts) other 0)))))))
             (unwind-protect
                  (progn
                    (setf (symbol-function 'prepare-heap-claims) #'supersede)

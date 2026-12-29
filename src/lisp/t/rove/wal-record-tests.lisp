@@ -234,7 +234,7 @@
                  (dolist (*wal-recovery-page-spool-enabled* '(nil t))
                    (with-wal-replay-staging ()
                      (wal-recovery-reset-batch t)
-                     (wal-recovery-stage-vacuum-page-record page-record reader)
+                     (wal-recovery-stage-compact-page-record page-record reader)
                      (let ((staged *wal-recovery-page-images*))
                        (when *wal-recovery-page-spool-enabled*
                          (logical-spool-seal *wal-recovery-page-spool*)
@@ -254,23 +254,23 @@
                                             expected
                                             (wal-page-image-page image))))
                           (with-wal-replay-staging ()
-                            (rove:ok (rove:signals (wal-recovery-stage-vacuum-page-record page-record reader)
+                            (rove:ok (rove:signals (wal-recovery-stage-compact-page-record page-record reader)
                                                    'error)
                                      "compact images outside a batch are rejected")
                             (wal-recovery-reset-batch t)
                             (rove:ok (rove:signals (wal-replay-record page-record) 'error)
                                      "dispatch requires an authorized predecessor reader")
-                            (let ((*wal-recovery-vacuum-anchor-reader*
+                            (let ((*wal-recovery-page-anchor-reader*
                                     (wal-make-startup-page-anchor-reader (lambda () redo-start))))
                               (rove:ok (rove:signals
-                                        (funcall *wal-recovery-vacuum-anchor-reader*
+                                        (funcall *wal-recovery-page-anchor-reader*
                                                  1 start end node :main block)
                                         'error)
                                        "an interior byte cannot start a predecessor batch")
                               (wal-replay-record page-record)
                               (let ((*wal-insert-timeline* (1+ *wal-insert-timeline*)))
                                 (rove:ok (rove:signals
-                                          (funcall *wal-recovery-vacuum-anchor-reader*
+                                          (funcall *wal-recovery-page-anchor-reader*
                                                    0 start end node :main block)
                                           'error)
                                          "a cached predecessor is unavailable on another timeline")))
@@ -292,7 +292,7 @@
                  (setf (wal-record-payload page-record) (subseq body 0 (1- (length body))))
                  (with-wal-replay-staging ()
                    (wal-recovery-reset-batch t)
-                   (rove:ok (rove:signals (wal-recovery-stage-vacuum-page-record page-record reader)
+                   (rove:ok (rove:signals (wal-recovery-stage-compact-page-record page-record reader)
                                           'error))
                    (rove:ok (null *wal-recovery-page-images*))
                    (rove:ok (null *wal-recovery-page-spool*))))
@@ -479,9 +479,9 @@
                   (append-record +wal-record-maintenance+ #())
                   (physical-store-flush store)
                   (sb-thread:with-mutex ((physical-store-mutex store))
-                    (let ((reader (physical-make-vacuum-anchor-reader store 1 history (lambda () cursor)))
-                          (before-terminal (physical-make-vacuum-anchor-reader store 1 history
-                                                                               (lambda () end))))
+                    (let ((reader (physical-make-page-anchor-reader store 1 history (lambda () cursor)))
+                          (before-terminal (physical-make-page-anchor-reader store 1 history
+                                                                             (lambda () end))))
                       (rove:ok (null (funcall before-terminal 64 start end node :main 0)))
                       (rove:ok (equalp page (wal-page-image-page (funcall reader 64 start end node :main 0))))
                       (let ((*physical-recovery-state* '(:timeline 1 :replay-timeline 2)))

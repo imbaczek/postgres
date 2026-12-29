@@ -142,20 +142,18 @@ a decoded name map could hide a live node behind a repeated name."
 (defun physical-history-validate-pages (record)
   (wal-decode-page-images (wal-record-payload record) (wal-record-end record) 0 t))
 
-(defun physical-history-accept-record (record identity removed)
+(defun physical-history-accept-record (record identity removed &key logical-policy-only-p)
   "Validate native batch ordering and payloads without applying any storage."
   (wal-require-fpw-physical-replay-supported record)
   (wal-require-logical-status-physical-replay-supported record)
   (cond
-    ((and (= (wal-record-type record) +wal-record-vacuum-pages+)
-          *wal-recovery-vacuum-anchor-reader*)
+    ((wal-compact-page-record-p record)
      (wal-note-recovery-batch-record record)
-     (wal-recovery-note-page-record)
-     (unless (eql (wal-record-xid record) 0)
-       (error "compact vacuum WAL record has a transaction ID"))
-     (wal-decode-vacuum-page-record *wal-recovery-vacuum-anchor-reader*
-                                    (wal-record-payload record) (wal-record-end record))
-     (setf *wal-recovery-vacuum-pages-seen-p* t))
+     (if (and logical-policy-only-p (= (wal-record-type record) +wal-record-heap-claims+))
+         (progn
+           (wal-recovery-note-page-record)
+           (wal-recovery-check-heap-claims record nil))
+         (wal-recovery-decode-compact-pages record *wal-recovery-page-anchor-reader*)))
     ((wal-recovery-stage-batch-record record #'physical-history-validate-pages) nil)
     ((wal-terminal-record-type-p (wal-record-type record))
      (physical-history-accept-terminal record identity removed))
@@ -225,7 +223,7 @@ A scan that cannot establish its starting stage and XID passes NIL."
   (setf (getf *physical-recovery-state* :replay-timeline)
         (physical-replay-check-selected-eor store record raw terminal timeline)))
 
-(defun physical-make-vacuum-anchor-scope (store history-provider policy-provider)
+(defun physical-make-page-anchor-scope (store history-provider policy-provider)
   "Advance one scan's predecessor limit and rebuild its reader on timeline changes."
   (let ((limit nil)
         (timeline nil)
@@ -234,7 +232,7 @@ A scan that cannot establish its starting stage and XID passes NIL."
       (setf limit (wal-record-start record))
       (unless (and reader (eql timeline current-timeline))
         (setf timeline current-timeline
-              reader (physical-make-vacuum-anchor-reader
+              reader (physical-make-page-anchor-reader
                       store timeline (funcall history-provider) (lambda () limit) (funcall policy-provider))))
       reader)))
 
@@ -278,13 +276,13 @@ prefix after collecting proofs. Its effects must never supply drop evidence."
                 (terminal start-lsn)
                 (clog-reset nil)
                 (required-found (eql required-lsn start-lsn))
-                (anchor-scope (physical-make-vacuum-anchor-scope store (lambda () (physical-recovery-resource-history store state)) (lambda () policy)))
-                (*wal-recovery-vacuum-anchor-reader* nil))
+                (anchor-scope (physical-make-page-anchor-scope store (lambda () (physical-recovery-resource-history store state)) (lambda () policy)))
+                (*wal-recovery-page-anchor-reader* nil))
             (physical-recovery-map-permitted-records
              store
              (lambda (record raw)
-               (when (= (wal-record-type record) +wal-record-vacuum-pages+)
-                 (setf *wal-recovery-vacuum-anchor-reader* (funcall anchor-scope record timeline)))
+               (when (wal-compact-page-record-p record)
+                 (setf *wal-recovery-page-anchor-reader* (funcall anchor-scope record timeline)))
                (if (= (wal-record-type record) +wal-record-end-of-recovery+)
                    (setf timeline (physical-history-cross-eor
                                    store record raw terminal timeline (and stage-proven-p next)))
@@ -307,8 +305,8 @@ prefix after collecting proofs. Its effects must never supply drop evidence."
             (when (and required-lsn (not required-found))
               (error "durable WAL lost a previously applied terminal"))
             (when excluded-record
-              (when (= (wal-record-type excluded-record) +wal-record-vacuum-pages+)
-                (setf *wal-recovery-vacuum-anchor-reader*
+              (when (wal-compact-page-record-p excluded-record)
+                (setf *wal-recovery-page-anchor-reader*
                       (funcall anchor-scope excluded-record timeline)))
               (let ((*physical-history-reset-forks* nil))
                 (physical-history-accept-record excluded-record identity (make-hash-table :test #'eql))))

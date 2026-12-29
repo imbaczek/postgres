@@ -115,7 +115,7 @@ def outcomes(wal, base):
         if kind == 6:
             previous = applied
             continue
-        if kind in (1, 7, 10, 11, 15, 20):
+        if kind in (1, 7, 10, 11, 15, 20, 23):
             continue
         assert previous is not None, (kind, start)
         if kind in (2, 19, 21, 22) or (kind in (3, 8) and xid):
@@ -338,6 +338,39 @@ def check_immediate(root):
     print("Immediate recovery at backup consistency without archive fetch PASS")
 
 
+def check_compact_claims(root):
+    """Stop on either side of the commit, with all heap data supplied by the archive."""
+    root.mkdir(mode=0o700)
+    with source_database(root) as (source, db, archive):
+        backup_from(source, root / "base")
+        base = flush(db)
+        db.query("INSERT INTO events SELECT i,'" + "x" * 355 + "' FROM generate_series(2,4001) s(i)")
+        inserted = flush(db)
+        db.query("DELETE FROM events WHERE id%16=0")
+        end = flush(db)
+        close_segment(db, archive, end)
+    wal = list(records(archive, base, end))
+    [delete] = [item for item in outcomes(wal, base) if item["end"] == end]
+    # XID reservation batches can commit between the INSERT and DELETE.
+    prior = delete["before"]
+    assert delete["kind"] == 2 and inserted <= prior < end, delete
+    claims = [payload for kind, start, _, _, payload in wal if kind == 23 and start >= prior]
+    assert claims and all(struct.unpack_from("<Q", payload, 4)[0] == delete["xid"] for payload in claims)
+    target = ("recovery_target_lsn", position(delete["start"]))
+    for inclusive in (False, True):
+        with native(options(root, target, inclusive), root / "base") as server:
+            for _ in range(2):
+                server.start()
+                with closing(Connection(server.port)) as db:
+                    applied = lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0])
+                    assert applied == (end if inclusive else prior), applied
+                    assert db.query("SELECT pg_is_wal_replay_paused()") == [["t"]]
+                    ids = db.query("SELECT id FROM events ORDER BY id")
+                    assert ids == [[str(i)] for i in range(1, 4002) if not inclusive or i % 16]
+                server.stop(immediate=True)
+    print("PASS compact DELETE in archive, before/after commit and crash restart", flush=True)
+
+
 def check_lsn(root, info):
     for inclusive in (True, False):
         target = ("recovery_target_lsn", position(info["start"]))
@@ -495,7 +528,7 @@ def check_clocks(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--only", choices=("lsn", "selectors", "clocks", "coverage"))
+    parser.add_argument("--only", choices=("lsn", "selectors", "clocks", "coverage", "claims"))
     args = parser.parse_args()
     root = args.root or Path(tempfile.mkdtemp(prefix="pg-pitr-"))
     root.mkdir(exist_ok=True, mode=0o700)
@@ -513,6 +546,8 @@ def main():
         check_selectors(root, info)
     if args.only in (None, "clocks"):
         check_clocks(root / "clock")
+    if args.only in (None, "claims"):
+        check_compact_claims(root / "claims")
     if args.only in (None, "coverage"):
         check_unknown_coverage(root / "coverage")
     if args.root is None:

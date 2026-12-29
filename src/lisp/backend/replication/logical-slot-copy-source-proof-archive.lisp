@@ -100,7 +100,7 @@ This private cursor does not validate the archive or confer authority."
              (lambda (function start)
                (logical-slot-copy-source-proof-map-archive
                 facts directory reader candidate function start))
-             nil)))
+             nil :logical-policy-only-p t)))
          (result (first scan))
          (completed (second scan)))
     (unless (and (null (getf result :disposition))

@@ -564,16 +564,36 @@ Return a replay seed with any resource, FPW and logical facts."
         (getf *physical-recovery-state* :required-applied) (first required)
         (getf *physical-recovery-state* :required-timeline) (second required)))
 
+(defun physical-follow-check-required-facts (base required observed terminal timeline next resource fpw logical)
+  "Check a scan boundary against the saved minimum. A later seed may
+already have advanced its XIDs and resource facts beyond that position."
+  (if (= terminal (first required))
+      (progn
+        (unless (= next observed)
+          (error "follow replay differs from required XID visibility"))
+        (when (and (loop for key in base by #'cddr thereis (eq key :required-resource-fact))
+                   (not (equal resource (getf base :required-resource-fact))))
+          (error "follow replay differs from required resource facts")))
+      (unless (and (> terminal (first required)) (>= next observed))
+        (error "follow restartpoint loses required XID visibility")))
+  (physical-fpw-required-fact fpw (getf base :required-fpw-fact)
+                              terminal timeline (first required) (second required))
+  (physical-logical-required-fact logical (getf base :required-logical-fact)
+                                  terminal timeline (first required) (second required)))
+
 ;; Shared read-only scan from a supplied seed and record mapper.  Callers must
 ;; establish the seed and durable-position authority appropriate to their use.
 (defun physical-follow-scan-replay-from-seed-core
-    (candidate verified-base applied required observed seed map-records allow-open-tail &optional witness)
+    (candidate verified-base applied required observed seed map-records allow-open-tail
+     &key witness policy logical-policy-only-p)
   "Scan from SEED without redo or publication. APPLIED and REQUIRED are clean boundaries.
 If REQUIRED precedes SEED, check visibility and required FPW and logical
 coverage, retaining saved minimum facts at their own boundary. A historical
 WITNESS has LSN, timeline and next XID, optionally followed by resource, FPW
 and logical facts. Return the disposition and copied facts at both boundaries.
-A policy fence must leave a clean batch boundary; an allowed open tail may remain."
+A policy fence must leave a clean batch boundary. An allowed open tail may remain.
+LOGICAL-POLICY-ONLY-P is for the archive and transcript proofs that have
+no receive files and derive no storage authority from the observed edits."
   (let ((start (physical-replay-seed-start seed))
         (timeline (physical-replay-seed-timeline seed))
         (next (physical-replay-seed-next-xid seed))
@@ -594,6 +614,8 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
            (applied-logical-fact nil) (required-logical-fact nil)
            (applied-fpw-fact nil) (required-fpw-fact nil)
            (history (lambda () (physical-recovery-resource-history candidate *physical-recovery-state*)))
+           (anchor-scope (physical-make-page-anchor-scope candidate history (lambda () policy)))
+           (*wal-recovery-page-anchor-reader* nil)
            (removed (make-hash-table :test #'eql)))
       (physical-follow-initialize-replay-context seed required)
       (when fpw-fact (physical-fpw-check-fact fpw-fact (funcall history) start timeline))
@@ -601,12 +623,8 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
             (physical-recovery-scan-checkpoint-logical snapshot logical-fact start timeline))
       (when logical-fact (physical-logical-check-fact logical-fact (funcall history) start timeline))
       (when (< (first required) start)
-        (unless (>= next observed)
-          (error "follow restartpoint loses required XID visibility"))
-        (physical-fpw-required-fact fpw-fact (getf verified-base :required-fpw-fact)
-                                    start timeline (first required) (second required))
-        (physical-logical-required-fact logical-fact (getf verified-base :required-logical-fact)
-                                        start timeline (first required) (second required))
+        (physical-follow-check-required-facts
+         verified-base required observed start timeline next resource-fact fpw-fact logical-fact)
         (setf required-logical-fact (physical-logical-copy-fact (getf verified-base :required-logical-fact)))
         (setf required-seen t required-next observed
               required-fpw-fact (physical-fpw-copy-fact (getf verified-base :required-fpw-fact))))
@@ -620,17 +638,8 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
                          applied-fpw-fact (physical-fpw-copy-fact fpw-fact)
                          applied-logical-fact (physical-logical-copy-fact logical-fact)))
                  (when (equal required (list terminal timeline))
-                   (unless (= next observed)
-                     (error "follow replay differs from required XID visibility"))
-                   (when (and (loop for key in verified-base by #'cddr
-                                      thereis (eq key :required-resource-fact))
-                              (not (equal resource-fact
-                                          (getf verified-base :required-resource-fact))))
-                     (error "follow replay differs from required resource facts"))
-                   (physical-fpw-required-fact fpw-fact (getf verified-base :required-fpw-fact)
-                                               terminal timeline (first required) (second required))
-                   (physical-logical-required-fact logical-fact (getf verified-base :required-logical-fact)
-                                                   terminal timeline (first required) (second required))
+                   (physical-follow-check-required-facts
+                    verified-base required observed terminal timeline next resource-fact fpw-fact logical-fact)
                    (setf required-logical-fact (physical-logical-copy-fact logical-fact))
                    (setf required-seen t required-next next
                          required-resource-fact (copy-tree resource-fact)
@@ -641,6 +650,8 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
                 (funcall
                  map-records
                  (lambda (record raw)
+                   (when (and (not logical-policy-only-p) (wal-compact-page-record-p record))
+                     (setf *wal-recovery-page-anchor-reader* (funcall anchor-scope record timeline)))
                    (if (= (wal-record-type record) +wal-record-end-of-recovery+)
                        (setf timeline (physical-history-cross-eor candidate record raw terminal timeline)
                              reservation (physical-source-reservation-next reservation record next)
@@ -650,7 +661,8 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
                            (physical-replay-observe-source-record
                             record next reservation source-xids fpw-fact logical-fact))
                          (physical-history-accept-record
-                          record (getf verified-base :cluster-identity) removed)
+                          record (getf verified-base :cluster-identity) removed
+                          :logical-policy-only-p logical-policy-only-p)
                          (when (= (wal-record-type record) +wal-record-checkpoint+)
                            (setf (getf *physical-recovery-state* :source-checkpoint)
                                  (wal-checkpoint-record-snapshot record)))))
@@ -686,14 +698,15 @@ A policy fence must leave a clean batch boundary; an allowed open tail may remai
 ;; The ordinary replay path retains its durable required-position checks and
 ;; dynamic seed context before calling the shared scanner.
 (defun physical-follow-scan-replay-from-seed
-    (candidate verified-base applied required observed seed map-records allow-open-tail &optional witness)
+    (candidate verified-base applied required observed seed map-records allow-open-tail &optional witness policy)
   "Check the durable required position, then scan a stable candidate from SEED."
   (let ((*physical-recovery-state* (copy-tree verified-base))
         (*physical-receive-store* candidate))
     (physical-follow-initialize-replay-context seed required)
     (physical-recovery-check-store-point candidate (first required) (second required)))
   (physical-follow-scan-replay-from-seed-core
-   candidate verified-base applied required observed seed map-records allow-open-tail witness))
+   candidate verified-base applied required observed seed map-records allow-open-tail
+   :witness witness :policy policy))
 
 (defun physical-follow-scan-replay (candidate verified-base applied required observed restartpoint
                                     &key allow-open-tail)
@@ -960,12 +973,12 @@ Return the scan disposition; it is not a numeric reconciliation success value."
            (lambda (function start) (physical-follow-map-active-prefix candidate index function start policy))
            t (list (physical-replay-seed-start seed) (physical-replay-seed-timeline seed)
                    (physical-replay-seed-next-xid seed) (physical-replay-seed-resource-fact seed)
-                   (physical-replay-seed-fpw-fact seed) (physical-replay-seed-logical-fact seed)))
+                   (physical-replay-seed-fpw-fact seed) (physical-replay-seed-logical-fact seed)) policy)
           (physical-follow-scan-replay-from-seed
            candidate base pair required (getf control :next-xid) seed
            (lambda (function start)
              (physical-recovery-map-permitted-records candidate function :start-lsn start :policy policy))
-           t)))))
+           t nil policy)))))
 
 (defun physical-follow-call-with-receive-root (store function)
   "Call FUNCTION with a reader lease on STORE's retained root when present.
