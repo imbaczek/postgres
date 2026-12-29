@@ -1490,16 +1490,12 @@ def check_numeric_prefix_errors(reference, native):
                     "SELECT '-9223372036854775808'::int8 % '-1'"):
             outcomes = [peer.observe(sql) for peer in peers]
             assert outcomes[0] == outcomes[1], (sql, outcomes)
-        for sql, signature, state in (
-                ("SELECT '3' % '2'", "unknown % unknown", "42725"),
-                ("SELECT NULL % NULL", "unknown % unknown", "42725"),
-                ("SELECT NULL::boolean % 2", "boolean % integer", "42883"),
-                ("SELECT 2 % NULL::text", "integer % text", "42883"),
-                ("SELECT 2::float8 % 1", "double precision % integer", "42883")):
-            ambiguous = state == "42725"
-            expected = (state,
-                        f"operator {'is not unique' if ambiguous else 'does not exist'}: {signature}",
-                        "Could not choose a best candidate operator." if ambiguous else
+        # The two-unknown cases need C pg_trgm installed and live in t/trigram.py.
+        for sql, signature in (
+                ("SELECT NULL::boolean % 2", "boolean % integer"),
+                ("SELECT 2 % NULL::text", "integer % text"),
+                ("SELECT 2::float8 % 1", "double precision % integer")):
+            expected = ("42883", f"operator does not exist: {signature}",
                         "No operator of that name accepts the given argument types.",
                         "You might need to add explicit type casts.")
             outcomes = [peer.observe_numeric_error(sql) for peer in peers]

@@ -414,6 +414,15 @@ to replica. Feature admission separately rejects minimal."
           ((member value '("archive" "hot_standby") :test #'string=) "replica")
           (t (error "invalid value for configuration parameter wal_level: ~s" text)))))
 
+(defun parse-real-setting (spec text)
+  "Use the same finite double range check for startup and session real GUCs."
+  (let ((value (sql-float-input text :float8)))
+    (unless (and (not (sb-ext:float-nan-p value))
+                 (<= (startup-setting-descriptor-minimum spec) value
+                     (startup-setting-descriptor-maximum spec)))
+      (error "value ~s is out of range for parameter ~a" text (startup-setting-descriptor-name spec)))
+    value))
+
 (defun startup-normalize-setting (name input)
   "Normalize a startup setting from text or literal octets.
 For cluster_name, postmaster SQL_ASCII clips 63 raw bytes before ASCII cleaning,
@@ -440,13 +449,7 @@ original spelling. Synchronous commit values use the session normalizer."
                    name text (startup-setting-descriptor-minimum spec)
                    (startup-setting-descriptor-maximum spec)
                    (startup-setting-descriptor-unit spec)))
-        (:real
-         (let ((value (sql-float-input text :float8)))
-           (unless (and (floatp value)
-                        (<= (startup-setting-descriptor-minimum spec) value
-                            (startup-setting-descriptor-maximum spec)))
-             (error "value ~s is out of range for parameter ~a" text name))
-           value))
+        (:real (parse-real-setting spec text))
         (:wal-level (startup-parse-wal-level text))
         (:archive-mode
          (let ((value (string-downcase text)))

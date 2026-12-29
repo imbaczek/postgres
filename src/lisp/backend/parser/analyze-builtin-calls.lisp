@@ -188,7 +188,7 @@
           (signature (scalar-builtin-canonical-signature builtin)))
       ;; pg_trgm uses database character classification even when its
       ;; arguments have implicit collations. Explicit conflicts still fail.
-      (when (eq (scalar-builtin-evaluator builtin) 'sql-similarity)
+      (when (member (scalar-builtin-evaluator builtin) '(sql-similarity sql-similarity-op))
         (merge-expression-collations arguments))
       (when (scalar-builtin-omitted-defaults builtin)
         (setf inputs (append inputs

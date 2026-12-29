@@ -394,6 +394,7 @@ Do not perform wire I/O while restoring transaction state."
     ("pg_stat_statements.track" "Selects which statements are tracked by pg_stat_statements.")
     ("pg_stat_statements.track_planning"
      "Selects whether planning duration is tracked by pg_stat_statements.")
+    ("pg_trgm.similarity_threshold" "Sets the threshold used by the % operator.")
     ("port" "Sets the TCP port the server listens on.")
     ("primary_conninfo"
      "Sets the connection string to be used to connect to the sending server." :restricted)

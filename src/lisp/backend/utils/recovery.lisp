@@ -8,7 +8,7 @@
 (declaim (ftype function session-synchronous-commit-policy))
 
 (defparameter *session-local-descriptor-names*
-  '("work_mem" "temp_file_limit" "enable_partition_pruning")
+  '("work_mem" "temp_file_limit" "enable_partition_pruning" "pg_trgm.similarity_threshold")
   "Settings for which SET LOCAL can use the descriptor's normalizer.")
 
 (defparameter *session-local-setting-names*

@@ -2242,20 +2242,27 @@ Logical operators widen mixed integer operands. Shifts retain the left operand's
         (return-from analyze-bitwise-expression
           (list :binop operator left right :type type :typmod -1))))))
 
-(defun analyze-remainder-expression (left right)
-  "Resolve the supported pg_operator remainder overloads before execution.
-As in parse_oper.c's binary_oper_exact, one unknown takes its known neighbor's
-type. Two unknowns are ambiguous; mixed integers widen, and numeric accepts
-integer inputs. This covers integer and numeric overloads, not generic operator
-candidate selection."
+(defun analyze-percent-expression (left right)
+  "Resolve % as pg_trgm similarity or numeric remainder. Two unknowns
+prefer the string category. One unknown follows its known neighbor,
+and mixed numbers widen as in parse_oper.c."
   (let ((arguments (list left right)))
+    (when (every (lambda (argument)
+                   (or (in-unknown-constant-p argument)
+                       (sql-implicit-coercion-p (expr-type argument) :text)))
+                 arguments)
+      ;; Use the stable builtin so constant folding and index validation
+      ;; see the dependence on the session threshold. Preserve infix SQL.
+      (return-from analyze-percent-expression
+        (append (analyze-scalar-builtin "similarity_op"
+                                        (gethash "similarity_op" *scalar-builtin-descriptors*)
+                                        arguments nil)
+                '(:trigram-operator-p t))))
     (unless (every (lambda (argument)
                      (or (in-unknown-constant-p argument)
                          (member (expr-type argument) '(:int2 :int4 :int8 :numeric))))
                    arguments)
       (report-operator-resolution-error "%" arguments))
-    (when (every #'in-unknown-constant-p arguments)
-      (report-operator-resolution-error "%" arguments t))
     (let* ((known (remove-if #'in-unknown-constant-p arguments))
            (type (cond ((find :numeric known :key #'expr-type) :numeric)
                        ((find :int8 known :key #'expr-type) :int8)
@@ -2648,11 +2655,13 @@ the known operand's type. VARCHAR comparisons use the TEXT operator."
                   (left-value (if left-p unknown other))
                   (right-value (if left-p (or other unknown) unknown))
                   (typed (cond ((string= operator "%")
-                                (analyze-remainder-expression left-value right-value))
+                                (analyze-percent-expression left-value right-value))
                                ((string= operator "^")
                                 (analyze-exponentiation left-value right-value))
                                (t (analyze-bitwise-expression operator left-value right-value)))))
-             (expr-type (if left-p (third typed) (fourth typed)))))))))
+             (if (eq (first typed) :func)
+                 :text
+                 (expr-type (if left-p (third typed) (fourth typed))))))))))
   (let ((type-selector
           (when *query-parameter-types*
             (cond ((member operator '("=" "<>" "<" "<=" ">" ">=") :test #'string=)
@@ -2918,7 +2927,7 @@ The original typed operands retain their collation through internal casts."
       (when (string= operator "||")
         (return-from analyze-binop-expression (analyze-text-concatenation left right)))
       (when (string= operator "%")
-        (return-from analyze-binop-expression (analyze-remainder-expression left right)))
+        (return-from analyze-binop-expression (analyze-percent-expression left right)))
       (if (member operator '("=" "<>" "<" "<=" ">" ">=") :test #'string=)
           (make-collation-aware-comparison
            operator (analyze-comparison-operands left right operator t) left right)

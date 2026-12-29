@@ -76,3 +76,6 @@ code than characters. Separators between words pay for all but the first."
 
 (defun sql-similarity (left right)
   (trigram-set-similarity (trigram-set left) (trigram-set right)))
+
+(defun sql-similarity-op (left right)
+  (>= (sql-similarity left right) (session-trigram-threshold)))

@@ -48,11 +48,13 @@
         do (rove:ok (eql score (sql-similarity left right))))
   (rove:ok (equalp (trigram-set "ab_ab") #(#x202061 #x206162 #x616220)))
   (rove:ok (eql 1f0 (sql-similarity "aaa" (make-string 65536 :initial-element #\A))))
-  (dolist (sql '("select similarity(null,'x')" "select similarity('x'::varchar,null::text)"))
-    (let* ((raw (getf (first (getf (first (parse-statements sql)) :targets)) :expr))
-           (expr (analyze-expr raw nil)))
-      (rove:ok (eq :float4 (expr-type expr)))
-      (rove:ok (eq +null+ (eval-expr expr nil))))))
+  (loop for (sql expected) in '(("select similarity(null,'x')" :null)
+                                ("select similarity('x'::varchar,null::text)" :null)
+                                ("select similarity('wow','WOWa ')" 0.5f0))
+        for raw = (getf (first (getf (first (parse-statements sql)) :targets)) :expr)
+        for expr = (analyze-expr raw nil)
+        do (rove:ok (eq :float4 (expr-type expr)))
+           (rove:ok (eql (if (eq expected :null) +null+ expected) (eval-expr expr nil)))))
 
 (rove:deftest trigram-multibyte-compact-c-differential
     ;; C.UTF-8 reference values exercise compact_trigram separately. Under
@@ -61,3 +63,18 @@
                     ("汉字中" #x2f4cde) ("élè" #xf3d46e) ("a猫b" #x286242)))
       (let ((text (first item)))
         (rove:ok (= (second item) (apply #'trigram-code (map 'list #'char-code text)))))))
+
+(rove:deftest trigram-percent-resolution
+    (flet ((analyze (sql)
+             (analyze-expr (getf (first (getf (first (parse-statements sql)) :targets)) :expr) nil)))
+      (let ((expression (analyze "SELECT 'wow' % 'WOWa'")))
+        (rove:ok (eq :bool (expr-type expression)))
+        (rove:ok (not (immutable-literal-expression-p expression)))
+        (rove:ok (eval-expr expression nil)))
+      (dolist (sql '("SELECT $1 % $2" "SELECT $2 % $1"))
+        (let ((*query-parameter-types* (vector nil nil)))
+          (rove:ok (eq :bool (expr-type (analyze sql))))
+          (rove:ok (equalp #(:text :text) *query-parameter-types*))))
+      (let ((*query-parameter-types* (vector nil)))
+        (rove:ok (eq :int4 (expr-type (analyze "SELECT 5 % $1"))))
+        (rove:ok (equalp #(:int4) *query-parameter-types*)))))

@@ -270,6 +270,8 @@
        (format nil "~a.~a(~{~a~^, ~})"
                (funcall identifier (first signature))
                (funcall identifier (second signature)) arguments))
+      ((getf options :trigram-operator-p)
+       (format nil "(~a % ~a)" (first arguments) (second arguments)))
       ((member (second node) '("greatest" "least") :test #'string=)
        ;; MinMaxExpr is special SQL syntax. A stored function with this
        ;; identifier still renders through its qualified signature above.

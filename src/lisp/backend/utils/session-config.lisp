@@ -22,6 +22,9 @@
 
 (defconstant +default-extra-float-digits+ 1)
 
+;; pg_trgm's C boot value is a float literal widened into a real GUC.
+(defconstant +default-trigram-threshold+ (float 0.3f0 1d0))
+
 (defparameter *session-setting-specs*
   (list
    (make-startup-setting-descriptor "datestyle" :user :datestyle "ISO, MDY")
@@ -33,6 +36,8 @@
    (make-startup-setting-descriptor "log_min_error_statement" :user :disabled-logging "error")
    (make-startup-setting-descriptor "check_function_bodies" :user :boolean "on")
    (make-startup-setting-descriptor "enable_partition_pruning" :user :boolean "on")
+   (make-startup-setting-descriptor "pg_trgm.similarity_threshold" :user :real
+                                    +default-trigram-threshold+ 0d0 1d0)
    (make-startup-setting-descriptor "statement_timeout" :user :integer 0 0 2147483647 :milliseconds)
    (make-startup-setting-descriptor "work_mem" :user :integer 4096 64 2147483647 :kilobytes)
    (make-startup-setting-descriptor "temp_file_limit" :superuser :integer -1 -1 2147483647 :kilobytes)
@@ -49,6 +54,13 @@
       (when (member name '("synchronous_commit" "deadlock_timeout") :test #'string=)
         (find-startup-setting name))))
 
+(defun session-setting-text (value)
+  "Format real GUCs like guc.c's %g independently of extra_float_digits."
+  (typecase value
+    (string value)
+    (double-float (sql-float-output value :float8 -9))
+    (t (princ-to-string value))))
+
 (defun session-setting-descriptor-row (spec &optional configuration)
   "Report a session descriptor with the effective value and its client or SQL provenance."
   (let* ((name (startup-setting-descriptor-name spec))
@@ -60,7 +72,7 @@
       (let ((entry (gethash name (startup-configuration-settings configuration))))
         (when entry
           (return-from session-setting-descriptor-row (startup-settings-row name entry configuration)))))
-    (vector name (princ-to-string value)
+    (vector name (session-setting-text value)
             (setting-descriptor-unit-label spec)
             (string-downcase (symbol-name (startup-setting-descriptor-context spec)))
             (setting-descriptor-kind-label spec)
@@ -120,6 +132,9 @@
                                 (startup-setting-descriptor-minimum spec)
                                 (startup-setting-descriptor-maximum spec)
                                 (startup-setting-descriptor-unit spec)))
+      (:real
+       (handler-case (parse-real-setting spec (princ-to-string value))
+         (error () (ereport "22023" "invalid value for parameter ~s: ~s" name value))))
       (:disabled-logging
        ;; Native SQL does not emit statement logs. Accept only suppressing values.
        (let ((setting (string-downcase (princ-to-string value))))
@@ -459,6 +474,12 @@ printing and parsing the same integer for each floating-point field."
       (gethash "extra_float_digits" (backend-settings *backend*) +default-extra-float-digits+)
       +default-extra-float-digits+))
 
+(defun session-trigram-threshold ()
+  "Read the exact comparison threshold. SHOW rounds real settings to six digits."
+  (if *backend*
+      (gethash "pg_trgm.similarity_threshold" (backend-settings *backend*) +default-trigram-threshold+)
+      +default-trigram-threshold+))
+
 (defun session-extra-setting-value (name &optional (root nil root-p))
   "Return the effective setting text and a presence flag.
 Treat returned strings as read-only. They can belong to session or startup state."
@@ -487,9 +508,7 @@ Treat returned strings as read-only. They can belong to session or startup state
             (spec
              (let ((value (if present-p value (startup-setting-descriptor-boot spec)))
                    (unit (startup-setting-descriptor-unit spec)))
-               (values (cond (unit (startup-format-unit value unit))
-                             ((stringp value) value)
-                             (t (princ-to-string value))) t)))
+               (values (if unit (startup-format-unit value unit) (session-setting-text value)) t)))
             (present-p (values value t))
             (t (gethash name (backend-settings-reset *backend*)))))))))
 
