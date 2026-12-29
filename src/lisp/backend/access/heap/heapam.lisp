@@ -301,14 +301,16 @@ at 1/32 page. Smaller writes can still use every recorded gap."
   (maxalign (+ +size-of-heap-tuple-header+
                (if (find +null+ values :test #'eq) (ceiling (length values) 8) 0))))
 
+(defun plain-varlena-header-size (column length)
+  "A short header is allowed only when the payload fits and storage
+permits packing. LENGTH does not include any header bytes."
+  (if (and (<= length 126) (not (char= (pg-column-effective-storage column) #\p))) 1 4))
+
 (defun heap-varlena-header-size (value data column)
   "Return the header bytes to add to encoded DATA. An external descriptor carries its header."
   (cond ((heap-external-varlena-p value) 0)
-        ((and (not (heap-compressed-varlena-p value))
-              (not (char= (pg-column-effective-storage column) #\p))
-              (<= (length data) 126))
-         1)
-        (t 4)))
+        ((heap-compressed-varlena-p value) 4)
+        (t (plain-varlena-header-size column (length data)))))
 
 (defun heap-encode-text-with-scratch (value scratch index)
   "Encode one bounded text value into caller-owned storage for this tuple.
@@ -327,6 +329,22 @@ expose exactly the bytes written for the current value."
             (setf (fill-pointer (cdr span)) end)
             (cdr span))
           (string->bytes value)))))
+
+(defun heap-encode-varlena-payload (value type &optional text-scratch slot)
+  "Encode a non-NULL logical datum without its varlena header.
+BYTEA may alias VALUE. A text result using TEXT-SCRATCH is valid until
+the next write to SLOT. The caller handles TOAST and compression."
+  (case type
+    (:bytea (check-type value (vector (unsigned-byte 8))) value)
+    (:jsonb (sql-jsonb-to-octets value))
+    (:inet (heap-encode-inet-payload value))
+    (:numeric (sql-numeric-to-varlena-payload value))
+    ((:bit :varbit) (heap-encode-bit-payload value))
+    (otherwise
+     (let ((element (heap-varlena-array-element-type type)))
+       (cond (element (sql-varlena-array-encode value element))
+             (text-scratch (heap-encode-text-with-scratch value text-scratch slot))
+             (t (string->bytes value)))))))
 
 (defun heap-tuple-layout (values columns &optional cached-varlena scratch text-scratch)
   "Compute the exact physical layout used to form a heap tuple.
@@ -372,17 +390,7 @@ Its encoded payloads are valid until the caller reuses that scratch."
                             (heap-encode-external-varlena v)
                             (or (and (heap-compressed-varlena-p v) (heap-compressed-varlena-payload v))
                                 (aref varlena-data i)
-                                (case type
-                                  (:bytea (check-type v (vector (unsigned-byte 8))) v)
-                                  (:jsonb (sql-jsonb-to-octets v))
-                                  (:inet (heap-encode-inet-payload v))
-                                  (:numeric (sql-numeric-to-varlena-payload v))
-                                  ((:bit :varbit) (heap-encode-bit-payload v))
-                                  (otherwise
-                                   (let ((element (heap-varlena-array-element-type type)))
-                                     (cond (element (sql-varlena-array-encode v element))
-                                           (text-scratch (heap-encode-text-with-scratch v text-scratch i))
-                                           (t (string->bytes v))))))))))
+                                (heap-encode-varlena-payload v type text-scratch i)))))
                 (let* ((data (aref varlena-data i))
                        (header-size (and varlena-p (heap-varlena-header-size v data col))))
                   (when (or (null header-size) (= header-size 4))
@@ -475,6 +483,13 @@ Its encoded payloads are valid until the caller reuses that scratch."
                          (replace bytes data :start1 (+ off 4))))))))))
   bytes)
 
+(defun zeroed-heap-tuple-buffer (size destination)
+  "Reset every byte, including alignment padding. Reuse an exact-sized
+private buffer only after the previous row has been copied."
+  (if (and destination (= (length destination) size))
+      (fill destination 0)
+      (make-array size :element-type '(unsigned-byte 8) :initial-element 0)))
+
 (defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch cached-varlena)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
 Inline :bytea values are octet vectors copied into the returned tuple; callers
@@ -489,9 +504,7 @@ TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are return
 CACHED-VARLENA follows the same contract as in HEAP-TUPLE-LAYOUT."
   (multiple-value-bind (cursor offsets varlena-data infomask hoff)
       (heap-tuple-layout values columns cached-varlena layout-scratch (unless return-varlena-p text-scratch))
-    (let ((bytes (if (and destination (= (length destination) cursor))
-                     (fill destination 0)
-                     (make-array cursor :element-type '(unsigned-byte 8) :initial-element 0))))
+    (let ((bytes (zeroed-heap-tuple-buffer cursor destination)))
       (write-heap-tuple-header bytes xmin xmax cid block off (length columns) infomask hoff)
       (fill-heap-tuple bytes values columns offsets varlena-data)
       (if return-varlena-p (values bytes varlena-data) bytes))))
@@ -919,6 +932,82 @@ equality alone cannot establish the contents of a heap attribute."
                     (matching-heap-text text-sample bytes start end))
                (bytes->string bytes :start start :end end :compact-ascii-p t :reuse reuse)))))
 
+(declaim (inline inline-varlena-field-cursor))
+
+(defun inline-varlena-field-cursor (page start limit prefix aligned)
+  "Use the padded offset only when a zero byte follows the fixed prefix.
+Short varlena headers may start at the unaligned offset."
+  (let ((cursor (+ start prefix)))
+    (if (and (/= aligned prefix) (< cursor limit) (zerop (aref page cursor)))
+        (+ start aligned)
+        cursor)))
+
+(declaim (inline read-inline-heap-fixed))
+(defun read-inline-heap-fixed (page offset limit reader width)
+  "Check the tuple boundary before calling a fixed-width column reader.
+Inline this check in the page predicate to avoid a second scan callback."
+  (unless (<= (+ offset width) limit)
+    (ereport "XX001" "truncated heap attribute"))
+  (funcall reader page offset))
+
+(declaim (inline canonical-inline-heap-row-p))
+
+(defun canonical-inline-heap-row-p (page start limit infomask natts)
+  "Recognize the no-NULL current row layout used by fixed-prefix readers."
+  (let ((header (maxalign +size-of-heap-tuple-header+)))
+    (and (not (logtest +heap-hasnull+ infomask))
+         (<= (+ start header) limit (length page))
+         (= (aref page (+ start +heap-tuple-hoff-off+)) header)
+         (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
+
+(defun make-inline-value-reader (columns slot &optional span-test)
+  "Read or test a value without constructing preceding datums. Fixed
+layouts cannot locate fields beyond multiple variable-length attributes.
+Return unhandled for compressed or external data, or noncanonical rows."
+  (let* ((natts (length columns))
+         (column (aref columns slot))
+         (type (pg-column-type column))
+         (reader (fixed-heap-column-reader column))
+         (width (column-fixed-size column))
+         (alignment (column-align column))
+         (first (or (position-if-not #'column-fixed-size columns :end slot) slot))
+         (prefix (heap-fixed-prefix-end columns first))
+         (steps (loop for i from first below slot
+                      for col = (aref columns i)
+                      for size = (column-fixed-size col)
+                      unless (or size (heap-varlena-type-p (pg-column-type col)))
+                        do (return-from make-inline-value-reader nil)
+                      collect (cons size (column-align col)))))
+    (declare (type fixnum natts prefix alignment))
+    (when (or reader span-test (member type '(:numeric :varchar :text)))
+      (lambda (page start limit infomask)
+        (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                 (type fixnum start limit infomask)
+                 (inline page-u16 page-u32 maxalign heap-inline-varlena-range)
+                 (optimize (speed 3)))
+        (block read-column
+          (unless (canonical-inline-heap-row-p page start limit infomask natts)
+            (return-from read-column nil))
+          (let ((cursor prefix))
+            (declare (type fixnum cursor))
+            (flet ((payload (align)
+                     (declare (type fixnum align))
+                     (let ((offset (inline-varlena-field-cursor page start limit cursor (align-up cursor align))))
+                       (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
+                         (unless begin (return-from read-column nil))
+                         (values begin end)))))
+              (declare (inline payload))
+              (loop for (size . align) in steps
+                    do (setf cursor (if size (+ (align-up cursor align) size)
+                                        (- (nth-value 1 (payload align)) start))))
+              (values (if reader
+                          (read-inline-heap-fixed page (+ start (align-up cursor alignment)) limit reader width)
+                          (multiple-value-bind (begin end) (payload alignment)
+                            (if span-test
+                                (funcall span-test page begin end)
+                                (decode-plain-heap-value page begin end type slot nil nil nil nil nil))))
+                      t))))))))
+
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
                                           (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots text-sample inline-text-reader)
   "Return values, XIDs, command ID, infomask, and successor TID.
@@ -1156,11 +1245,6 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
   "Space needed for a formed tuple and a new line pointer."
   (+ +size-of-item-id+ (maxalign (length tuple))))
 
-(defun init-insert-heap-page ()
-  "Initialize a new heap page from a retired private buffer when available."
-  (let ((page (wal-take-recycled-dirty-page)))
-    (if page (page-init page) (page-init))))
-
 (defun call-with-heap-insert-target (node fsm required function &optional bulk-p)
   "Call FUNCTION with an owned page, its block and whether slots can be reused.
 An FSM entry is a hint. Read and test the actual page after taking its lock.
@@ -1187,7 +1271,7 @@ Return the chosen block and the callback's non-NIL result."
         (when result (return-from call-with-heap-insert-target (values block result))))))
   (with-heap-page-lock (node :extension)
     (let ((block (buf-nblocks node)))
-      (values block (or (funcall function (init-insert-heap-page) block nil)
+      (values block (or (funcall function (wal-init-private-page) block nil)
                         (ereport "54000" "row is too large for a heap page"))))))
 
 (defun heapam-insert (relfilenode columns values xmin cid &key maintenance-p)
@@ -1997,7 +2081,7 @@ transaction lookups. Still exclude invalidated subtransaction inserts."
                  (eq (funcall callback block offnum) :stop))
         (return-from scan-visible-page-tids :stop)))))
 
-(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader tid-only-p (blocks :all))
+(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader tid-only-p claim-pages-p (blocks :all))
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
 PREFILTER receives values from a narrow deformation using zero-based DEMAND.
 Only tuples passing PREFILTER reach the main deformation. DECODE-THROUGH is the
@@ -2009,6 +2093,8 @@ values vector instead of an HTUP and must consume it before returning.
 Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPLE.
 With TID-ONLY-P, pass the block and line-pointer number of each visible raw match as two
 arguments. The caller must retain its snapshot while using these locations.
+CLAIM-PAGES-P lets a batched DELETE consult private read-ahead again
+when taking an owned copy of a page to edit.
 BLOCKS may restrict a scan to a sorted list of distinct heap blocks after
 a bounded index probe. An empty list means no matches. A function
 supplies distinct blocks in order and returns NIL at end of scan."
@@ -2017,6 +2103,8 @@ supplies distinct blocks in order and returns NIL at end of scan."
   (let* ((nblocks (when (eq blocks :all) (buf-nblocks relfilenode)))
          (handle (make-buf-page-handle))
          (window (when nblocks (make-sequential-scan-window nblocks)))
+         ;; Only single-page DELETE claims regularly revisit these blocks.
+         (*smgr-claim-window* (and claim-pages-p window))
          ;; Only the current writer's retained snapshot can use this shortcut.
          ;; Newly created map pages can be ignored for the rest of the scan.
          (mapped (if (and tid-only-p *backend* (>= (or (backend-xid *backend*) 0) +first-normal-xid+)

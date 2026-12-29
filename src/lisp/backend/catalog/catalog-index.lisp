@@ -70,7 +70,7 @@ dependencies independent of INCLUDE for ALTER COLUMN TYPE."
 
 (defun index-leaf-format (table keys include)
   "The tagged key can return lossless scalar representations. A key
-that normalizes values, such as numeric, needs an independent copy.
+that normalizes values, such as numeric, needs additional typed data.
 Expression indexes can store included values but cannot supply a scan."
   (let ((columns (pg-class-columns table)))
     (flet ((type-at (attnum) (pg-column-type (aref columns (1- attnum)))))
@@ -103,6 +103,37 @@ Expression indexes can store included values but cannot supply a scan."
   (floor (- +blcksz+ (maxalign (+ +size-of-page-header+ +size-of-item-id+))) 16)
   "C heaptoast.h TOAST_INDEX_TARGET: one sixteenth of MaxHeapTupleSize.")
 
+(defun index-inherited-compression-p (physical)
+  "An existing datum can remain compressed after SET STORAGE changes
+the policy for new values. External values have already been detoasted
+and checked by the heap reader before index encoding."
+  (or (heap-compressed-varlena-p physical)
+      (and (heap-external-varlena-p physical)
+           (< (logand (heap-external-varlena-external-info physical) #x3fffffff)
+              (- (heap-external-varlena-raw-size physical) 4)))))
+
+(defun index-compression-payload (column value &key key inherited)
+  "Return the datum bytes when index_form_tuple would try compression.
+Do not form a second tuple just to measure a known short value. A
+comparison key includes at least a tag and two terminator bytes for
+text and bytea. SBCL base strings are ASCII. A fixnum coefficient needs
+at most six base-10000 groups, including the scale alignment digits."
+  (let ((type (pg-column-type column)))
+    (when (and (not (eq value +null+)) (heap-varlena-type-p type)
+               (or inherited
+                   (and (case type
+                          ((:text :varchar :bytea)
+                           (> (cond (key (1+ (length key)))
+                                    ((or (eq type :bytea) (typep value 'base-string)) (+ (length value) 4))
+                                    (t (+ (* 4 (length value)) 4)))
+                              +toast-index-target+))
+                          (:numeric (and (not (sql-numeric-special-p value))
+                                         (not (typep (sql-numeric-coefficient value) 'fixnum))))
+                          (otherwise t))
+                        (find (pg-column-effective-storage column) "xm"))))
+      (let ((raw (heap-encode-varlena-payload value type)))
+        (when (or inherited (> (+ (length raw) 4) +toast-index-target+)) raw)))))
+
 (defun index-storage-key (index table values &optional physical-values)
   "Encode VALUES, retaining independently compressed eligible column segments.
 The segments preserve their storage representation across B-tree page rewrites."
@@ -120,22 +151,8 @@ The segments preserve their storage representation across B-tree page rewrites."
           for raw = (or (encode-single-index-component value type)
                         (encode-index-key (list value) (list type)))
           for physical = (and column physical-values (aref physical-values (1- key)))
-          for inherited-compression-p = (or (heap-compressed-varlena-p physical)
-                                            (and (heap-external-varlena-p physical)
-                                                 (< (logand (heap-external-varlena-external-info physical) #x3fffffff)
-                                                    (- (heap-external-varlena-raw-size physical) 4))))
-          for compressed = (and (or inherited-compression-p
-                                    (and column (find (pg-column-effective-storage column) "xm")
-                                         (not (eq value +null+))
-                                         ;; The key tag and terminator add at least three bytes.
-                                         ;; The heap varlena header adds four bytes.
-                                         (not (and (member type '(:bytea :text :varchar))
-                                                   (<= (1+ (length raw)) +toast-index-target+)))
-                                         (multiple-value-bind (size offsets payloads mask)
-                                             (heap-tuple-layout (vector value) (vector column))
-                                           (declare (ignore size offsets mask))
-                                           (let ((payload (aref payloads 0)))
-                                             (and payload (> (+ (length payload) 4) +toast-index-target+))))))
+          for compressed = (and (or (index-inherited-compression-p physical)
+                                    (and column (index-compression-payload column value :key raw)))
                                 (pglz-compress raw))
           do (when (and single-value-p (not compressed))
                (return-from index-storage-key raw))
@@ -164,43 +181,93 @@ The segments preserve their storage representation across B-tree page rewrites."
 
 (defun index-tuple-columns (index table)
   "Store included values and keys whose comparison bytes lose information.
-Duplicating lossless keys can make a legal wide index tuple exceed the
-page limit. Computed keys do not participate in index-only scans."
+Numeric keys need only an int2 display scale alongside the ordered
+digits. Numeric INCLUDE attributes have no key, so store them in full.
+Computed keys do not participate in index-only scans."
   (let ((columns (pg-class-columns table)))
-    (flet ((column (attnum) (aref columns (1- attnum))))
-      (map 'vector #'column
-           (append (remove-if (lambda (attnum)
-                                (btree-return-key-layout (pg-column-type (column attnum))))
-                              (pg-index-columns index))
-                   (pg-index-include-columns index))))))
+    (coerce
+     (append (loop for attnum in (pg-index-columns index)
+                   for column = (aref columns (1- attnum))
+                   for type = (pg-column-type column)
+                   unless (btree-return-key-layout type)
+                     collect (if (eq type :numeric)
+                                 (make-pg-column :attnum attnum :type :int2)
+                                 column))
+             (loop for attnum in (pg-index-include-columns index)
+                   collect (aref columns (1- attnum))))
+     'vector)))
 
-(defun index-return-layout (index table)
-  "Map the return image and reversible key components to heap slots."
+(defun index-return-layout (index table &key image-only-p)
+  "Map the return image and reversible key components to heap slots.
+IMAGE-ONLY-P requires a consumer that needs no comparison key values."
   (let* ((columns (pg-class-columns table))
-         (keys (map 'vector (lambda (attnum) (aref columns (1- attnum)))
-                    (pg-index-columns index)))
+         (keys (unless image-only-p
+                 (map 'vector (lambda (attnum) (aref columns (1- attnum)))
+                      (pg-index-columns index))))
          (image (when (index-stores-tuple-p index) (index-tuple-columns index table))))
     (make-btree-return-layout
      :width (length columns)
-     :keys (when (some (lambda (column) (btree-return-key-layout (pg-column-type column))) keys)
-             keys)
-     :image image :buffer (when image (make-array (length image))))))
+     :keys (when keys (btree-return-key-fields keys))
+     :image (when image (bind-index-return-image image))
+     :buffer (when image (make-array (length image))))))
 
-(defun index-return-value (column value)
+(defun index-return-value (column value &optional physical)
   "Try inline compression at TOAST_INDEX_TARGET as in index_form_tuple.
 The ordinary heap planner works toward a whole-row target and may use
 external pointers, which cannot be stored here."
   (when (heap-external-varlena-p value)
     (ereport "XX000" "unmaterialized external value in index tuple"))
-  (when (and (not (eq value +null+))
-             (heap-varlena-type-p (pg-column-type column))
-             (find (pg-column-effective-storage column) "xm")
-             (or (not (vectorp value)) (> (+ (* 4 (length value)) 4) +toast-index-target+)))
-    (let ((raw (aref (nth-value 2 (heap-tuple-layout (vector value) (vector column))) 0)))
-      (when (> (+ (length raw) 4) +toast-index-target+)
-        (let ((compressed (toast-compress-datum raw)))
-          (when compressed (return-from index-return-value compressed))))))
-  value)
+  (when (heap-compressed-varlena-p physical)
+    (return-from index-return-value physical))
+  ;; TOAST may have compressed a small datum before moving it out
+  ;; of line. Restore that representation even after SET STORAGE.
+  ;; The index threshold applies only to a new compression attempt.
+  (let ((raw (index-compression-payload column value :inherited (index-inherited-compression-p physical))))
+    (or (and raw (toast-compress-datum raw)) value)))
+
+(defun index-scale-column-p (column table)
+  "Only numeric keys have a different type in the return image."
+  (and (eq (pg-column-type column) :int2)
+       (eq (pg-column-type (aref (pg-class-columns table) (1- (pg-column-attnum column)))) :numeric)))
+
+(defun index-tuple-values (table columns row &optional physical (buffer (make-array (length columns))))
+  "Gather the typed image in index order. BUFFER can be reused after
+forming the tuple because the tuple writer owns the output octets."
+  (loop for column across columns for i from 0
+        for slot = (1- (pg-column-attnum column))
+        for value = (aref row slot)
+        do (setf (svref buffer i)
+                 (cond ((eq value +null+) +null+)
+                       ((index-scale-column-p column table)
+                        (if (sql-numeric-special-p value) 0 (sql-numeric-scale value)))
+                       (t (index-return-value column value (and physical (aref physical slot)))))))
+  buffer)
+
+(defun index-key-with-return-tuple (index table row key tuple &optional physical)
+  "Also enforce the PostgreSQL size limit on a wide numeric key.
+Its ordered digits can occupy less space than a packed Numeric datum.
+Near the limit, measure the original attributes in index order as in
+index_form_tuple, replacing the aligned heap header with the index header.
+The native page limit applies independently in BTREE-KEY-WITH-TUPLE."
+  ;; Even the most compact digit groups save less than half the
+  ;; space of packed Numeric. Avoid a second layout for ordinary keys.
+  (when (and (> (+ (length (btree-logical-key key)) (length tuple))
+                (floor +btree-max-return-item-size+ 2))
+             (loop for attnum in (pg-index-columns index)
+                     thereis (eq (pg-column-type (aref (pg-class-columns table) (1- attnum))) :numeric)))
+    (let* ((columns (map 'vector (lambda (n) (aref (pg-class-columns table) (1- n)))
+                         (append (pg-index-columns index) (pg-index-include-columns index))))
+           (values (index-tuple-values table columns row physical)))
+      (multiple-value-bind (size offsets data mask header) (heap-tuple-layout values columns)
+        (declare (ignore offsets data))
+        (let ((index-header (if (logtest mask +heap-hasnull+) 16 8)))
+          (when (> (maxalign (+ index-header (- size header))) +btree-max-return-item-size+)
+            (ereport "54000" "index row size exceeds btree maximum ~d" +btree-max-return-item-size+))))))
+  ;; Keep the aligned datum offsets and null bitmap from the heap codec.
+  ;; The version tag and attribute count are the first words on disk.
+  (let ((image (subseq tuple +btree-return-prefix+)))
+    (page-set-u16 image 0 +btree-return-tag+)
+    (btree-key-with-tuple key image)))
 
 (defun index-row-storage-key (index table keys row &optional physical)
   "Use the comparison codec for navigation and the heap datum codec for
@@ -209,10 +276,10 @@ ROW is the logical row. No heap storage descriptor can outlive it here."
   (let ((key (index-storage-key index table keys physical)))
     (if (index-stores-tuple-p index)
         (let* ((columns (index-tuple-columns index table))
-               (values (map 'vector (lambda (column)
-                                      (index-return-value column (aref row (1- (pg-column-attnum column)))))
-                            columns)))
-          (btree-key-with-tuple key (form-heap-tuple values columns +btree-return-v1+ 0 0 0 0)))
+               (values (index-tuple-values table columns row physical)))
+          (index-key-with-return-tuple index table row key
+                                       (form-heap-tuple values columns 0 0 0 0 0)
+                                       physical))
         key)))
 
 ;;; ---- DDL helpers (caller holds the write lock) ----

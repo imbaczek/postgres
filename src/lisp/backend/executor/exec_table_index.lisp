@@ -41,10 +41,10 @@ read lease to protect the index lookup."
   (some (lambda (attnum) (heap-external-varlena-p (aref values (1- attnum)))) columns))
 
 (defun index-build-physical-values (index tuple)
-  "Save compression and external metadata for plain index keys."
+  "Save compression and external metadata for plain keys and INCLUDE."
   (let ((values (htup-values tuple))
         (compressed (htup-physical-compressed tuple))
-        (keys (index-key-specifications index)))
+        (keys (index-attribute-specifications index)))
     (when (some (lambda (key)
                   (and (integerp key)
                        (let ((slot (1- key)))
@@ -308,9 +308,10 @@ for each int8 and timestamp value in FIXED-INDEX-KEY-COMPONENT."
               (write-fixed-index-key-component key at tag bits width)))))))
 
 (defun bind-composite-build-key (keys columns layout)
-  "Encode plain columns into one retained key. INDEX-STORAGE-KEY also
-handles independently compressed segments. Canonical fixed fields need
-only one tag and the ordered bits per component."
+  "Bind the key writers for fixed-size components. LAYOUT supplies
+offsets into a canonical heap page. Without it, read the slots of
+a row already decoded for a covering tuple. Defer NULLs, varying
+widths and encodings with a different width to INDEX-STORAGE-KEY."
   (let ((size 0)
         (parts nil))
     (dolist (key keys)
@@ -320,16 +321,17 @@ only one tag and the ordered bits per component."
              (type (pg-column-type column))
              (width (column-fixed-size column)))
         ;; Exclude fixed heap types without a scalar B-tree component.
-        (when (member type '(:name :uuid :timetz :xid))
+        (when (or (not width) (member type '(:name :uuid :timetz :xid)))
           (return-from bind-composite-build-key nil))
-        (push (list (aref (cdr layout) slot) (bind-fixed-index-writer column) size) parts)
+        (push (list (if layout (aref (cdr layout) slot) slot) (bind-fixed-index-writer column) size) parts)
         (incf size (1+ width))))
     (setf parts (nreverse parts))
-    (lambda (page off)
+    (lambda (source off)
       (let ((key (index-key-buffer size nil)))
         (loop for (field write position) in parts
-              for value = (funcall (cdr field) page (+ off (car field)))
-              unless (funcall write key position value) return nil
+              for value = (if layout (funcall (cdr field) source (+ off (car field)))
+                              (svref source field))
+              unless (and (not (eq value +null+)) (funcall write key position value)) return nil
                 finally (return key))))))
 
 (defun index-build-insert-mask (page off len my-xid)
@@ -419,6 +421,85 @@ can return a prefilter that still needs a residual expression."
              (or (eq (first (third predicate)) :col)
                  (eq (first (fourth predicate)) :col)))
     (bind-leading-integer-comparison predicate)))
+
+(defun bind-inline-covering-suffix (table image last row)
+  "Prepare a covering image ending in one short, inline datum.
+The ordinary tuple writer re-encodes the logical value. A build may
+copy the validated datum, including its length word, when both layouts
+use the same representation. Decline altered storage, compressed or
+external datums, and anything that might require index compression."
+  (let* ((columns (pg-class-columns table))
+         (column (aref columns last))
+         (type (pg-column-type column))
+         (n (length image))
+         (fixed (and (plusp n) (subseq image 0 (1- n))))
+         (prefix (and fixed (eq column (aref image (1- n)))
+                      (member type '(:bytea :text :varchar :numeric))
+                      (every #'column-fixed-size fixed)
+                      (notany #'pg-column-dropped-p columns)
+                      (make-fixed-heap-row-layout (subseq columns 0 last))))
+         (read (and prefix (make-scan-slot-reader columns row nil nil prefix))))
+    (when read
+      (let ((values (make-array (length fixed) :initial-element 0))
+            (scratch nil))
+        (multiple-value-bind (size offsets data image-mask hoff) (heap-tuple-layout values fixed)
+          (lambda (page off limit infomask)
+            (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+                       (funcall read page off limit infomask))
+              (let ((pos (inline-varlena-field-cursor page off limit (car prefix)
+                                                      (align-up (car prefix) (column-align column)))))
+                (multiple-value-bind (begin end) (heap-inline-varlena-range page pos limit t)
+                  (when (and begin (<= (+ 4 (- end begin)) +toast-index-target+)
+                             (= (- begin pos) (plain-varlena-header-size column (- end begin)))
+                             (case type
+                               (:bytea t)
+                               (:numeric (sql-numeric-from-varlena-payload page :start begin :end end))
+                               (otherwise (%utf8-span-valid-p page begin end))))
+                    (let* ((start (if (= 1 (- begin pos)) size (align-up size (column-align column))))
+                           (length (+ start (- end pos))))
+                      (setf scratch (zeroed-heap-tuple-buffer length scratch))
+                      (write-heap-tuple-header scratch 0 0 0 0 0 n (logior image-mask +heap-hasvarwidth+) hoff)
+                      (fill-heap-tuple scratch (index-tuple-values table fixed row nil values) fixed offsets data)
+                      (replace scratch page :start1 start :start2 pos :end2 end))))))))))))
+
+(defun make-covering-index-build-reader (idx table my-xid)
+  "Bind the image writer once for plain covering keys. The raw fixed
+key reader cannot preserve typed values. Decode only through the last
+input and leave pruning, compression provenance and external access
+to the full heap path."
+  (unless (or (pg-index-predicate idx) (pg-index-expression-keys idx))
+    (let* ((columns (pg-class-columns table))
+           (last (1- (reduce #'max (index-build-input-columns idx))))
+           (row (make-array (length columns)))
+           (prefix (unless (some #'pg-column-dropped-p columns)
+                     (make-fixed-heap-row-layout (subseq columns 0 (1+ last)))))
+           (read-prefix (make-scan-slot-reader columns row nil nil prefix))
+           (encode (bind-composite-build-key (pg-index-columns idx) columns nil))
+           (image (index-tuple-columns idx table))
+           (suffix (and encode (bind-inline-covering-suffix table image last row)))
+           (n (length image))
+           (values (make-array n))
+           (scratch nil)
+           (writer (make-heap-batch-writer image 0 0
+                                           (cons (make-array n) (make-array n))
+                                           (make-array n :initial-element nil))))
+      (lambda (page off len)
+        (let ((mask (index-build-insert-mask page off len my-xid)))
+          (when mask
+            (or (when suffix
+                  (let* ((tuple (funcall suffix page off (+ off len) mask))
+                         (key (and tuple (funcall encode row nil))))
+                    (when key (index-key-with-return-tuple idx table row key tuple))))
+                (multiple-value-bind (input compressed external)
+                    (if (and read-prefix (funcall read-prefix page off (+ off len) mask))
+                        row
+                        (deform-heap-tuple page columns :start off :limit (+ off len)
+                          :destination row :metadata :compression :decode-through last))
+                  (unless (or compressed external)
+                    (index-key-with-return-tuple idx table input
+                                                 (or (and encode (funcall encode input nil))
+                                                     (index-storage-key idx table (index-values idx input)))
+                                                 (setf scratch (funcall writer (index-tuple-values table image input nil values) scratch))))))))))))
 
 (defun make-index-build-key-reader (idx columns my-xid)
   "Read plain columns or one native integer call on canonical fixed rows.
@@ -542,11 +623,14 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
          (columns (pg-class-columns table))
          (handle (make-buf-page-handle))
          (end (or past-block (buf-nblocks heap)))
-         (*smgr-read-window* (when value-slot (make-sequential-scan-window end first-block)))
+         (*smgr-read-window* (when (or value-slot keys-only)
+                               (make-sequential-scan-window end first-block)))
          (replacement (current-relation-replacement heap :main))
          (scratch (cond (*smgr-read-window* (smgr-read-window-scratch *smgr-read-window*))
                         (replacement (make-page))))
          (reader (cond (value-slot (make-index-build-column-reader table value-slot snapshot my-xid))
+                       ((and keys-only (index-stores-tuple-p idx))
+                        (make-covering-index-build-reader idx table my-xid))
                        (keys-only (make-index-build-key-reader idx columns my-xid))))
          (filter (unless reader (index-build-raw-filter idx columns)))
          (predicate-columns (index-build-predicate-columns idx)))
@@ -584,8 +668,8 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
   "Preserve physical TID order within each key. Relink the existing conses for
 short equal-width keys. The executor's integer-pair radix sort requires two
 signed key vectors and a permutation workspace, which this spool lacks."
-  (let* ((sample (caar entries))
-         (width (and (vectorp sample) (length sample)))
+  (let* ((sample (btree-logical-key (caar entries)))
+         (width (length sample))
          (prefix width)
          (comparisons 0))
     (flet ((general-sort ()
@@ -593,9 +677,9 @@ signed key vectors and a permutation workspace, which this spool lacks."
                                     (when (zerop (logand (incf comparisons) 4095))
                                       (check-for-interrupts))
                                     (key< (first a) (first b))))))
-      (unless (and width (<= width 24) (>= budget 4160))
+      (unless (and (<= width 24) (>= budget 4160))
         (return-from sort-private-index-entries (general-sort)))
-      (loop for (key) in entries for index from 0
+      (loop for (stored) in entries for key = (btree-logical-key stored) for index from 0
             do (when (zerop (logand index 4095)) (check-for-interrupts))
                (unless (= (length key) width)
                  (return-from sort-private-index-entries (general-sort)))
@@ -609,7 +693,7 @@ signed key vectors and a permutation workspace, which this spool lacks."
                ;; Each pass preserves the order established by lower bytes.
                (loop for index from 0 while entries
                      for cell = entries
-                     for digit = (aref (caar cell) offset)
+                     for digit = (aref (btree-logical-key (caar cell)) offset)
                      do (when (zerop (logand index 4095)) (check-for-interrupts))
                         (setf entries (cdr cell))
                         (if (aref heads digit)
@@ -624,70 +708,90 @@ signed key vectors and a permutation workspace, which this spool lacks."
 
 (defun write-index-build-run (entries width register-run)
   "Spill sorted fixed-width keys, ordered TIDs and CRC32C. Use the
-leaf item's two-byte key field for the count while on disk since
-the key width is constant. The SQL sort codec would wrap ordered
-bytes in SQL values and sort envelopes."
+leaf item's key-length field for the posting count or typed image
+length. Each run has one format and a known comparison width. A SQL
+sort envelope would require decoding those ordered bytes."
+  (declare (type fixnum width) (optimize (speed 3)))
   (with-query-temp-output (path output t register-run)
     (let ((buffer (make-query-sort-spill-buffer))
           (used 0))
+      (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+               (type fixnum used))
       (loop for (key . tid) in entries
             for posting = (vectorp tid)
-            for size = (if posting (length tid) (+ width 8))
+            for tuple of-type (or null (simple-array (unsigned-byte 8) (*))) = (btree-return-tuple key)
+            for size of-type fixnum = (if posting (length tid) (+ width 8 (length tuple)))
             do (when (> (+ used size 4) (length buffer))
                  (check-for-interrupts)
                  (write-compact-sort-spill-frame output path buffer 0 used)
                  (setf used 0))
                (if posting
                    (progn
-                     (replace buffer tid :start1 used)
+                     (replace buffer (the (simple-array (unsigned-byte 8) (*)) tid) :start1 used)
                      (page-set-u16 buffer used (truncate (- size width 2) 6)))
                    (let ((offset (+ used width 2)))
-                     (page-set-u16 buffer used 1)
-                     (replace buffer key :start1 (+ used 2))
-                     (btree-write-packed-tid buffer offset tid)))
+                     (page-set-u16 buffer used (if tuple (length tuple) 1))
+                     (replace buffer (the (simple-array (unsigned-byte 8) (*)) (btree-logical-key key)) :start1 (+ used 2))
+                     (btree-write-packed-tid buffer offset tid)
+                     (when tuple (replace buffer tuple :start1 (+ offset 6)))))
                (page-set-u32 buffer (+ used size) (wal-crc32 buffer used (+ used size)))
                (incf used (+ size 4)))
       (when (plusp used)
         (write-compact-sort-spill-frame output path buffer 0 used)))
     path))
 
-(defun load-index-build-runs (node runs width count)
-  "Merge plain nonunique keys directly into unpublished B-tree leaves.
+(defun load-index-build-runs (node runs width count &optional tuple-p)
+  "Merge nonunique keys directly into unpublished B-tree leaves.
 Runs cover consecutive stretches of the heap, so the first physical
 TID orders a whole posting against the same key from another run."
+  (declare (type (integer 0 24) width) (inline page-u16 page-u32) (optimize (speed 3)))
   (let* ((start (+ width 2))
          (minimum (+ start 6 4))
          (limit (btree-posting-span-limit width)))
-    (labels ((read-entry (input buffer)
+    (labels ((read-entry (input buffer consumed)
+               (declare (type (simple-array (unsigned-byte 8) (*)) buffer))
                (let ((end (read-sequence buffer input :end minimum)))
                  (when (zerop end) (return-from read-entry +query-spill-eof+))
                  (unless (= end minimum) (error "Truncated index build run"))
-                 (let* ((n (page-u16 buffer 0))
-                        (size (+ start (* 6 n))))
-                   (unless (<= 1 n limit) (error "Invalid index build run count"))
-                   (when (and (> n 1)
+                 (let* ((field (page-u16 buffer 0))
+                        (n (if tuple-p 1 field))
+                        (size (+ start (* 6 n) (if tuple-p field 0))))
+                   (unless (if tuple-p
+                               (and (>= field +btree-return-header-size+)
+                                    (<= size +btree-max-return-item-size+))
+                               (<= 1 n limit))
+                     (error "Invalid index build run count"))
+                   (when (and (> (+ size 4) end)
                               (/= (+ size 4) (read-sequence buffer input :start end :end (+ size 4))))
                      (error "Truncated index build run"))
                    (unless (= (page-u32 buffer size) (wal-crc32 buffer 0 size))
                      (error "Index build run checksum mismatch"))
                    (account-compact-spill-read input (+ size 4))
                    (decf count n)
-                   (let ((key (subseq buffer 2 start)))
-                     (if (= n 1)
-                         (cons key (btree-tid-key (page-u32 buffer start)
-                                                  (page-u16 buffer (+ start 4))))
-                         (progn
-                           (page-set-u16 buffer 0 (logior width +btree-posting-flag+))
-                           (cons key (subseq buffer 0 size))))))))
+                   (let* ((entry (or consumed (cons (make-array width :element-type '(unsigned-byte 8)) nil)))
+                          (old (cdr entry)))
+                     (replace (the (simple-array (unsigned-byte 8) (*)) (car entry)) buffer :start2 2 :end2 start)
+                     (cond
+                       ((and (not tuple-p) (= n 1))
+                        (setf (cdr entry) (btree-read-packed-tid buffer start)))
+                       (t
+                        (when (and tuple-p (not (btree-return-header-p buffer (+ start 6) size)))
+                          (error "Invalid return tuple in index build run"))
+                        (page-set-u16 buffer 0 (logior width (if tuple-p +btree-return-flag+ +btree-posting-flag+)))
+                        (setf (cdr entry) (if (and (vectorp old) (= (length old) size))
+                                              (replace (the (simple-array (unsigned-byte 8) (*)) old) buffer :end2 size)
+                                              (subseq buffer 0 size)))))
+                     entry))))
              (first-tid (entry)
                (let ((tid (cdr entry)))
                  (if (vectorp tid)
-                     (btree-tid-key (page-u32 tid start) (page-u16 tid (+ start 4)))
+                     (locally (declare (type (simple-array (unsigned-byte 8) (*)) tid))
+                       (btree-read-packed-tid tid start))
                      tid)))
              (before-p (left right)
-               (let ((order (key-compare (car left) (car right))))
+               (let ((order (compare-octet-vector-to-span (car left) (car right) 0 width)))
                  (if (zerop order) (< (first-tid left) (first-tid right)) (minusp order)))))
-      (let ((iterator (make-query-sort-merge-iterator runs nil :read-item #'read-entry
+      (let ((iterator (make-query-sort-merge-iterator runs nil :reuse-mode t :read-item #'read-entry
                                                                :item-less-p #'before-p)))
         (flet ((next ()
                  (let ((entry (sql-iterator-next iterator)))
@@ -718,12 +822,13 @@ precede the first page write so the ordinary scan starts on an empty tree."
   (let* ((node (pg-index-relfilenode idx))
          (memory (effective-query-work-memory-bytes))
          (tuple-p (index-stores-tuple-p idx))
-         (postings-p (and detached-p (not tuple-p) (not (pg-index-unique-p idx))))
+         (mergeable-p (and detached-p (not (pg-index-unique-p idx))))
+         (postings-p (and mergeable-p (not tuple-p)))
          ;; Reserve 64 KiB for output, radix buckets and run metadata.
          ;; During merge, allow 128 KiB per input for buffering and
          ;; cap the run count so parent downlinks fit as leaves drain.
          ;; A finite temp quota must not displace WAL scratch space.
-         (fan-in (if (and postings-p (not (effective-query-temp-file-limit *backend*)))
+         (fan-in (if (and mergeable-p (not (effective-query-temp-file-limit *backend*)))
                      (min 32 (floor memory 131072)) 0))
          (limit (if (>= fan-in 2) (- memory 65536) memory))
          (budget limit)
@@ -750,10 +855,13 @@ precede the first page write so the ordinary scan starts on an empty tree."
                         result))))
              (spill ()
                ;; Bound open inputs and parent downlinks during the merge.
-               ;; Fixed widths keep the per-page minimum occupancy predictable.
-               (unless width (setf width (length (caar entries))))
+               ;; Use fixed-width uncompressed comparison keys. Return
+               ;; tuples vary in length but never form part of a downlink.
+               (unless width (setf width (length (btree-logical-key (caar entries)))))
                (unless (and (<= width 24)
-                            (every (lambda (entry) (= (length (car entry)) width)) entries))
+                            (loop for (key) in entries
+                                  always (and (= (length (btree-logical-key key)) width)
+                                              (not (btree-segmented-payload key)))))
                  (return-from try-private-index-build nil))
                (write-index-build-run (sorted) width (lambda (path) (push path runs)))
                (setf budget limit entries nil ordered t))
@@ -783,7 +891,7 @@ precede the first page write so the ordinary scan starts on an empty tree."
         (unwind-protect
              (progn
                (map-index-build-entries idx table snapshot removal-horizon #'collect-key :keys-only t :detached-p detached-p)
-               (cond (runs (spill) (load-index-build-runs node runs width count))
+               (cond (runs (spill) (load-index-build-runs node runs width count tuple-p))
                      (entries (btree-build-private node (sorted) :detached-p detached-p)))
                t)
           (dolist (path runs) (delete-query-temp-file path)))))))

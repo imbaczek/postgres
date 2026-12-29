@@ -154,6 +154,27 @@
                 (rove:ok (equalp values #(3 9)))
                 (rove:ok (equalp bytes (form-heap-tuple #(3 9) columns 3 0 0 0 0)))))))))
 
+(rove:deftest update-batch-copies-typed-scalars
+    (with-joined-dml-test-catalog
+        (let* ((table (gethash "dst" (database-tables database)))
+               (columns (pg-class-columns table))
+               (column (aref columns 1)))
+          (loop for (type val) in '((:numeric "1234.0100") (:uuid "7f73dc75-12bb-43ca-9fb9-000000000240")
+                                    (:bool "true") (:timetz "02:08:59+01"))
+                do (setf (pg-column-type column) type (pg-column-typmod column) -1)
+                   (let* ((sql (format nil "UPDATE dst SET v='~a' WHERE id%16=0" val))
+                          (sets (getf (prepare-dml-subqueries (first (parse-statements sql))) :sets))
+                          (writer (make-inline-update-workspace columns 3))
+                          (original (vector 16 +null+))
+                          (old (make-htup :values original))
+                          (rows (prepare-inline-update-rows table (list old) sets 3 writer))
+                          (value (subquery-update-values table sets original)))
+                     (rove:ok (every #'inline-update-assignment-p sets))
+                     (rove:ok (eq +null+ (aref original 1)))
+                     (rove:ok (equalp (caar rows) value))
+                     (rove:ok (equalp (second (first rows))
+                                      (form-heap-tuple value columns 3 0 (backend-command-id *backend*) 0 0))))))))
+
 (rove:deftest update-batches-only-direct-text-concatenation
     (with-joined-dml-test-catalog
         (let* ((table (gethash "dst" (database-tables database)))
@@ -325,6 +346,62 @@
                        for offset = (page-get-lp page slot)
                        do (rove:ok (= (if (zerop (mod (+ block slot) 3)) 44 0)
                                       (page-u32 page (+ offset +heap-tuple-xmax-off+))))))))))))
+
+(rove:deftest sparse-update-reuses-spilled-source-pages
+    (call-with-queued-clog-test
+     (lambda ()
+       (with-joined-dml-test-catalog
+           (let* ((*wal-fpw-state* nil)
+                  (*logical-capture-xid-modes* (make-hash-table))
+                  (*session-dml-scratch* (make-dml-scratch))
+                  (*wal-transaction-buffers* (make-wal-transaction-buffers))
+                  (*wal-dirty-resident-limit-pages* 0)
+                  (*wal-dirty-page-recycle-pool* nil)
+                  (*smgr-clean-limit-pages* 0)
+                  (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 0))
+                  (table (gethash "dst" (database-tables database)))
+                  (columns (pg-class-columns table))
+                  (node (pg-class-relfilenode table))
+                  (prepared (prepare-dml-subqueries
+                             (first (parse-statements "UPDATE dst SET v=99 WHERE id%2=0"))))
+                  (validate (symbol-function 'validate-heap-page-claims))
+                  (seen nil) (count nil))
+             (setf (backend-xid *backend*) 44 (gethash 44 *logical-capture-xid-modes*) :skip)
+             (smgr-create node)
+             (dotimes (block 24)
+               (let ((page (page-init)))
+                 (heap-page-add-tuple page (form-heap-tuple (vector (* 2 block) block) columns +frozen-xid+ 0 0 0 0) block nil)
+                 (smgr-write node block page)))
+             (unwind-protect
+                  (progn
+                    (setf (symbol-function 'validate-heap-page-claims)
+                          (lambda (&rest args)
+                            (multiple-value-bind (items page) (apply validate args)
+                              (push page seen)
+                              (values items page))))
+                    (setf count (call-with-maintenance-statement
+                                 (lambda ()
+                                   (stream-update-candidates prepared table node 44
+                                                             (lambda (&rest args) (error "Unexpected scalar UPDATE ~s" args))
+                                                             nil nil)))))
+               (setf (symbol-function 'validate-heap-page-claims) validate))
+             (wal-commit-transaction 44 #'identity :source-id :test-source)
+             (rove:ok (= count 24))
+             (rove:ok (null *wal-dirty-page-recycle-pool*))
+             ;; Each group claims eight different pages before publishing any.
+             ;; A source also receiving appended tuples can be revalidated.
+             (rove:ok (and (>= (length seen) 24)
+                           (<= 8 (length (remove-duplicates seen :test #'eq)) 10)))
+             (rove:ok
+              (loop for i below 24 for page = (smgr-read node i)
+                    for offset = (page-get-lp page 1)
+                    for target = (smgr-read node (page-u32 page (+ offset +heap-tuple-ctid-block-off+)))
+                    for slot = (page-u16 page (+ offset +heap-tuple-ctid-offnum-off+))
+                    always (and (= 44 (page-u32 page (+ offset +heap-tuple-xmax-off+)))
+                                (with-live-page-item (target slot from size)
+                                  (equalp (vector (* 2 i) 99)
+                                          (deform-heap-tuple target columns :start from
+                                                                            :limit (+ from size) :metadata :none)))))))))))
 
 (rove:deftest heap-scan-polls-between-pages-and-at-eof-without-matches
     (with-smgr-test-store

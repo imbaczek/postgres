@@ -222,7 +222,7 @@ the entire matrix to replay a rejected chunk."
                        ((index-tuple-qualifies-p index row)
                         (let* ((values (evaluate-index-key index row))
                                (key (index-row-storage-key index table values row)))
-                          (when (or (btree-storage-key-p key)
+                          (when (or (btree-segmented-payload key)
                                     (not (btree-singleton-entry-fits-p key)))
                             (return-from prepare-insert-batch-index-keys nil))
                           (setf (svref keys key-offset) key)
@@ -242,7 +242,7 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
         (last nil))
     (loop for key-offset from index-position below (length keys) by index-count
           when (= (sbit uniqueness-checks key-offset) 1)
-            do (let ((key (svref keys key-offset)))
+            do (let ((key (btree-logical-key (svref keys key-offset))))
                  (when (and last (not (key< last key)))
                    (return-from literal-insert-unique-range-empty-p nil))
                  (unless first (setf first key))
@@ -261,8 +261,8 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
 The caller holds the index writer lock. Check only keys marked for uniqueness.
 INSERT first tries an empty range. UPDATE usually retains its keys, so
 probe them directly and keep the leaf hints even for a move to an empty
-range. EQUALP compares the plain octet vectors accepted by batch preparation
-byte for byte. For UPDATE, ignore only the current row's own TID.
+range. Check only logical comparison bytes. Equal keys can carry
+different return tuples. For UPDATE, ignore only the current row's own TID.
 A repeated key or any other physical match requires scalar replay in
 input order for visibility, waits and errors.
 Individual probes return a second value of leaf hints in row order. Skipped
@@ -274,7 +274,7 @@ Hints expire on a split or release of the index writer lock."
           (loop for i from index-position below (length keys) by index-count
                 never (= 1 (sbit uniqueness-checks i)))
           (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks))
-      (when (and try-groups-p (not (find 0 uniqueness-checks)))
+      (when (and try-groups-p (not (index-stores-tuple-p index)) (not (find 0 uniqueness-checks)))
         (let ((groups (btree-probe-insert-groups (pg-index-relfilenode index) keys)))
           (when groups (return-from insert-batch-unique-keys-free-p (values t nil groups)))))
       (let* ((rows (truncate (length keys) index-count))
@@ -289,7 +289,7 @@ Hints expire on a split or release of the index writer lock."
                  for row from 0
                  for candidate = (pop candidates)
                  when (= (sbit uniqueness-checks i) 1)
-                   do (let ((key (svref keys i)))
+                   do (let ((key (btree-logical-key (svref keys i))))
                         (when (gethash key seen) (return nil))
                         (multiple-value-bind (found leaf) (funcall probe key
                                                                    (if candidate

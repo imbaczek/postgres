@@ -139,7 +139,8 @@ across runs, while preserving the order of equal keys."
 ITEM-LESS-P compares custom READ-ITEM results without SQL sort envelopes.
 RESIDENT supplies one sorted list, represented by a heap entry with no input stream.
 Ordinary items own their payloads and share one decode buffer.
-READ-ITEM supplies a custom decoder for intermediate merges; it takes precedence over reuse.
+READ-ITEM supplies a custom decoder for intermediate merges. With REUSE-MODE
+it also receives the consumed item, or NIL on the first read from a run.
 REUSE-MODE permits overwriting the consumed item on the next pull.
 :ENVELOPE preserves its payloads, T also recycles them, and NIL disables reuse.
 The iterator closes inputs at EOF and closes any active inputs on teardown.
@@ -152,7 +153,8 @@ runs at teardown, including after an early stop."
         (initialized nil))
     (labels ((read-next (input &optional consumed-item)
                (if read-item
-                   (funcall read-item input buffer)
+                   (if reuse-mode (funcall read-item input buffer consumed-item)
+                       (funcall read-item input buffer))
                    (read-query-sort-spill-item input buffer nil nil consumed-item reuse-mode)))
              (less-p (left right)
                (if item-less-p

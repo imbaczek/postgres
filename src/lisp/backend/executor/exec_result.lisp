@@ -351,6 +351,13 @@ Use the complete ASCII spelling for other formats. Leave short buffers untouched
       (store-wire-integer value buffer end)
       end)))
 
+(defun try-store-uuid-text (value buffer position)
+  "Use the common UUID spelling only if the entire field fits."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum position))
+  (when (<= (+ position +sql-uuid-text-size+) (length buffer))
+    (write-sql-uuid-text value buffer position)))
+
 (defun encode-integer-text-data-row (row buffer start)
   "Encode a row whose batch has a known integer text layout.
 The generic encoder also inspects target plists and formats per field.
@@ -412,7 +419,9 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (unless end (return-from encode-small-select-data-row nil))
                       (setf position end)))
                    ((= format 0)
-                    (let ((end (and (eq type :numeric) (try-store-numeric-text value buffer position))))
+                    (let ((end (case type
+                                 (:numeric (try-store-numeric-text value buffer position))
+                                 (:uuid (try-store-uuid-text value buffer position)))))
                       (if end
                           (setf position end)
                           (let ((writer (select-row-field-writer value type)))

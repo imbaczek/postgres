@@ -26,27 +26,41 @@
            (let ((*current-snapshot* (copy-snapshot snapshot))) (rove:ok (null (open-proof))))
            (let ((*physical-recovery-state* '(:standby t))) (rove:ok (null (open-proof))))
            (let ((*statement-snapshot-registrations* nil)) (rove:ok (null (open-proof))))
+           (let ((ordinary (copy-pg-index index)))
+             (setf (pg-index-leaf-format ordinary) nil)
+             (rove:ok (null (open-index-only-visibility table ordinary snapshot lease))))
            (rove:ok (null (open-index-only-visibility table index snapshot nil)))
            (rove:ok (null (open-index-only-visibility table index (copy-snapshot snapshot) lease)))
            (call-with-btree-relation-read-lease
             (+ 100 (pg-index-relfilenode index))
             (lambda (other)
               (rove:ok (null (open-index-only-visibility table index snapshot other)))))
-           (let ((proof (open-proof)))
+           (let ((proof (open-proof)) (stats (make-index-only-stats)))
              (unwind-protect
                   (progn
-                    (rove:ok (index-only-page-visible-p proof 0))
-                    (rove:ok (index-only-page-visible-p proof 1))
-                    (rove:ok (= 1 (index-only-visibility-reads proof)))
-                    (rove:ok (not (index-only-page-visible-p proof 2)))
-                    (rove:ok (not (index-only-page-visible-p proof +vm-heap-blocks-per-page+)))
-                    (rove:ok (= 2 (index-only-visibility-reads proof)))
+                    (rove:ok (index-only-page-visible-p proof 0 stats))
+                    (rove:ok (index-only-page-visible-p proof 1 stats))
+                    (rove:ok (= 1 (index-only-stats-vm-reads stats)))
+                    (rove:ok (not (index-only-page-visible-p proof 2 stats)))
+                    (rove:ok (not (index-only-page-visible-p proof +vm-heap-blocks-per-page+ stats)))
+                    (rove:ok (= 2 (index-only-stats-vm-reads stats)))
                     (let ((*physical-recovery-state* '(:standby t)))
                       (rove:ok (not (index-only-page-visible-p proof 0))))
                     (let ((*current-snapshot* (copy-snapshot snapshot)))
                       (rove:ok (not (index-only-page-visible-p proof 0))))
                     (let ((*wal-storage-incarnation* (list :new)))
                       (rove:ok (not (index-only-page-visible-p proof 0))))
+                    (let* ((forks (make-hash-table :test #'equal))
+                           (*backend* (make-backend :relation-replacements forks)))
+                      (setf (gethash (list -1 :main) forks) t)
+                      (rove:ok (index-only-page-visible-p proof 0))
+                      (dolist (fork (list (list (pg-class-relfilenode table) :main)
+                                          (list (pg-class-relfilenode table) :visibility)
+                                          (list (pg-index-relfilenode index) :main)))
+                        (setf (gethash fork forks) t)
+                        (rove:ok (not (index-only-page-visible-p proof 0)))
+                        (rove:ok (null (open-index-only-visibility table index snapshot lease)))
+                        (remhash fork forks)))
                     (incf (pg-class-heap-generation table))
                     (rove:ok (not (index-only-page-visible-p proof 0))))
                (close-index-only-visibility proof))
@@ -101,11 +115,12 @@
          (rove:ok (= 3 (visibilitymap-status node 0)))
          (with-visibilitymap-page-batch (node 0 0) t)
          (rove:ok (zerop (visibilitymap-status node 0)))
-         (let ((proof (open-index-only-visibility table index snapshot lease)))
+         (let ((proof (open-index-only-visibility table index snapshot lease))
+               (stats (make-index-only-stats)))
            (unwind-protect
                 (progn
-                  (rove:ok (not (index-only-page-visible-p proof 0)))
-                  (rove:ok (= 1 (index-only-visibility-reads proof))))
+                  (rove:ok (not (index-only-page-visible-p proof 0 stats)))
+                  (rove:ok (= 1 (index-only-stats-vm-reads stats))))
              (close-index-only-visibility proof)))))))
 
 (rove:deftest index-only-visibility-writer-wait
@@ -166,6 +181,61 @@
       (when (btree-return-layout-buffer layout)
         (fill (btree-return-layout-buffer layout) nil)))))
 
+(rove:deftest index-only-build-reader
+    (let* ((table (index-only-test-table :int4 :text :int8 :text))
+           (index (make-index-object 1930 "payload" table '(1) :include-columns '(3 2)))
+           (columns (pg-class-columns table))
+           (reader (make-covering-index-build-reader index table 47)))
+      (flet ((encode (row &optional (xmax 0))
+               (let ((bytes (form-heap-tuple row columns 47 xmax 0 0 1)))
+                 (funcall reader bytes 0 (length bytes)))))
+        (let* ((row (vector 13 "first" 3 "unused"))
+               (key (encode row)))
+          (rove:ok (null (encode row 48)))
+          (rove:ok (null (encode (vector 14 (toast-compress-datum
+                                             (string->bytes (make-string 2048 :initial-element #\x)))
+                                         3 "tail"))))
+          (rove:ok (loop for i below 512
+                         for val = (if (zerop (mod i 3)) +null+
+                                       (make-string i :initial-element #\λ))
+                         for next = (vector (mod i 7) val (if (oddp i) i +null+) "tail")
+                         always (equalp (encode next)
+                                        (index-row-storage-key index table (index-values index next) next))))
+          ;; The builder retains the key through later calls and external sort.
+          (rove:ok (equalp key (index-row-storage-key index table '(13) row)))))))
+
+(rove:deftest index-only-build-prefix
+    (let* ((table (index-only-test-table :int8 :int4 :int8 :text))
+           (index (make-index-object 1930 "payload" table '(2 1) :include-columns '(3)))
+           (columns (pg-class-columns table))
+           (reader (make-covering-index-build-reader index table 47)))
+      ;; Alternate canonical and nullable rows in one reader. A NULL
+      ;; changes both the header and the offsets of later attributes.
+      (rove:ok (loop for i below 200
+                     for value = (if (oddp i) +null+ i)
+                     for row = (vector (- i) value (+ i (ash 1 36)) "tail")
+                     for bytes = (form-heap-tuple row columns 47 0 0 0 1)
+                     always (equalp (funcall reader bytes 0 (length bytes))
+                                    (index-row-storage-key index table (list value (- i)) row))))
+      (let ((bytes (form-heap-tuple #(1 2 3 "tail") columns 47 0 0 0 1)))
+        (rove:ok (rove:signals (funcall reader bytes 0 (+ 1 (aref bytes +heap-tuple-hoff-off+)))
+                               'pg-error)))))
+
+(rove:deftest index-only-range-bitmap-uses-heap
+    (let* ((table (index-only-test-table :int4 :int8))
+           (index (make-index-object 1931 "payload" table '(1) :include-columns '(2)))
+           (qual '(:binop ">" (:col 1 :type :int4) (:const 4 :type :int4)))
+           (path (index-path-for-range table index (index-range-comparisons (list qual) 0))))
+      (setf (pg-index-valid-p index) t
+            (select-scan-path-kind path) :index-only-scan)
+      (let* ((bitmap (index-range-bitmap-path path))
+             (input (select-scan-path-key bitmap)))
+        (rove:ok (eq :index-scan (select-scan-path-kind input)))
+        (rove:ok (eq :index-only-scan (select-scan-path-kind path)))
+        (rove:ok (eq (select-scan-path-range input) (select-scan-path-range path))))
+      (setf (select-index-range-runtime-terms (select-scan-path-range path)) (list qual))
+      (rove:ok (null (index-range-bitmap-path path)))))
+
 (defun index-only-value-roundtrip-p (k n mask)
   (let* ((table (index-only-test-table :int4 :text :bytea :int8))
          (index (make-index-object 1903 "idx" table '(1) :include-columns '(4 2 3)))
@@ -174,8 +244,12 @@
          (row (vector k text bytes (* 65539 k))))
     (dotimes (i 4)
       (when (logbitp i mask) (setf (aref row i) +null+)))
-    (let ((decoded (index-only-leaf-roundtrip table index row)))
-      (and (equalp row decoded) (equal (svref row 1) (svref decoded 1))))))
+    (let* ((decoded (index-only-leaf-roundtrip table index row))
+           (reader (make-covering-index-build-reader index table 47))
+           (bytes (form-heap-tuple row (pg-class-columns table) 47 0 0 0 1)))
+      (and (equalp row decoded) (equal (svref row 1) (svref decoded 1))
+           (equalp (funcall reader bytes 0 (length bytes))
+                   (index-row-storage-key index table (index-values index row) row))))))
 
 (cl-spec:defproperty index-return-tuple-preserves-owned-values
     ((k (range integer -2147483648 2147483647)) (n (range integer 0 170)) (mask (range integer 0 15)))
@@ -192,7 +266,6 @@
 (rove:deftest index-only-duplicate-keys
     (let* ((table (index-only-test-table :numeric :text))
            (index (make-index-object 1903 "idx" table '(1) :include-columns '(2)))
-           (columns (index-tuple-columns index table))
            (a (sql-cast-value "1.20" :text :numeric -1))
            (b (sql-cast-value "1.200" :text :numeric -1))
            (k1 (index-row-storage-key index table (list a) (vector a "first")))
@@ -208,15 +281,77 @@
       (setf (gethash (btree-tid-key 1 2) dead) t)
       (let* ((repacked (btree-vacuum-rebuild-leaf page dead))
              (survivors (btree-page-entries repacked nil))
-             (tuple (btree-return-tuple (caar survivors)))
-             (values (deform-index-return-tuple tuple 0 (length tuple) columns)))
+             (frame (make-btree-scan-frame :level 0 :next 1 :end 1 :page repacked))
+             (cursor (make-btree-scan-cursor :step 1 :stack (list frame))))
         (rove:ok (equalp (cdr entries) survivors))
-        (rove:ok (equalp values (vector b "second")))
+        (rove:ok (equal '(1 . 3) (btree-scan-next-tid cursor)))
+        (rove:ok (equalp (vector b "second") (btree-scan-current-values cursor (index-return-layout index table))))
         (rove:ok (not (equalp a b))))))
+
+(rove:deftest index-only-packed-split
+    (let* ((table (index-only-test-table :int4 :text :int8))
+           (index (make-index-object 1935 "cover" table '(1) :include-columns '(2 3)))
+           (page (btree-new-page nil)))
+      (flet ((entry (n)
+               (let* ((row (vector 42 (if (zerop (mod n 6)) +null+
+                                          (make-string 170 :initial-element #\x)) n))
+                      (key (index-row-storage-key index table '(42) row)))
+                 (list key n 3))))
+        (let* ((entries (loop for i from 2 by 2 for item = (entry i)
+                              while (btree-append-entry page item nil) collect item))
+               (last (second (car (last entries))))
+               (before (copy-seq page)))
+          (rove:ok (> last 16))
+          (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
+                 (scratch (make-page)))
+            (wal-recycle-retired-dirty-page (fill scratch #xff) t)
+            (rove:ok (null (btree-page-build (append entries (list (entry (+ last 2)))) nil)))
+            (let ((retry (btree-page-build entries nil)))
+              (rove:ok (eq scratch retry))
+              (rove:ok (equalp retry before))))
+          (dolist (n (list 1 11 (1+ last)))
+            (let* ((incoming (entry n))
+                   (sorted (sort (cons incoming (copy-list entries)) #'leaf-entry-less-p)))
+              (multiple-value-bind (left right low)
+                  (btree-packed-leaf-split page (first incoming) n 3 t)
+                (multiple-value-bind (a b) (btree-split-entries sorted nil (> n last))
+                  (rove:ok (equalp left (btree-page-build a nil)))
+                  (rove:ok (equalp right (btree-page-build b nil)))
+                  (rove:ok (equalp low (btree-logical-key (caar b))))))))
+          (rove:ok (equalp before page))
+          ;; Equal comparison keys never authorize reversing the TID order.
+          (multiple-value-bind (a af al) (page-get-lp page 1)
+            (multiple-value-bind (b bf bl) (page-get-lp page 2)
+              (page-set-lp page 1 b bf bl)
+              (page-set-lp page 2 a af al)))
+          (rove:ok (null (btree-packed-leaf-split page (first (entry 11)) 11 3 t)))))))
+
+(rove:deftest btree-packed-downlink
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (declare (ignore table path))
+       (let ((node 1962))
+         (btree-init node)
+         (flet ((key (n) (encode-index-key (list n) '(:int4))))
+           ;; The first separator can be stale. Descend to the last of two
+           ;; equal separators and install its sibling immediately after it.
+           (let* ((entries (mapcar #'cons (mapcar #'key '(9 4 4 7)) '(21 22 23 24)))
+                  (page (btree-page-build entries t)))
+             (multiple-value-bind (child last slot) (btree-insert-page-child page 2 (key 4))
+               (rove:ok (and (eql child 23) (not last) (eql slot 4)))
+               (with-btree-relation-lock (node)
+                 (with-wal-page-batch
+                   (buf-write node 2 page)
+                   (rove:ok (not (btree-insert-downlink node 2 slot 22 (key 4) 25)))
+                   (rove:ok (equalp entries (btree-insert-branch-entries node 2)))
+                   (rove:ok (btree-insert-downlink node 2 slot child (key 4) 25))))
+               (rove:ok (equalp (btree-insert-branch-entries node 2)
+                                (mapcar #'cons (mapcar #'key '(9 4 4 4 7)) '(21 22 23 25 24)))))))))
+     2))
 
 (rove:deftest index-only-reversible-key
     (let* ((table (index-only-test-table :int8 :text :bytea :int4 :bool :timestamp :int2 :oid :uuid :oid8))
-           (columns (pg-class-columns table))
+           (fields (btree-return-key-fields (pg-class-columns table)))
            (row (vector -9223372036854775808 "aλ"
                         (make-array 6 :element-type '(unsigned-byte 8) :initial-contents '(0 127 0 0 255 0))
                         2147483647 nil +null+ -32768 4294967295
@@ -224,9 +359,9 @@
                         18446744073709551615))
            (index (make-index-object 1903 "idx" table '(1 2 3 4 5 6 7 8 9 10)))
            (key (index-row-storage-key index table (index-values index row) row))
-           (decoded (btree-return-key-values key 0 (length key) columns)))
+           (decoded (btree-return-key-values key 0 (length key) fields (make-array (length row)))))
       (rove:ok (eq :key-v1 (pg-index-leaf-format index)))
-      (rove:ok (rove:signals (btree-return-key-values key 0 (1- (length key)) columns) 'pg-error))
+      (rove:ok (rove:signals (btree-return-key-values key 0 (1- (length key)) fields (make-array (length row))) 'pg-error))
       (fill key 0)
       (rove:ok (equalp row decoded))))
 
@@ -246,6 +381,37 @@
         (rove:ok (equalp row (btree-scan-current-values cursor (index-return-layout index table)))))
       (rove:ok (null (btree-scan-next-tid cursor)))))
 
+#+x86-64
+(rove:deftest index-only-typed-refill
+    (let* ((table (index-only-test-table :int4 :text))
+           (index (make-index-object 1935 "cover" table '(1) :include-columns '(2)))
+           (layout (index-return-layout index table))
+           (rows (loop for i from 1 to 67 collect (vector 42 (if (oddp i) (write-to-string i) +null+))))
+           (page (btree-page-build
+                  (loop for row in rows for i from 1
+                        collect (list (index-row-storage-key index table '(42) row) (+ 70000 i) i))
+                  nil))
+           (buffer (make-array 32 :element-type '(unsigned-byte 64))))
+      (dolist (step '(1 -1))
+        (let* ((first (if (plusp step) 1 67))
+               (last (if (plusp step) 67 1))
+               (frame (make-btree-scan-frame :level 0 :next first :end last :page page :bounds-checked-p t))
+               (cursor (make-btree-scan-cursor :step step :stack (list frame)))
+               (pull (make-btree-plain-leaf-tid-puller))
+               (tid (cons nil nil)))
+          (rove:ok (= 32 (btree-refill-plain-leaf-tids page buffer first last step)))
+          (rove:ok (loop repeat 67 for i = first then (+ i step)
+                         always (and (equal (cons (+ 70000 i) i) (funcall pull cursor nil tid))
+                                     (equalp (nth (1- i) rows) (btree-scan-current-values cursor layout)))))
+          (rove:ok (null (funcall pull cursor nil tid)))))
+      ;; Speculative read-ahead must not fail the first row for a corrupt
+      ;; second one. The scalar pull must still report the bad marker.
+      (with-live-page-item (page 2 start size)
+        (let ((tuple (nth-value 3 (btree-leaf-item-shape page start size))))
+          (page-set-u16 page tuple 0)))
+      (rove:ok (= 1 (btree-refill-plain-leaf-tids page buffer 1 67 1)))
+      (rove:ok (rove:signals (btree-scan-leaf-tid page 2 nil nil) 'pg-error))))
+
 (rove:deftest index-only-mixed-key
     (let* ((table (index-only-test-table :int4 :numeric :text :int8))
            (number (sql-cast-value "-1.2300" :text :numeric -1)))
@@ -255,6 +421,114 @@
           (dolist (n (list number +null+ :numeric-nan))
             (let ((row (vector -42 n (make-string 8000 :initial-element #\x) 5)))
               (rove:ok (equalp row (index-only-leaf-roundtrip table index row)))))))))
+
+(rove:deftest index-only-numeric-image
+    (let* ((table (index-only-test-table :numeric :numeric))
+           (index (make-index-object 1952 "wide" table '(1 1) :include-columns '(2)))
+           (columns (index-tuple-columns index table))
+           (included (make-sql-decimal 1 4)))
+      (rove:ok (equal '(:int2 :int2 :numeric) (map 'list #'pg-column-type columns)))
+      (dolist (n (list (make-sql-decimal 0 16383) (make-sql-decimal -1 16383)
+                       (make-sql-decimal -1234567890123456789000 42)
+                       :numeric-positive-infinity :numeric-negative-infinity :numeric-nan +null+))
+        (let ((row (vector n included)))
+          (rove:ok (equalp row (index-only-leaf-roundtrip table index row)))))
+      (let* ((key (encode-index-key (list (make-sql-decimal 12 1)) '(:numeric)))
+             (end (length key)))
+        (rove:ok (rove:signals (btree-return-numeric key 0 end 0) 'pg-error))
+        (rove:ok (rove:signals (btree-return-numeric key 0 (1- end) 1) 'pg-error))
+        (rove:ok (rove:signals (btree-return-numeric key 0 end +null+) 'pg-error))
+        (fill key 255 :start 2 :end 6)
+        (rove:ok (rove:signals (btree-return-numeric key 0 end 1) 'pg-error)))))
+
+(defun index-only-inline-suffix-p (type value payload)
+  "Check both admission at the index compression boundary and the
+resulting bytes. A two-byte field leaves different alignment gaps in
+the heap and the return image."
+  (let* ((table (index-only-test-table :int2 :int2 type :text))
+         (index (make-index-object 1930 "payload" table '(1) :include-columns '(2 3)))
+         (columns (pg-class-columns table))
+         (row (vector 13 -7 value (make-heap-external-varlena :raw-size 5004 :external-info 5000
+                                                              :value-id 42 :relation-id 7 :id-width 4)))
+         (bytes (form-heap-tuple row columns 47 0 0 0 1))
+         (suffix (bind-inline-covering-suffix table (index-tuple-columns index table) 2 (make-array 4)))
+         (copy (funcall suffix bytes 0 (length bytes) (page-u16 bytes +heap-tuple-infomask-off+)))
+         (reader (make-covering-index-build-reader index table 47)))
+    (and (logtest +heap-hasexternal+ (page-u16 bytes +heap-tuple-infomask-off+))
+         (eq (not (null copy)) (<= (+ (length payload) 4) +toast-index-target+))
+         (let ((decoded (index-only-leaf-roundtrip table index row)))
+           (and (eql (svref decoded 0) 13) (eql (svref decoded 1) -7)
+                (equalp payload (heap-encode-varlena-payload (svref decoded 2) type))))
+         (equalp (funcall reader bytes 0 (length bytes))
+                 (index-row-storage-key index table '(13) row)))))
+
+(rove:deftest index-only-inline-suffix-fallback
+    (let* ((table (index-only-test-table :int4 :text))
+           (index (make-index-object 1930 "payload" table '(1) :include-columns '(2)))
+           (columns (pg-class-columns table))
+           (suffix (bind-inline-covering-suffix table (index-tuple-columns index table) 1 (make-array 2)))
+           (row (vector 13 "old"))
+           (bytes (form-heap-tuple row columns 47 0 0 0 1)))
+      (flet ((try (tuple)
+               (funcall suffix tuple 0 (length tuple) (page-u16 tuple +heap-tuple-infomask-off+))))
+        (rove:ok (try bytes))
+        (rove:ok (null (try (form-heap-tuple (vector 13 +null+) columns 47 0 0 0 1))))
+        (rove:ok (null (try (form-heap-tuple (vector 13 (toast-compress-datum
+                                                         (string->bytes (make-string 2048 :initial-element #\x))))
+                                             columns 47 0 0 0 1))))
+        (let ((bad (copy-seq bytes)))
+          (setf (aref bad (1- (length bad))) #xff)
+          (rove:ok (null (try bad))))
+        ;; An old short header cannot be copied after SET STORAGE PLAIN.
+        (setf (pg-column-storage (aref columns 1)) #\p)
+        (rove:ok (null (try bytes)))
+        (rove:ok (try (form-heap-tuple row columns 47 0 0 0 1)))
+        (rove:ok (equalp (funcall (make-covering-index-build-reader index table 47)
+                                  bytes 0 (length bytes))
+                         (index-row-storage-key index table '(13) row))))))
+
+(defun index-only-compression-threshold-p (kind n)
+  "Check the cheap size bounds against the bytes from the ordinary
+heap encoder, including escaped bytea keys and inherited compression."
+  (let* ((type (aref #(:text :text :varchar :bytea :numeric) kind))
+         (column (make-pg-column :attnum 1 :name "v" :type type :typmod -1))
+         (value (ecase kind
+                  (0 (make-string n :element-type 'base-char :initial-element #\x))
+                  (1 (make-string n :initial-element #\λ))
+                  (2 (make-string n :initial-element (code-char #x1f640)))
+                  (3 (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+                  (4 (make-sql-decimal (1- (expt 100 n)) (mod n 27)))))
+         (key (encode-index-key (list value) (list type)))
+         (bytes (aref (nth-value 2 (heap-tuple-layout (vector value) (vector column))) 0))
+         (expected (when (> (+ 4 (length bytes)) +toast-index-target+) bytes)))
+    (and (index-only-inline-suffix-p type value bytes)
+         (equalp expected (index-compression-payload column value))
+         (equalp expected (index-compression-payload column value :key key))
+         (equalp bytes (index-compression-payload column value :inherited t)))))
+
+(cl-spec:defproperty index-compression-matches-datum-size
+    ((kind (range integer 0 4)) (n (range integer 0 575)))
+  (:about index-compression-payload)
+  (:trials (:normal 512))
+  (index-only-compression-threshold-p kind n))
+
+(rove:deftest index-only-compression-threshold
+    (rove:ok (loop for kind below 5
+                   always (loop for n in '(0 1 9 10 126 127 253 254 501 502 503 504 505 506 507 508)
+                                always (index-only-compression-threshold-p kind n)))))
+
+(rove:deftest index-only-copy-buffer-size
+    (let* ((columns (pg-class-columns (index-only-test-table :int4 :numeric)))
+           (fields '("23" "1e131071"))
+           (row (copy-input-row columns '(1 2) fields))
+           (small (vector 23 (make-sql-decimal 125 2))))
+      (rove:ok (> (integer-length (sql-numeric-coefficient (svref row 1))) 400000))
+      (rove:ok (eq fields (copy-indexed-buffer-entry row fields)))
+      (rove:ok (eq small (copy-indexed-buffer-entry small '("23" "1.25")))))
+  (let* ((columns (pg-class-columns (index-only-test-table :jsonb)))
+         (fields '("[1e2048]"))
+         (row (copy-input-row columns '(1) fields)))
+    (rove:ok (eq fields (copy-indexed-buffer-entry row fields)))))
 
 (defun index-only-numeric-prefix-p (prefix zeros scale delta)
   "Keep a nontrivial common prefix. Reverse the trailing column's order
@@ -267,7 +541,9 @@ so a missing group or misplaced terminator reverses the comparison."
          (ka (encode-index-key (list a 1) types))
          (kb (encode-index-key (list b -1) types)))
     (and (key= ka (encode-index-key (list equivalent 1) types))
-         (= (signum (key-compare ka kb)) (if (plusp delta) -1 1)))))
+         (= (signum (key-compare ka kb)) (if (plusp delta) -1 1))
+         (equalp equivalent (btree-return-numeric ka 0 (length ka) (+ scale 2)))
+         (equalp b (btree-return-numeric kb 0 (length kb) scale)))))
 
 (cl-spec:defproperty numeric-index-prefix-order
     ((prefix (range integer -999999999 999999999))
@@ -309,6 +585,106 @@ so a missing group or misplaced terminator reverses the comparison."
                          (setf (sbit visited (1- i)) 1))))))
          (rove:ok (every #'plusp visited))))
      32))
+
+(rove:deftest index-only-batch-keys-and-values
+    (let* ((table (index-only-test-table :int4 :numeric))
+           (index (make-index-object 1950 "payload" table '(1) :include-columns '(2) :unique t))
+           (columns (pg-class-columns table))
+           (layout (cons (make-array 2) (make-array 2)))
+           (writer (make-inline-insert-writer columns 101 0 layout))
+           (large (make-sql-decimal (expt 7 11000) 4))
+           (number (make-sql-decimal -12300 4)))
+      (rove:ok (null (funcall writer (vector 42 large) nil)))
+      (dolist (value (list 42 number +null+ :numeric-nan :numeric-positive-infinity number))
+        (let ((row (vector -11 value)))
+          (rove:ok (equalp (form-heap-tuple row columns 101 0 0 0 0) (funcall writer row nil)))))
+      (multiple-value-bind (keys checks)
+          (prepare-insert-batch-index-keys
+           table (list index) (list (list (vector 42 number)) (list (vector 42 +null+))))
+        (rove:ok (equal #*11 checks))
+        (rove:ok (key= (svref keys 0) (svref keys 1)))
+        (rove:ok (not (equalp (btree-return-tuple (svref keys 0))
+                              (btree-return-tuple (svref keys 1))))))))
+
+(rove:deftest detached-index-merge-keeps-payloads
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (*query-temp-directory* (uiop:temporary-directory))
+              (table (index-only-test-table :int4 :text))
+              (index (make-index-object 1962 "cover" table '(1) :include-columns '(2)))
+              (node (pg-index-relfilenode index))
+              (layout (index-return-layout index table))
+              (scan (symbol-function 'map-index-build-entries))
+              (file nil))
+         (setf (gethash "work_mem" (backend-settings *backend*)) 256)
+         (flet ((row (i)
+                  (vector (mod i 7) (if (zerop (mod i 5)) +null+
+                                        (make-string (if (member i '(8 1422)) 8000 (mod i 64)) :initial-element #\x)))))
+           (unwind-protect
+                (with-query-temp-files
+                  (btree-init node)
+                  (setf (symbol-function 'map-index-build-entries)
+                        (lambda (idx table snapshot horizon emit &key keys-only detached-p)
+                          (declare (ignore snapshot horizon))
+                          (assert (and keys-only detached-p))
+                          ;; Spill twice with equal keys on both sides of the
+                          ;; boundary. Payload length varies independently.
+                          (dotimes (i 1500)
+                            (let* ((data (row i))
+                                   (key (index-row-storage-key idx table (index-values idx data) data)))
+                              (funcall emit i 1 key nil nil)
+                              (when (stringp (svref data 1))
+                                (fill (svref data 1) #\y)))
+                            (when *query-temp-files* (setf file (first *query-temp-files*))))))
+                  (rove:ok (try-private-index-build index table nil 3 t))
+                  (rove:ok (and file (not (probe-file file)) (null *query-temp-files*)))
+                  (call-with-btree-relation-read-lease
+                   node
+                   (lambda (lease)
+                     (declare (ignore lease))
+                     ;; A full walk cannot detect a downlink that kept a
+                     ;; merge key after its input slot was reused.
+                     (rove:ok (loop for group below 7
+                                    for key = (encode-index-key (list group) '(:int4))
+                                    always (equal (loop for i from group below 1500 by 7 collect (cons i 1))
+                                                  (btree-search-unlocked node key))))
+                     (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                       (rove:ok (loop for group below 7
+                                      always (loop for i from group below 1500 by 7
+                                                   always (and (equal (cons i 1) (btree-scan-next-tid cursor))
+                                                               (equalp (row i) (btree-scan-current-values cursor layout))))))
+                       (rove:ok (null (btree-scan-next-tid cursor)))))))
+             (setf (symbol-function 'map-index-build-entries) scan)
+             (smgr-close-all)
+             (btree-forget node)))))))
+
+(rove:deftest index-only-build-recycles-spilled-leaves
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-dirty-resident-limit-pages* 0)
+              (*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
+              (retired (make-page))
+              (table (index-only-test-table :int4 :text))
+              (index (make-index-object 1962 "cover" table '(1) :include-columns '(2)))
+              (expected (loop for i below 640
+                              collect (list (index-row-storage-key index table (list i)
+                                                                   (vector i (write-to-string i)))
+                                            i 1)))
+              (entries (loop for (key block off) in expected
+                             collect (cons key (btree-tid-key block off)))))
+         (wal-recycle-retired-dirty-page (fill retired #xff) t)
+         (multiple-value-bind (parents end) (btree-build-private-level 7310 entries 0 1)
+           (rove:ok (> (length parents) 2))
+           (rove:ok (eq retired (wal-take-recycled-dirty-page)))
+           ;; Reusing the last page must not change any earlier spilled version.
+           (fill retired #xff)
+           (rove:ok (equalp expected
+                            (loop for block from 1 below end
+                                  append (btree-page-entries (buf-read 7310 block) nil)))))))))
 
 (defun index-only-closed-demand-p (projection filter order included)
   (let* ((*wal-ready* t)

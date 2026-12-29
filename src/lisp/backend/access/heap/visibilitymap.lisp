@@ -10,6 +10,8 @@
 (defconstant +vm-all-visible-bit+ #b01)
 (defconstant +vm-all-frozen-bit+ #b10)
 
+(declaim (sb-ext:maybe-inline visibilitymap-location))
+
 (defun visibilitymap-location (heap-block)
   (multiple-value-bind (vm-block index)
       (floor heap-block +vm-heap-blocks-per-page+)

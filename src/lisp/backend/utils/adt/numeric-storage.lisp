@@ -104,8 +104,10 @@ Noncanonical zero digits and weights are accepted."
     (ereport "XX001" "invalid packed numeric"))
   (sql-numeric-from-packed-payload bytes 4 (length bytes)))
 
-(defun sql-numeric-to-varlena-payload (value)
-  "Encode numeric VALUE without its outer varlena header, including specials."
+(defun sql-numeric-to-varlena-payload (value &optional limit)
+  "Encode numeric VALUE without the outer varlena header. LIMIT bounds
+speculative storage, as for the packed finite form. Return NIL to defer."
+  (when (and limit (< limit 2)) (return-from sql-numeric-to-varlena-payload nil))
   (let ((special (case value
                    (:numeric-nan #xc000)
                    (:numeric-positive-infinity #xd000)
@@ -114,7 +116,7 @@ Noncanonical zero digits and weights are accepted."
         (let ((bytes (make-array 2 :element-type '(unsigned-byte 8))))
           (page-set-u16 bytes 0 special)
           bytes)
-        (sql-numeric-to-packed-octets value :varlena-header-p nil))))
+        (sql-numeric-to-packed-octets value :varlena-header-p nil :limit limit))))
 
 (defun short-numeric-payload-may-match-p (key page start end)
   "Compare canonical short Numeric payloads with the same display scale.

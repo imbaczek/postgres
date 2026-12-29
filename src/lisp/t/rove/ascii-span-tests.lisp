@@ -243,6 +243,39 @@
         (rove:ok (equalp expected (subseq buffer 1 end)))
         (rove:ok (= 255 (aref buffer 0) (aref buffer end))))))
 
+(defun copy-text-frame-boundary-p (n step style)
+  "Read real CopyData messages. A byte boundary may split a UTF-8 character,
+a CRLF, a backslash pair, the null marker or the end marker."
+  (let* ((*backend* nil)
+         (eol (ecase style (0 (string #\Newline)) (1 (string #\Return))
+                     (2 (coerce '(#\Return #\Newline) 'string))))
+         (pad (make-string n :initial-element #\x))
+         (plain (format nil "17~c~a" #\Tab pad))
+         (escaped (format nil "\\N~ca\\~cb\\\\猫" #\Tab #\Tab))
+         (bytes (string->bytes (format nil "~a~a~a~a\\.~aignored~a" plain eol escaped eol eol eol)))
+         (rows nil))
+    (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+      (loop for i from 0 below (length bytes) by step
+            do (write-message stream #\d (subseq bytes i (min (+ i step) (length bytes)))))
+      (write-message stream #\c (string->bytes ""))
+      (file-position stream 0)
+      (map-copy-in-text-rows stream 2 (lambda (fields size) (push (cons size fields) rows))))
+    (equal rows
+           (list (list (sql-text-octet-length escaped) +null+ (format nil "a~cb\\猫" #\Tab))
+                 (list (length plain) "17" pad)))))
+
+(cl-spec:defproperty copy-text-framing-preserves-rows
+    ((n (range integer 0 300)) (step (range integer 1 43)) (style (range integer 0 2)))
+  (:about map-copy-in-text-rows)
+  (:trials (:normal 300))
+  (copy-text-frame-boundary-p n step style))
+
+(rove:deftest copy-text-special-bytes-at-frame-boundaries
+    (rove:ok (loop for n in '(0 60 61 62 127 256)
+                   always (loop for style below 3
+                                always (loop for step in '(1 7 63 128 512)
+                                             always (copy-text-frame-boundary-p n step style))))))
+
 (rove:deftest ascii-base-string-word-copy-respects-both-bounds
     (loop for size in '(0 7 8 15 16 17 23 24 31 32 127 129 512)
           do (let* ((source (make-string size :element-type 'base-char))

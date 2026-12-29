@@ -68,19 +68,33 @@ REUSE may supply an exclusively owned UUID whose previous value is dead."
       (unless (= cursor length) (invalid)))
     (%make-sql-uuid bytes)))
 
+(defconstant +sql-uuid-text-size+ 36)
+
+(declaim (inline write-sql-uuid-text))
+
+(defun write-sql-uuid-text (value target cursor)
+  "Store the canonical spelling and return its exclusive end. The caller
+must reserve 36 positions. DataRow can use its octet buffer directly
+because every character written by uuid_out is ASCII."
+  (declare (type (or simple-string (simple-array (unsigned-byte 8) (*))) target)
+           (type fixnum cursor))
+  (let ((hex "0123456789abcdef"))
+    (flet ((emit (character)
+             (if (stringp target)
+                 (setf (char target cursor) character)
+                 (setf (aref target cursor) (char-code character)))
+             (incf cursor)))
+      (loop for octet across (sql-uuid-bytes value)
+            for i from 0
+            do (when (member i '(4 6 8 10)) (emit #\-))
+               (emit (char hex (ash octet -4)))
+               (emit (char hex (logand octet 15))))))
+  cursor)
+
 (defun sql-uuid-output (value)
   "Return the canonical lowercase 8-4-4-4-12 spelling."
-  (let ((output (make-string 36))
-        (cursor 0)
-        (hex "0123456789abcdef"))
-    (loop for octet across (sql-uuid-bytes value)
-          for i from 0
-          do (when (member i '(4 6 8 10))
-               (setf (char output cursor) #\-)
-               (incf cursor))
-             (setf (char output cursor) (char hex (ash octet -4))
-                   (char output (1+ cursor)) (char hex (logand octet 15)))
-             (incf cursor 2))
+  (let ((output (make-string +sql-uuid-text-size+)))
+    (write-sql-uuid-text value output 0)
     output))
 
 (defun sql-uuid-compare (left right &optional difference-p)

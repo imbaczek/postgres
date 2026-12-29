@@ -735,7 +735,7 @@ all physical targets. Only the target heap changes between scans."
                   (let ((*query-row-presence* target-presence)
                         (*query-row-origins* nil))
                     (heapam-scan (pg-class-relfilenode table) columns *current-snapshot*
-                                 delete-tid-function :raw-filter prefix-filter :tid-only-p t
+                                 delete-tid-function :raw-filter prefix-filter :tid-only-p t :claim-pages-p t
                                  :blocks (delete-candidate-blocks table where)))
                   (do-table-tuples (tuple table :prefilter (unless prefix-filter prefilter) :demand slot
                                                 :values-filter (unless prefix-filter accept)

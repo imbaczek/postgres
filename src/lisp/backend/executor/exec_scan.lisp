@@ -53,7 +53,11 @@ Only the caller evaluates the full predicate on each visible tuple."
         (multiple-value-bind (pull retire) (make-index-block-puller path (buf-nblocks node))
           (unwind-protect (scan-select-heap table node snapshot callback pull)
             (funcall retire)))))
-    (flet ((visit (block offset)
+    (flet ((deliver (tid row)
+             (let ((*toast-slice-current* nil) (*select-toast-demand* nil)
+                                               (*select-toast-slice-plan* nil) (*query-row-origins* nil))
+               (funcall callback (make-htup :block (car tid) :offnum (cdr tid) :values row))))
+           (visit (block offset)
              (check-for-interrupts)
              (when stats (incf (index-only-stats-heap-reads stats)))
              (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
@@ -77,12 +81,14 @@ Only the caller evaluates the full predicate on each visible tuple."
                          (check-for-interrupts)
                          (let ((row (and layout
                                          (index-only-current-row proof cursor layout (car tid) stats))))
-                           (if row
-                               (let ((*toast-slice-current* nil) (*select-toast-demand* nil)
-                                                                 (*select-toast-slice-plan* nil) (*query-row-origins* nil))
-                                 (funcall callback (make-htup :block (car tid) :offnum (cdr tid)
-                                                              :values row)))
-                               (visit (car tid) (cdr tid)))))
+                           (cond (row (deliver tid row))
+                                 ((and proof (index-only-visibility-current-p proof))
+                                  ;; Check visibility in the heap, then return
+                                  ;; values from the same leased index entry.
+                                  (when stats (incf (index-only-stats-heap-reads stats)))
+                                  (when (heapam-tid-visible-p node (car tid) (cdr tid) snapshot)
+                                    (deliver tid (btree-scan-current-values cursor layout))))
+                                 (t (visit (car tid) (cdr tid))))))
                        proof))))))))
           (multiple-value-bind (pull retire) (make-lossy-index-puller path)
             (unwind-protect

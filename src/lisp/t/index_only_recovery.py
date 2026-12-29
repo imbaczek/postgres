@@ -9,6 +9,7 @@ import re
 from bitmap import analyze, load_hooks, plans
 from index_only import index_only_node
 from index_recovery import COUNT, crash, index_state, logical_copy, recovery, replay_changes
+from interop.control_client import ControlClient
 from partitioning import Connection, copy_into, fixture, owned_server, wait_for
 
 
@@ -70,7 +71,7 @@ def relation(db, name):
 
 def assert_vm(server, db, visible):
     node = relation(db, "events")
-    assert f"VM={int(visible)}" in server.control(
+    assert f"VM={int(visible)}" in ControlClient(server.control_socket).control(
         f'(format t "~&VM=~d~%" (logand 1 (visibilitymap-status {node} 0)))')
 
 
@@ -147,6 +148,48 @@ def lease_race(cancel):
 def leases():
     for cancel in (False, True):
         lease_race(cancel)
+
+
+def spill():
+    """Recover a real multi-run build plus a subsequent indexed COPY."""
+    expected = [[] for _ in range(101)]
+    extra = []
+    for i in range(1, 4514):
+        if i <= 4001:
+            value = "old" if i % 2 == 0 else None
+        else:
+            value = f"added-{i}" if i % 3 else None
+            field = value or r"\N"
+            extra.append(f"{i}\t{i%101}\t{field}\t{'y'*190}\n")
+        expected[i % 101].append([str(i), value])
+
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            seed(db)
+            db.query("CHECKPOINT")
+            db.query("SET work_mem = '512kB'")
+            control = load_coverage_hooks(server)
+            control("(index-only-test-watch-merge)")
+            db.query(CREATE)
+            node = relation(db, "events_cover")
+            assert "MERGED" in control(
+                f"""(when (equal *index-only-test-merged* '({node} 4001))
+                       (format t "~&MERGED~%"))""")
+            assert copy_into(db, "events", "".join(extra).encode()) == b"COPY 512\0"
+        server.stop(immediate=True)
+        server.start()
+        with closing(Connection(server.port)) as db:
+            metadata(db)
+            for clean in (False, True):
+                if clean:
+                    db.query("VACUUM ANALYZE events")
+                for tenant, rows in enumerate(expected):
+                    sql = f"SELECT id,status FROM events WHERE tenant_id={tenant} ORDER BY id"
+                    assert db.query(sql) == rows, (clean, tenant)
+                node = index_only_node(db, GROUP, "events_cover", zero=clean)
+                if not clean:
+                    assert node["Heap Fetches"] >= 1, node
+    print("PASS typed spill, indexed COPY, immediate restart and 4,513 covering values", flush=True)
 
 
 def crashes():
@@ -325,7 +368,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("enable assertions")
-    cases = {"leases": leases, "crashes": crashes, "physical": physical, "logical": logical}
+    cases = {"leases": leases, "spill": spill, "crashes": crashes, "physical": physical, "logical": logical}
     for selected in args.cases or cases:
         if selected not in cases:
             parser.error(f"choose from {', '.join(cases)}")

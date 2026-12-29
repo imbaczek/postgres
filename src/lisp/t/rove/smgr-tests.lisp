@@ -540,6 +540,43 @@ The second worker can use the same primitive while the first is paused."
                             (rove:ok (= 17 (aref page 100)))))
                      (with-wal-page-state-lock (wal-clear-page-cache)))))))
 
+(rove:deftest smgr-writer-copies-current-read-ahead
+    (with-smgr-test-store
+        (let* ((*wal-ready* t)
+               (*smgr-clean-limit-pages* 0)
+               (scratch (make-page))
+               (*smgr-read-window* (make-smgr-read-window scratch 4))
+               (*smgr-claim-window* *smgr-read-window*)
+               (read-home (symbol-function 'smgr-read-home-page))
+               (reads 0))
+          (dotimes (i 4) (smgr-write 1 i (smgr-test-page (+ i 10))))
+          (with-buf-read-page (held 1 0 :main scratch)
+            (rove:ok (eq scratch held))
+            (rove:ok (smgr-window-covers-p *smgr-read-window* 2))
+            (flet ((current ()
+                     (with-smgr-lock (smgr-main-window-hit-locked *smgr-claim-window* 1 2))))
+              (rove:ok (current))
+              (let ((*smgr-drain* t)) (rove:ok (not (current))))
+              (let ((*pgdata* nil)) (rove:ok (not (current)))))
+            (unwind-protect
+                 (progn
+                   (setf (symbol-function 'smgr-read-home-page)
+                         (lambda (&rest args) (incf reads) (apply read-home args)))
+                   (let ((owned (buf-read 1 2)))
+                     (rove:ok (= 12 (aref owned 100)))
+                     (setf (aref owned 100) 99))
+                   (rove:ok (= 12 (aref (buf-read 1 2) 100)))
+                   (rove:ok (zerop reads))
+                   (rove:ok (zerop (smgr-read-window-previous-block *smgr-read-window*)))
+                   (wal-buffer-write 1 1 (smgr-test-page 31))
+                   (rove:ok (= 31 (aref (buf-read 1 1) 100)))
+                   (smgr-write 1 2 (smgr-test-page 52))
+                   (rove:ok (= 52 (aref (buf-read 1 2) 100)))
+                   (rove:ok (= 1 reads))
+                   (rove:ok (= 10 (aref held 100))))
+              (setf (symbol-function 'smgr-read-home-page) read-home)
+              (with-wal-page-state-lock (wal-clear-page-cache)))))))
+
 (rove:deftest smgr-read-ahead-rechecks-fork-and-wal
     (with-smgr-test-store
         (let* ((*wal-ready* t)

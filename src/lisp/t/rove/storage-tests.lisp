@@ -468,6 +468,22 @@
                  (format nil "First difference at byte ~D determines UUID order" position))
         (rove:ok (= 1 (sql-uuid-compare b a)))))))
 
+(rove:deftest uuid-bounded-data-row
+    (let* ((canonical "00112233-4455-6677-8899-aabbccddeeff")
+           (value (sql-uuid-input "{0011-2233-4455-66778899AABBCCDDEEFF}"))
+           (targets (list (list :type :uuid)))
+           (buffer (make-array 51 :element-type '(unsigned-byte 8) :initial-element 7)))
+      (flet ((encode (format start)
+               (let ((*select-result-formats* (vector format)))
+                 (encode-small-select-data-row (vector value) targets buffer start))))
+        ;; Four bytes are already in use. A text row needs exactly 47 more.
+        (rove:ok (null (encode 0 5)))
+        (rove:ok (= 51 (encode 0 4)))
+        (rove:ok (equalp (subseq buffer 0 15) #(7 7 7 7 68 0 0 0 46 0 1 0 0 0 36)))
+        (rove:ok (string= canonical (bytes->string buffer :start 15)))
+        (rove:ok (= 31 (encode 1 4)))
+        (rove:ok (equalp (subseq buffer 15 31) (sql-uuid-to-bytea value))))))
+
 (rove:deftest heap-layout-scratch-preserves-owned-encoded-tuples
     (let* ((columns (vector (make-pg-column :type :int4)
                             (make-pg-column :type :varchar)

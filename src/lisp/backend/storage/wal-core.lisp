@@ -890,6 +890,12 @@ contributor tables after the corresponding transaction has retired."
     (prog1 (vector-pop pool)
       (setf (aref pool (fill-pointer pool)) nil))))
 
+(defun wal-init-private-page ()
+  "Initialize a new page, reusing a retired staging buffer when available.
+The caller owns the cleared page until it hands it to BUF-WRITE."
+  (let ((page (wal-take-recycled-dirty-page)))
+    (if page (page-init page) (page-init))))
+
 (defun wal-copy-reusable-dirty-page (page &optional fallback-pool)
   "Copy a caller workspace, reusing a retired staging buffer when available."
   (let ((buffer (or (wal-take-recycled-dirty-page)
@@ -898,7 +904,8 @@ contributor tables after the corresponding transaction has retired."
 
 (defun wal-recycle-retired-dirty-page (page &optional exclusive-p)
   "Keep a retired page when the pool has room and no reader can hold it.
-EXCLUSIVE-P is for a private vector whose bytes already went to spill storage."
+EXCLUSIVE-P requires a private vector, either an unpublished page or
+a staging buffer whose bytes have already reached spill storage."
   (let ((pool *wal-dirty-page-recycle-pool*))
     (when (and pool (< (fill-pointer pool) (array-total-size pool))
                (or exclusive-p (not (buf-page-borrowed-p page))))

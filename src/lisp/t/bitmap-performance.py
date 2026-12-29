@@ -96,8 +96,7 @@ def observe(work, query, mode, term, budget):
 def load_events(work, case, data):
     if work.control:
         work.control.control(f'(load "{HERE / "bitmap-measurement.lisp"}")')
-    else:
-        work.db.query("SET enable_indexonlyscan=off")
+    work.db.query("SET enable_indexonlyscan=off")
     column = CASES[case]
     pad = ", pad varchar(127)" if case == "wide" else ""
     work.db.query(f"CREATE TABLE events(id int, a {column}, b {column}{pad}) WITH (autovacuum_enabled=false)")

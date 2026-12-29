@@ -206,24 +206,6 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
   (declare (dynamic-extent consume))
   (map-visible-fixed-heap-key-batches table snapshot keys consume #'map-visible-interval-page-key-batches))
 
-(declaim (inline inline-varlena-field-cursor))
-
-(defun inline-varlena-field-cursor (page start limit prefix aligned)
-  "Use the padded offset only when a zero byte follows the fixed prefix.
-Short varlena headers may start at the unaligned offset."
-  (let ((cursor (+ start prefix)))
-    (if (and (/= aligned prefix) (< cursor limit) (zerop (aref page cursor)))
-        (+ start aligned)
-        cursor)))
-
-(declaim (inline read-inline-heap-fixed))
-(defun read-inline-heap-fixed (page offset limit reader width)
-  "Check the tuple boundary before calling a fixed-width column reader.
-Inline this check in the page predicate to avoid a second scan callback."
-  (unless (<= (+ offset width) limit)
-    (ereport "XX001" "truncated heap attribute"))
-  (funcall reader page offset))
-
 (defun signed-scan-datum-type-p (type)
   "These fixed-width SQL types use signed integer storage and comparison.
 This is a representation check only. Temporal comparisons still require
@@ -281,16 +263,6 @@ matching SQL types before binding the predicate."
         (let ((row (make-array (length columns) :initial-element +null+)))
           (setf (aref row key-slot) (funcall read-key page start limit))
           row)))))
-
-(declaim (inline canonical-inline-heap-row-p))
-
-(defun canonical-inline-heap-row-p (page start limit infomask natts)
-  "Recognize the no-NULL current row layout used by fixed-prefix readers."
-  (let ((header (maxalign +size-of-heap-tuple-header+)))
-    (and (not (logtest +heap-hasnull+ infomask))
-         (<= (+ start header) limit (length page))
-         (= (aref page (+ start +heap-tuple-hoff-off+)) header)
-         (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
 
 (defvar *canonical-fetch-span-writer* nil
   "Optional synchronous consumer for an inline wire-only FETCH field.")
@@ -884,11 +856,12 @@ Detached scans retain their spool and no longer own a leaf."
                   (when *session-index-leaf-scratch*
                     (setf (car (select-index-scan-leaf-scratch scan))
                           (shiftf (car *session-index-leaf-scratch*) nil)))
-                  (if (eq (select-scan-path-kind path) :index-only-scan)
-                      (setf (select-index-scan-visibility scan)
-                            (open-index-only-visibility table (select-scan-path-index path) snapshot lease))
-                      #+x86-64 (setf pull-tid (make-btree-plain-leaf-tid-puller))
-                      #-x86-64 nil))
+                  (when (eq (select-scan-path-kind path) :index-only-scan)
+                    (setf (select-index-scan-visibility scan)
+                          (open-index-only-visibility table (select-scan-path-index path) snapshot lease)))
+                  ;; The puller advances the frame by one consumed item,
+                  ;; so the projected slot still belongs to this TID.
+                  #+x86-64 (setf pull-tid (make-btree-plain-leaf-tid-puller)))
                 (push scan *select-index-scans*))
               ;; A prior park may have released the surrounding group.
               (setf buffered (make-buffered-select-index-tid-iterator table path environment key))))))))
@@ -1160,8 +1133,19 @@ another visibility check but no acquisition."
         (setf cached-block block)))
     (buf-page-handle-page handle)))
 
+(defun make-index-only-recheck-reader (state layout)
+  "Use the leaf for projection after the heap proved this TID visible,
+as in tableam_index_fill_ios_slot. Check the original lease after the
+heap read. A detached tail must deform the heap tuple instead."
+  (lambda (page offset limit infomask destination)
+    (declare (ignore page offset limit infomask))
+    (let* ((scan (select-index-tid-state-scan state))
+           (proof (and scan (select-index-scan-visibility scan))))
+      (when (and proof (index-only-visibility-current-p proof))
+        (btree-scan-current-values (select-index-scan-cursor scan) layout destination)))))
+
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
-                                        &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair index-only-stats)
+                                        &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair index-only-stats return-layout)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
 ONLY-SLOT limits decoding. REJECTOR can skip proven mismatches.
 PROJECT-VISIBLE replaces decoding and filtering for a terminal scan.
@@ -1183,7 +1167,7 @@ Streaming joins must close before reopening unless finish succeeds."
            (canonical-reader (if rescan (index-rescan-layout-reader rescan) :unbound))
            (rescan-reader (and reopen-state snapshot (make-index-heap-rescan-reader state node snapshot)))
            (layout (when (eq (select-scan-path-kind path) :index-only-scan)
-                     (index-return-layout (select-scan-path-index path) table)))
+                     (or return-layout (index-return-layout (select-scan-path-index path) table))))
            (handle nil)
            (trial-rows 8)
            (remaining (and rescan (index-rescan-layout-limit rescan))))
@@ -1207,14 +1191,17 @@ Streaming joins must close before reopening unless finish succeeds."
                     (setf handle (make-index-heap-handle))
                     (when (and (not project-visible) (eq canonical-reader :unbound))
                       (setf canonical-reader
-                            (index-scan-row-reader columns row-destination only-slot capture-p wire-text-slots))))
+                            (if (and layout state)
+                                (make-index-only-recheck-reader state layout)
+                                (index-scan-row-reader columns row-destination only-slot capture-p wire-text-slots)))))
                   (let ((block (aref tid 0))
                         (offnum (aref tid 1))
                         (*datum-origin-capture* capture-p))
                     (let ((page (index-scan-heap-page handle node block rescan-reader index-only-stats)))
                       (when page
                         (with-live-page-item (page offnum offset length)
-                          (when (< length +size-of-heap-tuple-header+)
+                          (unless (and (>= length +size-of-heap-tuple-header+)
+                                       (<= (+ offset length) (length page)))
                             (ereport "XX001" "invalid heap tuple bounds"))
                           (multiple-value-bind (visible-p infomask)
                               (heap-page-item-visibility
@@ -1412,7 +1399,9 @@ requires the physical column count to equal the number of decoded slots."
         (prefix-layout
          (let ((width (length columns))
                (slots (cdr prefix-layout)))
+           (declare (type simple-vector slots))
            (lambda (page start limit infomask)
+             (declare (inline page-u16))
              (when (and (canonical-inline-heap-row-p page start limit infomask width)
                         (<= (+ start (car prefix-layout)) limit))
                (fill-fixed-heap-row row page start slots 0 (length slots))
@@ -1575,7 +1564,7 @@ Projection and slice demands use parent attribute numbers."
         (or (plan-node-metadata-index-only-stats metadata)
             (setf (plan-node-metadata-index-only-stats metadata) (make-index-only-stats)))))))
 
-(defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible)
+(defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible return-layout)
   "Capture the outer environment before later rows can change the index key.
 Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
   (let* ((table (getf relation :table))
@@ -1599,7 +1588,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
      table path *current-snapshot* relation relations
      (copy-query-sort-value *lateral-outer-environment*)
      *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
-     :index-only-stats (index-only-instrumentation node)
+     :index-only-stats (index-only-instrumentation node) :return-layout return-layout
      :restart-pair (and (eq (first node) :index-scan)
                         (eq node (car *portal-index-restart*)) (cdr *portal-index-restart*))
      :row-destination destination :rejector rejector :project-visible project-visible
@@ -2779,6 +2768,11 @@ WITH TIES needs the source environment to compare the boundary keys."
 (defvar *terminal-fetch-row* nil
   "Single-column output borrowed by a synchronous wire or FETCH receiver.")
 
+(defun plan-input-below-filters (node)
+  "Inspect the producer without changing which filters the iterator runs."
+  (loop while (eq (first node) :filter) do (setf node (third node))
+        finally (return node)))
+
 (defun make-borrowing-scan-input (input relations &optional only-slot)
   "Borrow scan vectors through filters for consumers that finish each row
 before the next pull. Only a terminal wire receiver can borrow a datum too."
@@ -2877,7 +2871,7 @@ use the ordinary iterator because they may retain input rows."
                          (make-project-set-projection-iterator
                           (make-physical-plan-iterator (third set-projection) relations)
                           set-projection (second node) :projected-only-p t))
-                        ((and terminal-wire-p (make-terminal-hash-project-iterator node relations)))
+                        ((and terminal-wire-p (make-terminal-slot-project-iterator node relations)))
                         (t (make-physical-plan-iterator node relations)))))
       ;; The caller owns this fresh root. Wrap only its pull function so
       ;; close and release stay on the same registered iterator.
@@ -2937,9 +2931,7 @@ retaining values must copy both the row and any borrowed fields."
   "Return the input node when PROJECT exposes exactly its scan's slots in order."
   (when (eq (first project) :project)
     (let* ((input (third project))
-           (scan (loop for step = input then (third step)
-                       while (eq (first step) :filter)
-                       finally (return step)))
+           (scan (plan-input-below-filters input))
            (relation (when (member (first scan) '(:seq-scan :index-scan :subquery-scan))
                        (physical-scan-relation scan relations)))
            (targets (second project)))
@@ -3227,11 +3219,42 @@ SCRATCH because its current destination changes when the heap admits a row."
           (setf (svref result i) (aref row (svref slots i))))
         (values (if retain-input-p (cons result row) result) nil)))))
 
-(defun make-terminal-hash-project-iterator (node relations)
-  "Borrow both Join and Project slots until the wire encoder's next pull.
+(defun make-terminal-index-only-input (scan qual relations bind-layout)
+  "Use a private row layout only when the admitted scan enforces the
+entire filter. No other consumer may see unused or partial values."
+  (when (and (eq (first scan) :index-only-scan)
+             (not *query-plan-instrumentation-p*) (not *statement-statistics-store*)
+             (not *datum-origin-capture*) (not *select-toast-slice-plan*) (null (rest relations))
+             (or (not qual) (index-range-enforces-integer-filter-p qual scan relations)
+                 (null (index-scan-residual-filter qual scan relations))))
+    (let* ((relation (physical-scan-relation scan relations))
+           (path (matching-physical-index-path scan relation))
+           (table (getf relation :table))
+           (layout (and path table (not (getf relation :partition-slots))
+                        (funcall bind-layout (select-scan-path-index path) table))))
+      (when layout
+        (make-physical-index-iterator
+         scan relations relation :return-layout layout
+         :scratch (list (make-array (length (pg-class-columns table)))))))))
+
+(defun make-included-column-input (child relations targets)
+  "Skip decoding the comparison key for a bare projection of INCLUDE columns."
+  (let ((filter (eq (first child) :filter)))
+    (make-terminal-index-only-input
+     (if filter (third child) child) (when filter (second child)) relations
+     (lambda (index table)
+       (when (every (lambda (target)
+                      (member (second (getf target :expr)) (pg-index-include-columns index)))
+                    targets)
+         (index-return-layout index table :image-only-p t))))))
+
+(defun make-terminal-slot-project-iterator (node relations)
+  "Borrow input and projected rows until the wire encoder's next pull.
 Only bare columns can bypass expression evaluation. A wire batch consumes
 the values immediately and never needs the source environment for ordering."
-  (when (and (eq (first node) :project) (eq (first (third node)) :hash-join)
+  (when (and (eq (first node) :project)
+             (or (eq (first (third node)) :hash-join)
+                 (member (first (plan-input-below-filters (third node))) '(:index-scan :index-only-scan)))
              (not (fourth node)) (not *query-sort-project*)
              (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
              (every (lambda (target) (eq (first (getf target :expr)) :col)) (second node)))
@@ -3239,7 +3262,10 @@ the values immediately and never needs the source environment for ordering."
            (output (cons values nil))
            (project (bind-slot-projection (second node) :destination values)))
       (make-mapping-sql-iterator
-       (make-physical-hash-join-iterator (third node) relations :reuse-row-p t)
+       (if (eq (first (third node)) :hash-join)
+           (make-physical-hash-join-iterator (third node) relations :reuse-row-p t)
+           (or (make-included-column-input (third node) relations (second node))
+               (make-borrowing-scan-input (third node) relations)))
        (lambda (row)
          (funcall project row nil)
          (values output t nil))))))
@@ -3806,6 +3832,12 @@ The aggregate copies these values into its own row before advancing the scan."
   "Borrow rows for immediate aggregation. Keep per-row instrumentation when
 only one input column is needed by a SUM or shared integer transitions."
   (when (and (null groups)
+             (member (first (if (eq (first child) :filter) (third child) child))
+                     '(:index-scan :index-only-scan))
+             (plain-aggregate-slots groups descriptors))
+    ;; Only the vector is borrowed. MIN and MAX can retain a datum.
+    (return-from make-sorted-aggregate-input (make-borrowing-scan-input child relations)))
+  (when (and (null groups)
              (or (member (first child) '(:nested-loop-join :hash-join :merge-join))
                  (and (eq (first child) :filter)
                       (member (first (third child)) '(:nested-loop-join :hash-join :merge-join))
@@ -4081,29 +4113,31 @@ Keep the row-producing path for residuals, row context and EXPLAIN ANALYZE."
                                               (close-aggregate-transition-states states)))))
                  (lambda () (close-sql-iterator input)))))))))))
 
-(defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p initial-states)
+(defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p initial-states direct-slots)
   "Consume the current row directly before pulling the next one.
 As in ExecBuildAggTrans, bind plain arguments and transitions together.
 A shared integer column needs no argument row. Other inputs are evaluated
 in descriptor order before stepping any state. After the first pull a
 polling heap scan can own the interrupt check. INITIAL-STATES lets a
-resident inner scan step the same transitions as the ordinary row path."
+resident inner scan step the same transitions as the ordinary row path.
+DIRECT-SLOTS is a private projection for a terminal scan. The caller
+must rule out row context and evaluate every residual before using it."
   (let* ((scratch (make-array (length descriptors) :initial-element +null+))
          (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
          (tracks-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
-         (column (shared-aggregate-column descriptors))
+         (column (unless direct-slots (shared-aggregate-column descriptors)))
          (slot (and column (1- (second column))))
          (done nil))
     (multiple-value-bind (read-inputs needs-context)
-        (unless slot (bind-ungrouped-scalar-inputs descriptors scratch))
+        (unless (or slot direct-slots) (bind-ungrouped-scalar-inputs descriptors scratch))
       (flet ((consume (states retained)
                (loop for input-polls-p = nil then scan-polls-p
                      do (multiple-value-bind (row present origins toast presence)
                             (if input-polls-p (sql-iterator-next-after-poll input) (sql-iterator-next input))
                           (unless present (return))
                           (let ((general-input-p (or *datum-origin-capture* toast *statement-statistics-store*)))
-                            (if (and slot (not general-input-p))
-                                (step-scan-aggregate-states states kinds (aref row slot))
+                            (if (or direct-slots (and slot (not general-input-p)))
+                                (step-scan-aggregate-states states kinds (if direct-slots row (aref row slot)) direct-slots)
                                 (progn
                                   (cond
                                     (general-input-p
@@ -5048,7 +5082,7 @@ Check after admission because a prepared index scan can fall back to a
 sequential scan. Signed integer bounds preserve SQL ordering and exclude NULL.
 Expression and partial indexes keep their heap filters. Return the admitted
 path as a second value on success."
-  (when (eq (first child) :index-scan)
+  (when (member (first child) '(:index-scan :index-only-scan))
     (let ((path (matching-physical-index-path child (physical-scan-relation child relations))))
       (when (and path (select-scan-path-range path)
                  (not (index-has-expressions-p (select-scan-path-index path)))
@@ -5081,7 +5115,7 @@ on the existing lease path."
          (filter (and (eq (first project) :project) (null (fourth project))
                       (third project)))
          (scan (and (eq (first filter) :filter) (third filter)))
-         (path (and scan order (null (rest relations)) (portal-wire-column-slot node)
+         (path (and (eq (first scan) :index-scan) order (null (rest relations)) (portal-wire-column-slot node)
                     (notany (lambda (key) (getf prepared key)) '(:ctes :sublinks :set-functions :windows))
                     (nth-value 1 (index-range-enforces-integer-filter-p (second filter) scan relations)))))
     (when path
@@ -5110,7 +5144,7 @@ on the existing lease path."
 (defun exact-index-equality-layout (qual child relations)
   "Resolve the invariant part of a single-column equality proof.
 The caller must check the actual value against the indexed width."
-  (when (and (eq (first child) :index-scan) (null (rest relations))
+  (when (and (member (first child) '(:index-scan :index-only-scan)) (null (rest relations))
              (eq qual (fifth child)) (eq (first qual) :binop) (equal (second qual) "="))
     (let* ((relation (physical-scan-relation child relations))
            (path (matching-physical-index-path child relation))
@@ -5214,7 +5248,8 @@ Require the same admitted path and column layout before using the reader."
                       (third root)))
          (scan (and (eq (first filter) :filter) (third filter))))
     (multiple-value-bind (path parameter value type index-type)
-        (exact-index-equality-layout (second filter) scan relations)
+        (when (eq (first scan) :index-scan)
+          (exact-index-equality-layout (second filter) scan relations))
       (declare (ignore value))
       (when (and path parameter)
         (let* ((relation (first relations))
@@ -5255,7 +5290,7 @@ Require the same admitted path and column layout before using the reader."
   "Return the filter remaining after exact index equalities are enforced.
 Only descend through AND. Preserve the original tree for other portals and
 keep clauses that the admitted path or current bound value cannot enforce."
-  (cond ((not (eq (first child) :index-scan)) qual)
+  (cond ((not (member (first child) '(:index-scan :index-only-scan))) qual)
         ((eq (first qual) :and)
          (let ((left (index-scan-residual-filter (second qual) child relations))
                (right (index-scan-residual-filter (third qual) child relations)))
@@ -5580,8 +5615,7 @@ projection needs its own vector, and every sort key must use that vector."
   (when (and (eq (first project) :project) (not (fourth project))
              (projected-sort-keys-p order)
              (every (lambda (target) (eq (first (getf target :expr)) :col)) (second project)))
-    (let* ((scan (loop for node = (third project) then (third node)
-                       while (eq (first node) :filter) finally (return node)))
+    (let* ((scan (plan-input-below-filters (third project)))
            (relation (and (member (first scan) '(:seq-scan :index-scan))
                           (physical-scan-relation scan relations))))
       (when (and relation (not (getf relation :join-order-base)) (not (getf relation :virtual-p)))
@@ -5702,54 +5736,6 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                      (lambda (page start limit infomask)
                        (multiple-value-bind (value handled) (funcall reader page start limit infomask)
                          (values (and handled (funcall accept value)) handled)))))))))))
-
-(defun make-inline-value-reader (columns slot &optional span-test)
-  "Read or test a value without constructing preceding datums. Fixed
-layouts cannot locate fields beyond multiple variable-length attributes.
-Return unhandled for compressed or external data, or noncanonical rows."
-  (let* ((natts (length columns))
-         (column (aref columns slot))
-         (type (pg-column-type column))
-         (reader (fixed-heap-column-reader column))
-         (width (column-fixed-size column))
-         (alignment (column-align column))
-         (first (or (position-if-not #'column-fixed-size columns :end slot) slot))
-         (prefix (heap-fixed-prefix-end columns first))
-         (steps (loop for i from first below slot
-                      for col = (aref columns i)
-                      for size = (column-fixed-size col)
-                      unless (or size (heap-varlena-type-p (pg-column-type col)))
-                        do (return-from make-inline-value-reader nil)
-                      collect (cons size (column-align col)))))
-    (declare (type fixnum natts prefix alignment))
-    (when (or reader span-test (member type '(:numeric :varchar :text)))
-      (lambda (page start limit infomask)
-        (declare (type (simple-array (unsigned-byte 8) (*)) page)
-                 (type fixnum start limit infomask)
-                 (inline page-u16 page-u32 maxalign heap-inline-varlena-range)
-                 (optimize (speed 3)))
-        (block read-column
-          (unless (canonical-inline-heap-row-p page start limit infomask natts)
-            (return-from read-column nil))
-          (let ((cursor prefix))
-            (declare (type fixnum cursor))
-            (flet ((payload (align)
-                     (declare (type fixnum align))
-                     (let ((offset (inline-varlena-field-cursor page start limit cursor (align-up cursor align))))
-                       (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
-                         (unless begin (return-from read-column nil))
-                         (values begin end)))))
-              (declare (inline payload))
-              (loop for (size . align) in steps
-                    do (setf cursor (if size (+ (align-up cursor align) size)
-                                        (- (nth-value 1 (payload align)) start))))
-              (values (if reader
-                          (read-inline-heap-fixed page (+ start (align-up cursor alignment)) limit reader width)
-                          (multiple-value-bind (begin end) (payload alignment)
-                            (if span-test
-                                (funcall span-test page begin end)
-                                (decode-plain-heap-value page begin end type slot nil nil nil nil nil))))
-                      t))))))))
 
 (defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
   "Return a canonical reader and a fallback for rows requiring deformation.
@@ -6270,6 +6256,49 @@ the heap reduction, return one count to the plain COUNT(*) consumer."
            (setf reader nil fallback nil environment nil)
            (values count t)))))))
 
+(defun aggregate-index-return-layout (index table descriptors slots)
+  "Use the typed image alone if it covers every transition input.
+On rows without NULLs, a trailing COUNT argument needs only the header.
+The private transition row goes straight to STEP-SCAN-AGGREGATE-STATES.
+Neither a filter nor any other consumer may see its non-NULL markers."
+  (let* ((image (when (index-stores-tuple-p index) (index-tuple-columns index table)))
+         (positions (map 'simple-vector (lambda (column) (1- (pg-column-attnum column))) image))
+         (width 0))
+    (loop for slot across slots for descriptor in descriptors
+          ;; Scatter writes each occurrence. A trailing copy of a value
+          ;; argument must never overwrite that value with a COUNT marker.
+          when slot do (let ((pos (position slot positions :from-end t)))
+                         (when (or (null pos) (index-scale-column-p (aref image pos) table))
+                           (return-from aggregate-index-return-layout nil))
+                         (unless (eq (getf descriptor :kind) :count-expr)
+                           (setf width (max width (1+ pos))))))
+    (let* ((layout (index-return-layout index table :image-only-p t))
+           (reader (btree-return-layout-image layout))
+           (fixed (and (< width (length image)) (make-fixed-heap-row-layout (subseq image 0 width))))
+           (prefix (and fixed (make-scan-slot-reader image (btree-return-layout-buffer layout) nil nil fixed))))
+      (when prefix
+        (setf (btree-return-layout-image layout)
+              (lambda (page start limit row buffer)
+                (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                         (type (unsigned-byte 16) start limit) (inline page-u16))
+                (if (funcall prefix page start limit (page-u16 page (+ start +heap-tuple-infomask-off+)))
+                    (loop for slot across positions for i from 0
+                          do (setf (svref row slot) (if (< i width) (svref buffer i) t)))
+                    (funcall reader page start limit row buffer)))))
+      layout)))
+
+(defun make-scalar-index-only-reduction (scan qual relations descriptors)
+  "Compile a private projection for a terminal, ungrouped aggregate.
+Require the same post-admission filter proof as the ordinary iterator.
+The index scan still owns its snapshot, checks the VM and fetches each miss."
+  (let* ((slots (plain-aggregate-slots nil descriptors))
+         (input (and slots
+                     (make-terminal-index-only-input
+                      scan qual relations
+                      (lambda (index table)
+                        (aggregate-index-return-layout index table descriptors slots))))))
+    (when input (make-ungrouped-scalar-iterator input descriptors nil nil slots))))
+
 (defun make-scalar-heap-reduction (child relations &optional descriptors)
   "Consume an admitted scan directly. Block-range candidates use the
 same visible row tests as a full scan. With no descriptors the caller
@@ -6288,6 +6317,9 @@ accepts COUNT(*) markers."
          ;; Instrumented filters need the row count before rejection.
          (metadata (and *query-plan-instrumentation-p* (not filtered)
                         *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
+    (when (and descriptors (eq (first scan) :index-only-scan))
+      (return-from make-scalar-heap-reduction
+        (make-scalar-index-only-reduction scan (when filtered (second child)) relations descriptors)))
     (when (and (or filtered descriptors) (or block-path bitmap-count index-count (eq (first scan) :seq-scan))
                (or metadata (not *query-plan-instrumentation-p*)) (not *datum-origin-capture*)
                (not *select-toast-slice-plan*) (not *statement-statistics-store*))

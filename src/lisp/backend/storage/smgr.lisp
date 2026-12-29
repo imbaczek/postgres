@@ -152,26 +152,32 @@ REDO permits an existing file and never truncates it, matching smgrcreate redo."
 (defvar *smgr-read-window* nil
   "Optional scan-owned window for the matching scratch page.")
 
+(defvar *smgr-claim-window* nil
+  "Read-ahead offered by a TID-only scan to an owned read. Other
+scan windows permit only transfers to their matching scratch page.")
+
 (defun smgr-window-covers-p (window block)
   (and (<= (smgr-read-window-start window) block)
        (< block (smgr-read-window-end window))))
 
-(defun smgr-main-window-hit-locked (window node block scratch)
+(defun smgr-main-window-hit-locked (window node block)
   "A scan can reuse private read-ahead without repinning a stream. The
 registry checks the current file identity and every physical mutation
 advances the generation before writing."
-  (when (and window (eq scratch (smgr-read-window-scratch window)))
+  (when window
     (let ((file (smgr-read-window-file window)))
       (when (and file (eql *smgr-page-generation* (smgr-read-window-generation window))
                  (smgr-window-covers-p window block))
         (let ((key (smgr-fork-key file)))
           (and (eql node (first key)) (eq :main (second key))
-               (eq file (gethash key *relation-streams*))))))))
+               (smgr-fork-registered-p file)))))))
 
-(defun smgr-copy-window-page (window block)
-  (setf (smgr-read-window-previous-block window) block)
+(defun smgr-copy-window-page (window block &optional destination)
+  "Copy a checked page into scan scratch. A writer supplying a private
+destination must not change the scan's scratch or sequential position."
+  (unless destination (setf (smgr-read-window-previous-block window) block))
   (let ((offset (* (- block (smgr-read-window-start window)) +blcksz+)))
-    (replace (smgr-read-window-scratch window) (smgr-read-window-bytes window)
+    (replace (or destination (smgr-read-window-scratch window)) (smgr-read-window-bytes window)
              :start2 offset :end2 (+ offset +blcksz+))))
 
 (defun smgr-read-window-page (window file block)
@@ -369,6 +375,16 @@ lock across the borrow check and removal excludes both readers and eviction."
 SCRATCH, if supplied, is private storage. An unborrowed clean vector can
 replace it. A short read returns NIL and leaves SCRATCH unspecified."
   (declare (ftype function wal-check-read-page))
+  ;; A TID-only scan may have just read this page. Its private slab is
+  ;; current at the same registry check as a clean scan hit. A deferred
+  ;; overwrite could be newer than that slab even on a WAL cache miss.
+  (when (and *smgr-claim-window* (eq fork :main)
+             (with-smgr-lock
+               (and (not (smgr-deferred-relation-owner relfilenode fork))
+                    (smgr-clean-domain-matches-p incarnation)
+                    (smgr-main-window-hit-locked *smgr-claim-window* relfilenode block))))
+    (let ((page (smgr-copy-window-page *smgr-claim-window* block (or scratch (make-page)))))
+      (return-from smgr-read-wal-visible (wal-check-read-page (smgr-count-read page) relfilenode block))))
   (with-smgr-fork (file relfilenode fork)
     (or (with-smgr-lock
           (let ((deferred (smgr-deferred-read-page-locked

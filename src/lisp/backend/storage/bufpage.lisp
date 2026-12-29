@@ -165,6 +165,8 @@ both spans in bytes. Word equality is independent of byte order."
                 (logior +blcksz+ +pg-page-layout-version+))
   page)
 
+(declaim (sb-ext:maybe-inline page-lower page-lp-count))
+
 (defun page-lower (page) (page-u16 page +pd-lower-off+))
 (declaim (sb-ext:maybe-inline page-upper))
 (defun page-upper (page) (page-u16 page +pd-upper-off+))

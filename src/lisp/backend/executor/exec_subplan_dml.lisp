@@ -1233,7 +1233,7 @@ or an omitted column's default, even for an ordinary target."
 (defun subquery-update-values (table sets old &optional (environment old) inline-destination on-conflict-p)
   "Evaluate typed assignments against one old row, preserving compatible datum origins.
 Assignment evaluation already coerces to the destination typmod and checks origin bytes.
-INLINE-DESTINATION is a private row for origin-free integer batch assignments."
+INLINE-DESTINATION is a private row for origin-free inline batch assignments."
   (let* ((*multi-assignment-row-results* nil)
          (columns (pg-class-columns table))
          (new (if inline-destination (replace inline-destination old) (copy-seq old)))
@@ -1360,7 +1360,7 @@ destination to its own ready indexes. Publication checks readiness again."
          (inline-heap-insert-target-p prepared table xid allow-indexes-p))))
 
 (defun inline-insert-values-p (values &optional inline-writer-p)
-  "An inline writer also checks the encoded size of nested JSONB values."
+  "The bounded writer checks the packed size of JSONB and numeric values."
   (every (lambda (value)
            (typecase value
              (sql-array
@@ -1376,10 +1376,10 @@ destination to its own ready indexes. Publication checks readiness again."
                          (heap-compressed-varlena-p value))))))
          values))
 
-(defun make-inline-jsonb-writer (columns xid cid layout scratch slots)
-  "Bound encoding before tuple formation, even for nested values. Each
-JSONB column can reuse its last immutable constant or parameter until the
-writer returns. A declined row takes the ordinary TOAST path."
+(defun make-bounded-inline-writer (columns xid cid layout scratch slots)
+  "Bound encoding before tuple formation, even for nested JSONB and
+large numeric coefficients. Reuse an immutable value's bytes until the
+input changes. A declined row takes the ordinary TOAST path."
   (let* ((width (length columns))
          (previous (make-array width :initial-element nil))
          (payloads (make-array width :initial-element nil)))
@@ -1389,7 +1389,9 @@ writer returns. A declined row takes the ordinary TOAST path."
           (let ((value (aref values i)))
             (unless (eq value (svref previous i))
               (let ((bytes (unless (eq value +null+)
-                             (or (sql-jsonb-to-octets value +toast-tuple-target+)
+                             (or (ecase (pg-column-type (aref columns i))
+                                   (:jsonb (sql-jsonb-to-octets value +toast-tuple-target+))
+                                   (:numeric (sql-numeric-to-varlena-payload value +toast-tuple-target+)))
                                  (return-from encode nil)))))
                 (setf (svref payloads i) bytes
                       (svref previous i) value)))))
@@ -1399,13 +1401,13 @@ writer returns. A declined row takes the ordinary TOAST path."
   "Share the heap batch writer across VALUES, INSERT SELECT and UPDATE.
 With no layout scratch, foreign key probes need private varlena payloads
 after publication. The batch writer only returns tuple bytes."
-  (let ((jsonb (loop for column across columns for i from 0
-                     when (eq (pg-column-type column) :jsonb) collect i))
+  (let ((bounded (loop for column across columns for i from 0
+                       when (member (pg-column-type column) '(:jsonb :numeric)) collect i))
         (scratch (when (and layout (some (lambda (column)
                                            (member (pg-column-type column) '(:text :varchar)))
                                          columns))
                    (make-array (length columns) :initial-element nil))))
-    (cond (jsonb (make-inline-jsonb-writer columns xid cid layout scratch jsonb))
+    (cond (bounded (make-bounded-inline-writer columns xid cid layout scratch bounded))
           (layout (make-heap-batch-writer columns xid cid layout scratch))
           (t (lambda (values destination)
                (form-heap-tuple values columns xid 0 cid 0 0 t nil destination))))))
@@ -1601,7 +1603,7 @@ can batch with generated rows without invoking a routine or reading a table."
   "Admit only values whose speculative encoding is bounded by the inline writer."
   (let ((type (pg-column-type column)))
     (or (not (heap-varlena-type-p type))
-        (member type '(:bytea :text :varchar :bpchar :jsonb)))))
+        (member type '(:bytea :text :varchar :bpchar :jsonb :numeric)))))
 
 (defun inline-heap-insert-select-source-p (source table)
   "Permit delayed heap publication for a distinct, read-only scan.
@@ -2057,7 +2059,13 @@ an HTUP for scalar retry only when a batch claim fails.
 Only UPDATE admits multiple pages. Keep distinct blocks increasing within each batch
 so a private page is never published twice from the same validation."
   (when delete-tids-p (assert (= page-limit 1)))
-  (let ((block nil)
+  (let (;; UPDATE claims every source page before publishing any of them.
+        ;; Give those retired vectors and the heap/VM pair room to survive
+        ;; until the next group without growing the frontend's idle pool.
+        (*wal-dirty-page-recycle-pool*
+          (if (= page-limit 1) *wal-dirty-page-recycle-pool*
+              (make-array (+ page-limit 2) :fill-pointer 0 :initial-element nil)))
+        (block nil)
         (candidates nil)
         (candidate-origins nil)
         (presence nil)
@@ -2554,9 +2562,9 @@ were already retired at statement start. Return a count or NIL for replay."
                   (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
 
 (defun inline-update-assignment-p (assignment)
-  "Speculate only on pure expressions over inline inputs. A text append
-or prepend may read columns and small literals. Leave typmod errors and
-out-of-line results to scalar replay in the original row order."
+  "Speculate only on pure expressions over inline inputs. Direct copies
+and typed constants use the column codec admitted by the caller. Leave
+typmod errors and out-of-line results to scalar replay in row order."
   (flet ((concat-input-p (operand)
            (or (eq (first (varchar-text-column-argument operand)) :col)
                (and (eq (first operand) :const) (stringp (second operand))
@@ -2571,7 +2579,6 @@ out-of-line results to scalar replay in the original row order."
                             (member (expr-type input) '(:text :varchar :bpchar)))
                        (inline-text-concat-p input #'concat-input-p))
                    (and (member (first input) '(:col :const))
-                        (member type '(:date :time :timestamp :timestamptz :float4 :float8 :interval :bytea :jsonb))
                         (eq type (expr-type input)))))))))
 
 (defun publish-inline-partition-moves (rel block xid candidates rows destination scratch)

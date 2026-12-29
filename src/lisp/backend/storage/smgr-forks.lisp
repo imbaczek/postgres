@@ -51,12 +51,17 @@ outside the registry and retry against the resulting stream table."
               (return file)))))
       (smgr-wait-for-drain))))
 
+(defun smgr-fork-registered-p (file)
+  "Under the registry lock, check the file identity shared by I/O
+versions and scan windows. A drain must finish before either can hit."
+  (and (not *smgr-drain*)
+       (eq file (gethash (smgr-fork-key file) *relation-streams*))
+       (equal *pgdata* (smgr-fork-pgdata file))))
+
 (defun smgr-fork-current-under-lock-p (file version)
   "Check a completed transfer under the registry. Reset can retain the
 entry, while close and reopen can reuse a version in a different entry."
-  (and (not *smgr-drain*)
-       (eq file (gethash (smgr-fork-key file) *relation-streams*))
-       (equal *pgdata* (smgr-fork-pgdata file))
+  (and (smgr-fork-registered-p file)
        (= version (smgr-fork-version file))))
 
 (defun smgr-unpin-fork (file)

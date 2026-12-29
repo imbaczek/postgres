@@ -656,12 +656,26 @@ def mixed_indexes(db):
     assert db("SELECT brin_summarize_range('mixed_rng', 6)") == [["0"]]
     both("""INSERT INTO TABLE_NAME SELECT i,i*10,'{"new":true}'::jsonb
             FROM generate_series(200,15000,200) s(i) WHERE i<>400""")
+    # VACUUM certified most pages. The reused key points at a new row
+    # on a page whose bit was cleared. Require a real heap visibility check.
+    from index_only import index_only_node
+    query = "SELECT id FROM mixed WHERE id=600"
+    scan = index_only_node(db.local, query, "mixed_key", zero=False)
+    assert scan["Heap Fetches"] == scan["Native Heap Page Reads"] == 1, scan
+    assert scan["Native Index Returns"] == 0 and db.local.query(query) == [["600"]]
     for rewrite in (False, True):
         if rewrite:
             db("VACUUM FULL mixed")
             db("ANALYZE mixed")
             db.restart()
-        for term, index, count in (("id=600", "mixed_key", 1), ("v=-1", "mixed_rng", 1),
+        else:
+            db.local.query("SET enable_indexonlyscan=off")
+        try:
+            assert compare_scan(db, "mixed", "id=600", "mixed_key") == [["600"]]
+        finally:
+            if not rewrite:
+                db.local.query("RESET enable_indexonlyscan")
+        for term, index, count in (("v=-1", "mixed_rng", 1),
                                    ("body ? 'old'", "mixed_docs", 75),
                                    ("body ? 'moved'", "mixed_docs", 1),
                                    ("body ? 'new'", "mixed_docs", 74)):

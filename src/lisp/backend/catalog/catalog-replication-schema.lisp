@@ -457,6 +457,30 @@
         (funcall (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident)
                  (pg-column-name (aref columns index))))))
 
+(defun catalog-render-expression-parameter (position)
+  "Use $N for unnamed parameters. Qualify names when a column could hide them."
+  (let ((name (nth (1- position) *catalog-routine-parameter-names*)))
+    (cond ((null name) (format nil "$~d" position))
+          (*catalog-routine-parameter-qualifier*
+           (format nil "~a.~a" (catalog-display-identifier *catalog-routine-parameter-qualifier*)
+                   (catalog-display-identifier name)))
+          (t (catalog-display-identifier name)))))
+
+(defun catalog-render-expression-constant (node display-p index-display-p)
+  "Views retain the regclass spelling. Display can omit a redundant
+integer cast, while replay must preserve the analyzed type."
+  (let ((properties (cddr node))
+        (value (second node)))
+    (cond ((or (getf properties :view-sequence-oid)
+               (getf properties :view-nonsequence-oid)
+               (getf properties :view-missing-regclass-oid))
+           (catalog-sql-literal (or (getf properties :view-regclass-literal) value)))
+          ((and display-p (eq (getf properties :type) :int4)
+                (typep value '(integer 0 #x7fffffff)))
+           (format nil "~d" value))
+          (index-display-p (catalog-display-index-constant-sql node))
+          (t (catalog-canonical-constant-sql node)))))
+
 (defun catalog-canonical-expression-sql (expression &optional table column-renderer outer-renderer subquery-renderer row-renderer display-p)
   "Deparse a cooked expression, using COLUMN-RENDERER for query-scope slots.
 DISPLAY-P allows minimal identifier quoting and naturally typed integer literals
@@ -474,15 +498,7 @@ for catalog output. Replay uses explicit quoting and typed literals."
                (unless (consp node) (ereport "0A000" "cannot serialize stored expression ~s" node))
                (case (first node)
                  (:assignment (render (second node)))
-                 (:parameter
-                  (let* ((position (second node))
-                         (name (nth (1- position) *catalog-routine-parameter-names*)))
-                    (cond ((null name) (format nil "$~d" position))
-                          (*catalog-routine-parameter-qualifier*
-                           (format nil "~a.~a"
-                                   (catalog-display-identifier *catalog-routine-parameter-qualifier*)
-                                   (catalog-display-identifier name)))
-                          (t (catalog-display-identifier name)))))
+                 (:parameter (catalog-render-expression-parameter (second node)))
                  (:outer-ref
                   (unless outer-renderer
                     (ereport "0A000" "cannot serialize an outer reference without its query scope"))
@@ -504,18 +520,7 @@ for catalog output. Replay uses explicit quoting and typed literals."
                   (unless row-renderer
                     (ereport "0A000" "cannot serialize a whole row without its query scope"))
                   (funcall row-renderer (getf (cdddr node) :source-index)))
-                 (:const
-                  (if (or (getf (cddr node) :view-sequence-oid)
-                          (getf (cddr node) :view-nonsequence-oid)
-                          (getf (cddr node) :view-missing-regclass-oid))
-                      (catalog-sql-literal (or (getf (cddr node) :view-regclass-literal)
-                                               (second node)))
-                      (if (and display-p (eq (getf (cddr node) :type) :int4)
-                               (typep (second node) '(integer 0 #x7fffffff)))
-                          (format nil "~d" (second node))
-                          (if index-display-p
-                              (catalog-display-index-constant-sql node)
-                              (catalog-canonical-constant-sql node)))))
+                 (:const (catalog-render-expression-constant node display-p index-display-p))
                  (:bool (if index-display-p
                             (if (second node) "true" "false")
                             (if (second node) "TRUE" "FALSE")))

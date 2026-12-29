@@ -80,7 +80,7 @@
               (columns (vector (make-pg-column :attnum 1 :name "id" :type :int4 :typmod -1)
                                (make-pg-column :attnum 2 :name "k" :type :int4 :typmod -1)))
               (table (make-pg-class :oid 1960 :name "bm_heap" :relfilenode 1960 :columns columns :indexes '(1961)))
-              (index (make-pg-index :oid 1961 :name "bm_k" :relfilenode 1961 :table-oid 1960 :columns '(2)))
+              (index (make-index-object 1961 "bm_k" table '(2)))
               (path (make-select-scan-path :kind :index-scan :index index :key (encode-index-key '(1) '(:int4)))))
          (unwind-protect
               (progn

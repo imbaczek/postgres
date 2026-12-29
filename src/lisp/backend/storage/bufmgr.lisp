@@ -369,7 +369,10 @@ a fresh check after I/O while the fork still excludes reset and home writes."
           (wal-check-healthy)
           (let ((hit (buf-clean-hit-locked handle node block :main scratch)))
             (when hit (return-from buf-read-clean-scratch (values hit t))))
-          (values *smgr-page-generation* (smgr-main-window-hit-locked *smgr-read-window* node block scratch)))
+          (let ((window *smgr-read-window*))
+            (values *smgr-page-generation*
+                    (and window (eq scratch (smgr-read-window-scratch window))
+                         (smgr-main-window-hit-locked window node block)))))
       (let ((page (if buffered
                       (smgr-count-read (smgr-copy-window-page *smgr-read-window* block))
                       (with-smgr-fork (file node :main)

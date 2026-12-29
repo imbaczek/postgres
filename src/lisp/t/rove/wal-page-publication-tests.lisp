@@ -408,12 +408,29 @@
            (fresh (page-init)))
       (fill retired #xFF)
       (wal-recycle-retired-dirty-page retired t)
-      (let ((page (init-insert-heap-page)))
+      (let ((page (wal-init-private-page)))
         (rove:ok (eq retired page))
         (rove:ok (equalp fresh page))
         (rove:ok (null (wal-take-recycled-dirty-page)))
         (setf (aref page 100) 1)
-        (rove:ok (equalp fresh (init-insert-heap-page))))))
+        (rove:ok (equalp fresh (wal-init-private-page))))))
+
+(rove:deftest heap-extension-publishes-cleared-retired-page
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-dirty-resident-limit-pages* 64)
+              (*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
+              (*heap-fsms* (make-hash-table :test #'eql))
+              (columns (vector (make-pg-column :attnum 1 :name "id" :type :int4)))
+              (values (vector 17))
+              (retired (make-page))
+              (expected (page-init)))
+         (page-add-item expected (form-heap-tuple values columns 44 0 0 0 1))
+         (wal-recycle-retired-dirty-page (fill retired #xff) t)
+         (rove:ok (equal '(0 1) (multiple-value-list (heapam-insert 7310 columns values 44 0))))
+         (let ((page (wal-dirty-reference-page (gethash (wal-page-key 7310 0) *wal-page-cache*))))
+           (rove:ok (eq retired page))
+           (rove:ok (equalp expected page)))))))
 
 (rove:deftest oversized-heap-batch-keeps-the-retired-page-and-fsm
     (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))

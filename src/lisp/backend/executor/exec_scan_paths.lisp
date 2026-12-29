@@ -1458,6 +1458,20 @@ Bitmap candidates have independent inputs and always visit the heap."
             (setf (select-scan-path-kind path) :index-only-scan)
             (push path (rest candidates))))))))
 
+(defun index-range-bitmap-path (path)
+  "Collect a single bounded B-tree range in heap order, as in the
+one-input case of choose_bitmap_and. Runtime and partial bounds need
+their own admission proofs. A bitmap always issues heap visits, even
+if the ordered scan could have returned data from the index."
+  (let ((range (select-scan-path-range path)))
+    (when (and range (select-scan-path-qual path)
+               (not (select-index-range-runtime-terms range))
+               (usable-plain-index-p (select-scan-path-index path)))
+      (let ((input (copy-select-scan-path path)))
+        (setf (select-scan-path-kind input) :index-scan)
+        (make-select-scan-path :kind :bitmap-heap-scan :key input
+                               :selectivity (select-scan-path-selectivity input))))))
+
 (defun choose-filtered-scan-path (table indexes conjuncts comparisons
                                   &key (column-offset 0) join-relation-p outer-relations limit covering)
   "Return the best unordered path and its filter cost when already computed."
@@ -1487,12 +1501,27 @@ Bitmap candidates have independent inputs and always visit the heap."
       ((and (not join-relation-p) conjuncts)
        (let ((best nil) (best-cost nil)
                         (fraction (bitmap-limit-fraction table candidates conjuncts limit)))
-         (dolist (path candidates (values best best-cost))
-           (multiple-value-bind (total rows startup) (select-scan-filter-cost table path conjuncts)
-             (declare (ignore rows))
-             (let ((cost (fractional-scan-cost total startup fraction)))
-               (when (or (null best-cost) (< cost best-cost))
-                 (setf best path best-cost cost)))))))
+         (flet ((consider (path)
+                  (multiple-value-bind (total rows startup) (select-scan-filter-cost table path conjuncts)
+                    (declare (ignore rows))
+                    (let ((cost (fractional-scan-cost total startup fraction)))
+                      (when (or (null best-cost) (< cost best-cost))
+                        (setf best path best-cost cost))))))
+           (mapc #'consider candidates)
+           ;; A Boolean bitmap already has its own startup and
+           ;; lossification comparison. Consider a single range only
+           ;; where no such plan or cheaper streaming path was found.
+           (when (and (eq (select-scan-path-kind best) :seq-scan) (not limit) (not outer-relations)
+                      (not (find :bitmap-heap-scan candidates :key #'select-scan-path-kind)))
+             (loop with pages = (table-page-estimate table)
+                   for path in (rest candidates)
+                   for bitmap = (index-range-bitmap-path path)
+                   when (and bitmap
+                             (< (planner-random-heap-page-estimate
+                                 pages (* (table-row-estimate table) (select-scan-path-selectivity path)))
+                                pages))
+                     do (consider bitmap))))
+         (values best best-cost)))
       (t (choose-cheapest-select-path table candidates)))))
 
 (defun planner-order-expression (entry targets)
@@ -1548,6 +1577,13 @@ row. Like check_index_only, return a proof even for an empty demand."
 Only execution may use the actual VM bit to authorize a return."
   (min 1.0d0 (/ (or (fourth (current-vacuum-page-estimate table)) 0) (float pages 1.0d0))))
 
+(defun index-only-capable-p (index)
+  "Check the index metadata shared by path selection and scan startup.
+Heap visibility still requires a registered snapshot and a live read lease."
+  (and (btree-index-p index) (usable-plain-index-p index)
+       (pg-index-relfilenode index)
+       (member (pg-index-leaf-format index) '(:key-v1 :tuple-v1))))
+
 (defun covering-scan-indexes (table prepared indexes)
   "Plain B-tree returnability applies to a registered primary scan,
 never to a candidate set that outlives its original index descent."
@@ -1557,8 +1593,7 @@ never to a candidate set that outlives its original index descent."
     (let ((demand (index-only-scan-demand table prepared)))
       (when demand
         (loop for index in indexes
-              when (and (btree-index-p index) (usable-plain-index-p index)
-                        (pg-index-relfilenode index) (pg-index-leaf-format index)
+              when (and (index-only-capable-p index)
                         (subsetp (cdr demand) (index-attribute-specifications index)))
                 collect index)))))
 
