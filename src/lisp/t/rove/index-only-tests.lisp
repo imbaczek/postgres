@@ -281,3 +281,105 @@
                          (setf (sbit visited (1- i)) 1))))))
          (rove:ok (every #'plusp visited))))
      32))
+
+(defun index-only-closed-demand-p (projection filter order included)
+  (let* ((*wal-ready* t)
+         (table (index-only-test-table :int4 :int4 :int4 :int4))
+         (index (make-index-object 1903 "idx" table '(1)
+                                   :include-columns (loop for i from 2 to 4
+                                                          when (logbitp (- i 2) included) collect i))))
+    (setf (pg-class-vacuum-page-estimate table) '(1902 0d0 1 1 2)
+          (pg-index-valid-p index) t)
+    (flet ((col (n) (list :col n :type :int4)))
+      (let* ((prepared (list :targets (list (list :expr (col projection)))
+                             :where (list :binop "=" (col filter) '(:const 2 :type :int4))
+                             :order (list (cons (col order) :asc))))
+             (eligible (covering-scan-indexes table prepared (list index))))
+        (eql (not (null eligible))
+             (every (lambda (n) (or (= n 1) (and (<= 2 n 4) (logbitp (- n 2) included))))
+                    (list projection filter order)))))))
+
+(cl-spec:defproperty index-only-requires-all-inputs
+    ((project (range integer 0 5)) (filter (range integer 0 5))
+                                   (order (range integer 0 5)) (included (range integer 0 7)))
+  (:about covering-scan-indexes)
+  (:trials (:normal 1024))
+  (index-only-closed-demand-p project filter order included))
+
+(rove:deftest index-only-demand
+    (rove:ok (loop for p from 0 to 5 always
+                                     (loop for f from 0 to 5 always
+                                                             (loop for o from 0 to 5 always
+                                                                                     (loop for mask from 0 to 7 always
+                                                                                                                (index-only-closed-demand-p p f o mask))))))
+  (let ((table (index-only-test-table :int4 :text)))
+    (dolist (expr '((:whole-row 1) (:col -1) (:outer-ref 1) (:unknown)))
+      (rove:ok (null (index-only-scan-demand table (list :targets (list (list :expr expr)))))))))
+
+(defun index-only-test-pull (table path callback)
+  (let* ((relation (list :table table :path path :columns (pg-class-columns table) :offset 0 :width 2))
+         (relations (list relation))
+         (node (select-scan-plan-form 0 relation path t))
+         (*cte-active-plan* (%make-query-plan :physical node))
+         (*sql-open-iterators* (make-sql-iterator-registry))
+         (*iterator-index-scan-domain-p* t)
+         (*query-plan-instrumentation-p* :rows)
+         (metadata (make-plan-node-metadata)))
+    (setf (gethash node (query-plan-metadata *cte-active-plan*)) metadata)
+    (call-with-select-index-lease-domain
+     (query-plan-index-relfilenodes *cte-active-plan* relations)
+     (lambda ()
+       (let ((iterator (make-select-scan-iterator node relations)))
+         (unwind-protect
+              (loop for row = (sql-iterator-next iterator) while row
+                    when (eq (funcall callback row) :stop) return nil)
+           (close-sql-iterator iterator)))))
+    (plan-node-metadata-index-only-stats metadata)))
+
+(defun check-index-only-scan (table path snapshot route action)
+  (let ((rows nil))
+    (flet ((see (row)
+             (push (copy-seq row) rows)
+             (when (null (rest rows))
+               (case action
+                 (:park (detach-select-index-scans 4096))
+                 (:limit :stop)))))
+      (let ((stats (ecase route
+                     (:pull (index-only-test-pull table path #'see))
+                     (:push (let ((stats (make-index-only-stats)))
+                              (scan-select-index table path snapshot
+                                                 (lambda (tuple) (see (htup-values tuple))) nil stats)
+                              stats)))))
+        (let ((expected (loop for i from 1 to 96
+                              when (and (not (zerop (mod i 11))) (= (mod i 3) 1))
+                                collect (vector i 1))))
+          (when (eq action :limit) (setf expected (list (first expected))))
+          (rove:ok (equalp expected (nreverse rows)))
+          (let ((returns (if action 1 (count-if (lambda (row) (<= (svref row 0) 48)) expected))))
+            (rove:ok (= returns (index-only-stats-returns stats)))
+            (rove:ok (= (- (length expected) returns) (index-only-stats-heap-fetches stats)))
+            (rove:ok (= 1 (index-only-stats-vm-reads stats)))
+            (rove:ok (= (cond ((eq action :limit) 0)
+                              ((eq route :push) (- (length expected) returns))
+                              ((eq action :park) 2)
+                              (t 1))
+                        (index-only-stats-heap-reads stats)))))))))
+
+(rove:deftest index-only-both-executors
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (let ((index (make-index-object 1962 "idx" table '(2) :include-columns '(1))))
+         (initialize-index-storage index)
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (setf (pg-index-valid-p index) t (select-scan-path-index path) index
+               (select-scan-path-kind path) :index-only-scan)
+         (let ((*wal-ready* t))
+           (with-statement-snapshot (snapshot (lambda (token)
+                                                (register-active-snapshot *current-snapshot* token)))
+             (visibilitymap-mark-visible 1960 0)
+             (dolist (route '(:push :pull))
+               (dolist (action '(nil :limit :park))
+                 (check-index-only-scan table path snapshot route action)
+                 (rove:ok (null *btree-read-leases*))
+                 (rove:ok (null *select-index-scans*))))))))
+     2))

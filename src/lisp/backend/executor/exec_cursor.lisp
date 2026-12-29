@@ -847,6 +847,7 @@ Detached scans retain their spool and no longer own a leaf."
   (declare (type select-index-tid-state state))
   (with-slots (scan spare-scan) state
     (when scan
+      (close-index-only-visibility (select-index-scan-visibility scan))
       (if (eq scan (first *select-index-scans*))
           (pop *select-index-scans*)
           (setf *select-index-scans* (remove scan *select-index-scans* :test #'eq)))
@@ -863,7 +864,7 @@ Detached scans retain their spool and no longer own a leaf."
                  spare-scan scan))))
       (setf scan nil))))
 
-(defun start-select-index-tids (state node table path environment)
+(defun start-select-index-tids (state node table path environment snapshot)
   (declare (type select-index-tid-state state))
   (with-slots (phase scan spare-scan buffered pull-tid key-reader) state
     (setf phase :started)
@@ -883,8 +884,11 @@ Detached scans retain their spool and no longer own a leaf."
                   (when *session-index-leaf-scratch*
                     (setf (car (select-index-scan-leaf-scratch scan))
                           (shiftf (car *session-index-leaf-scratch*) nil)))
-                  #+x86-64
-                  (setf pull-tid (make-btree-plain-leaf-tid-puller)))
+                  (if (eq (select-scan-path-kind path) :index-only-scan)
+                      (setf (select-index-scan-visibility scan)
+                            (open-index-only-visibility table (select-scan-path-index path) snapshot lease))
+                      #+x86-64 (setf pull-tid (make-btree-plain-leaf-tid-puller))
+                      #-x86-64 nil))
                 (push scan *select-index-scans*))
               ;; A prior park may have released the surrounding group.
               (setf buffered (make-buffered-select-index-tid-iterator table path environment key))))))))
@@ -935,7 +939,7 @@ A join can keep the reopener alive through many subsequent memo hits."
              (values row t))))
        retire))))
 
-(defun make-select-index-tid-iterator (table path environment &optional restart-pair)
+(defun make-select-index-tid-iterator (table path environment &optional restart-pair snapshot)
   "Pull TIDs under the active index group, or read a detached scan's sealed tail.
 RESTART-PAIR admits only the portal's isolated prefix reader. A pause
 copies an active cursor's tail before releasing the group's lease.
@@ -956,7 +960,7 @@ Return the private TID state as a second value only for a streaming scan."
         (lambda ()
           (block next
             (when (eq phase :pending)
-              (start-select-index-tids state node table path (select-index-tid-state-environment state)))
+              (start-select-index-tids state node table path (select-index-tid-state-environment state) snapshot))
             (when buffered (return-from next (sql-iterator-next buffered)))
             (when scan
               (let ((spool (select-index-scan-spool scan)))
@@ -1128,14 +1132,42 @@ later foreign writes. Own writes and private replacements must read afresh."
     (or (and destination (make-fixed-slot-reader columns only-slot))
         (make-canonical-heap-row-reader columns wire-text-slots))))
 
+(defstruct (index-heap-handle (:include buf-page-handle))
+  "One heap image and its visibility caches. Only terminal XID states
+can cross a page change or a rescan under the same snapshot."
+  cached-block visibility (acquisitions 0) terminal-status-cache)
+
+(defun release-index-heap-page (handle forget-p)
+  (when handle
+    (with-slots (cached-block visibility terminal-status-cache) handle
+      (setf cached-block nil)
+      (when forget-p (setf visibility nil terminal-status-cache nil))
+      (when (buf-page-handle-page handle) (buf-release-page handle)))))
+
+(defun index-scan-heap-page (handle node block rescan-reader stats)
+  "Pin the requested block. A repeated TID on the current page needs
+another visibility check but no acquisition."
+  (with-slots (cached-block visibility acquisitions terminal-status-cache) handle
+    (unless (eql block cached-block)
+      (release-index-heap-page handle nil)
+      (when stats (incf (index-only-stats-heap-reads stats)))
+      (when (if rescan-reader (funcall rescan-reader handle block)
+                (buf-acquire-read-page handle node block))
+        (setf visibility (reset-heap-page-visibility visibility))
+        (when (and (null terminal-status-cache)
+                   (= (incf acquisitions) +index-scan-terminal-cache-min-page-acquisitions+))
+          (setf terminal-status-cache (make-clog-terminal-status-cache)))
+        (setf cached-block block)))
+    (buf-page-handle-page handle)))
+
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
-                                        &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair)
+                                        &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair index-only-stats)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
 ONLY-SLOT limits decoding. REJECTOR can skip proven mismatches.
 PROJECT-VISIBLE replaces decoding and filtering for a terminal scan.
 It returns a borrowed output vector or NIL to skip the tuple.
 Streaming joins must close before reopening unless finish succeeds."
-  (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment restart-pair)
+  (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment restart-pair snapshot)
     (when (and state rescan)
       (setf (select-index-tid-state-key-reader state) (index-rescan-layout-key-reader rescan)))
     (let* ((reopen-state (and reusable-p rescan state))
@@ -1150,12 +1182,10 @@ Streaming joins must close before reopening unless finish succeeds."
            (text-sample (and rescan (index-rescan-layout-text-sample rescan)))
            (canonical-reader (if rescan (index-rescan-layout-reader rescan) :unbound))
            (rescan-reader (and reopen-state snapshot (make-index-heap-rescan-reader state node snapshot)))
+           (layout (when (eq (select-scan-path-kind path) :index-only-scan)
+                     (index-return-layout (select-scan-path-index path) table)))
            (handle nil)
-           (cached-block nil)
-           (visibility nil)
-           (page-acquisitions 0)
            (trial-rows 8)
-           (terminal-status-cache nil)
            (remaining (and rescan (index-rescan-layout-limit rescan))))
       (setf (sql-iterator-next-function tids)
             (lambda ()
@@ -1163,35 +1193,25 @@ Streaming joins must close before reopening unless finish succeeds."
               (loop
                 (multiple-value-bind (tid present) (funcall next-tid)
                   (unless present
-                    (unless reopen-state (setf visibility nil terminal-status-cache nil))
-                    (when (and handle (buf-page-handle-page handle))
-                      (setf cached-block nil)
-                      (buf-release-page handle))
+                    (release-index-heap-page handle (not reopen-state))
                     (return (values nil nil nil)))
+                  (when layout
+                    (let* ((scan (and state (select-index-tid-state-scan state)))
+                           (row (index-only-current-row
+                                 (and scan (select-index-scan-visibility scan))
+                                 (and scan (select-index-scan-cursor scan))
+                                 layout (aref tid 0) index-only-stats row-destination)))
+                      (when row
+                        (return (values (if placement (funcall placement row nil) row) t nil nil presence)))))
                   (unless handle
-                    (setf handle (make-buf-page-handle))
+                    (setf handle (make-index-heap-handle))
                     (when (and (not project-visible) (eq canonical-reader :unbound))
                       (setf canonical-reader
                             (index-scan-row-reader columns row-destination only-slot capture-p wire-text-slots))))
                   (let ((block (aref tid 0))
                         (offnum (aref tid 1))
                         (*datum-origin-capture* capture-p))
-                    (unless (eql block cached-block)
-                      ;; The page-local cache cannot cross an image change.
-                      (setf cached-block nil)
-                      (when (buf-page-handle-page handle) (buf-release-page handle))
-                      (let ((page (if rescan-reader (funcall rescan-reader handle block)
-                                      (buf-acquire-read-page handle node block))))
-                        (when page
-                          (setf visibility (reset-heap-page-visibility visibility))
-                          ;; Count acquisitions across a join's probes. Like TransactionLogFetch,
-                          ;; only final XID statuses survive a page change. Reopen requires
-                          ;; the same snapshot and resets page-local visibility separately.
-                          (when (and (null terminal-status-cache)
-                                     (= (incf page-acquisitions) +index-scan-terminal-cache-min-page-acquisitions+))
-                            (setf terminal-status-cache (make-clog-terminal-status-cache)))
-                          (setf cached-block block))))
-                    (let ((page (buf-page-handle-page handle)))
+                    (let ((page (index-scan-heap-page handle node block rescan-reader index-only-stats)))
                       (when page
                         (with-live-page-item (page offnum offset length)
                           (when (< length +size-of-heap-tuple-header+)
@@ -1199,7 +1219,7 @@ Streaming joins must close before reopening unless finish succeeds."
                           (multiple-value-bind (visible-p infomask)
                               (heap-page-item-visibility
                                page offset snapshot (and *backend* (backend-xid *backend*))
-                               visibility terminal-status-cache)
+                               (index-heap-handle-visibility handle) (index-heap-handle-terminal-status-cache handle))
                             (cond ((and visible-p project-visible)
                                    (let ((row (funcall project-visible page offset (+ offset length) infomask)))
                                      (when row (return (values row t nil nil presence)))))
@@ -1226,13 +1246,9 @@ Streaming joins must close before reopening unless finish succeeds."
             (lambda ()
               (unwind-protect
                    (when release-tids (funcall release-tids))
-                (setf cached-block nil)
-                (when reopen-state
-                  ;; A memo hit can leave this probe closed for the rest of the join.
-                  (when row-destination (fill row-destination nil))
-                  (when (eq (select-index-tid-state-phase reopen-state) :retired)
-                    (setf terminal-status-cache nil)))
-                (when handle (buf-release-page handle)))))
+                (when (and reopen-state row-destination) (fill row-destination nil))
+                (release-index-heap-page
+                 handle (or (not reopen-state) (eq (select-index-tid-state-phase reopen-state) :retired))))))
       (when remaining
         (let ((pull (sql-iterator-next-function tids)))
           (setf (sql-iterator-next-function tids)
@@ -1550,6 +1566,15 @@ Projection and slice demands use parent attribute numbers."
     (make-sequential-select-scan-iterator node relations relation
                                           :count-only-p count-only-p :block-path block-path)))
 
+(defun index-only-instrumentation (node)
+  "Accumulate work across loops of this physical scan only."
+  (when (and *query-plan-instrumentation-p* *cte-active-plan*
+             (eq (first node) :index-only-scan))
+    (let ((metadata (gethash node (query-plan-metadata *cte-active-plan*))))
+      (when metadata
+        (or (plan-node-metadata-index-only-stats metadata)
+            (setf (plan-node-metadata-index-only-stats metadata) (make-index-only-stats)))))))
+
 (defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector project-visible)
   "Capture the outer environment before later rows can change the index key.
 Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
@@ -1574,7 +1599,9 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
      table path *current-snapshot* relation relations
      (copy-query-sort-value *lateral-outer-environment*)
      *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
-     :restart-pair (and (eq node (car *portal-index-restart*)) (cdr *portal-index-restart*))
+     :index-only-stats (index-only-instrumentation node)
+     :restart-pair (and (eq (first node) :index-scan)
+                        (eq node (car *portal-index-restart*)) (cdr *portal-index-restart*))
      :row-destination destination :rejector rejector :project-visible project-visible
      :only-slot (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot))))
 
@@ -1623,7 +1650,7 @@ the same TOAST provenance, partition slot mapping and presence as IndexScan."
     (ecase (first node)
       (:bitmap-heap-scan
        (unless accept-value (make-bitmap-heap-iterator node relations relation scratch)))
-      (:index-scan
+      ((:index-scan :index-only-scan)
        (unless accept-value
          (make-physical-index-iterator node relations relation :scratch scratch :ephemeral-slot ephemeral-slot)))
       (:seq-scan
@@ -2756,7 +2783,7 @@ WITH TIES needs the source environment to compare the boundary keys."
   "Borrow scan vectors through filters for consumers that finish each row
 before the next pull. Only a terminal wire receiver can borrow a datum too."
   (case (first input)
-    (:index-scan
+    ((:index-scan :index-only-scan)
      (let* ((relation (physical-scan-relation input relations))
             (columns (pg-class-columns (getf relation :table)))
             (scratch (list (make-array (length columns)))))
@@ -6478,7 +6505,7 @@ to plain columns so no expression can retain the scan environment."
     (:result
      (let ((done nil))
        (make-sql-iterator (lambda () (unless done (setf done t) (values #() t nil nil #()))))))
-    ((:seq-scan :index-scan :bitmap-heap-scan) (make-select-scan-iterator node relations))
+    ((:seq-scan :index-scan :index-only-scan :bitmap-heap-scan) (make-select-scan-iterator node relations))
     (:cte-scan (make-cte-scan-iterator (physical-scan-relation node relations)))
     (:worktable-scan (make-cte-worktable-iterator (physical-scan-relation node relations)))
     (:recursive-union (make-recursive-union-iterator node relations))

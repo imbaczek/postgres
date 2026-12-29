@@ -1905,6 +1905,7 @@
            (table (make-pg-class :oid 42 :name "index-lazy-test"
                                  :relfilenode 100 :columns columns))
            (relation (list :table table))
+           (path (make-select-scan-path :kind :index-scan))
            (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
                                                 :value-id 42 :relation-id 7 :id-width 4))
            (old-tids (symbol-function 'make-select-index-tid-iterator))
@@ -1926,8 +1927,9 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'make-select-index-tid-iterator)
-                   (lambda (table path environment &optional restart-pair)
+                   (lambda (table path environment &optional restart-pair scan-snapshot)
                      (declare (ignore table path environment restart-pair))
+                     (rove:ok (null scan-snapshot))
                      (let ((rows (list #(1 1) #(1 2))))
                        (make-sql-iterator
                         (lambda () (incf pulls) (when rows (values (pop rows) t)))
@@ -1955,7 +1957,7 @@
                          (progn (setf (backend-cancel-pending *backend*) t) nil)
                          t)))
              (let ((iterator (make-select-index-scan-iterator
-                              table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
+                              table path nil relation (list relation) nil nil (cons table '(1)) nil)))
                (unwind-protect
                     (progn
                       (rove:ok (equal (open-sql-iterators *sql-open-iterators*) (list iterator)))
@@ -1976,7 +1978,7 @@
              (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
              (setf malformed-p nil)
              (let ((iterator (make-select-index-scan-iterator
-                              table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
+                              table path nil relation (list relation) nil nil (cons table '(1)) nil)))
                (unwind-protect
                     (progn
                       (rove:ok (nth-value 1 (sql-iterator-next iterator)))
@@ -1992,7 +1994,7 @@
                                     (declare (ignore end mask))
                                     (values nil (= start (page-get-lp image 1)))))
                     (iterator (make-select-index-scan-iterator
-                               table nil nil relation (list relation) nil nil (cons table '(1)) nil
+                               table path nil relation (list relation) nil nil (cons table '(1)) nil
                                :rejector reject-first)))
                (unwind-protect
                     (progn
@@ -2005,7 +2007,7 @@
              (setf cancel-p t pulls 0)
              (let* ((*backend* (make-backend))
                     (iterator (make-select-index-scan-iterator
-                               table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
+                               table path nil relation (list relation) nil nil (cons table '(1)) nil)))
                (unwind-protect
                     (rove:ok (signals-sqlstate-p "57014" (sql-iterator-next iterator)))
                  (close-sql-iterator iterator)))
@@ -2027,6 +2029,7 @@
            (columns (vector (make-pg-column :name "n" :type :int4 :attnum 1)))
            (table (make-pg-class :oid 42 :name "index-cache-test" :relfilenode 123 :columns columns))
            (relation (list :table table))
+           (path (make-select-scan-path :kind :index-scan))
            (pages (make-array (1+ +index-scan-terminal-cache-min-page-acquisitions+)))
            (read-tids (symbol-function 'make-select-index-tid-iterator))
            (acquire-page (symbol-function 'buf-acquire-read-page))
@@ -2047,8 +2050,9 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'make-select-index-tid-iterator)
-                   (lambda (table path environment &optional restart-pair)
+                   (lambda (table path environment &optional restart-pair scan-snapshot)
                      (declare (ignore table path environment restart-pair))
+                     (rove:ok (eq scan-snapshot snapshot))
                      (let ((tids (loop for block below (length pages)
                                        append (loop for slot from 1 to (if (zerop block) 3 1)
                                                     collect (vector block slot)))))
@@ -2063,7 +2067,7 @@
                      (push xid clog-reads)
                      +clog-committed+))
              (let ((scan (make-select-index-scan-iterator
-                          table nil snapshot relation (list relation) nil nil nil nil)))
+                          table path snapshot relation (list relation) nil nil nil nil)))
                (unwind-protect
                     (progn
                       (rove:ok (equalp #(-1) (sql-iterator-next scan)))
@@ -2107,8 +2111,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'start-select-index-tids)
-                   (lambda (state node table path environment)
-                     (declare (ignore node table path))
+                   (lambda (state node table path environment snapshot)
+                     (declare (ignore node table path snapshot))
                      (let* ((key (encode-index-key '(1) '(:int4)))
                             (cursor (make-btree-equal-cursor :key key))
                             (scan (make-select-index-scan :cursor cursor :lease lease

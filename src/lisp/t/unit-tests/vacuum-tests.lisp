@@ -184,13 +184,15 @@
          (table (make-pg-class :oid 991001 :name "vac_full_fault"
                                :relfilenode 991002
                                :relfrozenxid +first-normal-xid+
-                               :columns #() :indexes '(991003)
+                               :columns (vector (make-pg-column :attnum 1 :name "id" :type :int4
+                                                                :typmod -1))
+                               :indexes '(991003)
                                :toast (make-pg-toast :oid 991008 :relfilenode 991009
                                                      :index-oid 991010 :index-relfilenode 991011
                                                      :relfrozenxid +first-normal-xid+)))
          (index (make-pg-index :oid 991003 :name "vac_full_fault_idx"
                                :relfilenode 991004 :table-oid 991001
-                               :columns '(1) :valid-p t))
+                               :columns '(1) :leaf-format :key-v1 :valid-p t))
          (new-table nil)
          (new-index nil)
          (new-relfilenodes '(991005 991006 991012 991013))

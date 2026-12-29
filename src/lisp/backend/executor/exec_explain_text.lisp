@@ -12,7 +12,7 @@
      (let* ((relation (physical-scan-relation node relations))
             (table (getf relation :table)))
        (select-path-description table (make-select-scan-path :kind :seq-scan))))
-    (:index-scan
+    ((:index-scan :index-only-scan)
      (let* ((relation (physical-scan-relation node relations))
             (table (getf relation :table))
             (path (physical-scan-path node relation)))
@@ -124,7 +124,7 @@
                      (case kind
                        ((:seq-scan :bitmap-heap-scan) (third node))
                        (:bitmap-index-scan (second node))
-                       (:index-scan (list (third node) (fourth node)))
+                       ((:index-scan :index-only-scan) (list (third node) (fourth node)))
                        (:nested-loop-join (getf (second node) :type)))
                      (mapcar #'node-shape (cdr tree)))))
            (plan-shape (current registered)
@@ -190,6 +190,17 @@ halfway cases, for larger magnitudes, signed values and other types."
             (format stream "~d.~v,'0d" whole places fraction))
           (return-from write-explain-decimal))))
     (format stream "~,vf" places value)))
+
+(defun write-explain-index-only-stats (stream stats json-p)
+  "Report candidate heap fetches, page acquisitions and leaf returns
+across loops. A second fetch from the same pin acquires no new page."
+  (with-slots (heap-fetches heap-reads vm-reads returns) stats
+    (if json-p
+        (format stream ",~s:~d,~s:~d,~s:~d,~s:~d"
+                "Heap Fetches" heap-fetches "Native Heap Page Reads" heap-reads
+                "Native VM Page Reads" vm-reads "Native Index Returns" returns)
+        (format stream "Heap Fetches: ~d  Heap Page Reads: ~d  VM Page Reads: ~d  Index Returns: ~d"
+                heap-fetches heap-reads vm-reads returns))))
 
 (defun write-explain-bitmap-stats (stream stats json-p)
   "Report total page visits and candidate rows, with the largest build's
@@ -259,6 +270,11 @@ array charge across rescans. An exact offset still requires recheck."
                                   (plusp (plan-node-metadata-filtered-row-count metadata)))
                          (format stream " (~a: ~d)" label
                                  (round (plan-node-metadata-filtered-row-count metadata) loops))))
+                     (when (eq (first node) :index-only-scan)
+                       (format stream "~%~v@T" (+ 2 (* depth 2)))
+                       (write-explain-index-only-stats
+                        stream (or (and metadata (plan-node-metadata-index-only-stats metadata))
+                                   (make-index-only-stats)) nil))
                      (when (and metadata (plan-node-metadata-bitmap-stats metadata))
                        (format stream "~%~v@T" (+ 2 (* depth 2)))
                        (write-explain-bitmap-stats stream (plan-node-metadata-bitmap-stats metadata) nil))

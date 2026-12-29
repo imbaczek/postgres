@@ -46,7 +46,7 @@ before encoding. The encoder consumes its list synchronously."
         (declare (dynamic-extent values))
         (encode-index-key values types scratch)))))
 
-(defun select-scan-index-key (table path environment)
+(defun resolve-select-scan-index-key (table path environment)
   "Resolve the index key or range for this execution.
 Return NIL when a parameter cannot form a matching key. Check integers
 against the indexed column width before encoding to avoid wrapped probes."
@@ -69,6 +69,15 @@ against the indexed column width before encoding to avoid wrapped probes."
                     resolved))))
         (encode-select-parameter-key (eval-expr parameter environment) (expr-type parameter)
                                      (index-types (select-scan-path-index path) table)))))
+
+(defun select-scan-index-key (table path environment)
+  "Equality scans that can return values need the exact leaf slot.
+Use two inclusive bounds instead of the compact TID-only cursor."
+  (let ((key (resolve-select-scan-index-key table path environment)))
+    (if (and (vectorp key) (eq (select-scan-path-kind path) :index-only-scan))
+        (let ((bound (make-btree-scan-bound :prefix key :inclusive-p t)))
+          (make-select-index-range :lower bound :upper bound))
+        key)))
 
 (defun open-select-index-cursor-unlocked (node key &optional lease spare)
   (etypecase key
@@ -104,13 +113,13 @@ against the indexed column width before encoding to avoid wrapped probes."
 
 (defstruct (select-index-scan
             (:constructor make-select-index-scan
-                (&key cursor lease spool borrowed-lease-p
+                (&key cursor lease spool borrowed-lease-p visibility
                  &aux (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))))
   "A cursor and lease, or a sealed spool of its unread TIDs.
 A borrowed lease belongs to the enclosing group and is released by that group.
 LEAF-SCRATCH holds one private image for the live range cursor. Detachment
 borrows the current frame image and uses a separate buffer for later leaves."
-  cursor lease spool borrowed-lease-p leaf-scratch)
+  cursor lease spool borrowed-lease-p leaf-scratch visibility)
 
 (defvar *select-index-scans* nil)
 (defvar *iterator-index-scan-domain-p* nil)
@@ -638,7 +647,7 @@ spool delivery without invoking the callback for the remaining tail."
       (unless tid (return (values)))
       (when (eq (funcall callback tid) :stop) (return :stop)))))
 
-(defun call-with-select-index-cursor (cursor lease callback)
+(defun call-with-select-index-cursor (cursor lease callback &optional visibility)
   "Stream CURSOR under its lease and own any detached spool until scope exit."
   (unless (and (btree-read-lease-active-p lease)
                (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
@@ -648,11 +657,12 @@ spool delivery without invoking the callback for the remaining tail."
                                           (btree-scan-cursor (btree-scan-cursor-relfilenode cursor))))))
     (error "index cursor requires its owning read lease"))
   (with-query-temp-files
-    (let ((scan (make-select-index-scan :cursor cursor :lease lease)))
+    (let ((scan (make-select-index-scan :cursor cursor :lease lease :visibility visibility)))
       (unwind-protect
            (let ((*select-index-scans* (cons scan *select-index-scans*)))
              (stream-select-index-cursor scan callback))
         (sb-sys:without-interrupts
+          (close-index-only-visibility visibility)
           (when (select-index-scan-spool scan)
             (close-query-row-spool (select-index-scan-spool scan))))))))
 
@@ -698,7 +708,9 @@ retain the original cursor and lease. An existing spool keeps its position."
              (spool-select-index-tids cursor spool)
              (query-row-spool-seal spool)
              (sb-sys:without-interrupts
-               (setf (select-index-scan-spool scan) spool
+               (close-index-only-visibility (select-index-scan-visibility scan))
+               (setf (select-index-scan-visibility scan) nil
+                     (select-index-scan-spool scan) spool
                      (select-index-scan-cursor scan) nil
                      (select-index-scan-leaf-scratch scan) nil
                      installed t)

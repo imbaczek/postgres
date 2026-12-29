@@ -59,7 +59,10 @@ an old TID. Ordinary admission keeps both relations alive."
          (not (current-relation-replacement index-node :main))
          *wal-ready* (not *wal-page-batch*) (not (recovery-in-progress-p)))))
 
-(defun index-only-page-visible-p (visibility block)
+(defstruct index-only-stats
+  (heap-fetches 0) (heap-reads 0) (vm-reads 0) (returns 0))
+
+(defun index-only-page-visible-p (visibility block &optional stats)
   "Read one VM image under the same lease as the index entry. Inserts
 publish the heap and VM clear before publishing the TID. The lease
 excludes new index entries and VACUUM removal. A subsequent DELETE
@@ -72,7 +75,16 @@ requires heap visibility checks on any TIDs left from this descent."
           (setf map-block nil)
           (buf-release-page handle)
           (incf reads)
+          (when stats (incf (index-only-stats-vm-reads stats)))
           (buf-acquire-read-page handle heap-node number :visibility)
           (setf map-block number))
         (let ((page (buf-page-handle-page handle)))
           (and page (logbitp shift (aref page byte))))))))
+
+(defun index-only-current-row (visibility cursor layout block stats &optional destination)
+  "Use the same descent for the TID and the leaf image. A sealed spool
+or a buffered TID reader has no such proof and must use the heap."
+  (cond ((and visibility cursor (index-only-page-visible-p visibility block stats))
+         (when stats (incf (index-only-stats-returns stats)))
+         (btree-scan-current-values cursor layout destination))
+        (stats (incf (index-only-stats-heap-fetches stats)) nil)))

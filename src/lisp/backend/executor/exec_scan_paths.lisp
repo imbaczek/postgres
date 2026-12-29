@@ -357,6 +357,16 @@ filter adds predicate CPU for each row delivered by this node."
                (price (if (< visited 2) 4.0d0 (- 4.0d0 (* 3.0d0 (sqrt (/ (float visited 1.0d0) pages)))))))
           (values (+ startup (* visited price) (* 0.01d0 candidates)) candidates startup))))))
 
+(defun index-path-page-cost (table path pages index-pages rows selectivity)
+  "Discount only heap I/O by the estimated all-visible fraction, as
+cost_index does. Charge the leaf walk even on a fully visible heap."
+  (let* ((index (select-scan-path-index path))
+         (heap (planner-ordered-index-heap-cost table index pages rows selectivity)))
+    (if (eq (select-scan-path-kind path) :index-only-scan)
+        (+ (* heap (- 1.0d0 (planner-visible-fraction table pages)))
+           (* selectivity index-pages))
+        heap)))
+
 (defun select-scan-path-cost (table path)
   "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
 
@@ -388,13 +398,13 @@ than a configurable cost GUC surface."
                                         (select-index-range-loop-count range))
               ;; cost_index interpolates by physical correlation even
               ;; when the caller has no ORDER BY requirement.
-              (let ((heap-cost (planner-ordered-index-heap-cost table index pages index-rows selectivity)))
+              (let ((heap-cost (index-path-page-cost table path pages index-pages index-rows selectivity)))
                 (values (+ startup-cost heap-cost (* 0.01d0 index-rows))
                         index-rows startup-cost)))))))
 
 (defun select-scan-path-row-estimate (table path)
   (* (table-row-estimate table)
-     (if (member (select-scan-path-kind path) '(:index-scan :bitmap-heap-scan))
+     (if (member (select-scan-path-kind path) '(:index-scan :index-only-scan :bitmap-heap-scan))
          (or (select-scan-path-selectivity path) 0.1d0)
          1.0d0)))
 
@@ -1433,8 +1443,23 @@ use the most selective candidate tree as an upper estimate."
 (defun fractional-scan-cost (total startup fraction)
   (if fraction (+ startup (* fraction (- total startup))) total))
 
+(defun add-index-only-paths (table candidates covering)
+  "Use the same bounds and full predicate rechecks as a heap index
+scan. Also consider walking a narrow covering index without bounds.
+Bitmap candidates have independent inputs and always visit the heap."
+  (dolist (index covering candidates)
+    (let ((found nil))
+      (dolist (path candidates)
+        (when (eq index (select-scan-path-index path))
+          (setf (select-scan-path-kind path) :index-only-scan found t)))
+      (unless found
+        (let ((path (index-path-for-range table index nil t)))
+          (when path
+            (setf (select-scan-path-kind path) :index-only-scan)
+            (push path (rest candidates))))))))
+
 (defun choose-filtered-scan-path (table indexes conjuncts comparisons
-                                  &key (column-offset 0) join-relation-p outer-relations limit)
+                                  &key (column-offset 0) join-relation-p outer-relations limit covering)
   "Return the best unordered path and its filter cost when already computed."
   (let ((candidates
           (cons (make-select-scan-path :kind :seq-scan)
@@ -1450,6 +1475,7 @@ use the most selective candidate tree as an upper estimate."
                          (nconc (expression-index-equality-paths table conjuncts indexes)
                                 (lossy-index-paths table indexes conjuncts)
                                 (unless outer-relations (bitmap-combinations table indexes conjuncts))))))))
+    (when covering (add-index-only-paths table candidates covering))
     (when outer-relations
       (dolist (path (rest candidates))
         (let ((range (select-scan-path-range path)))
@@ -1475,6 +1501,66 @@ use the most selective candidate tree as an upper estimate."
     (if (eq (first expression) :sort-output)
         (getf (nth (1- (second expression)) targets) :expr)
         expression)))
+
+(defun aggregate-source-demand-p (descriptor)
+  "These descriptors enumerate every source expression used by the aggregate."
+  (let ((kind (getf descriptor :kind)))
+    (and (member kind '(:count :count-expr :sum :avg :min :max :array-agg))
+         (or (eq kind :count) (getf descriptor :input)))))
+
+(defun aggregate-input-expressions (descriptor)
+  "All expressions evaluated against source rows before grouping."
+  (remove nil (list* (getf descriptor :input) (getf descriptor :aggregate-filter)
+                     (getf (getf descriptor :aggregate-sort) :order-inputs))))
+
+(defun index-only-scan-demand (table prepared)
+  "Collect every heap attribute this scan may consume, including filter
+rechecks and unprojected sort keys. Unknown consumers require a heap
+row. Like check_index_only, return a proof even for an empty demand."
+  (when (and (getf prepared :targets)
+             (not (or (getf prepared :joins) (getf prepared :windows)
+                      (getf prepared :set-functions) (getf prepared :sublinks)
+                      (getf prepared :distinct-on-indices))))
+    (let ((slots nil)
+          (targets (getf prepared :targets))
+          (width (length (pg-class-columns table))))
+      (labels ((record (slot)
+                 (when (and (integerp slot) (<= 1 slot width))
+                   (pushnew slot slots)
+                   t))
+               (walk (expr) (walk-toast-demand-expression expr #'record :select))
+               (aggregate (descriptor)
+                 (and (aggregate-source-demand-p descriptor)
+                      (every #'walk (aggregate-input-expressions descriptor)))))
+        (declare (dynamic-extent #'record #'walk #'aggregate))
+        (when (and (or (null (getf prepared :where)) (walk (getf prepared :where)))
+                   (if (getf prepared :aggregate-p)
+                       (and (every #'walk (getf prepared :group-keys))
+                            (= (getf prepared :aggregate-count 0) (length (getf prepared :aggregates)))
+                            (every #'aggregate (getf prepared :aggregates)))
+                       (and (every (lambda (target) (walk (getf target :expr))) targets)
+                            (every (lambda (entry) (walk (planner-order-expression entry targets)))
+                                   (getf prepared :order)))))
+          (cons table slots))))))
+
+(defun planner-visible-fraction (table pages)
+  "Scale the last VACUUM or ANALYZE count to today's heap extent.
+Only execution may use the actual VM bit to authorize a return."
+  (min 1.0d0 (/ (or (fourth (current-vacuum-page-estimate table)) 0) (float pages 1.0d0))))
+
+(defun covering-scan-indexes (table prepared indexes)
+  "Plain B-tree returnability applies to a registered primary scan,
+never to a candidate set that outlives its original index descent."
+  (when (and *wal-ready* (not (recovery-in-progress-p))
+             (plusp (or (fourth (current-vacuum-page-estimate table)) 0))
+             (not (equal "off" (session-extra-setting-value "enable_indexonlyscan"))))
+    (let ((demand (index-only-scan-demand table prepared)))
+      (when demand
+        (loop for index in indexes
+              when (and (btree-index-p index) (usable-plain-index-p index)
+                        (pg-index-relfilenode index) (pg-index-leaf-format index)
+                        (subsetp (cdr demand) (index-attribute-specifications index)))
+                collect index)))))
 
 (defun index-order-column (entry targets)
   (second (planner-column-reference (planner-order-expression entry targets))))
@@ -1551,8 +1637,9 @@ switch pages for almost every row even when all pages fit in shared buffers."
          (tid-bytes (+ (* rows +select-index-tid-bytes+)
                        (* 5 (ceiling rows +select-index-tid-chunk-size+)))))
     (+ (select-scan-filter-cost table path conjuncts)
-       (* index-pages selectivity)
-       (* 0.25d0 extra-switches)
+       (if (eq (select-scan-path-kind path) :index-only-scan)
+           (* 0.25d0 extra-switches (- 1.0d0 (planner-visible-fraction table pages)))
+           (+ (* index-pages selectivity) (* 0.25d0 extra-switches)))
        (* 0.0025d0 rows)
        (* 2 (ceiling tid-bytes 8192)))))
 
@@ -1565,7 +1652,7 @@ adds cost, so the input cost alone suffices when the candidate beats it."
                      (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
         (nth-value 2 (explain-sort-cost input rows (if limit (min rows limit) rows) table)))))
 
-(defun choose-index-path-for-order (table fallback order &key conjuncts targets limit input-cost
+(defun choose-index-path-for-order (table fallback order &key conjuncts targets limit input-cost covering
                                                            (indexes (table-indexes table))
                                                            (comparisons (index-range-comparisons conjuncts 0)))
   "Compare an index that supplies ORDER with scanning FALLBACK and sorting."
@@ -1582,6 +1669,7 @@ adds cost, so the input cost alone suffices when the candidate beats it."
                            (copy-path-for-index-order fallback)
                            (index-path-for-range table index comparisons t conjuncts))))
             (when (and path (satisfy-index-order table path order targets comparisons))
+              (when (member index covering) (setf (select-scan-path-kind path) :index-only-scan))
               (let* ((bounds (where-conjuncts (select-scan-path-qual path)))
                      (residual-p (some (lambda (qual) (not (member qual bounds :test #'eq)))
                                        (partial-index-residual-conjuncts path conjuncts)))
@@ -1649,22 +1737,25 @@ the immediate parent of a dependent LATERAL scan."
     (multiple-value-bind (order targets limit)
         (unless join-relation-p (select-scan-order-request prepared))
       (let* ((conjuncts (where-conjuncts (getf prepared :where)))
+             (covering (unless (or join-relation-p outer-relations)
+                         (covering-scan-indexes table prepared indexes)))
              (ranges-p (index-range-comparisons-needed-p indexes conjuncts))
              (comparisons (when (or order ranges-p) (index-range-comparisons conjuncts column-offset))))
         (multiple-value-bind (fallback input-cost)
             (choose-filtered-scan-path table indexes conjuncts (when ranges-p comparisons)
                                        :column-offset column-offset :join-relation-p join-relation-p
-                                       :outer-relations outer-relations :limit (unless order limit))
+                                       :outer-relations outer-relations :covering covering :limit (unless order limit))
           (if order
               (choose-index-path-for-order table fallback order :targets targets :limit limit
                                                                 :conjuncts conjuncts :input-cost input-cost
-                                                                :indexes indexes :comparisons comparisons)
+                                                                :indexes indexes :covering covering :comparisons comparisons)
               fallback))))))
 
 (defun select-path-description (table path)
   (case (select-scan-path-kind path)
-    (:index-scan
-     (format nil "Index Scan using ~a on ~a"
+    ((:index-scan :index-only-scan)
+     (format nil "Index~:[~; Only~] Scan using ~a on ~a"
+             (eq :index-only-scan (select-scan-path-kind path))
              (pg-index-name (select-scan-path-index path))
              (pg-class-name table)))
     (:seq-scan

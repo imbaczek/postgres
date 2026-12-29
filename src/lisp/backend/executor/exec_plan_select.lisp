@@ -510,7 +510,7 @@ build full child plans in their own relation domains."
       (ecase (first node)
         (:bitmap-heap-scan
          (when (equal (fourth node) (bitmap-input-plan (select-scan-path-key path))) path))
-        (:index-scan
+        ((:index-scan :index-only-scan)
          (let ((index (select-scan-path-index path)))
            (and index (= (pg-index-oid index) (fourth node))
                 (= (pg-index-table-oid index) (third node)) path)))))))
@@ -531,13 +531,13 @@ Treat the result as read-only. Matching expressions can share the registered pat
   (case (first node)
     (:seq-scan (make-select-scan-path :kind :seq-scan))
     (:bitmap-heap-scan (checked-physical-index-path node relation))
-    (:index-scan
+    ((:index-scan :index-only-scan)
      (let ((path (checked-physical-index-path node relation)))
        (when (and (eq (select-scan-path-qual path) (fifth node))
                   (eq (select-scan-path-key path) (sixth node))
                   (eq (select-scan-path-parameter-expr path) (physical-index-scan-parameter node)))
          (return-from physical-scan-path path))
-       (make-select-scan-path :kind :index-scan
+       (make-select-scan-path :kind (first node)
                               :index (select-scan-path-index path)
                               :qual (fifth node)
                               :key (sixth node)
@@ -595,7 +595,7 @@ Include selected scan indexes and registered TOAST indexes, signalling an error
 if a registered TOAST index is missing."
   (map-query-plan-nodes
    (lambda (node)
-     (when (member (first node) '(:index-scan :bitmap-heap-scan))
+     (when (member (first node) '(:index-scan :index-only-scan :bitmap-heap-scan))
        (checked-physical-index-path node (physical-scan-relation node registered-relations))))
    (query-plan-physical plan))
   (let ((nodes nil))

@@ -6,12 +6,15 @@
   "Write structural scan names separately from their catalog object names."
   (let ((kind (first node)))
     (case kind
-      ((:seq-scan :index-scan)
+      ((:seq-scan :index-scan :index-only-scan)
        (let* ((relation (physical-scan-relation node relations))
               (table (getf relation :table))
-              (index-p (eq kind :index-scan)))
-         (write-string (if index-p "\"Node Type\":\"Index Scan\",\"Relation Name\":"
-                           "\"Node Type\":\"Seq Scan\",\"Relation Name\":") stream)
+              (index-p (not (eq kind :seq-scan))))
+         (write-string (ecase kind
+                         (:index-scan "\"Node Type\":\"Index Scan\",\"Relation Name\":")
+                         (:index-only-scan "\"Node Type\":\"Index Only Scan\",\"Relation Name\":")
+                         (:seq-scan "\"Node Type\":\"Seq Scan\",\"Relation Name\":"))
+                       stream)
          (sql-jsonb-write-string (pg-class-name table) stream)
          (when index-p
            (write-string (if (eq (eighth node) :backward)
@@ -102,7 +105,7 @@
                    (format stream ",\"Actual Loops\":~d" loops)
                    ;; B-tree quals are exact. Lossy candidates are
                    ;; rechecked and counted by the parent filter.
-                   (when (and (eq (first node) :index-scan) (fifth node)
+                   (when (and (member (first node) '(:index-scan :index-only-scan)) (fifth node)
                               (btree-index-p (select-scan-path-index
                                               (physical-scan-path node (physical-scan-relation node relations)))))
                      (write-string ",\"Rows Removed by Index Recheck\":0" stream))
@@ -112,6 +115,10 @@
                                (if (plusp loops)
                                    (round (plan-node-metadata-filtered-row-count metadata) loops)
                                    0))))
+                   (when (eq (first node) :index-only-scan)
+                     (write-explain-index-only-stats
+                      stream (or (and metadata (plan-node-metadata-index-only-stats metadata))
+                                 (make-index-only-stats)) t))
                    (when (and metadata (plan-node-metadata-bitmap-stats metadata))
                      (write-explain-bitmap-stats stream (plan-node-metadata-bitmap-stats metadata) t))
                    (when (and metadata (plan-node-metadata-sort-methods metadata))

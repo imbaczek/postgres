@@ -20,6 +20,7 @@
   sort-methods
   hash-join-stats
   bitmap-stats
+  index-only-stats
   (actual-loops 0)
   (actual-startup-time-ticks 0)
   (actual-total-time-ticks 0)
@@ -200,7 +201,7 @@ physical two-way nested loop can apply checked integer comparisons at the join."
            (unless physical-only-p
              (let ((seq-paths (loop repeat (length relations)
                                     collect (make-select-scan-path :kind :seq-scan))))
-               (if (some (lambda (path) (member (select-scan-path-kind path) '(:index-scan :bitmap-heap-scan))) selected)
+               (if (some (lambda (path) (member (select-scan-path-kind path) '(:index-scan :index-only-scan :bitmap-heap-scan))) selected)
                    (list selected seq-paths)
                    (list seq-paths))))))
     (values selected alternatives)))
@@ -224,9 +225,9 @@ physical two-way nested loop can apply checked integer comparisons at the join."
       ((eq (select-scan-path-kind path) :bitmap-heap-scan)
        (list :bitmap-heap-scan relation-index (pg-class-oid table)
              (bitmap-input-plan (select-scan-path-key path))))
-      ((eq (select-scan-path-kind path) :index-scan)
+      ((member (select-scan-path-kind path) '(:index-scan :index-only-scan))
        (let ((range (select-scan-path-range path)))
-         (list* :index-scan relation-index (pg-class-oid table)
+         (list* (select-scan-path-kind path) relation-index (pg-class-oid table)
                 (pg-index-oid (select-scan-path-index path))
                 (select-scan-path-qual path) (select-scan-path-key path)
                 (select-scan-path-parameter-expr path)
@@ -842,7 +843,7 @@ sorting and adjacent equality. The remaining key order controls sort priority."
   "Return NODE's child layout and whether slot two is a relation handle."
   (when (consp node)
     (case (first node)
-      ((:scan :seq-scan :index-scan :cte-scan :worktable-scan)
+      ((:scan :seq-scan :index-scan :index-only-scan :cte-scan :worktable-scan)
        (values :leaf t))
       ((:subquery-scan :bitmap-heap-scan) (values :fourth t))
       (:bitmap-index-scan :leaf)

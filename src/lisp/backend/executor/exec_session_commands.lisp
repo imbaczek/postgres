@@ -358,6 +358,7 @@ Do not perform wire I/O while restoring transaction state."
     ("deadlock_timeout" "Sets the time to wait on a lock before checking for deadlock.")
     ("default_transaction_read_only" "Sets the default read-only status of new transactions.")
     ("effective_wal_level" "Shows effective WAL level.")
+    ("enable_indexonlyscan" "Enables the planner's use of index-only-scan plans.")
     ("enable_partition_pruning" "Enables plan-time and execution-time partition pruning.")
     ("extra_float_digits" "Sets the number of digits displayed for floating-point values.")
     ("full_page_writes" "Writes full pages to WAL when first modified after a checkpoint.")

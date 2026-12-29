@@ -5,7 +5,9 @@ from contextlib import closing
 from pathlib import Path
 import random
 
+from bitmap import analyze, plans
 from partitioning import Connection, Pair, c_server, copy_into, owned_server
+from parking_wire import explain_text
 
 
 def index_description(db, name):
@@ -165,6 +167,114 @@ def load_events(db, start, end):
         assert copy_into(peer, "events", data) == f"COPY {end - start}\0".encode()
 
 
+def index_only_node(peer, query, index=None, *, zero=True, native=True, timing=False):
+    """The counters describe the actual candidate stream at this node."""
+    tree = analyze(peer, query, timing)
+    scans = [n for n in plans(tree) if n["Node Type"] == "Index Only Scan"]
+    assert len(scans) == 1, (query, tree)
+    scan = scans[0]
+    assert index is None or scan["Index Name"] == index, (query, scan)
+    fetches = scan["Heap Fetches"]
+    assert fetches >= 0 and (not zero or fetches == 0), (query, scan)
+    if native:
+        reads, vm, returns = (scan[k] for k in ("Native Heap Page Reads", "Native VM Page Reads",
+                                               "Native Index Returns"))
+        assert 0 <= reads <= fetches and fetches + returns >= scan["Actual Rows"], (query, scan)
+        assert not returns or vm > 0, (query, scan)
+        if zero:
+            assert returns == scan["Actual Rows"], (query, scan)
+    return scan
+
+
+def heap_control(db, query, expected, *, require_index=False):
+    db("SET enable_indexonlyscan=off")
+    try:
+        assert db(query) == expected
+        tree = analyze(db.local, query)
+        kinds = [n["Node Type"] for n in plans(tree)]
+        assert "Index Only Scan" not in kinds, tree
+        if require_index:
+            assert "Index Scan" in kinds, tree
+    finally:
+        db("RESET enable_indexonlyscan")
+
+
+def execution_checks(db):
+    point = "SELECT id,status FROM events WHERE tenant_id=42"
+    index = "events_tenant_cover"
+    covered = index_only_node(db.local, point, index, timing=True)
+    reference = index_only_node(db.reference, point, index, native=False)
+    assert covered["Actual Rows"] == reference["Actual Rows"] > 100
+    assert covered["Native VM Page Reads"] == 1, covered
+    assert sorted(db.local.query(point)) == sorted(db.reference.query(point))
+    text = explain_text(db.local, "EXPLAIN (ANALYZE) " + point)
+    assert "Index Only Scan using " + index in text and "Heap Fetches: 0" in text, text
+    assert "Heap Fetches" not in explain_text(db.local, "EXPLAIN " + point)
+    db("BEGIN")
+    db("SET LOCAL enable_indexonlyscan=off")
+    assert db("SHOW enable_indexonlyscan") == [["off"]]
+    db("ROLLBACK")
+    assert db("SHOW enable_indexonlyscan") == [["on"]]
+    for query in (
+        point + " ORDER BY id",
+        point + " AND status IS NOT NULL AND price>500.0001 ORDER BY price DESC LIMIT 17",
+        "SELECT count(status),min(id),max(price) FROM events WHERE tenant_id=42",
+        "SELECT id,status FROM events WHERE id=12001",
+        "SELECT id,status FROM events WHERE id BETWEEN 400 AND 520 ORDER BY id DESC LIMIT 3",
+        "SELECT id FROM events WHERE id>=14900 AND id<14940 ORDER BY id LIMIT 2 OFFSET 3",
+        "SELECT id,status FROM events WHERE id=2147483648",
+    ):
+        result = db(query)
+        node = index_only_node(db.local, query)
+        if "DESC LIMIT 3" in query:
+            assert node["Scan Direction"] == "Backward" and node["Actual Rows"] == 3, node
+        heap_control(db, query, result, require_index="id=12001" in query)
+    for query in (
+        "SELECT note FROM events WHERE tenant_id=42 ORDER BY id",
+        point + " AND note='x' ORDER BY id",
+        point + " ORDER BY note,id",
+        "SELECT * FROM events WHERE tenant_id=42 ORDER BY id",
+        "SELECT count(note) FROM events WHERE tenant_id=42",
+        "SELECT count(*) FILTER (WHERE note IS NOT NULL) FROM events WHERE tenant_id=42",
+        "SELECT array_agg(id ORDER BY note,id) FROM events WHERE tenant_id=42",
+    ):
+        tree = analyze(db.local, query)
+        assert all(n["Node Type"] != "Index Only Scan" for n in plans(tree)), (query, tree)
+        db(query)
+    print("PASS covering equality, heap controls, bounds, order, limits, aggregate and eligibility", flush=True)
+
+
+def type_checks(db):
+    """Adapt index_including.sql's name case and verify exact payload representations."""
+    db("CREATE TABLE typed_inc(id int, tag name, amount numeric, raw bytea, "
+       "score float8, d date, pad text) WITH (autovacuum_enabled=false)")
+    data = []
+    for i in range(6000):
+        n = str(i % 101) + "." + "0" * (i % 5 + 1)
+        raw = r"\N" if i % 9 == 0 else r"\\x00ff00" + i.to_bytes(4, "big").hex()
+        data.append(f"{i}\ttag{i % 101}\t{n}\t{raw}\t-0\t2024-02-29\t{'v'*180}\n")
+    for peer in (db.local, db.reference):
+        assert copy_into(peer, "typed_inc", "".join(data).encode()) == b"COPY 6000\0"
+    db("CREATE INDEX ti_name ON typed_inc(tag,id) INCLUDE (d,score)")
+    db("CREATE INDEX ti_num ON typed_inc(amount,id) INCLUDE (tag,raw)")
+    db("CREATE INDEX ti_key ON typed_inc(id,raw)")
+    db("VACUUM ANALYZE typed_inc")
+    queries = [
+        ("ti_name", "SELECT tag,id,d,score FROM typed_inc WHERE tag='tag2' ORDER BY id"),
+        ("ti_num", "SELECT amount,id,raw,tag FROM typed_inc WHERE amount=2.00 ORDER BY id"),
+        ("ti_key", "SELECT id,raw FROM typed_inc WHERE id>=1900 AND id<2000 ORDER BY id"),
+    ]
+    for name, query in queries:
+        result = db(query)
+        assert result
+        if name == "ti_num":
+            assert len({row[0] for row in result}) == 5 and any(row[2] is None for row in result)
+        index_only_node(db.local, query, name)
+        heap_control(db, query, result)
+    db("DROP TABLE typed_inc")
+    print("PASS name, signed zero, numeric scale, NULL and escaped bytea keys", flush=True)
+
+
 def covering_fixture(db):
     db("CREATE TABLE events(tenant_id int, id bigint, status varchar(127), price numeric,"
        " note text) WITH (autovacuum_enabled=false)")
@@ -180,13 +290,15 @@ def covering_fixture(db):
     expected = db(query)
     assert len(expected) > 100 and any(row[2] is None for row in expected)
     assert all(price.endswith(".0100") for _, _, _, price in expected)
+    index_only_node(db.local, query, "events_tenant_cover")
     db("VACUUM FULL events")
     assert db(query) == expected
     db.restart()
     for index in ("events_tenant_cover", "events_id"):
         index_description(db, index)
     assert db(query) == expected
-    db("VACUUM ANALYZE events")
+    db("VACUUM events")
+    index_only_node(db.local, query, "events_tenant_cover")
     print("PASS build, COPY, duplicate-key splits, concurrent unique build, rewrite and restart", flush=True)
 
 
@@ -205,6 +317,8 @@ def main():
             compressed_checks(db)
             oversize_checks(db)
             covering_fixture(db)
+            execution_checks(db)
+            type_checks(db)
             print(f"PASS {db.count} paired SQL statements", flush=True)
 
 

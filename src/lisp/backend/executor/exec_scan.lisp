@@ -40,7 +40,7 @@ a joined scan installs its own demand and slice context."
                (lambda (tuple) (deliver-select-tuple table tuple snapshot callback))
                :blocks blocks))
 
-(defun scan-select-index (table path snapshot callback &optional environment)
+(defun scan-select-index (table path snapshot callback &optional environment stats)
   "Fetch candidates under the registered snapshot. Evaluate a B-tree
 parameter before restoring domain coverage because evaluation can park.
 Only the caller evaluates the full predicate on each visible tuple."
@@ -55,6 +55,7 @@ Only the caller evaluates the full predicate on each visible tuple."
             (funcall retire)))))
     (flet ((visit (block offset)
              (check-for-interrupts)
+             (when stats (incf (index-only-stats-heap-reads stats)))
              (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
                (when (and tuple (htup-visible-p tuple snapshot))
                  (deliver-select-tuple table tuple snapshot callback)))))
@@ -67,8 +68,22 @@ Only the caller evaluates the full predicate on each visible tuple."
                  (call-with-select-btree-cursor
                   (pg-index-relfilenode index) key
                   (lambda (cursor lease)
-                    (call-with-select-index-cursor cursor lease
-                                                   (lambda (tid) (visit (car tid) (cdr tid))))))))))
+                    (let* ((layout (when (eq (select-scan-path-kind path) :index-only-scan)
+                                     (index-return-layout index table)))
+                           (proof (when layout (open-index-only-visibility table index snapshot lease))))
+                      (call-with-select-index-cursor
+                       cursor lease
+                       (lambda (tid)
+                         (check-for-interrupts)
+                         (let ((row (and layout
+                                         (index-only-current-row proof cursor layout (car tid) stats))))
+                           (if row
+                               (let ((*toast-slice-current* nil) (*select-toast-demand* nil)
+                                                                 (*select-toast-slice-plan* nil) (*query-row-origins* nil))
+                                 (funcall callback (make-htup :block (car tid) :offnum (cdr tid)
+                                                              :values row)))
+                               (visit (car tid) (cdr tid)))))
+                       proof))))))))
           (multiple-value-bind (pull retire) (make-lossy-index-puller path)
             (unwind-protect
                  (loop for tid = (funcall pull)
@@ -91,7 +106,7 @@ Only the caller evaluates the full predicate on each visible tuple."
      (scan-select-heap table relfilenode snapshot callback))
     (:bitmap-heap-scan
      (scan-select-bitmap table path snapshot callback environment))
-    (:index-scan
+    ((:index-scan :index-only-scan)
      (scan-select-index table path snapshot callback environment))))
 
 (defun scan-select-relation (relation path snapshot callback

@@ -5,7 +5,7 @@
 (defun explain-sort-input-table (node relations)
   "Find the base scan for an input whose width can be approximated from its heap."
   (case (first node)
-    ((:seq-scan :index-scan :bitmap-heap-scan)
+    ((:seq-scan :index-scan :index-only-scan :bitmap-heap-scan)
      (getf (nth (second node) relations) :table))
     (:project
      (when (every (lambda (target) (eq (first (getf target :expr)) :col)) (second node))
@@ -963,13 +963,13 @@ as cost_qual_eval does even when execution can short-circuit."
   "Estimate the separate filter on a base scan and charge its CPU cost."
   (let* ((child (third node))
          (kind (first child)))
-    (when (and rows total (member kind '(:seq-scan :index-scan :bitmap-heap-scan)))
+    (when (and rows total (member kind '(:seq-scan :index-scan :index-only-scan :bitmap-heap-scan)))
       (when (implied-equality-filter-p node)
         (return-from explain-scan-filter-estimates
           (values (implied-equality-rows rows) startup
                   (+ total (* rows 0.0025d0 (or (scalar-expression-cost-units (second node)) 1))))))
       (let* ((conjuncts (where-conjuncts (second node)))
-             (indexed-p (eq kind :index-scan))
+             (indexed-p (member kind '(:index-scan :index-only-scan)))
              (relation (nth (second child) relations))
              (table (getf relation :table))
              (input-rows (if (and table indexed-p (getf relation :path))
@@ -995,7 +995,7 @@ as cost_qual_eval does even when execution can short-circuit."
   "Cost base filters and routine predicates evaluated on another node's output."
   (let ((child (third node))
         (qual (second node)))
-    (if (member (first child) '(:seq-scan :index-scan :bitmap-heap-scan))
+    (if (member (first child) '(:seq-scan :index-scan :index-only-scan :bitmap-heap-scan))
         (explain-scan-filter-estimates node rows startup total relations)
         (when rows
           (let ((selectivity (explain-boolean-qual-estimates qual)))
@@ -1257,7 +1257,7 @@ total covers all index work below it and no heap reads."
         (setf (gethash node (query-plan-metadata plan)) (make-plan-node-metadata)))
       (dolist (node nodes)
         (let ((metadata (gethash node (query-plan-metadata plan))))
-          (when (member (first node) '(:seq-scan :index-scan :bitmap-heap-scan) :test #'eq)
+          (when (member (first node) '(:seq-scan :index-scan :index-only-scan :bitmap-heap-scan) :test #'eq)
             (let* ((relation (nth (second node) registered))
                    (path (getf relation :path)))
               (when (and *explain-estimates-p* (not (getf relation :virtual-p)))

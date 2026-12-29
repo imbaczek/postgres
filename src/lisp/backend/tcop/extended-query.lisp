@@ -1478,7 +1478,7 @@ inside a private prefix after it has already released its read lease."
   "Follow PostgreSQL's backward-scan test for the corresponding plan shapes."
   (labels ((backward-p (node)
              (case (first node)
-               ((:seq-scan :index-scan :cte-scan :sort :top-n) t)
+               ((:seq-scan :index-scan :index-only-scan :cte-scan :sort :top-n) t)
                ((:project :filter :limit :with-ctes) (backward-p (third node)))
                (:subquery-scan
                 (or (getf (physical-scan-relation node relations) :default-scroll-scan)

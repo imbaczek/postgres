@@ -88,7 +88,7 @@ Otherwise probe the exact catalog key used by PUBLISH-INDEX*."
 
 (defun select-reader-index (spec)
   (let ((path (getf spec :path)))
-    (when (eq (select-scan-path-kind path) :index-scan)
+    (when (member (select-scan-path-kind path) '(:index-scan :index-only-scan))
       (select-scan-path-index path))))
 
 (defun map-selected-index-paths (function path)
@@ -97,7 +97,7 @@ that finish before the first heap row. Ignore non-index paths."
   (declare (dynamic-extent function))
   (when path
     (case (select-scan-path-kind path)
-      (:index-scan (funcall function path))
+      ((:index-scan :index-only-scan) (funcall function path))
       (:bitmap-heap-scan (map-selected-index-paths function (select-scan-path-key path)))
       ((:bitmap-and :bitmap-or)
        (dolist (input (select-scan-path-key path)) (map-selected-index-paths function input))))))

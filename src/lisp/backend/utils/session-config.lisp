@@ -35,6 +35,7 @@
    (make-startup-setting-descriptor "log_min_duration_statement" :user :disabled-logging "-1")
    (make-startup-setting-descriptor "log_min_error_statement" :user :disabled-logging "error")
    (make-startup-setting-descriptor "check_function_bodies" :user :boolean "on")
+   (make-startup-setting-descriptor "enable_indexonlyscan" :user :boolean "on")
    (make-startup-setting-descriptor "enable_partition_pruning" :user :boolean "on")
    (make-startup-setting-descriptor "pg_trgm.similarity_threshold" :user :real
                                     +default-trigram-threshold+ 0d0 1d0)

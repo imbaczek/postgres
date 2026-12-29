@@ -232,7 +232,7 @@ slots before reusing them."
 (defun simple-datum-origin-plan-p (node &optional relations iterator-p worktable seen)
   "Recognize plans whose execution retains detached row origins."
   (case (first node)
-    ((:result :seq-scan :index-scan :bitmap-heap-scan) t)
+    ((:result :seq-scan :index-scan :index-only-scan :bitmap-heap-scan) t)
     ((:filter :project :project-set :limit :window-input :set-op)
      (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen))
     ((:sort :top-n)
@@ -555,6 +555,7 @@ Only this node can discard source rows and their metadata during sorting.")
                    (plan-node-metadata-resources metadata) nil
                    (plan-node-metadata-sort-methods metadata) nil
                    (plan-node-metadata-bitmap-stats metadata) nil
+                   (plan-node-metadata-index-only-stats metadata) nil
                    (plan-node-metadata-actual-loops metadata) 0
                    (plan-node-metadata-actual-startup-time-ticks metadata) 0
                    (plan-node-metadata-actual-total-time-ticks metadata) 0))
