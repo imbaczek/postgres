@@ -409,7 +409,7 @@ and run before the destination coercion."
       (error "deferred RETURNING requires a caller-owned spool"))
     (let ((*dml-returning-spool*
             (when targets
-              (if borrowed-p *dml-returning-spool* (make-query-row-spool)))))
+              (if borrowed-p *dml-returning-spool* (make-compact-query-row-spool)))))
       (unwind-protect
            (progn
              (when (and targets (eq (car *dml-returning-live-receiver*) *dml-returning-spool*))
@@ -484,11 +484,14 @@ alias hidden by another name, leaving existing joined sources intact."
       (return-from finish-dml-command (values)))
     (unless *select-suppress-description*
       (send-row-description stream (mapcar #'target->result-column targets)))
-    (map-query-row-spool *dml-returning-spool*
-                         (lambda (values index)
-                           (declare (ignore index))
-                           (check-for-interrupts)
-                           (send-select-row stream (cons values values) targets))))
+    (call-with-select-row-batch
+     stream targets t
+     (lambda (emit emit-run)
+       (declare (ignore emit-run))
+       (map-query-row-spool *dml-returning-spool*
+                            (lambda (values index)
+                              (check-for-interrupts)
+                              (funcall emit values index))))))
   (values (send-command-complete stream tag) row-count))
 
 (defun refresh-dml-catalog-bindings (target)
@@ -2128,8 +2131,27 @@ so a private page is never published twice from the same validation."
            (enqueue candidate-block offnum))))
       (flush))
     published))
-(defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
-  "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
+(defun delete-page-batch-plan (prepared where columns)
+  "Check a DELETE predicate and an optional projection before grouping rows.
+Only direct references to the deleted row can use its scan image. Expressions,
+whole rows and procedural receivers need the normal per-row evaluation order.
+Return the last column to decode and a projector for the private result spool."
+  (multiple-value-bind (eligible last) (batch-integer-qualification-p where)
+    (when eligible
+      (let ((targets (getf prepared :returning)))
+        (cond ((null targets) (values t last))
+              ((and *dml-returning-spool* (not *dml-returning-receiver*)
+                    (not *datum-origin-capture*)
+                    (loop for target in targets
+                          for expr = (getf target :expr)
+                          always (and (eq (first expr) :col)
+                                      (<= 1 (second expr) (length columns))
+                                      (setf last (max last (1- (second expr)))))))
+               (values t last (bind-slot-projection targets))))))))
+(defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot toast-demand project)
+  "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection.
+A successful claim certifies the exact snapshot TIDs. Only then project
+the old values in scan order, as ExecDelete does after deleting a row."
   ;; A sparse DELETE can dirty one page per row. Recycle spilled pages
   ;; even if no TOAST chunk requires a second write.
   (with-wal-write-scratch
@@ -2142,9 +2164,15 @@ so a private page is never published twice from the same validation."
              (heapam-delete-page-candidates relfilenode block candidates xid cid :toast-columns toast-columns)
            (when pointers
              (delete-batched-toast-pointers table pointers xid cid))
+           (when (and accepted project)
+             (dolist (candidate candidates)
+               (query-row-spool-append *dml-returning-spool*
+                                       (funcall project (htup-values candidate) nil))))
            accepted))
-       toast-demand :delete-tids-p t :decode-through
-       (when (< (1+ last-slot) (length (pg-class-columns table))) last-slot)))))
+       toast-demand :delete-tids-p (null project) :inline-only-p project :decode-through
+       (when (and (< (1+ last-slot) (length (pg-class-columns table)))
+                  (not (and project (pg-class-indexes table))))
+         last-slot)))))
 
 (defun claim-merge-target (prepared table rel xid cid kind candidate source arm environment prepare-change claim-snapshot)
   "Claim a target for UPDATE or DELETE, selecting the arm again on a newer version.
@@ -2292,16 +2320,16 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
                     (not (logical-capture-xid-needed-p xid)))
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
-               (multiple-value-bind (batchable-p last-slot)
+               (multiple-value-bind (batchable-p last-slot project)
                    (and (null slots) (null crosscheck) (null references)
                         (or (null (pg-class-toast table))
-                            (and (not cascade-p) toast-demand))
-                        (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
-                        (batch-integer-qualification-p where))
+                            (and (not cascade-p) (or toast-demand (getf prepared :returning))))
+                        (null (getf prepared :dml-source-plan))
+                        (delete-page-batch-plan prepared where columns))
                  (if (and batchable-p (not (logical-capture-xid-needed-p xid)))
                      (incf count
                            (delete-dml-page-batches prepared table rel xid #'delete-candidate
-                                                    last-slot toast-demand))
+                                                    last-slot toast-demand project))
                      (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
          (if target

@@ -277,6 +277,13 @@ admission and the handoff to HANDLE as a single operation."
                      (smgr-admit-clean-read-locked node block fork page *buf-borrow-lock* *buf-borrowed-pages*))))
     (buf-return-clean-page-locked handle node block fork page cached scratch)))
 
+(defun buf-scan-window-hit-locked (node block scratch)
+  "Recognize current read-ahead for this scan's own bulk-read buffer.
+The caller already excluded private replacements, WAL and deferred pages."
+  (let ((window *smgr-read-window*))
+    (and window (eq scratch (smgr-read-window-scratch window))
+         (smgr-main-window-hit-locked window node block))))
+
 (defun buf-read-clean-page (handle node block fork &optional scratch allow-wal-release-p)
   "On a cold main-fork miss a frontend may drop WAL for the physical read.
 Return its clean interval and incarnation for that case only. Other callers
@@ -284,6 +291,15 @@ keep their existing exclusion and read while owning just this file position."
   (with-smgr-lock
     (let ((page (buf-clean-hit-locked handle node block fork scratch)))
       (when page (return-from buf-read-clean-page (values page nil t))))
+    ;; A writer's dirty pages preclude the lock-free clean interval.
+    ;; Its other pages can still come from the same private read-ahead
+    ;; after the normal WAL and registry checks, without a second file pin.
+    (when (and scratch (eq fork :main) (not (smgr-deferred-relation-owner node fork))
+               (buf-scan-window-hit-locked node block scratch))
+      (return-from buf-read-clean-page
+        (buf-finish-clean-read-locked handle node block fork
+                                      (smgr-count-read (smgr-copy-window-page *smgr-read-window* block))
+                                      scratch)))
     (when (and allow-wal-release-p (eq fork :main) (wal-clean-token-under-lock)
                (not (smgr-deferred-relation-owner node fork)))
       (return-from buf-read-clean-page
@@ -369,10 +385,7 @@ a fresh check after I/O while the fork still excludes reset and home writes."
           (wal-check-healthy)
           (let ((hit (buf-clean-hit-locked handle node block :main scratch)))
             (when hit (return-from buf-read-clean-scratch (values hit t))))
-          (let ((window *smgr-read-window*))
-            (values *smgr-page-generation*
-                    (and window (eq scratch (smgr-read-window-scratch window))
-                         (smgr-main-window-hit-locked window node block)))))
+          (values *smgr-page-generation* (buf-scan-window-hit-locked node block scratch)))
       (let ((page (if buffered
                       (smgr-count-read (smgr-copy-window-page *smgr-read-window* block))
                       (with-smgr-fork (file node :main)

@@ -2,7 +2,7 @@
 
 (in-package #:pg)
 
-(defmacro do-table-tuples ((tuple table &key relfilenode prefilter demand values-filter raw-filter decode-through) &body body)
+(defmacro do-table-tuples ((tuple table &key relfilenode prefilter demand values-filter raw-filter decode-through claim-pages-p) &body body)
   "Run BODY for visible tuples in TABLE, checking interrupts per tuple.
 
 An already-bound RELFILENODE may be supplied when relation registration must
@@ -22,6 +22,7 @@ precede scanning. Registration and locking remain the caller's responsibility."
                     ,@(when prefilter `(:prefilter ,prefilter :demand ,demand))
                     ,@(when values-filter `(:values-filter ,values-filter))
                     ,@(when raw-filter `(:raw-filter ,raw-filter))
+                    ,@(when claim-pages-p `(:claim-pages-p ,claim-pages-p))
                     ,@(when decode-through `(:decode-through ,decode-through))))))
 
 (defun deliver-select-tuple (table tuple snapshot callback)

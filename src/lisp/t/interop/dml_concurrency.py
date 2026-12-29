@@ -156,17 +156,21 @@ def false_where_lock(port, native, base, socket, operation, release):
         cleanup(peers, admin, pool, pending)
 
 
-def delete_recheck(port, native, base, socket, kind):
+def delete_recheck(port, native, base, socket, kind, queued=False):
     writer, mutation, admin = peers = [QueryConnection(port, "dml-delete-recheck") for _ in range(3)]
     pool = ThreadPoolExecutor(max_workers=1)
     pending = []
     try:
-        reset(admin, [(1, 10)])
+        # A conflicting middle TID rejects the whole page. Scalar recheck must
+        # return each neighbor exactly once, in scan order, with the right tag.
+        reset(admin, [(0, 10), (1, 10), (2, 10)] if queued else [(1, 10)])
         mutation.query("BEGIN ISOLATION LEVEL REPEATABLE READ" if kind == "rr" else "BEGIN")
         mutation.query("SELECT count(*) FROM dml_concurrent")
         writer.query("BEGIN")
         writer.query("UPDATE dml_concurrent SET v=20 WHERE id=1")
-        condition = "id=1 AND v=10" if kind == "skip" else "id=1"
+        condition = "id <= 2" if queued else "id=1"
+        if kind == "skip":
+            condition += " AND v=10"
         future = pool.submit(mutation.observe,
                              f"DELETE FROM dml_concurrent WHERE {condition} RETURNING id,v")
         pending.append((future, mutation))
@@ -177,10 +181,16 @@ def delete_recheck(port, native, base, socket, kind):
             assert outcome == ("error", "40001"), outcome
         else:
             assert outcome[0] == "rows", outcome
-            assert outcome[2] == ([] if kind == "skip" else [["1", "20"]]), outcome
+            expected = [] if kind == "skip" else [["1", "20"]]
+            if queued:
+                expected = [["0", "10"], *expected, ["2", "10"]]
+            assert outcome[2] == expected, outcome
         finish(mutation, outcome)
         actual = rows(admin)
-        assert actual == ([] if kind == "new-version" else [["1", "20"]]), actual
+        remaining = [] if kind == "new-version" else [["1", "20"]]
+        if queued and kind == "rr":
+            remaining = [["0", "10"], *remaining, ["2", "10"]]
+        assert actual == remaining, actual
         clean_registry(native, base, socket)
         return outcome, actual
     finally:
@@ -281,6 +291,8 @@ def check(reference, native, base, socket):
     cases += [(f"false-where-{operation}-{release.lower()}", false_where_lock, (operation, release))
               for operation in ("update", "delete") for release in ("COMMIT", "ROLLBACK")]
     cases += [(f"delete-{kind}", delete_recheck, (kind,)) for kind in ("new-version", "skip", "rr")]
+    cases += [(f"delete-batch-{kind}", delete_recheck, (kind, True))
+              for kind in ("new-version", "skip", "rr")]
     cases += [("row-lock-cancel", cancel_row_lock, ()),
                ("opposite-lock-timeout", opposite_lock_wait, (True,)),
                ("opposite-lock-deadlock", opposite_lock_wait, (False,)),

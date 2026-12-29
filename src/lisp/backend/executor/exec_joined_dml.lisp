@@ -655,11 +655,13 @@ all physical targets. Only the target heap changes between scans."
              (funcall function prepared table rel xid nil))
       (when store (close-query-replay-store store)))))
 
-(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p delete-tid-function)
+(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through page-batch-p delete-tid-function)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
   ;; bit belongs to one target tuple and is set only after an actual mutation, so
   ;; a failed concurrent recheck leaves later source matches eligible.
+  ;; MAP-DML-PAGE-BATCHES admits only nonthrowing integer predicates.
+  ;; Its writer can also reuse the scan's current read-ahead for claims.
   (let* ((plan (getf prepared :dml-source-plan))
          (store (getf prepared :dml-source-replay))
          (slots (getf prepared :partition-slots))
@@ -682,9 +684,9 @@ all physical targets. Only the target heap changes between scans."
                    (1- attnum))))
          ;; Proven integer predicates can run before TOAST materialization.
          (qualification (when (and (null slots)
-                                   (or integer-qualification-p
+                                   (or page-batch-p
                                        (and (null plan) (null (pg-class-toast table)))))
-                          (prepared-row-qualification where integer-qualification-p)))
+                          (prepared-row-qualification where page-batch-p)))
          (accept (when qualification
                    (lambda (values)
                      (check-for-interrupts)
@@ -740,5 +742,6 @@ all physical targets. Only the target heap changes between scans."
                   (do-table-tuples (tuple table :prefilter (unless prefix-filter prefilter) :demand slot
                                                 :values-filter (unless prefix-filter accept)
                                                 :raw-filter (or equality-filter prefix-filter)
+                                                :claim-pages-p page-batch-p
                                                 :decode-through decode-through)
                     (visit tuple qualification)))))))))

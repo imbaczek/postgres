@@ -225,6 +225,52 @@
                          "DELETE FROM dst WHERE id::smallint = 1"))
             (rove:ok (not (batchable-p sql)))))))
 
+(cl-spec:defproperty delete-projection-matches-returning
+    ((a (range integer -5000 5000))
+     (b (range integer -5000 5000))
+     (flags (range integer 0 15)))
+  (:about delete-page-batch-plan)
+  (:trials (:normal 64))
+  (with-joined-dml-test-catalog
+      (let* ((*dml-returning-spool* :spool)
+             (single (logbitp 0 flags))
+             (qualified (logbitp 1 flags))
+             (sql (concatenate 'string "DELETE FROM dst"
+                               (if qualified " WHERE v>0" "")
+                               (if single " RETURNING id" " RETURNING v,id,v")))
+             (prepared (prepare-dml-subqueries (first (parse-statements sql))))
+             (where (or (getf prepared :dml-row-where) (getf prepared :where)))
+             (id (if (logbitp 2 flags) +null+ a))
+             (v (if (logbitp 3 flags) +null+ b)))
+        (multiple-value-bind (admitted last project)
+            (delete-page-batch-plan prepared where #(id v))
+          (and admitted (= last (if (and single (not qualified)) 0 1))
+               (let* ((row (vector id v))
+                      (result (funcall project row nil)))
+                 (fill row :overwritten)
+                 (funcall project row nil)
+                 (equalp result (if single (vector id) (vector v id v)))))))))
+
+(rove:deftest delete-batches-use-only-private-old-row-projections
+    (unit-check-property 'delete-projection-matches-returning :profile :normal :seed 280717 :expected-trials 64)
+  (with-joined-dml-test-catalog
+      (flet ((batchable-p (sql)
+               (let ((prepared (prepare-dml-subqueries (first (parse-statements sql)))))
+                 (delete-page-batch-plan prepared (getf prepared :where) #(id v)))))
+        (let ((sql "DELETE FROM dst RETURNING id"))
+          (rove:ok (not (batchable-p sql)))
+          (let ((*dml-returning-spool* :spool))
+            (rove:ok (batchable-p sql))
+            (let ((*dml-returning-receiver* #'identity))
+              (rove:ok (not (batchable-p sql))))
+            (let ((*datum-origin-capture* t))
+              (rove:ok (not (batchable-p sql))))
+            (dolist (statement '("DELETE FROM dst RETURNING old.id"
+                                 "DELETE FROM dst RETURNING new.v"
+                                 "DELETE FROM dst RETURNING id+1"
+                                 "DELETE FROM dst WHERE id % 0=1 RETURNING v"))
+              (rove:ok (not (batchable-p statement)))))))))
+
 (cl-spec:defproperty bounded-delete-blocks-follow-index-tids
     ((lo (range integer -4 23))
      (hi (range integer 0 29))
@@ -332,7 +378,7 @@
                               (values items page))))
                     (rove:ok (= 3 (delete-dml-page-batches
                                    prepared table node 44
-                                   (lambda (&rest args) (error "Unexpected scalar DELETE ~s" args)) 0))))
+                                   (lambda (&rest args) (error "Unexpected scalar DELETE ~s" args)) 0 nil nil))))
                (setf (symbol-function 'validate-heap-page-claims) validate))
              (rove:ok (and (= 3 (length seen)) (first seen)
                            (eq (first seen) (second seen)) (eq (first seen) (third seen))))

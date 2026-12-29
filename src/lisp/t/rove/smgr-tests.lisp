@@ -597,9 +597,16 @@ The second worker can use the same primitive while the first is paused."
             (rove:ok (= 2 (reduce #'+ (third (assoc :smgr-io (lock-observation-snapshot samples))))))
             ;; The remaining private bytes are no longer the newest source.
             (wal-buffer-write 1 3 (smgr-test-page 33))
-            (unwind-protect (rove:ok (= 33 (fetch 1 3)))
+            (unwind-protect
+                 (progn
+                   (rove:ok (= 33 (fetch 1 3)))
+                   ;; A dirty sibling forbids a clean WAL interval. Block 4
+                   ;; is still current in the window, without another file pin.
+                   (let ((*lock-observation* (make-lock-observation)))
+                     (rove:ok (= 14 (fetch 1 4)))
+                     (let ((data (lock-observation-snapshot *lock-observation*)))
+                       (rove:ok (zerop (reduce #'+ (third (assoc :smgr-io data))))))))
               (with-wal-page-state-lock (wal-clear-page-cache)))
-            (rove:ok (= 14 (fetch 1 4)))
             (smgr-write 1 5 (smgr-test-page 55))
             (rove:ok (= 55 (fetch 1 5)))
             (smgr-create 2)

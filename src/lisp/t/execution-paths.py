@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 import os
 from pathlib import Path
+import random
 import struct
 
 from bitmap import analyze, plans
@@ -297,11 +298,65 @@ def cursor_frames(db):
     db("DROP TABLE wire_v")
 
 
+def delete_returning(db):
+    """Compare scan order, copied values and scalar side effects over many pages."""
+    db("CREATE TABLE ret(id int, k bigint, label varchar(127), b boolean) WITH (autovacuum_enabled=false)")
+    data = "".join(f"{i}\t{i * 88888888}\t{('é' if i % 2 else 'b') * 60}\t"
+                   + ("\\N" if i % 7 == 0 else str(i % 3 == 0)) + "\n" for i in range(1, 2022))
+    for peer in (db.local, db.reference):
+        assert copy_into(peer, "ret", data.encode()) == b"COPY 2021\0"
+    db("SET work_mem = '64kB'")
+    db("BEGIN")
+    db("SAVEPOINT s")
+    rows = db("DELETE FROM ret WHERE id%3=0 RETURNING b,label,id,k,id")
+    assert len(rows) == 673 and rows[6][0] is None
+    db("SELECT count(*),sum(id) FROM ret")
+    db("ROLLBACK TO s")
+    assert len(db("DELETE FROM ret RETURNING id")) == 2021
+    db("ROLLBACK TO s")
+    db("INSERT INTO ret VALUES (2022,1,'fresh',NULL)")
+    db("DELETE FROM ret WHERE id>=2018 RETURNING id,b,k")
+    db("ROLLBACK")
+    db("RESET work_mem")
+    db("CREATE UNIQUE INDEX ret_id ON ret(id)")
+    db("DELETE FROM ret WHERE id=2021 RETURNING *")
+    db("DELETE FROM ret WHERE id>2000 RETURNING id, old.label, new.label")
+    db("CREATE SEQUENCE ret_seq")
+    db("DELETE FROM ret WHERE id%17=0 RETURNING nextval('ret_seq'),id")
+    assert db("SELECT currval('ret_seq')") == [["117"]]
+    db("DELETE FROM ret WHERE id<=20 RETURNING 1/(id-11)", "22012")
+    db("SELECT count(*),sum(id) FROM ret")
+    db("DROP TABLE ret")
+    db("DROP SEQUENCE ret_seq")
+
+
+def returning_toast(db):
+    """Mix inline, compressed and external rows on both sides of a spill."""
+    db("CREATE TABLE ret_toast(id int, s text) WITH (autovacuum_enabled=false)")
+    rng = random.Random(173)
+    large = "".join(rng.choices("abcdefghiJKLMNO0123456789", k=80000))
+    values = ["one", "é" * 8000, "three", large, "five", large[::-1], "last"]
+    data = "".join(f"{i}\t{s}\n" for i, s in enumerate(values, 1)).encode()
+    for peer in (db.local, db.reference):
+        assert copy_into(peer, "ret_toast", data) == b"COPY 7\0"
+    db("SET work_mem = '64kB'")
+    db("BEGIN")
+    rows = db("DELETE FROM ret_toast RETURNING s,id,s")
+    assert rows == [[s, str(i), s] for i, s in enumerate(values, 1)]
+    db("ROLLBACK")
+    db("DELETE FROM ret_toast WHERE id <= 4 RETURNING id")
+    db("DELETE FROM ret_toast RETURNING id,s")
+    db("RESET work_mem")
+    db("DROP TABLE ret_toast")
+
+
 def run(db):
     copy_frame_checks(db)
     copy_checks(db)
     copy_default_order(db)
     heap_copy(db)
+    delete_returning(db)
+    returning_toast(db)
     rewrite_rollback(db)
     staged_ddl(db)
     cascade_references(db)

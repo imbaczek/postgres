@@ -1190,85 +1190,32 @@ its reader registration and RowDescription have already completed."
              statement execution (null snapshot) #'install
              (and snapshot (not (extended-portal-sql-cursor-p portal)) (simple-scan-cache-slot (extended-statement-ast statement)))))))))
 
-(defvar *extended-data-row-buffer-in-use-p* nil
-  "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
-
-(defun extended-data-row-buffer ()
-  (let ((backend (unless *extended-data-row-buffer-in-use-p* *backend*)))
-    (or (and backend (backend-select-data-row-buffer backend))
-        (let ((buffer (make-array +select-data-row-buffer-size+
-                                  :element-type '(unsigned-byte 8))))
-          (when backend
-            (setf (backend-select-data-row-buffer backend) buffer))
-          buffer))))
-
-(defun send-extended-portal-row (stream row targets flush-p)
-  "Send a single frame immediately, borrowing the backend buffer only
-while no outer encoder owns it. Oversized fields still use streaming."
-  (let ((buffer (and *backend* (not *extended-data-row-buffer-in-use-p*)
-                     ;; A failed attempt would render large composites twice.
-                     (loop for value across row
-                           never (or (sql-array-p value) (sql-record-p value)))
-                     (extended-data-row-buffer)))
-        (*extended-data-row-buffer-in-use-p* t))
-    (send-select-data-row stream row targets flush-p buffer)))
-
 (defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
   "Send an unbounded result, writing runs of complete small frames together.
 PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
-  (let ((buffer nil) (count 0) (integer-text-p nil)
-                     (flush-p (not (eq stream *buffered-select-stream*)))
-                     (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
-    (with-frontend-frame-batch (stream buffer used drain)
-      (flet ((emit (row)
-               (check-select-data-row-layout row targets)
-               (unless buffer
-                 ;; As in printtup_prepare_info, inspect the target list once.
-                 (setf integer-text-p (and (every #'zerop *select-result-formats*)
-                                           (every (lambda (target)
-                                                    (member (getf target :type) '(:int2 :int4 :int8)))
-                                                  targets))
-                       buffer (extended-data-row-buffer)
-                       *extended-data-row-buffer-in-use-p* t))
-               (let ((end (if integer-text-p
-                              (encode-integer-text-data-row row buffer used)
-                              (encode-small-select-data-row row targets buffer used))))
-                 (when (and (null end) (plusp used))
-                   (drain nil)
-                   (setf end (encode-small-select-data-row row targets buffer)))
-                 (if end
-                     (setf used end)
-                     (send-select-data-row stream row targets nil)))))
-        (loop
-          (multiple-value-bind (row present) (sql-iterator-next iterator)
-            (unless present
-              (when (or buffer packed-rows) (drain flush-p))
-              (return (values (or packed-rows count) t)))
-            (cond
-              ((and packed-rows (typep row 'simple-vector)
-                    (= (length row) 2) (eq t (svref row 1)))
-               (let ((octets (svref row 0)))
-                 (check-type octets (vector (unsigned-byte 8)))
-                 (when (plusp used) (drain nil))
-                 ;; A spilled run may borrow the reader's frame buffer.
-                 (write-frontend-frame-buffer stream octets (length octets) nil)))
-              (t
-               (let ((values (if values-only-p row (car row))))
-                 (when row-receiver (funcall row-receiver values))
-                 (let ((*select-toast-demand* nil)
-                       (*select-toast-slice-plan* nil)
-                       (*toast-slice-current* nil))
-                   (if (zerop count)
-                       (send-extended-portal-row stream values targets flush-p)
-                       (emit values))))))
-            (incf count)))))))
+  (call-with-select-row-batch
+   stream targets (not (eq stream *buffered-select-stream*))
+   (lambda (emit emit-run)
+     (loop for count from 0
+           do (multiple-value-bind (row present) (sql-iterator-next iterator)
+                (unless present (return (values (or packed-rows count) t)))
+                (if (and packed-rows (typep row 'simple-vector)
+                         (= (length row) 2) (eq t (svref row 1)))
+                    ;; A spilled run may borrow the reader's frame buffer.
+                    (funcall emit-run (svref row 0))
+                    (let ((values (if values-only-p row (car row))))
+                      (when row-receiver (funcall row-receiver values))
+                      (let ((*select-toast-demand* nil)
+                            (*select-toast-slice-plan* nil)
+                            (*toast-slice-current* nil))
+                        (funcall emit values count)))))))))
 
 (defun send-materialized-portal-row (stream row targets)
   "Send a complete row outside the scan's TOAST demand and slice context."
   (let ((*select-toast-demand* nil)
         (*select-toast-slice-plan* nil)
         (*toast-slice-current* nil))
-    (send-extended-portal-row stream row targets (not (eq stream *buffered-select-stream*)))))
+    (send-select-row-frame stream row targets (not (eq stream *buffered-select-stream*)))))
 
 (defun extended-send-portal-rows (stream iterator targets limit &key values-only-p batch-p row-receiver)
   (when (and stream batch-p (<= limit 0))
@@ -1607,7 +1554,7 @@ inside a private prefix after it has already released its read lease."
           (lambda (row)
             (when row-receiver (funcall row-receiver row))
             (when stream
-              (send-extended-portal-row stream row targets t)))))))))
+              (send-select-row-frame stream row targets t)))))))))
 
 (defun run-scroll-cursor-fetch (stream portal direction count formats row-receiver)
   "Fill and emit a range, accounting for rows consumed before a forward-only hold."

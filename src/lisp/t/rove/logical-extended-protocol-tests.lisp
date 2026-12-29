@@ -1056,7 +1056,7 @@
            (targets '((:type :int8) (:type :int2) (:type :text) (:type :int4)))
            (row (vector -42 258 "é" +null+))
            (expected #(0 4 0 0 0 3 45 52 50 0 0 0 2 1 2 0 0 0 2 195 169 255 255 255 255))
-           (scratch (extended-data-row-buffer))
+           (scratch (select-data-row-buffer))
            (path (merge-pathnames
                   (format nil "pg-portal-first-~d-~d" (sb-posix:getpid) (random 1000000))
                   (uiop:temporary-directory))))
@@ -1064,7 +1064,7 @@
            (progn
              (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
                (dolist (limit '(0 1))
-                 (dolist (*extended-data-row-buffer-in-use-p* '(nil t))
+                 (dolist (*select-data-row-buffer-in-use-p* '(nil t))
                    (fill scratch #xee)
                    (let* ((start (file-position out))
                           (pulls 0)
@@ -1083,7 +1083,7 @@
                             (rove:ok (eq done (zerop limit)))
                             (rove:ok (= pulls (if done 2 1))))
                        (close-sql-iterator iterator)))
-                   (rove:ok (if *extended-data-row-buffer-in-use-p*
+                   (rove:ok (if *select-data-row-buffer-in-use-p*
                                 (every (lambda (byte) (= byte #xee)) scratch)
                                 (equalp expected (subseq scratch 5 (+ 5 (length expected)))))))))
              (with-open-file (in path :element-type '(unsigned-byte 8))
@@ -1098,7 +1098,7 @@
 (rove:deftest portal-composites-skip-speculative-encoding
     (let* ((*backend* (make-backend))
            (*select-result-formats* nil)
-           (scratch (extended-data-row-buffer))
+           (scratch (select-data-row-buffer))
            (path (merge-pathnames
                   (format nil "pg-portal-composite-~d-~d" (sb-posix:getpid) (random 1000000))
                   (uiop:temporary-directory))))
@@ -1111,8 +1111,8 @@
                                         (make-sql-record :fields '(("k" :int4 -1)) :values #(1)))
                      for type in '(:int4-array :record)
                      do (fill scratch #xee)
-                        (send-extended-portal-row out (vector 42 value)
-                                                  (list '(:type :int4) (list :type type)) t)
+                        (send-select-row-frame out (vector 42 value)
+                                               (list '(:type :int4) (list :type type)) t)
                         (rove:ok (every (lambda (byte) (= byte #xee)) scratch))))
              (with-open-file (in path :element-type '(unsigned-byte 8))
                (dolist (field '("{1}" "(1)"))
@@ -1143,7 +1143,7 @@
                        (make-sql-iterator
                         (lambda ()
                           (when (= next 2)
-                            (fill (extended-data-row-buffer) #xee)
+                            (fill (select-data-row-buffer) #xee)
                             (send-notice out "test notice" "WARNING"))
                           (when (= next (length rows)) (error "~a" wire-error))
                           (values (aref rows (prog1 next (incf next))) t)))))
@@ -1166,6 +1166,35 @@
                           (rove:ok (string= value (bytes->string payload :start 14)))))
                (rove:ok (not (read-byte in nil nil)))))
         (when (probe-file path) (delete-file path)))))
+
+(rove:deftest row-batch-checks-each-frame-against-descriptor-width
+    (with-test-temp-dir (root "pg-row-layout-")
+      (let ((path (merge-pathnames "frames" root))
+            (*backend* (make-backend))
+            (*select-result-formats* #(0)))
+        (dolist (wide-row-p '(t nil))
+          (with-open-file (out path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
+            (rove:ok
+             (equal (if wide-row-p "invalid DataRow width" "DataRow result format count mismatch")
+                    (handler-case
+                        (call-with-select-row-batch
+                         out '((:type :int4)) t
+                         (lambda (emit run)
+                           (declare (ignore run))
+                           (funcall emit #(11) 0)
+                           (funcall emit #(22) 1)
+                           (if wide-row-p
+                               (funcall emit #(33 44) 2)
+                               (let ((*select-result-formats* #(0 1)))
+                                 (funcall emit #(33) 2)))))
+                      (error (condition) (princ-to-string condition))))))
+          (with-open-file (in path :element-type '(unsigned-byte 8))
+            (dolist (text '("11" "22"))
+              (multiple-value-bind (tag length payload) (read-message-frame in)
+                (declare (ignore length))
+                (rove:ok (= tag (char-code #\D)))
+                (rove:ok (string= text (bytes->string payload :start 6)))))
+            (rove:ok (null (read-byte in nil nil))))))))
 
 (rove:deftest select-row-ascii-prefix-and-utf8-fallback
     (let* ((*select-result-formats* #(0 1))

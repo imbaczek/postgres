@@ -495,10 +495,12 @@ Drain before any other message to this stream and even on a later row error."
            (unwind-protect (progn ,@body)
              (when (plusp ,used) (,drain nil))))))))
 
-(defun check-select-data-row-layout (values targets)
-  (unless (and (= (length values) (length targets)) (<= (length targets) #xffff))
+(declaim (inline check-select-data-row-layout))
+
+(defun check-select-data-row-layout (values width)
+  (unless (and (= (length values) width) (<= width #xffff))
     (error "invalid DataRow width"))
-  (when (and *select-result-formats* (/= (length *select-result-formats*) (length targets)))
+  (when (and *select-result-formats* (/= (length *select-result-formats*) width))
     (error "DataRow result format count mismatch")))
 
 (defun send-select-data-row (stream values targets &optional (flush-p t) frame-buffer)
@@ -507,7 +509,7 @@ FRAME-BUFFER, when supplied, is reusable scratch for small frames.
 Small encoded frames may stay in the stream buffer when FLUSH-P is false.
 Large fields are emitted in chunks and checked against their preflight values.
 Close the stream on a failed write, since a partial frame cannot be retried."
-  (check-select-data-row-layout values targets)
+  (check-select-data-row-layout values (length targets))
   (when frame-buffer
     (let ((end (encode-small-select-data-row values targets frame-buffer)))
       (when end
@@ -582,3 +584,68 @@ Close the stream on a failed write, since a partial frame cannot be retried."
 
 (defun send-select-row (stream row targets &optional (flush-p t) frame-buffer)
   (send-select-data-row stream (car row) targets flush-p frame-buffer))
+
+(defvar *select-data-row-buffer-in-use-p* nil
+  "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
+
+(defun select-data-row-buffer ()
+  (let ((backend (unless *select-data-row-buffer-in-use-p* *backend*)))
+    (or (and backend (backend-select-data-row-buffer backend))
+        (let ((buffer (make-array +select-data-row-buffer-size+
+                                  :element-type '(unsigned-byte 8))))
+          (when backend
+            (setf (backend-select-data-row-buffer backend) buffer))
+          buffer))))
+
+(defun send-select-row-frame (stream row targets flush-p)
+  "Send a single frame immediately, borrowing the backend buffer only
+while no outer encoder owns it. Oversized fields still use streaming."
+  (let ((buffer (and *backend* (not *select-data-row-buffer-in-use-p*)
+                     ;; A failed attempt would render large composites twice.
+                     (loop for value across row
+                           never (or (sql-array-p value) (sql-record-p value)))
+                     (select-data-row-buffer)))
+        (*select-data-row-buffer-in-use-p* t))
+    (send-select-data-row stream row targets flush-p buffer)))
+
+;; Keep the producer and its two local frame writers in one call frame.
+(declaim (inline call-with-select-row-batch))
+
+(defun call-with-select-row-batch (stream targets flush-p function)
+  "Give FUNCTION a row writer taking values and a zero-based index, and a
+writer for encoded runs. Send the first row promptly. Batch the remaining complete frames
+in a private or leased buffer. Drain before another message or a borrowed run."
+  (declare (dynamic-extent function))
+  (let ((width (length targets)) (buffer nil) (packed nil) (integer-text-p nil)
+                                 (*select-data-row-buffer-in-use-p* *select-data-row-buffer-in-use-p*))
+    (with-frontend-frame-batch (stream buffer used drain)
+      (flet ((emit (row index)
+               (when (zerop index)
+                 (return-from emit (send-select-row-frame stream row targets flush-p)))
+               (check-select-data-row-layout row width)
+               (unless buffer
+                 ;; As in printtup_prepare_info, inspect the target list once.
+                 (setf integer-text-p (and (every #'zerop *select-result-formats*)
+                                           (every (lambda (target)
+                                                    (member (getf target :type) '(:int2 :int4 :int8)))
+                                                  targets))
+                       buffer (select-data-row-buffer)
+                       *select-data-row-buffer-in-use-p* t))
+               (let ((end (if integer-text-p
+                              (encode-integer-text-data-row row buffer used)
+                              (encode-small-select-data-row row targets buffer used))))
+                 (when (and (null end) (plusp used))
+                   (drain nil)
+                   (setf end (encode-small-select-data-row row targets buffer)))
+                 (if end
+                     (setf used end)
+                     (send-select-data-row stream row targets nil))))
+             (emit-run (octets)
+               (check-type octets (vector (unsigned-byte 8)))
+               (setf packed t)
+               (when (plusp used) (drain nil))
+               (write-frontend-frame-buffer stream octets (length octets) nil)))
+        (declare (dynamic-extent #'emit #'emit-run))
+        (multiple-value-prog1
+            (funcall function #'emit #'emit-run)
+          (when (or buffer packed) (drain flush-p)))))))
