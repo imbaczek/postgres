@@ -149,6 +149,15 @@ Keep TOAST origins in the same positions as the values they describe."
        (lambda (row origins)
          (values (partition-parent-row slots row) (partition-parent-row slots origins nil)))))))
 
+(declaim (inline placed-scan-row))
+
+(defun placed-scan-row (placement row origins presence &optional toast-context)
+  "Return one iterator result. Keep column origins aligned with the row
+when a partition or join changes the column order."
+  (multiple-value-bind (values placed-origins)
+      (if placement (funcall placement row origins) (values row origins))
+    (values values t placed-origins toast-context presence)))
+
 (defun make-select-result-row (environment where targets)
   "Apply WHERE before projecting ENVIRONMENT, retaining it for ORDER BY."
   (when (or (null where) (true-p (eval-expr where environment)))

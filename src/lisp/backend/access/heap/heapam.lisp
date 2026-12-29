@@ -1173,6 +1173,17 @@ visibility and protect the lifetime of the owning parent separately."
       (with-live-page-item (page offnum off len)
         (heapam-deform-page-item page block offnum off len columns toast-visibility-p)))))
 
+(declaim (inline check-heap-item-bounds))
+
+(defun check-heap-item-bounds (page offset length)
+  "Check the live item extent before reading or altering a tuple header.
+WITH-LIVE-PAGE-ITEM checks the slot flags but leaves bounds to its caller."
+  (declare (inline page-lower page-upper page-u16))
+  (unless (and (>= length +size-of-heap-tuple-header+)
+               (<= +size-of-page-header+ (page-lower page) (page-upper page) offset)
+               (<= (+ offset length) (length page)))
+    (ereport "XX001" "invalid heap tuple bounds")))
+
 (defun heapam-get-tuple-xids (relfilenode block offnum)
   "Return the full insertion and deletion XIDs for a unique index probe.
 Ordinary tuple fetch deforms the row and checks abort status separately.
@@ -1180,9 +1191,7 @@ Leave transaction checks to the caller, including uncommitted versions."
   (with-buf-read-page (page relfilenode block)
     (when page
       (with-live-page-item (page offnum offset length)
-        (unless (and (>= length +size-of-heap-tuple-header+)
-                     (<= (+ offset length) (length page)))
-          (ereport "XX001" "invalid heap tuple bounds"))
+        (check-heap-item-bounds page offset length)
         (unless (logtest +heap-xmin-invalid+ (page-u16 page (+ offset +heap-tuple-infomask-off+)))
           (values (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))
                   (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmax-off+)))))))))
@@ -1453,14 +1462,6 @@ reuse a private workspace across batches, allocated only when compaction runs."
         (page-u32 page (+ offset +heap-tuple-ctid-block-off+))
         (page-u16 page (+ offset +heap-tuple-ctid-offnum-off+))))
 
-(defun check-heap-edit-bounds (page offset length)
-  "Check the live item extent before reading or altering a tuple header.
-WITH-LIVE-PAGE-ITEM checks the slot flags but leaves bounds to its caller."
-  (unless (and (>= length +size-of-heap-tuple-header+)
-               (<= +size-of-page-header+ (page-lower page) (page-upper page) offset)
-               (<= (+ offset length) (length page)))
-    (ereport "XX001" "invalid heap tuple bounds")))
-
 (defmacro with-heap-tuple-edit ((page offset relfilenode block offnum &optional owned-p)
                                 &body body)
   "Mutate one live tuple and publish its page after a complete edit.
@@ -1480,7 +1481,7 @@ With OWNED-P, BODY must keep the private page local to the edit."
            (when ,page-value
              (with-live-page-item (,page-value ,offnum-value
                                                ,tuple-offset ,tuple-length)
-               (check-heap-edit-bounds ,page-value ,tuple-offset ,tuple-length)
+               (check-heap-item-bounds ,page-value ,tuple-offset ,tuple-length)
                (let ((,page ,page-value)
                      (,offset ,tuple-offset)
                      (,journal (when (heap-savepoint-recording-p)
@@ -1581,7 +1582,7 @@ to preserve concurrent changes to neighboring chunks, including undo."
       (unless page (return-from heapam-set-page-xmax nil))
       (dolist (offnum offnums)
         (unless (with-live-page-item (page offnum offset length)
-                  (check-heap-edit-bounds page offset length)
+                  (check-heap-item-bounds page offset length)
                   (push (cons offnum offset) items))
           (return-from heapam-set-page-xmax nil)))
       (publish-heap-claims relfilenode block page (nreverse items) xmax cid))))
@@ -1663,6 +1664,21 @@ always need command ID checks, even when both XIDs repeat."
                    (setf cached-xmin raw-xmin cached-xmax raw-xmax cached-reference reference))
                  (values visible infomask reference))))))))
 
+(defmacro with-visible-heap-item ((page offnum offset length infomask &optional count)
+                                  (snapshot state terminal-cache) &body body)
+  "Check a candidate TID against the pinned page and the current snapshot.
+Only a normal line pointer with a valid tuple extent can reach the MVCC
+check. COUNT may cache the line pointer count of this page version."
+  (let ((image (gensym "PAGE-"))
+        (visible (gensym "VISIBLE-")))
+    `(let ((,image ,page))
+       (with-live-page-item (,image ,offnum ,offset ,length ,count)
+         (check-heap-item-bounds ,image ,offset ,length)
+         (multiple-value-bind (,visible ,infomask)
+             (heap-page-item-visibility ,image ,offset ,snapshot (and *backend* (backend-xid *backend*))
+                                        ,state ,terminal-cache)
+           (when ,visible ,@body))))))
+
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
   (heap-tuple-visible-p
    (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))
@@ -1690,7 +1706,7 @@ so preparing the proposal cannot allocate a combo command ID."
           for candidate = (first tail)
           do (let ((offnum (if (integerp candidate) candidate (htup-offnum candidate))))
                (unless (with-live-page-item (page offnum offset length)
-                         (check-heap-edit-bounds page offset length)
+                         (check-heap-item-bounds page offset length)
                          ;; Leave conflicts, including an aborted xmax, to the scalar
                          ;; path. No candidate is changed if any one needs rechecking.
                          (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
@@ -2016,9 +2032,7 @@ It runs under the page lock and must only read private state."
   "Check a line pointer's MVCC visibility without deforming its key."
   (when page
     (with-live-page-item (page offnum offset length)
-      (unless (and (>= length +size-of-heap-tuple-header+)
-                   (<= (+ offset length) (length page)))
-        (ereport "XX001" "invalid heap tuple bounds"))
+      (check-heap-item-bounds page offset length)
       (heap-page-item-visible-p page offset snapshot))))
 
 (defun heapam-tid-visible-p (relfilenode block offnum snapshot)

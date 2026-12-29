@@ -285,6 +285,50 @@
     (eql (when (>= expected 4) (/ expected 32d0))
          (planner-range-page-fraction table (list 1 op bound :int4 nil nil)))))
 
+(rove:deftest analyze-page-sampling-with-unequal-strata
+    ;; Fix the draw within each stratum. Across all rotations of a table
+    ;; with 32 short strata and one longer one, every page is equally likely.
+    (let ((hits (make-array 529 :initial-element 0)))
+      (dotimes (shift 529)
+        (let* ((*analyze-random-function* (lambda (limit) (if (= limit 529) shift 0)))
+               (sample (analyze-page-sample-blocks 529)))
+          (assert (and (= (length sample) 33) (apply #'< sample)))
+          (dolist (block sample) (incf (svref hits block)))))
+      (rove:ok (every (lambda (count) (= count 33)) hits))))
+
+(rove:deftest range-cost-distinguishes-page-locality
+    (let* ((column (make-pg-column :attnum 1 :type :int4))
+           (stats (make-pg-column-statistics
+                   :distinct-count 100 :null-fraction 0d0 :correlation 0d0
+                   :histogram-bounds '(0 100)))
+           (table (make-pg-class
+                   :columns (vector column)
+                   :statistics (make-pg-table-statistics :row-count 100000 :columns (vector stats))))
+           (index (make-pg-index :columns '(1) :valid-p t))
+           (qual '(:binop "<" (:col 1 :type :int4) (:const 25 :type :int4)))
+           (terms (index-range-comparisons (list qual) 0)))
+      (flet ((cost (matching)
+               (setf (pg-column-statistics-page-extrema stats)
+                     (list 32 (loop for i below 32 collect (if (< i matching) 0 25))
+                           (make-list 32 :initial-element 99)))
+               (let* ((path (index-path-for-range table index terms))
+                      (selectivity (select-scan-path-selectivity path)))
+                 (values (index-path-page-cost table path 1000 100 25000 selectivity)
+                         (select-scan-path-row-estimate table path)))))
+        (multiple-value-bind (spread many) (cost 32)
+          (multiple-value-bind (local few) (cost 10)
+            ;; The ordinary histogram also corrects the strict upper endpoint.
+            (rove:ok (= many few 24750))
+            (rove:ok (< local spread)))))
+      (setf (pg-class-relfilenode table) 125
+            (pg-class-vacuum-page-estimate table) '(125 0 0 0 50000))
+      (let ((path (index-path-for-range table index terms)))
+        ;; 10/32 pages at two rows per page stays below the histogram.
+        (rove:ok (= 0.2475d0 (select-scan-path-selectivity path))))
+      (setf (pg-class-vacuum-page-estimate table) '(125 0 0 0 100000))
+      (let ((path (index-path-for-range table index terms)))
+        (rove:ok (= 0.3125d0 (select-scan-path-selectivity path))))))
+
 (rove:deftest analyze-page-sample-preserves-visibility-and-ranges
     (unit-check-property 'analyze-page-inequalities-match-visible-keys :seed 2805 :profile :normal :expected-trials 160)
   (call-with-wal-scan-test-files

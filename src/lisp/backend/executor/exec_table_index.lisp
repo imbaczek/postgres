@@ -575,7 +575,7 @@ Leave mixed inserters and uncertain headers to VACUUM."
     (do-page-items (page slot offset flags len)
       (unless (= flags +lp-unused+)
         (unless (= flags +lp-normal+) (return-from index-build-visible-page-p nil))
-        (check-heap-edit-bounds page offset len)
+        (check-heap-item-bounds page offset len)
         (when (logtest (logior +heap-xmin-invalid+ +heap-xmax-committed+
                                +heap-xmax-locked-only+ +heap-xmax-is-multi+)
                        (page-u16 page (+ offset +heap-tuple-infomask-off+)))

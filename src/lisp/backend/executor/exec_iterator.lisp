@@ -554,3 +554,20 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                        (setf index 0 offset nil stream-index (when input 0))
                        t))))
           (t reader))))
+
+(defun make-buffered-sql-iterator (producer &optional input)
+  (let ((store nil) (reader nil) (capture-p *datum-origin-capture*))
+    (make-sql-iterator
+     (lambda ()
+       (let ((*datum-origin-capture* capture-p))
+         (unless store
+           (setf store (make-query-replay-store nil))
+           (funcall producer (lambda (row) (append-query-replay-row store row)))
+           (query-row-spool-seal (query-replay-store-spool store))
+           (setf (query-replay-store-eof-p store) t
+                 reader (make-query-replay-reader store)))
+         (sql-iterator-next reader)))
+     (lambda ()
+       (when reader (close-sql-iterator reader))
+       (when store (close-query-replay-store store))
+       (when input (close-sql-iterator input))))))

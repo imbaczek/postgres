@@ -177,12 +177,18 @@ Keep the extra work bounded on tables with many or overlapping indexes."
             (when (= (length keys) 8) (return keys))))))))
 
 (defun analyze-page-sample-blocks (nblocks)
-  "Sample one random page per stratum, in heap order for the existing scan."
-  (let ((count (min 128 (floor nblocks 16))))
-    (loop for i below count
-          for low = (floor (* nblocks i) count)
-          for high = (floor (* nblocks (1+ i)) count)
-          collect (+ low (funcall *analyze-random-function* (- high low))))))
+  "Select one page per stratum. When the strata differ in width, rotate
+them by a random offset so each page has the same chance of selection.
+Return the chosen blocks in scan order."
+  (let* ((count (min 128 (floor nblocks 16)))
+         (shift (if (or (zerop count) (zerop (mod nblocks count)))
+                    0
+                    (funcall *analyze-random-function* nblocks))))
+    (sort (loop for i below count
+                for low = (floor (* nblocks i) count)
+                for high = (floor (* nblocks (1+ i)) count)
+                collect (mod (+ shift low (funcall *analyze-random-function* (- high low))) nblocks))
+          #'<)))
 
 (defun analyze-sample-index-page (page keys columns snapshot my-xid)
   "Summarize visible keys while the sampled page is pinned. Reuse BRIN's
@@ -194,6 +200,7 @@ signed min/max rules. Only the summaries survive the visit."
     (dolist (key keys)
       (push (make-brin-summary) (cdr key)))
     (do-live-page-items (page offnum off len t)
+      (check-heap-item-bounds page off len)
       (when (heap-page-item-visibility page off snapshot my-xid state)
         (deform-heap-tuple page columns :start off :limit (+ off len) :metadata :none
           :demand last :decode-through last :destination row)
@@ -255,6 +262,7 @@ leaves while retaining just one origin per sampled tuple."
                          (let ((state (make-heap-page-visibility)))
                            (declare (dynamic-extent state))
                            (do-live-page-items (page offnum off len t)
+                             (check-heap-item-bounds page off len)
                              (when (heap-page-item-visibility page off snapshot my-xid state)
                                (incf row-count)
                                (incf tuple-bytes len)

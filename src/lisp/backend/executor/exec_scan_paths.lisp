@@ -235,7 +235,7 @@ this Poisson approximation stays monotone and bounded for the small planner."
   "Interpolate random and sequential heap visits using squared key correlation.
 Use cost_index's first random visit plus sequential visits for a clustered scan."
   (let* ((random-pages (if page-fraction
-                           (ceiling (* pages (max page-fraction selectivity)))
+                           (min (ceiling index-rows) (ceiling (* pages (max page-fraction selectivity))))
                            (planner-random-heap-page-estimate pages index-rows)))
          (random-cost (* 4.0d0 random-pages))
          (correlation (planner-index-key-correlation table index)))
@@ -897,7 +897,7 @@ back the NULL mass excluded by both comparisons."
 (defun planner-range-page-fraction (table term)
   "Estimate distinct pages for a single literal inequality on the leading key.
 Use the ordinary cost_index approximation if too few sampled pages hit.
-This estimate can affect cost only, never the scan bounds or result rows."
+This estimate informs planning only. It cannot narrow the scan bounds."
   (destructuring-bind (attnum operator value type qual runtime) term
     (declare (ignore type qual))
     (when (and (null runtime) (integerp value))
@@ -912,6 +912,15 @@ This estimate can affect cost only, never the scan bounds or result rows."
                               (t 0))))
               (when (>= hits 4)
                 (/ (float hits 1d0) pages)))))))))
+
+(defun planner-page-selectivity-floor (table fraction)
+  "Every page matching an inequality contains at least one matching TID.
+Use the sampled page density when the smaller row reservoir missed the
+tail. A later VACUUM can leave more pages than rows."
+  (multiple-value-bind (rows pages) (pg-class-reltuples table)
+    (if (and pages rows (plusp rows))
+        (min 1d0 (/ (* fraction pages) rows))
+        0d0)))
 
 (defun index-path-for-range (table index comparisons &optional allow-unbounded-p predicate-conjuncts)
   (when (or (not (btree-index-p index)) (pg-index-expression-keys index)
@@ -961,8 +970,10 @@ This estimate can affect cost only, never the scan bounds or result rows."
                         (make-select-index-range :equality-count (length equalities) :runtime-terms terms)
                         (build-select-index-range equalities endpoints types))))
         (when (and (null equalities) endpoints (null (rest endpoints)) (null (pg-index-predicate index)))
-          (setf (select-index-range-page-fraction range)
-                (planner-range-page-fraction table (first endpoints))))
+          (let ((fraction (planner-range-page-fraction table (first endpoints))))
+            (when fraction
+              (setf (select-index-range-page-fraction range) fraction
+                    selectivity (max selectivity (planner-page-selectivity-floor table fraction))))))
         (make-select-scan-path
          :kind :index-scan :index index :qual (when quals (reduce (lambda (a b) (list :and a b)) quals))
          :range range :selectivity selectivity)))))

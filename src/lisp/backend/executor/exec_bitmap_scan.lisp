@@ -115,8 +115,8 @@ or an interrupted descent."
       (when stats (setf (bitmap-scan-stats-bytes stats) (max allocated (bitmap-scan-stats-bytes stats)))))))
 
 (defstruct (bitmap-heap (:constructor %make-bitmap-heap (map stats)))
-  map stats (handle (make-buf-page-handle)) (next-block 0) slot (from 1)
-  (limit 0) visibility (terminal-cache (make-clog-terminal-status-cache)))
+  map stats (handle (make-buf-page-handle)) (next-block 0 :type fixnum) (slot nil :type (or null fixnum))
+  (from 1 :type (unsigned-byte 16)) (limit 0 :type (unsigned-byte 16)) visibility (terminal-cache (make-clog-terminal-status-cache)))
 
 (defun open-bitmap-heap (table path snapshot environment budget &optional stats node observer)
   "Finish construction before exposing the first TID, including on
@@ -158,6 +158,8 @@ ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
                     visibility (reset-heap-page-visibility visibility))
               (return page))))))))
 
+(declaim (sb-ext:maybe-inline bitmap-heap-next))
+
 (defun bitmap-heap-next (scan)
   "Return one visible tuple span, valid until the next pull. Even
 an exact page can contain a deleted and subsequently recycled TID.
@@ -166,28 +168,23 @@ Native UPDATE indexes every successor, even for an unchanged key.
 Heap-only updates would require following HOT chains here as in
 heapam_handler.c before treating an exact offset as exhausted."
   (declare (type bitmap-heap scan)
-           (inline page-get-lp page-u32))
+           (inline page-get-lp page-u16 page-u32 page-lower page-upper))
   (with-slots (map handle next-block slot from limit visibility terminal-cache) scan
     (let ((owner (tid-bitmap-owner map)))
       (loop
         (when (> from limit)
           (unless (bitmap-heap-next-page scan) (return)))
-        (let ((offnum (if slot (tbm-next-offset map slot from) from))
-              (page (buf-page-handle-page handle)))
+        (let ((offnum (if slot (the (or null (unsigned-byte 16)) (tbm-next-offset map slot from)) from))
+              (page (the (simple-array (unsigned-byte 8) (*)) (buf-page-handle-page handle))))
           (if (or (not offnum) (> offnum limit))
               (setf from (1+ limit))
               (progn
                 (setf from (1+ offnum))
-                (with-live-page-item (page offnum offset length limit)
-                  (when (< length +size-of-heap-tuple-header+)
-                    (ereport "XX001" "invalid heap tuple bounds"))
-                  (multiple-value-bind (visible infomask)
-                      (heap-page-item-visibility page offset (tbm-owner-snapshot owner)
-                                                 (and *backend* (backend-xid *backend*))
-                                                 visibility terminal-cache)
-                    (when visible
-                      (when (bitmap-heap-stats scan) (incf (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))
-                      (return (values page offset length infomask (1- next-block) offnum))))))))))))
+                (with-visible-heap-item (page offnum offset length infomask limit)
+                    ((tbm-owner-snapshot owner) visibility terminal-cache)
+                  (when (bitmap-heap-stats scan)
+                    (incf (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))
+                  (return (values page offset length infomask (1- next-block) offnum))))))))))
 
 (defmacro do-visible-bitmap-tuples ((page offset length infomask block offnum) (table path snapshot environment)
                                     &body body)
@@ -195,6 +192,7 @@ heapam_handler.c before treating an exact offset as exhausted."
 cleanup boundary. A suspended portal instead owns a resumable bitmap heap."
   (let ((scan (gensym)))
     `(let ((,scan nil))
+       (declare (inline bitmap-heap-next))
        (unwind-protect
             (progn
               (setf ,scan (open-bitmap-heap ,table ,path ,snapshot ,environment (effective-query-work-memory-bytes)))

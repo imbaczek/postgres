@@ -350,6 +350,34 @@
                    do (rove:ok (= (if (eql value 1) expected 0) (scan bound))))))
          (rove:ok (null *btree-read-leases*))))))
 
+(rove:deftest bitmap-heap-validates-normal-slot-before-visibility
+    (let* ((page (page-init))
+           (columns (vector (make-pg-column :attnum 1 :name "k" :type :int4)))
+           (tuple (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 1))
+           (snapshot (make-snapshot-struct :xmin 3 :xmax 50 :curcid 1))
+           (map (tbm-create (make-tbm-owner (make-pg-class :oid 17 :relfilenode 29) snapshot 1) 1024))
+           (scan (%make-bitmap-heap map (make-bitmap-scan-stats))))
+      (assert (page-add-item page tuple))
+      ;; Present a private page at the same point as a successful pin.
+      (setf (buf-page-handle-page (bitmap-heap-handle scan)) page
+            (bitmap-heap-visibility scan) (make-heap-page-visibility)
+            (bitmap-heap-next-block scan) 1
+            (bitmap-heap-limit scan) 1)
+      (multiple-value-bind (offset flags size) (page-get-lp page 1)
+        (flet ((invalid (start length)
+                 (setf (bitmap-heap-from scan) 1)
+                 (page-set-lp page 1 start flags length)
+                 (signals-sqlstate-p "XX001" (bitmap-heap-next scan))))
+          (rove:ok (invalid offset (1- +size-of-heap-tuple-header+)))
+          (rove:ok (invalid (page-lower page) size))
+          (rove:ok (invalid (1- (page-upper page)) size))
+          (rove:ok (invalid offset (1+ (- +blcksz+ offset))))
+          (rove:ok (zerop (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))
+          (setf (bitmap-heap-from scan) 1)
+          (page-set-lp page 1 offset flags size)
+          (rove:ok (eq page (bitmap-heap-next scan)))
+          (rove:ok (= 1 (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))))))
+
 (rove:deftest bitmap-heap-visibility-and-lifetime
     (call-with-bitmap-heap
      (lambda (table input)
