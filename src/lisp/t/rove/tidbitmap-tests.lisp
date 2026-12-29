@@ -1,0 +1,131 @@
+;;;; Bitmap algebra over small finite heaps, independent of actual index contents.
+
+(in-package #:pg)
+
+(defun test-tbm-owner (blocks)
+  (make-tbm-owner (make-pg-class :oid 17 :relfilenode 29) (make-snapshot-struct) blocks))
+
+(defun test-tbm-load (owner bytes mask width &optional reverse-p)
+  (let ((map (tbm-create owner bytes))
+        (size (* width (tbm-owner-blocks owner))))
+    (dotimes (i size map)
+      (let ((bit (if reverse-p (- size i 1) i)))
+        (when (logbitp bit mask)
+          (multiple-value-bind (block offset) (floor bit width)
+            (tbm-add-tid map block (1+ offset))
+            (tbm-add-tid map block (1+ offset))))))))
+
+(rove:deftest tid-bitmap-admission-and-budget
+    (let* ((owner (test-tbm-owner 1025))
+           (table (tbm-owner-table owner))
+           (snapshot (tbm-owner-snapshot owner)))
+      (check-tbm-owner owner table snapshot)
+      (rove:ok (rove:signals (check-tbm-owner owner table (copy-snapshot snapshot)) 'error))
+      (rove:ok (rove:signals (check-tbm-owner owner (copy-pg-class table) snapshot) 'error))
+      (let ((*wal-storage-incarnation* (list :new)))
+        (rove:ok (rove:signals (check-tbm-owner owner table snapshot) 'error)))
+      (incf (pg-class-heap-generation table))
+      (rove:ok (rove:signals (check-tbm-owner owner table snapshot) 'error))
+      (rove:ok
+       (loop for budget in '(0 159 160 161 207 224 256 512 4096 65536)
+             for map = (tbm-create owner budget)
+             for actual = (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-entries map))
+                                when array sum (sb-ext:primitive-object-size array))
+             always (and (= actual (tid-bitmap-bytes map)) (<= actual budget))))))
+
+(defun test-tbm-mask (map width)
+  "Check physical order and duplicate suppression while reconstructing a plain set."
+  (let ((result 0) (pages 0))
+    (loop with start = 0
+          do (multiple-value-bind (block slot recheck) (tbm-next-page map start)
+               (unless block (return))
+               (assert (<= start block (1- (tbm-owner-blocks (tid-bitmap-owner map)))))
+               (incf pages)
+               (setf start (1+ block))
+               (let ((base (* width block)))
+                 (if slot
+                     (loop with from = 1
+                           for offset = (tbm-next-offset map slot from)
+                           while offset
+                           do (assert (<= from offset width))
+                              (setf from (1+ offset)
+                                    result (logior result (ash 1 (+ base (1- offset))))))
+                     (progn
+                       (assert recheck)
+                       (setf result (dpb -1 (byte width base) result)))))))
+    (assert (= pages (tid-bitmap-count map)))
+    result))
+
+(defun test-tbm-algebra (owner bytes other-bytes width x y op)
+  (let* ((a (test-tbm-load owner bytes x width))
+         (b (test-tbm-load owner other-bytes y width t))
+         (expected (if (eq op :and) (logand x y) (logior x y)))
+         (before (test-tbm-mask b width)))
+    (tbm-combine a b op)
+    (let ((seen (test-tbm-mask a width)))
+      (and (<= (tid-bitmap-bytes a) bytes)
+           (<= (tid-bitmap-bytes b) other-bytes)
+           (= before (test-tbm-mask b width))
+           (= expected (logand seen expected))
+           (or (< (min bytes other-bytes) 4096) (= expected seen))))))
+
+(cl-spec:defproperty tbm-combination-covers-reference-set
+    ((x (range integer 0 65535)) (y (range integer 0 65535))
+                                 (a (range integer 0 300)) (b (range integer 0 300)))
+  (:about tbm-combine)
+  (:trials (:normal 1024))
+  (let ((owner (test-tbm-owner 8)))
+    (and (test-tbm-algebra owner a b 2 x y :and)
+         (test-tbm-algebra owner a b 2 x y :or)
+         (test-tbm-algebra owner 4096 4096 2 x y :and)
+         (test-tbm-algebra owner 4096 4096 2 x y :or))))
+
+(rove:deftest tid-bitmap-exhaustive-algebra
+    (let ((owner (test-tbm-owner 3)))
+      ;; Two offsets on each of three blocks. Include the empty set and
+      ;; every ordered pair of exact, mixed, page-only and all-pages inputs.
+      (dolist (a '(4096 96 32 0))
+        (dolist (b '(4096 96 32 0))
+          (dolist (op '(:and :or))
+            (rove:ok (loop for x below 64
+                           always (loop for y below 64
+                                        always (test-tbm-algebra owner a b 2 x y op))))))))
+  (unit-check-property 'tbm-combination-covers-reference-set :seed 2601 :profile :normal :expected-trials 1024))
+
+(rove:deftest tid-bitmap-memory-and-rechecks
+    (let* ((owner (test-tbm-owner 4))
+           (map (tbm-create owner 96))
+           (lossy (tbm-create owner 32))
+           (exact (tbm-create owner 4096))
+           (starved (tbm-create owner 31)))
+      (rove:ok (null (tbm-next-page starved 0)))
+      (tbm-add-tid starved 1 4)
+      (rove:ok (tbm-all-pages-p starved))
+      (rove:ok (= 255 (test-tbm-mask starved 2)))
+      (tbm-add-tid map 0 1)
+      (rove:ok (equal '(0 nil) (multiple-value-bind (block slot again) (tbm-next-page map 0)
+                                 (and slot (list block again)))))
+      (tbm-add-tid map 1 2)
+      (rove:ok (= #b1011 (test-tbm-mask map 2)))
+      (tbm-add-page lossy 1)
+      (tbm-combine map lossy :and)
+      (rove:ok (= #b1000 (test-tbm-mask map 2)))
+      (rove:ok (nth-value 2 (tbm-next-page map 0)))
+      (tbm-combine map lossy :or)
+      (rove:ok (equal '(1 nil t) (multiple-value-list (tbm-next-page map 0))))
+      (dolist (offset '(319 288 256 64 63 33 32 31 1))
+        (tbm-add-tid exact 1 offset))
+      (let ((slot (nth-value 1 (tbm-next-page exact 0))))
+        (rove:ok (equal '(1 31 32 33 63 64 256 288 319)
+                        (loop for from = 1 then (1+ offset)
+                              for offset = (tbm-next-offset exact slot from)
+                              while offset collect offset))))
+      (tbm-add-tid exact 1 320)
+      (rove:ok (equal '(1 nil t) (multiple-value-list (tbm-next-page exact 0))))
+      (tbm-add-tid exact 3 2 t)
+      (rove:ok (nth-value 2 (tbm-next-page exact 3)))
+      (rove:ok (rove:signals (tbm-combine exact (tbm-create (test-tbm-owner 4) 4096) :or) 'error))
+      (tbm-close exact)
+      (tbm-close exact)
+      (rove:ok (not (or (tid-bitmap-owner exact) (tid-bitmap-pages exact) (tid-bitmap-entries exact))))
+      (rove:ok (rove:signals (tbm-combine map exact :and) 'error))))

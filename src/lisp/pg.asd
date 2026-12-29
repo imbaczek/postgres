@@ -214,6 +214,7 @@
                    (:file "exec_spill")
                    (:file "../replication/logical-spool")
                    (:file "exec_order")
+                   (:file "exec_tidbitmap")
                    (:file "exec_scan_paths")
                    (:file "exec_select_scope")
                    (:file "exec_view")
