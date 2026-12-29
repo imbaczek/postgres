@@ -3444,8 +3444,6 @@ def run_checks(fixture, args):
                 connection.query("UPDATE scheduler_probe SET id = id")
             time.sleep(1.25)
             assert read_dead_counter(server, table) == 57
-            original_xid = next(int(line) for line in server.control('(pg::next-full-xid)').splitlines()
-                                if line.isdigit())
             original_horizon = next(
                 int(line) for line in server.control(f'(pg::pg-class-relfrozenxid {table})').splitlines()
                 if line.isdigit()
@@ -3454,32 +3452,39 @@ def run_checks(fixture, args):
             deadline_form = "pg::*catalog-earliest-table-freeze-deadline*"
             original_deadline = str(original_horizon + 120000)
             assert original_deadline in server.control(deadline_form).splitlines()
+            freeze_max_age = 100000
+            alter_policy = f"ALTER TABLE scheduler_probe SET (autovacuum_freeze_max_age = {freeze_max_age})"
             connection.query("BEGIN")
-            connection.query("ALTER TABLE scheduler_probe SET (autovacuum_freeze_max_age = 100000)")
+            connection.query(alter_policy)
             assert original_deadline in server.control(deadline_form).splitlines()
             connection.query("ROLLBACK")
             assert original_deadline in server.control(deadline_form).splitlines()
-            connection.query("ALTER TABLE scheduler_probe SET (autovacuum_freeze_max_age = 100000)")
-            assert str(original_horizon + 100000) in server.control(deadline_form).splitlines()
-            synthetic_next_xid = 100020
+            connection.query(alter_policy)
+            freeze_deadline = original_horizon + freeze_max_age
+            assert str(freeze_deadline) in server.control(deadline_form).splitlines()
+            # Setup DDL consumes XIDs. Mandatory vacuum starts strictly past the table's deadline.
+            original_xid = next(int(line) for line in server.control('(pg::next-full-xid)').splitlines()
+                                if line.isdigit())
+            synthetic_next_xid = freeze_deadline + 1
+            expected_horizon = synthetic_next_xid - freeze_max_age // 2
             server.control(f"(sb-thread:with-mutex (pg::*xid-lock*) (setf pg::*next-xid* {synthetic_next_xid}))")
             deadline = time.monotonic() + 10
             form = f'(pg::with-write-lock (pg::pg-class-relfrozenxid {table}))'
             while True:
                 result = server.control(form)
-                if str(synthetic_next_xid - 100000 // 2) in result.splitlines():
+                if str(expected_horizon) in result.splitlines():
                     break
-                assert time.monotonic() < deadline, result
+                assert time.monotonic() < deadline, (synthetic_next_xid, expected_horizon, result)
                 time.sleep(0.25)
             assert connection.query("SELECT id FROM scheduler_probe ORDER BY id") == [["1"], ["2"]]
             # The synthetic age bypassed XID reservation. Restore it before checkpointing.
             server.control(f'(sb-thread:with-mutex (pg::*xid-lock*) (setf pg::*next-xid* {original_xid}))')
             server.control(f'(pg::with-write-catalog-locks '
                            f'(setf (pg::pg-class-relfrozenxid {table}) {original_horizon}) (pg::save-catalog))')
-            assert str(original_horizon + 100000) in server.control(deadline_form).splitlines()
+            assert str(freeze_deadline) in server.control(deadline_form).splitlines()
         server.stop(immediate=True)
         server.start()
-        assert str(original_horizon + 100000) in server.control(deadline_form).splitlines()
+        assert str(freeze_deadline) in server.control(deadline_form).splitlines()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
             connection.query("ALTER TABLE scheduler_probe RESET (autovacuum_freeze_max_age)")
             assert "NIL" in server.control(deadline_form).splitlines()
@@ -3487,7 +3492,8 @@ def run_checks(fixture, args):
         server.stop()
         assert process.returncode == 0, (server.root / "server.log").read_text()
     finally:
-        server.stop()
+        # A failed control request can leave the synthetic XID installed. Never checkpoint it.
+        server.stop(immediate=True)
     print("autovacuum-freeze: scheduler, restart, promotion and mandatory freeze PASS")
 
 
