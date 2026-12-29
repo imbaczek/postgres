@@ -126,3 +126,30 @@
       (let ((small (make-compact-query-row-spool +query-sort-spill-buffer-size+)))
         (rove:ok (null (fetch-run-buffer small lease)))
         (rove:ok (zerop (query-row-spool-memory-bytes small))))))
+
+(rove:deftest fetch-run-spill-keeps-the-reserved-writer-for-an-oversized-row
+    ;; FETCH writes to the spool directly. Reusing the replay store's growing
+    ;; writer here could leave too little room for the packet buffer.
+    (let ((budget (* 192 1024))
+          (value (make-array 40000 :element-type '(unsigned-byte 8) :initial-element 65)))
+      (call-with-test-held-cursor
+       (list (subseq value 0 8) (subseq value 0 13) value) :bytea
+       (lambda (cursor portal)
+         (let ((spool (make-compact-query-row-spool budget))
+               (ast (list :type :fetch-cursor :name "held" :direction :forward :count :all)))
+           (with-query-temp-files ()
+                                  (unwind-protect
+                                       (let* ((count (spool-extended-fetch-rows portal ast cursor spool '((:type :bytea)) t (list nil)))
+                                              (buffer (backend-fetch-wire-buffer *backend*))
+                                              (writer (query-row-spool-compact-output-buffer spool)))
+                                         (query-row-spool-seal spool)
+                                         (let ((last nil))
+                                           (map-query-row-spool spool (lambda (r i) (when (= i 2) (setf last r))))
+                                           (rove:ok (= 3 count))
+                                           (rove:ok (query-row-spool-pathname spool))
+                                           (rove:ok (< (length writer) (length value) (replay-buffer-limit spool)))
+                                           (rove:ok (<= (+ (query-spill-value-size writer) (query-spill-value-size buffer))
+                                                        budget))
+                                           (rove:ok (equalp last (vector value)))))
+                                    (close-query-row-spool spool)))))
+       budget)))
