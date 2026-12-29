@@ -127,6 +127,24 @@ def select_flush_boundaries(peers):
     assert result[-2][1][0] == '22012'
 
 
+def heap_duplicate_portal(peers):
+    """Check all three heap identities across suspension. Equal keys have no specified order."""
+    sql = 'SELECT v, id FROM portal_index_plan WHERE v=167'
+    plan = peers[-1].query('EXPLAIN ' + sql)
+    assert any('Index Scan using portal_index_plan_v' in row[0] for row in plan), plan
+    portal = b'index_duplicates_heap'
+    for peer in peers:
+        first = cycle(peer, [parse(sql, name=portal), bind((), portal=portal, statement=portal),
+                             execute(1, portal)])
+        expect_kinds(first, [b'1', b'2', b'D', b's', b'Z'])
+        rest = cycle(peer, [execute(0, portal)])
+        expect_kinds(rest, [b'D', b'D', b'C', b'Z'])
+        assert rest[-2] == (b'C', b'SELECT 2\0'), rest
+        rows = [peer.data_row(body) for kind, body in first + rest if kind == b'D']
+        assert sorted(rows) == [['167', str(i)] for i in (501, 502, 503)], rows
+    compare(peers, [close_portal(portal)], 'close heap duplicate portal')
+
+
 def select_plan_cases(peers):
     select_flush_boundaries(peers)
     padding = "x" * 256
@@ -140,7 +158,7 @@ def select_plan_cases(peers):
         peer.query('INSERT INTO portal_index_plan VALUES ' +
                    ','.join(f"({i},{i // 3},'{padding}')" for i in range(1000)))
         peer.query('CREATE INDEX portal_index_plan_v ON portal_index_plan(v)')
-        peer.query('ANALYZE portal_index_plan')
+        peer.query('VACUUM ANALYZE portal_index_plan')
         peer.query('CREATE PUBLICATION portal_plan_pub FOR TABLE portal_plans')
         peer.query('CREATE PUBLICATION portal_empty_pub FOR TABLE portal_plans')
         peer.query('ALTER PUBLICATION portal_empty_pub DROP TABLE portal_plans')
@@ -508,6 +526,7 @@ def select_plan_cases(peers):
     assert all(peers[0].data_row(body)[0] == 'portal_before'
                for kind, body in result if kind == b'D'), result
 
+    heap_duplicate_portal(peers)
     cases = (
         ('index', 'SELECT v FROM portal_index_plan WHERE id=500'),
         ('index_duplicates', 'SELECT v FROM portal_index_plan WHERE v=167'),
@@ -530,16 +549,17 @@ def select_plan_cases(peers):
     for name, sql in cases:
         if name == 'index_duplicates':
             plan = peers[-1].query('EXPLAIN ' + sql)
-            assert any('Index Scan' in row[0] for row in plan), (name, plan)
+            assert any('Index Only Scan using portal_index_plan_v' in row[0] for row in plan), (name, plan)
         portal = name.encode()
-        result = compare(peers, [parse(sql, name=portal), bind((), portal=portal, statement=portal),
-                                 execute(1, portal)], (name, 'first'))
-        expect_kinds(result, [b'1', b'2', b'D', b's', b'Z'])
+        first = compare(peers, [parse(sql, name=portal), bind((), portal=portal, statement=portal),
+                                execute(1, portal)], (name, 'first'))
+        expect_kinds(first, [b'1', b'2', b'D', b's', b'Z'])
         result = compare(peers, [execute(0, portal)], (name, 'rest'))
         if name in ('index_duplicates', 'materialized_cte_limit'):
             remaining = 2 if name == 'index_duplicates' else 1
             expect_kinds(result, [b'D'] * remaining + [b'C', b'Z'])
-            assert all(peers[0].data_row(body) == ['167'] for kind, body in result if kind == b'D')
+            rows = [peers[0].data_row(body) for kind, body in first + result if kind == b'D']
+            assert rows == [['167']] * (remaining + 1), rows
         assert result[-2][0] == b'C' and result[-1][0] == b'Z', (name, result)
         compare(peers, [close_portal(portal)], (name, 'close'))
 

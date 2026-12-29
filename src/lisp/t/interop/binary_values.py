@@ -6850,20 +6850,22 @@ def verify_routine_cost_scan_choice(peers):
             "CREATE FUNCTION wire_cost_guard(x int) RETURNS boolean LANGUAGE plpgsql "
             "VOLATILE COST 1 AS $$BEGIN RETURN x > 0; END$$"
         )
-        where = "FROM wire_cost_path WHERE n < 1200 AND wire_cost_guard(n)"
-        explain = "EXPLAIN (COSTS OFF) SELECT n " + where
+        # Fetch m from the heap and match enough rows that both planners prefer
+        # a sequential scan until the cost of evaluating the guard increases.
+        where = "FROM wire_cost_path WHERE n < 1700 AND wire_cost_guard(n)"
+        explain = "EXPLAIN (COSTS OFF) SELECT n, m " + where
         ordered = "SELECT n " + where + " ORDER BY m DESC"
         try:
             plan = peer.query(explain)
             assert any("Seq Scan on wire_cost_path" in row[0] for row in plan), plan
             peer.query("ALTER FUNCTION wire_cost_guard(int) COST 200")
             plan = peer.query(explain)
-            assert any("Scan using wire_cost_path_n" in row[0] for row in plan), plan
-            assert peer.query("SELECT count(*) " + where) == [["1199"]]
+            assert any("Index Scan using wire_cost_path_n" in row[0] for row in plan), plan
+            assert peer.query("SELECT count(*) " + where) == [["1699"]]
             plan = peer.query("EXPLAIN (COSTS OFF) " + ordered)
-            assert any("Scan using wire_cost_path_n" in row[0] for row in plan), plan
+            assert any("Index Scan using wire_cost_path_n" in row[0] for row in plan), plan
             assert any(row[0].startswith("Sort") for row in plan), plan
-            assert peer.query(ordered) == [[str(n)] for n in range(1199, 0, -1)]
+            assert peer.query(ordered) == [[str(n)] for n in range(1699, 0, -1)]
         finally:
             peer.query("DROP FUNCTION wire_cost_guard(int)")
             peer.query("DROP TABLE wire_cost_path")
