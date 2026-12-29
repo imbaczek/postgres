@@ -222,6 +222,45 @@
           (rove:ok (equalp buffer (form-heap-tuple row columns 15 0 2 0 0)))
           (rove:ok (equalp row (deform-heap-tuple buffer columns)))))))
 
+(defun heap-batch-tail-matches-p (kind storage size code)
+  "Poison each destination before reuse. A change to a long header can
+introduce alignment padding after the two-byte prefix."
+  (let* ((columns (vector (make-pg-column :attnum 1 :type :int2)
+                          (make-pg-column :attnum 2 :type kind :storage storage)))
+         (writer (make-heap-batch-writer columns #x100000005 2
+                                         (cons (make-array 2) (make-array 2))
+                                         (make-array 2 :initial-element nil)))
+         (payload (make-string size :initial-element (code-char code)))
+         (buffer nil))
+    (loop for row in (list (vector 15 payload) (vector 16 payload)
+                           (vector +null+ payload) (vector -3 +null+)
+                           (vector 5 (make-string 127 :initial-element #\x))
+                           (vector 6 (make-heap-external-varlena :raw-size 5000 :external-info 4996
+                                                                 :value-id 42 :relation-id 100 :id-width 4))
+                           (vector 7 (make-heap-compressed-varlena
+                                      :payload (toast-compressed-payload (string->bytes
+                                                                          (make-string 512 :initial-element #\A)))))
+                           (vector 8 "") (vector -12 payload))
+          for old = buffer
+          when old do (fill old 255)
+            do (setf buffer (funcall writer row old))
+          always (and (or (not old) (/= (length old) (length buffer)) (eq old buffer))
+                      (equalp buffer (form-heap-tuple row columns #x100000005 0 2 0 0))))))
+
+(cl-spec:defproperty heap-batch-tail-matches-tuple-formation
+    ((kind (member :text :varchar)) (storage (member #\p #\x))
+                                    (size (range integer 0 255)) (code (member 65 233 29483 128578)))
+  (:about make-heap-batch-writer form-heap-tuple)
+  (:trials (:normal 120))
+  (heap-batch-tail-matches-p kind storage size code))
+
+(rove:deftest heap-batch-tail-alignment-and-reuse
+    (unit-check-property 'heap-batch-tail-matches-tuple-formation :seed 2802 :profile :normal)
+  (dolist (kind '(:text :varchar))
+    (dolist (storage '(#\p #\x))
+      (dolist (n '(0 1 125 126 127 128))
+        (rove:ok (heap-batch-tail-matches-p kind storage n 65))))))
+
 (cl-spec:defproperty heap-append-matches-individual-inserts
     ((seed (range integer 0 65535)) (prefix (range integer 0 8)) (count (range integer 1 80)))
   (:about append-formed-heap-tuples heap-page-add-tuple)

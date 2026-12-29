@@ -259,7 +259,9 @@ a CRLF, a backslash pair, the null marker or the end marker."
             do (write-message stream #\d (subseq bytes i (min (+ i step) (length bytes)))))
       (write-message stream #\c (string->bytes ""))
       (file-position stream 0)
-      (map-copy-in-text-rows stream 2 (lambda (fields size) (push (cons size fields) rows))))
+      (map-copy-in-text-rows
+       stream (lambda (data start end)
+                (push (cons (- end start) (decode-copy-text-row data start end 2)) rows))))
     (equal rows
            (list (list (sql-text-octet-length escaped) +null+ (format nil "a~cb\\猫" #\Tab))
                  (list (length plain) "17" pad)))))

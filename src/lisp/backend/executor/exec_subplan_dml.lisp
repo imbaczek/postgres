@@ -1655,7 +1655,7 @@ and internal failures propagate immediately."
              (and (>= (length state) 2)
                   (string= state "22" :end1 2))))))
 
-(defun call-with-inline-insert-batches (table relfilenode xid indexes by-target produce)
+(defun call-with-inline-insert-batches (table relfilenode xid indexes by-target produce &key bulk-p)
   "Publish bounded batches of input rows already coerced to target types.
 PRODUCE calls its argument with each row and optional compressed values.
 Flush before changing the target so errors and index probes follow input order.
@@ -1663,7 +1663,8 @@ Replay rejected batches in input order. A later source error must allow the
 pending prefix to report an earlier scalar error. The publisher copies tuple
 bytes before releasing the batch, so tuple buffers can be reused. Pending
 indexed rows are (values tuple) publisher entries. Unindexed batches retain
-value vectors for replay and tuples in a separate list."
+value vectors for replay and tuples in a separate list. BULK-P admits larger
+page groups for unindexed COPY, which has no delayed index errors."
   (let* ((columns (pg-class-columns table))
          (target nil)
          (branch-scratch (and (or indexes by-target) (make-buf-spill-read-cache)))
@@ -1671,7 +1672,10 @@ value vectors for replay and tuples in a separate list."
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
          (write-row (make-inline-insert-writer columns xid cid layout))
-         (batch-size 64)
+         ;; Narrow unindexed rows can pack several hundred to a page.
+         ;; Bound retained values and tuple bytes as well as row count.
+         (batch-size (if bulk-p 512 64))
+         (batch-bytes 0)
          (compaction-scratch-cell (unless indexes (list nil)))
          (tuple-buffers (make-array batch-size :initial-element nil))
          (unindexed-tuples nil)
@@ -1695,7 +1699,7 @@ value vectors for replay and tuples in a separate list."
                        (publish-rows (nreverse pending-rows))
                        (size pending))
                    ;; A publisher error may follow writes. Only unpublished input can replay.
-                   (setf unindexed-tuples nil pending-rows nil pending 0)
+                   (setf unindexed-tuples nil pending-rows nil pending 0 batch-bytes 0)
                    (if (if indexes
                            (publish-indexed-insert-batch
                             table relfilenode xid indexes publish-rows
@@ -1739,7 +1743,10 @@ value vectors for replay and tuples in a separate list."
                            (progn
                              (push values pending-rows)
                              (push tuple unindexed-tuples)))
-                       (when (= (incf pending) batch-size) (flush)))
+                       (when (or (= (incf pending) batch-size)
+                                 (and bulk-p
+                                      (>= (incf batch-bytes (+ (length tuple) (* width 8))) 65536)))
+                         (flush)))
                      (progn
                        (when tuple (fill (cdr layout) nil))
                        (flush)

@@ -34,14 +34,24 @@
     (if zone (sql-timezone-instant-to-local zone instant) instant)))
 
 (defun sql-ascii-decimal-field (text start end)
-  "Read unsigned ASCII digits directly from a string or a wire byte span."
-  (loop with value = 0
-        for index from start below end
-        for code = (if (stringp text) (char-code (char text index)) (aref text index))
-        for digit = (- code (char-code #\0))
-        unless (<= 0 digit 9) do (return nil)
-          do (setf value (+ (* value 10) digit))
-        finally (return value)))
+  "Read unsigned ASCII digits directly from a string or a wire byte span.
+Dispatch once per field so the digit loop uses the native element width.
+Retain arbitrary-precision arithmetic for 19-digit bigint inputs."
+  (declare (type fixnum start end))
+  (flet ((digits (source)
+           (loop with value = 0
+                 for index from start below end
+                 for code = (if (stringp source) (char-code (char source index)) (aref source index))
+                 for digit = (- code (char-code #\0))
+                 unless (<= 0 digit 9) do (return nil)
+                   do (setf value (+ (* value 10) digit))
+                 finally (return value))))
+    (declare (inline digits))
+    (typecase text
+      ((simple-array (unsigned-byte 8) (*)) (digits text))
+      (simple-base-string (digits text))
+      ((simple-array character (*)) (digits text))
+      (t (digits text)))))
 
 (defun sql-validated-date (year month day timestamp-p text)
   "Validate Gregorian fields and return the date relative to the PostgreSQL epoch."

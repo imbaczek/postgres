@@ -66,17 +66,17 @@
                         (push (decode-copy-text-field bytes start offset escapes-p) fields)
                         (setf start (1+ offset) escapes-p nil)))))
     (push (decode-copy-text-field bytes start end escapes-p) fields)
-    (unless (= (length fields) column-count)
+    (when (> (length fields) column-count)
       (ereport "22P04" "COPY expected ~d fields, got ~d" column-count (length fields)))
     (nreverse fields)))
 
 (defun send-copy-command-complete (stream count)
   (send-command-complete stream "COPY" count))
 
-(defun map-copy-in-text-rows (stream column-count function)
-  "Decode complete text rows from CopyData spans. Buffer only a partial
-row across frames, including a CR until the next byte disambiguates CRLF.
-Pass the line length without the terminator, as in CopyReadLineText."
+(defun map-copy-in-text-rows (stream function)
+  "Pass the byte span of each complete text row to FUNCTION. The span
+excludes the terminator and is valid only during the call. Buffer only a
+partial row across frames, including a CR until the next byte disambiguates CRLF."
   (let ((line (make-payload))
         (escaped-p nil)
         (pending-cr-p nil)
@@ -106,7 +106,7 @@ Pass the line length without the terminator, as in CopyReadLineText."
                  (buffer-span bytes start end)
                  (setf bytes (sb-ext:array-storage-vector line) start 0 end (length line)
                        (fill-pointer line) 0))
-               (funcall function (decode-copy-text-row bytes start end column-count) (- end start)))
+               (funcall function bytes start end))
              (consume-frame (bytes)
                (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
                ;; Use vector searches inside a frame. CopyReadLineText's
@@ -182,19 +182,69 @@ Pass the line length without the terminator, as in CopyReadLineText."
       (values table columns attnums))))
 
 (defun copy-input-row (columns attnums fields)
-  "Coerce a text COPY row to the target types, applying omitted defaults in column order."
+  "Convert supplied fields in input order before evaluating omitted defaults.
+As in CopyFromTextLikeOneRow, an extra field is a format error before
+conversion. A missing field is detected only after its predecessors."
   (let ((row (make-array (length columns) :initial-element +null+)))
-    (loop for column across columns for attnum from 1
-          for supplied = (member attnum attnums)
-          unless (or supplied (pg-column-dropped-p column))
-            do (setf (aref row (1- attnum)) (coerce-dml-column-default column)))
-    (loop for attnum in attnums for value in fields
+    (loop for attnum in attnums
           for column = (aref columns (1- attnum))
-          do (setf (aref row (1- attnum))
-                   (if (eq value +null+) +null+
-                       (coerce-dml-assignment-value value :text (pg-column-type column)
-                                                    (pg-column-typmod column) t))))
+          for value = (if fields (pop fields)
+                          (ereport "22P04" "missing data for column ~s" (pg-column-name column)))
+          unless (eq value +null+)
+            do (setf (aref row (1- attnum))
+                     (coerce-dml-assignment-value value :text (pg-column-type column)
+                                                  (pg-column-typmod column) t)))
+    (loop for column across columns for attnum from 1
+          unless (or (member attnum attnums) (pg-column-dropped-p column))
+            do (setf (aref row (1- attnum)) (coerce-dml-column-default column)))
     row))
+
+(defun plain-copy-input-row (bytes start end columns)
+  "Try a complete row of decimal integers and unescaped text in table order.
+Only accept conversions that cannot raise a type error. Leave escapes, NULL,
+width changes and general integer syntax to the normal decoder, which checks
+for extra fields before converting the supplied values."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  ;; A late escape or nondecimal field sends the whole row through the
+  ;; general decoder. Never speculatively copy a large leading value.
+  (when (> (- end start) +toast-tuple-target+)
+    (return-from plain-copy-input-row nil))
+  (let* ((n (length columns))
+         (row (make-array n)))
+    (dotimes (i n row)
+      (let* ((column (aref columns i))
+             (type (pg-column-type column))
+             (tab (position 9 bytes :start start :end end))
+             (limit (or tab end)))
+        (unless (if (= (1+ i) n) (null tab) tab)
+          (return nil))
+        (setf (svref row i)
+              (or (if (member type '(:int2 :int4 :int8))
+                      (sql-plain-decimal-integer bytes start limit type)
+                      (unless (position 92 bytes :start start :end limit)
+                        (let ((text (copy-field-string bytes start limit))
+                              (maximum (and (eq type :varchar)
+                                            (sql-varchar-typmod-length (pg-column-typmod column)))))
+                          (when (or (null maximum) (<= (length text) maximum))
+                            text))))
+                  (return nil))
+              start (1+ limit))))))
+
+(defun make-copy-input-reader (columns attnums)
+  "Return an owned row and, for conversions that can expand, the source
+fields needed for bounded indexed buffering."
+  (let ((width (length attnums))
+        (plain-p (and attnums (complete-insert-target-p attnums columns)
+                      (every (lambda (column)
+                               (member (pg-column-type column) '(:int2 :int4 :int8 :text :varchar)))
+                             columns))))
+    (lambda (bytes start end)
+      (let ((row (and plain-p (plain-copy-input-row bytes start end columns))))
+        (if row
+            (values row nil)
+            (let ((fields (decode-copy-text-row bytes start end width)))
+              (values (copy-input-row columns attnums fields) fields)))))))
 
 (defun copy-indexed-buffer-entry (row fields)
   "Keep the validated row unless a short text field can expand far beyond
@@ -228,7 +278,7 @@ on conversion error, so feed it only completed groups of COPY rows."
                  (setf rows nil used 0 bytes 0)))
              (save-row (row size fields)
                (check-not-null row columns)
-               (push (copy-indexed-buffer-entry row fields) rows)
+               (push (if fields (copy-indexed-buffer-entry row fields) row) rows)
                (incf bytes size)
                (when (or (>= (incf used) 1000) (>= bytes 65535))
                  (flush))))
@@ -249,12 +299,13 @@ on conversion error, so feed it only completed groups of COPY rows."
        (lambda (table node xid)
          (let ((child-probes (prepare-child-foreign-key-probes table)))
            (flet ((produce (emit &optional sized-p)
-                    (map-copy-in-text-rows
-                     stream (length attnums)
-                     (lambda (fields size)
-                       (check-for-interrupts)
-                       (let ((row (copy-input-row columns attnums fields)))
-                         (if sized-p (funcall emit row size fields) (funcall emit row))))))
+                    (let ((read-row (make-copy-input-reader columns attnums)))
+                      (map-copy-in-text-rows
+                       stream
+                       (lambda (bytes start end)
+                         (check-for-interrupts)
+                         (multiple-value-bind (row fields) (funcall read-row bytes start end)
+                           (if sized-p (funcall emit row (- end start) fields) (funcall emit row)))))))
                   (insert-row (row)
                     (multiple-value-bind (destination target physical) (checked-insert-target table row)
                       (multiple-value-bind (block off) (insert-dml-row destination physical nil)
@@ -273,7 +324,7 @@ on conversion error, so feed it only completed groups of COPY rows."
                             (every #'inline-batch-column-p columns))
                    (inline-heap-insert-target-p prepared table xid t))
                (cond ((and eligible (null indexes))
-                      (setf count (call-with-inline-insert-batches table node xid nil nil #'produce)))
+                      (setf count (call-with-inline-insert-batches table node xid nil nil #'produce :bulk-p t)))
                      ((and eligible (every #'btree-index-p indexes))
                       (setf count (copy-indexed-rows table node xid indexes attnums #'produce)))
                      (t (produce #'insert-row)))))

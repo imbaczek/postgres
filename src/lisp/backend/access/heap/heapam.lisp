@@ -509,28 +509,48 @@ CACHED-VARLENA follows the same contract as in HEAP-TUPLE-LAYOUT."
       (fill-heap-tuple bytes values columns offsets varlena-data)
       (if return-varlena-p (values bytes varlena-data) bytes))))
 
+(defun heap-batch-text-layout (text column scratch slot offsets data short aligned)
+  "Update only the last attribute and return the new tuple size."
+  (let* ((payload (heap-encode-text-with-scratch text scratch slot))
+         (header (plain-varlena-header-size column (length payload)))
+         (start (if (= header 1) short aligned)))
+    (setf (svref offsets slot) start (svref data slot) payload)
+    (+ start header (length payload))))
+
 (defun make-heap-batch-writer (columns xid cid scratch &optional text-scratch)
-  "Bind the invariant header and offsets for a batch of new heap tuples.
-The template resets padding and unused name bytes on each reuse. A NULL
-can shift every later field, so keep its scratch separate from cached offsets.
-Each row must have exactly one value per column. The destination must
-be private until page insertion has copied the tuple."
-  (let ((width (length columns)))
+  "Cache the fixed prefix of a heap tuple. A single trailing text field
+can change its length and header without moving the preceding attributes.
+Keep the general encoder's scratch separate for NULLs and TOAST values.
+A destination is private until page insertion has copied the tuple."
+  (let* ((width (length columns))
+         (last (1- width))
+         (tail (and text-scratch (plusp width)
+                    (member (pg-column-type (aref columns last)) '(:text :varchar))
+                    (aref columns last))))
     (flet ((encode (values destination)
              (form-heap-tuple values columns xid 0 cid 0 0 nil scratch destination text-scratch)))
-      (if (every #'column-fixed-size columns)
-          (multiple-value-bind (size offsets data mask hoff)
-              (heap-tuple-layout (make-array width :initial-element 0) columns)
-            (let ((template (make-array size :element-type '(unsigned-byte 8) :initial-element 0)))
-              (write-heap-tuple-header template xid 0 cid 0 0 width mask hoff)
-              (lambda (values destination)
-                (if (find +null+ values)
-                    (encode values destination)
-                    (let ((bytes (if (and destination (= (length destination) size))
-                                     (replace destination template)
-                                     (copy-seq template))))
-                      (fill-heap-tuple bytes values columns offsets data))))))
-          #'encode))))
+      (unless (loop for i below (if tail last width) always (column-fixed-size (aref columns i)))
+        (return-from make-heap-batch-writer #'encode))
+      (let ((sample (make-array width :initial-element 0)))
+        (when tail (setf (svref sample last) ""))
+        (multiple-value-bind (size offsets data mask hoff) (heap-tuple-layout sample columns)
+          (let* ((short (when tail (svref offsets last)))
+                 (aligned (when tail (align-up short (column-align tail))))
+                 (template (make-array (or aligned size) :element-type '(unsigned-byte 8)
+                                                         :initial-element 0)))
+            (write-heap-tuple-header template xid 0 cid 0 0 width mask hoff)
+            (lambda (values destination)
+              (block write-row
+                (when (or (find +null+ values) (and tail (not (stringp (aref values last)))))
+                  (return-from write-row (encode values destination)))
+                (let* ((end (if tail (heap-batch-text-layout (aref values last) tail text-scratch
+                                                             last offsets data short aligned)
+                                size))
+                       (bytes (if (and destination (= (length destination) end))
+                                  destination
+                                  (make-array end :element-type '(unsigned-byte 8)))))
+                  (replace bytes template)
+                  (fill-heap-tuple bytes values columns offsets data))))))))))
 
 (defun heap-encode-external-varlena (pointer)
   "Return a fresh little-endian physical descriptor, validating field widths.
