@@ -19,6 +19,7 @@ Only the complete TID set crosses a portal or executor callback."
               (declare (ignore lease))
               (loop with pair = (cons nil nil)
                     with scratch = (list nil)
+                    with slot = nil
                     for tid = (select-index-cursor-next-tid cursor scratch pair)
                     while tid
                     sum 1 into seen
@@ -26,7 +27,7 @@ Only the complete TID set crosses a portal or executor callback."
                        ;; A concurrent extension past the captured extent
                        ;; cannot contain a visible row for this snapshot.
                        (when (< (car tid) blocks)
-                         (tbm-add-tid map (car tid) (cdr tid))
+                         (setf slot (tbm-add-tid map (car tid) (cdr tid) nil slot))
                          (when (tbm-all-pages-p map) (return seen)))
                     finally (return seen))))))
         0)))
@@ -140,6 +141,7 @@ ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
       (tbm-close (bitmap-heap-map scan)))))
 
 (defun bitmap-heap-next-page (scan)
+  (declare (type bitmap-heap scan))
   (with-slots (map stats handle next-block slot from limit visibility) scan
     (let ((owner (tid-bitmap-owner map)))
       (when (buf-page-handle-page handle) (buf-release-page handle))
@@ -163,6 +165,8 @@ Check the line pointer and MVCC every time, regardless of VM state.
 Native UPDATE indexes every successor, even for an unchanged key.
 Heap-only updates would require following HOT chains here as in
 heapam_handler.c before treating an exact offset as exhausted."
+  (declare (type bitmap-heap scan)
+           (inline page-get-lp page-u32))
   (with-slots (map handle next-block slot from limit visibility terminal-cache) scan
     (let ((owner (tid-bitmap-owner map)))
       (loop

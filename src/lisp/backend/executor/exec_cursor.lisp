@@ -1111,6 +1111,7 @@ can cross a page change or a rescan under the same snapshot."
   cached-block visibility (acquisitions 0) terminal-status-cache)
 
 (defun release-index-heap-page (handle forget-p)
+  (declare (type (or null index-heap-handle) handle))
   (when handle
     (with-slots (cached-block visibility terminal-status-cache) handle
       (setf cached-block nil)
@@ -1120,6 +1121,7 @@ can cross a page change or a rescan under the same snapshot."
 (defun index-scan-heap-page (handle node block rescan-reader stats)
   "Pin the requested block. A repeated TID on the current page needs
 another visibility check but no acquisition."
+  (declare (type index-heap-handle handle))
   (with-slots (cached-block visibility acquisitions terminal-status-cache) handle
     (unless (eql block cached-block)
       (release-index-heap-page handle nil)
@@ -1151,6 +1153,7 @@ ONLY-SLOT limits decoding. REJECTOR can skip proven mismatches.
 PROJECT-VISIBLE replaces decoding and filtering for a terminal scan.
 It returns a borrowed output vector or NIL to skip the tuple.
 Streaming joins must close before reopening unless finish succeeds."
+  (declare (inline page-lp-count page-lower page-get-lp page-u16 page-u32))
   (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment restart-pair snapshot)
     (when (and state rescan)
       (setf (select-index-tid-state-key-reader state) (index-rescan-layout-key-reader rescan)))

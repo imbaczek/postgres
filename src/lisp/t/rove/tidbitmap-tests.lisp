@@ -7,17 +7,35 @@
 
 (defun test-tbm-load (owner bytes mask width &optional reverse-p expected-pages)
   (let ((map (tbm-create owner bytes expected-pages))
+        (slot nil)
         (size (* width (tbm-owner-blocks owner))))
     (dotimes (i size map)
       (let ((bit (if reverse-p (- size i 1) i)))
         (when (logbitp bit mask)
           (multiple-value-bind (block offset) (floor bit width)
-            (tbm-add-tid map block (1+ offset))
-            (tbm-add-tid map block (1+ offset))))))))
+            (setf slot (tbm-add-tid map block (1+ offset) nil slot)
+                  slot (tbm-add-tid map block (1+ offset) nil slot))))))))
 
 (defun test-tbm-storage-bytes (map)
   (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-singles map) (tid-bitmap-slots map) (tid-bitmap-entries map))
         when array sum (sb-ext:primitive-object-size array)))
+
+(rove:deftest tid-bitmap-consecutive-offsets
+    (let* ((map (tbm-create (test-tbm-owner 8) 4096))
+           (first (tbm-add-tid map 0 1))
+           (second (tbm-add-tid map 0 17 t first))
+           (third (tbm-add-tid map 1 32 nil second)))
+      (rove:ok (= 0 first second))
+      (rove:ok (/= third second))
+      (rove:ok (tbm-recheck-p map first))
+      (rove:ok (= 17 (tbm-next-offset map first 2)))
+      (rove:ok (null (tbm-next-offset map first 18)))
+      (rove:ok (= 32 (tbm-next-offset map third 1)))
+      (rove:ok (signals-sqlstate-p "XX001" (tbm-add-tid map 1 0 nil third)))
+      (rove:ok (signals-sqlstate-p "XX001" (tbm-add-tid map 1 2043 nil third)))
+      (rove:ok (null (tbm-add-tid map 1 +tbm-offset-limit+ nil third)))
+      (rove:ok (and (tbm-page-present-p map 1) (null (tbm-exact-slot map 1))))
+      (rove:ok (null (tbm-add-tid map 1 2 nil third)))))
 
 (rove:deftest tid-bitmap-sparse-slot-growth
     (let* ((owner (test-tbm-owner 1025))

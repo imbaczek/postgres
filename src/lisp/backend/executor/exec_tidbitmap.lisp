@@ -150,6 +150,8 @@ offset shifted left by one, with the low bit reserved for recheck."
 (declaim (inline tbm-set-offset))
 
 (defun tbm-set-offset (entries slot offset)
+  (declare (type (simple-array (unsigned-byte 32) (*)) entries)
+           (type fixnum slot offset))
   (let ((index (+ slot 1 (ash offset -5))))
     (setf (aref entries index) (logior (aref entries index) (ash 1 (logand offset 31))))))
 
@@ -223,17 +225,23 @@ lossy page must stay lossy even after new exact probes."
 (defun tbm-add-page (map block)
   (tbm-insert-page map block nil))
 
-(defun tbm-add-tid (map block offset &optional recheck)
+(defun tbm-add-tid (map block offset &optional recheck previous-slot)
   "Reject impossible offsets. Native compaction can retain LP_DEAD
 holes pending index cleanup. Unlike C's MaxHeapTuplesPerPage cap on
 line pointers, these can leave a higher physical offset, so fall back
-to a page recheck for that case."
+to a page recheck for that case. A single producer may feed the returned
+slot back on its next call for this map. Check its owner even then."
+  (declare (type fixnum block) (type (or null fixnum) previous-slot))
   (unless (<= 1 offset (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+))
     (ereport "XX001" "tuple offset out of range: ~d" offset))
-  (let ((slot (tbm-insert-page map block (< offset +tbm-offset-limit+) offset recheck)))
+  (let ((slot (if (and previous-slot (< offset +tbm-offset-limit+)
+                       (= (1+ block) (aref (tid-bitmap-entries map) previous-slot)))
+                  previous-slot
+                  (tbm-insert-page map block (< offset +tbm-offset-limit+) offset recheck))))
     (when slot
       (tbm-set-offset (tid-bitmap-entries map) slot offset)
-      (when recheck (tbm-set-offset (tid-bitmap-entries map) slot 0)))))
+      (when recheck (tbm-set-offset (tid-bitmap-entries map) slot 0))
+      slot)))
 
 (defun tbm-next-page (map start)
   "Return block, exact slot or NIL for a lossy page, and recheck flag."

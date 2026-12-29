@@ -163,6 +163,50 @@ the same width can overwrite its predecessor without retaining a page."
              (funcall *autoanalyze-stop-requested-p*))
     (throw 'stop-autoanalyze :stopped)))
 
+(defun analyze-page-keys (table)
+  "Select up to eight distinct leading B-tree columns with native signed order.
+Keep the extra work bounded on tables with many or overlapping indexes."
+  (let ((keys nil))
+    (dolist (index (table-indexes table nil #'usable-plain-index-p) keys)
+      (when (btree-index-p index)
+        (let* ((slot (1- (first (pg-index-columns index))))
+               (column (aref (pg-class-columns table) slot)))
+          (when (and (not (assoc slot keys)) (not (pg-column-dropped-p column))
+                     (member (pg-column-type column) '(:int2 :int4 :int8 :date :timestamp :timestamptz)))
+            (push (list slot) keys)
+            (when (= (length keys) 8) (return keys))))))))
+
+(defun analyze-page-sample-blocks (nblocks)
+  "Sample one random page per stratum, in heap order for the existing scan."
+  (let ((count (min 128 (floor nblocks 16))))
+    (loop for i below count
+          for low = (floor (* nblocks i) count)
+          for high = (floor (* nblocks (1+ i)) count)
+          collect (+ low (funcall *analyze-random-function* (- high low))))))
+
+(defun analyze-sample-index-page (page keys columns snapshot my-xid)
+  "Summarize visible keys while the sampled page is pinned. Reuse BRIN's
+signed min/max rules. Only the summaries survive the visit."
+  (let ((last (reduce #'max keys :key #'car))
+        (row (make-array (length columns)))
+        (state (make-heap-page-visibility)))
+    (declare (dynamic-extent state row))
+    (dolist (key keys)
+      (push (make-brin-summary) (cdr key)))
+    (do-live-page-items (page offnum off len t)
+      (when (heap-page-item-visibility page off snapshot my-xid state)
+        (deform-heap-tuple page columns :start off :limit (+ off len) :metadata :none
+          :demand last :decode-through last :destination row)
+        (dolist (key keys)
+          (brin-add-value (second key) (svref row (car key))))))))
+
+(defun analyze-page-extrema (summaries)
+  "One-sided bounds need only the marginal minima and maxima. Include
+empty and all-NULL pages in the denominator, but omit their bounds."
+  (list (length summaries)
+        (loop for summary in summaries when (brin-summary-minimum summary) collect it)
+        (loop for summary in summaries when (brin-summary-maximum summary) collect it)))
+
 (defun analyze-sample-visible-sources (sources snapshot &key track-sources-p)
   "Use one Algorithm L reservoir across physical heaps. SOURCE pairs name the
 leaf descriptor and node, so inherited samples stay uniform across unequal
@@ -171,6 +215,9 @@ leaves while retaining just one origin per sampled tuple."
                            (list (car source) (cdr source) (buf-nblocks (cdr source))))
                          sources))
          (total-blocks (loop for (nil nil count) in blocks sum count))
+         (page-keys (when (and (>= total-blocks 512) (null (rest blocks)) (not track-sources-p))
+                      (analyze-page-keys (caar blocks))))
+         (page-blocks (when page-keys (analyze-page-sample-blocks total-blocks)))
          (scratch (make-sequential-scan-page total-blocks))
          (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (my-xid (and *backend* (backend-xid *backend*)))
@@ -199,6 +246,11 @@ leaves while retaining just one origin per sampled tuple."
                    (dotimes (block nblocks)
                      (check-analyze-interrupts block)
                      (with-buf-read-page (page node block :main scratch)
+                       ;; A reservoir retry reuses the first scan's complete page sample.
+                       (when (eql block (first page-blocks))
+                         (pop page-blocks)
+                         (when page
+                           (analyze-sample-index-page page page-keys (pg-class-columns table) snapshot my-xid)))
                        (when page
                          (let ((state (make-heap-page-visibility)))
                            (declare (dynamic-extent state))
@@ -228,7 +280,7 @@ leaves while retaining just one origin per sampled tuple."
                       (setf (svref order index) index))
                     (sort order (lambda (left right)
                                   (< (svref positions left) (svref positions right))))))
-                owners)))))
+                owners page-keys)))))
 
 (defun analyze-sample-visible-rows (table relfilenode snapshot)
   "Count and sample one heap through the shared physical-source reservoir."
@@ -573,7 +625,7 @@ REMAINING limits decoded distribution values retained across all columns."
                     (aref bytes (+ +size-of-heap-tuple-header+ (floor index 8)))))))
 
 (defun analyze-columns-statistics (table sample row-count snapshot physical-order null-p
-                                   &key value-fn scratch-size)
+                                   &key value-fn scratch-size page-keys)
   "Apply one dropped/JSON/physical-column policy to heap and inherited samples.
 Both paths share the distribution memory budget and reuse the per-column
 frequency hash; only tuple decoding differs."
@@ -604,12 +656,20 @@ frequency hash; only tuple decoding differs."
                        :value-fn (when value-fn
                                    (lambda (item scratch)
                                      (funcall value-fn item index snapshot scratch))))))))
+    (loop for (slot . summaries) in page-keys
+          when summaries
+            do (let* ((extrema (analyze-page-extrema summaries))
+                      (bytes (analyze-value-memory-estimate extrema)))
+                 (when (<= bytes (car remaining))
+                   (decf (car remaining) bytes)
+                   (setf (pg-column-statistics-page-extrema (svref statistics slot)) extrema))))
     statistics))
 
 (defun analyze-table-statistics (table relfilenode snapshot)
   "Sample owned physical tuples and derive each column independently."
-  (multiple-value-bind (row-count sample tuple-bytes nblocks physical-order)
+  (multiple-value-bind (row-count sample tuple-bytes nblocks physical-order owners page-keys)
       (analyze-sample-visible-rows table relfilenode snapshot)
+    (declare (ignore owners))
     (values
      (make-pg-table-statistics
       :row-count row-count :sample-count (length sample)
@@ -617,5 +677,6 @@ frequency hash; only tuple decoding differs."
       :columns (analyze-columns-statistics
                 table sample row-count snapshot physical-order
                 (lambda (item index)
-                  (analyze-physical-column-null-p table item index))))
+                  (analyze-physical-column-null-p table item index))
+                :page-keys page-keys))
      nblocks)))

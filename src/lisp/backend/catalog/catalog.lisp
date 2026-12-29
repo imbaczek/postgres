@@ -176,6 +176,7 @@ so a retained plan never sees part of a change."
   most-common-values
   histogram-bounds
   correlation
+  page-extrema
   gin-token-frequencies)
 
 (defstruct pg-table-statistics

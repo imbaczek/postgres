@@ -924,6 +924,7 @@ bits are outside the length of any item on an 8 KiB page."
       (cons block offset)))
 
 (defun btree-read-scan-tid (page position scratch)
+  (declare (inline page-u16 page-u32))
   (btree-scan-tid-pair (page-u32 page position) (page-u16 page (+ position 4)) scratch))
 
 (defun btree-scan-leaf-tid (page slot lower upper &optional equality-key (step 1) tid-scratch)

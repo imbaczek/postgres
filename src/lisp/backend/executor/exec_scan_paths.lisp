@@ -11,7 +11,7 @@
   range
   selectivity merge hash-build-bytes)
 
-(defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p (loop-count 1))
+(defstruct select-index-range lower upper equality-count runtime-terms page-fraction ordered-p backward-p (loop-count 1))
 
 (defun where-conjuncts (where)
   "Return WHERE's top-level AND terms in source order."
@@ -231,11 +231,14 @@ this Poisson approximation stays monotone and bounded for the small planner."
     (when correlation
       (if (rest columns) (* 0.75d0 correlation) correlation))))
 
-(defun planner-ordered-index-heap-cost (table index pages index-rows selectivity)
+(defun planner-ordered-index-heap-cost (table index pages index-rows selectivity &optional page-fraction)
   "Interpolate random and sequential heap visits using squared key correlation.
 Use cost_index's first random visit plus sequential visits for a clustered scan."
-  (let ((random-cost (* 4.0d0 (planner-random-heap-page-estimate pages index-rows)))
-        (correlation (planner-index-key-correlation table index)))
+  (let* ((random-pages (if page-fraction
+                           (ceiling (* pages (max page-fraction selectivity)))
+                           (planner-random-heap-page-estimate pages index-rows)))
+         (random-cost (* 4.0d0 random-pages))
+         (correlation (planner-index-key-correlation table index)))
     (if (and correlation (plusp index-rows))
         (let ((sequential-cost (+ 3.0d0 (max 1 (ceiling (* pages selectivity))))))
           (+ random-cost (* correlation correlation (- sequential-cost random-cost))))
@@ -368,7 +371,10 @@ filter adds predicate CPU for each row delivered by this node."
   "Discount only heap I/O by the estimated all-visible fraction, as
 cost_index does. Charge the leaf walk even on a fully visible heap."
   (let* ((index (select-scan-path-index path))
-         (heap (planner-ordered-index-heap-cost table index pages rows selectivity)))
+         (range (select-scan-path-range path))
+         (fraction (when (and range (= 1 (select-index-range-loop-count range)))
+                     (select-index-range-page-fraction range)))
+         (heap (planner-ordered-index-heap-cost table index pages rows selectivity fraction)))
     (if (eq (select-scan-path-kind path) :index-only-scan)
         (+ (* heap (- 1.0d0 (planner-visible-fraction table pages)))
            (* selectivity index-pages))
@@ -888,6 +894,25 @@ back the NULL mass excluded by both comparisons."
               terms)
       terms))
 
+(defun planner-range-page-fraction (table term)
+  "Estimate distinct pages for a single literal inequality on the leading key.
+Use the ordinary cost_index approximation if too few sampled pages hit.
+This estimate can affect cost only, never the scan bounds or result rows."
+  (destructuring-bind (attnum operator value type qual runtime) term
+    (declare (ignore type qual))
+    (when (and (null runtime) (integerp value))
+      (let* ((stats (table-statistics-column table attnum))
+             (sample (when stats (pg-column-statistics-page-extrema stats))))
+        (when sample
+          (destructuring-bind (pages minima maxima) sample
+            (let ((hits (cond ((string= operator "<") (count value minima :test #'>))
+                              ((string= operator "<=") (count value minima :test #'>=))
+                              ((string= operator ">") (count value maxima :test #'<))
+                              ((string= operator ">=") (count value maxima :test #'<=))
+                              (t 0))))
+              (when (>= hits 4)
+                (/ (float hits 1d0) pages)))))))))
+
 (defun index-path-for-range (table index comparisons &optional allow-unbounded-p predicate-conjuncts)
   (when (or (not (btree-index-p index)) (pg-index-expression-keys index)
             (not (index-predicate-implied-p (pg-index-predicate index) predicate-conjuncts)))
@@ -935,6 +960,9 @@ back the NULL mass excluded by both comparisons."
              (range (if (some #'sixth terms)
                         (make-select-index-range :equality-count (length equalities) :runtime-terms terms)
                         (build-select-index-range equalities endpoints types))))
+        (when (and (null equalities) endpoints (null (rest endpoints)) (null (pg-index-predicate index)))
+          (setf (select-index-range-page-fraction range)
+                (planner-range-page-fraction table (first endpoints))))
         (make-select-scan-path
          :kind :index-scan :index index :qual (when quals (reduce (lambda (a b) (list :and a b)) quals))
          :range range :selectivity selectivity)))))
