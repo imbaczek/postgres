@@ -7113,6 +7113,17 @@ def verify_array_routine_collations(peers):
             peer.query("DROP VIEW wire_array_collation, wire_array_null_collation")
 
 
+def native_trigram_routine(name, arguments, result, volatility="i"):
+    """Match pg_trgm's declarations with the native internal language and no shared library."""
+    return dict(
+        proname=name, proowner="10", prolang="12", procost="1", prorows="0", provariadic="0",
+        prosupport="-", prokind="f", prosecdef="f", proleakproof="f", proisstrict="t", proretset="f",
+        provolatile=volatility, proparallel="s", pronargs=str(len(arguments.split())), pronargdefaults="0",
+        prorettype=result, proargtypes=arguments, proallargtypes=None, proargmodes=None, proargnames=None,
+        protrftypes=None, prosrc=name, probin=None, proconfig=None,
+    )
+
+
 def verify_native_routine_catalog_inventory(peers):
     fields = (
         "proname", "proowner", "prolang", "procost", "prorows", "provariadic", "prosupport",
@@ -7148,6 +7159,15 @@ def verify_native_routine_catalog_inventory(peers):
         "16010": "2205 1114 23",
         "16011": "2205 1184 23",
     }
+    # The bare C reference catalog has no pg_trgm routines.
+    native_trigrams = {
+        "16014": native_trigram_routine("similarity", "25 25", "700"),
+        "16015": native_trigram_routine("similarity_op", "25 25", "16", volatility="s"),
+        "16022": native_trigram_routine("gin_extract_value_trgm", "25 2281", "2281"),
+        "16023": native_trigram_routine("gin_extract_query_trgm", "25 2281 21 2281 2281 2281 2281", "2281"),
+        "16024": native_trigram_routine("gin_trgm_consistent", "2281 21 25 23 2281 2281 2281 2281", "16"),
+        "16025": native_trigram_routine("gin_trgm_triconsistent", "2281 21 25 23 2281 2281 2281", "18"),
+    }
     proargtypes = fields.index("proargtypes")
     probin = fields.index("probin")
     reference_by_signature = {(values[0], values[proargtypes]): values for values in reference.values()}
@@ -7157,9 +7177,14 @@ def verify_native_routine_catalog_inventory(peers):
         seen_native_plans = set()
         seen_native_actions = set()
         seen_retention = set()
+        seen_trigrams = set()
         seen_status = False
         for oid, *values in rows:
             expected = reference.get(oid)
+            if oid in native_trigrams:
+                assert oid not in seen_trigrams, ("duplicate trigram routine", oid)
+                seen_trigrams.add(oid)
+                expected = [native_trigrams[oid][field] for field in fields]
             if oid == "16013":
                 seen_status = True
                 outputs = (
@@ -7251,6 +7276,9 @@ def verify_native_routine_catalog_inventory(peers):
         assert seen_native_plans == native_partition_plans.keys(), seen_native_plans
         assert seen_native_actions == native_maintenance_actions.keys(), seen_native_actions
         assert seen_retention == native_retention_runs.keys(), seen_retention
+        assert seen_trigrams == native_trigrams.keys(), (
+            "missing trigram routines", native_trigrams.keys() - seen_trigrams
+        )
         assert seen_status, "native partition status OID 16013 is missing"
 
 
@@ -9495,7 +9523,22 @@ def verify_comparison_parameter_inference(peers):
         assert cycle(peer, [parse("SELECT $1 -> true")]) == [(b"E", "42883")]
         assert cycle(peer, [parse("SELECT $1 & $2")]) == [(b"E", "42725")]
         assert cycle(peer, [parse("SELECT $1 >> 1::smallint")]) == [(b"E", "42725")]
-        assert cycle(peer, [parse("SELECT $1 % $2")]) == [(b"E", "42725")]
+        assert cycle(peer, [parse("SELECT $1 + $2")]) == [(b"E", "42725")]
+        # The bare C server lacks pg_trgm. The native text % text operator
+        # wins the string preference for unknown inputs.
+        percent = parse("SELECT $1 % $2")
+        if peer is peers[0]:
+            assert cycle(peer, [percent]) == [(b"E", "42725")]
+        else:
+            response = cycle(peer, [percent, describe], parameter_description=True)
+            row_description = b"\0\1?column?\0" + struct.pack("!IhIhih", 0, 0, 16, 1, -1, 0)
+            assert response == [
+                (b"t", struct.pack("!HII", 2, 25, 25)), (b"T", row_description)
+            ], response
+            for other, expected in ((b"cat", 1), (b"dog", 0)):
+                assert cycle(peer, [bind((b"cat", other), results=(1,)), execute]) == [
+                    (b"D", struct.pack("!HiB", 1, 1, expected))
+                ]
         assert cycle(peer, [parse("SELECT true % $1")]) == [(b"E", "42883")]
         assert cycle(peer, [parse("SELECT true ^ $1")]) == [(b"E", "42883")]
         assert cycle(peer, [parse("SELECT $1 - '{}'::jsonb")]) == [(b"E", "42883")]

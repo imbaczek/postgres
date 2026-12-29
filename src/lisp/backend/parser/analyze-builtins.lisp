@@ -1207,6 +1207,8 @@ KEYWORD-OPTIONS default to :VOLATILITY :IMMUTABLE and :STRICT-P T."
     (6307 "window_cume_dist_support" "planner support for cume_dist" 3104)
     (6308 "window_ntile_support" "planner support for ntile" 3105)
     (6236 "int8inc_support" "planner support for count run condition" 2147 2803)
+    (1023 "textlike_support" "planner support for textlike" 850)
+    (1025 "texticlike_support" "planner support for texticlike" 1633)
     (6242 "text_starts_with_support" "planner support for text_starts_with" 3696)
     (6357 "generate_series_numeric_support" "planner support for generate_series" 3259 3260))
   "Bootstrap support procedure OIDs, names, descriptions and referenced routine OIDs.
@@ -1263,6 +1265,7 @@ These identities let pg_proc expose the support references of admitted routines.
    '(("int2_sum" (:int8 :int2) 1840 "int2_sum")
      ("int4_sum" (:int8 :int4) 1841 "int4_sum")
      ("strpos" (:text :text) 868 "textpos")
+     ;; Native internal equivalents of the pg_trgm routines.
      ("similarity" (:text :text) 16014 "similarity")
      ("similarity_op" (:text :text) 16015 "similarity_op")
      ("starts_with" (:text :text) 3696 "text_starts_with" nil nil nil nil nil nil t)
