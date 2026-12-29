@@ -69,6 +69,69 @@
            (= expected (logand seen expected))
            (or (< (min bytes other-bytes) 4096) (= expected seen))))))
 
+(defun call-with-bitmap-heap (function &optional (blocks 64))
+  "Use real heap and index pages for all three candidate sources."
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (with-test-wal-env ()
+       (let* ((*btree-split-generations* (make-hash-table))
+              (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 50 :curcid 1))
+              (columns (vector (make-pg-column :attnum 1 :name "id" :type :int4 :typmod -1)
+                               (make-pg-column :attnum 2 :name "k" :type :int4 :typmod -1)))
+              (table (make-pg-class :oid 1960 :name "bm_heap" :relfilenode 1960 :columns columns :indexes '(1961)))
+              (index (make-pg-index :oid 1961 :name "bm_k" :relfilenode 1961 :table-oid 1960 :columns '(2)))
+              (path (make-select-scan-path :kind :index-scan :index index :key (encode-index-key '(1) '(:int4)))))
+         (unwind-protect
+              (progn
+                (smgr-create 1960)
+                (initialize-index-storage index)
+                (dotimes (block blocks)
+                  (let ((page (page-init)))
+                    (loop for slot from 1 to 48
+                          for i = (+ (* block 48) slot)
+                          for tuple = (form-heap-tuple (vector i (if (zerop (mod i 11)) +null+ (mod i 3)))
+                                                       columns +frozen-xid+ 0 0 block slot)
+                          do (assert (page-add-item page tuple)))
+                    (smgr-extend 1960 (wal-stamp-page page 99 1960 block))))
+                (build-index-entries index table :detached-p t :removal-horizon 3)
+                (funcall function table path))
+           (smgr-close-all)))))))
+
+(defun bitmap-fixture-ids (table path)
+  (let ((result nil))
+    (scan-select-path table 1960 path *current-snapshot*
+                      (lambda (row)
+                        (when (eql (aref (htup-values row) 1) 1) (push (aref (htup-values row) 0) result))))
+    (sort result #'<)))
+
+(rove:deftest bitmap-btree-candidates-match-heap
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (let* ((expected (bitmap-fixture-ids table (make-select-scan-path)))
+              (owner (make-tbm-owner table *current-snapshot* 64))
+              (map (tbm-create owner 65536))
+              (foreign (copy-select-scan-path path))
+              (other (copy-pg-index (select-scan-path-index path))))
+         (rove:ok (= (length expected) 931))
+         (rove:ok (equal expected (bitmap-fixture-ids table path)))
+         (rove:ok (= 931 (bitmap-collect-index map table path *current-snapshot*)))
+         (rove:ok (= (test-tbm-mask map 48)
+                     (reduce #'logior expected :key (lambda (i) (ash 1 (1- i))))))
+         (rove:ok (= 931 (bitmap-collect-index map table path *current-snapshot*)))
+         (rove:ok (= 931 (logcount (test-tbm-mask map 48))))
+         (rove:ok (null *btree-read-leases*))
+         (setf (pg-index-table-oid other) 999 (select-scan-path-index foreign) other)
+         (rove:ok (rove:signals (bitmap-collect-index map table foreign *current-snapshot*) 'error))
+         (let ((missing (copy-select-scan-path path)))
+           (setf (select-scan-path-key missing) (encode-index-key '(9) '(:int4)))
+           (rove:ok (zerop (bitmap-collect-index map table missing *current-snapshot*))))
+         (let ((tiny (tbm-create owner 1)))
+           (rove:ok (= 1 (bitmap-collect-index tiny table path *current-snapshot*)))
+           (rove:ok (tbm-all-pages-p tiny))
+           (rove:ok (null *btree-read-leases*)))
+         (tbm-close map)))))
+
 (cl-spec:defproperty tbm-combination-covers-reference-set
     ((x (range integer 0 65535)) (y (range integer 0 65535))
                                  (a (range integer 0 300)) (b (range integer 0 300)))

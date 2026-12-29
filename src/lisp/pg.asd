@@ -221,6 +221,7 @@
                    (:file "exec_select_prepare")
                    (:file "exec_relation_access")
                    (:file "exec_index_scan")
+                   (:file "exec_bitmap_scan")
                    (:file "exec_toast")
                    (:file "exec_scan")
                    (:file "exec_result")
