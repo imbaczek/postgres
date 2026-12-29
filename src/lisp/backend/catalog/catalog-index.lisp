@@ -54,6 +54,40 @@
   "Return plain attribute numbers and analyzed expressions in B-tree order."
   (or (pg-index-expression-keys index) (pg-index-columns index)))
 
+(defun index-attribute-specifications (index)
+  "All index attributes in physical order. Only INDEX-KEY-SPECIFICATIONS
+participate in comparisons, uniqueness checks and replica identity."
+  (append (index-key-specifications index) (pg-index-include-columns index)))
+
+(declaim (inline index-build-input-columns))
+
+(defun index-build-input-columns (index)
+  "All one-based heap inputs. Keep the separately recorded expression
+dependencies independent of INCLUDE for ALTER COLUMN TYPE."
+  (let ((keys (or (pg-index-referenced-columns index) (pg-index-columns index)))
+        (include (pg-index-include-columns index)))
+    (if include (append keys include) keys)))
+
+(defun index-leaf-format (table keys include)
+  "The tagged key can return lossless scalar representations. A key
+that normalizes values, such as numeric, needs an independent copy.
+Expression indexes can store included values but cannot supply a scan."
+  (let ((columns (pg-class-columns table)))
+    (flet ((type-at (attnum) (pg-column-type (aref columns (1- attnum)))))
+      (cond ((and keys (null include)
+                  (every (lambda (attnum) (btree-return-key-layout (type-at attnum))) keys))
+             :key-v1)
+            ((and (or keys include)
+                  (every (lambda (attnum)
+                           (or (column-fixed-size (aref columns (1- attnum)))
+                               (member (type-at attnum) '(:text :varchar :bytea :numeric))))
+                         (append keys include)))
+             :tuple-v1)
+            (include (ereport "0A000" "unsupported data type in covering index"))))))
+
+(defun index-stores-tuple-p (index)
+  (eq :tuple-v1 (pg-index-leaf-format index)))
+
 (defun index-types (idx class)
   (let ((columns (pg-class-columns class)))
     (loop for key in (index-key-specifications idx)
@@ -128,6 +162,59 @@ The segments preserve their storage representation across B-tree page rewrites."
                      (incf position (+ 9 (length bytes))))
             (make-btree-storage-key :logical logical :payload payload))))))
 
+(defun index-tuple-columns (index table)
+  "Store included values and keys whose comparison bytes lose information.
+Duplicating lossless keys can make a legal wide index tuple exceed the
+page limit. Computed keys do not participate in index-only scans."
+  (let ((columns (pg-class-columns table)))
+    (flet ((column (attnum) (aref columns (1- attnum))))
+      (map 'vector #'column
+           (append (remove-if (lambda (attnum)
+                                (btree-return-key-layout (pg-column-type (column attnum))))
+                              (pg-index-columns index))
+                   (pg-index-include-columns index))))))
+
+(defun index-return-layout (index table)
+  "Map the return image and reversible key components to heap slots."
+  (let* ((columns (pg-class-columns table))
+         (keys (map 'vector (lambda (attnum) (aref columns (1- attnum)))
+                    (pg-index-columns index)))
+         (image (when (index-stores-tuple-p index) (index-tuple-columns index table))))
+    (make-btree-return-layout
+     :width (length columns)
+     :keys (when (some (lambda (column) (btree-return-key-layout (pg-column-type column))) keys)
+             keys)
+     :image image :buffer (when image (make-array (length image))))))
+
+(defun index-return-value (column value)
+  "Try inline compression at TOAST_INDEX_TARGET as in index_form_tuple.
+The ordinary heap planner works toward a whole-row target and may use
+external pointers, which cannot be stored here."
+  (when (heap-external-varlena-p value)
+    (ereport "XX000" "unmaterialized external value in index tuple"))
+  (when (and (not (eq value +null+))
+             (heap-varlena-type-p (pg-column-type column))
+             (find (pg-column-effective-storage column) "xm")
+             (or (not (vectorp value)) (> (+ (* 4 (length value)) 4) +toast-index-target+)))
+    (let ((raw (aref (nth-value 2 (heap-tuple-layout (vector value) (vector column))) 0)))
+      (when (> (+ (length raw) 4) +toast-index-target+)
+        (let ((compressed (toast-compress-datum raw)))
+          (when compressed (return-from index-return-value compressed))))))
+  value)
+
+(defun index-row-storage-key (index table keys row &optional physical)
+  "Use the comparison codec for navigation and the heap datum codec for
+a returnable image. The latter preserves numeric scale and float signs.
+ROW is the logical row. No heap storage descriptor can outlive it here."
+  (let ((key (index-storage-key index table keys physical)))
+    (if (index-stores-tuple-p index)
+        (let* ((columns (index-tuple-columns index table))
+               (values (map 'vector (lambda (column)
+                                      (index-return-value column (aref row (1- (pg-column-attnum column)))))
+                            columns)))
+          (btree-key-with-tuple key (form-heap-tuple values columns +btree-return-v1+ 0 0 0 0)))
+        key)))
+
 ;;; ---- DDL helpers (caller holds the write lock) ----
 
 (defun relation-name-in-use-p (db name)
@@ -154,10 +241,10 @@ The segments preserve their storage representation across B-tree page rewrites."
   (generate-index-name
    db table-name
    (format nil "~{~a~^_~}_key"
-           (mapcar (lambda (attnum)
-                     (pg-column-name
-                      (aref (pg-class-columns table) (1- attnum))))
-                   attnums))
+           (distinct-index-attribute-names
+            (mapcar (lambda (attnum)
+                      (pg-column-name (aref (pg-class-columns table) (1- attnum))))
+                    attnums)))
    reserved-names name-in-use-p))
 
 (defun check-index-key-count (columns)
@@ -661,17 +748,22 @@ that use the class. The text class also covers binary-compatible varchar.")
 
 (defun make-index-object (oid name table cols
                           &key unique primary constraint nulls-not-distinct expression-keys
-                            predicate referenced-columns key-names)
+                            predicate referenced-columns key-names include-columns (method :btree))
   "Create detached INDEX metadata with a previously reserved object ID."
+  (when include-columns
+    (check-index-key-count (append (or expression-keys cols) include-columns)))
   (make-pg-index :oid oid
                  :name name
                  :relfilenode oid
                  :table-oid (pg-class-oid table)
+                 :method method
                  :columns cols
+                 :include-columns include-columns
+                 :leaf-format (when (eq method :btree) (index-leaf-format table cols include-columns))
                  :expression-keys expression-keys
                  :key-names (or key-names
                                 (distinct-index-attribute-names
-                                 (loop for attnum in cols
+                                 (loop for attnum in (append cols include-columns)
                                        collect (pg-column-name
                                                 (aref (pg-class-columns table) (1- attnum))))))
                  :predicate predicate
@@ -694,14 +786,14 @@ A concurrent build initially publishes it unready and invalid."
   index)
 
 (defun create-index* (db name table cols
-                      &key unique primary constraint nulls-not-distinct)
+                      &key unique primary constraint nulls-not-distinct include-columns)
   (check-index-definition table cols)
   (check-new-relation-name db name)
   (when (and constraint (table-constraint-name-used-p table name db))
     (ereport "42710" "constraint ~s for relation ~s already exists" name (pg-class-name table)))
   (let* ((oid (allocate-oid))
          (idx (make-index-object oid name table cols
-                                 :unique unique
+                                 :unique unique :include-columns include-columns
                                  :primary primary
                                  :constraint constraint
                                  :nulls-not-distinct nulls-not-distinct)))

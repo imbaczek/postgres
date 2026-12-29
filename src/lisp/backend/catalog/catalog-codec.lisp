@@ -454,6 +454,8 @@ Typed leaves use the same encoding as catalog persistence."
    :partition-has-children-hint :omit-default t)
   (:parent-index pg-index-parent-index-oid :parent-index-oid :omit-default t)
   (:columns pg-index-columns :columns :snapshot-copy #'copy-list)
+  (:include-columns pg-index-include-columns :include-columns :omit-default t :snapshot-copy #'copy-list)
+  (:leaf-format pg-index-leaf-format :leaf-format :omit-default t)
   (:key-names pg-index-key-names :key-names :omit-default t :snapshot-copy #'copy-list)
   (:expression-keys pg-index-expression-keys :expression-keys :omit-default t
                                                               :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp

@@ -153,7 +153,9 @@ so a retained plan never sees part of a change."
   (method :btree)
   opclass           ; single-column lossy class OID, B-tree defaults follow key types
   pages-per-range   ; explicit BRIN option, NIL selects the method default
-  columns           ; ordinary keys as attnums
+  columns           ; ordinary comparison keys as attnums
+  include-columns   ; non-key heap attnums, including repeated positions
+  leaf-format       ; NIL, :key-v1 or :tuple-v1
   expression-keys   ; ordered attnums and analyzed scalar expressions
   key-names         ; definition-time names of index attributes
   predicate

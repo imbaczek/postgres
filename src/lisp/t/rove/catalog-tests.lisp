@@ -2127,7 +2127,7 @@
     (let* ((database (make-database :oid 5 :name "overlay"))
            (table (make-pg-class :oid 11 :name "heap" :relfilenode 81
                                  :columns (vector (make-pg-column :name "key" :type :int4 :attnum 1))))
-           (index (make-pg-index :oid 12 :name "probe" :relfilenode 82 :table-oid 11 :columns '(1)))
+           (index (make-pg-index :oid 12 :name "probe" :relfilenode 82 :table-oid 11 :columns '(1) :leaf-format :key-v1))
            (writer (make-catalog-transaction database))
            (observer (make-catalog-transaction database)))
       (setf (gethash "heap" (database-tables database)) table)

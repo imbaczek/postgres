@@ -145,3 +145,139 @@
                 (register-active-snapshot snapshot token)
                 (rove:ok (not (index-only-page-visible-p proof 0))))
            (close-index-only-visibility proof))))))
+
+(defun index-only-test-table (&rest types)
+  (make-pg-class
+   :oid 1902 :name "cover" :relfilenode 1902
+   :columns (coerce (loop for type in types for n from 1
+                          collect (make-pg-column :attnum n :name (format nil "c~d" n)
+                                                  :type type :typmod -1))
+                    'vector)))
+
+(defun index-only-leaf-roundtrip (table index row)
+  (let* ((key (index-row-storage-key index table (index-values index row) row))
+         (page (btree-page-build (list (list key 123 7)) nil))
+         (frame (make-btree-scan-frame :level 0 :next 1 :end 1 :page page))
+         (cursor (make-btree-scan-cursor :step 1 :stack (list frame)))
+         (layout (index-return-layout index table)))
+    (assert (equal '(123 . 7) (btree-scan-next-tid cursor)))
+    (prog1 (btree-scan-current-values cursor layout)
+      (fill page 0)
+      (when (btree-return-layout-buffer layout)
+        (fill (btree-return-layout-buffer layout) nil)))))
+
+(defun index-only-value-roundtrip-p (k n mask)
+  (let* ((table (index-only-test-table :int4 :text :bytea :int8))
+         (index (make-index-object 1903 "idx" table '(1) :include-columns '(4 2 3)))
+         (text (make-string n :initial-element #\λ))
+         (bytes (make-array n :element-type '(unsigned-byte 8) :initial-element (mod k 256)))
+         (row (vector k text bytes (* 65539 k))))
+    (dotimes (i 4)
+      (when (logbitp i mask) (setf (aref row i) +null+)))
+    (let ((decoded (index-only-leaf-roundtrip table index row)))
+      (and (equalp row decoded) (equal (svref row 1) (svref decoded 1))))))
+
+(cl-spec:defproperty index-return-tuple-preserves-owned-values
+    ((k (range integer -2147483648 2147483647)) (n (range integer 0 170)) (mask (range integer 0 15)))
+  (:about index-row-storage-key)
+  (:trials (:normal 1024))
+  (index-only-value-roundtrip-p k n mask))
+
+(rove:deftest index-only-typed-leaf
+    (loop for k in '(-2147483648 -1 0 1 2147483647)
+          do (rove:ok (loop for n in '(0 1 63 126 127 128 170)
+                            always (loop for mask below 16
+                                         always (index-only-value-roundtrip-p k n mask))))))
+
+(rove:deftest index-only-duplicate-keys
+    (let* ((table (index-only-test-table :numeric :text))
+           (index (make-index-object 1903 "idx" table '(1) :include-columns '(2)))
+           (columns (index-tuple-columns index table))
+           (a (sql-cast-value "1.20" :text :numeric -1))
+           (b (sql-cast-value "1.200" :text :numeric -1))
+           (k1 (index-row-storage-key index table (list a) (vector a "first")))
+           (k2 (index-row-storage-key index table (list b) (vector b "second")))
+           (entries (list (list k1 1 2) (list k2 1 3)))
+           (page (btree-page-build entries nil))
+           (dead (make-hash-table)))
+      (rove:ok (key= k1 k2))
+      (rove:ok (not (btree-pack-leaf-entries entries)))
+      (rove:ok (equalp (encode-internal-entry k1 5) (encode-internal-entry (btree-logical-key k2) 5)))
+      (rove:ok (equalp entries (btree-page-entries page nil)))
+      (rove:ok (equal '(1 . 3) (btree-scan-leaf-tid page 2 nil nil k1 -1)))
+      (setf (gethash (btree-tid-key 1 2) dead) t)
+      (let* ((repacked (btree-vacuum-rebuild-leaf page dead))
+             (survivors (btree-page-entries repacked nil))
+             (tuple (btree-return-tuple (caar survivors)))
+             (values (deform-index-return-tuple tuple 0 (length tuple) columns)))
+        (rove:ok (equalp (cdr entries) survivors))
+        (rove:ok (equalp values (vector b "second")))
+        (rove:ok (not (equalp a b))))))
+
+(rove:deftest index-only-reversible-key
+    (let* ((table (index-only-test-table :int8 :text :bytea :int4 :bool :timestamp :int2 :oid :uuid :oid8))
+           (columns (pg-class-columns table))
+           (row (vector -9223372036854775808 "aλ"
+                        (make-array 6 :element-type '(unsigned-byte 8) :initial-contents '(0 127 0 0 255 0))
+                        2147483647 nil +null+ -32768 4294967295
+                        (sql-uuid-from-octets (make-array 16 :element-type '(unsigned-byte 8) :initial-element 65))
+                        18446744073709551615))
+           (index (make-index-object 1903 "idx" table '(1 2 3 4 5 6 7 8 9 10)))
+           (key (index-row-storage-key index table (index-values index row) row))
+           (decoded (btree-return-key-values key 0 (length key) columns)))
+      (rove:ok (eq :key-v1 (pg-index-leaf-format index)))
+      (rove:ok (rove:signals (btree-return-key-values key 0 (1- (length key)) columns) 'pg-error))
+      (fill key 0)
+      (rove:ok (equalp row decoded))))
+
+(rove:deftest index-only-compressed-posting
+    (let* ((table (index-only-test-table :text))
+           (index (make-index-object 1903 "idx" table '(1)))
+           (row (vector (make-string 8000 :initial-element #\x)))
+           (key (index-row-storage-key index table (index-values index row) row))
+           (entries (btree-pack-leaf-entries (list (list key 1 4) (list key 3 8))))
+           (page (btree-page-build entries nil))
+           (frame (make-btree-scan-frame :level 0 :next 1 :end 1 :page page))
+           (cursor (make-btree-scan-cursor :step -1 :stack (list frame))))
+      (rove:ok (btree-storage-key-p key))
+      (rove:ok (btree-leaf-posting-p (first entries)))
+      (dolist (tid '((3 . 8) (1 . 4)))
+        (rove:ok (equal tid (btree-scan-next-tid cursor)))
+        (rove:ok (equalp row (btree-scan-current-values cursor (index-return-layout index table)))))
+      (rove:ok (null (btree-scan-next-tid cursor)))))
+
+(rove:deftest index-only-mixed-key
+    (let* ((table (index-only-test-table :int4 :numeric :text :int8))
+           (number (sql-cast-value "-1.2300" :text :numeric -1)))
+      (dolist (keys '((2 3 1) (3 1 2) (1 2 3)))
+        (let ((index (make-index-object 1903 "idx" table keys :include-columns '(4))))
+          (rove:ok (equal '(2 4) (map 'list #'pg-column-attnum (index-tuple-columns index table))))
+          (dolist (n (list number +null+ :numeric-nan))
+            (let ((row (vector -42 n (make-string 8000 :initial-element #\x) 5)))
+              (rove:ok (equalp row (index-only-leaf-roundtrip table index row)))))))))
+
+(rove:deftest index-only-built-tree
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (declare (ignore path))
+       (let* ((index (make-index-object 1962 "cover" table '(2) :include-columns '(1)))
+              (layout (index-return-layout index table))
+              (node (pg-index-relfilenode index))
+              (visited (make-array (* 48 32) :element-type 'bit :initial-element 0)))
+         (initialize-index-storage index)
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (rove:ok (> (buf-nblocks node) 2))
+         (call-with-btree-relation-read-lease
+          node
+          (lambda (lease)
+            (declare (ignore lease))
+            (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+              (loop for tid = (btree-scan-next-tid cursor) while tid
+                    do (let ((i (+ (* 48 (car tid)) (cdr tid)))
+                             (row (btree-scan-current-values cursor layout)))
+                         (assert (= (aref row 0) i))
+                         (assert (eql (aref row 1) (if (zerop (mod i 11)) +null+ (mod i 3))))
+                         (assert (zerop (sbit visited (1- i))))
+                         (setf (sbit visited (1- i)) 1))))))
+         (rove:ok (every #'plusp visited))))
+     32))

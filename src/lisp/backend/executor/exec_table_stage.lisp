@@ -184,7 +184,7 @@
 (defun indexes-dependent-on-column (table attnum)
   "Identify the indexes automatically removed with this attribute."
   (remove-if-not (lambda (index)
-                   (member attnum (or (pg-index-referenced-columns index) (pg-index-columns index))))
+                   (member attnum (index-build-input-columns index)))
                  (table-indexes table)))
 
 (defun foreign-keys-dependent-on-column-indexes (table attnum indexes)
@@ -434,6 +434,9 @@ Classify the result as reloptions only when every effective edit permits reuse."
             (pg-column-typmod column) (getf ast :target-typmod)
             (pg-column-storage column) nil)
       (dolist (index indexes)
+        (when (btree-index-p index)
+          (setf (pg-index-leaf-format index) (index-leaf-format target (pg-index-columns index)
+                                                                (pg-index-include-columns index))))
         (when (and (not (btree-index-p index)) (member attnum (pg-index-columns index)))
           (setf (pg-index-opclass index) (lossy-index-class (pg-index-method index) column (index-opclass-name index)))))
       (loop for copy across columns do (setf (pg-column-missing-value copy) +null+))

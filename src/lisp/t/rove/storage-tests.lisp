@@ -3858,12 +3858,14 @@
                                                             (:const 1 :type :int4)) :type :int4)))
                            :where '(:binop "=" (:col 1 :type :int4) (:const 1 :type :int4))))
            (*logical-capture-xid-modes* (make-hash-table :test #'eql))
-           (old (symbol-function 'capture-insert-indexes))
+           (*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
            (old-identity (symbol-function 'logical-table-replica-identity)))
       (unwind-protect
            (progn
              (setf (gethash 43 *logical-capture-xid-modes*) :skip-written
-                   (symbol-function 'capture-insert-indexes) (lambda (table) (declare (ignore table)) nil))
+                   (gethash "postgres" (catalog-databases *catalog*)) database)
              (let ((demand (simple-update-toast-demand prepared table 43)))
                (rove:ok (and (eq (car demand) table) (member 1 (cdr demand))
                              (member 2 (cdr demand)) (not (member 3 (cdr demand))))))
@@ -3872,11 +3874,20 @@
              (let ((demand (simple-update-toast-demand prepared table 43)))
                (rove:ok (and demand (member 3 (cdr demand)))))
              (setf (getf prepared :where) '(:binop "=" (:col 1 :type :int4) (:const 1 :type :int4)))
-             (setf (symbol-function 'capture-insert-indexes)
-                   (lambda (table) (declare (ignore table))
-                     (list (make-pg-index :columns '(3)))))
-             (rove:ok (null (simple-update-toast-demand prepared table 43)))
-             (setf (symbol-function 'capture-insert-indexes) (lambda (table) (declare (ignore table)) nil))
+             (let ((key (make-index-object 51 "key" table '(3)))
+                   (cover (make-index-object 52 "cover" table '(1) :include-columns '(3))))
+               (setf (gethash "key" (database-indexes database)) key
+                     (gethash "cover" (database-indexes database)) cover
+                     (pg-index-ready-p cover) nil
+                     (pg-class-indexes table) '(51))
+               (rove:ok (null (simple-update-toast-demand prepared table 43)))
+               (setf (pg-class-indexes table) '(52))
+               (rove:ok (null (simple-update-toast-demand prepared table 43))
+                        "a live unready build can become ready before insertion")
+               (setf (pg-index-live-p cover) nil)
+               (let ((demand (simple-update-toast-demand prepared table 43)))
+                 (rove:ok (and demand (not (member 3 (cdr demand))))))
+               (setf (pg-class-indexes table) nil))
              (setf (pg-class-checks table) (list t))
              (rove:ok (null (simple-update-toast-demand prepared table 43)))
              (setf (pg-class-checks table)
@@ -3908,8 +3919,7 @@
              (let ((demand (simple-update-toast-demand prepared table 43)))
                (rove:ok (and demand (member 1 (cdr demand))
                              (not (member 3 (cdr demand)))))))
-        (setf (symbol-function 'capture-insert-indexes) old
-              (symbol-function 'logical-table-replica-identity) old-identity))))
+        (setf (symbol-function 'logical-table-replica-identity) old-identity))))
 
 (rove:deftest test-varlena-array-index-keys
     (flet ((array (type elements dimensions bounds)

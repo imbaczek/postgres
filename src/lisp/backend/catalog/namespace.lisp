@@ -2839,7 +2839,7 @@ handler result type, method description, and handler description.")
       (catalog-map-visible-relations
        (lambda (name index)
          (push (sql-class-row (pg-index-oid index) name (if (pg-index-partitioned-p index) #\I #\i)
-                              (length (index-key-specifications index))
+                              (length (index-attribute-specifications index))
                               :index-method (index-am-oid (index-access-method (pg-index-method index)))
                               :reloptions (sql-class-index-reloptions index)
                               :partition-p (not (null (pg-index-parent-index-oid index)))
@@ -3424,8 +3424,9 @@ Ordinary indexes have no predicate and need no table lookup."
       (catalog-map-visible-relations
        (lambda (name index)
          (declare (ignore name))
-         (let ((table (find-table-by-oid (pg-index-table-oid index))))
-           (loop for key in (index-key-specifications index) for number from 1
+         (let ((table (find-table-by-oid (pg-index-table-oid index)))
+               (nkeys (length (index-key-specifications index))))
+           (loop for key in (index-attribute-specifications index) for number from 1
                  for names = (pg-index-key-names index) then (cdr names)
                  for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
                  for storage = (and (eq :gin (pg-index-method index))
@@ -3435,7 +3436,8 @@ Ordinary indexes have no predicate and need no table lookup."
                                                  (or storage (pg-column-type column))
                                                  number (if storage -1 (pg-column-typmod column))
                                                  nil (unless storage (pg-column-effective-storage column)) nil nil nil
-                                                 (sql-column-collation-oid column) t)
+                                                 (if (<= number nkeys) (sql-column-collation-oid column) 0)
+                                                 (<= number nkeys))
                               (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
                                                  number (expr-typmod key) nil nil nil nil nil
                                                  (expr-collation key) t))
@@ -3601,18 +3603,18 @@ Ordinary indexes have no predicate and need no table lookup."
        (lambda (name index)
          (declare (ignore name))
          (let* ((keys (index-key-specifications index))
-                (count (length keys))
+                (attributes (index-attribute-specifications index))
                 (table (gethash (pg-index-table-oid index) tables)))
            (push (vector (pg-index-oid index) (pg-index-table-oid index)
                          (pg-index-unique-p index) (pg-index-primary-p index)
                          (pg-index-valid-p index)
-                         (map 'vector (lambda (key) (if (integerp key) key 0)) keys)
-                         count (pg-index-ready-p index) (pg-index-live-p index)
+                         (map 'vector (lambda (key) (if (integerp key) key 0)) attributes)
+                         (length keys) (pg-index-ready-p index) (pg-index-live-p index)
                          nil nil t (pg-index-nulls-not-distinct-p index)
                          (sql-index-predicate-display index)
-                         count (if (pg-index-opclass index)
-                                   (make-sql-oidvector (vector (pg-index-opclass index)))
-                                   (sql-index-operator-class-vector (index-types index table)))
+                         (length attributes) (if (pg-index-opclass index)
+                                                 (make-sql-oidvector (vector (pg-index-opclass index)))
+                                                 (sql-index-operator-class-vector (index-types index table)))
                          (make-sql-oidvector
                           (map 'vector
                                (lambda (key)
@@ -3637,8 +3639,8 @@ Ordinary indexes have no predicate and need no table lookup."
                       :qualify-p (or (not pretty)
                                      (not (sql-public-relation-visible-p (pg-class-name table)
                                                                          (effective-sql-search-path))))))
-        ((<= 1 column (length (index-key-specifications index)))
-         (catalog-index-key-sql (nth (1- column) (index-key-specifications index)) table t pretty))
+        ((<= 1 column (length (index-attribute-specifications index)))
+         (catalog-index-key-sql (nth (1- column) (index-attribute-specifications index)) table t pretty))
         (t "")))))
 
 (defun sql-replica-identity-index (oid)

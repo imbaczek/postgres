@@ -312,6 +312,38 @@ def queued_insert_across_ready(server, builder, first, queued, witness):
     witness.query("DROP TABLE ready_rows")
 
 
+def narrow_update_across_ready(server, builder, blocker, writer, witness):
+    """The UPDATE captures TOAST demand before the index is ready to accept writes."""
+    built, ready = "after-concurrent-index-build", "after-concurrent-index-ready"
+    witness.query("CREATE TABLE ready_update(k int, n int, payload text, unused text)")
+    witness.query("ALTER TABLE ready_update ALTER COLUMN payload SET STORAGE EXTERNAL")
+    payload = random.Random(273).randbytes(1150).hex()
+    witness.query(f"INSERT INTO ready_update VALUES (1,0,'{payload}',NULL)")
+    arm_phase(server, built)
+    builder.send(b"Q", b"CREATE INDEX CONCURRENTLY new_cover ON ready_update(k) INCLUDE(payload)\0")
+    wait_for_file(phase_file(server, built, "paused"), server.process)
+    assert index_state(witness, "new_cover") == [["f", "f", "t"]]
+    blocker.query("BEGIN")
+    try:
+        blocker.query("DELETE FROM ready_update WHERE k=1")
+        writer.send(b"Q", b"UPDATE ready_update SET n=n+1 WHERE k=1\0")
+        wait_for_query(witness, "SELECT wait_event_type,wait_event FROM pg_stat_activity "
+                       f"WHERE pid={writer.backend_pid}", [["Lock", "transactionid"]])
+        arm_phase(server, ready)
+        release_phase(server, built)
+        wait_for_file(phase_file(server, ready, "paused"), server.process)
+        assert index_state(witness, "new_cover") == [["f", "t", "t"]]
+    finally:
+        blocker.query("ROLLBACK")
+        release_phase(server, ready)
+    finish_utility(writer, b"UPDATE 1")
+    finish_utility(builder, b"CREATE INDEX")
+    assert index_state(witness, "new_cover") == [["t", "t", "t"]]
+    witness.query("VACUUM ready_update")
+    assert witness.query("SELECT n,payload FROM ready_update WHERE k=1") == [["1", payload]]
+    witness.query("DROP TABLE ready_update")
+
+
 def unique_validation_failure(server, builder, witness):
     built = "after-concurrent-index-build"
     witness.query("CREATE TABLE duplicate_rows(id int)")
@@ -1219,6 +1251,7 @@ def run():
         expression_create_late_logical_interest(server, connections[0], connections[2])
         create_phases(server, *connections[:3])
         queued_insert_across_ready(server, *connections)
+        narrow_update_across_ready(server, *connections)
         unique_validation_failure(server, connections[0], connections[2])
         validation_accepts_replaced_versions(server, connections[0], connections[2])
         validation_reads_late_predicate_columns(server, connections[0], connections[2])

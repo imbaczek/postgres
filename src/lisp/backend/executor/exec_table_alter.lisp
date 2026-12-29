@@ -272,7 +272,8 @@
       ((member (getf ast :action) '(:rename-constraint :drop-constraint))
        (exec-alter-table-constraint stream db table ast))
       (t
-       (let ((attnums (resolve-attnums table (getf ast :columns))))
+       (let ((attnums (resolve-attnums table (getf ast :columns)))
+             (include (resolve-attnums table (getf ast :include))))
          (check-distinct-constraint-columns table attnums primary)
          (with-table-ddl (table :ast ast :refresh-snapshot t)
            (when (and primary
@@ -301,7 +302,7 @@
                                     constraint-name name))
                           (constraint-name)
                           (primary (generate-index-name db name "pkey" reserved-names))
-                          (t (generate-unique-index-name db name table attnums reserved-names))))
+                          (t (generate-unique-index-name db name table (append attnums include) reserved-names))))
                   (idx nil))
              (with-error-cleanup
                  (e (unless (or *catalog-save-error-after-durable-p*
@@ -317,7 +318,7 @@
                    (catalog-set-column-not-null
                     table (aref (pg-class-columns table) (1- attnum)) t nil nil db)))
                (setf idx (create-index* db index-name table attnums
-                                        :unique t :primary primary :constraint t
+                                        :unique t :primary primary :constraint t :include-columns include
                                         :nulls-not-distinct (getf ast :nulls-not-distinct)))
                (build-unique-index idx table (pg-index-name idx))
                (fsync-index idx)

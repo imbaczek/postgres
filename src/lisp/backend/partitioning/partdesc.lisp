@@ -182,10 +182,10 @@ write always uses the columns of the named table."
   (let ((slots (partition-bound-child-slots bound)))
     (if slots (1+ (svref slots (1- attnum))) attnum)))
 
-(defun partition-index-columns (bound index)
+(defun partition-index-columns (bound index &optional (columns (pg-index-columns index)))
   (if (partition-bound-child-slots bound)
-      (mapcar (lambda (attnum) (partition-child-attnum bound attnum)) (pg-index-columns index))
-      (pg-index-columns index)))
+      (mapcar (lambda (attnum) (partition-child-attnum bound attnum)) columns)
+      columns))
 
 (defun index-covers-partition-key-p (index descriptor)
   "A leaf can enforce uniqueness across the hierarchy only when equal
@@ -205,6 +205,8 @@ Local indexes with different definitions remain independent."
        (eql (pg-index-pages-per-range parent) (pg-index-pages-per-range child))
        (not (pg-index-partitioned-p child)) (pg-index-relfilenode child)
        (equal (partition-index-columns bound parent) (pg-index-columns child))
+       (equal (partition-index-columns bound parent (pg-index-include-columns parent))
+              (pg-index-include-columns child))
        (eq (pg-index-unique-p parent) (pg-index-unique-p child))
        (or (not (pg-index-constraint-p parent))
            (and (pg-index-constraint-p child)

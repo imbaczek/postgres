@@ -1093,12 +1093,16 @@ revalidated by this codec."
                (let ((columns (getf ast :columns)) (keys (getf ast :index-keys)))
                  (when (and (stringp (getf ast :name)) (stringp (getf ast :table))
                             (supported-index-options-p ast)
+                            (let ((include (getf ast :include)))
+                              (or (not include)
+                                  (and (logical-proper-nonempty-list-p include)
+                                       (every #'stringp include))))
                             (if keys
                                 (and (null columns) (logical-proper-nonempty-list-p keys))
                                 (and (logical-proper-nonempty-list-p columns) (every #'stringp columns)))
                             (member (getf ast :unique) '(nil t))
                             (member (getf ast :nulls-not-distinct) '(nil t)))
-                   '(:type :name :table :columns :index-keys :predicate :unique
+                   '(:type :name :table :columns :index-keys :include :predicate :unique
                      :if-not-exists :concurrently :nulls-not-distinct :method :opclass :pages-per-range))))
               (:alter-table (logical-alter-table-replay-fields ast))
               ((:drop-table :drop-index)

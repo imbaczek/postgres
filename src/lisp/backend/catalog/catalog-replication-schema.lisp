@@ -659,13 +659,15 @@ for catalog output. Replay uses explicit quoting and typed literals."
   (let ((columns (mapcar (lambda (attnum)
                            (catalog-index-key-sql attnum table definition-only-p))
                          (pg-index-columns index))))
-    (format nil "~@[CONSTRAINT ~a ~]~a~a (~{~a~^, ~})"
+    (format nil "~@[CONSTRAINT ~a ~]~a~a (~{~a~^, ~})~@[ INCLUDE (~{~a~^, ~})~]"
             (unless definition-only-p (catalog-sql-quote-ident (pg-index-name index)))
             (if (pg-index-primary-p index) "PRIMARY KEY" "UNIQUE")
             (if (and (pg-index-nulls-not-distinct-p index)
                      (not (pg-index-primary-p index)))
                 " NULLS NOT DISTINCT" "")
-            columns)))
+            columns
+            (mapcar (lambda (attnum) (catalog-index-key-sql attnum table definition-only-p))
+                    (pg-index-include-columns index)))))
 
 (defun catalog-check-expression-attnums (expression)
   "Return referenced columns in first occurrence order, as in StoreRelCheck."
@@ -796,7 +798,7 @@ the display form omits a default class and quotes option values."
   (let ((identifier (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident))
         (class (index-opclass-name index (not display-p)))
         (pages (pg-index-pages-per-range index)))
-    (format nil "CREATE ~aINDEX ~a~a ON ~a~a~a (~{~a~^, ~})~a~@[ WHERE ~a~]"
+    (format nil "CREATE ~aINDEX ~a~a ON ~a~a~a (~{~a~^, ~})~@[ INCLUDE (~{~a~^, ~})~]~a~@[ WHERE ~a~]"
             (if (pg-index-unique-p index) "UNIQUE " "")
             (if display-p "" "IF NOT EXISTS ")
             (funcall identifier (pg-index-name index))
@@ -810,6 +812,8 @@ the display form omits a default class and quotes option values."
                             (format nil "~a ~a" sql class)
                             sql)))
                     (index-key-specifications index))
+            (mapcar (lambda (attnum) (catalog-index-key-sql attnum table display-p pretty))
+                    (pg-index-include-columns index))
             (cond (pages
                    (format nil (if display-p " WITH (pages_per_range='~d')" " WITH (pages_per_range=~d)") pages))
                   ((and (pg-index-unique-p index) (pg-index-nulls-not-distinct-p index))

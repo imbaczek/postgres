@@ -118,7 +118,7 @@ B-tree key encoding would lose the type-specific values needed by the method."
       (let ((key-values (index-row-key-values index row expression-keys)))
         (when key-values
           (btree-insert-unlocked (pg-index-relfilenode index)
-                                 (index-storage-key index table key-values physical)
+                                 (index-row-storage-key index table key-values row physical)
                                  block off (cdr (assoc index leaves :test #'eq)))))
       (funcall (index-am-insert (index-access-method (pg-index-method index)))
                index (lossy-index-row-value index row) block off)))
@@ -221,7 +221,7 @@ the entire matrix to replay a rejected chunk."
                         (setf (svref keys key-offset) (lossy-index-row-value index row)))
                        ((index-tuple-qualifies-p index row)
                         (let* ((values (evaluate-index-key index row))
-                               (key (index-storage-key index table values)))
+                               (key (index-row-storage-key index table values row)))
                           (when (or (btree-storage-key-p key)
                                     (not (btree-singleton-entry-fits-p key)))
                             (return-from prepare-insert-batch-index-keys nil))

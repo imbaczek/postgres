@@ -2326,12 +2326,12 @@ A cast or subscript can bind more tightly than a leading sign."
          (keys (make-hash-table :test #'equal))
          (result (when primary (list primary))))
     (when primary
-      (setf (gethash (cons (getf primary :columns) nil) keys) primary))
+      (setf (gethash (list (getf primary :columns) (getf primary :include) nil) keys) primary))
     (dolist (constraint constraints)
       (cond
         ((eq constraint primary))
         ((eq (getf constraint :kind) :unique)
-         (let* ((signature (cons (getf constraint :columns)
+         (let* ((signature (list (getf constraint :columns) (getf constraint :include)
                                  (getf constraint :nulls-not-distinct)))
                 (prior (gethash signature keys)))
            (if prior
@@ -2814,6 +2814,17 @@ Qualified names use catalog cast syntax, with admission checked against the heap
         (values not-distinct t))
       (values nil nil)))
 
+(defun parse-index-include (p ast)
+  "Read optional non-key columns after an index or constraint key list."
+  (when (match-kw p "include")
+    (setf (getf ast :include)
+          (with-parens (p)
+            (loop do (when (punct-p p #\()
+                       (ereport "0A000" "expressions are not supported in included columns"))
+                  collect (pident p)
+                  while (match-punct p #\,)))))
+  ast)
+
 (defun parse-table-constraint (p)
   (let ((cname nil))
     (when (match-kw p "constraint")
@@ -2830,13 +2841,13 @@ Qualified names use catalog cast syntax, with admission checked against the heap
          (parse-foreign-key-reference p cname columns)))
       ((match-kw p "primary")
        (expect-kw p "key")
-       (list :kind :primary :name cname
-             :columns (with-parens (p) (parse-ident-list p))))
+       (parse-index-include p (list :kind :primary :name cname
+                                    :columns (with-parens (p) (parse-ident-list p)))))
       ((match-kw p "unique")
        (let ((nulls-not-distinct (parse-unique-null-treatment p)))
-         (list :kind :unique :name cname
-               :columns (with-parens (p) (parse-ident-list p))
-               :nulls-not-distinct nulls-not-distinct)))
+         (parse-index-include p (list :kind :unique :name cname
+                                      :columns (with-parens (p) (parse-ident-list p))
+                                      :nulls-not-distinct nulls-not-distinct))))
       (t
        (ereport "0A000" "unsupported table constraint")))))
 
@@ -2899,6 +2910,8 @@ Qualified names use catalog cast syntax, with admission checked against the heap
         (setf (getf ast :opclass) class)))
     (when (or (kw-p p "asc") (kw-p p "desc") (punct-p p #\,))
       (ereport "0A000" "only a single unordered column is supported by this access method")))
+  (when (kw-p p "include")
+    (ereport "0A000" "access method ~s does not support included columns" (string-downcase method)))
   (when (match-kw p "with")
     (unless (eq method :brin) (ereport "0A000" "GIN options are not supported"))
     (setf (getf ast :pages-per-range) (parse-brin-pages-per-range p)))
@@ -2931,6 +2944,7 @@ Qualified names use catalog cast syntax, with admission checked against the heap
         (if (some #'consp keys)
             (setf (getf ast :index-keys) keys)
             (setf (getf ast :columns) keys)))
+      (setf ast (parse-index-include p ast))
       (if unique
           (setf (getf ast :nulls-not-distinct) (parse-unique-null-treatment p))
           (when (kw-p p "nulls")
@@ -3223,9 +3237,9 @@ Qualified names use catalog cast syntax, with admission checked against the heap
                 (list :action :add-primary-key
                       :using-index (parse-mutation-relation-identifier p)
                       :constraint-name cname))
-              (list :action :add-primary-key
-                    :columns (with-parens (p) (parse-ident-list p))
-                    :constraint-name cname)))
+              (parse-index-include p (list :action :add-primary-key
+                                           :columns (with-parens (p) (parse-ident-list p))
+                                           :constraint-name cname))))
          ((match-kw p "unique")
           (multiple-value-bind (nulls-not-distinct null-treatment-specified)
               (parse-unique-null-treatment p)
@@ -3238,10 +3252,10 @@ Qualified names use catalog cast syntax, with admission checked against the heap
                         :using-index (parse-mutation-relation-identifier p)
                         :constraint-name cname
                         :nulls-not-distinct nulls-not-distinct))
-                (list :action :add-unique
-                      :columns (with-parens (p) (parse-ident-list p))
-                      :constraint-name cname
-                      :nulls-not-distinct nulls-not-distinct))))
+                (parse-index-include p (list :action :add-unique
+                                             :columns (with-parens (p) (parse-ident-list p))
+                                             :constraint-name cname
+                                             :nulls-not-distinct nulls-not-distinct)))))
          (cname
           (ereport "0A000" "unsupported ALTER TABLE constraint"))
          (t

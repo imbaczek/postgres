@@ -2336,9 +2336,12 @@ reuse a source TOAST pointer or exclude its TID from a destination index."
       ;; Assigned columns, every index key, and all referenced inputs stay logical.
       (dolist (assignment sets)
         (pushnew (pg-column-attnum (car assignment)) slots))
-      (let ((indexes (capture-insert-indexes table)))
+      ;; A concurrent build can become ready after demand capture.
+      ;; Its first writer census prevents a later definition from
+      ;; reaching that state until this writer has finished.
+      (let ((indexes (with-catalog-read-lock (table-indexes table nil #'pg-index-live-p))))
         (dolist (index indexes)
-          (dolist (slot (or (pg-index-referenced-columns index) (pg-index-columns index)))
+          (dolist (slot (index-build-input-columns index))
             (unless (and (integerp slot) (<= 1 slot width))
               (return-from simple-update-toast-demand nil))
             (pushnew slot slots))))
@@ -2511,6 +2514,7 @@ sole unique key stays unchanged. Resolve extra TIDs only when all but one
 were already retired at statement start. Return a count or NIL for replay."
   (unless (and (integerp value)
                (usable-plain-unique-index-p index)
+               (not (index-stores-tuple-p index))
                (equal (pg-index-columns index) (list attnum))
                (notany (lambda (set) (= attnum (pg-column-attnum (car set)))) sets)
                (notany #'btree-read-lease-active-p *btree-read-leases*))

@@ -65,12 +65,6 @@ read lease to protect the index lookup."
                             :index-reader #'index-build-toast-reader
                             :demand (cons table columns) :retain-external-p t))
 
-(declaim (inline index-build-input-columns))
-
-(defun index-build-input-columns (index)
-  "One-based heap inputs for both key expressions and the partial predicate."
-  (or (pg-index-referenced-columns index) (pg-index-columns index)))
-
 (defun index-build-key (index table tuple snapshot &optional (predicate-columns (index-build-predicate-columns index)))
   "Evaluate the predicate before fetching external attributes needed only by the key."
   (let* ((values (htup-values tuple))
@@ -87,7 +81,7 @@ read lease to protect the index lookup."
         (when external
           (materialize-index-build-attributes table tuple snapshot columns))
         (let ((keys (evaluate-index-key index values)))
-          (values (index-storage-key index table keys physical) keys))))))
+          (values (index-row-storage-key index table keys values physical) keys))))))
 
 (defun check-index-build-uniqueness (index table snapshot key name)
   "Reject a conflicting version visible to the build horizon."
@@ -197,7 +191,7 @@ consumes the one-element value list before the next row is read."
   (let* ((keys (index-key-specifications index))
          (columns (pg-class-columns table))
          (slot (and (integerp (first keys)) (1- (first keys)))))
-    (when (and slot (null (rest keys)) (null (pg-index-predicate index))
+    (when (and slot (not (index-stores-tuple-p index)) (null (rest keys)) (null (pg-index-predicate index))
                (notany #'pg-column-dropped-p columns)
                (column-fixed-size (aref columns slot)))
       (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot)
@@ -434,7 +428,7 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
   (let* ((keys (index-key-specifications idx))
          (key (first keys))
          (predicate (pg-index-predicate idx)))
-    (unless (and key (notany #'pg-column-dropped-p columns))
+    (unless (and key (not (index-stores-tuple-p idx)) (notany #'pg-column-dropped-p columns))
       (return-from make-index-build-key-reader nil))
     (multiple-value-bind (evaluate slot)
         (if (integerp key) (values nil (1- key)) (native-unary-integer-column key))
@@ -591,7 +585,7 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
 short equal-width keys. The executor's integer-pair radix sort requires two
 signed key vectors and a permutation workspace, which this spool lacks."
   (let* ((sample (caar entries))
-         (width (length sample))
+         (width (and (vectorp sample) (length sample)))
          (prefix width)
          (comparisons 0))
     (flet ((general-sort ()
@@ -599,7 +593,7 @@ signed key vectors and a permutation workspace, which this spool lacks."
                                     (when (zerop (logand (incf comparisons) 4095))
                                       (check-for-interrupts))
                                     (key< (first a) (first b))))))
-      (unless (and (<= width 24) (>= budget 4160))
+      (unless (and width (<= width 24) (>= budget 4160))
         (return-from sort-private-index-entries (general-sort)))
       (loop for (key) in entries for index from 0
             do (when (zerop (logand index 4095)) (check-for-interrupts))
@@ -723,7 +717,8 @@ Only a detached nonunique index can merge spilled runs. All fallbacks
 precede the first page write so the ordinary scan starts on an empty tree."
   (let* ((node (pg-index-relfilenode idx))
          (memory (effective-query-work-memory-bytes))
-         (postings-p (and detached-p (not (pg-index-unique-p idx))))
+         (tuple-p (index-stores-tuple-p idx))
+         (postings-p (and detached-p (not tuple-p) (not (pg-index-unique-p idx))))
          ;; Reserve 64 KiB for output, radix buckets and run metadata.
          ;; During merge, allow 128 KiB per input for buffering and
          ;; cap the run count so parent downlinks fit as leaves drain.
@@ -745,6 +740,7 @@ precede the first page write so the ordinary scan starts on an empty tree."
                       (result (if ordered input
                                   (sort-private-index-entries input (+ budget (- memory limit))))))
                  (cond (postings-p (btree-pack-private-postings result))
+                       ((and tuple-p (not (pg-index-unique-p idx))) result)
                        (ordered result)
                        (t
                         (loop for (left right) on result for position from 0 while right
@@ -763,9 +759,13 @@ precede the first page write so the ordinary scan starts on an empty tree."
                (setf budget limit entries nil ordered t))
              (collect-key (block offnum key tuple values)
                (declare (ignore tuple values))
-               (unless (btree-private-build-key-p key)
+               (unless (or tuple-p (btree-private-build-key-p key))
                  (return-from try-private-index-build nil))
-               (let ((size (+ 48 (align-up (length key) 16))))
+               (let ((size (if tuple-p
+                               (+ 128 (align-up (length (btree-logical-key key)) 16)
+                                  (align-up (length (btree-storage-key-payload key)) 16)
+                                  (align-up (length (btree-return-tuple key)) 16))
+                               (+ 48 (align-up (length key) 16)))))
                  (when (> size budget)
                    (unless (and entries (< (1+ (length runs)) fan-in))
                      (return-from try-private-index-build nil))
@@ -773,7 +773,8 @@ precede the first page write so the ordinary scan starts on an empty tree."
                  (decf budget size))
                (when entries
                  (let ((order (key-compare (caar entries) key)))
-                   (when (and (zerop order) (not postings-p))
+                   (when (and (zerop order) (not postings-p)
+                              (or (not tuple-p) (pg-index-unique-p idx)))
                      (return-from try-private-index-build nil))
                    (when (plusp order) (setf ordered nil))))
                (incf count)
@@ -945,7 +946,8 @@ before this removal horizon is captured."
                      (save-catalog :applied-logical-event-id nil))))
             (install-table-expressions class cols constraints)
             (dolist (c (remove-if (lambda (c) (eq (getf c :kind) :check)) constraints))
-              (let ((attnums (resolve-attnums class (getf c :columns))))
+              (let ((attnums (resolve-attnums class (getf c :columns)))
+                    (include (resolve-attnums class (getf c :include))))
                 (check-distinct-constraint-columns class attnums
                                                    (eq (getf c :kind) :primary))
                 (case (getf c :kind)
@@ -956,7 +958,7 @@ before this removal horizon is captured."
                                db
                                (or (getf c :name)
                                    (generate-index-name db name "pkey" reserved-names))
-                               class attnums :unique t :primary t
+                               class attnums :unique t :primary t :include-columns include
                                :constraint t)))
                      (build-unique-index idx class (pg-index-name idx))
                      (fsync-index idx)))
@@ -965,8 +967,8 @@ before this removal horizon is captured."
                                db
                                (or (getf c :name)
                                    (generate-unique-index-name
-                                    db name class attnums reserved-names))
-                               class attnums :unique t
+                                    db name class (append attnums include) reserved-names))
+                               class attnums :unique t :include-columns include
                                :constraint t
                                :nulls-not-distinct
                                (getf c :nulls-not-distinct))))
@@ -1119,7 +1121,7 @@ Release these locks before waiting for commit or sending replies."
     (with-write-lock
       (setf db (current-database)
             table (resolve-table-or-error (getf ast :table)))
-      (unless advanced-p (check-index-key-count columns))
+      (check-index-key-count (append (or (getf ast :index-keys) columns) (getf ast :include)))
       (setf existing (relation-name-in-use-p db name))
       (when (and existing (not advanced-p))
         (let ((attnums (resolve-attnums table columns)))

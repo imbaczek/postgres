@@ -220,12 +220,14 @@ Binary relabels and I/O coercions contribute no function name."
       (check-index-key-type (if (integerp key)
                                 (pg-column-type (aref (pg-class-columns table) (1- key)))
                                 (expr-type key))))
-    (let ((expression-keys-p (some #'consp keys)))
+    (let ((expression-keys-p (some #'consp keys))
+          (include (resolve-attnums table (getf ast :include))))
       (make-index-object oid name table (unless expression-keys-p keys)
                          :unique (getf ast :unique)
                          :nulls-not-distinct (getf ast :nulls-not-distinct)
                          :expression-keys (when expression-keys-p keys)
-                         :key-names (choose-index-attribute-names keys table)
+                         :include-columns include
+                         :key-names (choose-index-attribute-names (append keys include) table)
                          :predicate predicate
                          :referenced-columns (when (or expression-keys-p predicate) dependencies)))))
 

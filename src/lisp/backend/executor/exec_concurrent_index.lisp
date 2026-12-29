@@ -238,7 +238,7 @@ old identity before publishing the event and replacement catalog object."
   (let* ((database (current-database))
          (table (with-write-lock (resolve-table-or-error (getf ast :table))))
          (built nil))
-    (check-index-key-count (or (getf ast :index-keys) (getf ast :columns)))
+    (check-index-key-count (append (or (getf ast :index-keys) (getf ast :columns)) (getf ast :include)))
     (with-relation-maintenance-locks ((list (pg-class-relfilenode table)) :kind :concurrent-index)
       (multiple-value-bind (index routine-bindings) (reserve-concurrent-index database table ast)
         (when (and index (install-concurrent-index-definition database table index ast routine-bindings))

@@ -140,6 +140,7 @@
                    (:file "catalog-codec")
                    (:file "catalog-storage")
                    (:file "catalog-sequence-publication")
+                   (:file "../access/btree/btreturn")
                    (:file "catalog-index")
                    (:file "../access/indexam")
                    (:file "catalog-replication-schema")

@@ -357,7 +357,7 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 (defun empty-key ()
   (make-array 0 :element-type '(unsigned-byte 8)))
 
-(defstruct btree-storage-key logical payload)
+(defstruct btree-storage-key logical payload return-tuple)
 
 (defun btree-logical-key (key)
   (if (btree-storage-key-p key) (btree-storage-key-logical key) key))
@@ -372,16 +372,32 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 ;;; ---- entry encoding ----
 
 (defun btree-pack-key (key)
-  "Return the persistent payload and length field for a logical or storage key."
-  (if (btree-storage-key-p key)
-      (let ((payload (btree-storage-key-payload key)))
-        (when (>= (length payload) #x8000)
-          (ereport "54000" "index entry is too large"))
-        (values payload (logior #x8000 (length payload))))
-      (progn
-        (when (>= (length key) #x8000)
-          (ereport "54000" "index entry is too large"))
-        (values key (length key)))))
+  "Return only the comparison bytes and their length field. Segmented
+keys keep their compressed representation through page splits."
+  (let* ((segmented (and (btree-storage-key-p key) (btree-storage-key-payload key)))
+         (payload (or segmented (btree-logical-key key)))
+         (size (length payload)))
+    (when (>= size #x2000)
+      (ereport "54000" "index entry is too large"))
+    (values payload (if segmented (logior #x8000 size) size))))
+
+(defconstant +btree-return-flag+ #x2000)
+(defconstant +btree-return-v1+ #x014f4950)
+(defconstant +btree-max-return-item-size+ 2704
+  "BTMaxItemSize on an 8 KiB PostgreSQL page, including its heap TID.")
+
+(declaim (inline btree-return-tuple))
+(defun btree-return-tuple (key)
+  (when (btree-storage-key-p key) (btree-storage-key-return-tuple key)))
+
+(defun btree-key-with-tuple (key tuple)
+  "Keep the return image out of logical keys and internal separators.
+Each tuple belongs to exactly one TID, even for equal comparison keys."
+  (when (> (+ 8 (length (btree-pack-key key)) (length tuple)) +btree-max-return-item-size+)
+    (ereport "54000" "index row size exceeds btree maximum ~d" +btree-max-return-item-size+))
+  (make-btree-storage-key :logical (btree-logical-key key)
+                          :payload (and (btree-storage-key-p key) (btree-storage-key-payload key))
+                          :return-tuple tuple))
 
 (defun map-btree-key-segments (entry start end function)
   "Validate segment boundaries and pass each payload's offsets and raw size to FUNCTION."
@@ -435,10 +451,13 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 (defun encode-leaf-entry (key block off &optional destination)
   (multiple-value-bind (payload field) (btree-pack-key key)
     (let* ((klen (length payload))
-           (v (if (and destination (= (length destination) (+ 8 klen)))
+           (tuple (btree-return-tuple key))
+           (size (+ 8 klen (length tuple)))
+           (v (if (and destination (= (length destination) size))
                   destination
-                  (make-array (+ 8 klen) :element-type '(unsigned-byte 8)))))
-      (page-set-u16 v 0 field)
+                  (make-array size :element-type '(unsigned-byte 8)))))
+      (page-set-u16 v 0 (if tuple (logior +btree-return-flag+ field) field))
+      (when tuple (replace v tuple :start1 (+ 8 klen)))
       (replace v payload :start1 2)
       (page-set-u32 v (+ 2 klen) block)
       (page-set-u16 v (+ 6 klen) off)
@@ -486,6 +505,7 @@ Bound new postings to roughly one sixth of a page, as in C nbtree
 deduplication. Return NIL without modifying ENTRIES if no group fits."
   (flet ((same-singleton-key-p (key entry)
            (and entry (not (btree-leaf-posting-p entry))
+                (not (btree-return-tuple key)) (not (btree-return-tuple (first entry)))
                 (key= key (first entry)))))
     (loop with changed-p = nil
           for tail on entries
@@ -814,29 +834,39 @@ duplicates on either side of an equal separator."
   (and (>= size 8) (<= upper start (+ start size) page-size)))
 
 (defun btree-leaf-item-shape (page start size &optional decline-invalid-p)
-  "Return the key field, TID count and key end of a singleton or posting.
-The posting flag occupies bit 14, which cannot occur in a valid
-key length on an 8 KiB page. Bit 15 still marks a segmented key.
-Decline invalid entries during speculative probes of an unrelated leaf."
-  (unless (btree-leaf-item-fits-p (page-upper page) start size (length page))
-    (when decline-invalid-p (return-from btree-leaf-item-shape nil))
-    (ereport "XX001" "invalid index leaf entry"))
-  (let* ((field (page-u16 page start))
-         (key-field (logandc2 field +btree-posting-flag+))
-         (key-size (+ 2 (logand key-field #x7fff)))
-         (tid-bytes (- size key-size))
-         (key-end (+ start key-size)))
-    (if (logbitp 14 field)
-        (multiple-value-bind (count remainder) (floor tid-bytes 6)
-          (unless (and (<= 2 count +btree-max-posting-tids+) (zerop remainder))
-            (when decline-invalid-p (return-from btree-leaf-item-shape nil))
-            (ereport "XX001" "invalid index leaf posting"))
-          (values key-field count key-end))
-        (progn
-          (unless (= tid-bytes 6)
-            (when decline-invalid-p (return-from btree-leaf-item-shape nil))
-            (ereport "XX001" "invalid index leaf entry"))
-          (values key-field 1 key-end)))))
+  "Return the key field, TID count, key end and optional tuple start.
+A leaf stores a singleton, a posting (bit 14) or one TID followed by
+a typed return tuple (bit 13). Bit 15 marks a segmented key. All three
+bits are outside the length of any item on an 8 KiB page."
+  (flet ((invalid (message)
+           (when decline-invalid-p (return-from btree-leaf-item-shape nil))
+           (ereport "XX001" message)))
+    (unless (btree-leaf-item-fits-p (page-upper page) start size (length page))
+      (invalid "invalid index leaf entry"))
+    (let* ((field (page-u16 page start))
+           (key-field (logandc2 field (logior +btree-posting-flag+ +btree-return-flag+)))
+           (key-size (+ 2 (logand key-field #x7fff)))
+           (tid-bytes (- size key-size))
+           (key-end (+ start key-size)))
+      (cond ((logbitp 14 field)
+             (multiple-value-bind (count remainder) (floor tid-bytes 6)
+               (unless (and (not (logbitp 13 field))
+                            (<= 2 count +btree-max-posting-tids+) (zerop remainder))
+                 (invalid "invalid index leaf posting"))
+               (values key-field count key-end)))
+            ((logbitp 13 field)
+             (let ((tuple (+ key-end 6)))
+               (unless (and (<= size +btree-max-return-item-size+)
+                            (>= tid-bytes (+ 6 +size-of-heap-tuple-header+))
+                            (= +btree-return-v1+ (page-u32 page (+ tuple +heap-tuple-xmin-off+)))
+                            (not (logtest +heap-hasexternal+
+                                          (page-u16 page (+ tuple +heap-tuple-infomask-off+)))))
+                 (invalid "invalid index leaf return tuple"))
+               (values key-field 1 key-end tuple)))
+            (t
+             (unless (= tid-bytes 6)
+               (invalid "invalid index leaf entry"))
+             (values key-field 1 key-end))))))
 
 (defun btree-page-entries (page internal-p &optional preserve-postings-p)
   "Decode detached entries. Preserve physical posting boundaries for insertion."
@@ -845,8 +875,9 @@ Decline invalid entries during speculative probes of an unrelated leaf."
     (do-live-page-items (page offnum off len)
       (if internal-p
           (push (decode-internal-entry (subseq page off (+ off len))) entries)
-          (multiple-value-bind (field count key-end) (btree-leaf-item-shape page off len)
+          (multiple-value-bind (field count key-end tuple) (btree-leaf-item-shape page off len)
             (let ((key (btree-unpack-key (subseq page off key-end) field)))
+              (when tuple (setf key (btree-key-with-tuple key (subseq page tuple (+ off len)))))
               (cond ((and preserve-postings-p (> count 1))
                      (setf postings-p t)
                      (push (make-btree-leaf-posting
@@ -893,7 +924,7 @@ Decline invalid entries during speculative probes of an unrelated leaf."
                                                            page key-start key-length))
                       (and (btree-key-slice-in-scan-p page key-start key-length lower 1)
                            (btree-key-slice-in-scan-p page key-start key-length upper -1))))
-          (let ((position (if (plusp step) tid-start (- (+ start length) 6))))
+          (let ((position (if (plusp step) tid-start (+ tid-start (* 6 (1- count))))))
             (values (btree-read-scan-tid page position tid-scratch)
                     (+ position (* 6 step))
                     (1- count))))))))
@@ -1947,7 +1978,7 @@ Include alignment and line pointers in either case. Signal 54000 if no split fit
                                             (cond (internal-p 4)
                                                   ((btree-leaf-posting-p entry)
                                                    (* 6 (btree-leaf-posting-count entry)))
-                                                  (t 6)))))))
+                                                  (t (+ 6 (length (btree-return-tuple (first entry)))))))))))
                         entries))
          (total (reduce #'+ sizes :initial-value 0))
          (capacity (- +blcksz+ +size-of-page-header+))
@@ -1955,16 +1986,16 @@ Include alignment and line pointers in either case. Signal 54000 if no split fit
     (unless best (ereport "54000" "index entry is too large"))
     (values (subseq entries 0 best) (subseq entries best))))
 
-(defun btree-plain-leaf-items-valid-p (page count)
+(defun btree-plain-leaf-items-valid-p (page count &optional allow-tuples-p)
   "Check every line pointer and entry shape before a plain-key insertion.
 The pinned path shares the portable bounds checks across direct word loads."
   (let ((upper (page-upper page)))
-    (macrolet ((valid-item-p (upper start flags len read-field)
+    (macrolet ((valid-item-p (upper start flags len read-field allow-tuples-p)
                  `(and (= ,flags +lp-normal+)
                        (btree-leaf-item-fits-p ,upper ,start ,len +blcksz+)
                        (let ((field ,read-field))
                          (cond ((logbitp 15 field) nil)
-                               ((logbitp 14 field)
+                               ((or (logbitp 14 field) (and ,allow-tuples-p (logbitp 13 field)))
                                 (btree-leaf-item-shape page ,start ,len)
                                 t)
                                (t (= field (- ,len 8))))))))
@@ -1979,15 +2010,15 @@ The pinned path shares the portable bounds checks across direct word loads."
                     for position fixnum from +size-of-page-header+ by +size-of-item-id+
                     always (multiple-value-bind (start flags len)
                                (decode-page-line-pointer (sb-sys:sap-ref-32 sap position))
-                             (valid-item-p upper start flags len (sb-sys:sap-ref-16 sap start))))))))
+                             (valid-item-p upper start flags len (sb-sys:sap-ref-16 sap start) allow-tuples-p)))))))
       (do-page-items (page slot start flags len)
-        (unless (valid-item-p upper start flags len (page-u16 page start))
+        (unless (valid-item-p upper start flags len (page-u16 page start) allow-tuples-p)
           (return-from btree-plain-leaf-items-valid-p nil)))
       t)))
 
 (defun btree-validated-leaf-insert-slot (page key block offset)
   "Search a leaf whose item shapes were checked before the current run of plain inserts."
-  (let ((count (page-lp-count page)))
+  (let ((count (page-lp-count page)) (key (btree-logical-key key)))
     (flet ((before-or-at-p (position)
              (let ((other-block (page-u32 page position)))
                (or (< block other-block)
@@ -1999,10 +2030,14 @@ The pinned path shares the portable bounds checks across direct word loads."
               for middle = (ash (+ low high) -1)
               do (multiple-value-bind (start flags len) (page-get-lp page middle)
                    (declare (ignore flags))
-                   (let* ((key-length (logandc2 (page-u16 page start) +btree-posting-flag+))
+                   (let* ((field (page-u16 page start))
+                          (key-length (logand field #x1fff))
                           (order (compare-octet-vector-to-span key page (+ start 2) key-length)))
                      (if (or (minusp order)
-                             (and (zerop order) (before-or-at-p (- (+ start len) 6))))
+                             (and (zerop order)
+                                  (before-or-at-p (if (logbitp 13 field)
+                                                      (+ start 2 key-length)
+                                                      (- (+ start len) 6)))))
                          (setf high middle)
                          (setf low (1+ middle))))))
         (when (<= low count)
@@ -2019,7 +2054,7 @@ The pinned path shares the portable bounds checks across direct word loads."
 (defun btree-plain-leaf-insert-slot (page key block offset)
   "Find a slot for a plain key without crossing an existing posting's TID range.
 A segmented key, non-normal pointer or overlapping posting needs a rebuild."
-  (when (btree-plain-leaf-items-valid-p page (page-lp-count page))
+  (when (btree-plain-leaf-items-valid-p page (page-lp-count page) (btree-return-tuple key))
     (btree-validated-leaf-insert-slot page key block offset)))
 
 (declaim (inline btree-leaf-page-layout-p))
@@ -2060,8 +2095,10 @@ Return NIL when the ordinary range scan is needed."
                  (setf block child))))))
 
 (defun btree-plain-leaf-room-p (page key)
-  (and (not (btree-storage-key-p key))
-       (>= (page-free-space page) (+ +size-of-item-id+ (maxalign (+ (length key) 8))))))
+  (and (or (not (btree-storage-key-p key)) (null (btree-storage-key-payload key)))
+       (>= (page-free-space page)
+           (+ +size-of-item-id+ (maxalign (+ (length (btree-logical-key key)) 8
+                                             (length (btree-return-tuple key))))))))
 
 (defun btree-insert-plain-leaf (page key block offset)
   "Insert into an owned leaf with room for the new tuple and its line pointer.
@@ -2306,7 +2343,7 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
 
 (defun btree-singleton-entry-fits-p (key)
   "Check whether KEY and its TID can stand on an otherwise empty leaf."
-  (<= (+ +size-of-item-id+ (maxalign (+ 8 (length (btree-pack-key key)))))
+  (<= (+ +size-of-item-id+ (maxalign (+ 8 (length (btree-pack-key key)) (length (btree-return-tuple key)))))
       (- +blcksz+ +size-of-page-header+)))
 
 (defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p &optional branch-scratch)
@@ -3010,7 +3047,8 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
                 (btree-vacuum-inline-offset-p entry offset)))))))
 
 (defun btree-vacuum-leaf-action (page dead)
-  "Validate every leaf item and return :COPY for a deletion, plus posting presence."
+  "Validate every leaf item and return :COPY for a deletion, plus whether
+the TIDs need the general layout decoder during survivor copying."
   (flet ((scan (page standard-page-p)
            (declare (optimize (speed 3)) (inline page-u16))
            (let ((upper (when standard-page-p (page-upper page)))
@@ -3029,8 +3067,8 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
                       (setf delete-p (btree-vacuum-dead-tid-p
                                       dead (btree-vacuum-encoded-tid page start size)))))
                    (t
-                    (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size)
-                      (when (> count 1)
+                    (multiple-value-bind (field count key-end tuple) (btree-leaf-item-shape page start size)
+                      (when (or tuple (> count 1))
                         (setf postings-p t))
                       (when (logbitp 15 field)
                         (map-btree-key-segments

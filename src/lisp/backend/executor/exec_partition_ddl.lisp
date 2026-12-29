@@ -70,24 +70,26 @@ can enforce the parent rule only when its keys determine the partition."
   "Reserve a new index name and constraint identity in the transaction's namespace."
   (let ((database (catalog-transaction-database transaction))
         (name (pg-class-name child))
-        (attnums (partition-index-columns (pg-class-partition-bound child) index)))
+        (attnums (partition-index-columns (pg-class-partition-bound child) index))
+        (include (partition-index-columns (pg-class-partition-bound child) index (pg-index-include-columns index))))
     (flet ((used (db candidate)
              (or (staged-relation-name-in-use-p transaction candidate)
                  (and (pg-index-constraint-p index) (table-constraint-name-used-p child candidate db)))))
       (let* ((index-name (cond ((pg-index-primary-p index)
                                 (generate-index-name database name "pkey" nil #'used))
                                ((pg-index-constraint-p index)
-                                (generate-unique-index-name database name child attnums nil #'used))
+                                (generate-unique-index-name database name child (append attnums include) nil #'used))
                                (t (generate-index-name database name
                                                        (format nil "~{~a~^_~}_idx" (pg-index-key-names index))
                                                        nil #'used))))
              (copy (make-index-object (allocate-oid) index-name child attnums
+                                      :include-columns include
+                                      :method (pg-index-method index)
                                       :unique (pg-index-unique-p index)
                                       :primary (pg-index-primary-p index)
                                       :constraint (pg-index-constraint-p index)
                                       :nulls-not-distinct (pg-index-nulls-not-distinct-p index))))
         (setf (pg-index-parent-index-oid copy) (pg-index-oid index)
-              (pg-index-method copy) (pg-index-method index)
               (pg-index-opclass copy) (pg-index-opclass index)
               (pg-index-pages-per-range copy) (pg-index-pages-per-range index))
         copy))))
@@ -392,6 +394,7 @@ constraint names when recursing into existing partitions."
   "Reserve the root identity before building any physical indexes."
   (let* ((primary (eq (getf ast :action) :add-primary-key))
          (attnums (resolve-attnums table (getf ast :columns)))
+         (include (resolve-attnums table (getf ast :include)))
          (name (getf ast :constraint-name))
          (database (catalog-transaction-database transaction))
          (target (pg-class-name table)))
@@ -406,13 +409,13 @@ constraint names when recursing into existing partitions."
       (cond ((null name)
              (setf name (if primary
                             (generate-index-name database target "pkey" nil #'used)
-                            (generate-unique-index-name database target table attnums nil #'used))))
+                            (generate-unique-index-name database target table (append attnums include) nil #'used))))
             ((staged-relation-name-in-use-p transaction name)
              (ereport "42P07" "relation ~s already exists" name))
             ((table-constraint-name-used-p table name nil)
              (ereport "42710" "constraint ~s for table ~s already exists" name target))))
     (let ((index (make-index-object (allocate-oid) name table attnums
-                                    :unique t :primary primary :constraint t
+                                    :unique t :primary primary :constraint t :include-columns include
                                     :nulls-not-distinct (getf ast :nulls-not-distinct))))
       (when (pg-class-partitioning table) (prepare-partition-index table index))
       index)))

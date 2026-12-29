@@ -169,10 +169,10 @@
                          :relfilenode 11 :partition-bound bound :indexes '(21))
           (gethash "pi" (database-indexes database))
           (make-pg-index :oid 20 :name "pi" :table-oid 10 :columns '(1) :unique-p t
-                         :partitioned-p t :valid-p t)
+                         :partitioned-p t :valid-p t :leaf-format :key-v1)
           (gethash "ci" (database-indexes database))
           (make-pg-index :oid 21 :name "ci" :table-oid 11 :columns '(1) :unique-p t
-                         :parent-index-oid 20 :relfilenode 21 :valid-p t))
+                         :parent-index-oid 20 :relfilenode 21 :valid-p t :leaf-format :key-v1))
     database))
 
 (cl-spec:defproperty partition-history-matches-physical-inventory

@@ -337,10 +337,11 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                 (with-write-catalog-locks
                   (let* ((primary (eq (getf constraint :kind) :primary))
                          (attnums (resolve-attnums table (getf constraint :columns)))
+                         (include (resolve-attnums table (getf constraint :include)))
                          (name (or (getf constraint :name)
                                    (if primary
                                        (generate-index-name database table-name "pkey" reserved-names #'name-in-use-p)
-                                       (generate-unique-index-name database table-name table attnums
+                                       (generate-unique-index-name database table-name table (append attnums include)
                                                                    reserved-names #'name-in-use-p)))))
                     (check-distinct-constraint-columns table attnums primary)
                     (check-index-definition table attnums)
@@ -353,7 +354,7 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                     (when (table-constraint-name-used-p table name)
                       (ereport "42710" "constraint ~s for relation ~s already exists" name table-name))
                     (make-index-object (allocate-oid) name table attnums
-                                       :unique t :primary primary :constraint t
+                                       :unique t :primary primary :constraint t :include-columns include
                                        :nulls-not-distinct (getf constraint :nulls-not-distinct))))))
           (if (pg-class-partitioning table)
               (prepare-partition-index table index)

@@ -128,7 +128,7 @@ been qualified for trigram extraction."
       (:btree (not (or class pages)))
       ((:gin :brin)
        (and (not (or (getf ast :unique) (getf ast :concurrently)
-                     (getf ast :nulls-not-distinct) (getf ast :index-keys) (getf ast :predicate)))
+                     (getf ast :nulls-not-distinct) (getf ast :index-keys) (getf ast :predicate) (getf ast :include)))
             (let ((cols (getf ast :columns)))
               (and (consp cols) (stringp (first cols)) (null (rest cols))))
             (or (null class)
@@ -167,39 +167,46 @@ been qualified for trigram extraction."
 
 (defun make-plain-index-definition (table ast columns)
   (let ((index (make-index-object nil (getf ast :name) table columns
+                                  :method (getf ast :method :btree)
+                                  :include-columns (resolve-attnums table (getf ast :include))
                                   :unique (getf ast :unique)
                                   :nulls-not-distinct (getf ast :nulls-not-distinct))))
-    (setf (pg-index-method index) (getf ast :method :btree)
-          (pg-index-opclass index) (plain-index-opclass table columns ast)
+    (setf (pg-index-opclass index) (plain-index-opclass table columns ast)
           (pg-index-pages-per-range index) (getf ast :pages-per-range))
     index))
 
+(defun restored-index-layout-p (index owner)
+  "Check the catalog half of each format identity before a scan is
+admitted. The page decoder checks the independent on-disk tags."
+  (let ((method (pg-index-method index))
+        (class (pg-index-opclass index))
+        (pages (pg-index-pages-per-range index))
+        (format (pg-index-leaf-format index))
+        (include (pg-index-include-columns index)))
+    (and (catalog-index-owner-compatible-p index owner)
+         (if (eq method :btree)
+             (and (not pages) (not class)
+                  (<= (+ (length (index-key-specifications index)) (length include)) 32)
+                  (eq format (index-leaf-format owner (pg-index-columns index) include)))
+             (let ((entry (assoc class +lossy-index-classes+)))
+               (and (not include) (not format) entry (eq method (sixth entry))
+                    (or (not pages) (and (eq method :brin) (valid-pages-per-range-p pages)))
+                    (not (or (pg-index-unique-p index) (pg-index-constraint-p index)
+                             (pg-index-primary-p index) (pg-index-nulls-not-distinct-p index)
+                             (index-has-expressions-p index)))
+                    (consp (pg-index-columns index)) (null (rest (pg-index-columns index)))
+                    (lossy-index-column-compatible-p
+                     entry (aref (pg-class-columns owner) (1- (first (pg-index-columns index)))))))))))
+
 (defun validate-restored-index-methods (database)
-  "Check class identity against the heap type before any restored index can be opened.
-The catalog and relfile carry independent identities. Check the latter on page access."
-  (let ((tables nil))
-    (loop for index being the hash-values of (database-indexes database)
-          for method = (pg-index-method index)
-          for pages = (pg-index-pages-per-range index)
-          for class = (pg-index-opclass index)
-          unless (and (eq method :btree) (not pages) (not class))
-            do (unless tables
-                 (setf tables (make-hash-table))
-                 (loop for table being the hash-values of (database-tables database)
-                       do (setf (gethash (pg-class-oid table) tables) table)))
-               (let ((owner (gethash (pg-index-table-oid index) tables))
-                     (entry (assoc class +lossy-index-classes+)))
-                 (unless (and entry (eq method (sixth entry))
-                              (or (not pages) (and (eq method :brin) (valid-pages-per-range-p pages)))
-                              (not (or (pg-index-unique-p index) (pg-index-constraint-p index)
-                                       (pg-index-primary-p index) (pg-index-nulls-not-distinct-p index)
-                                       (index-has-expressions-p index)))
-                              (consp (pg-index-columns index)) (null (rest (pg-index-columns index)))
-                              (catalog-index-owner-compatible-p index owner)
-                              (lossy-index-column-compatible-p
-                               entry (aref (pg-class-columns owner) (1- (first (pg-index-columns index))))))
-                   (ereport "XX001" "invalid access method or operator class for index ~s"
-                            (pg-index-name index)))))))
+  (when (plusp (hash-table-count (database-indexes database)))
+    (let ((tables (make-hash-table)))
+      (loop for table being the hash-values of (database-tables database)
+            do (setf (gethash (pg-class-oid table) tables) table))
+      (loop for index being the hash-values of (database-indexes database)
+            unless (restored-index-layout-p index (gethash (pg-index-table-oid index) tables))
+              do (ereport "XX001" "invalid access method, operator class or leaf format for index ~s"
+                          (pg-index-name index))))))
 
 (defun check-index-storage-method (ast)
   "Check the method's restrictions before reserving an identity."

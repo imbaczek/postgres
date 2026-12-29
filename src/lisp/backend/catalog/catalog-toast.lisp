@@ -165,6 +165,12 @@ out of the I/O path and advance the hint only if it is still current."
         (replace payload stream :start1 4)
         payload))))
 
+(defun toast-compress-datum (raw)
+  "Keep a compressed datum only if its header and payload save space."
+  (let ((compressed (toast-compressed-payload raw)))
+    (when (and compressed (< (+ 4 (length compressed)) (- (length raw) 2)))
+      (make-heap-compressed-varlena :payload compressed))))
+
 (defun toast-decompress-payload (payload raw-size)
   "Validate tcinfo and return the RAW-SIZE octets in compressed PAYLOAD."
   (unless (and (> (length payload) 4)
@@ -255,9 +261,9 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
                (setf (aref attempted index) t)
                (let* ((raw (aref cached index))
                       (compressed (unless (char= (pg-column-effective-storage (aref columns index)) #\e)
-                                    (toast-compressed-payload raw))))
-                 (when (and compressed (< (+ 4 (length compressed)) (- (length raw) 2)))
-                   (setf (aref physical index) (make-heap-compressed-varlena :payload compressed)
+                                    (toast-compress-datum raw))))
+                 (when compressed
+                   (setf (aref physical index) compressed
                          (aref cached index) nil))))
              (externalize (index)
                (push index selected)

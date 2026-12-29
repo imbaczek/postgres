@@ -30,4 +30,4 @@
          (every (lambda (attnum)
                   (and (integerp attnum) (<= 1 attnum column-count)
                        (not (pg-column-dropped-p (aref (pg-class-columns table) (1- attnum))))))
-                (or (pg-index-referenced-columns index) (pg-index-columns index))))))
+                (index-build-input-columns index)))))
