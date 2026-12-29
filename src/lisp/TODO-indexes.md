@@ -238,10 +238,11 @@ following operations. All inputs to one combination must share one
   too large, a one- or two-byte slot per block can retain a single
   offset. One-byte slots cover offsets 1 through 127. Larger offsets
   and a second distinct offset use a bitset if possible.
-* `tbm-add-tid` merges duplicate offsets. The bitset directory uses
-  direct mapping. A displaced block retains its membership bit and
-  becomes lossy. A native line pointer above PostgreSQL's 291-tuple
-  limit also makes its page lossy. `tbm-add-page` admits a whole page.
+* `tbm-add-tid` merges duplicate offsets. With a tight budget, exact
+  bitsets use direct mapping. A displaced block retains its membership
+  bit and becomes lossy. A native line pointer above PostgreSQL's
+  291-tuple limit also makes its page lossy. `tbm-add-page` admits a
+  whole page.
 * `tbm-combine` updates its left input. OR keeps any uncertainty. AND
   can retain the known offsets against a lossy input and marks them
   for recheck. An exact empty intersection drops the block.
@@ -261,6 +262,23 @@ scan that cannot fit skips opening postings and admits the entire
 heap. No bitmap spills. This policy bounds candidate storage differently
 from PostgreSQL's chunk allocator. Fixed scan objects, traversal stacks,
 executor rows and the buffer cache have separate lifetimes.
+
+A sparse map can have exact capacity for every block without
+allocating every bitset at startup. The executor estimates the largest
+input before intersection. It takes the larger estimate for AND and
+adds the estimates for OR. When a compact directory and
+initial bitsets together cost less than the full array, a map can
+start with twice that estimate, rounded to at least one page. An
+underestimate can force growth. It cannot change the candidate set.
+
+The directory maps each heap block to a one-based slot number. Zero
+means unassigned. A block keeps its number after removal. Reusing the
+number clears the offsets before any TID is added. If the estimate is
+too small, the array grows once to the full heap extent. Look up the
+array after claiming a slot because growth can replace the vector.
+Both arrays and the directory must fit together in the map's original
+share. Use the direct mapping when that reserve would cost an exact
+slot. The memory counter includes the entire reservation.
 
 The [admission rules](LOCKING.md#bitmap-scans) protect the snapshot
 through suspension. Every candidate goes through heap visibility and
@@ -315,6 +333,28 @@ and SQL suites. Production load, test load and execution took 69.4,
 175.4 and 35.7 s. A separate disjoint-singleton assertion passed in
 the focused suite. Test compilation dominated this run. Reuse its
 qualified cache on unchanged trees before adding more processes.
+
+The [sparse bitmap follow-up](BENCHMARKING.md#sparse-exact-bitmaps)
+put a direct OR on both sides of an AND. Both maps grew through real
+B-tree scans. The resulting exact TIDs matched a heap scan. Union with
+a disjoint intersection preserved all 931 matches in both operand
+orders. The tests also check array sizes while both vectors exist, a
+budget one byte below the reserve and reinsertion with a new offset.
+An extra 655,360 combinations checked all eight-bit input sets and
+both operators across five layouts. A separate storage check covered
+784 maps, 228 growths and 966,372 retained page entries. The extended
+cl-spec property passed another 1,024 trials per seed with 2601,
+4247400950616208830, 3060452104231564083 and 26065. Input coverage
+and rejection counts were unmeasured.
+
+Tree `9d5698a51c6` passed two strict builds, 2,893 Rove tests
+and 1,180 checks in 163 legacy cases. All 1,142 paired SQL statements
+matched C across bitmap, covering, trigram, GIN and BRIN, and composite
+range tests. The recovery runs passed all 14 covering and 36 GIN and
+BRIN process-crash schedules, physical replay and logical replication.
+The eleven build and correctness batches took 122.8 s elapsed and
+276.5 s summed with up to four concurrent Lisp processes. Production
+load, test load and execution took 36.2, 50.1 and 34.6 s.
 
 ## P27 Index-only scans
 

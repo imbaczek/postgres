@@ -247,8 +247,8 @@ original trigram measurement.
 | Names | 154.58 / 228.22 / 73.64 | 19.36 / 41.30 / 21.93 | 3.36× |
 | Random | 154.63 / 337.38 / 182.75 | 19.38 / 88.88 / 69.50 | 2.63× |
 
-The one-million-row bitmap repeat used the P26 command below.
-All 720 pairs matched. Native plans, visited pages, exact and lossy
+The one-million-row bitmap repeat on the P27 tree used the P26 command
+below. All 720 pairs matched. Native plans, visited pages, exact and lossy
 counts, rechecks and candidate storage were unchanged from the P26
 run. The two C runs differed in some costing and page counts. There
 were 63 of 64 automatic medians within 3× C CPU, 64 of 64 sequential,
@@ -260,6 +260,7 @@ unindexed loads took 3.40–4.89× C. The slowest forced bitmap measured
 The sole automatic miss was the wide equality intersection at 4 MiB.
 It took 3.82× C CPU. It allocated 1.95 MB per query against 0.14 MB
 at 64 KiB. Both used the same two indexes and touched one exact page.
+The [sparse bitmap follow-up](#sparse-exact-bitmaps) measures the fix.
 
 | Heap | Native ready / peak / growth MiB | C ready / peak / growth MiB | Growth ratio |
 | --- | ---: | ---: | ---: |
@@ -424,6 +425,105 @@ each fixture, including loading and building both indexes, was as follows.
 | Scattered | 152.96 / 279.22 / 126.23 | 14.36 / 99.87 / 85.58 | 1.47× |
 | Correlated | 152.95 / 286.16 / 133.29 | 14.48 / 99.08 / 84.65 | 1.57× |
 | Wide | 152.96 / 449.10 / 296.11 | 14.35 / 158.58 / 144.23 | 2.05× |
+
+### Sparse exact bitmaps
+
+On the reviewed P27 tree the wide equality intersection returned one
+tuple but reserved two arrays of 21,277 bitsets. More work_mem gave
+the same plan and result at higher allocation cost. Deferring the
+whole array until the first page with two offsets saved most allocation
+on perfectly scattered inputs. Adding just one such page brought the
+cost back, and dense intersections slowed by 6–14% in that trial.
+The next version assigned a compact slot per touched block. A 25%
+allowance for error still caused a second allocation on the wide heap.
+Reserving twice the estimated input cardinality initially avoided it
+on the same data. The [growth rules](TODO-indexes.md#candidate-sets-and-memory)
+preserve exact capacity even if every estimate is wrong.
+
+Each comparison ran twice in forward order and twice in reverse order
+on one million rows. Each measurement used three groups of 24
+equality intersections per server. The four standard layouts used the
+P26 generator. One extra wide fixture put two matching rows on
+the same page. Another drew both integer columns independently with
+seed 82605. Each query matched C and kept the same native plan,
+candidate count, heap pages and exact and lossy counts.
+
+| 4 MiB equality intersection | CPU µs before / after | Paired CPU change | Allocation KiB before / after | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Clustered | 297 / 290 | −5% | 514 / 323 | 3/4 |
+| Scattered | 314 / 300 | −6% | 520 / 217 | 2/4 |
+| Correlated | 939 / 846 | −13% | 603 / 247 | 3/4 |
+| Wide | 577 / 330 | −40% | 1886 / 345 | 4/4 |
+| Wide with two matches on one page | 592 / 297 | −50% | 1887 / 346 | 4/4 |
+| Wide with random keys | 623 / 316 | −46% | 1883 / 384 | 4/4 |
+
+The change column uses the median percentage change within pairs.
+Absolute times and allocation use independent medians. Each version
+ran twice with C first and twice with Lisp first. Pairing by server
+startup order instead of adjacent runs still gave 12 wins in 12
+wide-heap pairs, with median CPU savings of 40%, 50% and 46%. The
+clustered saving fell to 0.2%, within noise. At 64 KiB the same
+intersection still used the tight budget layout. Changes there
+ranged from −13% to +2%. The dense 4 MiB intersection below 50 ranged
+from −10% to +3%.
+
+On tree `9d5698a51c6` the standard three-sample sweep matched all
+720 C results. The 108 extra pairs on the six layouts also matched.
+Compared with the P27 run, all native plans, index choices, candidate
+counts, exact and lossy counts and heap page counts were unchanged.
+The reserved bytes changed in 45 samples. For the wide equality
+intersection they rose from 1,877,792 to 2,201,568 across both maps.
+This includes the full growth reserve. Actual allocation per automatic
+query fell from 1,902 to 392 KiB and median CPU from 745 to 319 µs.
+The paired CPU median fell from 3.82× to 1.55× C.
+
+In that sweep 62 of 64 automatic CPU medians met 3× C. The wide
+intersection below 50 took 4.59× at 4 MiB. Two groups included 93
+and 95 ms of GC. The clustered equality union at 64 KiB took 3.52×.
+Its three samples ranged from 1.78× to 8.66× without GC or a change
+in candidate storage.
+
+The repeat ran all four layouts with `--samples 4`. C and Lisp each
+started first twice per layout, reversing the sequence of plan modes
+on alternate samples. All 960 pairs matched. The repeat met the CPU
+goal in 63 of 64 automatic cases. Its one miss was the correlated
+equality intersection at 4 MiB, at 3.20× C including GC in two groups.
+
+Combining all seven paired ratios per case, including GC, gave a
+median of 1.54× C and a worst of 2.96× for the 64 automatic cases.
+All 64 sequential, 62 of 64 forced bitmap and 30 of 32 forced
+single-index cases met 3×. At 64 KiB the forced clustered bitmap
+intersection below 10 and union below 50 took 3.11× and 3.12×.
+The forced wide single-index intersection below 50 took 5.22×
+at 4 MiB and 5.72× at 64 KiB. Unindexed COPY took 3.59–4.89×.
+
+The same revision matched all 189 trigram and 2,700 covering pairs.
+For trigrams, 56 of 63 CPU medians met 3× C. The misses were three
+loads, two deletes, the random build and the broad name query. On the
+covering workload all 80 automatic reads and all 80 forced index-only
+reads met 3×, with medians of 2.10× and 2.06×. All 240 fully visible
+index-only observations avoided the heap. Forced heap reads met 3×
+in 69 of 80 cases. Load and maintenance met 3× in 61 of 105 covering
+cases and 59 of 105 plain cases. The first covering DELETE and UPDATE
+batches took 7.69× and 5.58× C.
+
+Median process RSS includes setup and the full workload. The bitmap
+rows use all seven samples. The trigram and B-tree rows use the
+original three- and six-sample protocols respectively. The B-tree
+rows summarize the ten combinations of type and workload per index
+definition. Each column has its own median.
+
+| Workload | Native ready / peak / growth MiB | C ready / peak / growth MiB | Growth ratio |
+| --- | ---: | ---: | ---: |
+| Bitmap clustered | 153.44 / 268.50 / 115.07 | 14.28 / 99.93 / 85.58 | 1.34× |
+| Bitmap scattered | 154.27 / 291.74 / 137.48 | 14.17 / 99.76 / 85.57 | 1.61× |
+| Bitmap correlated | 154.27 / 309.58 / 155.37 | 14.34 / 98.95 / 84.66 | 1.84× |
+| Bitmap wide | 154.21 / 454.38 / 300.18 | 14.29 / 158.59 / 144.31 | 2.08× |
+| Trigram products | 154.27 / 283.85 / 129.63 | 19.41 / 57.95 / 38.60 | 3.36× |
+| Trigram names | 154.25 / 226.71 / 72.51 | 19.41 / 41.32 / 21.95 | 3.30× |
+| Trigram random | 154.21 / 335.48 / 181.27 | 19.28 / 88.86 / 69.58 | 2.61× |
+| Plain B-tree | 94.47 / 195.23 / 100.74 | 14.35 / 83.90 / 69.58 | 1.44× |
+| Covering B-tree | 94.48 / 212.40 / 117.95 | 14.29 / 89.35 / 75.01 | 1.60× |
 
 ## Native trigram search
 

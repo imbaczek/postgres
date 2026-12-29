@@ -61,8 +61,8 @@ pinning a heap page. The memory override takes effect after planning."
                             fallback))))
     (bitmap-test-hook 'tbm-create
                       (lambda (original)
-                        (lambda (owner bytes)
-                          (let ((map (funcall original owner bytes)))
+                        (lambda (&rest args)
+                          (let ((map (apply original args)))
                             (push map *bitmap-test-maps*)
                             map))))
     (bitmap-test-hook 'open-bitmap-heap
@@ -103,7 +103,8 @@ pinning a heap page. The memory override takes effect after planning."
                (assert (zerop (hash-table-count (btree-relation-lock-state-reader-owners state)))))))
          (assert (null *bitmap-test-cursors*))
          (dolist (map *bitmap-test-maps*)
-           (assert (not (or (tid-bitmap-owner map) (tid-bitmap-pages map) (tid-bitmap-singles map) (tid-bitmap-entries map)))))
+           (assert (not (or (tid-bitmap-owner map) (tid-bitmap-pages map) (tid-bitmap-singles map)
+                            (tid-bitmap-slots map) (tid-bitmap-entries map)))))
          (dolist (scan *bitmap-test-scans*)
            (assert (null (buf-page-handle-page (bitmap-heap-handle scan)))))
          (format t "~&CLOSED=~d/~d ALL=~a FALLBACK=~a GIN=~d LEASES=~d~%"

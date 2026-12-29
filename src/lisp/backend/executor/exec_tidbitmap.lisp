@@ -30,60 +30,98 @@ A new scan, including a sibling partition, always gets its own identity."
              (+ (maxalign +size-of-heap-tuple-header+) +size-of-item-id+)))
   "One past MaxHeapTuplesPerPage. Only offsets below this bound use the packed slots.")
 
-(defstruct (tid-bitmap (:constructor %make-tid-bitmap (owner pages singles entries capacity bytes)))
+(defstruct (tid-bitmap (:constructor %make-tid-bitmap (owner pages singles slots entries capacity bytes)))
   owner (pages nil :type (or null simple-bit-vector))
   (singles nil :type (or null (simple-array (unsigned-byte 8) (*)) (simple-array (unsigned-byte 16) (*))))
+  (slots nil :type (or null (simple-array (unsigned-byte 32) (*))))
+  (assigned 0 :type fixnum)
   (entries nil :type (or null (simple-array (unsigned-byte 32) (*))))
   (capacity 0 :type fixnum) (count 0 :type fixnum) (bytes 0 :type fixnum))
+
+(defun tbm-array-bytes (payload)
+  "Charge an SBCL specialized vector before reserving it. ANALYZE's
+sample estimate takes an existing array and uses a conservative header."
+  (+ 16 (align-up payload 16)))
 
 (defun tbm-layout (blocks budget)
   "Return bitset capacity, charged bytes and bytes per singleton.
 When the bitsets would collide, try to retain one offset per block.
 One byte suffices for the first 127 offsets on a large, wide heap.
 Higher offsets can still claim a bitset."
-  (let ((directory (+ 16 (align-up (ceiling blocks 8) 16))))
+  (let ((directory (tbm-array-bytes (ceiling blocks 8))))
     (if (or (zerop blocks) (< budget directory))
         (values 0 0 0)
         (let* ((available (max 0 (logandc2 (- budget directory 16) 15)))
                (stride (* 4 +tbm-stride+))
                (width (cond ((>= available (* stride blocks)) 0)
-                            ((>= available (+ stride 16 (align-up (* blocks 2) 16))) 2)
-                            ((>= available (+ stride 16 (align-up blocks 16))) 1)
+                            ((>= available (+ stride (tbm-array-bytes (* blocks 2)))) 2)
+                            ((>= available (+ stride (tbm-array-bytes blocks))) 1)
                             (t 0)))
-               (reserve (if (plusp width) (+ 16 (align-up (* blocks width) 16)) 0))
+               (reserve (if (plusp width) (tbm-array-bytes (* blocks width)) 0))
                (capacity (min blocks (floor (- available reserve) stride)))
-               (bitsets (if (plusp capacity) (+ 16 (align-up (* capacity stride) 16)) 0)))
+               (bitsets (if (plusp capacity) (tbm-array-bytes (* capacity stride)) 0)))
           (values capacity (+ directory reserve bitsets) width)))))
 
-(defun tbm-create (owner budget)
+(defun tbm-entry-array (count)
+  (make-array (* count +tbm-stride+) :element-type '(unsigned-byte 32) :initial-element 0))
+
+(defun tbm-initial-layout (blocks budget expected capacity bytes)
+  "Return the initial number of bitsets and any extra charge. For
+sparse input leave some headroom for estimation error. At growth both
+vectors and the one-based block directory must fit in the original share.
+Keep direct mapping if there is no initial saving, or if it would cost
+even a single exact slot."
+  (when (and expected (= blocks capacity) (< expected blocks))
+    (let* ((initial (max 1 (* 2 expected)))
+           (prefix (tbm-array-bytes (* initial 4 +tbm-stride+)))
+           (slots (tbm-array-bytes (* blocks 4)))
+           (extra (+ prefix slots)))
+      (when (and (< extra (* capacity 4 +tbm-stride+)) (<= (+ bytes extra) budget))
+        (return-from tbm-initial-layout (values initial extra)))))
+  (values capacity 0))
+
+(defun tbm-create (owner budget &optional expected)
   "Charge the candidate arrays, including their two-word SBCL headers
 and alignment, before allocation. The fixed scan descriptors have no
 per-candidate state. VACUUM's growable offset sets cannot bound the
 directory or discard offsets, since removing a live TID is never safe."
   (let ((blocks (tbm-owner-blocks owner)))
     (multiple-value-bind (capacity bytes width) (tbm-layout blocks budget)
-      (%make-tid-bitmap
-       owner (when (plusp bytes) (make-array blocks :element-type 'bit :initial-element 0))
-       (case width
-         (1 (make-array blocks :element-type '(unsigned-byte 8) :initial-element 0))
-         (2 (make-array blocks :element-type '(unsigned-byte 16) :initial-element 0)))
-       (when (plusp capacity)
-         (make-array (* capacity +tbm-stride+) :element-type '(unsigned-byte 32) :initial-element 0))
-       capacity bytes))))
+      (multiple-value-bind (initial extra) (tbm-initial-layout blocks budget expected capacity bytes)
+        (%make-tid-bitmap
+         owner (when (plusp bytes) (make-array blocks :element-type 'bit :initial-element 0))
+         (case width
+           (1 (make-array blocks :element-type '(unsigned-byte 8) :initial-element 0))
+           (2 (make-array blocks :element-type '(unsigned-byte 16) :initial-element 0)))
+         (when (plusp extra) (make-array blocks :element-type '(unsigned-byte 32) :initial-element 0))
+         (when (plusp initial) (tbm-entry-array initial))
+         capacity (+ bytes extra))))))
+
+(defun tbm-release-arrays (map)
+  (setf (tid-bitmap-pages map) nil (tid-bitmap-singles map) nil (tid-bitmap-entries map) nil
+        (tid-bitmap-slots map) nil (tid-bitmap-assigned map) 0 (tid-bitmap-capacity map) 0))
 
 (defun tbm-close (map)
-  (setf (tid-bitmap-pages map) nil (tid-bitmap-singles map) nil (tid-bitmap-entries map) nil
-        (tid-bitmap-owner map) nil (tid-bitmap-capacity map) 0 (tid-bitmap-count map) 0))
+  (tbm-release-arrays map)
+  (setf (tid-bitmap-owner map) nil (tid-bitmap-count map) 0))
 
 (declaim (inline tbm-all-pages-p tbm-slot tbm-exact-slot tbm-page-present-p))
 
 (defun tbm-all-pages-p (map)
   (and (null (tid-bitmap-pages map)) (plusp (tid-bitmap-count map))))
 
-(defun tbm-slot (map block)
-  (let ((capacity (tid-bitmap-capacity map)))
-    (when (plusp capacity)
-      (* +tbm-stride+ (if (< block capacity) block (mod block capacity))))))
+(defun tbm-slot (map block &optional create-p)
+  "Look up BLOCK in the sparse one-based slot directory. Zero means
+unassigned. Direct maps derive the slot from the block number."
+  (let ((slots (tid-bitmap-slots map))
+        (capacity (tid-bitmap-capacity map)))
+    (cond (slots
+           (let ((ordinal (aref slots block)))
+             (when (and create-p (zerop ordinal))
+               (setf ordinal (tbm-assign-slot map slots block)))
+             (when (plusp ordinal) (* +tbm-stride+ (1- ordinal)))))
+          ((plusp capacity)
+           (* +tbm-stride+ (if (< block capacity) block (mod block capacity)))))))
 
 (defun tbm-exact-slot (map block)
   "A nonnegative slot addresses a bitset. A negative slot encodes one
@@ -105,8 +143,8 @@ offset shifted left by one, with the low bit reserved for recheck."
 
 (defun tbm-mark-all (map)
   "A bitmap without a directory is empty until the first candidate."
-  (setf (tid-bitmap-pages map) nil (tid-bitmap-singles map) nil (tid-bitmap-entries map) nil
-        (tid-bitmap-capacity map) 0 (tid-bitmap-count map) (tbm-owner-blocks (tid-bitmap-owner map)))
+  (tbm-release-arrays map)
+  (setf (tid-bitmap-count map) (tbm-owner-blocks (tid-bitmap-owner map)))
   nil)
 
 (declaim (inline tbm-set-offset))
@@ -115,11 +153,24 @@ offset shifted left by one, with the low bit reserved for recheck."
   (let ((index (+ slot 1 (ash offset -5))))
     (setf (aref entries index) (logior (aref entries index) (ash 1 (logand offset 31))))))
 
-(defun tbm-reset-slot (map block)
-  "Claim the direct-mapped slot for BLOCK. Displacement leaves the former
-owner's membership bit set, so that page becomes lossy and is rechecked."
-  (let ((slot (tbm-slot map block))
+(defun tbm-assign-slot (map slots block)
+  "Assign a new one-based slot on first use of BLOCK. Keep its ordinal
+even across removal and reinsertion. Grow once to the charged capacity
+if the estimate was low."
+  (let ((next (tid-bitmap-assigned map))
         (entries (tid-bitmap-entries map)))
+    (when (= (* next +tbm-stride+) (length entries))
+      (setf (tid-bitmap-entries map)
+            (replace (tbm-entry-array (tid-bitmap-capacity map)) entries)))
+    (setf (aref slots block) (1+ next)
+          (tid-bitmap-assigned map) (1+ next))))
+
+(defun tbm-reset-slot (map block)
+  "Claim and clear the slot for BLOCK, including a reused dropped slot.
+Displacement leaves the former owner's membership bit set, so that page
+becomes lossy and is rechecked."
+  (let* ((slot (tbm-slot map block t))
+         (entries (tid-bitmap-entries map)))
     (when slot
       (setf (aref entries slot) (1+ block))
       (fill entries 0 :start (1+ slot) :end (+ slot +tbm-stride+))
@@ -231,10 +282,11 @@ the destination was lossy, recover the other set only in a free slot."
                  (tbm-add-tid map block offset again)))
              (return-from tbm-intersect-page)))
           ((not slot)
-           (let ((free (and in (tbm-slot map block))))
-             (when (and free (zerop (aref x free)))
-               (replace x y :start1 free :end1 (+ free +tbm-stride+) :start2 in)
-               (tbm-set-offset x free 0)))
+           (let* ((free (and in (tbm-slot map block t)))
+                  (target (tid-bitmap-entries map)))
+             (when (and free (zerop (aref target free)))
+               (replace target y :start1 free :end1 (+ free +tbm-stride+) :start2 in)
+               (tbm-set-offset target free 0)))
            (return-from tbm-intersect-page))
           ((not in)
            (tbm-set-offset x slot 0)

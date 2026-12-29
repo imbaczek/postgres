@@ -291,21 +291,28 @@ per token, even when some postings are absent."
   (+ 64 (* (+ +blcksz+ 16 64 16 16) (length (gin-query-tokens query)))))
 
 (defun bitmap-workspace (input budget)
-  "Return the allowance per map and the reservation for posting cursors.
-The collectors run serially. Only the largest GIN query overlaps the
-maps. With no room for a directory, skip the GIN open entirely."
+  "Return each map's share, the largest posting workspace and an
+estimate of the largest fraction collected in one map. AND may shrink
+its result only after both arms have been built. OR can put both sets
+of TIDs in the same map. Use the maximum arm estimate for AND and the
+sum for OR. Estimates choose initial allocation and never limit precision.
+Only one GIN cursor set runs at a time."
   (let ((maps 1) (scratch 0))
     (labels ((visit (path)
                (if (eq (select-scan-path-kind path) :index-scan)
-                   (when (eq :gin (pg-index-method (select-scan-path-index path)))
-                     (setf scratch (max scratch (gin-query-workspace-bytes (select-scan-path-key path)))))
                    (progn
+                     (when (eq :gin (pg-index-method (select-scan-path-index path)))
+                       (setf scratch (max scratch (gin-query-workspace-bytes (select-scan-path-key path)))))
+                     (or (select-scan-path-selectivity path) 1.0d0))
+                   (destructuring-bind (left right) (select-scan-path-key path)
                      (unless (bitmap-direct-union-p path) (incf maps))
-                     (mapc #'visit (select-scan-path-key path))))))
-      (visit input))
-    (if (< scratch budget)
-        (values (floor (- budget scratch) maps) scratch)
-        (values 0 0))))
+                     (if (eq (select-scan-path-kind path) :bitmap-or)
+                         (+ (visit left) (visit right))
+                         (max (visit left) (visit right)))))))
+      (let ((fraction (visit input)))
+        (if (< scratch budget)
+            (values (floor (- budget scratch) maps) scratch fraction)
+            (values 0 0))))))
 
 (defun bitmap-leaf-count (input)
   "Count probes against the planner's limit, including direct OR arms."

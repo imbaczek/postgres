@@ -5,8 +5,8 @@
 (defun test-tbm-owner (blocks)
   (make-tbm-owner (make-pg-class :oid 17 :relfilenode 29) (make-snapshot-struct) blocks))
 
-(defun test-tbm-load (owner bytes mask width &optional reverse-p)
-  (let ((map (tbm-create owner bytes))
+(defun test-tbm-load (owner bytes mask width &optional reverse-p expected-pages)
+  (let ((map (tbm-create owner bytes expected-pages))
         (size (* width (tbm-owner-blocks owner))))
     (dotimes (i size map)
       (let ((bit (if reverse-p (- size i 1) i)))
@@ -14,6 +14,52 @@
           (multiple-value-bind (block offset) (floor bit width)
             (tbm-add-tid map block (1+ offset))
             (tbm-add-tid map block (1+ offset))))))))
+
+(defun test-tbm-storage-bytes (map)
+  (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-singles map) (tid-bitmap-slots map) (tid-bitmap-entries map))
+        when array sum (sb-ext:primitive-object-size array)))
+
+(rove:deftest tid-bitmap-sparse-slot-growth
+    (let* ((owner (test-tbm-owner 1025))
+           (map (tbm-create owner 65536 1))
+           (right (tbm-create owner 65536))
+           (charge (tid-bitmap-bytes map))
+           (initial (tid-bitmap-entries map)))
+      (rove:ok (tid-bitmap-slots map))
+      (rove:ok (< (test-tbm-storage-bytes map) charge))
+      (rove:ok (not (tid-bitmap-slots (tbm-create owner (1- charge) 1))))
+      (rove:ok (tid-bitmap-slots (tbm-create owner charge 1)))
+      (dolist (i '(1024 3))
+        (let ((offset (if (= i 3) 2 291)))
+          (tbm-add-tid map i offset)
+          (tbm-add-tid map i offset t))
+        (tbm-add-tid right i 291))
+      (tbm-drop-page map 3 (tbm-exact-slot map 3))
+      (tbm-add-tid map 3 291 t)
+      (rove:ok (= 291 (tbm-next-offset map (tbm-exact-slot map 3) 1)))
+      (rove:ok (eq initial (tid-bitmap-entries map)))
+      ;; A whole-page destination needs the right bitset, plus recheck.
+      (tbm-add-page map 17)
+      (tbm-add-tid right 17 2)
+      (tbm-add-tid right 17 291)
+      (tbm-combine map right :and)
+      (rove:ok (not (eq initial (tid-bitmap-entries map))))
+      (rove:ok (= (+ (test-tbm-storage-bytes map) (sb-ext:primitive-object-size initial)) charge))
+      (multiple-value-bind (block slot again) (tbm-next-page map 17)
+        (rove:ok (and (= block 17) slot again (= 2 (tbm-next-offset map slot 1))
+                      (= 291 (tbm-next-offset map slot 3)))))
+      (rove:ok (not (nth-value 2 (tbm-next-page right 17))))
+      (dolist (i '(3 1024))
+        (multiple-value-bind (block slot again) (tbm-next-page map i)
+          (rove:ok (and (= block i) slot again (= 291 (tbm-next-offset map slot 1))))))
+      (tbm-close map)
+      (rove:ok (zerop (test-tbm-storage-bytes map)))
+      (let ((fallback (tbm-create owner charge 1)))
+        (tbm-add-tid fallback 3 2)
+        (tbm-mark-all fallback)
+        (rove:ok (and (tbm-all-pages-p fallback) (zerop (test-tbm-storage-bytes fallback))))
+        (tbm-close fallback))
+      (tbm-close right)))
 
 (rove:deftest tid-bitmap-admission-and-budget
     (let* ((owner (test-tbm-owner 1025))
@@ -27,11 +73,10 @@
       (incf (pg-class-heap-generation table))
       (rove:ok (rove:signals (check-tbm-owner owner table snapshot) 'error))
       (rove:ok
-       (loop for budget in '(0 159 160 161 207 224 256 512 1536 4096 65536)
+       (loop for budget in '(0 159 160 161 207 224 256 512 1536 4096 45279 45280 65536)
              for map = (tbm-create owner budget)
-             for actual = (loop for array in (list (tid-bitmap-pages map) (tid-bitmap-singles map) (tid-bitmap-entries map))
-                                when array sum (sb-ext:primitive-object-size array))
-             always (and (= actual (tid-bitmap-bytes map)) (<= actual budget))))))
+             always (and (= (test-tbm-storage-bytes map) (tid-bitmap-bytes map))
+                         (<= (tid-bitmap-bytes map) budget))))))
 
 (defun test-tbm-mask (map width)
   "Check physical order and duplicate suppression while reconstructing a plain set."
@@ -56,9 +101,9 @@
     (assert (= pages (tid-bitmap-count map)))
     result))
 
-(defun test-tbm-algebra (owner bytes other-bytes width x y op)
-  (let* ((a (test-tbm-load owner bytes x width))
-         (b (test-tbm-load owner other-bytes y width t))
+(defun test-tbm-algebra (owner bytes other-bytes width x y op &optional expected-pages)
+  (let* ((a (test-tbm-load owner bytes x width nil expected-pages))
+         (b (test-tbm-load owner other-bytes y width t expected-pages))
          (expected (if (eq op :and) (logand x y) (logior x y)))
          (before (test-tbm-mask b width)))
     (tbm-combine a b op)
@@ -151,6 +196,43 @@
                       (lambda (row)
                         (when (eql (aref (htup-values row) 1) 1) (push (aref (htup-values row) 0) result))))
     (sort result #'<)))
+
+(rove:deftest bitmap-sparse-nested-growth
+    (call-with-bitmap-heap
+     (lambda (table leaf)
+       (let ((expected (bitmap-fixture-ids table (make-select-scan-path))))
+         (rove:ok (plusp (length expected)))
+         (flet ((probe (key)
+                  ;; Underestimate each arm so even the temporary maps grow.
+                  (let ((path (copy-select-scan-path leaf)))
+                    (setf (select-scan-path-selectivity path) (/ 0.25d0 (table-row-estimate table))
+                          (select-scan-path-key path) (encode-index-key (list key) '(:int4)))
+                    path))
+                (check-tree (tree maps)
+                  (let* ((path (make-select-scan-path :kind :bitmap-heap-scan :key tree))
+                         (stats (make-bitmap-scan-stats))
+                         (scan (open-bitmap-heap table path *current-snapshot* nil 65536 stats))
+                         (map (bitmap-heap-map scan)))
+                    (unwind-protect
+                         (progn
+                           (rove:ok (tid-bitmap-slots map))
+                           (rove:ok (= (tid-bitmap-assigned map) 64))
+                           (rove:ok (= (bitmap-scan-stats-bytes stats) (* maps (tid-bitmap-bytes map))))
+                           (rove:ok (equal expected
+                                           (loop for (page nil nil nil block slot) =
+                                                                                   (multiple-value-list (bitmap-heap-next scan))
+                                                 while page collect (+ (* 48 block) slot))))
+                           (rove:ok (= 64 (bitmap-scan-stats-exact stats)))
+                           (rove:ok (zerop (bitmap-scan-stats-lossy stats))))
+                      (close-bitmap-heap scan))
+                    (rove:ok (zerop (test-tbm-storage-bytes map))))))
+           (check-tree (bitmap-pair :bitmap-and
+                                    (bitmap-pair :bitmap-or (probe 2) (probe 1))
+                                    (bitmap-pair :bitmap-or (probe 0) (probe 1))) 2)
+           ;; A disjoint intersection must leave the other OR arm intact.
+           (let ((both (bitmap-pair :bitmap-and (probe 0) (probe 2))))
+             (check-tree (bitmap-pair :bitmap-or (probe 1) both) 3)
+             (check-tree (bitmap-pair :bitmap-or both (probe 1)) 2)))))))
 
 (rove:deftest bitmap-nested-budget
     (call-with-bitmap-heap
@@ -332,7 +414,11 @@
     (and (test-tbm-algebra owner a b 2 x y :and)
          (test-tbm-algebra owner a b 2 x y :or)
          (test-tbm-algebra owner 4096 4096 2 x y :and)
-         (test-tbm-algebra owner 4096 4096 2 x y :or))))
+         (test-tbm-algebra owner 4096 4096 2 x y :or)
+         (test-tbm-algebra owner 4096 4096 2 x y :and 1)
+         (test-tbm-algebra owner 4096 4096 2 x y :or 1)
+         (test-tbm-algebra owner 4096 b 2 x y :or 1)
+         (test-tbm-algebra owner a 4096 2 x y :and 1))))
 
 (rove:deftest tid-bitmap-exhaustive-algebra
     (let ((owner (test-tbm-owner 3)))
