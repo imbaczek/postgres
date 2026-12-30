@@ -92,7 +92,7 @@
                                (pg::*wal-storage-incarnation* (gensym "FIXTURE-WAL-"))
                                (pg::*backend-registry* (make-hash-table :test #'eql))
                                (pg::*shutdown-abandoned-backends* nil)
-                               (pg::*wal-fpw-state* nil)
+                               (pg::*wal-fpw-state* nil) (pg::*wal-outcome-max-time* nil)
                                (pg::*wal-logical-policy* nil)
                                (pg::*wal-logical-info* nil)
                                (pg::*wal-logical-info-disable-pending* nil)
@@ -446,19 +446,30 @@ The failed process's health flags do not survive a crash."
         (ok (equal '(:storage-error t t t)
                    (direct-publication-termination-test kind fault))))))
 
+(defun xid-session-abort-p (start xid)
+  "Check the WAL appended by END-BACKEND-SESSION after the allocation itself."
+  (let ((records nil))
+    (pg::wal-scan (lambda (record) (push record records)) start)
+    (and (equal (list pg::+wal-record-abort+ pg::+wal-record-batch-start+)
+                (mapcar #'pg::wal-record-type records))
+         (= (pg::wal-record-end (first records)) pg::*wal-end-lsn* pg::*wal-durable-lsn*)
+         (equal (list :abort xid pg::*wal-outcome-max-time* nil nil)
+                (multiple-value-list (pg::wal-record-outcome (first records)))))))
+
 (defun xid-owner-termination-test (fast)
   (let* ((ready (sb-thread:make-semaphore))
          (release (sb-thread:make-semaphore))
          (backend (pg::make-backend :pid 98767 :state :in-progress :read-only nil))
          (original (symbol-function 'pg::xid-allocate-under-lock))
-         (allocated nil) (owner-at-barrier nil) (thread nil))
+         (allocated nil) (at-allocation nil) (owner-at-barrier nil) (thread nil))
     (unwind-protect
          (progn
            (setf (symbol-function 'pg::xid-allocate-under-lock)
                  (lambda (&rest arguments)
                    (let ((xid (apply original arguments)))
                      (when (eq pg::*backend* backend)
-                       (setf allocated xid owner-at-barrier (pg::backend-xid backend))
+                       (setf allocated xid owner-at-barrier (pg::backend-xid backend)
+                             at-allocation pg::*wal-end-lsn*)
                        (sb-thread:signal-semaphore ready)
                        (unless (sb-thread:wait-on-semaphore release :timeout 10)
                          (error "XID ownership barrier expired")))
@@ -491,8 +502,9 @@ The failed process's health flags do not survive a crash."
                                      (not pg::*wal-poisoned*)
                                      (= pg::*next-xid* (1+ allocated))
                                      (= (pg::clog-get allocated) pg::+clog-aborted+)
-                                     (if fast (= before pg::*wal-end-lsn*)
-                                         (< before pg::*wal-end-lsn*))))))))))
+                                     (cond ((= before at-allocation) :preallocated)
+                                           ((< before at-allocation) :reserved))
+                                     (when (xid-session-abort-p at-allocation allocated) :aborted)))))))))
                   :name "XID owner termination"))
            (setf (pg::backend-thread backend) thread)
            (assert (sb-thread:wait-on-semaphore ready :timeout 10))
@@ -504,10 +516,10 @@ The failed process's health flags do not survive a crash."
       (setf (symbol-function 'pg::xid-allocate-under-lock) original))))
 
 (deftest fast-xid-allocation-publishes-backend-owner-before-interruptible-return
-    (ok (equal '("57P01" t t t t t t t t) (xid-owner-termination-test t))))
+    (ok (equal '("57P01" t t t t t t t :preallocated :aborted) (xid-owner-termination-test t))))
 
 (deftest reserved-xid-allocation-publishes-backend-owner-before-interruptible-return
-    (ok (equal '("57P01" t t t t t t t t) (xid-owner-termination-test nil))))
+    (ok (equal '("57P01" t t t t t t t :reserved :aborted) (xid-owner-termination-test nil))))
 
 (deftest xid-owner-refusal-does-not-reserve-or-consume-capacity
     (dolist (owner (list :invalid (pg::make-backend :read-only nil :xid 99)))
@@ -531,9 +543,10 @@ The failed process's health flags do not survive a crash."
          (ok (intake-fails-p (lambda () (pg::assign-xid owner))))
          (let ((pg::*backend* owner))
            (ok (= xid (pg::get-current-xid) (pg::get-current-xid)))
+           (ok (= before pg::*wal-end-lsn*))
            (pg::end-backend-session))
          (ok (= 4 pg::*next-xid*))
-         (ok (= before pg::*wal-end-lsn*))
+         (ok (xid-session-abort-p before xid))
          (ok (null pg::*active-xids*))
          (ok (zerop (hash-table-count pg::*logical-capture-xid-modes*)))))))
 
@@ -720,13 +733,14 @@ The failed process's health flags do not survive a crash."
          (pg::wal-checkpoint-core)
          (let* ((snapshot (copy-tree pg::*wal-checkpoint-snapshot*))
                 (fields (multiple-value-list (pg::wal-read-control-fields)))
-                (record (pg::wal-read-checkpoint-record 128 304)))
+                (record (pg::wal-read-checkpoint-record 128 312)))
            (ok (= 128 (getf snapshot :start)))
-           (ok (= 304 (getf snapshot :end) pg::*wal-durable-lsn*))
-           ;; Resource payload includes the disabled commit-timestamp XID pair.
+           (ok (= 312 (getf snapshot :end) pg::*wal-durable-lsn*))
+           ;; The native checkpoint also stores the outcome clock for PITR.
+           (ok (= pg::+wal-empty-outcome-time+ (getf snapshot :outcome-max-time)))
            (ok (= 0 (getf snapshot :oldest-commit-ts-xid)
                   (getf snapshot :newest-commit-ts-xid)))
-           (ok (= 144 (length (pg::wal-record-payload record))))
+           (ok (= 152 (length (pg::wal-record-payload record))))
            (ok (equal snapshot (pg::wal-checkpoint-record-snapshot record)))
            (ok (equal snapshot (third fields)))
            (ok (= 96 (getf snapshot :resource-lsn)))
@@ -740,7 +754,7 @@ The failed process's health flags do not survive a crash."
                   (pg::physical-recovery-check-checkpoint-resources snapshot pg::*wal-control-metadata*))))
            (pg::wal-checkpoint-core)
            (ok (equal '(50 4 5 0 64) (getf pg::*wal-checkpoint-snapshot* :resource-parameters)))
-           (ok (= 400 (getf pg::*wal-checkpoint-snapshot* :resource-lsn))))))))
+           (ok (= 408 (getf pg::*wal-checkpoint-snapshot* :resource-lsn))))))))
 
 (deftest resource-checkpoint-placement-plans-the-extension-before-rotation
     (let* ((cursor (- pg::+wal-segment-size+ 160))
