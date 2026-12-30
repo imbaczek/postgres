@@ -179,6 +179,7 @@ jobs:
             ${{ runner.temp }}/pg-client-16-matrix.log
             ${{ runner.temp }}/pg-wire/wire.log
             ${{ runner.temp }}/pg-wire/**/pg-defaults-checks-aggregates.*/*.log
+              ${{ runner.temp }}/pg-wire/**/server.log
             ${{ runner.temp }}/pg-dml/dml.log
             ${{ runner.temp }}/pg-dml/**/pg-dml.*/*.log
             ${{ runner.temp }}/pg-portals/portals.log

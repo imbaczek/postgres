@@ -61,7 +61,9 @@ class OwnedLisp:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise RuntimeError(f"test server exited; see {self.root / 'server.log'}")
+                log_path = self.root / "server.log"
+                tail = log_path.read_text(errors="replace")[-4096:]
+                raise RuntimeError(f"test server exited; see {log_path}\n{tail}")
             # The private control socket appears near the end of startup.
             # Use it only to defer ss. Require both the owned SQL listener
             # and a successful query before handing the port to the test.
