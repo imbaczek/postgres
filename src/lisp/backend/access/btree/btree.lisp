@@ -2017,6 +2017,7 @@ Include alignment and line pointers in either case. Signal 54000 if no split fit
 (defun btree-plain-leaf-items-valid-p (page count &optional allow-tuples-p)
   "Check every line pointer and entry shape before a plain-key insertion.
 The pinned path shares the portable bounds checks across direct word loads."
+  (declare (inline page-u16 page-upper) (optimize (speed 3)))
   (let ((upper (page-upper page)))
     (macrolet ((valid-item-p (upper start flags len read-field allow-tuples-p)
                  `(and (= ,flags +lp-normal+)

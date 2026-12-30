@@ -2131,7 +2131,7 @@ values vector instead of an HTUP and must consume it before returning.
 Only this private buffer path accepts an INLINE-TEXT-READER for DEFORM-HEAP-TUPLE.
 With TID-ONLY-P, pass the block and line-pointer number of each visible raw match as two
 arguments. The caller must retain its snapshot while using these locations.
-CLAIM-PAGES-P lets a batched DELETE consult private read-ahead again
+CLAIM-PAGES-P lets batched writers consult private read-ahead again
 when taking an owned copy of a page to edit.
 BLOCKS may restrict a scan to a sorted list of distinct heap blocks after
 a bounded index probe. An empty list means no matches. A function
@@ -2141,7 +2141,6 @@ supplies distinct blocks in order and returns NIL at end of scan."
   (let* ((nblocks (when (eq blocks :all) (buf-nblocks relfilenode)))
          (handle (make-buf-page-handle))
          (window (when nblocks (make-sequential-scan-window nblocks)))
-         ;; Only single-page DELETE claims regularly revisit these blocks.
          (*smgr-claim-window* (and claim-pages-p window))
          ;; Only the current writer's retained snapshot can use this shortcut.
          ;; Newly created map pages can be ignored for the rest of the scan.
@@ -2153,6 +2152,11 @@ supplies distinct blocks in order and returns NIL at end of scan."
                           (not (current-relation-replacement relfilenode :visibility)))
                      (* +vm-heap-blocks-per-page+ (buf-nblocks relfilenode :visibility))
                      0))
+         ;; Per-tuple visibility checks cost less on sparse pages than
+         ;; pinning the heap and map together. Predict that cost from
+         ;; the average density so far. The paths cross at about 40 line
+         ;; pointers per page. Density never certifies visibility.
+         (density 0)
          (fixed-layout (and row-buffer (null decode-through) (make-fixed-heap-row-layout columns))))
     (flet ((scan-block (block)
              ;; A full page of dead rows or raw-filter misses never calls
@@ -2160,9 +2164,11 @@ supplies distinct blocks in order and returns NIL at end of scan."
              (check-for-interrupts)
              (unwind-protect
                   (multiple-value-bind (page visible)
-                      (if (< block mapped)
+                      (if (and (< block mapped) (>= density 0))
                           (acquire-delete-scan-page handle relfilenode block window)
                           (buf-acquire-scan-page handle relfilenode block window))
+                    (when (and window (plusp mapped) page)
+                      (incf density (- (page-lp-count page) 40)))
                     (when (and page
                                (eq :stop
                                    (if visible

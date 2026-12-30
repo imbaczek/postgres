@@ -197,6 +197,95 @@
             (rove:ok (not (every #'inline-update-assignment-p
                                  (assignments "UPDATE dst SET v=v||current_setting('work_mem')"))))))))
 
+(defun test-dml-page-range (condition type values &optional (combined-p t))
+  (with-joined-dml-test-catalog
+      (let ((columns (pg-class-columns (gethash "dst" (database-tables database)))))
+        (setf (pg-column-type (aref columns 0)) type)
+        (let* ((sql (concatenate 'string "DELETE FROM dst WHERE " condition))
+               (prepared (prepare-dml-subqueries (first (parse-statements sql))))
+               (where (or (getf prepared :dml-row-where) (getf prepared :where)))
+               (filter (prepare-dml-prefix-filter
+                        columns where (lambda (row)
+                                        (unless (eq (aref row 0) +null+)
+                                          (error "Canonical integer row reached the scalar fallback"))
+                                        (true-p (eval-expr where row))))))
+          (and filter
+               (eql combined-p (not (null (nth-value 1 (dml-integer-page-tests where)))))
+               (loop for value in values
+                     for row = (vector value 1)
+                     for bytes = (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)
+                     always (eql (true-p (eval-expr where row))
+                                 (funcall filter bytes 0 (length bytes)
+                                          (page-u16 bytes +heap-tuple-infomask-off+)))))))))
+
+(cl-spec:defproperty dml-page-range-matches-expression
+    ((lo (range integer -300 300)) (hi (range integer -300 300))
+                                   (flags (range integer 0 11)))
+  (:about dml-integer-page-tests)
+  (:trials (:normal 64))
+  (let ((type (aref #(:int2 :int4 :int8) (ash flags -2))))
+    (test-dml-page-range
+     (format nil "~d ~a id AND id ~a ~d AND id%5<>-2" lo
+             (if (logbitp 0 flags) "<" "<=") (if (logbitp 1 flags) "<" "<=") hi)
+     type (list (1- lo) lo (1+ lo) (1- hi) hi (1+ hi) -2 0 +null+))))
+
+(rove:deftest dml-range-bounds-and-residuals
+    (unit-check-property 'dml-page-range-matches-expression)
+  (rove:ok (test-dml-page-range "id::bigint < 8 AND -2 <= id::bigint" :int2
+                                (list -4 -2 -1 1 4 9 +null+)))
+  (dolist (condition '("id>9223372036854775807 AND id>=0"
+                       "id < -9223372036854775808 AND id<>0"
+                       "id >= -10 AND 5>id AND id>=-4 AND -2=id%3"
+                       "id<>1 AND 9223372036854775806 < id"))
+    (rove:ok (test-dml-page-range condition :int8
+                                  (list +int8-min+ -11 -5 -4 -2 0 1 4 5 +int8-max+ +null+))
+             condition))
+  (dolist (condition '("id>0 AND v<3" "id%3<>1 AND id=2"))
+    (rove:ok (test-dml-page-range condition :int8 (list -2 0 1 2 +null+) nil) condition)))
+
+(rove:deftest delete-density-cannot-carry-visibility-between-pages
+    ;; Pages 2 and 3 contain this command's own inserts. One immediately
+    ;; follows two sparse pages and one follows a dense page.
+    (with-smgr-test-store
+        (with-joined-dml-test-catalog
+            (let* ((*wal-ready* nil)
+                   (*smgr-clean-limit-pages* 0)
+                   (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 1))
+                   (table (gethash "dst" (database-tables database)))
+                   (columns (pg-class-columns table))
+                   (node (pg-class-relfilenode table))
+                   (acquire (symbol-function 'acquire-delete-scan-page))
+                   (mapped nil)
+                   (seen (vector 0 0 0 0 0 0)))
+              (smgr-create node)
+              (setf (backend-xid *backend*) 44)
+              (loop for count in '(2 3 130 1 100 2) for block from 0
+                    for page = (page-init)
+                    do (loop for slot from 1 to count
+                             for tuple = (form-heap-tuple (vector slot block) columns
+                                                          (if (and (member block '(2 3)) (= slot 1))
+                                                              44 +frozen-xid+) 0 1 0 0)
+                             do (heap-page-add-tuple page tuple block nil))
+                       (smgr-write node block page)
+                       (unless (member block '(2 3)) (visibilitymap-mark-visible node block)))
+              (let ((*wal-ready* t))
+                (flet ((protect (registration)
+                         (sb-thread:with-mutex (*xid-lock*)
+                           (register-active-snapshot *current-snapshot* registration))))
+                  (with-statement-snapshot (snapshot #'protect)
+                    (unwind-protect
+                         (progn
+                           (setf (symbol-function 'acquire-delete-scan-page)
+                                 (lambda (handle node block &optional window)
+                                   (push block mapped)
+                                   (funcall acquire handle node block window)))
+                           (heapam-scan node columns *current-snapshot*
+                                        (lambda (block slot) (declare (ignore slot)) (incf (aref seen block)))
+                                        :tid-only-p t :claim-pages-p t))
+                      (setf (symbol-function 'acquire-delete-scan-page) acquire)))))
+              (rove:ok (equalp seen #(2 3 129 0 100 2)))
+              (rove:ok (equal (nreverse mapped) '(0 3 5)))))))
+
 (rove:deftest delete-batches-with-nonthrowing-integer-qualifications
     (with-joined-dml-test-catalog
         (flet ((batchable-p (sql)

@@ -527,7 +527,8 @@ snapshot sees more than one candidate."
   "Bind one signed comparison after BATCH-INTEGER-QUALIFICATION-P has
 proved casts preserve the input and any remainder divisor is positive.
 The scalar column filter expects a bare column. Here the page reader can
-feed either the column or its signed remainder straight to the operator."
+feed either the column or its signed remainder straight to the operator.
+Only a direct comparison can also supply a bound for the column."
   (when (eq (first where) :binop)
     (flet ((uncast (form)
              (loop while (eq (first form) :cast) do (setf form (second form)))
@@ -541,21 +542,46 @@ feed either the column or its signed remainder straight to the operator."
              (column (if remainder-p (uncast (third term)) term))
              (divisor (when remainder-p (second (uncast (fourth term))))))
         (when (and (eq (first column) :col) (eq (first literal) :const))
-          (let ((test (signed-integer-filter-operator (second where) reverse-p))
-                (constant (second literal)))
-            (cons (1- (second column))
-                  (if divisor
-                      (lambda (value) (funcall test (rem value divisor) constant))
-                      (lambda (value) (funcall test value constant))))))))))
+          (multiple-value-bind (test order) (signed-integer-filter-operator (second where) reverse-p)
+            (let ((constant (second literal)))
+              (values (cons (1- (second column))
+                            (if divisor
+                                (lambda (value) (funcall test (rem value divisor) constant))
+                                (lambda (value) (funcall test value constant))))
+                      (unless divisor order) constant))))))))
+
+(defun dml-integer-page-tests (where)
+  "Bind each conjunct once. Also return a combined test for comparisons on
+the same column. BATCH-INTEGER-QUALIFICATION-P has excluded errors and
+side effects, so checking the range before the residuals is safe."
+  (let ((bindings nil) (other nil) (lo +int8-min+) (hi +int8-max+))
+    (dolist (term (where-conjuncts where))
+      (multiple-value-bind (binding order n) (dml-integer-page-binding term)
+        (unless binding (return-from dml-integer-page-tests nil))
+        (push binding bindings)
+        (case order
+          (<  (setf hi (min hi (1- n))))
+          (<= (setf hi (min hi n)))
+          (>  (setf lo (max lo (1+ n))))
+          (>= (setf lo (max lo n)))
+          (t (push (cdr binding) other)))))
+    (setf bindings (nreverse bindings))
+    (values bindings
+            (when (and (cdr bindings) (loop for (slot) in bindings always (= slot (caar bindings))))
+              (cond ((> lo hi) (constantly nil))
+                    ((or (> lo +int8-min+) (< hi +int8-max+))
+                     (lambda (value)
+                       (declare (type (signed-byte 64) value) (optimize (speed 3)))
+                       (and (<= (the (signed-byte 64) lo) value (the (signed-byte 64) hi))
+                            (loop for check in other always (funcall check value))))))))))
 
 (defun bind-dml-integer-page-test (columns where)
-  "Use the scalar scan's conjunction reader only when every term has a
-safe binding. Multiple comparisons on the same slot share its decoder."
-  (let ((bindings (mapcar #'dml-integer-page-binding (where-conjuncts where))))
-    (when (and bindings (every #'consp bindings))
-      (if (cdr bindings)
+  "Read each fixed column once, even with multiple bounds on one slot."
+  (multiple-value-bind (bindings range-test) (dml-integer-page-tests where)
+    (when bindings
+      (if (and (cdr bindings) (null range-test))
           (bind-integer-scalar-page-reader columns (caar bindings) bindings)
-          (make-integer-column-page-predicate columns (caar bindings) (cdar bindings))))))
+          (make-integer-column-page-predicate columns (caar bindings) (or range-test (cdar bindings)))))))
 
 (defun prepare-dml-prefix-filter (columns where accept)
   "Evaluate a proven integer condition before allocating candidate rows.
