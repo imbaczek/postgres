@@ -358,7 +358,16 @@
                       (if (member fault '(:duplicate :reverse))
                           (ok (signals (pg::physical-row-replay-prefix 0) 'error))
                           (progn
-                            (ok (eq :deferred (pg::physical-row-replay-prefix 0)))
+                            ;; Check the handoff before the reader-safe child checkpoint.
+                            (ok (eq :logical-status-published
+                                    (catch 'logical-status-published
+                                      (let ((pg::*physical-replay-test-hook*
+                                              (lambda (point record)
+                                                (when (and (eq point :after-progress)
+                                                           (= (pg::wal-record-type record)
+                                                              pg::+wal-record-logical-decoding-status-change+))
+                                                  (throw 'logical-status-published :logical-status-published)))))
+                                        (pg::physical-row-replay-prefix 0)))))
                             (let ((fact (getf pg::*physical-recovery-state* :source-logical-fact)))
                               (ok (eq enabled (getf fact :enabled)))
                               (ok (= pg::*last-replay-lsn* (getf fact :through)))
