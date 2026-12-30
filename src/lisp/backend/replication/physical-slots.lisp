@@ -56,35 +56,52 @@ A null or lost restart needs no WAL coverage."
         (error "physical slot restart is outside durable source history"))
       restart)))
 
+(defun physical-slot-range-checker (slots system-id history frontier)
+  "Validate every slot's position and return a checker for the union of ranges.
+Each restart covers a suffix of the same history through FRONTIER. Feed the
+checker each final segment prefix in ascending order, then call it with NIL
+for both arguments to prove completion. It retains at most one segment.
+Return NIL if no bytes are required, else also return the earliest restart."
+  (let ((restart frontier) (name nil)
+                           (previous-end nil) (previous-bytes nil))
+    (dolist (slot slots)
+      (let ((position (physical-slot-check-position slot system-id history frontier)))
+        (when (and position (< position restart))
+          (setf restart position name (wal-replication-slot-name slot)))))
+    (when name
+      (let ((next (floor restart +wal-segment-size+))
+            (last (floor (1- frontier) +wal-segment-size+)))
+        (values
+         (lambda (segment bytes)
+           (cond ((null segment)
+                  (when (<= next last)
+                    (error "physical slot ~a lacks required WAL in segment ~a" name next)))
+                 ((<= next segment)
+                  (let ((origin (* segment +wal-segment-size+)))
+                    (unless (and (= next segment) (<= next last)
+                                 (typep bytes '(vector (unsigned-byte 8)))
+                                 (<= 1 (length bytes) +wal-segment-size+)
+                                 (or (< segment last) (<= (- frontier origin) (length bytes))))
+                      (error "physical slot ~a lacks required WAL in segment ~a" name next))
+                    (when (and previous-end (< previous-end origin))
+                      (wal-lineage-scan-segment
+                       (constantly nil) previous-bytes (1- segment)
+                       (length previous-bytes) 0 previous-end history
+                       (timeline-history-entry-timeline (first history)) nil)
+                      (wal-lineage-check-gap
+                       previous-end (wal-lineage-read-record bytes segment 0 (length bytes)) history))
+                    (incf next)
+                    (setf previous-end (+ origin (length bytes))
+                          previous-bytes bytes)))))
+         restart)))))
+
 (defun physical-slot-check-retained-range (slot system-id history frontier read-segment)
-  "Check exact system identity and restart position against source history.
-A reserved restart may be inside a segment; require coverage through FRONTIER
-and validate native record placement across segment gaps. Null or lost slots
-need no WAL read. READ-SEGMENT supplies the selected lineage."
-  (let ((restart (physical-slot-check-position slot system-id history frontier)))
-    (when restart
-      (when (< restart frontier)
-        (let ((previous-end nil)
-              (previous-bytes nil)
-              (last (floor (1- frontier) +wal-segment-size+)))
-          (loop for segment from (floor restart +wal-segment-size+) to last
-                for origin = (* segment +wal-segment-size+)
-                for bytes = (funcall read-segment segment (max restart origin))
-                do (unless (and (typep bytes '(vector (unsigned-byte 8)))
-                                (<= 1 (length bytes) +wal-segment-size+)
-                                (or (< segment last)
-                                    (<= (- frontier origin) (length bytes))))
-                     (error "physical slot ~a lacks required WAL in segment ~a"
-                            (wal-replication-slot-name slot) segment))
-                   (when (and previous-end (< previous-end origin))
-                     (wal-lineage-scan-segment
-                      (constantly nil) previous-bytes (1- segment)
-                      (length previous-bytes) 0 previous-end history
-                      (timeline-history-entry-timeline (first history)) nil)
-                     (wal-lineage-check-gap
-                      previous-end (wal-lineage-read-record bytes segment 0 (length bytes)) history))
-                   (setf previous-end (+ origin (length bytes))
-                         previous-bytes bytes))))))
+  "Check one slot using the source's random-access segment reader."
+  (multiple-value-bind (check restart) (physical-slot-range-checker (list slot) system-id history frontier)
+    (when check
+      (loop for segment from (floor restart +wal-segment-size+) to (floor (1- frontier) +wal-segment-size+)
+            do (funcall check segment (funcall read-segment segment (max restart (* segment +wal-segment-size+)))))
+      (funcall check nil nil)))
   slot)
 
 (declaim (ftype function physical-source-lineage-segment))

@@ -22,7 +22,8 @@ out of the storage adapter.
 **One existing interface is already useful.** A [detached retained WAL reader](#a-reader-for-retained-wal)
 verified the same 85 records as the file reader. Fetch those objects once
 per verified copy. In two promotion workloads the server read each retained
-extent 21 times.
+extent 21 times. [P32](#p32--promotion-validation) reduced that to seven
+independent checks and halved the time for the larger promotion.
 
 This is a design review of the server at `9efb3f9d3fd` on Linux/SBCL. The experiments used
 disposable helpers outside the server. There is no backend switch, new storage
@@ -190,10 +191,54 @@ and a foreign system ID. The intact map passed again.
 
 This replaces a verifier's input only. [Root registration](backend/replication/physical-retained-roots.lisp#L104)
 still checks a held directory under a local mutex. Stage immutable objects
-outside that lock. If repeated validation dominates, measure reuse of a
-checked result scoped to an exact pinned root, history and endpoint. Retain
-independent control, ownership, durability and corruption checks at each
-handoff. Never cache a successful promotion by object ID.
+outside that lock. Never cache a successful promotion by object ID.
+
+### P32 — Promotion validation
+
+The duplicate work was inside ownership transitions. For example, a pending
+child could verify the archive, open it again for slot coverage, check the
+same reference again, then reconcile the root by reading the same files.
+Reopening per slot also made the cost depend on the reservation count.
+
+* [Registration](backend/replication/physical-promotion-retained.lisp#L130)
+  now binds control and directory identity to one inventory walk. It checks
+  the endpoint and history, validates each object's identity, bytes, framing
+  and record lineage, and checks overlap before installing the owner.
+  [Slot checks](backend/replication/physical-promotion-primary.lisp#L286)
+  validate each position against the same parent history. One ordered pass
+  covers their union from the earliest reservation, including rotation
+  gaps and the committed fork prefix.
+* [Projection](backend/replication/physical-retained-project.lisp#L97)
+  can retain an unchanged entry under the source hold when the carrier,
+  exact history text and digest, and endpoint permit it. A cut or relabelled
+  extent still needs its whole source checked, including the discarded tail.
+  The published candidate always gets a fresh read from disk.
+
+The seven remaining extent reads check the receive seal, source selection,
+projected inventory, pending prefix installation, child publication, primary
+adoption and recovery retirement. The last five also read the overlap.
+An earlier success cannot prove the bytes still match after a durable state
+change or retry. [Tests](t/promotion-retained-tests.lisp) cover an in-place
+change with the original mtime restored, swapped parent histories, multiple
+slots, and failures before registration. [Projection tests](t/retained-project-tests.lisp)
+compare reuse with an independent re-encoding and exercise mismatched overlap.
+
+I repeated the P31 trace from `5200c3aeeb2` and changed only promotion.
+Times below are medians of seven separately timed pairs with alternating
+launch order, pinned to the same CPUs. Each run promoted a freshly restarted
+standby on tmpfs. The faster version won all seven pairs for each fixture.
+
+| Fixture | All reads, MiB | Extents + overlap, MiB | Wall, s | Server CPU, s |
+| --- | ---: | ---: | ---: | ---: |
+| 45.10 MiB spill | 1,046.34 → 536.45 | 764.79 → 254.93 | 6.728 → 3.259 | 6.62 → 3.12 |
+| 2.04 MiB slot | 54.49 → 32.61 | 32.79 → 10.93 | 0.619 → 0.413 | 0.36 → 0.21 |
+
+The large traces returned 1,097,165,608 and 562,506,085 bytes under the
+data directory. Each was within 78 bytes of the process read counter.
+Receive files (189.40 MiB), restartpoints (54.49 MiB) and live WAL (37.60 MiB)
+account for almost all remaining reads outside the archive. A future remote
+reader should first stage a verified immutable copy locally and measure
+network transfers separately from these process reads.
 
 ## Current storage contract
 

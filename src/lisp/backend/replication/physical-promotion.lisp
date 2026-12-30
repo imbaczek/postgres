@@ -581,19 +581,25 @@ A published child must match the saved history and the intervening probe."
         (unless (= child (physical-promotion-select-child floor))
           (error "pending child selection changed")))))
 
-(declaim (ftype function physical-promotion-check-pending-slots))
+(declaim (ftype function physical-promotion-pending-slots physical-promotion-slot-checker
+                physical-promotion-slot-history physical-promotion-restore-pending-retained))
 
-(defun physical-promotion-check-pending (state metadata prefix generation &key allow-history slot-parent)
+(defun physical-promotion-check-pending (state metadata prefix generation &key allow-history slot-parent register-retained check-files)
   "Revalidate durable promotion ownership and persistent slot floors before the
 child state is published. Check intent values and presence against durable control.
 History publication ends prefix-install eligibility.
 SLOT-PARENT, if supplied, is the original named directory paired with its held
-root FD. The caller retains the pair for the call; it passes to slot inventory."
+root FD. The caller retains the pair for the call. With REGISTER-RETAINED,
+perform the full archive check at owner reconciliation after the other
+preconditions succeed, including any cold CHECK-FILES preflight.
+Inspection alone never changes ownership."
   (let ((control (physical-recovery-read-control *pgdata*)))
     (unless (equal (getf state :retained-reference) (getf control :retained-reference))
       (error "retained promotion archive pending reference changed"))
-    (physical-promotion-check-pending-retained
-     control metadata (when *physical-receive-store* (physical-store-retained-history *physical-receive-store*)))
+    (when (and (getf control :retained-reference)
+               (not (eql (getf (getf control :retained-reference) :end-digest)
+                         (getf metadata :prefix-digest))))
+      (error "retained promotion archive differs from the restartpoint"))
     (physical-promotion-check-history state allow-history)
     (unless (and
              (every (lambda (key) (eql (getf state key) (getf control key)))
@@ -622,9 +628,16 @@ root FD. The caller retains the pair for the call; it passes to slot inventory."
       (error "pending promotion ownership or generation proof changed"))
     (multiple-value-prog1
         (physical-promotion-check-progress state metadata prefix generation 3)
-      (if slot-parent
-          (physical-promotion-check-pending-slots state slot-parent)
-          (physical-promotion-check-pending-slots state)))))
+      ;; Even without slots or an archive, the local parent history must exist.
+      (let* ((history (physical-promotion-slot-history state))
+             (slots (physical-promotion-pending-slots state slot-parent))
+             (check (physical-promotion-slot-checker slots state history nil))
+             (source (when *physical-receive-store* (physical-store-retained-history *physical-receive-store*))))
+        (unless register-retained
+          (physical-promotion-check-pending-retained control metadata source check history))
+        (when check-files (funcall check-files))
+        (when register-retained
+          (physical-promotion-restore-pending-retained control metadata source check history))))))
 
 (defun physical-promotion-stage-archive-partial (state prefix)
   "Stage the verified parent fork prefix for archiving when enabled.
@@ -642,8 +655,7 @@ history/EOR instead of calling this helper and overwriting child WAL."
     (let ((state *physical-recovery-state*))
       (multiple-value-bind (metadata catalog prefix generation) (physical-restartpoint-read state)
         (declare (ignore catalog))
-        (physical-promotion-check-pending state metadata prefix generation)
-        (physical-promotion-ensure-pending-retained state metadata)
+        (physical-promotion-check-pending state metadata prefix generation :register-retained t)
         (let ((fork (getf state :applied)) (child (getf state :promotion-child))
                                            (parent (physical-recovery-replay-timeline state))
                                            (namespace (physical-promotion-parent-namespace state)) (finished nil))

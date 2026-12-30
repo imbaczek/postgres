@@ -33,7 +33,7 @@
      (lambda (initial hold) (declare (ignore initial))
        (let ((entries (mapcar (lambda (item) (pg::physical-retained-root-stage-image hold target text item))
                               (if (listp image) image (list image))))
-             (auxiliary (pg::physical-retained-root-stage-overlap hold target text overlap)))
+             (auxiliary (when overlap (pg::physical-retained-root-stage-overlap hold target text overlap))))
          (setf selected (pg::physical-retained-root-publish-staged-entries
                          hold target text entries :base-overlap auxiliary))))
      owner root identity target text nil :read-selected (lambda () selected))
@@ -206,6 +206,33 @@
                  (cl-spec:run-property 'retained-parent-projection-preserves-prefix-boundaries :seed 42))))
       (ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
+(cl-spec:defproperty retained-extent-reuse-matches-reencoding
+    ((cut (range integer 0 1)) (change (range integer 0 1))
+                               (source-annotation (range integer 0 1)) (target-annotation (range integer 0 1)))
+  (:about pg::physical-retained-extent-unchanged-p)
+  (:trials (:normal 64))
+  (multiple-value-bind (image overlap history identity text) (project-test-source 2)
+    (declare (ignore overlap history identity))
+    (multiple-value-bind (metadata bytes) (pg::physical-retained-extent-decode image)
+      ;; Different comment case parses as the same lineage. Its original
+      ;; spelling is still part of the immutable image.
+      (flet ((annotate (choice)
+               (concatenate 'string text (format nil "# ~a~%" (if (zerop choice) "test" "TEST")))))
+        (setf (getf metadata :history-text) (annotate source-annotation))
+        (let* ((original (pg::physical-retained-extent-encode metadata bytes))
+               (target (annotate target-annotation))
+               (parent (pg::timeline-parse-history 2 target))
+               (digest (+ 99 change))
+               (fork (if (zerop cut) (length bytes) 480))
+               (projected (pg::physical-retained-project-extent original 2 target digest fork)))
+          (eql (pg::physical-retained-extent-unchanged-p metadata 2 target digest fork parent)
+               (equalp projected original)))))))
+
+(deftest generated-retained-extent-reuse
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'retained-extent-reuse-matches-reencoding :seed 32))))
+      (ok (eq :passed (getf data :status)) (format nil "~s" data))))
+
 (deftest retained-projection-rewrites-uncut-future-history-and-omits-fork-start-entry
     (with-physical-store-directory (root)
       (with-retained-root-registry
@@ -362,6 +389,36 @@
                                  owner root identity 1 "" nil :read-selected (lambda () nil)))))
                 (ok (null (pg::physical-retained-root-current owner)))
                 (ok (= source (pg::physical-retained-root-current source-owner)))))))))
+
+(deftest unchanged-extent-rejects-conflicting-new-base-overlap
+    (with-physical-store-directory (root)
+      (with-retained-root-registry
+          (multiple-value-bind (image unused history identity text bytes) (project-test-source 2)
+            (declare (ignore unused))
+            (multiple-value-bind (source source-owner)
+                (project-test-publish-source root image nil identity 2 text)
+              (let ((owner (gensym)) (selected nil)
+                                     (other (overlap-test-bytes 184))
+                                     (digest (pg::physical-store-update-digest #xCBF29CE484222325 (subseq bytes 184))))
+                ;; A self-consistent captured prefix, with a different byte before
+                ;; the backup checkpoint. Only the cross-object comparison rejects it.
+                (setf (aref other 0) 1)
+                (ok (handler-case
+                        (progn
+                          (pg::call-with-physical-retained-root-update
+                           (lambda (initial hold)
+                             (declare (ignore initial))
+                             (let* ((encoded (pg::physical-retained-overlap-encode
+                                              (overlap-test-metadata 184 other) other))
+                                    (entry (pg::physical-retained-root-stage-overlap hold 2 text encoded)))
+                               (setf selected (project-test-project-prefix
+                                               hold source history 2 text 99 (length bytes) digest :base-overlap entry))))
+                           owner root identity 2 text nil :read-selected (lambda () selected))
+                          nil)
+                      (error (condition) (search "conflicting segment prefixes" (princ-to-string condition)))))
+                (ok (null selected))
+                (ok (null (pg::physical-retained-root-current owner)))
+                (ok (eql source (pg::physical-retained-root-current source-owner)))))))))
 
 (deftest retained-projection-bounds-expanded-history-metadata-before-staging
     (with-physical-store-directory (root)

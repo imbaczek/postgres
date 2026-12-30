@@ -146,17 +146,30 @@ The root update calls this outside the archive mutex."
      :expected-archive-key expected-archive-key)))
 
 (defun physical-store-check-retained-root (store &key expected-archive-key)
-  "Validate the referenced inventory and every image against the selected history.
-
-Require coverage from the base to the receive floor with the recorded digest,
-then restore or reconcile the process-local reference. This preserves the root selected by durable control."
-  (when (physical-store-retained-root store)
-    (physical-store-check-retained-identity store)
-    (let* ((history (or (getf (physical-store-selection store) :history)
-                        (timeline-read-history (physical-store-timeline store))))
-           (index (physical-retained-inventory-load
-                   (physical-store-retained-directory store) (physical-store-retained-root store)
-                   (physical-store-retained-identity store) history)))
-      (physical-store-check-retained-coverage store (getf index :entries))))
-  (physical-store-restore-retained-reference store :expected-archive-key expected-archive-key)
-  t)
+  "Validate every selected object and reconcile the receive owner.
+Check coverage before installation under the held directory. Return T and
+the checked index, if any. Preserve the independent selection proof if the
+in-memory history differs from the history parsed from control text."
+  (let ((root (physical-store-retained-root store))
+        (index nil))
+    (if root
+        (let* ((identity (physical-store-check-retained-identity store))
+               (directory (physical-store-retained-directory store))
+               (selected (or (getf (physical-store-selection store) :history)
+                             (timeline-read-history (physical-store-timeline store))))
+               (history (physical-store-retained-history store)))
+          (unless (equalp selected history)
+            (physical-store-check-retained-coverage
+             store (getf (physical-retained-inventory-load directory root identity selected) :entries)))
+          (physical-retained-root-reconcile
+           (physical-store-retained-owner store) directory identity history
+           (lambda ()
+             (let ((id (physical-store-read-retained-control store (physical-store-control-snapshot store))))
+               (unless (eql id root) (error "receive retained root changed during validation"))
+               id))
+           :expected-archive-key expected-archive-key
+           :check-index (lambda (payload)
+                          (physical-store-check-retained-coverage store (getf payload :entries))
+                          (setf index payload))))
+        (physical-store-restore-retained-reference store :expected-archive-key expected-archive-key))
+    (values t index)))

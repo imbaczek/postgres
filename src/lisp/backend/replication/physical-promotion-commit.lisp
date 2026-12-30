@@ -515,8 +515,7 @@ publication starts fences recovery; the ordinary path keeps its existing fence."
       (multiple-value-bind (metadata catalog prefix generation) (physical-restartpoint-read state)
         (declare (ignore catalog))
         (physical-promotion-check-pending state metadata prefix generation
-                                          :allow-history t :slot-parent parent)
-        (physical-promotion-ensure-pending-retained state metadata)
+                                          :allow-history t :slot-parent parent :register-retained t)
         (let* ((plan (physical-promotion-checkpoint-artifacts state prefix :allow-uninstalled (not (null owner))))
                (files (physical-promotion-checkpoint-files plan prefix))
                (history-p (wal-namespace-file-stat

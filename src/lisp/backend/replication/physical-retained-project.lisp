@@ -48,9 +48,9 @@ still validates the resulting metadata and records."
   "Return a fresh source index containing entries before FORK.
 
 For a non-NIL ID, require its registered owner and copy all object protection
-under the archive mutex before I/O. Validate the index and overlap and reread
-selected images in full, including a crossing image's tail. Discarded images
-rely on prior registration and immutable files. The source inventory is unchanged."
+under the archive mutex before I/O. Validate the index. The caller must
+verify every selected image and overlap before use, including a crossing
+image's tail. Discarded images rely on prior registration and immutable files."
   (unless (or (null id) (typep id '(unsigned-byte 64)))
     (error "invalid retained projection source root"))
   (when id
@@ -78,11 +78,6 @@ rely on prior registration and immutable files. The source inventory is unchange
                             (getf index :entries))
                      (or (null overlap) (gethash (cons :overlap (first overlap)) objects)))
           (error "retained projection index differs from its registered source reference"))
-        (physical-retained-inventory-verify-entries
-         entries history
-         (lambda (image-id)
-           (physical-retained-object-read directory :extent image-id +physical-retained-image-limit+))
-         (physical-retained-inventory-read-overlap directory index))
         (setf (getf index :entries) entries)
         index))))
 
@@ -99,21 +94,48 @@ rely on prior registration and immutable files. The source inventory is unchange
         (error "retained projection base overlap was not reserved before reading"))
       (copy-tree entry))))
 
+(defun physical-retained-extent-unchanged-p (metadata parent text digest fork history)
+  "Would projection retain the exact interval, ancestry and newest carrier?"
+  (and (<= (getf metadata :end) fork)
+       (= parent (getf metadata :history-target))
+       (string= text (getf metadata :history-text))
+       (eql digest (getf metadata :history-digest))
+       (eql (getf metadata :file-timeline)
+            (first (timeline-segment-candidates (getf metadata :segment) history)))))
+
+(defun physical-retained-projection-entry (hold entry parent text parent-digest fork history)
+  "Return the projected entry and, only for a rewrite, the new extent image.
+The source index reserved the immutable object under HOLD. A complete
+extent on the identical history and chosen carrier is already durable.
+Reuse its identity, never an unchecked projected prefix.
+Publication still reopens every candidate and checks the new inventory."
+  (let* ((metadata (third entry))
+         (end (getf metadata :end)))
+    (if (physical-retained-extent-unchanged-p metadata parent text parent-digest fork history)
+        (values entry nil)
+        (multiple-value-bind (image projected)
+            (physical-retained-project-extent
+             (physical-retained-object-read (physical-retained-root-hold-directory hold)
+                                            :extent (first entry) +physical-retained-image-limit+)
+             parent text parent-digest (min fork end) history)
+          (values (list (physical-store-update-digest #xCBF29CE484222325 image)
+                        (length image) projected)
+                  image)))))
+
 (defun physical-retained-root-project-prefix
     (hold source-id source-history parent parent-text parent-digest fork digest &key base-overlap source-owner)
   "Project a retained prefix to the independently verified applied FORK.
 
 The caller must check durable source control against SOURCE-OWNER and SOURCE-ID,
 and independently prove the applied fork, receive digest and parent selection.
-The parent selection digest is NIL for the base timeline. Re-encode kept extents and
+The parent selection digest is NIL for the base timeline. Re-encode changed extents and
 check metadata growth before staging. At the base, require the protected
 overlap and fixed receive seed without reading extents. HOLD protects source
 and candidate objects through later durable control selection and readback.
 The returned root grants no replay, role or serving authority."
   (unless (and (stringp parent-text) (<= (length parent-text) +physical-retained-metadata-limit+))
     (error "retained projection parent history exceeds its bound"))
-  (let* ((directory (physical-retained-root-hold-directory hold))
-         (identity (physical-retained-root-hold-identity hold))
+  (let* ((identity (physical-retained-root-hold-identity hold))
          (text (copy-seq parent-text))
          (history (physical-retained-project-history source-history identity parent text fork))
          (source (physical-retained-root-project-source hold source-id source-history source-owner fork))
@@ -126,25 +148,37 @@ The returned root grants no replay, role or serving authority."
                  (if (= parent (getf identity :base-timeline)) (null parent-digest)
                      (typep parent-digest '(unsigned-byte 64))))
       (error "retained projection lacks base overlap or parent selection proof"))
+    ;; With an unchanged prefix the candidate scan below checks exactly the
+    ;; selected inputs, including the original overlap if one existed. No
+    ;; other extent is staged. A changed history or a cut inside an image
+    ;; needs a separate scan of the original bytes before any rewrite.
+    (unless (and (equalp history source-history)
+                 (or (null (getf source :base-overlap)) (equal (getf source :base-overlap) overlap))
+                 (every (lambda (entry)
+                          (physical-retained-extent-unchanged-p
+                           (third entry) parent text parent-digest fork history))
+                        (getf source :entries)))
+      (let ((directory (physical-retained-root-hold-directory hold)))
+        (physical-retained-inventory-verify-entries
+         (getf source :entries) source-history
+         (lambda (id)
+           (physical-retained-object-read directory :extent id +physical-retained-image-limit+))
+         (physical-retained-inventory-read-overlap directory source))))
     (dolist (entry (getf source :entries))
       (when (= cursor fork) (return))
       (let ((metadata (third entry)))
         (unless (and (= cursor (getf metadata :start))
                      (= current (getf metadata :start-digest)))
           (error "retained projection has a hole or receive digest discontinuity"))
-        (multiple-value-bind (image projected)
-            (physical-retained-project-extent
-             (physical-retained-object-read directory :extent (first entry) +physical-retained-image-limit+)
-             parent text parent-digest (min fork (getf metadata :end)) history)
-          (let* ((id (physical-store-update-digest #xCBF29CE484222325 image))
-                 (candidate (list id (length image) projected)))
-            (incf count)
-            (incf entry-bytes (physical-retained-inventory-check-text-budget candidate))
-            (unless (and (<= count +physical-retained-inventory-count+)
-                         (<= (+ header entry-bytes count 1) (- +physical-retained-inventory-limit+ 16)))
-              (error "retained projection metadata exceeds its bound"))
-            (push (physical-retained-root-stage-image hold parent text image) entries)
-            (setf cursor (getf projected :end) current (getf projected :end-digest))))))
+        (multiple-value-bind (candidate image)
+            (physical-retained-projection-entry hold entry parent text parent-digest fork history)
+          (incf count)
+          (incf entry-bytes (physical-retained-inventory-check-text-budget candidate))
+          (unless (and (<= count +physical-retained-inventory-count+)
+                       (<= (+ header entry-bytes count 1) (- +physical-retained-inventory-limit+ 16)))
+            (error "retained projection metadata exceeds its bound"))
+          (push (if image (physical-retained-root-stage-image hold parent text image) candidate) entries)
+          (setf cursor (getf (third candidate) :end) current (getf (third candidate) :end-digest)))))
     (unless (and (= cursor fork) (= current digest))
       (error "retained projection lacks its exact applied endpoint or digest"))
     (setf entries (nreverse entries))

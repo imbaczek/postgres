@@ -136,22 +136,27 @@ Use the verified pending base identity and the recovery retained archive."
                          :retained-directory (physical-recovery-retained-directory)
                          :on-open on-open)))
 
-(defun physical-promotion-validate-cold-state (state metadata prefix generation store &optional (artifact-checker #'physical-promotion-wal-plan) slot-parent)
+(defun physical-promotion-validate-cold-state
+    (state metadata prefix generation store
+     &optional (artifact-checker #'physical-promotion-wal-plan) slot-parent register-retained)
   "Use the live publisher's proof checker without installing candidate globals.
 SLOT-PARENT, if supplied, is the original named directory paired with its held
-root FD. The caller retains the pair for the call; it passes to slot inventory."
+root FD. The caller retains the pair for the slot inventory. A cold resume
+requests REGISTER-RETAINED. Run file preflight before the single full root
+scan and ownership handoff, still before restoring the catalog. An import
+inspection checks the same files without changing global owner state."
   (let ((*physical-recovery-state* state) (*physical-receive-store* store)
                                           (*last-replay-lsn* (getf state :applied)) (*next-xid* (getf state :next-xid))
                                           (*wal-segment-namespace* (getf state :wal-namespace))
                                           (*wal-insert-timeline* (getf state :timeline))
                                           (*wal-checkpoint-timeline* (getf state :timeline)))
-    (if slot-parent
-        (physical-promotion-check-pending state metadata prefix generation
-                                          :allow-history t :slot-parent slot-parent)
-        (physical-promotion-check-pending state metadata prefix generation :allow-history t))
-    (funcall artifact-checker state prefix :allow-uninstalled t)
-    (physical-recovery-check-base-forks
-     (list :files (getf metadata :forks)) (make-hash-table :test #'eql))))
+    (flet ((check-files ()
+             (funcall artifact-checker state prefix :allow-uninstalled t)
+             (physical-recovery-check-base-forks
+              (list :files (getf metadata :forks)) (make-hash-table :test #'eql))))
+      (physical-promotion-check-pending state metadata prefix generation
+                                        :allow-history t :slot-parent slot-parent
+                                        :check-files #'check-files :register-retained register-retained))))
 
 (defun physical-promotion-restore-cold-state (state store)
   "Restore only the selected restartpoint; never redo or publish ordinary progress.
@@ -199,8 +204,7 @@ reuse partially restored state."
              (sb-thread:with-mutex (*timeline-history-lock*)
                (multiple-value-bind (state metadata prefix generation) (physical-promotion-read-pending-state)
                  (physical-promotion-open-pending-store state :on-open (lambda (opened) (setf store opened)))
-                 (physical-promotion-validate-cold-state state metadata prefix generation store artifact-checker)
-                 (physical-promotion-ensure-pending-retained state metadata store)
+                 (physical-promotion-validate-cold-state state metadata prefix generation store artifact-checker nil t)
                  (when (and (startup-primary-wal-archive-enabled-p)
                             (wal-namespace-file-stat
                              (timeline-history-path (getf state :promotion-child) *pgdata*) t))

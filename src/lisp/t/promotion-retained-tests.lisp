@@ -1757,6 +1757,111 @@
            (ok (equalp control (lineage-test-bytes (pg::wal-control-path)))))
          (ok (equal reference (getf (seventh fields) :retained-reference)))))))
 
+(defun handoff-test-object-reads (thunk)
+  "Count real immutable object reads during one synchronous promotion step."
+  (let ((reader (symbol-function 'pg::physical-retained-object-read))
+        (reads nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'pg::physical-retained-object-read)
+                 (lambda (directory kind id maximum)
+                   (push kind reads)
+                   (funcall reader directory kind id maximum)))
+           (funcall thunk))
+      (setf (symbol-function 'pg::physical-retained-object-read) reader))
+    (nreverse reads)))
+
+(deftest promotion-publishers-scan-each-retained-object-once-per-handoff
+    (with-promotion-fixture (root store)
+      (declare (ignore root store))
+      (with-retained-root-registry
+          (prepare-promotion-child)
+        (handoff-test-select-pending-reference (handoff-test-reference))
+        ;; All three durable slots need position checks. Their required
+        ;; ranges are suffixes of the same archive, with one common end.
+        (loop for i from 1
+              for floor in '(160 nil 153)
+              do (physical-slot-test-create-state
+                  (pg::make-wal-replication-slot
+                   :name (format nil "pending_~d" i) :kind :physical :system-id 123
+                   :restart-lsn floor :restart-timeline (and floor 1) :consistent-lsn nil
+                   :confirmed-flush-lsn nil :plugin nil :wal-status :reserved)))
+        (dolist (publisher '(pg::physical-promotion-install-prefix
+                             pg::physical-promotion-publish-wal
+                             pg::physical-promotion-publish-child-control
+                             pg::physical-promotion-restore-primary-retained))
+          (let ((reads (handoff-test-object-reads (lambda () (call-with-promotion-exclusion publisher)))))
+            (ok (equal reads '(:inventory :overlap :extent))
+                (format nil "~a read ~s" publisher reads)))))))
+
+(deftest promotion-cold-preflight-registers-once-after-file-checks
+    (with-promotion-fixture (root store)
+      (declare (ignore root))
+      (with-retained-root-registry
+          (prepare-promotion-child)
+        (let ((reference (handoff-test-reference))
+              (state pg::*physical-recovery-state*))
+          (handoff-test-select-pending-reference reference)
+          ;; A restarted process owns no roots from the intent writer.
+          (with-retained-root-registry
+              (let ((owner (pg::physical-promotion-retained-owner :pending)))
+                (multiple-value-bind (metadata catalog prefix generation)
+                    (pg::physical-restartpoint-read state)
+                  (declare (ignore catalog))
+                  (flet ((preflight (checker)
+                           (call-with-promotion-exclusion
+                            (lambda ()
+                              (pg::physical-promotion-validate-cold-state
+                               state metadata prefix generation store checker nil t)))))
+                    (ok (null (handoff-test-object-reads
+                               (lambda ()
+                                 (ok (handler-case
+                                         (progn (preflight (lambda (&rest args)
+                                                             (declare (ignore args))
+                                                             (error "bad cold child")))
+                                                nil)
+                                       (error (condition) (search "bad cold child" (princ-to-string condition)))))))))
+                    (ok (null (pg::physical-retained-root-current owner)))
+                    (ok (equal (handoff-test-object-reads (lambda () (preflight #'pg::physical-promotion-wal-plan)))
+                               '(:inventory :overlap :extent)))
+                    (ok (eql (getf reference :root-id) (pg::physical-retained-root-current owner)))))))))))
+
+(deftest promotion-retirement-reopens-same-inode-after-primary-registration
+    (handoff-test-committed
+     (lambda (root store reference)
+       (declare (ignore root store))
+       (pg::physical-promotion-restore-primary-retained)
+       (let* ((directory (pg::physical-recovery-retained-directory))
+              (identity (pg::physical-promotion-retained-identity
+                         (getf pg::*physical-recovery-state* :system-id) reference))
+              (index (pg::physical-retained-inventory-read-index
+                      directory (getf reference :root-id) identity (pg::timeline-parse-history 1 "")))
+              (path (pg::physical-retained-object-path directory :extent (caar (getf index :entries))))
+              (position (1- (second (first (getf index :entries)))))
+              (before (sb-posix:stat path))
+              (pending (lineage-test-bytes (pg::physical-recovery-control-path)))
+              (primary (lineage-test-bytes (pg::wal-control-path))))
+         (with-open-file (stream path :direction :io :element-type '(unsigned-byte 8)
+                                      :if-exists :overwrite :if-does-not-exist :error)
+           (file-position stream position)
+           (let ((last (read-byte stream)))
+             (file-position stream position)
+             (write-byte (logxor last 1) stream)))
+         (sb-posix:utime path (sb-posix:stat-atime before) (sb-posix:stat-mtime before))
+         (let ((after (sb-posix:stat path)))
+           (ok (= (sb-posix:stat-ino before) (sb-posix:stat-ino after)))
+           (ok (= (sb-posix:stat-size before) (sb-posix:stat-size after)))
+           (ok (= (sb-posix:stat-mtime before) (sb-posix:stat-mtime after))))
+         (call-with-current-promotion-owner
+          (lambda ()
+            (ok (handler-case
+                    (progn (call-with-promotion-exclusion #'pg::physical-promotion-retire-recovery) nil)
+                  (error (condition) (search "immutable reference" (princ-to-string condition)))))))
+         (ok (equalp pending (lineage-test-bytes (pg::physical-recovery-control-path))))
+         (ok (equalp primary (lineage-test-bytes (pg::wal-control-path))))
+         (ok (eql (getf reference :root-id)
+                  (pg::physical-retained-root-current (pg::physical-promotion-retained-owner :pending))))))))
+
 (deftest missing-or-corrupt-committed-archive-stops-before-trigger-retirement
     (handoff-test-committed
      (lambda (root store reference)
@@ -2158,7 +2263,6 @@
 
 (deftest promotion-intent-uses-applied-child-selection-digest-before-future-target
     (with-promotion-fixture (root store)
-      (declare (ignore root))
       (let* ((text (store-history-text 1 216))
              (snapshot (sample-checkpoint-snapshot
                         :version 2 :start 304 :end 424 :redo 304
@@ -2210,7 +2314,39 @@
                            (and (= 2 (getf metadata :history-target))
                                 (= parent-digest (getf metadata :history-digest))
                                 (string= text (getf metadata :history-text)))))
-                       (getf index :entries))))))))
+                       (getf index :entries)))
+            ;; The receive selection also contains the parent history.
+            ;; Even a rootless, slotless retry needs the local copy before writes.
+            (let* ((path (pg::timeline-history-path 2 root))
+                   (saved (lineage-test-bytes path))
+                   (child (pg::wal-segment-path 0 6 :timeline)))
+              ;; A slot check on another valid parent must not authorize
+              ;; the real history even when it returns before registration.
+              (multiple-value-bind (metadata catalog prefix generation)
+                  (pg::physical-restartpoint-read pending)
+                (declare (ignore catalog))
+                (pg::wal-atomic-write-bytes path (pg::string->bytes (store-history-text 1 200)))
+                (ok (handler-case
+                        (progn
+                          (call-with-promotion-exclusion
+                           (lambda ()
+                             (pg::physical-promotion-validate-cold-state
+                              pending metadata prefix generation store
+                              (lambda (&rest args)
+                                (declare (ignore args))
+                                (pg::wal-atomic-write-bytes path saved))
+                              nil t)))
+                          nil)
+                      (error (condition)
+                        (search "parent history changed during promotion" (princ-to-string condition))))))
+              (handoff-test-select-pending-reference nil)
+              (delete-file path)
+              (ok (intake-fails-p
+                   (lambda () (call-with-promotion-exclusion #'pg::physical-promotion-install-prefix))))
+              (ok (null (probe-file child)))
+              (pg::wal-atomic-write-bytes path saved)
+              (call-with-promotion-exclusion #'pg::physical-promotion-install-prefix)
+              (ok (probe-file child))))))))
 
 (deftest retained-intent-interruptions-protect-and-reconcile-the-durable-selection
     (dolist (cut '(:after-retained-intent-publication :after-retained-intent-control

@@ -227,7 +227,15 @@ The CRC detects accidental corruption; it does not authenticate the payload."
       (error "retained WAL inventory differs from required identity or history"))
     payload))
 
-(defun physical-retained-inventory-verify-entries (entries history loader &optional overlap on-record on-extent borrow-images-p)
+(defun physical-retained-verify-extent-history (metadata bytes history &optional on-record)
+  "Check a fully decoded extent against the selected inventory history.
+Decoding already checked the complete record stream under the extent's own
+lineage. A different lineage needs a second pass even when it extends that
+history. Deliver callbacks separately after the metadata comparison."
+  (when (or on-record (not (equalp history (physical-retained-extent-history metadata))))
+    (physical-retained-extent-scan metadata bytes history nil on-record)))
+
+(defun physical-retained-inventory-verify-entries (entries history loader &optional overlap on-record on-extent borrow-images-p check-segment)
   "Validate checked, ordered entries using bounded LOADER reads.
 Keep only the current segment's shared prefix between images. ON-RECORD receives
 each validated record and its original bytes; validation continues through every
@@ -238,6 +246,8 @@ Return T and the longest checked prefix of the final segment, not of all
 segments. With no entries, the second value is the supplied overlap buffer or NIL.
 The overlap is borrowed. Decoded payloads own their bytes unless BORROW-IMAGES-P
 is true, in which case LOADER must return independent, immutable images.
+CHECK-SEGMENT checks the final prefix of each distinct segment, including
+a base overlap with no extent. Two NIL arguments close its range check.
 The prefix contains bytes only; callers must establish metadata, base and fork
 proof, logical coverage and source authority."
   (let ((segment (when overlap (floor (1- (getf (first overlap) :base)) +wal-segment-size+)))
@@ -251,8 +261,9 @@ proof, logical coverage and source authority."
             (physical-retained-extent-decode image :borrow-image-p borrow-images-p)
           (unless (equal metadata (third entry))
             (error "retained WAL image differs from indexed metadata"))
-          (physical-retained-extent-scan metadata bytes history nil on-record)
+          (physical-retained-verify-extent-history metadata bytes history on-record)
           (unless (eql segment (getf metadata :segment))
+            (when (and segment check-segment) (funcall check-segment segment prefix))
             (setf segment (getf metadata :segment) prefix nil))
           (when (and prefix
                      (let ((size (min (length prefix) (length bytes))))
@@ -261,26 +272,35 @@ proof, logical coverage and source authority."
           (when (or (null prefix) (> (length bytes) (length prefix)))
             (setf prefix bytes))
           (when on-extent (funcall on-extent metadata bytes)))))
+    (when check-segment
+      (when segment (funcall check-segment segment prefix))
+      (funcall check-segment nil nil))
     (values t prefix)))
 
 (defun physical-retained-inventory-load
-    (directory id identity history &key on-record on-extent (reader #'physical-retained-object-read))
+    (directory id identity history &key on-record on-extent check-index check-segment (reader #'physical-retained-object-read))
   "Read an inventory and validate all referenced extents sequentially.
 
 ON-RECORD receives each validated record and its original bytes, including records
 past any endpoint of interest. ON-EXTENT receives read-only provisional metadata
 and bytes. Keep callback results private until validation finishes.
+CHECK-INDEX can require additional identity and coverage facts on this exact
+decoded index before any extent callback. It must leave the index unchanged.
 Return the freshly decoded payload and its checked base overlap."
   ;; READER may bind I/O to a held archive directory.  Like the default reader,
   ;; it must enforce each requested content ID and byte limit.
-  (let* ((payload (physical-retained-inventory-read-index directory id identity history reader))
-         (overlap (physical-retained-inventory-read-overlap directory payload reader)))
-    (physical-retained-inventory-verify-entries
-     (getf payload :entries) history
-     (lambda (image-id)
-       (funcall reader directory :extent image-id +physical-retained-image-limit+))
-     overlap on-record on-extent)
-    (values payload overlap)))
+  (let ((payload (physical-retained-inventory-read-index directory id identity history reader)))
+    (when check-index (funcall check-index payload))
+    (let ((overlap (physical-retained-inventory-read-overlap directory payload reader)))
+      (physical-retained-inventory-verify-entries
+       (getf payload :entries) history
+       (lambda (image-id)
+         (funcall reader directory :extent image-id +physical-retained-image-limit+))
+       overlap on-record on-extent
+       (and (null on-extent) (or (eq reader 'physical-retained-object-read)
+                                 (eq reader #'physical-retained-object-read)))
+       check-segment)
+      (values payload overlap))))
 
 (defun physical-retained-archive-base-prefix-matches-p (base-prefix candidate start)
   (and base-prefix

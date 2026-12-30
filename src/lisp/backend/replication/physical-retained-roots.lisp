@@ -101,7 +101,7 @@ Keep the overlap descriptor as the value of its object key."
 ;; mutex or perform live owner checks.  It supplies bounded bytes for the
 ;; requested object and must preserve content ID validation.
 
-(defun physical-retained-root-load-reference (directory identity id history &key (reader 'physical-retained-object-read) expected-archive-key)
+(defun physical-retained-root-load-reference (directory identity id history &key (reader 'physical-retained-object-read) expected-archive-key check-index check-segment)
   "Validate the complete selected root under the archive mutex and build its reference."
   (physical-retained-root-require-lock)
   (when id
@@ -115,7 +115,8 @@ Keep the overlap descriptor as the value of its object key."
                                  directory)))
         (when (and expected-archive-key (not (equal expected-archive-key archive-key)))
           (error "retained WAL reader and registration hold different archive directories"))
-        (let ((payload (physical-retained-inventory-load read-directory id identity history :reader reader)))
+        (let ((payload (physical-retained-inventory-load read-directory id identity history
+                                                         :reader reader :check-index check-index :check-segment check-segment)))
           (physical-retained-check-archive-binding directory fd)
           (physical-retained-root-make-reference directory identity id (getf payload :entries)
                                                  (getf payload :base-overlap) archive-key))))))
@@ -213,11 +214,13 @@ that reference on every exit. Reject an active or uncertain owner update."
                (or (null hold) (eq :uncertain (physical-retained-root-hold-state hold))))
     (error "retained WAL control owner changed during control readback")))
 
-(defun physical-retained-root-reconcile (owner directory identity history read-selected &key (reader 'physical-retained-object-read) expected-archive-key)
+(defun physical-retained-root-reconcile (owner directory identity history read-selected &key (reader 'physical-retained-object-read) expected-archive-key check-index check-segment)
   "Reconcile an uncertain update with the root read from durable control.
 
 Read control outside the archive mutex, then recheck the captured owner state
-before validating and installing its reference."
+before validating and installing its reference. CHECK-INDEX and CHECK-SEGMENT
+run under the same held directory and mutex as the full extent scan.
+They must not mutate their inputs, reenter the store or take other locks. A failure leaves the existing owner and hold intact."
   ;; READER has the same archive-mutex and validation duties as in
   ;; physical-retained-root-load-reference.
   (unless (and owner (functionp read-selected))
@@ -239,7 +242,7 @@ before validating and installing its reference."
             (error "retained WAL control changed without a reserved update"))
           (let ((reference (physical-retained-root-load-reference
                             directory identity id history :reader reader
-                            :expected-archive-key expected-archive-key)))
+                            :expected-archive-key expected-archive-key :check-index check-index :check-segment check-segment)))
             (sb-sys:without-interrupts
               (physical-retained-root-install owner reference)
               (when hold (physical-retained-root-drop-hold hold :reconciled))))
@@ -353,25 +356,25 @@ candidate for selection."
 
 (defun physical-retained-root-stage-image (hold target text image)
   "Copy and validate an extent, then protect its ID before writing it.
-
-Publication and hold changes use archive exclusion. Return a fresh entry."
+Publication and hold changes use archive exclusion. Only this call can
+access the private image, so its decoded view remains valid under the lock."
   (physical-retained-wal-check-budget (list image))
   (let* ((image (copy-seq image))
-         (id (physical-store-update-digest #xCBF29CE484222325 image))
-         (metadata (physical-retained-extent-decode image))
-         (entry (list id (length image) metadata)))
-    (sb-thread:with-mutex (*physical-retained-inventory-publish-lock*)
-      (physical-retained-root-check-hold hold)
-      (let ((history (physical-retained-inventory-check
-                      (list :version 1 :identity (physical-retained-root-hold-identity hold)
-                            :history-target target :history-text text :entries (list entry)))))
-        (multiple-value-bind (checked bytes) (physical-retained-extent-decode image)
-          (physical-retained-extent-scan checked bytes history)))
-      (setf (gethash (cons :extent id) (physical-retained-root-hold-objects hold)) t)
-      (physical-retained-object-publish (physical-retained-root-hold-directory hold)
-                                        :extent image +physical-retained-image-limit+)
-      (physical-retained-inventory-test-point :after-extent-publication id))
-    entry))
+         (id (physical-store-update-digest #xCBF29CE484222325 image)))
+    (multiple-value-bind (metadata bytes)
+        (physical-retained-extent-decode image :borrow-image-p t)
+      (let ((entry (list id (length image) metadata)))
+        (sb-thread:with-mutex (*physical-retained-inventory-publish-lock*)
+          (physical-retained-root-check-hold hold)
+          (let ((history (physical-retained-inventory-check
+                          (list :version 1 :identity (physical-retained-root-hold-identity hold)
+                                :history-target target :history-text text :entries (list entry)))))
+            (physical-retained-verify-extent-history metadata bytes history))
+          (setf (gethash (cons :extent id) (physical-retained-root-hold-objects hold)) t)
+          (physical-retained-object-publish (physical-retained-root-hold-directory hold)
+                                            :extent image +physical-retained-image-limit+)
+          (physical-retained-inventory-test-point :after-extent-publication id))
+        entry))))
 
 (defun physical-retained-root-stage-overlap (hold target text image)
   "Validate an overlap and reserve its object ID under HOLD before writing it."

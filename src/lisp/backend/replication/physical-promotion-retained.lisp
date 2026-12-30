@@ -39,11 +39,11 @@
     (timeline-check-lineage projected)
     (values parent fork projected)))
 
-(defun physical-promotion-check-retained-reference
-    (system-id reference parent history &key end digest on-record
-                                          (directory (physical-recovery-retained-directory)) (reader #'physical-retained-object-read))
-  "Validate the root, ancestry, base overlap and extent coverage without mutation."
-  ;; An injected reader can keep archive I/O under an existing directory FD.
+(defun call-with-physical-promotion-retained-check
+    (system-id reference parent history end digest function)
+  "Check the endpoint and pass FUNCTION the identity and an index validator.
+The caller must validate the entire selected inventory with this validator.
+Registration and inspection use the same proofs, each on one fresh read."
   (handler-case
       (let* ((identity (physical-promotion-retained-identity system-id reference))
              (fork (getf reference :end)) (base (getf reference :base)))
@@ -54,19 +54,27 @@
                      (if (= fork base) (= parent (getf reference :base-timeline))
                          (= parent (timeline-at-point (1- fork) history))))
           (error "reference differs from its parent or applied endpoint"))
-        (let ((index (physical-retained-inventory-read-index
-                      directory (getf reference :root-id) identity history reader)))
-          (unless (and (eql parent (getf index :history-target))
-                       (= (length history) (length (physical-retained-inventory-check index)))
-                       (getf index :base-overlap))
-            (error "root differs from its parent ancestry or lacks base overlap"))
-          (physical-store-check-retained-coverage
-           (%make-physical-store :base-lsn base :floor-lsn fork :floor-digest (getf reference :end-digest))
-           (getf index :entries))
-          (physical-retained-inventory-load directory (getf reference :root-id) identity history
-                                            :on-record on-record :reader reader)))
+        (flet ((check-index (index)
+                 (unless (and (eql parent (getf index :history-target))
+                              (= (length history) (length (physical-retained-inventory-check index)))
+                              (getf index :base-overlap))
+                   (error "root differs from its parent ancestry or lacks base overlap"))
+                 (physical-store-check-retained-coverage
+                  (%make-physical-store :base-lsn base :floor-lsn fork :floor-digest (getf reference :end-digest))
+                  (getf index :entries))))
+          (funcall function identity #'check-index)))
     (pg-error (condition) (error condition))
     (error (condition) (error "invalid retained promotion archive: ~a" condition))))
+
+(defun physical-promotion-check-retained-reference
+    (system-id reference parent history &key end digest on-record check-segment
+                                          (directory (physical-recovery-retained-directory)) (reader #'physical-retained-object-read))
+  "Validate the root, ancestry, base overlap and extent coverage without mutation."
+  (call-with-physical-promotion-retained-check
+   system-id reference parent history end digest
+   (lambda (identity check-index)
+     (physical-retained-inventory-load directory (getf reference :root-id) identity history
+                                       :check-index check-index :on-record on-record :reader reader :check-segment check-segment))))
 
 (defun physical-promotion-check-primary-retained (snapshot history metadata &key on-record)
   "Validate an optional primary archive against the child history fork.
@@ -80,9 +88,8 @@ throughout the selected root, including those past a caller's proof endpoint."
         (physical-promotion-check-retained-reference
          (getf metadata :system-id) reference parent projected :end fork :on-record on-record)))))
 
-(defun physical-promotion-check-pending-retained (control metadata &optional source-history)
-  "Validate an optional pending archive against the applied boundary and digest.
-This reads objects but does not register a root or change files."
+(defun physical-promotion-pending-retained-history (control source-history &optional slot-history)
+  "Check pending control fields before scanning the root on its parent history."
   (let ((reference (getf control :retained-reference)))
     (when reference
       (unless (and (eql 3 (getf control :phase))
@@ -93,14 +100,24 @@ This reads objects but does not register a root or change files."
       (let* ((parent (getf control :applied-timeline (getf control :timeline)))
              (text (if (= parent 1) "" (bytes->string (timeline-history-bytes parent))))
              (history (timeline-check-lineage (timeline-parse-history parent text))))
+        (when (and slot-history (not (equalp slot-history history)))
+          (error "parent history changed during promotion slot validation"))
         (when source-history
           (physical-retained-project-history source-history
                                              (physical-promotion-retained-identity (getf control :system-id) reference)
                                              parent text (getf control :applied)))
-        (values (physical-promotion-check-retained-reference
-                 (getf control :system-id) reference parent history
-                 :end (getf control :applied) :digest (getf metadata :prefix-digest))
-                history)))))
+        history))))
+
+(defun physical-promotion-check-pending-retained (control metadata &optional source-history check-segment slot-history)
+  "Validate an optional pending archive against the applied boundary and digest.
+This reads objects but does not register a root or change files."
+  (let ((history (physical-promotion-pending-retained-history control source-history slot-history)))
+    (when history
+      (values (physical-promotion-check-retained-reference
+               (getf control :system-id) (getf control :retained-reference)
+               (timeline-history-entry-timeline (first history)) history
+               :end (getf control :applied) :digest (getf metadata :prefix-digest) :check-segment check-segment)
+              history))))
 
 (defun physical-promotion-retained-owner (kind)
   "Return the process-local owner for KIND and this data directory."
@@ -110,22 +127,37 @@ This reads objects but does not register a root or change files."
       (or (gethash key *physical-promotion-retained-owners*)
           (setf (gethash key *physical-promotion-retained-owners*) (gensym "PROMOTION-ARCHIVE"))))))
 
+(defun physical-promotion-reconcile-retained
+    (kind system-id reference parent history end digest read-selected &key expected-archive-key check-segment)
+  "Register the exact promotion root after durable readback and one held scan.
+A failed selection must never retire protection as if the root were absent."
+  (call-with-physical-promotion-retained-check
+   system-id reference parent history end digest
+   (lambda (identity check-index)
+     (physical-retained-root-reconcile
+      (physical-promotion-retained-owner kind) (physical-recovery-retained-directory) identity history
+      (lambda ()
+        (let ((selected (funcall read-selected)))
+          (unless (eql selected (getf reference :root-id))
+            (error "retained promotion archive selection changed"))
+          selected))
+      :expected-archive-key expected-archive-key :check-index check-index :check-segment check-segment))))
+
 (defun physical-promotion-pending-root-selection (expected)
   "Recheck the complete pending control before selecting its root."
   (let ((control (physical-recovery-read-control *pgdata*)))
     (unless (equalp control expected) (error "retained promotion archive pending control changed"))
     (getf (getf control :retained-reference) :root-id)))
 
-(defun physical-promotion-restore-pending-retained (control metadata &optional source-history)
+(defun physical-promotion-restore-pending-retained (control metadata &optional source-history check-segment slot-history)
   "Validate and reconcile the pending owner with the selected durable root."
-  (when (getf control :retained-reference)
-    (multiple-value-bind (index history)
-        (physical-promotion-check-pending-retained control metadata source-history)
-      (declare (ignore index))
-      (physical-retained-root-reconcile
-       (physical-promotion-retained-owner :pending) (physical-recovery-retained-directory)
-       (physical-promotion-retained-identity (getf control :system-id) (getf control :retained-reference))
-       history (lambda () (physical-promotion-pending-root-selection control)))
+  (let ((history (physical-promotion-pending-retained-history control source-history slot-history)))
+    (when history
+      (physical-promotion-reconcile-retained
+       :pending (getf control :system-id) (getf control :retained-reference)
+       (timeline-history-entry-timeline (first history)) history
+       (getf control :applied) (getf metadata :prefix-digest)
+       (lambda () (physical-promotion-pending-root-selection control)) :check-segment check-segment)
       (physical-promotion-test-point :after-pending-retained-registration))))
 
 (defun physical-promotion-ensure-pending-retained (state metadata &optional (store *physical-receive-store*))
@@ -143,23 +175,36 @@ This reads objects but does not register a root or change files."
     (unless (equalp fields expected) (error "retained promotion archive primary control changed"))
     (getf (getf (seventh fields) :retained-reference) :root-id)))
 
-(defun physical-promotion-restore-primary-retained (&key expected-archive-key)
-  "Validate committed child control and register its primary root owner.
-Return the complete control tuple for the subsequent retirement check."
-  (let* ((fields (multiple-value-list (wal-read-control-fields)))
-         (metadata (seventh fields)) (reference (getf metadata :retained-reference)))
-    (when reference
-      (multiple-value-bind (snapshot history)
-          (physical-promotion-check-child-control (fourth fields) (fifth fields))
-        (declare (ignore snapshot))
+(defun physical-promotion-register-checked-primary (fields history &key expected-archive-key check-segment)
+  "Register exactly the checkpoint and history just checked under exclusion.
+Reopen durable control during reconciliation even with a prechecked tuple."
+  (let* ((metadata (seventh fields)) (reference (getf metadata :retained-reference)))
+    (if reference
         (multiple-value-bind (parent fork projected) (physical-promotion-retained-parent-history history)
-          (declare (ignore parent fork))
-          (physical-retained-root-reconcile
-           (physical-promotion-retained-owner :primary) (physical-recovery-retained-directory)
-           (physical-promotion-retained-identity (getf metadata :system-id) reference)
-           projected (lambda () (physical-promotion-primary-root-selection fields))
-           :expected-archive-key expected-archive-key))))
+          (unless (eql parent (getf (third fields) :prev-timeline))
+            (error "retained promotion archive differs from checkpoint parent"))
+          (physical-promotion-reconcile-retained
+           :primary (getf metadata :system-id) reference parent projected fork nil
+           (lambda () (physical-promotion-primary-root-selection fields))
+           :expected-archive-key expected-archive-key :check-segment check-segment))
+        (physical-promotion-primary-root-selection fields))
     fields))
+
+(defun physical-promotion-checked-child-history (fields)
+  "Require the actual child checkpoint and parsed history for this control."
+  (multiple-value-bind (snapshot history checked)
+      (physical-promotion-check-child-checkpoint (fourth fields) (fifth fields))
+    (unless (and (equal snapshot (third fields)) (equalp checked (seventh fields)))
+      (error "retained promotion archive child checkpoint changed"))
+    history))
+
+(defun physical-promotion-restore-primary-retained (&key expected-archive-key)
+  "Check committed child control and register any selected primary root."
+  (let ((fields (multiple-value-list (wal-read-control-fields))))
+    (if (getf (seventh fields) :retained-reference)
+        (physical-promotion-register-checked-primary
+         fields (physical-promotion-checked-child-history fields) :expected-archive-key expected-archive-key)
+        fields)))
 
 (defun physical-promotion-retire-pending-retained (fields)
   "Retire pending protection after primary readback and pending control removal."
@@ -505,10 +550,7 @@ The optional parent pair is forwarded for held-root directory preparation."
                  (= digest (physical-store-prefix-digest-under-lock store fork)))
       (error "promotion lacks retained receive provenance at its applied fork; reseed required"))
     (physical-store-read-retained-control store expected)
-    (physical-store-check-retained-root store)
-    (let ((index (when root
-                   (physical-retained-inventory-read-index
-                    (physical-store-retained-directory store) root identity history))))
+    (let ((index (nth-value 1 (physical-store-check-retained-root store))))
       (values identity expected history
               (unless (getf index :base-overlap)
                 (multiple-value-bind (overlap bytes) (physical-retained-overlap-capture state *pgdata*)

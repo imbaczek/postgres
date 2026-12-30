@@ -83,7 +83,7 @@ that history before accepting the control copy."
     (physical-promotion-check-primary-retained snapshot history metadata)
     (values snapshot history)))
 
-(defun physical-promotion-check-retiring-control (snapshot history &optional system-id)
+(defun physical-promotion-check-retiring-control (snapshot history &optional system-id (metadata nil supplied-p))
   "Check any remaining pending request against the committed child.
 An absent request is normal after cleanup. If it remains, require the same
 system identity, parent, child and fork, with no larger replay visibility counter.
@@ -93,7 +93,7 @@ Do not open its selected generation or receive spool."
       (let* ((control (physical-recovery-read-control *pgdata*))
              (catalog (unless system-id (load-catalog))))
         (unless (equal (getf control :retained-reference)
-                       (getf (nth-value 6 (wal-read-control-fields)) :retained-reference))
+                       (getf (if supplied-p metadata (nth-value 6 (wal-read-control-fields))) :retained-reference))
           (error "committed child differs from pending retained reference"))
         (unless (and (eql 3 (getf control :phase))
                      (= (getf control :promotion-child) (getf snapshot :timeline))
@@ -102,6 +102,46 @@ Do not open its selected generation or receive spool."
                      (<= (getf control :next-xid) (getf snapshot :next-xid))
                      (= (getf control :system-id) (or system-id (catalog-system-identifier catalog))))
           (error "committed child contradicts its pending recovery metadata"))))))
+
+(declaim (ftype function physical-promotion-live-slots physical-promotion-slot-history physical-promotion-slot-checker))
+
+(defun physical-promotion-adoption-slot-check (fields history)
+  "Bind the live slot inventory to the checked primary archive.
+The caller holds quiescence through registration and runtime adoption."
+  (let* ((state *physical-recovery-state*)
+         (fork (getf state :applied))
+         (slots (physical-promotion-live-slots fork)))
+    (when slots
+      (multiple-value-bind (parent boundary projected) (physical-promotion-retained-parent-history history)
+        (let ((local (physical-promotion-slot-history state)))
+          (unless (and (= parent (physical-recovery-replay-timeline state))
+                       (= fork boundary)
+                       (equalp projected local)
+                       (equal (getf state :retained-reference) (getf (seventh fields) :retained-reference)))
+            (error "live slots differ from the committed child history or archive"))
+          (physical-promotion-slot-checker slots state local t))))))
+
+(defun physical-promotion-prepare-primary-ownership (phase)
+  "Tie pending parity and archive registration to one child control tuple.
+Adoption and retirement are separate handoffs. Each reopens the checkpoint,
+checks the remaining pending control and validates the whole archive under
+its held directory before acquiring primary protection."
+  (let* ((fields (multiple-value-list (wal-read-control-fields)))
+         (history (physical-promotion-checked-child-history fields)))
+    (physical-promotion-check-retiring-control
+     (third fields) history (ecase phase (:adoption (catalog-system-identifier)) (:retirement nil))
+     (seventh fields))
+    (when (eq phase :retirement)
+      (unless (and *postmaster-data-lock* (postmaster-pid-owned-p)
+                   (or (and (eq *live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
+                            (not *live-operation-drain-open*))
+                       (and (zerop *n-backends*) (not *wal-ready*))))
+        (error "committed cleanup requires owned cold startup or quiescence"))
+      ;; Check before registering a primary owner or removing recovery provenance.
+      (logical-slot-copy-check-promotion))
+    (physical-promotion-register-checked-primary
+     fields history :check-segment (when (eq phase :adoption)
+                                     (physical-promotion-adoption-slot-check fields history)))))
 
 (defun physical-promotion-retire-recovery ()
   "Remove recovery triggers after verifying committed child control.
@@ -114,19 +154,7 @@ re-entry on a cold retry. Unlink names without following symlink targets.
 Remove pending control last, then retire its owner after primary control readback
 and a check that pending control is absent. Old generation and receive directories
 are no longer required for primary startup."
-  (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline) (wal-read-control-fields)
-    (declare (ignore checkpoint durable))
-    (multiple-value-bind (checked history) (physical-promotion-check-child-control insertion checkpoint-timeline)
-      (declare (ignore checked))
-      (physical-promotion-check-retiring-control snapshot history)))
-  (unless (and *postmaster-data-lock* (postmaster-pid-owned-p)
-               (or (and (eq *live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
-                        (not *live-operation-drain-open*))
-                   (and (zerop *n-backends*) (not *wal-ready*))))
-    (error "committed cleanup requires owned cold startup or quiescence"))
-  ;; Check before registering a primary owner or removing recovery provenance.
-  (logical-slot-copy-check-promotion)
-  (let ((fields (physical-promotion-restore-primary-retained))
+  (let ((fields (physical-promotion-prepare-primary-ownership :retirement))
         (names '(("standby.signal" :after-retire-standby-signal)
                  ("recovery.signal" :after-retire-recovery-signal)
                  ("recovery.required" :after-retire-required)
@@ -249,62 +277,66 @@ Reconciliation preserves the matching live physical slot objects."
         (error "promotion slot registry has unpersisted generations"))
       (nreverse (delete nil slots)))))
 
-(defun physical-promotion-check-slot-prefix (slots state &key committed)
-  "Check physical identity and prove reserved restart floors through STATE's fork.
-Null and lost slots need no WAL coverage. With no archive, only the copied fork
-segment is available. A committed child must contain the same fork prefix."
+(defun physical-promotion-slot-history (state)
+  (let ((parent (physical-recovery-replay-timeline state)))
+    (timeline-check-lineage
+     (timeline-parse-history
+      parent (if (= parent 1) "" (bytes->string (timeline-history-bytes parent)))))))
+
+(defun physical-promotion-slot-checker (slots state history committed)
+  "Check every slot and return a streaming check for the retained root.
+When there is no archive, the saved prefix must cover every reservation.
+Committed child bytes must also match the fork segment when it is needed."
   (let* ((fork (getf state :applied))
-         (system-id (getf state :system-id))
-         (parent (physical-recovery-replay-timeline state))
-         (history (timeline-check-lineage
-                   (timeline-parse-history
-                    parent (if (= parent 1) "" (bytes->string (timeline-history-bytes parent))))))
-         (reference (getf state :retained-reference))
-         (identity (when reference (physical-promotion-retained-identity system-id reference)))
-         (first (* (floor fork +wal-segment-size+) +wal-segment-size+)))
+         (fork-segment (floor fork +wal-segment-size+)))
+    (multiple-value-bind (check restart) (physical-slot-range-checker slots (getf state :system-id) history fork)
+      (when check
+        (flet ((check-prefix (segment bytes)
+                 (funcall check segment bytes)
+                 (when (and committed (eql segment fork-segment))
+                   (let ((child (physical-promotion-read-file
+                                 (wal-segment-path segment (getf state :promotion-child) :timeline))))
+                     (unless (and (<= (length bytes) (length child))
+                                  (null (mismatch bytes child :end2 (length bytes))))
+                       (error "public slot prefix differs from committed child WAL"))))))
+          (if (getf state :retained-reference)
+              #'check-prefix
+              (let ((prefix (getf state :wal-prefix-bytes)))
+                (when (< (floor restart +wal-segment-size+) fork-segment)
+                  (error "physical slot predates the copied promotion prefix"))
+                (unless (and (typep prefix '(vector (unsigned-byte 8)))
+                             (= (length prefix) (mod fork +wal-segment-size+)))
+                  (error "promotion lacks its exact saved fork prefix"))
+                (check-prefix fork-segment prefix)
+                (check-prefix nil nil)
+                nil)))))))
+
+(defun physical-promotion-check-slot-prefix (slots state &key committed)
+  "Check all slot floors as part of one complete archive inspection."
+  (let* ((history (physical-promotion-slot-history state))
+         (check (physical-promotion-slot-checker slots state history committed))
+         (reference (getf state :retained-reference)))
     (when reference
-      (physical-promotion-check-retained-reference system-id reference parent history :end fork))
-    (dolist (slot slots)
-      (physical-slot-check-retained-range
-       slot system-id history fork
-       (lambda (segment cursor)
-         (declare (ignore cursor))
-         (let* ((origin (* segment +wal-segment-size+))
-                (bytes
-                  (if reference
-                      (physical-follow-retained-segment reference identity history segment)
-                      (progn
-                        (unless (= origin first)
-                          (error "physical slot predates the copied promotion prefix"))
-                        (let ((prefix (getf state :wal-prefix-bytes)))
-                          (unless (and (typep prefix '(vector (unsigned-byte 8)))
-                                       (= (length prefix) (- fork origin)))
-                            (error "promotion lacks its exact saved fork prefix"))
-                          prefix)))))
-           (when (and committed (= origin first))
-             (let ((child (physical-promotion-read-file
-                           (wal-segment-path segment (getf state :promotion-child) :timeline))))
-               (unless (and (<= (length bytes) (length child))
-                            (equalp bytes (subseq child 0 (length bytes))))
-                 (error "public slot prefix differs from committed child WAL"))))
-           bytes))))
+      (physical-promotion-check-retained-reference
+       (getf state :system-id) reference (physical-recovery-replay-timeline state)
+       history :end (getf state :applied) :check-segment check))
     t))
 
-(defun physical-promotion-check-pending-slots (state &optional parent)
-  "Check persistent disk slots before pending promotion publishes child state.
-Skip valid temporary images here; cold startup removes them before resource
-checks. Live promotion separately validates and preserves temporary owners."
+(defun physical-promotion-pending-slots (state parent)
+  "Check logical evidence and read the non-temporary slots to protect."
   (let* ((evidence (when (getf state :logical-slot-evidence-digest)
                      (logical-slot-promotion-read-evidence state)))
          (slots (physical-promotion-read-physical-slots :parent parent
                                                         :logical-rows (getf evidence :slots))))
-    (physical-promotion-check-slot-prefix
-     (remove-if #'wal-replication-slot-temporary-p slots) state)))
+    (remove-if #'wal-replication-slot-temporary-p slots)))
 
-(defun physical-promotion-check-live-retention (fork &optional slot-parent logical-rows)
-  "Check live public physical slots and ordinary snapshot pins before promotion.
-Phase 2 uses the standby batch proof; a committed child checks its fork prefix.
-Logical slots and private source pins require separate ownership rules.
+(defun physical-promotion-check-pending-slots (state &optional parent)
+  "Check slot floors and archive coverage for a standalone preflight."
+  (physical-promotion-check-slot-prefix (physical-promotion-pending-slots state parent) state))
+
+(defun physical-promotion-live-slots (fork &optional slot-parent logical-rows)
+  "Check public slot generations and ordinary pins. Return the slots to check
+against standby WAL or committed archive bytes under the same exclusion.
 SLOT-PARENT, when supplied, is the caller-held named root and FD pair."
   (unless (and (zerop (hash-table-count *physical-source-pins*))
                (null (directory-entry-names (physical-source-pin-directory))))
@@ -319,17 +351,22 @@ SLOT-PARENT, when supplied, is the caller-held named root and FD pair."
                    (= fork (if (= 2 (getf *physical-recovery-state* :phase))
                                *last-replay-lsn*
                                (getf *physical-recovery-state* :applied))))
-        (error "promotion physical slots require the exact applied fork"))
+        (error "promotion physical slots require the exact applied fork")))
+    (let ((first (* (floor fork +wal-segment-size+) +wal-segment-size+)))
+      (maphash (lambda (owner lsn)
+                 (declare (ignore owner))
+                 (unless (and (typep lsn '(unsigned-byte 64)) (<= first lsn fork))
+                   (error "retained WAL predates the planned child prefix")))
+               *wal-snapshot-retention-pins*))
+    slots))
+
+(defun physical-promotion-check-live-retention (fork &optional slot-parent logical-rows)
+  "Check live public slots and pins outside a primary ownership handoff."
+  (let ((slots (physical-promotion-live-slots fork slot-parent logical-rows)))
+    (when slots
       (if (= 2 (getf *physical-recovery-state* :phase))
           (physical-slot-check-standby-slots slots (catalog-system-identifier))
-          (physical-promotion-check-slot-prefix
-           slots *physical-recovery-state* :committed t))))
-  (let ((first (* (floor fork +wal-segment-size+) +wal-segment-size+)))
-    (maphash (lambda (owner lsn)
-               (declare (ignore owner))
-               (unless (and (typep lsn '(unsigned-byte 64)) (<= first lsn fork))
-                 (error "retained WAL predates the planned child prefix")))
-             *wal-snapshot-retention-pins*)))
+          (physical-promotion-check-slot-prefix slots *physical-recovery-state* :committed t)))))
 
 (defun physical-promotion-check-clog-tail (actual next)
   "Reject settled status at and above ACTUAL without changing CLOG.
@@ -352,21 +389,25 @@ This check does not repair stale bits as C TrimCLOG does."
               do (unless (loop for index below count always (zerop (aref bytes index)))
                    (error "live promotion found settled future CLOG status")))))))
 
-(defun physical-promotion-preflight-runtime (actual bound fork &optional slot-parent logical-rows)
+(defun physical-promotion-check-allocation-floor (actual bound)
   "Check runtime state and return the canonical child allocation floor.
 
 The floor covers actual next XID, complete source capacity and the local disk
 floor.  Use this check before intent and again under the child namespace.
-SLOT-PARENT, when supplied, is the caller-held named root and FD pair."
+Slot retention is checked separately, with the appropriate archive owner."
   (let* ((local-floor (load-next-xid))
          (next (canonical-next-full-xid (max actual (1+ bound) local-floor))))
     (unless (physical-promotion-live-xid-floor-valid-p actual next *xid-batch-end* local-floor)
       (error "promotion allocation floor skips its wraparound gate"))
-    (cond (logical-rows (physical-promotion-check-live-retention fork slot-parent logical-rows))
-          (slot-parent (physical-promotion-check-live-retention fork slot-parent))
-          (t (physical-promotion-check-live-retention fork)))
     (when *clog-stream* (physical-promotion-check-clog-tail actual next))
     next))
+
+(defun physical-promotion-preflight-runtime (actual bound fork &optional slot-parent logical-rows)
+  "Check the proposed allocation floor and live retention before intent."
+  (prog1 (physical-promotion-check-allocation-floor actual bound)
+    (cond (logical-rows (physical-promotion-check-live-retention fork slot-parent logical-rows))
+          (slot-parent (physical-promotion-check-live-retention fork slot-parent))
+          (t (physical-promotion-check-live-retention fork)))))
 
 (defun physical-promotion-adopt-live-child-runtime ()
   "Adopt a verified committed child in the existing recovery runtime.
@@ -403,14 +444,8 @@ checkpoint in the new WAL incarnation."
                         (not *xid-wrap-completed-through*)
                         (not (load-xid-wrap-marker)))
              (error "live child adoption requires owned clean recovery runtime"))
-           (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace metadata)
-               (wal-read-control-fields)
-             (multiple-value-bind (checked history)
-                 (physical-promotion-check-child-control insertion checkpoint-timeline)
-               (unless (equal snapshot checked) (error "child control changed during adoption"))
-               (physical-promotion-check-retiring-control
-                snapshot history (catalog-system-identifier)))
-             (physical-promotion-restore-primary-retained)
+           (destructuring-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace metadata)
+               (physical-promotion-prepare-primary-ownership :adoption)
              (let* ((next (getf snapshot :next-xid))
                     (proof (multiple-value-list
                             (physical-promotion-current-checkpoint-plan *physical-recovery-state*)))
@@ -434,10 +469,8 @@ checkpoint in the new WAL incarnation."
                      (*wal-checkpoint-lsn* checkpoint)
                      (*wal-durable-lsn* durable))
                  (unless (= next
-                            (physical-promotion-preflight-runtime
-                             *next-xid*
-                             (getf (getf *physical-recovery-state* :source-reservation) :bound)
-                             (getf *physical-recovery-state* :applied)))
+                            (physical-promotion-check-allocation-floor
+                             *next-xid* (getf (getf *physical-recovery-state* :source-reservation) :bound)))
                    (error "live child allocation proof differs from committed checkpoint")))
                (wal-ensure-directory-durable (wal-replication-slot-directory))
                (sb-thread:with-mutex (*wal-lock*)
