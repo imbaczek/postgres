@@ -70,6 +70,61 @@ an old TID. Ordinary admission keeps both relations alive."
 (defstruct index-only-stats
   (heap-fetches 0) (heap-reads 0) (vm-reads 0) (returns 0))
 
+(defconstant +index-scan-terminal-cache-min-page-acquisitions+ 8)
+
+(defstruct (index-heap-handle (:include buf-page-handle))
+  "One heap image and its visibility caches. Only terminal XID states
+can cross a page change or a rescan under the same snapshot."
+  cached-block visibility (acquisitions 0) terminal-status-cache)
+
+(defun release-index-heap-page (handle reset-caches-p)
+  (declare (type (or null index-heap-handle) handle))
+  (when handle
+    (with-slots (cached-block visibility terminal-status-cache) handle
+      (setf cached-block nil)
+      (when reset-caches-p (setf visibility nil terminal-status-cache nil))
+      (when (buf-page-handle-page handle) (buf-release-page handle)))))
+
+(defun index-scan-heap-page (handle node block rescan-reader stats)
+  "Pin the requested block. A repeated TID on the current page needs
+another visibility check but no acquisition."
+  (declare (type index-heap-handle handle))
+  (with-slots (cached-block visibility acquisitions terminal-status-cache) handle
+    (unless (eql block cached-block)
+      (release-index-heap-page handle nil)
+      (when stats (incf (index-only-stats-heap-reads stats)))
+      (when (if rescan-reader (funcall rescan-reader handle block)
+                (buf-acquire-read-page handle node block))
+        (setf visibility (reset-heap-page-visibility visibility))
+        (when (and (null terminal-status-cache)
+                   (= (incf acquisitions) +index-scan-terminal-cache-min-page-acquisitions+))
+          (setf terminal-status-cache (make-clog-terminal-status-cache)))
+        (setf cached-block block)))
+    (buf-page-handle-page handle)))
+
+(defmacro with-visible-index-heap-item ((page offset start length infomask)
+                                        (handle node block reader stats snapshot)
+                                        &body body)
+  "Pin a heap page and check a TID under the shared page visibility and
+terminal-XID caches. Push and pull scans must use the same acquisition and
+MVCC ordering; their page-handle lifetimes remain caller-owned."
+  (let ((owned (gensym "INDEX-HEAP-HANDLE-")))
+    `(let* ((,owned ,handle)
+            (,page (index-scan-heap-page ,owned ,node ,block ,reader ,stats)))
+       (when ,page
+         (with-visible-heap-item (,page ,offset ,start ,length ,infomask)
+             (,snapshot (index-heap-handle-visibility ,owned)
+                        (index-heap-handle-terminal-status-cache ,owned))
+           ,@body)))))
+
+(declaim (inline index-only-recheck-current-values))
+(defun index-only-recheck-current-values (proof cursor layout &optional destination)
+  "After a heap visibility check, return the indexed row only while its
+original proof and lease are still current. A failed proof makes callers
+deform the visible heap item instead."
+  (when (and proof (index-only-visibility-current-p proof))
+    (btree-scan-current-values cursor layout destination)))
+
 (defun index-only-page-visible-p (visibility block &optional stats)
   "Read one VM image under the same lease as the index entry. Inserts
 publish the heap and VM clear before publishing the TID. The lease

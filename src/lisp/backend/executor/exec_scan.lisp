@@ -54,50 +54,55 @@ Only the caller evaluates the full predicate on each visible tuple."
         (multiple-value-bind (pull retire) (make-index-block-puller path (buf-nblocks node))
           (unwind-protect (scan-select-heap table node snapshot callback pull)
             (funcall retire)))))
-    (flet ((deliver (tid row)
-             (let ((*toast-slice-current* nil) (*select-toast-demand* nil)
-                                               (*select-toast-slice-plan* nil) (*query-row-origins* nil))
-               (funcall callback (make-htup :block (car tid) :offnum (cdr tid) :values row))))
-           (visit (block offset)
-             (check-for-interrupts)
-             (when stats (incf (index-only-stats-heap-reads stats)))
-             (let ((tuple (heapam-get-tuple node block offset (pg-class-columns table))))
-               (when (and tuple (htup-visible-p tuple snapshot))
-                 (deliver-select-tuple table tuple snapshot callback)))))
-      (if (btree-index-p index)
-          (let ((key (select-scan-index-key table path environment)))
-            (when key
-              (call-with-current-select-index-domain
-               (pg-index-relfilenode index)
-               (lambda ()
-                 (call-with-select-btree-cursor
-                  (pg-index-relfilenode index) key
-                  (lambda (cursor lease)
-                    (let* ((layout (when (eq (select-scan-path-kind path) :index-only-scan)
-                                     (index-return-layout index table)))
-                           (proof (when layout (open-index-only-visibility table index snapshot lease))))
-                      (call-with-select-index-cursor
-                       cursor lease
-                       (lambda (tid)
-                         (check-for-interrupts)
-                         (let ((row (and layout
-                                         (index-only-current-row proof cursor layout (car tid) stats))))
-                           (cond (row (deliver tid row))
-                                 ((and proof (index-only-visibility-current-p proof))
-                                  ;; Check visibility in the heap, then return
-                                  ;; values from the same leased index entry.
-                                  (when stats (incf (index-only-stats-heap-reads stats)))
-                                  (when (heapam-tid-visible-p node (car tid) (cdr tid) snapshot)
-                                    (deliver tid (btree-scan-current-values cursor layout))))
-                                 (t (visit (car tid) (cdr tid))))))
-                       proof))))))))
-          (multiple-value-bind (pull retire) (make-lossy-index-puller path)
-            (unwind-protect
-                 (loop for tid = (funcall pull)
-                       while tid
-                       when (eq :stop (visit (packed-tid-block tid) (packed-tid-offset tid)))
-                         return :stop)
-              (funcall retire)))))))
+    (let ((handle nil))
+      (unwind-protect
+           (labels ((deliver (block offset row)
+                      (let ((*toast-slice-current* nil) (*select-toast-demand* nil)
+                                                        (*select-toast-slice-plan* nil) (*query-row-origins* nil))
+                        (funcall callback (make-htup :block block :offnum offset :values row))))
+                    (visit (block offset &optional proof cursor layout)
+                      (check-for-interrupts)
+                      (with-visible-index-heap-item (page offset tuple-start tuple-length infomask)
+                          ((or handle (setf handle (make-index-heap-handle)))
+                           node block nil stats snapshot)
+                        (let ((row (index-only-recheck-current-values proof cursor layout)))
+                          (if row
+                              (deliver block offset row)
+                              (let ((tuple (heapam-deform-page-item
+                                            page block offset tuple-start tuple-length
+                                            (pg-class-columns table) nil nil
+                                            (and *backend* (backend-xid *backend*)))))
+                                (deliver-select-tuple table tuple snapshot callback)))))))
+             (if (btree-index-p index)
+                 (let ((key (select-scan-index-key table path environment)))
+                   (when key
+                     (call-with-current-select-index-domain
+                      (pg-index-relfilenode index)
+                      (lambda ()
+                        (call-with-select-btree-cursor
+                         (pg-index-relfilenode index) key
+                         (lambda (cursor lease)
+                           (let* ((layout (when (eq (select-scan-path-kind path) :index-only-scan)
+                                            (index-return-layout index table)))
+                                  (proof (when layout (open-index-only-visibility table index snapshot lease))))
+                             (call-with-select-index-cursor
+                              cursor lease
+                              (lambda (tid)
+                                (check-for-interrupts)
+                                (let ((row (and layout
+                                                (index-only-current-row proof cursor layout (car tid) stats))))
+                                  (if row
+                                      (deliver (car tid) (cdr tid) row)
+                                      (visit (car tid) (cdr tid) proof cursor layout))))
+                              proof))))))))
+                 (multiple-value-bind (pull retire) (make-lossy-index-puller path)
+                   (unwind-protect
+                        (loop for tid = (funcall pull)
+                              while tid
+                              when (eq :stop (visit (packed-tid-block tid) (packed-tid-offset tid)))
+                                return :stop)
+                     (funcall retire)))))
+        (release-index-heap-page handle t)))))
 
 (defun scan-select-bitmap (table path snapshot callback environment)
   "The push executor expects a heap tuple with its original physical identity."

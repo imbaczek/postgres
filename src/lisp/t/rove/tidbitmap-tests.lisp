@@ -269,6 +269,75 @@
                          (rove:ok (= 64 (tid-bitmap-count (bitmap-heap-map scan)))))
                     (close-bitmap-heap scan)))))))
 
+(rove:deftest bitmap-and-reserves-skewed-right-arm
+    (call-with-bitmap-heap
+     (lambda (table left)
+       (let* ((right (copy-select-scan-path left))
+              (original (symbol-function 'tbm-create))
+              (reservations nil))
+         (setf (select-scan-path-selectivity left) 0.9d0
+               (select-scan-path-selectivity right) 0.01d0)
+         (let* ((tree (bitmap-pair :bitmap-and left right))
+                (path (make-select-scan-path :kind :bitmap-heap-scan :key tree)))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'tbm-create)
+                        (lambda (owner bytes &optional expected)
+                          (push expected reservations)
+                          (funcall original owner bytes expected)))
+                  (let ((scan (open-bitmap-heap table path *current-snapshot* nil 65536)))
+                    (unwind-protect
+                         (rove:ok (= 64 (tid-bitmap-count (bitmap-heap-map scan))))
+                      (close-bitmap-heap scan)))
+                  (rove:ok (= 2 (length reservations)))
+                  (rove:ok (= (ceiling (* 0.01d0 (table-row-estimate table)))
+                              (first reservations)))
+                  (rove:ok (> (second reservations) (first reservations))))
+             (setf (symbol-function 'tbm-create) original)))))))
+
+(rove:deftest bitmap-nested-and-reserves-largest-arm
+    (call-with-bitmap-heap
+     (lambda (table leaf)
+       (let* ((narrow (copy-select-scan-path leaf))
+              (wide (copy-select-scan-path leaf))
+              (original (symbol-function 'tbm-create))
+              (reservations nil))
+         (setf (select-scan-path-selectivity leaf) 0.7d0
+               (select-scan-path-selectivity narrow) 0.01d0
+               (select-scan-path-selectivity wide) 0.9d0)
+         (let* ((right (bitmap-pair :bitmap-and narrow wide))
+                (tree (bitmap-pair :bitmap-and leaf right))
+                (path (make-select-scan-path :kind :bitmap-heap-scan :key tree))
+                (expected (ceiling (* 0.9d0 (table-row-estimate table)))))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'tbm-create)
+                        (lambda (owner bytes &optional count)
+                          (push count reservations)
+                          (funcall original owner bytes count)))
+                  (let ((scan (open-bitmap-heap table path *current-snapshot* nil 65536)))
+                    (unwind-protect
+                         (rove:ok (= 64 (tid-bitmap-count (bitmap-heap-map scan))))
+                      (close-bitmap-heap scan)))
+                  (rove:ok (= 3 (length reservations)))
+                  (rove:ok (every (lambda (count) (= expected count)) reservations)))
+             (setf (symbol-function 'tbm-create) original)))))))
+
+(rove:deftest bitmap-balanced-and-workspace-uses-peak-maps
+    (call-with-bitmap-heap
+     (lambda (table leaf)
+       (declare (ignore table))
+       (setf (select-scan-path-selectivity leaf) 0.1d0)
+       (let* ((left (bitmap-pair :bitmap-and leaf (copy-select-scan-path leaf)))
+              (right (bitmap-pair :bitmap-and (copy-select-scan-path leaf)
+                                  (copy-select-scan-path leaf)))
+              (tree (bitmap-pair :bitmap-and left right)))
+         (multiple-value-bind (share scratch fraction) (bitmap-workspace tree 65536)
+           (rove:ok (= (floor 65536 3) share))
+           (rove:ok (zerop scratch))
+           (rove:ok (= 0.1d0 fraction)))))
+     2))
+
 (rove:deftest bitmap-gin-workspace
     (let* ((key (trigram-gin-query "%abcdefghijklmnop%" nil))
            (leaf (make-select-scan-path :kind :index-scan :selectivity 0.1d0 :key key

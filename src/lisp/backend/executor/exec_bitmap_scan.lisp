@@ -57,7 +57,7 @@ construction ends before the first row and needs no lookahead buffer."
                   (cond (ranges-p
                          ;; BRIN emits half-open ranges, including any
                          ;; unsummarized range. Every page is lossy.
-                         (loop for block from item below end
+                         (loop for block from item below (min end blocks)
                                do (when (zerop (logand seen 255)) (check-for-interrupts))
                                   (incf seen)
                                   (tbm-add-page map block)
@@ -84,7 +84,14 @@ construction ends before the first row and needs no lookahead buffer."
 (defstruct bitmap-scan-stats
   (exact 0) (lossy 0) (rechecked 0) (bytes 0) all-pages-p)
 
-(defun bitmap-collect-input (map table input snapshot environment share scratch stats node observer expected)
+(defun bitmap-expected-rows (table fraction)
+  "Reserve the estimated TID count when selectivity is below one. This
+hint only sizes the exact map; NIL means scratch exhausted the budget.
+Overflow may grow or become lossy."
+  (when (and fraction (< fraction 1))
+    (ceiling (* fraction (table-row-estimate table)))))
+
+(defun bitmap-collect-input (map table input snapshot environment share scratch stats node observer)
   "Collect a complete index or Boolean subtree. Only index leaves may
 append to an already populated map. Direct OR leaves share the target.
 Close each temporary map on every exit, including a failed key expression
@@ -104,7 +111,9 @@ or an interrupted descent."
                    (unless (if union-p (tbm-all-pages-p target) (zerop (tid-bitmap-count target)))
                      (if (bitmap-direct-union-p source)
                          (visit target right (third physical))
-                         (let ((other (tbm-create (tid-bitmap-owner target) share expected)))
+                         (let ((other (tbm-create (tid-bitmap-owner target) share
+                                                  (bitmap-expected-rows table
+                                                                        (nth-value 2 (bitmap-subtree-workspace right))))))
                            (unwind-protect
                                 (progn
                                   (incf allocated (tid-bitmap-bytes other))
@@ -124,12 +133,12 @@ ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
   (let ((owner (make-tbm-owner table snapshot (buf-nblocks (pg-class-relfilenode table))))
         (input (select-scan-path-key path)))
     (multiple-value-bind (share scratch fraction) (bitmap-workspace input budget)
-      (let* ((expected (when (and fraction (< fraction 1)) (ceiling (* fraction (table-row-estimate table)))))
+      (let* ((expected (bitmap-expected-rows table fraction))
              (map (tbm-create owner share expected))
              (ready nil))
         (unwind-protect
              (progn
-               (bitmap-collect-input map table input snapshot environment share scratch stats node observer expected)
+               (bitmap-collect-input map table input snapshot environment share scratch stats node observer)
                (when (and stats (tbm-all-pages-p map)) (setf (bitmap-scan-stats-all-pages-p stats) t))
                (prog1 (%make-bitmap-heap map stats) (setf ready t)))
           (unless ready (tbm-close map)))))))

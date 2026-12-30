@@ -293,29 +293,38 @@ for an owned page with header, cursor, list cell and aligned pivot slot
 per token, even when some postings are absent."
   (+ 64 (* (+ +blcksz+ 16 64 16 16) (length (gin-query-tokens query)))))
 
+(defun bitmap-subtree-workspace (input)
+  "Estimate simultaneously live maps, largest GIN scratch and the largest
+fraction stored before an AND intersection. A temporary right subtree needs
+its own estimate rather than its final result selectivity."
+  (if (eq (select-scan-path-kind input) :index-scan)
+      (values 1
+              (if (eq :gin (pg-index-method (select-scan-path-index input)))
+                  (gin-query-workspace-bytes (select-scan-path-key input))
+                  0)
+              (or (select-scan-path-selectivity input) 1.0d0))
+      (destructuring-bind (left right) (select-scan-path-key input)
+        (multiple-value-bind (left-maps left-scratch left-fraction)
+            (bitmap-subtree-workspace left)
+          (multiple-value-bind (right-maps right-scratch right-fraction)
+              (bitmap-subtree-workspace right)
+            (values (max left-maps
+                         (+ right-maps (if (bitmap-direct-union-p input) 0 1)))
+                    (max left-scratch right-scratch)
+                    (if (eq (select-scan-path-kind input) :bitmap-or)
+                        (+ left-fraction right-fraction)
+                        (max left-fraction right-fraction))))))))
+
 (defun bitmap-workspace (input budget)
   "Return each map's share, the largest posting workspace and an
 estimate of the largest fraction collected in one map. AND may shrink
 its result only after both arms have been built. OR can put both sets
-of TIDs in the same map. Use the maximum arm estimate for AND and the
-sum for OR. Estimates choose initial allocation and never limit precision.
-Only one GIN cursor set runs at a time."
-  (let ((maps 1) (scratch 0))
-    (labels ((visit (path)
-               (if (eq (select-scan-path-kind path) :index-scan)
-                   (progn
-                     (when (eq :gin (pg-index-method (select-scan-path-index path)))
-                       (setf scratch (max scratch (gin-query-workspace-bytes (select-scan-path-key path)))))
-                     (or (select-scan-path-selectivity path) 1.0d0))
-                   (destructuring-bind (left right) (select-scan-path-key path)
-                     (unless (bitmap-direct-union-p path) (incf maps))
-                     (if (eq (select-scan-path-kind path) :bitmap-or)
-                         (+ (visit left) (visit right))
-                         (max (visit left) (visit right)))))))
-      (let ((fraction (visit input)))
-        (if (< scratch budget)
-            (values (floor (- budget scratch) maps) scratch fraction)
-            (values 0 0))))))
+of TIDs in the same map. Estimates choose initial allocation and never
+limit precision. Only one GIN cursor set runs at a time."
+  (multiple-value-bind (maps scratch fraction) (bitmap-subtree-workspace input)
+    (if (< scratch budget)
+        (values (floor (- budget scratch) maps) scratch fraction)
+        (values 0 0))))
 
 (defun bitmap-leaf-count (input)
   "Count probes against the planner's limit, including direct OR arms."
@@ -1632,9 +1641,10 @@ Heap visibility still requires a registered snapshot and a live read lease."
 
 (defun covering-scan-indexes (table prepared indexes)
   "Plain B-tree returnability applies to a registered primary scan,
-never to a candidate set that outlives its original index descent."
+never to a candidate set that outlives its original index descent.
+A zero all-visible estimate changes the cost, not eligibility. The executor
+checks each VM bit and falls back to the heap for a miss."
   (when (and *wal-ready* (not (recovery-in-progress-p))
-             (plusp (or (fourth (current-vacuum-page-estimate table)) 0))
              (not (equal "off" (session-extra-setting-value "enable_indexonlyscan"))))
     (let ((demand (index-only-scan-demand table prepared)))
       (when demand

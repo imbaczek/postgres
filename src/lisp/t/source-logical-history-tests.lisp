@@ -285,7 +285,7 @@
                          candidate base (list end 1) (list required 1) pg::*next-xid* input
                          (lambda (visit from)
                            (pg::physical-store-map-durable-records candidate visit :start-lsn from))
-                         nil witness))))
+                         nil :witness witness))))
              (let ((witness (list end 1 pg::*next-xid*
                                   (getf state :source-resource-fact) nil (copy-tree fact))))
                (ok (equal fact (getf (scan seed state witness) :required-logical-fact)))

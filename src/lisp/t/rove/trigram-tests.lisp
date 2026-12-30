@@ -233,3 +233,32 @@ uninterrupted interior literal so a missing extractor fails every trial."
         (rove:ok (signals-sqlstate-p "42704" (lossy-index-class :gin column))))))
   (rove:ok (signals-sqlstate-p "0A000"
                                (lossy-index-class :gin (make-pg-column :type :text :collation-oid 962) "gin_trgm_ops"))))
+
+(rove:deftest trigram-catalog-support-links
+    (let* ((class (find +gin-trigram-opclass+ (sql-operator-class-rows)
+                        :key (lambda (row) (svref row 0))))
+           (family (find 16018 (sql-operator-family-rows)
+                         :key (lambda (row) (svref row 0))))
+           (amprocs (sql-access-method-procedure-rows))
+           (routines (sql-native-procedure-rows nil)))
+      (rove:ok (and class (= +sql-gin-access-method-oid+ (svref class 1))
+                    (= 16018 (svref class 5)) (= (type-oid :text) (svref class 6))
+                    (not (svref class 7))))
+      (rove:ok (and family (= +sql-gin-access-method-oid+ (svref family 1))
+                    (string= "gin_trgm_ops" (svref family 2))))
+      (loop for (number procedure oid name) in
+            '((1 351 nil nil)
+              (2 16022 16022 "gin_extract_value_trgm")
+              (3 16023 16023 "gin_extract_query_trgm")
+              (4 16024 16024 "gin_trgm_consistent")
+              (6 16025 16025 "gin_trgm_triconsistent"))
+            for link = (find-if (lambda (row) (and (= 16018 (svref row 1))
+                                                   (= procedure (svref row 5))))
+                                amprocs)
+            do (rove:ok (and link (= 16018 (svref link 1))
+                             (= (type-oid :text) (svref link 2) (svref link 3))
+                             (= number (svref link 4))))
+               (when oid
+                 (let ((routine (find oid routines :key (lambda (row) (svref row 0)))))
+                   (rove:ok (and routine (string= name (svref routine 1))
+                                 (= 11 (svref routine 2)))))))))

@@ -1,5 +1,32 @@
 [Development TODO](TODO.md) · [Benchmarking](BENCHMARKING.md)
 
+## P28 follow-ups after the coverage and holdout pass
+
+The [P28 paired measurements](BENCHMARKING.md#p28-coverage-bitmap-and-sparse-write-qualification)
+closed the large full-page WAL amplification on covering-index sparse writes:
+70 of 450 WAL medians exceeded 3× C at baseline, versus four on the final
+tree. The matrix still has 83 CPU medians above 3× C. Retain all five data
+types, plain-index controls, quiet/churn variants, and 0/25/75/100% VM
+coverage when changing these paths.
+
+- [ ] Profile the remaining sparse-write CPU phases, especially 25%, 75%,
+  and 0% visibility where matched medians are 4.77×, 4.52×, and 4.33× C.
+  Separate heap/index page work, WAL encoding, visibility checks, and GC.
+  Preserve the 450-case C pair and snapshot/restartpoint/promotion controls.
+- [ ] Isolate the four remaining covering-matrix WAL misses: int4/numeric
+  churn/plain second VACUUM at 3.05× C, and int8/UUID churn/covering 75%
+  visibility at 4.79×/4.66×. Compare actual page changes and C full-page
+  image records before changing WAL policy.
+- [ ] Repeat the 100,000-document trigram write controls with JSONB GIN
+  DELETE and VACUUM on the same frozen tree. COPY is now 2.30× C CPU and
+  1.1 MiB RSS growth, but earlier trigram DELETE still took 3.32× C and
+  the JSONB GIN sparse-write holdouts exceeded 3× CPU with large VACUUM WAL.
+  Keep different document distributions as holdouts.
+- [ ] Extend the production-only `sb-cover` pass beyond the current 59.80%
+  expression and 51.43% branch coverage with client workloads. Target
+  uncovered crash/error and iterator cleanup paths that can change results;
+  keep `pg-are` out of the denominator and avoid vacuous coverage tests.
+
 ## Fixed qualification baseline
 
 Use the [frozen P01–P11 suite](BENCHMARKING.md#fixed-p01p11-qualification)

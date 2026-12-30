@@ -74,7 +74,7 @@
             '(require :asdf)
             `(asdf:initialize-source-registry ',registry)
             `(asdf:initialize-output-translations
-              '(:output-translations (t ,(namestring cache)) :ignore-inherited-configuration))
+              '(:output-translations (t ,(namestring (or *physical-test-plain-cache* cache))) :ignore-inherited-configuration))
             '(asdf:load-system "pg")
             `(let ((cl-user::reseed-main-worker-start (symbol-function 'pg::start-postmaster-recovery-workers)))
                (setf (symbol-function 'pg::start-postmaster-recovery-workers)
@@ -91,6 +91,22 @@
     (let ((*package* (find-package :cl-user)) (*print-length* nil) (*print-level* nil))
       (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
               (loop for form in forms append (list "--eval" (write-to-string form :readably t)))))))
+
+(deftest reseed-main-native-arguments-reuses-verified-plain-cache
+    (let* ((base (uiop:temporary-directory))
+           (root (merge-pathnames "native-cache-root/" base))
+           (socket (merge-pathnames "native-cache.sock" base))
+           (private (merge-pathnames "private-native-cache/" base))
+           (verified (merge-pathnames "verified-plain-cache/" base)))
+      (flet ((arguments ()
+               (format nil "~{~a~%~}"
+                       (reseed-main-native-arguments root socket 55432 private nil))))
+        (let ((*physical-test-plain-cache* verified))
+          (let ((text (arguments)))
+            (ok (search (namestring verified) text))
+            (ok (null (search (namestring private) text)))))
+        (let ((*physical-test-plain-cache* nil))
+          (ok (search (namestring private) (arguments)))))))
 
 (defun reseed-main-native-await-ready (process root socket driver)
   (loop with deadline = (+ (get-internal-real-time) (* 180 internal-time-units-per-second))

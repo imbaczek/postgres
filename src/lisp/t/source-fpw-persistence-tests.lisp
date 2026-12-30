@@ -531,7 +531,7 @@
                         (pg::physical-follow-scan-replay-from-seed-core
                          candidate base (list end 1) (list required 1) pg::*next-xid* seed
                          (lambda (visit from) (pg::physical-store-map-durable-records candidate visit :start-lsn from))
-                         nil witness))))
+                         nil :witness witness))))
              (let ((result (scan seed state (list end 1 pg::*next-xid* (getf state :source-resource-fact) fact))))
                (ok (equal fact (getf result :applied-fpw-fact)))
                (ok (equal fact (getf result :required-fpw-fact)))

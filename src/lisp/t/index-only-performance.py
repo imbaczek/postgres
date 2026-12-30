@@ -194,8 +194,8 @@ def matrix(work, case, data, churn, cover, answers, args, reader):
         info = inventory(work, target)
         modes = list(MODES)
         if target == 0:
-            # At zero the fresh native estimate excludes a covering path.
-            # Exercise the all-miss fallback with the previous estimate first.
+          # Exercise the all-miss fallback before ANALYZE refreshes the
+          # previous visibility estimate, then compare automatic planning.
             if cover:
                 yield from reads(work, target, info, ["leaf"], answers, args)
             modes.remove("leaf")

@@ -1680,6 +1680,7 @@ check. COUNT may cache the line pointer count of this page version."
          (multiple-value-bind (,visible ,infomask)
              (heap-page-item-visibility ,image ,offset ,snapshot (and *backend* (backend-xid *backend*))
                                         ,state ,terminal-cache)
+           (declare (ignorable ,infomask))
            (when ,visible ,@body))))))
 
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)

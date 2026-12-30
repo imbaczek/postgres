@@ -138,6 +138,29 @@
             (rove:ng (brin-read-summary index (1+ +brin-slots-per-page+)))
             (rove:ng (brin-read-summary index (* 2 +brin-slots-per-page+)))))))))
 
+(rove:deftest brin-bitmap-caps-stale-range-at-heap-extent
+    (call-with-test-brin
+     (lambda (index table)
+       (dotimes (block 2) (brin-test-extend table block (list block)))
+       (let* ((method (index-access-method :brin))
+              (original (index-am-next method))
+              (owner (make-tbm-owner table *current-snapshot* 2))
+              (map (tbm-create owner 4096))
+              (path (make-select-scan-path :kind :index-scan :index index))
+              (calls 0))
+         (unwind-protect
+              (progn
+                (setf (index-am-next method)
+                      (lambda (cursor)
+                        (declare (ignore cursor))
+                        (when (zerop (prog1 calls (incf calls)))
+                          (values 0 4))))
+                (rove:ok (= 2 (bitmap-collect-lossy map path)))
+                (rove:ok (= 2 (tid-bitmap-count map)))
+                (rove:ok (null (nth-value 0 (tbm-next-page map 2)))))
+           (setf (index-am-next method) original)
+           (tbm-close map))))))
+
 (rove:deftest brin-widens-pending-and-retries-interruptions
     (call-with-test-brin
      (lambda (index table)

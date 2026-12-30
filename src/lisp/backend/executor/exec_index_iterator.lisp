@@ -185,8 +185,6 @@ Return the private TID state as a second value only for a streaming scan."
         (lambda () (release-select-index-tid-state state)))
        state))))
 
-(defconstant +index-scan-terminal-cache-min-page-acquisitions+ 8)
-
 (defstruct index-rescan-layout
   "Bound key reader and output layout for a parameterized index scan. Each open scan
 owns its LIMIT counter, cursor, visibility state and page handle."
@@ -331,36 +329,6 @@ later foreign writes. Own writes and private replacements must read afresh."
     (or (and destination (make-fixed-slot-reader columns only-slot))
         (make-canonical-heap-row-reader columns wire-text-slots))))
 
-(defstruct (index-heap-handle (:include buf-page-handle))
-  "One heap image and its visibility caches. Only terminal XID states
-can cross a page change or a rescan under the same snapshot."
-  cached-block visibility (acquisitions 0) terminal-status-cache)
-
-(defun release-index-heap-page (handle forget-p)
-  (declare (type (or null index-heap-handle) handle))
-  (when handle
-    (with-slots (cached-block visibility terminal-status-cache) handle
-      (setf cached-block nil)
-      (when forget-p (setf visibility nil terminal-status-cache nil))
-      (when (buf-page-handle-page handle) (buf-release-page handle)))))
-
-(defun index-scan-heap-page (handle node block rescan-reader stats)
-  "Pin the requested block. A repeated TID on the current page needs
-another visibility check but no acquisition."
-  (declare (type index-heap-handle handle))
-  (with-slots (cached-block visibility acquisitions terminal-status-cache) handle
-    (unless (eql block cached-block)
-      (release-index-heap-page handle nil)
-      (when stats (incf (index-only-stats-heap-reads stats)))
-      (when (if rescan-reader (funcall rescan-reader handle block)
-                (buf-acquire-read-page handle node block))
-        (setf visibility (reset-heap-page-visibility visibility))
-        (when (and (null terminal-status-cache)
-                   (= (incf acquisitions) +index-scan-terminal-cache-min-page-acquisitions+))
-          (setf terminal-status-cache (make-clog-terminal-status-cache)))
-        (setf cached-block block)))
-    (buf-page-handle-page handle)))
-
 (defun make-index-only-recheck-reader (state layout)
   "Use the leaf for projection after the heap proved this TID visible,
 as in tableam_index_fill_ios_slot. Check the original lease after the
@@ -369,8 +337,8 @@ heap read. A detached tail must deform the heap tuple instead."
     (declare (ignore page offset limit infomask))
     (let* ((scan (select-index-tid-state-scan state))
            (proof (and scan (select-index-scan-visibility scan))))
-      (when (and proof (index-only-visibility-current-p proof))
-        (btree-scan-current-values (select-index-scan-cursor scan) layout destination)))))
+      (when proof
+        (index-only-recheck-current-values proof (select-index-scan-cursor scan) layout destination)))))
 
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
                                         &key row-destination only-slot rescan reusable-p rejector project-visible restart-pair index-only-stats return-layout)
@@ -426,28 +394,25 @@ Streaming joins must close before reopening unless finish succeeds."
                   (let ((block (aref tid 0))
                         (offnum (aref tid 1))
                         (*datum-origin-capture* capture-p))
-                    (let ((page (index-scan-heap-page handle node block rescan-reader index-only-stats)))
-                      (when page
-                        (with-visible-heap-item (page offnum offset length infomask)
-                            (snapshot (index-heap-handle-visibility handle)
-                                      (index-heap-handle-terminal-status-cache handle))
-                          (cond (project-visible
-                                 (let ((row (funcall project-visible page offset (+ offset length) infomask)))
-                                   (when row (return (values row t nil nil presence)))))
-                                ((or (not rejector)
-                                     ;; Stop trying a prefilter that saved no decoding.
-                                     ;; Survivors still run WHERE.
-                                     (cond ((nth-value 1 (funcall rejector page offset (+ offset length) infomask))
-                                            (setf trial-rows nil) nil)
-                                           (t (when (and trial-rows (zerop (decf trial-rows))) (setf rejector nil))
-                                              t)))
-                                 (multiple-value-bind (row origins)
-                                     (decode-visible-index-row page offset (+ offset length) infomask table columns
-                                                               snapshot canonical-reader :destination row-destination
-                                                               :text-sample text-sample
-                                                               :only-slot only-slot :reusable-p reopen-state
-                                                               :demand demand :wire-text-slots wire-text-slots)
-                                   (return (placed-scan-row placement row origins presence))))))))))
+                    (with-visible-index-heap-item (page offnum offset length infomask)
+                        (handle node block rescan-reader index-only-stats snapshot)
+                      (cond (project-visible
+                             (let ((row (funcall project-visible page offset (+ offset length) infomask)))
+                               (when row (return (values row t nil nil presence)))))
+                            ((or (not rejector)
+                                 ;; Stop trying a prefilter that saved no decoding.
+                                 ;; Survivors still run WHERE.
+                                 (cond ((nth-value 1 (funcall rejector page offset (+ offset length) infomask))
+                                        (setf trial-rows nil) nil)
+                                       (t (when (and trial-rows (zerop (decf trial-rows))) (setf rejector nil))
+                                          t)))
+                             (multiple-value-bind (row origins)
+                                 (decode-visible-index-row page offset (+ offset length) infomask table columns
+                                                           snapshot canonical-reader :destination row-destination
+                                                           :text-sample text-sample
+                                                           :only-slot only-slot :reusable-p reopen-state
+                                                           :demand demand :wire-text-slots wire-text-slots)
+                               (return (placed-scan-row placement row origins presence))))))))
                 ;; Rejected or invisible tuples can require an unbounded walk.
                 (check-for-interrupts)
                 (unless (sql-iterator-next-function tids) (return (values nil nil nil)))))

@@ -2,6 +2,66 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P28 coverage, bitmap, and sparse-write qualification
+
+Run the C and Lisp servers from separate fresh data directories on the RAM
+disk. Pin a CPU, use the same PostgreSQL build and workload parameters, and
+measure RSS growth from each server's ready state. The P28 covering-index
+matrix uses `t/index-only-performance.py --rows 100000 --samples 3
+--queries 60`; it crosses int4, int8, UUID, numeric, and ASCII varchar(127)
+with quiet and churned heaps, plain and covering indexes, and visibility-map
+coverage of 100%, 75%, 25%, and 0%. It includes sparse DELETE and a second
+VACUUM. The bitmap holdout uses `t/bitmap-performance.py --rows 1000000
+--queries 5 --samples 3 --cases clustered wide scattered correlated`.
+
+| Covering matrix, 450 paired cases | P28 baseline | Final P28 tree |
+| --- | ---: | ---: |
+| CPU medians above 3× C | 100 | 83 |
+| RSS growth medians above 3× C | 0 | 0 |
+| WAL volume medians above 3× C | 70 | 4 |
+| Median WAL ratio, 25% visibility | 59.26× | 1.19× |
+| Median WAL ratio, 75% visibility | 60.79× | 1.54× |
+| Median WAL ratio, 0% visibility | 59.56× | 1.63× |
+| Median WAL ratio, second VACUUM | 130.07× | 2.39× |
+
+The remaining WAL misses are quiet enough to isolate: int4 and numeric
+churn/plain second VACUUM measured 3.05× C, and int8 and UUID churn/covering
+75% visibility measured 4.79× and 4.66×. Sparse-write CPU still exceeds 3× C
+in some cases. The matched median CPU ratios for 25%, 75%, and 0% visibility
+fell from 6.90×, 5.86×, and 5.90× to 4.77×, 4.52×, and 4.33×. Treat the
+remaining CPU and WAL misses as holdouts; the matrix deliberately retains
+plain indexes, short fixed-width types, numeric, and wide text together.
+
+Paired before/after runs of the index-only and bitmap cleanup measured a
+0.995× native CPU median in 345 covering cases, with unchanged median
+allocation and RSS growth. A second pair around the shared visibility
+macro measured 0.98× native CPU, with unchanged allocation and RSS growth.
+The isolated ten-head strict physical test run fell from 1077 to 659 seconds
+when native child processes reused the verified plain ASDF cache; the first
+cleanup head fell from 277 to 20 seconds. These are execution-time comparisons,
+not evidence of a change to the query engine's CPU ratio.
+
+The `sb-cover` production denominator excludes `pg-are`. The unit run covered
+253,349 of 485,184 expressions (52.22%) and 36,977 of 80,554 branches
+(45.90%), up from approximately 51.77% and 45.47% at P28 start. Including
+the client workloads raised observed production coverage to 290,122
+expressions (59.80%) and 41,432 branches (51.43%). The final frozen tree
+passed 2,957 Rove tests, 1,180 legacy checks, 98 bitmap SQL comparisons,
+and the 441-case paired wire suite. Coverage additions exercise VM-miss lease
+invalidation, skewed and balanced bitmap intersections, BRIN terminal page
+clamping, pg_trgm catalog support links, and float/interval leaf-key mismatch.
+
+The separate P28 trigram repeat reduced 100,000-document COPY CPU to 0.67×
+its previous value (2.30× C) and COPY RSS growth from 2.6 to 1.1 MiB. Build
+RSS fell from 51.8 to 43.8 MiB, versus 38.6 MiB for C. The final
+one-million-row bitmap matrix passed all 720 result pairs and 240 of 240
+three-sample CPU medians at 3× C, versus 229 of 240 at baseline. All 240
+RSS-growth medians passed in both. The matrix includes the four previously
+slow forced-bitmap controls, automatic planning, sequential and single-index
+scans, COPY, index builds and ANALYZE. The 20,000-row text cursor previously
+took 4.96–5.42× C CPU; the mixed and dense cases now take approximately
+2.45–2.52× C at 192 KiB.
+
 ## Native index-only scans
 
 See [P27](TODO-indexes.md#p27-index-only-scans) for the return format
@@ -155,9 +215,11 @@ chose an ordinary index scan except on the range after churn. That
 bitmap visited 2,015 blocks and took 1.79 ms of CPU against 1.17 ms
 for the forced heap index. The forced leaf plan took 0.87 ms and
 allocated 29.7 KiB against 1,122 KiB for the bitmap. The current
-planner requires some estimated heap savings to consider index-only
-execution. A future cost comparison should also measure the value of
-narrow decoding when every candidate needs a visibility check.
+P27 planner required some estimated heap savings before considering
+index-only execution. P28 removed that eligibility gate; at zero VM
+coverage the current planner can consider the path and choose it on cost.
+Cost comparisons should still measure narrow decoding when every candidate
+needs a visibility check.
 
 For comparison with the first int4 run, the final read-mostly build
 took 3.12× C CPU and allocated 33.55 MiB. Fully visible point and

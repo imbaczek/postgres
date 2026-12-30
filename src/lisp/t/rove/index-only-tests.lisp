@@ -365,6 +365,48 @@
       (fill key 0)
       (rove:ok (equalp row decoded))))
 
+(rove:deftest index-only-normalized-key-image-validation
+    (dolist (case (list (list :float4 -2.25f0)
+                        (list :float8 -2.25d0)
+                        (list :interval (make-sql-interval -1 2 1234567))))
+      (destructuring-bind (type value) case
+        (let* ((table (index-only-test-table :int4 type))
+               (fields (btree-return-key-fields (pg-class-columns table)))
+               (image (vector 23 value))
+               (key (encode-index-key (list 23 value) (list :int4 type)))
+               (bad (copy-seq key)))
+          (rove:ok (equalp image
+                           (btree-return-key-values key 0 (length key) fields (copy-seq image) image)))
+          (setf (aref bad (1- (length bad))) (logxor 1 (aref bad (1- (length bad)))))
+          (rove:ok (signals-sqlstate-p
+                    "XX001"
+                    (btree-return-key-values bad 0 (length bad) fields (copy-seq image) image)))
+          (rove:ok (signals-sqlstate-p
+                    "XX001"
+                    (btree-return-key-values key 0 (1- (length key)) fields (copy-seq image) image)))
+          (let* ((null-image (vector 23 +null+))
+                 (null-key (encode-index-key (list 23 +null+) (list :int4 type))))
+            (rove:ok (equalp null-image
+                             (btree-return-key-values null-key 0 (length null-key) fields
+                                                      (copy-seq null-image) null-image))))))))
+
+(rove:deftest index-only-equivalent-fixed-key-images
+    (let ((nan-a (sb-kernel:make-single-float #x7fc00001))
+          (nan-b (sb-kernel:make-single-float #x7fc00002)))
+      (dolist (case (list (list :float4 -0.0f0 0.0f0)
+                          (list :float8 -0.0d0 0.0d0)
+                          (list :float4 nan-a nan-b)
+                          (list :interval (make-sql-interval 1 0 0)
+                                (make-sql-interval 0 30 0))))
+        (destructuring-bind (type indexed imaged) case
+          (let* ((table (index-only-test-table :int4 type))
+                 (fields (btree-return-key-fields (pg-class-columns table)))
+                 (image (vector 23 imaged))
+                 (row (copy-seq image))
+                 (key (encode-index-key (list 23 indexed) (list :int4 type))))
+            (rove:ok (equalp key (encode-index-key (list 23 imaged) (list :int4 type))))
+            (rove:ok (eq row (btree-return-key-values key 0 (length key) fields row image))))))))
+
 (rove:deftest index-only-compressed-posting
     (let* ((table (index-only-test-table :text))
            (index (make-index-object 1903 "idx" table '(1)))
@@ -686,13 +728,13 @@ so a missing group or misplaced terminator reverses the comparison."
                             (loop for block from 1 below end
                                   append (btree-page-entries (buf-read 7310 block) nil)))))))))
 
-(defun index-only-closed-demand-p (projection filter order included)
+(defun index-only-closed-demand-p (projection filter order included &optional (visible-pages 1))
   (let* ((*wal-ready* t)
          (table (index-only-test-table :int4 :int4 :int4 :int4))
          (index (make-index-object 1903 "idx" table '(1)
                                    :include-columns (loop for i from 2 to 4
                                                           when (logbitp (- i 2) included) collect i))))
-    (setf (pg-class-vacuum-page-estimate table) '(1902 0d0 1 1 2)
+    (setf (pg-class-vacuum-page-estimate table) (list 1902 0d0 1 visible-pages 2)
           (pg-index-valid-p index) t)
     (flet ((col (n) (list :col n :type :int4)))
       (let* ((prepared (list :targets (list (list :expr (col projection)))
@@ -719,6 +761,10 @@ so a missing group or misplaced terminator reverses the comparison."
   (let ((table (index-only-test-table :int4 :text)))
     (dolist (expr '((:whole-row 1) (:col -1) (:outer-ref 1) (:unknown)))
       (rove:ok (null (index-only-scan-demand table (list :targets (list (list :expr expr)))))))))
+
+(rove:deftest index-only-zero-visible-pages-remain-eligible
+    (rove:ok (index-only-closed-demand-p 2 1 1 1 0))
+  (rove:ok (index-only-closed-demand-p 2 1 1 0 0)))
 
 (defun index-only-test-pull (table path callback)
   (let* ((relation (list :table table :path path :columns (pg-class-columns table) :offset 0 :width 2))
@@ -764,7 +810,6 @@ so a missing group or misplaced terminator reverses the comparison."
             (rove:ok (= (- (length expected) returns) (index-only-stats-heap-fetches stats)))
             (rove:ok (= 1 (index-only-stats-vm-reads stats)))
             (rove:ok (= (cond ((eq action :limit) 0)
-                              ((eq route :push) (- (length expected) returns))
                               ((eq action :park) 2)
                               (t 1))
                         (index-only-stats-heap-reads stats)))))))))
@@ -786,4 +831,59 @@ so a missing group or misplaced terminator reverses the comparison."
                  (check-index-only-scan table path snapshot route action)
                  (rove:ok (null *btree-read-leases*))
                  (rove:ok (null *select-index-scans*))))))))
+     2))
+
+(rove:deftest index-only-push-vm-miss-rechecks-lost-lease
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (let* ((index (make-index-object 1962 "idx" table '(2) :include-columns '(1)))
+              (original-open (symbol-function 'open-index-only-visibility))
+              (original-acquire (symbol-function 'buf-acquire-read-page))
+              (original-leaf (symbol-function 'btree-scan-current-values))
+              (proof nil)
+              (leaf-reads 0)
+              (heap-acquisitions 0)
+              (rows nil))
+         (initialize-index-storage index)
+         (build-index-entries index table :detached-p t :removal-horizon 3)
+         (setf (pg-index-valid-p index) t
+               (select-scan-path-index path) index
+               (select-scan-path-kind path) :index-only-scan)
+         (let ((*wal-ready* t))
+           (with-statement-snapshot (snapshot (lambda (token)
+                                                (register-active-snapshot *current-snapshot* token)))
+             (unwind-protect
+                  (progn
+                    (setf (symbol-function 'open-index-only-visibility)
+                          (lambda (&rest arguments)
+                            (setf proof (apply original-open arguments))))
+                    (setf (symbol-function 'buf-acquire-read-page)
+                          (lambda (&rest arguments)
+                            (let ((page (apply original-acquire arguments)))
+                              (when (and page proof
+                                         (eql (second arguments) (pg-class-relfilenode table))
+                                         (null (fourth arguments)))
+                                (incf heap-acquisitions)
+                                (release-btree-read-lease (index-only-visibility-lease proof)))
+                              page)))
+                    (setf (symbol-function 'btree-scan-current-values)
+                          (lambda (&rest arguments)
+                            (incf leaf-reads)
+                            (apply original-leaf arguments)))
+                    (let ((stats (make-index-only-stats)))
+                      (scan-select-index
+                       table path snapshot
+                       (lambda (tuple)
+                         (push (copy-seq (htup-values tuple)) rows)
+                         :stop)
+                       nil stats)
+                      (rove:ok (= 1 heap-acquisitions))
+                      (rove:ok (zerop leaf-reads))
+                      (rove:ok (= 1 (index-only-stats-heap-reads stats)))
+                      (rove:ok (zerop (index-only-stats-returns stats)))
+                      (rove:ok (equalp (list (vector 1 1)) rows))
+                      (rove:ok (null *btree-read-leases*))))
+               (setf (symbol-function 'open-index-only-visibility) original-open
+                     (symbol-function 'buf-acquire-read-page) original-acquire
+                     (symbol-function 'btree-scan-current-values) original-leaf))))))
      2))
