@@ -69,12 +69,18 @@
               (error "injected redo failure after mutation"))))))
 
 (defun physical-test-hide-disk-table (directory name)
-  "Damage only an offline test clone: omit a base table without catalog WAL."
+  "Hide a base table in an offline clone so startup checks its missing fork.
+Avoid drop helpers because they would change WAL deletion state on the source."
   (let* ((*pgdata* (uiop:ensure-directory-pathname directory))
          (*catalog* (load-catalog))
-         (database (gethash "postgres" (catalog-databases *catalog*))))
-    (unless (remhash name (database-tables database))
+         (database (gethash "postgres" (catalog-databases *catalog*)))
+         (table (gethash name (database-tables database))))
+    (unless table
       (error "test clone has no table ~a" name))
+    ;; An orphaned index would fail catalog validation before the base fork check.
+    (dolist (index (table-indexes table database))
+      (remhash (pg-index-name index) (database-indexes database)))
+    (remhash name (database-tables database))
     (wal-atomic-write-bytes (catalog-path) (catalog-image-bytes))))
 
 (defun physical-test-verify-source-xids (&key generation)
