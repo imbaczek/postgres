@@ -3116,7 +3116,7 @@ the TIDs need the general layout decoder during survivor copying."
                    ((and standard-page-p (>= size 8) (<= upper start)
                          (<= (+ start size) limit)
                          (= (page-u16 page start) (- size 8)))
-                    (unless delete-p
+                    (when (and dead (not delete-p))
                       (setf delete-p (btree-vacuum-dead-tid-p
                                       dead (btree-read-packed-tid page (- (+ start size) 6))))))
                    (t
@@ -3129,7 +3129,7 @@ the TIDs need the general layout decoder during survivor copying."
                          (lambda (flag payload next raw)
                            (when (= flag 1)
                              (pglz-validate page raw :start payload :end next)))))
-                      (unless delete-p
+                      (when (and dead (not delete-p))
                         (setf delete-p
                               (loop repeat count for position from key-end by 6
                                       thereis (btree-vacuum-dead-tid-p
@@ -3140,9 +3140,12 @@ the TIDs need the general layout decoder during survivor copying."
         (scan page t)
         (scan page nil))))
 
-(defun btree-vacuum-copy-leaf-survivors (page dead)
-  "Pack validated encoded leaf entries into a new WAL-owned page."
-  (let ((replacement (btree-new-page nil)))
+(defun btree-vacuum-copy-leaf-survivors (page replacement dead actions from to)
+  "Pack the same validated items on the primary and during redo.
+With DEAD, record the offsets of removed entries in ACTIONS if supplied.
+Without DEAD, consume the validated WAL offsets in [FROM, TO)."
+  (let ((pos from))
+    (declare (type fixnum pos))
     (flet ((copy-survivors (source destination)
              (let ((lower (page-lower destination))
                    (upper (page-upper destination))
@@ -3151,16 +3154,17 @@ the TIDs need the general layout decoder during survivor copying."
                         (inline maxalign page-u16 page-u32 page-set-lp page-set-u32))
                (do-live-page-items (source slot start size t)
                  (locally (declare (type (unsigned-byte 15) start size))
-                   (unless (btree-vacuum-dead-tid-p dead (btree-vacuum-encoded-tid source start))
-                     (incf lower +size-of-item-id+)
-                     (decf upper (the fixnum (maxalign size)))
-                     (when (< upper lower)
-                       (ereport "XX000" "could not rebuild B-tree leaf page"))
-                     (if (<= size 256)
-                         (replace destination source :start1 upper :start2 start :end2 (+ start size))
-                         (locally (declare (notinline replace))
-                           (replace destination source :start1 upper :start2 start :end2 (+ start size))))
-                     (page-set-lp destination (incf destination-slot) upper +lp-normal+ size))))
+                   (cond ((if dead
+                              (btree-vacuum-dead-tid-p dead (btree-vacuum-encoded-tid source start))
+                              (and (< pos to) (= slot (page-u16 actions pos))))
+                          (setf pos (if (and dead actions)
+                                        (wal-set-vacuum-action actions pos slot 0)
+                                        (+ pos 2))))
+                         (t
+                          (incf lower +size-of-item-id+)
+                          (setf upper (or (copy-normal-page-item source destination (incf destination-slot)
+                                                                 start size upper lower)
+                                          (ereport "XX000" "could not rebuild B-tree leaf page")))))))
                (setf (page-lower destination) lower
                      (page-upper destination) upper))))
       (declare (inline copy-survivors))
@@ -3168,7 +3172,9 @@ the TIDs need the general layout decoder during survivor copying."
                (typep replacement '(simple-array (unsigned-byte 8) (*))))
           (locally (declare (optimize (speed 3))) (copy-survivors page replacement))
           (copy-survivors page replacement)))
-    replacement))
+    (when (and (not dead) (/= pos to))
+      (error "vacuum WAL refers to a missing B-tree item"))
+    (values replacement pos)))
 
 (defun btree-vacuum-posting-survivor-item (page start size dead positions)
   "Return the surviving item's source span, or NIL if all its TIDs died."
@@ -3212,31 +3218,59 @@ the TIDs need the general layout decoder during survivor copying."
           (ereport "XX000" "could not rebuild B-tree leaf page"))))
     replacement))
 
-(defun btree-vacuum-rebuild-leaf (page dead)
+(defun btree-vacuum-replay-leaf (page destination actions start end)
+  "Replay deletions of entire B-tree items, never a partial posting."
+  (unless (and (typep page '(simple-array (unsigned-byte 8) (#.+blcksz+)))
+               (typep destination '(simple-array (unsigned-byte 8) (#.+blcksz+)))
+               (not (or (eq page destination) (eq actions destination)))
+               (= (btree-page-type page) +btree-page-leaf+)
+               (btree-page-layout-p page)
+               (not (nth-value 1 (btree-vacuum-leaf-action page nil))))
+    (error "invalid B-tree leaf for vacuum WAL"))
+  (wal-map-vacuum-actions actions start end (page-lp-count page) nil t)
+  (page-init destination)
+  (set-btree-page-type destination +btree-page-leaf+)
+  (btree-vacuum-copy-leaf-survivors page destination nil actions start end))
+
+(defun btree-vacuum-rebuild-leaf (page dead &optional actions)
   "Build a replacement only when a validated leaf contains an entry to remove."
   (multiple-value-bind (action postings-p) (btree-vacuum-leaf-action page dead)
     (when action
       (if postings-p
-          (btree-vacuum-copy-leaf-with-postings page dead)
-          (btree-vacuum-copy-leaf-survivors page dead)))))
+          (values (btree-vacuum-copy-leaf-with-postings page dead) nil)
+          (btree-vacuum-copy-leaf-survivors page (btree-new-page nil) dead actions 0 nil)))))
+
+(defvar *btree-vacuum-deletions* nil
+  "Reusable deletion offsets for a scan that can log complete leaf-item removals.")
+
+(defun btree-vacuum-stage-page (node block replacement btree-p &optional source used)
+  "Stage the replacement under the caller's index gate. Only the B-tree
+packing paths certify an empty gap. SOURCE is a borrowed, stamped leaf."
+  (with-wal-page-batch
+    (buf-write node block replacement :main :recycle nil
+               (if (and btree-p *wal-certified-page-gaps-p*)
+                   (- (page-upper replacement) (page-lower replacement))
+                   0))
+    (when source
+      (vacuum-note-leaf-deletions node block source *btree-vacuum-deletions* used))
+    (btree-record-mutation node))
+  t)
 
 (defun btree-vacuum-delete-page-tids (relfilenode block dead handle scratch rebuild)
   (let ((replacement
           (with-buf-read-page (page relfilenode block :main scratch handle)
-            (if rebuild
-                (funcall rebuild block page dead)
-                (when (and page (= (btree-page-type page) +btree-page-leaf+))
-                  (btree-vacuum-rebuild-leaf page dead))))))
+            (cond (rebuild (funcall rebuild block page dead))
+                  ((and page (= (btree-page-type page) +btree-page-leaf+))
+                   (multiple-value-bind (next used)
+                       (btree-vacuum-rebuild-leaf page dead *btree-vacuum-deletions*)
+                     (when (and *btree-vacuum-deletions* used (plusp (page-u64 page +pd-lsn-off+)))
+                       (return-from btree-vacuum-delete-page-tids
+                         (btree-vacuum-stage-page relfilenode block next t page used)))
+                     next))))))
+    ;; Release a dirty predecessor before replacing it so that it can
+    ;; return to the writer's pool. Unstamped pages cannot authorize redo.
     (when replacement
-      ;; The caller's relation gate keeps the leaf stable after the borrow ends.
-      ;; Only the B-tree rebuild promises a zeroed gap.
-      (with-wal-page-batch
-        (buf-write relfilenode block replacement :main :recycle nil
-                   (if (and (not rebuild) *wal-certified-page-gaps-p*)
-                       (- (page-upper replacement) (page-lower replacement))
-                       0))
-        (btree-record-mutation relfilenode))
-      t)))
+      (btree-vacuum-stage-page relfilenode block replacement (not rebuild)))))
 
 (defun btree-vacuum-scan-tids (relfilenode dead nblocks
                                &key exclusive after-page-function stop-requested-p maintenance-write-interval rebuild)
@@ -3275,7 +3309,15 @@ MAINTENANCE-WRITE-INTERVAL allows incremental publication between page locks
 during the retryable scan. The final pass keeps its relation lock until commit.
 REBUILD supplies another TID method's (block, borrowed page, dead) callback."
   (when dead
-    (let ((retries 0))
+    (let* ((retries 0)
+           (*vacuum-redo-candidates*
+             (when (and *wal-ready* (not rebuild)
+                        (with-wal-page-state-lock (wal-current-claim-directory)))
+               (make-hash-table :test #'eql)))
+           (*wal-maintenance-redo-candidate-function* (vacuum-make-redo-candidate-function relfilenode))
+           (*btree-vacuum-deletions* (when *vacuum-redo-candidates*
+                                       (make-array +vacuum-redo-action-buffer-size+
+                                                   :element-type '(unsigned-byte 8)))))
       (flet ((scan-and-commit (exclusive)
                (let ((outcome (btree-vacuum-scan-tids
                                relfilenode dead (buf-nblocks relfilenode)
@@ -3284,6 +3326,7 @@ REBUILD supplies another TID method's (block, borrowed page, dead) callback."
                                :maintenance-write-interval
                                (unless exclusive maintenance-write-interval))))
                  (wal-commit-maintenance)
+                 (when *vacuum-redo-candidates* (clrhash *vacuum-redo-candidates*))
                  (when (eq outcome :stopped)
                    (return-from btree-vacuum-delete-from-store :stopped))
                  outcome)))

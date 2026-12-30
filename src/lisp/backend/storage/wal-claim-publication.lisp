@@ -101,16 +101,24 @@ can reverse their order. A zero marker would mean uncertified writes."
          (or (and (eql (first xids) xid) (eql (second xids) 1))
              (and (eql (first xids) 1) (eql (second xids) xid))))))
 
-(defun wal-matching-full-anchor (records node block end crc)
-  "Find a durable full image of this exact main-fork page."
+(defun wal-full-image-identity (records node block end)
+  "Return the durable record and its stored fingerprint for this main-fork page.
+A caller with borrowed bytes need not checksum a page whose image is gone."
   (let ((anchor (gethash end records)))
     (when (and anchor (<= *wal-checkpoint-lsn* (wal-claim-anchor-batch anchor))
                (<= (wal-claim-anchor-terminal anchor) *wal-durable-lsn*))
       (let ((ids (wal-claim-anchor-identities anchor)))
-        (loop for i from 0 below (length ids) by 3
-              when (and (= (aref ids i) node) (= (aref ids (+ i 1)) block)
-                        (= (aref ids (+ i 2)) crc))
-                return anchor)))))
+        (declare (type (simple-array (unsigned-byte 32) (*)) ids)
+                 (type (unsigned-byte 32) node block)
+                 (optimize (speed 3)))
+        (loop for i fixnum from 0 below (length ids) by 3
+              when (and (= (aref ids i) node) (= (aref ids (+ i 1)) block))
+                return (values anchor (aref ids (+ i 2))))))))
+
+(defun wal-matching-full-anchor (records node block end crc)
+  "Find a durable full image of this exact main-fork page."
+  (multiple-value-bind (anchor expected) (wal-full-image-identity records node block end)
+    (when (and anchor (= expected crc)) anchor)))
 
 (defun wal-find-claim-anchor (write key claim)
   (when (and (eq (second key) :main)

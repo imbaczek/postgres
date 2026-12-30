@@ -376,18 +376,21 @@ def claim_data(db):
     assert copy_into(db, "events", data.encode()) == b"COPY 4001\0"
 
 
-def check_claim_rows(db, operation):
-    rows = db.query("SELECT id,status FROM events ORDER BY id")
+def check_claim_rows(db, operation, *, query=None):
+    rows = (sorted(db.query(query), key=lambda row: int(row[0])) if query else
+            db.query("SELECT id,status FROM events ORDER BY id"))
     expected = [[str(i), "new" if operation == "update" and i % 16 == 0 else "old"]
                 for i in range(1, 4002) if operation != "delete" or i % 16]
     assert rows == expected, (len(rows), rows[:20])
 
 
-def check_claim_wal(server, node, expected):
+def check_claim_wal(server, node, expected, block=0):
     control = ControlClient(server.control_socket)
     control.control(f'(load "{fixture["LISP"]}/t/wal-heap-claims.lisp")')
-    result = control.control(f'(test-heap-first-block-wal {node})')
-    assert f"HEAP-FIRST-BLOCK={expected}" in result, result
+    result = control.control(f'(test-last-page-wal {node} {block})')
+    match = re.search(rf"PAGE-WAL={expected} END=(\d+)", result)
+    assert match, result
+    return int(match[1])
 
 
 def claim_crash(operation, point, checkpoint=False):
@@ -467,6 +470,54 @@ def claim_vacuum_crash(point):
 def claim_vacuum():
     for point in ("after-vacuum-dead-tids", "after-vacuum-index-cleanup", None):
         claim_vacuum_crash(point)
+
+
+def leaf_vacuum_crash(operation, checkpoint=False):
+    """Restore a missing covering leaf from a DDL or mixed DML batch."""
+    block = 1
+    with owned_server((("autovacuum", "off"),)) as server:
+        with closing(Connection(server.port)) as db:
+            heap = claim_table(db)
+            index = relation(db, "events_cover")
+            original = check_claim_wal(server, index, "FULL", block)
+            if checkpoint:
+                db.query("CHECKPOINT")
+            action = "DELETE FROM events" if operation == "delete" else "UPDATE events SET status='new'"
+            db.query(action + " WHERE id%16=0")
+            check_claim_wal(server, heap, "FULL" if checkpoint else "CLAIM")
+            prior = check_claim_wal(server, index, "FULL", block)
+            # UPDATE installs a new full image alongside its heap edits.
+            assert (prior > original) == (operation == "update"), (prior, original)
+            db.query("VACUUM events")
+            end = check_claim_wal(server, index, "FULL" if checkpoint else "VACUUM", block)
+            assert end > prior, (prior, end)
+        server.stop(immediate=True)
+        path = server.data / "base" / str(index)
+        with path.open("r+b") as leaf:
+            leaf.seek(8192 * block)
+            expected = leaf.read(8192)
+            assert len(expected) == 8192 and any(expected)
+            leaf.seek(8192 * block)
+            leaf.write(bytes(8192))
+        for attempt in range(2):
+            server.start()
+            with path.open("rb") as leaf:
+                leaf.seek(8192 * block)
+                assert leaf.read(8192) == expected
+            with closing(Connection(server.port)) as db:
+                query = "SELECT id,status FROM events WHERE tenant_id>=0 ORDER BY tenant_id"
+                index_only_node(db, query, "events_cover")
+                check_claim_rows(db, operation, query=query)
+            if not attempt:
+                server.stop(immediate=True)
+    print(f"PASS covering leaf after {operation}, checkpoint={checkpoint}, exact bytes and two restarts",
+          flush=True)
+
+
+def leaf_vacuum():
+    leaf_vacuum_crash("delete")
+    leaf_vacuum_crash("update")
+    leaf_vacuum_crash("delete", checkpoint=True)
 
 
 def claim_after_backup(restartpoint):
@@ -566,6 +617,7 @@ def claim_follow():
                 check_claim_rows(reader, None)
                 writer.query("VACUUM events")
                 check_claim_wal(source, node, "VACUUM")
+                check_claim_wal(source, relation(writer, "events_cover"), "VACUUM", block=1)
                 [[end]] = writer.query("SELECT pg_current_wal_flush_lsn()")
                 received = f"SELECT pg_last_wal_receive_lsn() >= '{end}'::pg_lsn"
                 wait_for("standby received compact cleanup", lambda: observer.query(received) == [["t"]], timeout=15)
@@ -581,6 +633,9 @@ def claim_follow():
                 assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
                 assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
                 check_claim_rows(reader, "delete")
+                index_only_node(reader, GROUP, "events_cover")
+                expected = [[str(i), "old"] for i in range(1, 4002, 101) if i % 16]
+                assert reader.query(GROUP) == expected
     print("PASS compact DELETE and VACUUM, live snapshot, restartpoint, restart and promotion", flush=True)
 
 
@@ -592,7 +647,7 @@ def main():
         parser.error("enable assertions")
     cases = {"leases": leases, "spill": spill, "crashes": crashes, "claims": claims,
              "claim-slot": claim_slot, "claim-follow": claim_follow, "claim-vacuum": claim_vacuum,
-             "physical": physical, "logical": logical}
+             "leaf-vacuum": leaf_vacuum, "physical": physical, "logical": logical}
     for selected in args.cases or cases:
         if selected not in cases:
             parser.error(f"choose from {', '.join(cases)}")

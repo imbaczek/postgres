@@ -8,8 +8,6 @@
 (defconstant +vacuum-max-indexed-dead-tids+ 131072
   "Collect more dead TIDs to amortize a full scan of each index.
 Check the threshold after the current heap page.")
-(defconstant +vacuum-max-pages-per-batch+ 8192)
-
 (defvar *vacuum-proposal-page* nil
   "Private workspace for page proposals in the current vacuum scan.")
 
@@ -40,10 +38,6 @@ Check the threshold after the current heap page.")
 (defvar *vacuum-page-anchors* nil
   "Full-image WAL addresses and storage ownership for one heap scan.")
 
-(defun vacuum-page-address (batch-start start end)
-  (list batch-start start end *wal-storage-incarnation*
-        *wal-insert-timeline* *wal-segment-namespace*))
-
 (defun vacuum-make-page-anchor-observer (relfilenode)
   "Keep bounded main-fork addresses for RELFILENODE after durable publication."
   (when *vacuum-page-anchors*
@@ -60,53 +54,14 @@ Check the threshold after the current heap page.")
                        (setf (gethash block anchors) (cons fingerprint address))))))
         (when outer (funcall outer batch-start start end keys fingerprints))))))
 
-(defvar *vacuum-redo-candidates* nil
-  "Scan-local dirty references paired with their compact edits and predecessors.")
-
 (defvar *vacuum-redo-scratch* nil
   "Private page for round-trip verification of a proposed compact edit.")
-
-(defconstant +vacuum-redo-action-buffer-size+
-  (* 2 (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+))
-  "Maximum bytes for one two-byte action per heap line pointer.")
 
 (defvar *vacuum-redo-actions* nil
   "Private reusable action bytes copied into each accepted vacuum WAL payload.")
 
-(defvar *vacuum-packed-receipts* nil
-  "Pruned heap pages that can be reaped against the same full image.")
-
 (defvar *vacuum-packed-actions* nil
   "Edit buffer for the single-pass prune and freeze path.")
-
-(defun vacuum-page-address-current-p (address)
-  (when address
-    (destructuring-bind (batch-start start end incarnation timeline namespace) address
-      (declare (ignore start))
-      (and (eq incarnation *wal-storage-incarnation*)
-           (eql timeline *wal-insert-timeline*)
-           (eq namespace *wal-segment-namespace*)
-           (<= *wal-checkpoint-lsn* batch-start)
-           (<= end *wal-durable-lsn*)))))
-
-(defun vacuum-qualified-redo-candidate (block current-reference)
-  (let ((edit (gethash block *vacuum-redo-candidates*)))
-    (when edit (remhash block *vacuum-redo-candidates*))
-    (when (and edit current-reference
-               (eq current-reference (sb-ext:weak-pointer-value (wal-vacuum-edit-reference edit)))
-               (vacuum-page-address-current-p (wal-vacuum-edit-address edit)))
-      (when (wal-vacuum-edit-retain-for-reap-p edit)
-        (when (>= (hash-table-count *vacuum-packed-receipts*) +vacuum-max-pages-per-batch+)
-          (clrhash *vacuum-packed-receipts*))
-        (setf (gethash block *vacuum-packed-receipts*) edit))
-      edit)))
-
-(defun vacuum-make-redo-candidate-function (relfilenode)
-  "Limit the active vacuum's compact redo candidates to its heap."
-  (when *vacuum-redo-candidates*
-    (lambda (node block reference)
-      (when (= node relfilenode)
-        (vacuum-qualified-redo-candidate block reference)))))
 
 (defun vacuum-page-committed-anchor (block source)
   "Return the retained address that still owns SOURCE's exact page LSN."
@@ -193,13 +148,7 @@ page cleanup with buffer cleanup locks."
   "Each claimed tuple has a nonzero xmax. The successful packing pass
 discarded all of them, so the actions also apply to the full predecessor."
   (multiple-value-bind (anchor crc) (wal-packed-vacuum-base node block source)
-    (when anchor
-      (let ((batch (wal-claim-anchor-batch anchor))
-            (start (wal-claim-anchor-start anchor))
-            (end (wal-claim-anchor-end anchor)))
-        (values (vacuum-page-address batch start end)
-                (wal-make-vacuum-redo batch start end crc t *vacuum-packed-actions* action-bytes)
-                indexed)))))
+    (vacuum-anchored-redo anchor crc t *vacuum-packed-actions* action-bytes indexed)))
 
 (defun vacuum-reaped-redo (block source result)
   "Reap against the first pass's full image, never against compact WAL.
@@ -269,15 +218,7 @@ VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
                            (if (and compacted-p *wal-certified-page-gaps-p*)
                                (- (page-upper page) (page-lower page))
                                0))
-                (when *vacuum-redo-candidates*
-                  (if redo
-                      (let ((key (wal-page-key relfilenode block)))
-                        (setf (gethash block *vacuum-redo-candidates*)
-                              (make-wal-vacuum-edit :key key :address anchor :redo redo
-                                                    :reference (sb-ext:make-weak-pointer
-                                                                (gethash key *wal-page-batch*))
-                                                    :retain-for-reap-p retain-p)))
-                      (remhash block *vacuum-redo-candidates*)))))
+                (vacuum-note-redo-candidate relfilenode block anchor redo retain-p)))
             t)))
     (return-from try-vacuum-page-publication nil))
   (when (and write-page-p *vacuum-publication-countdown*

@@ -335,6 +335,56 @@
            (rove:ok (rove:signals (funcall reader batch-start start end node :main 20) 'error)
                     "an unambiguous requested block cannot hide duplicate anchors elsewhere"))))))
 
+(defun test-read-catalog-anchors (catalog chunked)
+  "Request both a surviving and a retired node from two image records.
+The second lookup uses an exact reread from the first record's batch."
+  (let ((records nil) (offset 0) (reads 0) (pages nil))
+    (flet ((append-record (type bytes)
+             (let* ((start offset)
+                    (record (wal-encode-record type 0 start bytes)))
+               (push record records)
+               (incf offset (length record))
+               (cons start offset))))
+      (append-record +wal-record-batch-start+ #())
+      (dotimes (block 2)
+        (let* ((images (loop for node in '(301 302)
+                             collect (make-wal-page-image :relfilenode node :block block
+                                                          :page (page-init))))
+               (end (+ offset +wal-header-size+ (wal-page-payload-length images))))
+          (push (append-record +wal-record-pages+ (wal-encode-page-images images end)) pages)))
+      (if chunked
+          (progn
+            (append-record +wal-record-catalog-chunk+ (wal-encode-catalog-chunk-payload catalog 0 1))
+            (append-record +wal-record-catalog-commit+ (wal-encode-catalog-commit-payload catalog 1)))
+          (append-record +wal-record-catalog+ catalog)))
+    (call-with-wal-scan-test-files
+     (list (cons 0 (nreverse records))) offset
+     (lambda ()
+       (let ((reader (wal-make-completed-page-anchor-reader
+                      (lambda (visit start) (wal-scan visit start :end-lsn offset))
+                      :read-exact-record
+                      (lambda (start end crc buffer)
+                        (incf reads)
+                        (with-open-file (stream (wal-segment-path 0) :element-type '(unsigned-byte 8))
+                          (wal-read-primary-page-receipt stream start end crc buffer))))))
+         (list (loop for (start . end) in (nreverse pages)
+                     for block from 0
+                     collect (loop for node in '(301 302)
+                                   collect (wal-page-image-p
+                                            (funcall reader 0 start end node :main block))))
+               reads))))))
+
+(rove:deftest predecessor-reader-validates-catalog-framing-and-relation-lifetime
+    (dolist (chunked '(nil t))
+      (let ((catalog (wal-encode-catalog-payload (string->bytes "new") '(302))))
+        (rove:ok (equal '(((t nil) (t nil)) 1) (test-read-catalog-anchors catalog chunked)))
+        (wal-set-u32 catalog 8 4)
+        (rove:ok (rove:signals (test-read-catalog-anchors catalog chunked) 'error)
+                 "incorrect image length")
+        (wal-set-u32 catalog 0 #xffffffff)
+        (rove:ok (rove:signals (test-read-catalog-anchors catalog chunked) 'error)
+                 "truncated deletion list"))))
+
 (rove:deftest completed-page-anchor-reuses-validated-record-addresses
     (let* ((node 8110)
            (prefix (wal-encode-record +wal-record-batch-start+ 0 0 #()))
@@ -554,6 +604,18 @@
                                 record (lambda (&rest args) (declare (ignore args)) (incf reads) nil))
                                'error)))
       (rove:ok (zerop reads))))
+
+(rove:deftest wal-leaf-deletion-history-validates-records-without-the-predecessor
+    (flet ((scan (offsets &optional (kind +wal-vacuum-leaf-delete+))
+             (let* ((record (wal-vacuum-test-record offsets))
+                    (bytes (wal-record-payload record)))
+               (page-set-u16 bytes (+ 4 12 24) kind)
+               (wal-record-page-locations record))))
+      (rove:ok (equal '((201 2 :main)) (scan '(1 2 17 330))))
+      (dolist (offsets '(nil (0) (1 1) (2 1) (#x1001) (#x2001) (#xfff)))
+        (rove:ok (rove:signals (scan offsets) 'error)))
+      (rove:ok (rove:signals (scan '(3) 3) 'error))
+      (rove:ok (rove:signals (scan '(3) 0) 'error))))
 
 (rove:deftest compact-vacuum-history-observes-only-maintenance
     (let ((record (wal-vacuum-test-record '(#x1001 #x2002 #x4003 #x8004 #xc005)))

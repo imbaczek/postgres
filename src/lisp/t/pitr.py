@@ -364,6 +364,7 @@ def check_compact_claims(root):
     assert len(compact) >= 2, "expected compact WAL in both heap passes"
     # Both phases must depend on full images written before the DELETE.
     pages = {}
+    removed = 0
     for data in compact:
         pos = 4
         for _ in range(struct.unpack_from("<I", data)[0]):
@@ -371,9 +372,17 @@ def check_compact_claims(root):
             pos += 12
             address = struct.unpack_from("<QQI", data, pos)
             assert base <= address[0] < address[1] <= prior
-            pages.setdefault((node, block), []).append(address)
+            mode = struct.unpack_from("<H", data, pos + 24)[0]
+            if mode == 2:  # Whole B-tree items, two bytes per one-based offset.
+                offsets = [n for n, in struct.iter_unpack("<H", data[pos + 34:pos + size])]
+                assert offsets and offsets[0] > 0 and offsets == sorted(set(offsets))
+                removed += len(offsets)
+            else:
+                assert mode in (0, 1)
+                pages.setdefault((node, block), []).append(address)
             pos += size
         assert pos == len(data)
+    assert removed == 4001 // 16, removed
     assert any(len(history) == 2 and history[0] == history[1] for history in pages.values())
     for item, inclusive, expected in ((delete, False, prior), (delete, True, end), (later, True, through)):
         target = ("recovery_target_lsn", position(item["start"]))

@@ -324,6 +324,7 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
   (let ((candidate nil)
         (anchor nil)
         (terminal-end nil)
+        (deletes nil)
         (scratch nil))
     (with-wal-replay-staging ()
       (funcall
@@ -357,13 +358,15 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
                        (setf scratch (nth-value 1 (wal-decode-page-images payload end 0 t scratch)))))))
               nil)
              ((wal-terminal-record-type-p type)
-              (wal-recovery-decode-terminal record)
+              (let ((decoded (wal-recovery-decode-terminal record)))
+                (when (wal-catalog-terminal-type-p type)
+                  (setf deletes (wal-decode-catalog-payload decoded :borrow-image-p t))))
               (wal-recovery-reset-batch nil)
               (when candidate
                 (setf anchor candidate terminal-end (wal-record-end record)))
               :stop))))
        batch-start))
-    (values anchor terminal-end)))
+    (values anchor terminal-end deletes)))
 
 (defun wal-index-anchor-page-locations (locations)
   "Index qualified spans and reject duplicate page identities in the record."
@@ -387,13 +390,29 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
 (defconstant +wal-anchor-directory-limit+ 8192
   "Maximum page record addresses retained across completed batches per reader.")
 
+(defun wal-exclude-dropped-anchors (record deletes)
+  "A catalog change can retire relations at the same terminal. Remove
+those keys from the index, including on an exact reread. The temporary
+map has at most one entry per page, independent of the catalog size."
+  (when (and record deletes)
+    (let ((keys (make-hash-table :test #'eql))
+          (index (cdr record)))
+      (maphash (lambda (key span)
+                 (declare (ignore span))
+                 (push key (gethash (first key) keys)))
+               index)
+      (dolist (node deletes)
+        (dolist (key (gethash node keys)) (remhash key index))
+        (remhash node keys))))
+  record)
+
 (defun wal-make-completed-page-anchor-reader (scan &key read-exact-record replay-limit)
   "Read exact pages from completed batches in an owner-authorized WAL scope.
 READ-EXACT-RECORD takes a validated start, end, CRC and optional recycled
 storage. It returns an owned wire record after verifying its contents.
 REPLAY-LIMIT supplies the current bound. Discard the reader when the WAL scope
 changes. Keep only the last indexed record's bytes. Reuse earlier batches'
-verified addresses until their combined entry budget is exhausted."
+verified addresses and catalog deletion IDs within a shared entry budget."
   (let ((cached-start nil)
         (cached-end nil)
         (cached-batch nil)
@@ -403,7 +422,7 @@ verified addresses until their combined entry budget is exhausted."
         (terminal-end nil))
     (labels ((scan-target (batch-start start end)
                (let ((pending (when read-exact-record (make-hash-table :test #'eql))))
-                 (multiple-value-bind (candidate terminal)
+                 (multiple-value-bind (candidate terminal deletes)
                      (wal-find-completed-page-record
                       scan batch-start start end
                       (lambda (payload end scratch)
@@ -419,14 +438,15 @@ verified addresses until their combined entry budget is exhausted."
                    (when (and terminal replay-limit (> terminal (funcall replay-limit)))
                      (return-from scan-target nil))
                    (when (and candidate pending)
-                     (let ((count (hash-table-count pending)))
-                       (when (> (+ address-count count) +wal-anchor-directory-limit+)
-                         (clrhash batches)
-                         (setf address-count 0))
-                       (incf address-count count)
-                       (setf (gethash batch-start batches) (cons terminal pending))))
+                     (let ((count (+ (hash-table-count pending) (length deletes))))
+                       (when (<= count +wal-anchor-directory-limit+)
+                         (when (> (+ address-count count) +wal-anchor-directory-limit+)
+                           (clrhash batches)
+                           (setf address-count 0))
+                         (incf address-count count)
+                         (setf (gethash batch-start batches) (list terminal pending deletes)))))
                    (setf terminal-end terminal)
-                   candidate)))
+                   (wal-exclude-dropped-anchors candidate deletes))))
              (read-target (addresses start end)
                (let ((address (gethash start addresses)))
                  (when (and address (= (car address) end))
@@ -445,7 +465,8 @@ verified addresses until their combined entry budget is exhausted."
               (let* ((batch (and batches (gethash batch-start batches)))
                      (next (if batch
                                (and (or (null replay-limit) (<= (car batch) (funcall replay-limit)))
-                                    (read-target (cdr batch) start end))
+                                    (wal-exclude-dropped-anchors
+                                     (read-target (second batch) start end) (third batch)))
                                (scan-target batch-start start end))))
                 (when batch
                   (unless next (return-from lookup nil))
@@ -475,21 +496,24 @@ verified addresses until their combined entry budget is exhausted."
         (anchor-end (wal-u64 payload (+ start 8)))
         (flags (wal-u16 payload (+ start 24)))
         (batch-start (wal-u64 payload (+ start 26))))
-    (unless (and (< batch-start anchor-start anchor-end lsn) (<= 0 flags 1)
+    (unless (and (< batch-start anchor-start anchor-end lsn) (member flags '(0 1 #.+wal-vacuum-leaf-delete+))
                  (or (= flags 1) (> (- end start) +wal-vacuum-redo-header-size+)))
       (error "invalid vacuum WAL redo header"))
-    (values batch-start anchor-start anchor-end (= flags 1))))
+    (values batch-start anchor-start anchor-end
+            (ecase flags (0 nil) (1 t) (#.+wal-vacuum-leaf-delete+ :leaf)))))
 
 (defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination &optional (start 0) (end (length payload)) (anchor-limit lsn))
   "Restore a main-fork redo payload via a reader scoped to authorized WAL."
-  (multiple-value-bind (batch-start anchor-start anchor-end compact-p)
+  (multiple-value-bind (batch-start anchor-start anchor-end mode)
       (wal-vacuum-redo-header payload start end anchor-limit)
     (let* ((anchor (funcall anchor-reader batch-start anchor-start anchor-end node :main block))
            (source (when anchor (wal-page-image-page anchor))))
       (unless (and source (= (wal-u32 payload (+ start 16)) (wal-crc32 source)))
         (error "vacuum WAL redo predecessor mismatch"))
-      (wal-apply-vacuum-page-actions source destination payload (+ start +wal-vacuum-redo-header-size+)
-                                     end compact-p)
+      (let ((actions (+ start +wal-vacuum-redo-header-size+)))
+        (if (eq mode :leaf)
+            (btree-vacuum-replay-leaf source destination payload actions end)
+            (wal-apply-vacuum-page-actions source destination payload actions end mode)))
       (wal-stamp-page destination lsn node block)
       (unless (= (wal-u32 payload (+ start +wal-vacuum-result-crc-offset+)) (wal-crc32 destination))
         (error "vacuum WAL redo result mismatch"))
@@ -521,10 +545,10 @@ A location scan validates every header and action without accessing storage."
           (error "invalid or duplicate vacuum WAL page identity"))
         (setf (gethash key seen) t)
         (if locations-p
-            (progn
-              (wal-vacuum-redo-header payload start end limit)
+            (let ((mode (nth-value 3 (wal-vacuum-redo-header payload start end limit))))
               (wal-map-vacuum-actions payload (+ start +wal-vacuum-redo-header-size+) end
-                                      (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+) nil)
+                                      (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+)
+                                      nil (eq mode :leaf))
               (push (list node block :main) images))
             (push (make-wal-page-image
                    :relfilenode node :block block :fork :main :provenance :maintenance

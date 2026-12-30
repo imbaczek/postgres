@@ -125,6 +125,7 @@
         :serial t
         :components ((:file "visibilitymap")
                      (:file "heapam")))
+       (:file "vacuum/vacuum-redo")
        (:module "btree"
         :serial t
         :components ((:file "btree")))

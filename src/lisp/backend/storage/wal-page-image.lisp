@@ -646,6 +646,9 @@ scope. Only return the private destination after verifying the full page."
   (and (>= size +size-of-heap-tuple-header+)
        (<= (page-upper page) offset (+ offset size) +blcksz+)))
 
+(defconstant +wal-vacuum-leaf-delete+ 2
+  "A vector of one-based leaf offsets. A heap action instead uses the high four bits for an operation.")
+
 (defconstant +wal-vacuum-mark-dead+ 1)
 
 (defconstant +wal-vacuum-mark-unused+ 2)
@@ -657,7 +660,7 @@ scope. Only return the private destination after verifying the full page."
 (defconstant +wal-vacuum-result-crc-offset+ 20)
 
 (defstruct wal-vacuum-edit
-  "One heap edit from staging to durable publication. The weak reference
+  "One heap or B-tree edit from staging to durable publication. The weak reference
 qualifies a dirty version without pinning its backing page. END is set only
 after apply, for edits needed again after the indexes have been cleaned."
   key reference address redo retain-for-reap-p end)
@@ -669,10 +672,11 @@ after apply, for edits needed again after the indexes have been cleaned."
   (page-set-u16 actions index (logior slot (ash operation 12)))
   (+ index 2))
 
-(defun wal-map-vacuum-actions (payload start end slots function)
+(defun wal-map-vacuum-actions (payload start end slots function &optional leaf-p)
   "Check the ordered edit list. A lineage scan without page access passes NIL."
   (declare (dynamic-extent function))
   (unless (and (<= 0 start end (length payload))
+               (or (not leaf-p) (< start end))
                (evenp (- end start)) (<= (ash (- end start) -1) slots))
     (error "invalid vacuum WAL action bounds"))
   (loop with previous = 0
@@ -680,9 +684,10 @@ after apply, for edits needed again after the indexes have been cleaned."
         for action = (page-u16 payload index)
         for slot = (logand action #x0fff)
         for operation = (ash action -12)
-        do (unless (and (< previous slot (1+ slots)) (member operation '(#.+wal-vacuum-mark-dead+ #.+wal-vacuum-mark-unused+
-                                                                         #.+wal-vacuum-freeze-xmin+ #.+wal-vacuum-clear-xmax+
-                                                                         #.(logior +wal-vacuum-freeze-xmin+ +wal-vacuum-clear-xmax+))))
+        do (unless (and (< previous slot (1+ slots)) (if leaf-p (zerop operation)
+                                                         (member operation '(#.+wal-vacuum-mark-dead+ #.+wal-vacuum-mark-unused+
+                                                                             #.+wal-vacuum-freeze-xmin+ #.+wal-vacuum-clear-xmax+
+                                                                             #.(logior +wal-vacuum-freeze-xmin+ +wal-vacuum-clear-xmax+)))))
              (error "unordered or invalid vacuum WAL action"))
            (setf previous slot)
            (when function (funcall function slot operation index))))
@@ -782,7 +787,7 @@ ACTION-BUFFER is private storage whose used prefix is overwritten on every call.
 (defconstant +wal-vacuum-redo-header-size+ 34
   "Bytes for predecessor record and batch addresses, page CRCs, and flags.")
 
-(defun wal-make-vacuum-redo (batch-start anchor-start anchor-end source-crc compact-p actions action-bytes)
+(defun wal-make-vacuum-redo (batch-start anchor-start anchor-end source-crc mode actions action-bytes)
   "Frame an edit against a certified full image. Publication fills the
 result checksum after it assigns the compact record's final LSN."
   (let ((payload (make-array (+ +wal-vacuum-redo-header-size+ action-bytes)
@@ -790,7 +795,7 @@ result checksum after it assigns the compact record's final LSN."
     (wal-set-u64 payload 0 anchor-start)
     (wal-set-u64 payload 8 anchor-end)
     (wal-set-u32 payload 16 source-crc)
-    (page-set-u16 payload 24 (if compact-p 1 0))
+    (page-set-u16 payload 24 (ecase mode ((nil) 0) ((t) 1) (:leaf +wal-vacuum-leaf-delete+)))
     (wal-set-u64 payload 26 batch-start)
     (replace payload actions :start1 +wal-vacuum-redo-header-size+ :end2 action-bytes)
     payload))

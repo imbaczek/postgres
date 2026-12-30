@@ -279,10 +279,12 @@ A non-NIL PIN-PAGE-P at expansion time enables the bounded page walk."
   (replace destination source :end2 +size-of-page-header+)
   (setf (page-lower destination) (+ +size-of-page-header+ (* +size-of-item-id+ slots))))
 
-(defun copy-normal-page-item (source destination slot offset length upper)
-  "Copy a normal item and return the new upper boundary, setting SLOT."
+(defun copy-normal-page-item (source destination slot offset length upper &optional lower)
+  "Copy a normal item and return the new upper boundary, setting SLOT.
+When LOWER is supplied, return NIL before writing an overlapping item."
   (declare (type (unsigned-byte 15) offset length) (type fixnum upper))
   (decf upper (the fixnum (maxalign length)))
+  (when (and lower (< upper lower)) (return-from copy-normal-page-item nil))
   ;; Specialize short tuple copies and keep bulk REPLACE for wide tuples.
   (if (<= length 256)
       (replace destination source :start1 upper :start2 offset :end2 (+ offset length))
