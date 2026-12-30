@@ -80,6 +80,11 @@ jobs:
         run: |
           "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/observability.py \
             --postgres-bin "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee "$RUNNER_TEMP/pg-observability.log"
+      - name: Check scoped agent views, descriptor handoff and helper limits
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/agent-views.py \
+            --postgres-bin "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee "$RUNNER_TEMP/pg-agent-views.log"
       - name: Run the paired client matrix
         shell: bash
         run: |
@@ -181,6 +186,7 @@ jobs:
             ${{ runner.temp }}/pg-lisp-build.log
             ${{ runner.temp }}/pg-lisp-regex.log
             ${{ runner.temp }}/pg-observability.log
+            ${{ runner.temp }}/pg-agent-views.log
             ${{ runner.temp }}/pg-client-matrix.log
             ${{ runner.temp }}/pg-client-16-matrix.log
             ${{ runner.temp }}/pg-wire/wire.log

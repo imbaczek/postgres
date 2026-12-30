@@ -329,6 +329,10 @@ Grafana dashboard. The exporter needs no control socket. On a private
 development server, the optional `pg/observe` system can record one SQL
 connection's conditions, waits, commits and index-only scans.
 
+The [scoped agent demos](AGENT-VIEWS.md) let a diagnostician, tuner and
+standby watcher inspect selected evidence through a pipe or a short-lived
+helper. The trusted operator keeps the database connection and REPL.
+
 ## Hot reload and control REPL
 
 Send `SIGHUP` to a running server, or call `pg_reload_code()`, to recompile and

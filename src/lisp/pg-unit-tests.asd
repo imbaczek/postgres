@@ -1,7 +1,7 @@
 ;;;; Fast, independently selectable regressions migrated from t/unit-tests/.
 (asdf:defsystem "pg-unit-tests"
   :description "Unit regressions and generated contracts"
-  :depends-on ("pg/logical-slot-fixtures" "pg/observe" "rove" "cl-spec/check-it")
+  :depends-on ("pg/logical-slot-fixtures" "pg/agent-views" "rove" "cl-spec/check-it")
   :serial t
   :components ((:file "t/rove/support")
                (:file "t/rove/scram-tests")
@@ -13,6 +13,7 @@
                (:file "t/rove/storage-tests")
                (:file "t/rove/lock-observation-tests")
                (:file "t/rove/observability-tests")
+               (:file "t/rove/agent-views-tests")
                (:file "t/rove/btree-admission-tests")
                (:file "t/rove/indexam-tests")
                (:file "t/rove/trigram-tests")

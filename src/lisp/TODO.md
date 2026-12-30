@@ -64,6 +64,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Demos and findings](OBSERVABILITY.md) · [Research directions](OBSERVABILITY.md#where-to-go-next)
 
+## P30 — Scoped agent views
+
+[Role demos and boundaries](AGENT-VIEWS.md) · [Research directions](AGENT-VIEWS.md#where-to-go-next)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

@@ -19,6 +19,8 @@ Three results are worth trying to reproduce.
 
 See [measurements](#measurements) for overhead with recording off,
 while recording and under concurrent scrapes.
+To share a small part of a recording with another process, see
+[scoped agent views](AGENT-VIEWS.md).
 
 ## Run the demos
 

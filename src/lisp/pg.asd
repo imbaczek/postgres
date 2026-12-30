@@ -694,6 +694,11 @@
   :depends-on ("pg")
   :components ((:file "observability/flight-recorder")))
 
+(asdf:defsystem "pg/agent-views"
+  :description "Operator projections of recorder and physical replay state"
+  :depends-on ("pg/observe")
+  :components ((:file "observability/agent-views")))
+
 (asdf:defsystem "pg/logical-slot-fixtures"
   :description "Shared storage and writer fixtures for logical slot tests"
   :depends-on ("pg")

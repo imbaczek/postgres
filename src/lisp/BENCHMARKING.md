@@ -2,6 +2,12 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P30 scoped agent views
+
+[Compare delivery costs and reader interference](AGENT-VIEWS.md#measurements)
+with the [agent benchmark](AGENT-VIEWS.md#reproduce-the-checks). It also
+measures the cost of repeatedly using the control REPL to capture a view.
+
 ## P29 observability
 
 See the [observability experiments](OBSERVABILITY.md#measurements) for

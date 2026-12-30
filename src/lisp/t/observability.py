@@ -369,20 +369,25 @@ def setup_probe(db):
     db.execute("VACUUM ANALYZE probe")
 
 
-def trace_visibility(db, observer, client=None):
+def visibility_steps(db, observer):
     """Update an unselected neighbor on the same heap page. Compare calls with EXPLAIN."""
+    expected = [(i,) for i in range(1, 13)]
+    for i, writes in enumerate((None, "UPDATE probe SET s='new' WHERE k=0", "VACUUM probe"), 1):
+        if writes:
+            observer.execute(writes)
+        assert db.execute(PROBE_RANGE).fetchall() == expected
+        plan, = observer.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + PROBE_RANGE).fetchone()
+        scan, = (node for node in plans(plan[0]["Plan"]) if node["Node Type"] == "Index Only Scan")
+        fetches = 12 if i == 2 else 0
+        assert scan["Heap Fetches"] == fetches, scan
+        yield fetches
+
+
+def trace_visibility(db, observer, client=None):
     setup_probe(observer)
     scope = recording(client, db, ":resources nil :count-calls :index-only") if client else nullcontext()
-    expected = [(i,) for i in range(1, 13)]
     with scope as token:
-        for i, writes in enumerate((None, "UPDATE probe SET s='new' WHERE k=0", "VACUUM probe"), 1):
-            if writes:
-                observer.execute(writes)
-            assert db.execute(PROBE_RANGE).fetchall() == expected
-            plan, = observer.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + PROBE_RANGE).fetchone()
-            scan, = (node for node in plans(plan[0]["Plan"]) if node["Node Type"] == "Index Only Scan")
-            fetches = 12 if i == 2 else 0
-            assert scan["Heap Fetches"] == fetches, scan
+        for i, fetches in enumerate(visibility_steps(db, observer), 1):
             if client:
                 snapshot(client, token, i, f"""
                     (equal (getf frame :calls)
@@ -585,7 +590,8 @@ def test_metrics(port, http_port, db, observer):
     print(f"observability: {len(sample)} Prometheus samples and StatsD gauges, reset and skew passed")
 
 
-def test_replay(source, primary, db):
+@contextmanager
+def pending_replay(source, primary, db):
     """Expose the receive/replay gap before the native transaction terminal arrives."""
     backup = runpy.run_path(str(HERE / "partition-recovery.py"))["backup"]
     with backup(source, "observe_base") as standby:
@@ -593,28 +599,37 @@ def test_replay(source, primary, db):
         for peer in (primary, replica):
             peer.control(f'(load "{HERE}/physical-replay-native.lisp")')
         replica.control("(physical-recovery-enable-streaming)")
-        with connect(standby.port) as reader, http_exporter(standby.port) as http_port:
+        with connect(standby.port) as reader:
             cursor, = reader.execute("SELECT pg_last_wal_replay_lsn()::text").fetchone()
             db.execute("INSERT INTO observe VALUES(7, 'to be applied')")
             path = source.root / "observe.bin"
             primary.control(f'(physical-test-export-wal (parse-replication-lsn "{cursor}") "{path}")')
             replica.control(f'(physical-test-receive-file "{path}" :omit-last t)')
             replica.control("(physical-recovery-replay)")
-            pending = metrics(get(http_port))
-            assert pending["pg_lisp_up"] == pending["pg_lisp_in_recovery"] == 1
-            assert "pg_lisp_wal_flush_gap_bytes" not in pending
-            assert "pg_lisp_wal_insert_position_bytes" not in pending
-            assert pending["pg_lisp_wal_replay_gap_bytes"] > 0
             assert not reader.execute("SELECT payload FROM observe WHERE i=7").fetchall()
-            replica.control(f'(physical-test-receive-file "{path}" :only-last t)')
-            replica.control("(physical-recovery-replay)")
-            replayed = metrics(get(http_port))
-            assert replayed["pg_lisp_wal_replay_gap_bytes"] == 0
-            position = "pg_lisp_wal_replay_position_bytes"
-            assert replayed[position] > pending[position]
-            row = reader.execute("SELECT payload FROM observe WHERE i=7").fetchone()
-            assert row == ("to be applied",)
-            print("observability: standby received pending WAL and caught up")
+
+            def finish():
+                replica.control(f'(physical-test-receive-file "{path}" :only-last t)')
+                replica.control("(physical-recovery-replay)")
+                row = reader.execute("SELECT payload FROM observe WHERE i=7").fetchone()
+                assert row == ("to be applied",)
+
+            yield standby.port, replica, finish
+
+
+def test_replay(source, primary, db):
+    with pending_replay(source, primary, db) as (port, _, finish), http_exporter(port) as http_port:
+        pending = metrics(get(http_port))
+        assert pending["pg_lisp_up"] == pending["pg_lisp_in_recovery"] == 1
+        assert "pg_lisp_wal_flush_gap_bytes" not in pending
+        assert "pg_lisp_wal_insert_position_bytes" not in pending
+        assert pending["pg_lisp_wal_replay_gap_bytes"] > 0
+        finish()
+        replayed = metrics(get(http_port))
+        assert replayed["pg_lisp_wal_replay_gap_bytes"] == 0
+        position = "pg_lisp_wal_replay_position_bytes"
+        assert replayed[position] > pending[position]
+        print("observability: standby received pending WAL and caught up")
 
 
 def feed_dashboard(seconds, server, db, observer):

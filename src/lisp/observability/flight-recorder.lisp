@@ -237,13 +237,17 @@ Do not invoke a restart or retain a condition, restart, or message."
     (when *recorded-frame*
       (setf (recorded-frame-reported *recorded-frame*) (recorded-sqlstate condition)))))
 
-(defun flight-recorder-backend (pid)
-  "LOOKUP-BACKEND alone includes provisional connections and WAL senders."
-  (sb-thread:with-mutex (*backend-registry-lock*)
-    (let ((backend (gethash pid *backend-registry*)))
-      (unless (and backend (eq :sql (gethash backend *backend-admission-classes*)))
-        (error "No admitted SQL backend for PID ~S" pid))
+(defun flight-recorder-backend-under-lock (pid)
+  "Return only an admitted SQL backend under the registry mutex.
+LOOKUP-BACKEND also includes provisional connections and WAL senders."
+  (let ((backend (gethash pid *backend-registry*)))
+    (when (and backend (eq :sql (gethash backend *backend-admission-classes*)))
       backend)))
+
+(defun flight-recorder-backend (pid)
+  (sb-thread:with-mutex (*backend-registry-lock*)
+    (or (flight-recorder-backend-under-lock pid)
+        (error "No admitted SQL backend for PID ~S" pid))))
 
 (defun make-flight-call-counter (name)
   "Count entries through NAME's global function definition, including calls

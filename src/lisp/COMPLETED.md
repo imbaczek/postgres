@@ -35,6 +35,10 @@
   retained work, a local metrics exporter, a Grafana dashboard and an
   attachable SBCL flight recorder. The [research note](OBSERVABILITY.md)
   covers the demos, overhead measurements and limitations.
+- **P30, scoped agent views.** Prototyped read-only diagnostic, tuning and
+  standby views with a one-way pipe and a bounded helper. The
+  [research note](AGENT-VIEWS.md) covers role separation, live capture,
+  CPU placement and the limits of process isolation.
 - **Storage, replication and HA.** Completed the recorded WAL publication,
   acknowledgment and shutdown work, retained-root ownership checks, and
   reseed preparation and handoff milestones. See the [HA roadmap](PHYSICAL-HA.md)
