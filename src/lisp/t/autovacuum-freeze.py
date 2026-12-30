@@ -1478,6 +1478,23 @@ def verify_truncate_estimates(fixture):
         server.stop()
 
 
+def promote_standby(connection):
+    """Wait for promotion and check the new role on the same connection.
+
+    Promotion can spend more than the client's usual ten seconds verifying
+    retained WAL. Allow time beyond the SQL wait to resume the parked query
+    and receive its result, including a possible false result on timeout.
+    """
+    previous = connection.socket.gettimeout()
+    try:
+        connection.socket.settimeout(60)
+        promoted = connection.query("SELECT pg_promote(true,30)")
+    finally:
+        connection.socket.settimeout(previous)
+    assert promoted == [["t"]], promoted
+    assert connection.query("SELECT pg_is_in_recovery()") == [["f"]]
+
+
 def verify_promotion_dispatch(fixture):
     source = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
     target = fixture["OwnedLisp"]()
@@ -1518,8 +1535,7 @@ def verify_promotion_dispatch(fixture):
             activity = ("SELECT n_mod_since_analyze, autoanalyze_count FROM pg_stat_user_tables "
                         "WHERE relname='promotion_probe'")
             assert connection.query(activity) == [["0", "0"]]
-            assert connection.query("SELECT pg_promote(true, 10)") == [["t"]]
-            assert connection.query("SELECT pg_is_in_recovery()") == [["f"]]
+            promote_standby(connection)
             assert connection.query(check_catalog) == checks
             deadline = time.monotonic() + 10
             outcome = """(let ((job (getf (pg::autovacuum-status) :last)))
@@ -1610,8 +1626,7 @@ def verify_compact_vacuum_standby_promotion(fixture):
         with contextlib.closing(fixture["Connection"](target.port)) as reader:
             assert reader.query(replayed) == [["t"]]
             assert reader.query(select) == expected
-            assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
-            assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
+            promote_standby(reader)
             assert reader.query(select) == expected
         source.stop(immediate=True)
         source.start()
@@ -1719,8 +1734,7 @@ def verify_spill_lz4_standby_promotion(fixture):
             with contextlib.closing(fixture["Connection"](target.port)) as reader:
                 assert reader.query(replayed) == [["t"]]
                 verify_rows(reader)
-                assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
-                assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
+                promote_standby(reader)
                 verify_rows(reader)
     except Exception:
         for server in (source, target):

@@ -19,7 +19,12 @@ immutable extents and a small transactional root. Keep page reconstruction
 read-only until it agrees with native replay. Leave row-level KV translation
 out of the storage adapter.
 
-This is a design review of `9efb3f9d3fd` on Linux/SBCL. The experiments used
+**One existing interface is already useful.** A [detached retained WAL reader](#a-reader-for-retained-wal)
+verified the same 85 records as the file reader. Fetch those objects once
+per verified copy. In two promotion workloads the server read each retained
+extent 21 times.
+
+This is a design review of the server at `9efb3f9d3fd` on Linux/SBCL. The experiments used
 disposable helpers outside the server. There is no backend switch, new storage
 format or change to the default execution path.
 
@@ -147,6 +152,48 @@ These are tmpfs process-crash and byte-transfer results. They establish neither
 power-loss durability nor a network, quorum, concurrent publication or hostile
 input test. The first experiment copied a stopped test fixture for comparison.
 Use the second boundary for an actual exporter.
+
+### A reader for retained WAL
+
+Promotion illustrates the cost of translating every local read into a remote
+request. I traced the target from sending `pg_promote` until its reply after
+the standby had restarted and verified its rows. Sum positive read results
+under its data directory with `strace -f -ttt -y` and compare with the sum of
+regular file lengths just before the request. These are bytes returned to
+the process on tmpfs. The kernel can serve repeated reads from cache.
+
+| Promotion fixture | Initial files, MiB | Read, MiB | Of which retained extents and overlap, MiB |
+| --- | ---: | ---: | ---: |
+| [Compressed spill and VACUUM FULL](t/autovacuum-freeze.py#L1652) | 45.10 | 1,046.34 | 764.79 |
+| [Compact VACUUM with a logical slot](t/autovacuum-freeze.py#L1565) | 2.04 | 54.49 | 32.79 |
+
+Both runs of the first case read two retained extents 21 times each and
+the base overlap 15 times. The smaller case had one extent and the same
+counts. These reads span several checks and changes of ownership. A
+[full inventory check](backend/replication/physical-retained-inventory.lisp#L230)
+validates every extent even if a caller only needs a prefix. A cache of bytes
+alone still incurs the costs of decoding, digest checks and history checks.
+
+There is a narrow experiment available today. The
+[promotion verifier](backend/replication/physical-promotion-retained.lisp#L42)
+accepts a `:reader` function of `(directory kind id maximum)`. On a private
+stopped child, I checked the [child checkpoint](backend/replication/physical-promotion-primary.lisp#L66)
+and derived the parent history and selected reference. I wrapped the ordinary
+reader to save the four objects it opened, then ran the same verifier with
+`*pgdata*` bound to `nil` and a map scoped to this copy.
+The map looked up `(kind, id)`, enforced the byte limit, checked the
+[content ID](backend/replication/physical-retained-inventory.lisp#L25) and
+returned an owned copy. The verifier read the inventory twice, the overlap
+once and each of two extents once. It produced the same 85 ordered records
+(14,185,518 bytes). It rejected all eight cases of missing or changed objects
+and a foreign system ID. The intact map passed again.
+
+This replaces a verifier's input only. [Root registration](backend/replication/physical-retained-roots.lisp#L104)
+still checks a held directory under a local mutex. Stage immutable objects
+outside that lock. If repeated validation dominates, measure reuse of a
+checked result scoped to an exact pinned root, history and endpoint. Retain
+independent control, ownership, durability and corruption checks at each
+handoff. Never cache a successful promotion by object ID.
 
 ## Current storage contract
 

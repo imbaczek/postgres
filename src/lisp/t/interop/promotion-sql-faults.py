@@ -118,8 +118,9 @@ def unsafe_batch(base, root, source_port, target_port, target_pid):
         assert any("server did not promote within 1 second" in notice for notice in reader.notices)
         assert scalar(observer, "SELECT pg_is_in_recovery()") is True
         assert scalar(observer, f"SELECT pg_last_wal_replay_lsn() < '{ddl_position}'::pg_lsn")
+        # The waiter parks once, then the standby parks to send the false result.
+        worker.verify(2, True)
         assert query(reader, "SELECT id,label FROM promotion_sql_items ORDER BY id") == [(1, "before")]
-        worker.verify(1, True)
         reader.commit()
         wait_until(lambda: scalar(observer, "SELECT pg_is_in_recovery()") is False)
         assert query(observer, "SELECT id,label FROM promotion_sql_items ORDER BY id") == [(1, "before"), (2, "blocked")]
@@ -141,6 +142,8 @@ def run(case, root, port, native=None):
     backend_pid = reader.get_backend_pid()
     worker, pool = None, ThreadPoolExecutor(max_workers=1)
     retained = case == "timeout"
+    waits_for_promotion = case in ("timeout", "cancel", "disconnect")
+    sent_standby_row = False
     try:
         assert scalar(observer, "SELECT pg_is_in_recovery()") is True
         if retained:
@@ -159,13 +162,14 @@ def run(case, root, port, native=None):
             finally:
                 path.rmdir()
             assert scalar(observer, "SELECT pg_is_in_recovery()") is True
-        if case in ("timeout", "cancel", "disconnect"):
+        if waits_for_promotion:
             future = pool.submit(scalar, reader, f"SELECT pg_promote(true,{1 if retained else 60})")
             worker.wait_waiter(reader, observer)
             worker.wait_requested()
             if retained:
                 worker.reload()
                 assert future.result(timeout=10) is False
+                sent_standby_row = True
                 assert any("server did not promote within 1 second" in notice for notice in reader.notices)
             elif case == "cancel":
                 reader.cancel()
@@ -193,6 +197,7 @@ def run(case, root, port, native=None):
             if case == "rollback":
                 query(reader, "BEGIN")
             assert scalar(reader, "SELECT pg_promote(false,1)") is True
+            sent_standby_row = True
             if case == "rollback":
                 query(reader, "ROLLBACK")
                 assert reader.get_transaction_status() == psycopg2.extensions.TRANSACTION_STATUS_IDLE
@@ -212,7 +217,8 @@ def run(case, root, port, native=None):
         if retained:
             assert query(reader, "SELECT id,label FROM promotion_sql_items ORDER BY id") == [(1, "before")]
             assert scalar(reader, "SHOW transaction_read_only") == "on"
-        worker.verify(1 if case in ("timeout", "cancel", "disconnect") else 0, retained)
+        # The native hook also observes the standby's DataRow write.
+        worker.verify(int(waits_for_promotion) + int(sent_standby_row), retained)
         if retained:
             reader.commit()
             assert query(reader, "SELECT id,label FROM promotion_sql_items ORDER BY id") == [(1, "before"), (2, "child")]
