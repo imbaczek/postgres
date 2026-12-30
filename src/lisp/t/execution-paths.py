@@ -366,6 +366,14 @@ def run(db):
     cursor_frames(db)
 
 
+def save_coverage(server, name):
+    """Snapshot the counters before a crash cut loses this process."""
+    control = ControlClient(server.control_socket, timeout=120).control
+    control("(require :sb-cover)")
+    control(f'(progn (sb-cover:save-coverage-in-file (merge-pathnames "{name}.cover" '
+            '(sb-ext:posix-getenv "PG_LISP_CLIENT_COUNTERS"))) (values))')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
@@ -374,16 +382,17 @@ def main():
     if not __debug__:
         parser.error("enable assertions")
     if args.save_coverage:
-        os.environ["PG_LISP_CLIENT_COUNTERS"] = str(args.save_coverage.resolve())
+        args.save_coverage.mkdir(mode=0o700)
+        os.environ["PG_LISP_CLIENT_COUNTERS"] = str(args.save_coverage.resolve()) + os.sep
     with c_server(args.postgres_bin.resolve()) as port, closing(Connection(port)) as reference:
         with owned_server() as server, closing(Pair(server, reference)) as db:
             run(db)
             if args.save_coverage:
-                control = ControlClient(server.control_socket, timeout=120).control
-                control("(require :sb-cover)")
-                control('(progn (sb-cover:save-coverage-in-file '
-                        '(sb-ext:posix-getenv "PG_LISP_CLIENT_COUNTERS")) (values))')
+                save_coverage(server, "sql")
             print(f"PASS {db.count} paired SQL statements and COPY frame checks", flush=True)
+    if args.save_coverage:
+        from index_only_recovery import claim_follow
+        claim_follow(collect=save_coverage)
 
 
 if __name__ == "__main__":

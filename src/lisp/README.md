@@ -1644,9 +1644,26 @@ PG_LISP_TEST_COVERAGE_DIR=/absolute/path/to/combined-coverage ./t/run-unit-tests
 ```
 
 Open `cover-index.html` in the report directory. Coverage uses a private
-instrumented ASDF cache and measures code executed in the test runner's
-Lisp image. Independently launched server processes and the strict compiler
-child do not contribute to the report. Run coverage outside test campaigns.
+instrumented ASDF cache. By default it measures only the test runner's
+Lisp image. Run coverage outside test campaigns.
+
+To measure client traffic as well, point `PG_C_BINDIR` at a PostgreSQL build
+with `initdb`, `pg_ctl` and `postgres`. Run the following in a test workspace.
+
+```sh
+PG_C_BINDIR=/absolute/path/to/bin PG_LISP_TEST_COVERAGE_CLIENTS=1 \
+  PG_LISP_TEST_COVERAGE_DIR=/absolute/path/to/coverage ./t/run-unit-tests.sh
+```
+
+This mode limits both reports to the production sources in `pg` and
+`pg/sql-types`, excluding pg-are, other dependencies and tests. The top-level
+report covers the unit runner. `with-clients/cover-index.html` adds the paired
+SQL checks against C and a native replication, promotion and crash recovery
+test. Each server uses the instrumented build and saves its counters before
+exit. The runner checks source paths and counter positions before merging
+the hits. These totals count each expression and branch once across all
+participating processes. Other server processes and compiler children are
+outside the measurement.
 
 For repeated strict ASDF runs against one unchanged checkout, create a campaign
 and use the path printed by `create` in subsequent commands:

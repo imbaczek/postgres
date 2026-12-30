@@ -591,11 +591,23 @@ def claim_slot():
     print("PASS compact DELETE and VACUUM with later slot start, crash before ACK and restart after ACK", flush=True)
 
 
-def claim_follow():
+def pending_retirements(server):
+    """Check durable promotion cleanup, including the acknowledgment of remote release."""
+    reply = ControlClient(server.control_socket).control(
+        '(sb-thread:with-mutex (*physical-follow-command-lock*) '
+        '  (let ((config (physical-follow-read-config))) '
+        '    (assert (physical-follow-cleanup-only-p config)) '
+        '    (format t "PENDING=~d~%" (length (getf (physical-follow-controller-state config) :cleanup)))))')
+    pending = re.search(r"PENDING=(\d+)", reply)
+    assert pending, reply
+    return int(pending[1])
+
+
+def claim_follow(collect=None):
     """Reconnect live follow across a restartpoint, then promote the replayed standby."""
     with owned_server((("autovacuum", "off"),)) as source, closing(Connection(source.port)) as writer:
         node = claim_table(writer, load=False)
-        with recovery["backup"](source, "claims_follow") as standby:
+        with recovery["backup"](source, "claims_follow", expect_retirement=True) as standby:
             standby.control(f'(physical-follow-start "127.0.0.1" {source.port} "claims_follow")')
 
             def catch_up(reader):
@@ -603,9 +615,12 @@ def claim_follow():
                 predicate = f"SELECT pg_last_wal_replay_lsn() >= '{point}'::pg_lsn"
                 wait_for("claim replay through " + point, lambda: reader.query(predicate) == [["t"]], timeout=15)
 
+            receiver = ("SELECT status,received_tli,written_lsn>=flushed_lsn "
+                        "FROM pg_stat_get_wal_receiver() WHERE pid IS NOT NULL")
             claim_data(writer)
             with closing(Connection(standby.port)) as reader, closing(Connection(standby.port)) as observer:
                 catch_up(reader)
+                assert reader.query(receiver) == [["streaming", "1", "t"]]
                 check_claim_rows(reader, None)
                 reader.query("CHECKPOINT")
                 reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -626,9 +641,19 @@ def claim_follow():
                 reader.query("COMMIT")
                 catch_up(observer)
                 check_claim_rows(reader, "delete")
+            if collect:
+                collect(standby, "standby")
             standby.stop(immediate=True)
             standby.start()
             with closing(Connection(standby.port)) as reader:
+                writer.query("CREATE TABLE reconnected(k integer)")
+                writer.query("INSERT INTO reconnected VALUES (42)")
+                catch_up(reader)
+                assert reader.query("SELECT k FROM reconnected") == [["42"]]
+                if collect:
+                    collect(source, "streaming-source")
+                # Make retirement impossible until after the promotion crash.
+                source.stop(immediate=True)
                 check_claim_rows(reader, "delete")
                 assert reader.query("SELECT pg_promote(true,10)") == [["t"]]
                 assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
@@ -636,7 +661,35 @@ def claim_follow():
                 index_only_node(reader, GROUP, "events_cover")
                 expected = [[str(i), "old"] for i in range(1, 4002, 101) if i % 16]
                 assert reader.query(GROUP) == expected
-    print("PASS compact DELETE and VACUUM, live snapshot, restartpoint, restart and promotion", flush=True)
+                assert reader.query(receiver) == []
+                reader.query("BEGIN")
+                reader.query("UPDATE events SET status='promoted' WHERE id=1")
+                reader.query("SAVEPOINT branch")
+                reader.query("DELETE FROM events WHERE id=1")
+                assert reader.commands == ["DELETE 1"]
+                reader.query("ROLLBACK TO branch")
+                reader.query("COMMIT")
+            assert pending_retirements(standby) == 1
+            if collect:
+                collect(standby, "promoted")
+            standby.stop(immediate=True)
+            source.start()
+            source.control('(with-wal-critical '
+                           '  (assert (gethash "claims_follow" *physical-source-pins*)) '
+                           '  (assert (probe-file (physical-source-pin-path "claims_follow"))))')
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
+                assert reader.query(receiver) == []
+                assert reader.query(GROUP) == [["1", "promoted"], *expected[1:]]
+            with closing(Connection(source.port)) as original:
+                assert original.query(GROUP) == expected
+            wait_for("promotion to acknowledge pin release", lambda: pending_retirements(standby) == 0, timeout=15)
+            if collect:
+                collect(standby, "restarted")
+        if collect:
+            collect(source, "source")
+    print("PASS compact DELETE and VACUUM, live snapshot, restartpoint, promotion and independent writes", flush=True)
 
 
 def main():

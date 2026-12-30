@@ -78,11 +78,11 @@ server bits with the runner's original vectors."
                        (list* file paths (cddr entry)))))))
 
 (defun collect-pg-client-coverage (include)
-  "Run the paired client scenarios in a fresh server using the instrumented
-FASLs just built here. Only merge counters after both servers agree."
+  "Use the instrumented FASLs for paired SQL and native replication.
+Merge all server lifetimes only after the client assertions pass."
   (unless (uiop:getenvp "PG_C_BINDIR")
     (error "Client coverage needs PG_C_BINDIR for the PostgreSQL reference."))
-  (let ((data (merge-pathnames "client.cover" asdf:*user-cache*))
+  (let ((data (merge-pathnames "client-coverage/" asdf:*user-cache*))
         (translations (list :output-translations (list "/" (namestring asdf:*user-cache*))
                             :ignore-inherited-configuration)))
     (uiop:run-program (list "env" "-u" "PG_LISP_CORE"
@@ -92,7 +92,9 @@ FASLs just built here. Only merge counters after both servers agree."
                             "--postgres-bin" (uiop:getenv "PG_C_BINDIR")
                             "--save-coverage" (namestring data))
                       :output t :error-output t)
-    (merge-pg-client-coverage data include)))
+    (dolist (name '("sql" "standby" "streaming-source" "promoted" "restarted" "source"))
+      (merge-pg-client-coverage (merge-pathnames (make-pathname :name name :type "cover") data)
+                                include))))
 
 (defun report-pg-test-coverage (directory clients-p)
   (if clients-p

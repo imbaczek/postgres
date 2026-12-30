@@ -130,16 +130,23 @@ def crash_cuts(port, points):
 
 
 @contextmanager
-def backup(source, name):
+def backup(source, name, *, expect_retirement=False):
+    """A promoted follower retires its own pin asynchronously, including across restart."""
     standby = OwnedLisp()
     standby.data.mkdir(mode=0o700)
     try:
         with ExitStack() as cleanup:
             source.control(f'(physical-base-backup "{standby.data}/" "{name}")')
-            cleanup.callback(source.control, f'(physical-source-pin-release "{name}")')
+            if not expect_retirement:
+                cleanup.callback(source.control, f'(physical-source-pin-release "{name}")')
             cleanup.callback(standby.stop)
             standby.start()
             yield standby
+            if expect_retirement:
+                source.control('(with-wal-critical '
+                               f'  (assert (not (gethash "{name}" *physical-source-pins*))) '
+                               f'  (assert (not (gethash "{name}" *physical-source-senders*))) '
+                               f'  (assert (not (probe-file (physical-source-pin-path "{name}")))))')
     except BaseException:
         print(f"Retained standby in {standby.root}", flush=True)
         raise

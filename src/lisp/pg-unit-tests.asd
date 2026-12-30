@@ -160,7 +160,8 @@
                (:file "t/rove/basic-aggregate-tests")
                (:file "t/rove/default-check-tests")
                (:file "t/rove/syncrep-tests")
-               (:file "t/rove/copy-tests"))
+               (:file "t/rove/copy-tests")
+               (:file "t/rove/physical-feedback-tests"))
   :perform (asdf:test-op (operation component)
                          (declare (ignore operation component))
                          ;; Report registered heads, as in the combined inventory.
