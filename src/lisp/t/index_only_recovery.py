@@ -682,9 +682,9 @@ def claim_follow(collect=None):
                 assert reader.query("SELECT pg_is_in_recovery()") == [["f"]]
                 assert reader.query(receiver) == []
                 assert reader.query(GROUP) == [["1", "promoted"], *expected[1:]]
+            wait_for("promotion to acknowledge pin release", lambda: pending_retirements(standby) == 0, timeout=15)
             with closing(Connection(source.port)) as original:
                 assert original.query(GROUP) == expected
-            wait_for("promotion to acknowledge pin release", lambda: pending_retirements(standby) == 0, timeout=15)
             if collect:
                 collect(standby, "restarted")
         if collect:
