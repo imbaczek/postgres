@@ -80,20 +80,14 @@ NIL result requests ordinary encoding on the scalar path."
                          (if (logbitp 6 encoded-weight) (- encoded-weight 128) encoded-weight)
                          (if (logbitp 15 encoded-weight) (- encoded-weight 65536) encoded-weight)))
              (count (/ (- end digits-start) 2))
-             (accumulator 0))
-        (dotimes (i count)
-          (let ((digit (page-u16 bytes (+ digits-start (* i 2)))))
-            (unless (< digit 10000) (bad))
-            (setf accumulator (+ (* accumulator 10000) digit))))
-        (let* ((decimal-exponent (+ scale (* 4 (- (1+ weight) count))))
-               (coefficient
-                 (if (minusp decimal-exponent)
-                     (multiple-value-bind (q remainder)
-                         (floor accumulator (sql-numeric-power-of-ten (- decimal-exponent)))
-                       (unless (zerop remainder) (bad))
-                       q)
-                     (* accumulator (sql-numeric-power-of-ten decimal-exponent)))))
-          (make-sql-decimal (if negative (- coefficient) coefficient) scale))))))
+             (accumulator
+               (combine-numeric-digits
+                count 4
+                (lambda (i)
+                  (let ((digit (page-u16 bytes (+ digits-start (* i 2)))))
+                    (unless (< digit 10000) (bad))
+                    digit)))))
+        (decimal-from-numeric-groups accumulator count weight scale negative :stored t)))))
 
 (defun sql-numeric-from-packed-octets (bytes)
   "Decode finite Numeric with a four-byte header.

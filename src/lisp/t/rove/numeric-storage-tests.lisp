@@ -95,6 +95,68 @@
          (or (zerop coefficient)
              (plusp (page-u16 packed (- (length packed) 2)))))))
 
+(cl-spec:defproperty wide-numeric-input-preserves-place
+    ((prefix (range integer 1 99999)) (gap (range integer 1 200))
+                                      (suffix (range integer 1000 9999)) (exponent (range integer -8 12))
+                                      (negative boolean))
+  (:about sql-numeric-input sql-numeric-from-packed-payload extended-binary-numeric-input)
+  (:trials (:normal 200))
+  (let* ((text (format nil "~:[+~;-~]00_~d_~a.~d_0e~d"
+                       negative prefix (make-string gap :initial-element #\0) suffix exponent))
+         (integer (+ (* prefix (expt 10 (+ gap 5))) (* suffix 10)))
+         (scale (- 5 exponent))
+         (expected (make-sql-decimal (* (if negative -1 1) integer (expt 10 (max 0 (- scale))))
+                                     (max 0 scale))))
+    (and (equalp expected (sql-numeric-input text))
+         (equalp expected (sql-numeric-from-packed-octets (sql-numeric-to-packed-octets expected)))
+         (equalp expected (extended-binary-numeric-input (extended-binary-numeric-output expected) 1)))))
+
+(rove:deftest wide-numeric-input-boundaries
+    (unit-check-property 'wide-numeric-input-preserves-place)
+  (let* ((limit (make-string 131072 :initial-element #\9))
+         (excess (concatenate 'string limit "1"))
+         (maximum (1- (expt 10 131072))))
+    (rove:ok (= maximum
+                (sql-decimal-coefficient (sql-numeric-input (concatenate 'string "0_00" limit)))))
+    (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input excess)))
+    (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input (concatenate 'string excess "x"))))
+    (rove:ok (signals-sqlstate-p
+              "22003" (sql-numeric-input (concatenate 'string excess "e1073741824x"))))
+    (rove:ok (equalp (make-sql-decimal (1+ (* 10 maximum)) 1)
+                     (sql-numeric-input (concatenate 'string excess "e-1")))))
+  (rove:ok (equalp (make-sql-decimal 0 0) (sql-numeric-input "-00_000000000.000000000e1073741823")))
+  (rove:ok (equalp (make-sql-decimal 0 16383) (sql-numeric-input "0000000000000000000e-16383")))
+  (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input "0000000000000000000e-16384")))
+  (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input "0000000000000000000_.0")))
+  (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input "+NaN"))))
+
+(rove:deftest binary-numeric-truncation-and-storage-integrity
+    ;; The wire format can have more digits than its scale permits. A tuple cannot.
+    (let* ((value (sql-numeric-input "-123456789012345678901234.567891"))
+           (packed (sql-numeric-to-packed-octets value))
+           (wire (extended-binary-numeric-output value)))
+      (setf (aref wire 7) 2)
+      (rove:ok (equalp (sql-numeric-input "-123456789012345678901234.56")
+                       (extended-binary-numeric-input wire 1)))
+      (page-set-u16 packed 4 (dpb 2 (byte 6 7) (page-u16 packed 4)))
+      (rove:ok (signals-sqlstate-p "XX001" (sql-numeric-from-packed-octets packed)))
+      ;; Invalid digits must be diagnosed even when the result would discard them.
+      (page-set-u16 packed 4 (dpb 6 (byte 6 7) (page-u16 packed 4)))
+      (page-set-u16 packed (- (length packed) 2) 10000)
+      (rove:ok (signals-sqlstate-p "XX001" (sql-numeric-from-packed-octets packed)))
+      (replace wire (u16-to-bytes 10000) :start1 (- (length wire) 2))
+      (rove:ok (signals-sqlstate-p "22P03" (extended-binary-numeric-input wire 1)))
+      (setf (aref wire 4) #xc0)
+      (rove:ok (signals-sqlstate-p "22P03" (extended-binary-numeric-input wire 1)))
+      ;; An invalid prefix wins over an incomplete final group.
+      (setf (aref wire 9) #xff (aref wire 8) #xff)
+      (let ((error (handler-case
+                       (progn (extended-binary-numeric-input (subseq wire 0 (1- (length wire))) 1) nil)
+                     (pg-error (e) e))))
+        (rove:ok (and error (equal (pg-error-sqlstate error) "22P03")
+                      (equal (pg-error-message error)
+                             "invalid digit in external \"numeric\" value"))))))
+
 (rove:deftest packed-numeric-weight-boundaries
     (unit-check-property 'packed-numeric-preserves-zero-groups-and-scale)
   (dolist (weight '(63 64 32767))

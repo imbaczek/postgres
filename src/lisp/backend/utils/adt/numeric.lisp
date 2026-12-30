@@ -130,38 +130,115 @@ The comparison avoids floating-point rounding near a decimal boundary."
               for limit = (sql-numeric-power-of-ten digits) then (* limit 10)
               when (< magnitude limit) return digits))))
 
+(defconstant +numeric-max-integral-digits+ (* 4 32768)
+  "Four decimal digits per base-10000 group, through signed weight 32767.")
+
+(defconstant +numeric-fixnum-digits+ 18
+  "Maximum decimal width that always fits in a nonnegative 64-bit SBCL fixnum.")
+
 (defun check-sql-numeric-weight (coefficient scale)
   "Enforce the 131072 integral digit limit for results and unscaled input coefficients.
 A coefficient with at most three bits per available digit always fits."
-  (let ((digits (+ 131072 scale)))
+  (let ((digits (+ +numeric-max-integral-digits+ scale)))
     (when (and (not (zerop coefficient))
                (> (integer-length (abs coefficient)) (* 3 digits))
                (> (sql-numeric-digit-count coefficient) digits))
       (ereport "22003" "value overflows numeric format"))))
 
+(declaim (inline combine-numeric-digits))
+
+(defun combine-numeric-digits (count width next)
+  "Read COUNT digits of WIDTH decimal places in input order.
+PARSE-INTEGER and a running multiply-add both copy an ever larger bignum
+per digit. Combine wide ranges in halves, as write-packed-numeric-digits
+does for output. NEXT validates each digit in its native representation."
+  (declare (type (and fixnum unsigned-byte) count)
+           (type (member 1 4) width)
+           (type function next)
+           (dynamic-extent next))
+  (let ((limit (if (= width 1) +numeric-fixnum-digits+ 4))
+        (base (if (= width 1) 10 10000)))
+    (labels ((read-part (start size)
+               (if (<= size limit)
+                   (loop with value of-type fixnum = 0
+                         for i from start repeat size
+                         do (setf value (+ (* base value) (funcall next i)))
+                         finally (return value))
+                   (let* ((low (floor size 2))
+                          (high (- size low))
+                          (left (read-part start high))
+                          (right (read-part (+ start high) low)))
+                     (if (zerop left) right
+                         (+ (* left (sql-numeric-power-of-ten (* width low))) right))))))
+      (read-part 0 count))))
+
+(defun wide-numeric-input-coefficient (input start digits scale)
+  "Read an already validated decimal significand, skipping its dot and separators.
+Check the storage limit after the exponent and trailing syntax, before building
+a bignum. Leading zeroes don't contribute to weight, even at negative scales."
+  (loop while (plusp digits)
+        do (case (char input start)
+             (#\0 (decf digits))
+             ((#\_ #\.))
+             (otherwise (return)))
+           (incf start)
+           (when (zerop (logand start 4095)) (check-for-interrupts)))
+  (when (and (plusp digits) (> digits (+ +numeric-max-integral-digits+ scale)))
+    (ereport "22003" "value overflows numeric format"))
+  (combine-numeric-digits
+   digits 1
+   (lambda (i)
+     (when (= 4095 (logand i 4095)) (check-for-interrupts))
+     (loop for c = (char input start)
+           do (incf start)
+           unless (or (char= c #\_) (char= c #\.))
+             return (- (char-code c) (char-code #\0))))))
+
+(declaim (inline decimal-from-numeric-groups))
+
+(defun decimal-from-numeric-groups (value count weight scale negative &key stored)
+  "Place the decimal point in COUNT validated base-10000 digits.
+A signed 16-bit WEIGHT allows at most 32768 groups before the point.
+numeric_recv truncates excess digits. Stored values must be exact."
+  (let* ((power (+ scale (* 4 (- (1+ weight) count))))
+         (coefficient
+           (cond ((zerop value) 0)
+                 ((minusp power)
+                  (multiple-value-bind (q remainder)
+                      (floor value (sql-numeric-power-of-ten (- power)))
+                    (when (and stored (plusp remainder))
+                      (ereport "XX001" "invalid packed numeric"))
+                    q))
+                 (t (* value (sql-numeric-power-of-ten power))))))
+    (make-sql-decimal (if negative (- coefficient) coefficient) scale)))
+
 (defun sql-numeric-input (text)
   "Read decimal or radix-prefixed integer input and numeric special values without the Lisp reader."
   (let* ((input (string-trim +sql-numeric-whitespace+ text))
-         (length (length input)) (position 0) (sign 1) (coefficient 0)
+         (length (length input)) (position 0) (sign 1) (coefficient 0) (start 0)
          (digits 0) (fractional 0) (exponent 0))
-    (let ((special (string-downcase input)))
-      (cond ((string= special "nan") (return-from sql-numeric-input :numeric-nan))
-            ((member special '("infinity" "+infinity" "inf" "+inf") :test #'string=)
-             (return-from sql-numeric-input :numeric-positive-infinity))
-            ((member special '("-infinity" "-inf") :test #'string=)
-             (return-from sql-numeric-input :numeric-negative-infinity))))
     (labels ((peek () (when (< position length) (char input position)))
              (bad () (ereport "22P02" "invalid input syntax for type numeric: ~s" text))
              (digit () (sql-number-digit-p (peek) 10))
              (read-digits (fraction-p)
-               (loop while (digit)
-                     do (setf coefficient (+ (* coefficient 10) (digit)))
+               (loop for value = (digit) while value
+                     do (when (< digits +numeric-fixnum-digits+)
+                          (setf coefficient (+ (* coefficient 10) value)))
                         (incf position) (incf digits)
+                        (when (zerop (logand digits 4095)) (check-for-interrupts))
                         (when fraction-p (incf fractional))
                         (when (eql (peek) #\_)
                           (incf position) (unless (digit) (bad))))))
       (when (and (peek) (find (peek) "+-"))
         (when (char= (peek) #\-) (setf sign -1)) (incf position))
+      (unless (or (digit) (eql (peek) #\.))
+        ;; Like numeric_in, accept either sign for infinity but none for NaN.
+        (cond ((string-equal input "nan") (return-from sql-numeric-input :numeric-nan))
+              ((or (string-equal input "inf" :start1 position)
+                   (string-equal input "infinity" :start1 position))
+               (return-from sql-numeric-input
+                 (if (minusp sign) :numeric-negative-infinity :numeric-positive-infinity)))
+              (t (bad))))
       ;; Non-decimal input is an integer.  As in numeric_in, one underscore
       ;; may follow the base prefix or a digit, and must precede a digit.
       (when (and (< (+ position 1) length) (eql (peek) #\0))
@@ -171,7 +248,8 @@ A coefficient with at most three bits per available digit always fits."
             (incf position 2)
             ;; Accumulate groups that fit in int64, checking the numeric weight
             ;; after each group as the C input function does.
-            (let ((group 0) (multiplier 1) (limit (expt 10 131072)))
+            (let ((group 0) (multiplier 1)
+                            (limit (load-time-value (expt 10 +numeric-max-integral-digits+) t)))
               (labels ((flush-group ()
                          (setf coefficient (+ (* coefficient multiplier) group))
                          (when (>= coefficient limit)
@@ -185,7 +263,8 @@ A coefficient with at most three bits per available digit always fits."
                                   (flush-group))
                                 (setf group (+ (* group base) value)
                                       multiplier (* multiplier base))
-                                (incf digits) (incf position))
+                                (incf digits) (incf position)
+                                (when (zerop (logand digits 4095)) (check-for-interrupts)))
                                ((eql char #\_)
                                 (incf position)
                                 (unless (sql-number-digit-p (peek) base) (bad)))
@@ -194,6 +273,7 @@ A coefficient with at most three bits per available digit always fits."
                 (flush-group)
                 (unless (= position length) (bad))
                 (return-from sql-numeric-input (make-sql-decimal (* sign coefficient) 0)))))))
+      (setf start position)
       (read-digits nil)
       (when (eql (peek) #\.) (incf position) (read-digits t))
       (when (zerop digits) (bad))
@@ -205,9 +285,10 @@ A coefficient with at most three bits per available digit always fits."
         (let ((exponent-sign 1) (exponent-digits 0))
           (when (and (peek) (find (peek) "+-"))
             (when (char= (peek) #\-) (setf exponent-sign -1)) (incf position))
-          (loop while (digit)
-                do (setf exponent (+ (* exponent 10) (digit)))
+          (loop for value = (digit) while value
+                do (setf exponent (+ (* exponent 10) value))
                    (incf position) (incf exponent-digits)
+                   (when (zerop (logand exponent-digits 4095)) (check-for-interrupts))
                    (when (> exponent (floor +int4-max+ 2))
                      (ereport "22003" "value overflows numeric format"))
                    (when (eql (peek) #\_) (incf position) (unless (digit) (bad))))
@@ -217,9 +298,12 @@ A coefficient with at most three bits per available digit always fits."
       (let ((scale (- fractional exponent)))
         (when (> scale 16383)
           (ereport "22003" "value overflows numeric format"))
-        (check-sql-numeric-weight coefficient scale)
+        (if (> digits +numeric-fixnum-digits+)
+            (setf coefficient (wide-numeric-input-coefficient input start digits scale))
+            (check-sql-numeric-weight coefficient scale))
         (if (minusp scale)
-            (make-sql-decimal (if (zerop coefficient) 0 (* sign coefficient (expt 10 (- scale)))) 0)
+            (make-sql-decimal
+             (if (zerop coefficient) 0 (* sign coefficient (sql-numeric-power-of-ten (- scale)))) 0)
             (make-sql-decimal (* sign coefficient) scale))))))
 
 (defun sql-numeric-scaled-quotient (dividend divisor shift round-p)

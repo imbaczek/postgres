@@ -2214,7 +2214,12 @@ SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields
   (labels ((u16 (offset)
              (when (< (length bytes) (+ offset 2))
                (ereport "08P01" "insufficient data left in message"))
-             (+ (ash (aref bytes offset) 8) (aref bytes (1+ offset)))))
+             (+ (ash (aref bytes offset) 8) (aref bytes (1+ offset))))
+           (group-at (i)
+             (let ((digit (u16 (+ 8 (* i 2)))))
+               (when (>= digit 10000)
+                 (ereport "22P03" "invalid digit in external \"numeric\" value"))
+               digit)))
     (let* ((count (u16 0)) (encoded-weight (u16 2))
                            (weight (if (logbitp 15 encoded-weight) (- encoded-weight 65536) encoded-weight))
                            (sign (u16 4))
@@ -2223,24 +2228,18 @@ SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields
                                       (ereport "22P03" "invalid sign in external \"numeric\" value"))
                                     (u16 6))))
       (when (> scale #x3fff) (ereport "22P03" "invalid scale in external \"numeric\" value"))
-      (let ((acc 0))
-        (dotimes (i count)
-          (let ((digit (u16 (+ 8 (* 2 i)))))
-            (when (>= digit 10000) (ereport "22P03" "invalid digit in external \"numeric\" value"))
-            (setf acc (+ (* acc 10000) digit))))
+      ;; Validate all digits, including those discarded by trunc_var. Special
+      ;; values have no coefficient, and a partial last group is truncated below.
+      (let* ((keep (if (> sign #x4000) 0
+                       (max 0 (min count (+ (1+ weight) (ceiling scale 4))))))
+             (acc (combine-numeric-digits keep 4 #'group-at)))
+        (loop for i from keep below count do (group-at i))
         (unless (= (length bytes) (+ 8 (* 2 count)))
           (report-extended-binary-trailing-data parameter-number))
         (case sign
           (#xc000 :numeric-nan) (#xd000 :numeric-positive-infinity) (#xf000 :numeric-negative-infinity)
           (otherwise
-           (let* ((exponent (+ scale (* 4 (- (1+ weight) count))))
-                  (coefficient (if (minusp exponent)
-                                   (floor acc (expt 10 (- exponent)))
-                                   (* acc (expt 10 exponent)))))
-             (when (and (not (zerop coefficient))
-                        (> (- (length (write-to-string coefficient :base 10)) scale) 131072))
-               (ereport "22003" "value overflows numeric format"))
-             (make-sql-decimal (if (= sign #x4000) (- coefficient) coefficient) scale))))))))
+           (decimal-from-numeric-groups acc keep weight scale (= sign #x4000))))))))
 
 (defun extended-binary-temporal-input (bytes type parameter-number)
   "Decode temporal fields in C receiver order, checking range before trailing bytes."
