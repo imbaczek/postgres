@@ -336,9 +336,14 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
                     (error "invalid WAL predecessor batch start")))
                  ((= type +wal-record-batch-start+)
                   (return-from wal-find-completed-page-record nil)))
-           ;; Predecessor receipts are only minted for batches of full page images.
-           ;; Staging refuses mixed compact records, which could require recursive redo.
+           ;; Only a full image can supply bytes. Check sibling claims and
+           ;; their committing FullXID without following their own predecessors.
            (cond
+             ((= type +wal-record-heap-claims+)
+              (wal-note-recovery-batch-record record)
+              (wal-recovery-note-page-record)
+              (wal-recovery-check-heap-claims record nil)
+              nil)
              ((wal-recovery-stage-batch-record
                record
                (lambda (page-record)
@@ -411,6 +416,8 @@ verified addresses until their combined entry budget is exhausted."
                                 (setf pending nil)
                                 (setf (gethash (wal-record-start record) pending)
                                       (cons (wal-record-end record) (wal-record-crc record))))))))
+                   (when (and terminal replay-limit (> terminal (funcall replay-limit)))
+                     (return-from scan-target nil))
                    (when (and candidate pending)
                      (let ((count (hash-table-count pending)))
                        (when (> (+ address-count count) +wal-anchor-directory-limit+)

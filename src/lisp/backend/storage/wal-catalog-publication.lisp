@@ -140,6 +140,7 @@ Keep the no-interest decision under the same WAL lock as publication."
                              :test #'eql)
                             #'<))
              (keys (wal-primary-page-keys deletes))
+             (claim-write nil)
              (timestamp (when (plusp xid) (postgres-current-timestamp)))
              (chunked-p (> (+ +wal-header-size+ (if timestamp 8 0) (wal-catalog-prefix-size deletes)
                               (length catalog-bytes))
@@ -157,8 +158,10 @@ Keep the no-interest decision under the same WAL lock as publication."
         (wal-primary-preflight-page-keys keys)
         (with-wal-primary-page-spool (spool)
           (begin-publication)
-          (wal-primary-record-page-xids keys (wal-append-batch-start))
-          (wal-primary-append-pages keys spool)
+          (let ((batch-start (wal-append-batch-start)))
+            (wal-primary-record-page-xids keys batch-start)
+            (setf claim-write (wal-begin-claim-write nil batch-start keys)))
+          (wal-primary-append-pages keys spool :claim-write claim-write)
           (wal-primary-seal-page-spool spool)
           (when keys (wal-test-pause :after-catalog-page-images :sync-output t))
           (when chunked-p
@@ -204,6 +207,7 @@ Keep the no-interest decision under the same WAL lock as publication."
           (setf *wal-pending-deletes*
                 (set-difference *wal-pending-deletes* deletes :test #'eql))
           (when deletes (fsync-directory (merge-pathnames "base/" *pgdata*)))
+          (wal-publish-claim-anchors claim-write commit-lsn)
           (wal-clear-page-cache)
           (setf *wal-pending-btree-split* nil))))
     commit-lsn))

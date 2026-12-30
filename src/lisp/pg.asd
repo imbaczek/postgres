@@ -78,7 +78,7 @@
                    (:file "wal-page-publication" :depends-on ("wal"))
                    (:file "wal-claim-publication" :depends-on ("wal-page-publication"))
                    (:file "wal-transaction-publication" :depends-on ("wal-claim-publication"))
-                   (:file "wal-catalog-publication" :depends-on ("wal-page-publication"))
+                   (:file "wal-catalog-publication" :depends-on ("wal-claim-publication"))
                    (:file "wal-archive" :depends-on ("wal"))
                    (:file "wal-slot-persistence" :depends-on ("wal"))
                    (:file "wal-slot-retention" :depends-on ("wal"))

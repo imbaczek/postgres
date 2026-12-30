@@ -1,24 +1,36 @@
 ;;;; Certification of sparse heap changes during WAL publication.
 (in-package #:pg)
 
+;; Publish receipts only from batches of full images.
+
+;; The one exception is an ordinary commit with separate heap claims.
+;; Its full images qualify after recovery verifies the sibling records and
+;; their writer. The claims themselves can never supply an image.
+
+;; A batch with compact records does not normally supply predecessor images.
+
+(defconstant +wal-claim-anchor-limit+ 4096
+  "Maximum number of transaction-sized records in the primary directory.")
+
+;; Maintenance batches use the stricter rule below.
+
 ;; Under *wal-lock*, remember only addresses and page fingerprints. WAL
 ;; is the sole source of recovery bytes. Missing evidence costs a full
 ;; image. Each batch can contribute at most one replay directory's worth
 ;; of record addresses and no batch containing compact redo can qualify.
-(defconstant +wal-claim-anchor-limit+ 4096)
-
 (defstruct wal-claim-directory
   (incarnation *wal-storage-incarnation*)
   (timeline *wal-insert-timeline*)
   (namespace *wal-segment-namespace*)
   (floor *wal-checkpoint-lsn*)
   (records (make-hash-table :test #'eql))
+  (charge 0)
   (claims (make-hash-table :test #'eql))
   (ranges (make-hash-table :test #'eql)))
 
 (defstruct wal-claim-anchor batch start end terminal identities)
 
-(defstruct wal-claim-write records xid start pending)
+(defstruct wal-claim-write directory xid start pending)
 
 (defun wal-current-claim-directory ()
   "Read primary hints only in the same checkpoint, lineage and storage lifetime."
@@ -31,13 +43,14 @@
       directory)))
 
 (defun wal-begin-claim-write (xid start keys)
-  "Use the primary's receipt directory only for its current WAL prefix."
+  "Use the primary's receipt directory only for its current WAL prefix.
+With no XID, collect full images without emitting heap claims."
   (let ((owner (wal-transaction-buffers-under-lock)))
     (when (and owner keys)
       (let ((directory (or (wal-current-claim-directory)
                            (setf (wal-transaction-buffers-anchor-directory owner)
                                  (make-wal-claim-directory)))))
-        (make-wal-claim-write :records (wal-claim-directory-records directory) :xid xid :start start
+        (make-wal-claim-write :directory directory :xid xid :start start
                               :pending (when (> (length keys) (* +wal-transaction-images-per-record+
                                                                  +wal-anchor-record-address-limit+))
                                          :skip))))))
@@ -61,14 +74,24 @@ The record has no authority until its own terminal is published and flushed."
             (wal-claim-write-pending write)))))
 
 (defun wal-publish-claim-anchors (write terminal)
+  "Charge larger catalog records in units of transaction records, so
+neither the number of addresses nor the total fingerprint storage grows."
   (when (and write (not (eq (wal-claim-write-pending write) :skip)))
-    (let ((records (wal-claim-write-records write))
-          (pending (wal-claim-write-pending write)))
-      (when (> (+ (hash-table-count records) (length pending)) +wal-claim-anchor-limit+)
-        (clrhash records))
-      (dolist (anchor pending)
-        (setf (wal-claim-anchor-terminal anchor) terminal
-              (gethash (wal-claim-anchor-end anchor) records) anchor)))))
+    (let* ((directory (wal-claim-write-directory write))
+           (records (wal-claim-directory-records directory))
+           (pending (wal-claim-write-pending write))
+           (cost (loop for anchor in pending
+                       sum (ceiling (length (wal-claim-anchor-identities anchor))
+                                    (* 3 +wal-transaction-images-per-record+)))))
+      (when (and (<= cost +wal-claim-anchor-limit+)
+                 (<= (length pending) +wal-anchor-record-address-limit+))
+        (when (> (+ (wal-claim-directory-charge directory) cost) +wal-claim-anchor-limit+)
+          (clrhash records)
+          (setf (wal-claim-directory-charge directory) 0))
+        (incf (wal-claim-directory-charge directory) cost)
+        (dolist (anchor pending)
+          (setf (wal-claim-anchor-terminal anchor) terminal
+                (gethash (wal-claim-anchor-end anchor) records) anchor))))))
 
 (defun wal-claim-writer-p (key xid)
   "Require exactly one FullXID and the row marker. Private batch merging
@@ -93,7 +116,7 @@ can reverse their order. A zero marker would mean uncertified writes."
   (when (and (eq (second key) :main)
              (<= *wal-durable-lsn* (wal-claim-write-start write))
              (wal-claim-writer-p key (wal-claim-write-xid write)))
-    (wal-matching-full-anchor (wal-claim-write-records write) (first key) (third key)
+    (wal-matching-full-anchor (wal-claim-directory-records (wal-claim-write-directory write)) (first key) (third key)
                               (wal-heap-claim-end claim) (wal-heap-claim-crc claim))))
 
 (defun wal-plan-claim-record (write keys)
@@ -108,13 +131,12 @@ A mixed chunk falls back to one full image record."
         (unless anchor (return-from wal-plan-claim-record nil))
         (incf size (wal-claim-encoded-size claim))
         (push (cons reference anchor) entries)))
-    (setf (wal-claim-write-pending write) :skip)
     (cons size (nreverse entries))))
 
 (defun wal-append-claim-record (write keys spool)
   "Emit the captured header edits without rereading spilled page bodies.
 The same sealed record drives local apply from the owner's dirty versions."
-  (let ((plan (wal-plan-claim-record write keys)))
+  (let ((plan (and (wal-claim-write-xid write) (wal-plan-claim-record write keys))))
     (when plan
       (let* ((size (car plan))
              (bytes (make-array size :element-type '(unsigned-byte 8)))

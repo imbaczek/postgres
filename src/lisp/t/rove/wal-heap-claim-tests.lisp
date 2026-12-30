@@ -279,7 +279,7 @@
               (decf (aref expected +size-of-page-header+))
               (let ((*wal-checkpoint-lsn* 30000))
                 (rove:ok (null (find-base))))
-              (clrhash (wal-claim-write-records write))
+              (clrhash (wal-claim-directory-records (wal-current-claim-directory)))
               (rove:ok (null (find-base)) "old full page evicted")))))))
 
 (rove:deftest vacuum-uses-only-a-snapshot-of-this-relations-claim-range
@@ -343,6 +343,81 @@
           (page-set-u64 page +pd-lsn-off+ 4096)
           (incf (aref page +size-of-page-header+))
           (rove:ok (null (edit)) "an unstamped edit")))))
+
+(rove:deftest completed-page-anchor-observes-claims-without-following-them
+    (let* ((writer #x100000005)
+           (batch 30000)
+           (prefix (wal-encode-record +wal-record-batch-start+ 0 batch #()))
+           (start (+ batch (length prefix)))
+           (claim (test-heap-claim-record 3 writer t))
+           (body (wal-record-payload claim))
+           (claim-bytes (wal-encode-record +wal-record-heap-claims+ 0 start body))
+           (image-start (+ start (length claim-bytes)))
+           (page (page-init))
+           (images (list (make-wal-page-image :relfilenode 7412 :block 1 :page page
+                                              :xids (list writer) :provenance :row)))
+           (end (+ image-start +wal-header-size+ (wal-page-payload-length images)))
+           (full (wal-encode-record +wal-record-pages+ 0 image-start (wal-encode-page-images images end)))
+           (terminal (wal-encode-record +wal-record-commit+ writer end (wal-encode-commit-timestamp 0)))
+           (limit (+ end (length terminal)))
+           (padding (make-array batch :element-type '(unsigned-byte 8) :initial-element 0)))
+      ;; There is no earlier page to read. A full record must still be usable
+      ;; after this mixed batch commits, but the claim can never be its source.
+      (flet ((scan (visit first)
+               (wal-scan visit first :end-lsn limit)))
+        (call-with-wal-scan-test-files
+         (list (list 0 padding prefix claim-bytes full terminal)) limit
+         (lambda ()
+           (let* ((bound end)
+                  (reader (wal-make-completed-page-anchor-reader #'scan :replay-limit (lambda () bound))))
+             (flet ((fetch () (funcall reader batch image-start end 7412 :main 1)))
+               (rove:ok (null (fetch)) "the terminal is still outside the requested prefix")
+               (setf bound limit)
+               (rove:ok (equalp page (wal-page-image-page (fetch))))
+               (setf bound end)
+               (rove:ok (null (fetch)) "a cached image has the same limit")
+               (setf bound limit)
+               (rove:ok (null (funcall reader batch start image-start 5511 :main 17)))))))
+        (flet ((reject (sibling commit)
+                 (call-with-wal-scan-test-files
+                  (list (list 0 padding prefix sibling full commit)) limit
+                  (lambda ()
+                    (funcall (wal-make-completed-page-anchor-reader #'scan)
+                             batch image-start end 7412 :main 1)))))
+          (rove:ok (rove:signals
+                    (reject claim-bytes (wal-encode-record +wal-record-commit+ 5 end
+                                                           (wal-encode-commit-timestamp 0)))
+                    'error)
+                   "the writer has the same low XID in a different epoch")
+          (wal-set-u16 body (+ +wal-claim-record-header+ +wal-claim-page-header+) 0)
+          (rove:ok (rove:signals
+                    (reject (wal-encode-record +wal-record-heap-claims+ 0 start body) terminal)
+                    'error)
+                   "a sibling with a valid record checksum but an impossible slot")))))
+
+(rove:deftest catalog-anchors-share-the-transaction-memory-limit
+    (let* ((*wal-lock* (sb-thread:make-mutex))
+           (*wal-transaction-buffers* (make-wal-transaction-buffers))
+           (*wal-checkpoint-lsn* 0)
+           (*wal-durable-lsn* 400000)
+           (keys (loop for i from 0 to +wal-transaction-images-per-record+ collect (wal-page-key 116 i)))
+           (images (loop for key in keys collect (make-wal-page-image :relfilenode 116 :block (third key)
+                                                                      :page (page-init))))
+           (event (wal-encode-page-images images 200000 :prefix-length +wal-header-size+)))
+      (sb-thread:with-mutex (*wal-lock*)
+        (let* ((write (wal-begin-claim-write nil 3000 keys))
+               (directory (wal-current-claim-directory))
+               (records (wal-claim-directory-records directory)))
+          (setf (wal-claim-directory-charge directory) (1- +wal-claim-anchor-limit+)
+                (gethash 1500 records) :old)
+          (wal-note-claim-anchor write keys 3100 200000 event)
+          (rove:ok (null (gethash 200000 records)) "a catalog batch is still pending")
+          (wal-publish-claim-anchors write 210000)
+          (rove:ok (= 2 (wal-claim-directory-charge directory)))
+          (rove:ok (null (gethash 1500 records)))
+          (rove:ok (= (length keys) (/ (length (wal-claim-anchor-identities (gethash 200000 records))) 3)))
+          (rove:ok (wal-matching-full-anchor records 116 +wal-transaction-images-per-record+ 200000
+                                             (wal-crc32 (wal-page-image-page (car (last images))))))))))
 
 (rove:deftest wal-predecessor-scan-requires-a-record-boundary
     ;; Even a checksummed batch marker with the correct LSN can be ordinary
