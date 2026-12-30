@@ -10,6 +10,7 @@ BASE = Path(__file__).resolve().parents[1]
 api = runpy.run_path(str(BASE / 't/wal-writer.py'))
 OwnedLisp, Connection = api['OwnedLisp'], api['Connection']
 wait_file, wait_control = api['wait_file'], api['wait_control']
+RELOAD_TIMEOUT = 120
 
 
 def control(server, label, expression, timeout=15):
@@ -25,11 +26,11 @@ def configure(server, delay, blocks):
     completed = (server.root / 'server.log').read_text().count('pg-lisp: reload complete')
     server.process.send_signal(signal.SIGHUP)
     expected = f':POLICY {delay} {blocks}'
-    while time.monotonic() - started < 120:
+    while time.monotonic() - started < RELOAD_TIMEOUT:
         output = control(
             server, f'configuration-{delay}-{blocks}',
             '(multiple-value-bind (delay blocks) (startup-wal-writer-settings) '
-            '(list :policy delay blocks))', timeout=120)
+            '(list :policy delay blocks))', timeout=RELOAD_TIMEOUT)
         reloaded = (server.root / 'server.log').read_text().count('pg-lisp: reload complete')
         if expected in output and reloaded > completed:
             print(f'writer-policy: settings={delay},{blocks} '
@@ -57,7 +58,9 @@ def install_write_barrier(server, ready, release):
         '(assert (not (sb-thread:holding-mutex-p *wal-lock*))) '
         '(assert (not (sb-thread:holding-mutex-p *reload-definition-lock*))) '
         '(setf *primary-wal-writer-test-hook* nil) '
-        f'(wal-writer-test-file-barrier #p"{ready}" #p"{release}")))) '
+        # This barrier spans a SIGHUP recompile plus the two 15 s control
+        # checks around it. The five-second drain clock starts at release.
+        f'(wal-writer-test-file-barrier #p"{ready}" #p"{release}" :timeout {RELOAD_TIMEOUT + 30})))) '
         ':policy-armed')
     assert ':POLICY-ARMED' in control(server, 'arm-write-barrier', expression)
 

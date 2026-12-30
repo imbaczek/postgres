@@ -1,10 +1,11 @@
 ;;;; Barriers used by the task-owned native WAL writer tests.
 (in-package #:pg)
 
-(defun wal-writer-test-file-barrier (ready release)
+(defun wal-writer-test-file-barrier (ready release &key (timeout 30))
+  "Use a longer deadline only for a caller deliberately holding the writer across a code reload."
   (with-open-file (out ready :direction :output :if-exists :error)
     (write-line "ready" out))
-  (let ((deadline (+ (get-internal-real-time) (* 30 internal-time-units-per-second))))
+  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
     (loop until (probe-file release)
           do (when (>= (get-internal-real-time) deadline)
                (error "WAL writer test barrier release timed out"))
