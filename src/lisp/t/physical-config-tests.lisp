@@ -941,9 +941,9 @@
          (ok (null (pg::startup-capture-configuration)))
          (ok (intake-fails-p #'pg::startup-require-configuration))
          (ok (null (pg::startup-setting-show-value "cluster_name")))
-         (ok (equal '("application_name" "deadlock_timeout" "enable_partition_pruning" "pg_stat_statements.track"
-                      "pg_stat_statements.track_planning" "statement_timeout" "temp_file_limit"
-                      "work_mem")
+         (ok (equal '("application_name" "deadlock_timeout" "enable_indexonlyscan" "enable_partition_pruning"
+                      "pg_stat_statements.track" "pg_stat_statements.track_planning" "pg_trgm.similarity_threshold"
+                      "statement_timeout" "temp_file_limit" "work_mem")
                     (sort (mapcar (lambda (row) (aref row 0)) (pg::startup-settings-rows))
                           #'string<)))
          (ok (intake-fails-p #'pg::authentication-capture-policy))))))
