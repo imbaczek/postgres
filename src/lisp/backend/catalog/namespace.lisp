@@ -803,6 +803,28 @@ setting on every use so SET LOCAL and rollback take effect immediately."
     ("analyze_count" :int8 t 25) ("autoanalyze_count" :int8 t 26)
     ("total_analyze_time" :float8 t 29) ("total_autoanalyze_time" :float8 t 30)))
 
+(defparameter +sql-statement-pressure-fields+
+  '(("shard" :int4 t 1) ("entries" :int8 t 2) ("capacity" :int8 t 3)
+    ("text_bytes" :int8 t 4) ("text_budget" :int8 t 5) ("evictions" :int8 t 6)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun sql-statement-resource-projection (&optional usage errors cancellations)
+    "Pair each SQL column with the form that reads it. Both the per-query
+and per-shard rows append these fields to different identifying columns."
+    `(("relation_reads" (statement-resource-usage-relation-reads ,usage))
+      ("clean_cache_hits" (statement-resource-usage-clean-cache-hits ,usage))
+      ("relation_writes" (statement-resource-usage-relation-writes ,usage))
+      ("spill_read_bytes" (statement-resource-usage-spill-read-bytes ,usage))
+      ("spill_written_bytes" (statement-resource-usage-spill-written-bytes ,usage))
+      ("wal_records" (statement-resource-usage-wal-records ,usage))
+      ("wal_bytes" (statement-resource-usage-wal-bytes ,usage))
+      ("execution_errors" ,errors)
+      ("execution_cancellations" ,cancellations))))
+
+(defun sql-statement-resource-fields (start)
+  (loop for (name) in (sql-statement-resource-projection)
+        for number from start collect (list name :int8 t number)))
+
 (defparameter +sql-system-relations+
   ;; Catalog OIDs and original attribute numbers follow the pinned C tree.
   ;; The sequence view OID is from that tree's unmodified initdb catalog.
@@ -817,16 +839,20 @@ setting on every use so SET LOCAL and rollback take effect immediately."
                                         'sql-activity-view-rows +sql-activity-view-fields+)
    (make-sql-system-relation-descriptor
     15993 "pg_stat_statements_resources" #\v 'sql-statement-statistics-resource-rows
-    '(("userid" :oid t 1) ("dbid" :oid t 2) ("toplevel" :bool t 3)
-      ("queryid" :int8 nil 4) ("relation_reads" :int8 t 5)
-      ("clean_cache_hits" :int8 t 6) ("relation_writes" :int8 t 7)
-      ("spill_read_bytes" :int8 t 8) ("spill_written_bytes" :int8 t 9)
-      ("wal_records" :int8 t 10) ("wal_bytes" :int8 t 11)
-      ("execution_errors" :int8 t 12) ("execution_cancellations" :int8 t 13)))
+    (append '(("userid" :oid t 1) ("dbid" :oid t 2) ("toplevel" :bool t 3) ("queryid" :int8 nil 4))
+            (sql-statement-resource-fields 5)))
    (make-sql-system-relation-descriptor
     15994 "pg_lisp_runtime_stats" #\v 'sql-lisp-runtime-stats-rows
     '(("gc_cpu_time_ms" :float8 t 1) ("allocated_bytes" :int8 t 2)
       ("dynamic_heap_bytes" :int8 t 3) ("build_revision" :text nil 4)))
+   (make-sql-system-relation-descriptor
+    15988 "pg_lisp_stat_statement_pressure" #\v 'sql-statement-statistics-pressure-rows
+    +sql-statement-pressure-fields+)
+   (make-sql-system-relation-descriptor
+    15989 "pg_lisp_stat_statement_shards" #\v 'sql-statement-statistics-shard-rows
+    (append +sql-statement-pressure-fields+
+            '(("calls" :int8 t 7) ("rows" :int8 t 8) ("total_exec_time" :float8 t 9))
+            (sql-statement-resource-fields 10)))
    (make-sql-system-relation-descriptor 12155 "pg_stat_all_tables" #\v
                                         'sql-all-table-analyze-rows +sql-table-analyze-fields+)
    (make-sql-system-relation-descriptor 12174 "pg_stat_user_tables" #\v
@@ -1101,6 +1127,59 @@ with the descriptor list on reload. Public relations use the live catalog.")
                   (sb-kernel:dynamic-usage)
                   (if (and revision (plusp (length revision))) revision +null+)))))
 
+(defmacro sql-statement-resource-row ((usage errors cancellations) &rest prefix)
+  "Emit the SQL-STATEMENT-RESOURCE-FIELDS suffix without an intermediate vector."
+  (let* ((data (gensym "USAGE"))
+         (columns (sql-statement-resource-projection data errors cancellations)))
+    `(let ((,data ,usage))
+       (vector ,@prefix ,@(mapcar #'second columns)))))
+
+(defun sql-statement-statistics-shard-row (shard index totals-p)
+  "Sample one shard under its mutex. Walk the FIFO so that a large store
+after a reset costs only as much as its live entries."
+  (let ((calls 0) (rows 0) (milliseconds 0.0d0) (errors 0) (canceled 0)
+                  (capacity (statement-statistics-shard-capacity shard))
+                  (budget (statement-statistics-shard-text-budget shard))
+                  (usage (when totals-p (make-statement-resource-usage))))
+    (multiple-value-bind (count bytes evictions)
+        (sb-thread:with-mutex ((statement-statistics-shard-mutex shard))
+          (when totals-p
+            (loop for entry = (statement-statistics-shard-oldest shard)
+                    then (statement-statistics-entry-next entry)
+                  while entry
+                  when (third (statement-statistics-entry-key entry))
+                    do (let ((phase (statement-statistics-entry-execution entry))
+                             (resources (statement-statistics-entry-resources entry)))
+                         (incf calls (statement-phase-statistics-count phase))
+                         (incf rows (statement-statistics-entry-rows entry))
+                         (incf milliseconds (statement-phase-statistics-total phase))
+                         (incf errors (statement-statistics-entry-execution-errors entry))
+                         (incf canceled (statement-statistics-entry-execution-cancellations entry))
+                         (when resources (add-statement-resource-usage usage resources)))))
+          (values (hash-table-count (statement-statistics-shard-entries shard))
+                  (statement-statistics-shard-text-bytes shard)
+                  (statement-statistics-shard-evictions shard)))
+      (if totals-p
+          (sql-statement-resource-row (usage errors canceled)
+                                      index count capacity bytes budget evictions calls rows milliseconds)
+          (vector index count capacity bytes budget evictions)))))
+
+(defun sql-statement-statistics-shard-rows (&optional (totals-p t))
+  "Capacity covers the whole shard. Execution totals count only top-level statements.
+Totals cover retained entries and can decrease after eviction or reset.
+As in SNAPSHOT-STATEMENT-STATISTICS, shards are sampled independently."
+  (unless (nth-value 1 (activity-viewer))
+    (ereport "42501" "permission denied to read statement shard statistics"))
+  (loop for shard across (or *statement-statistics-store* #())
+        for index from 0
+        do (check-for-interrupts)
+        collect (sql-statement-statistics-shard-row shard index totals-p)))
+
+(defun sql-statement-statistics-pressure-rows ()
+  "Read only occupancy, text charge and evictions. Selecting fewer columns
+from the full view still walks every retained statement."
+  (sql-statement-statistics-shard-rows nil))
+
 (defun sql-statement-statistics-info-rows ()
   (let ((store *statement-statistics-store*))
     (when store
@@ -1145,16 +1224,9 @@ with the descriptor list on reload. Public relations use the live catalog.")
                 collect
                 (destructuring-bind (owner database toplevel queryid)
                     (statement-statistics-entry-key entry)
-                  (vector owner database toplevel
-                          (if (or superuser-p (eql userid owner)) queryid +null+)
-                          (statement-resource-usage-relation-reads usage)
-                          (statement-resource-usage-clean-cache-hits usage)
-                          (statement-resource-usage-relation-writes usage)
-                          (statement-resource-usage-spill-read-bytes usage)
-                          (statement-resource-usage-spill-written-bytes usage)
-                          (statement-resource-usage-wal-records usage)
-                          (statement-resource-usage-wal-bytes usage)
-                          errors cancellations)))))))
+                  (sql-statement-resource-row (usage errors cancellations)
+                                              owner database toplevel
+                                              (if (or superuser-p (eql userid owner)) queryid +null+))))))))
 
 (defun sql-statement-statistics-rows (&optional (showtext t))
   "Adapt detached cumulative entries to the supported pg_stat_statements columns."

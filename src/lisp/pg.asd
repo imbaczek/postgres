@@ -689,6 +689,11 @@
      (:file "replication/logical-retention")
      (:file "replication/logical-shutdown")))))
 
+(asdf:defsystem "pg/observe"
+  :description "Optional live recorder for one pg-lisp SQL connection"
+  :depends-on ("pg")
+  :components ((:file "observability/flight-recorder")))
+
 (asdf:defsystem "pg/logical-slot-fixtures"
   :description "Shared storage and writer fixtures for logical slot tests"
   :depends-on ("pg")

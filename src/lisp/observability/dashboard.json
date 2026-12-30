@@ -1,0 +1,186 @@
+{
+  "uid": "pg-lisp-observe",
+  "title": "pg-lisp / Server activity",
+  "description": "A single pg-lisp instance. Statement panels show retained entries and can fall after eviction or reset.",
+  "tags": [
+    "pg-lisp",
+    "postgresql"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "source",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1
+      },
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$source"
+        },
+        "query": "label_values(up{job=\"pg-lisp\"}, instance)",
+        "refresh": 1,
+        "sort": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Collector health",
+      "type": "stat",
+      "description": "The Prometheus target and the SQL scrape must both succeed. Check the exporter first when offline.",
+      "gridPos": {"x":0,"y":0,"w":6,"h":4},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"(up{job=\"pg-lisp\",instance=\"$instance\"} + pg_lisp_up{job=\"pg-lisp\",instance=\"$instance\"}) or up{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Database","instant":true,"range":false}],
+      "fieldConfig": {"defaults":{"unit":"none","min":0,"mappings":[{"type":"value","options":{"0":{"text":"Offline","color":"red"},"1":{"text":"No SQL","color":"orange"},"2":{"text":"Healthy","color":"green"}}}]},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","reduceOptions":{"calcs":["lastNotNull"],"values":false}}
+    },
+    {
+      "id": 2,
+      "title": "Server role",
+      "type": "stat",
+      "description": "Based on pg_is_in_recovery().",
+      "gridPos": {"x":6,"y":0,"w":6,"h":4},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_in_recovery{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Role","instant":true,"range":false}],
+      "fieldConfig": {"defaults":{"unit":"none","min":0,"mappings":[{"type":"value","options":{"0":{"text":"Primary","color":"blue"},"1":{"text":"Recovery","color":"orange"}}}]},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","reduceOptions":{"calcs":["lastNotNull"],"values":false}}
+    },
+    {
+      "id": 3,
+      "title": "Statement collection",
+      "type": "stat",
+      "description": "Pressure only reads occupancy and evictions. Full also totals the retained top-level statements.",
+      "gridPos": {"x":12,"y":0,"w":6,"h":4},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_statements_enabled{job=\"pg-lisp\",instance=\"$instance\"} + pg_lisp_statement_totals_collected{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Tracking","instant":true,"range":false}],
+      "fieldConfig": {"defaults":{"unit":"none","min":0,"mappings":[{"type":"value","options":{"0":{"text":"Off","color":"blue"},"1":{"text":"Pressure","color":"orange"},"2":{"text":"Full","color":"green"}}}]},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","reduceOptions":{"calcs":["lastNotNull"],"values":false}}
+    },
+    {
+      "id": 4,
+      "title": "Scrape time",
+      "type": "stat",
+      "description": "Includes opening a SQL connection and reading the views.",
+      "gridPos": {"x":18,"y":0,"w":6,"h":4},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_scrape_duration_seconds{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Duration","instant":true,"range":false}],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {"colorMode":"value","graphMode":"none","reduceOptions":{"calcs":["lastNotNull"],"values":false}}
+    },
+    {
+      "id": 5,
+      "title": "Sessions by state",
+      "type": "timeseries",
+      "description": "Excludes the collector. Starting or masked sessions may have no state.",
+      "gridPos": {"x":0,"y":4,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_sessions{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"{{state}}"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    },
+    {
+      "id": 6,
+      "title": "Active sessions by wait",
+      "type": "timeseries",
+      "description": "None means no published wait. It does not imply CPU saturation.",
+      "gridPos": {"x":12,"y":4,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_active_sessions{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"{{wait}}"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    },
+    {
+      "id": 7,
+      "title": "Dynamic heap",
+      "type": "timeseries",
+      "description": "Current SBCL dynamic space usage, which differs from RSS.",
+      "gridPos": {"x":0,"y":12,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_dynamic_heap_bytes{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Heap"}],
+      "fieldConfig": {"defaults":{"unit":"bytes","min":0},"overrides":[]}
+    },
+    {
+      "id": 8,
+      "title": "Allocation rate",
+      "type": "timeseries",
+      "description": "All Lisp threads, including the scrape.",
+      "gridPos": {"x":8,"y":12,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"rate(pg_lisp_allocated_bytes_total{job=\"pg-lisp\",instance=\"$instance\"}[$__rate_interval])","legendFormat":"Allocated"}],
+      "fieldConfig": {"defaults":{"unit":"Bps","min":0},"overrides":[]}
+    },
+    {
+      "id": 9,
+      "title": "GC CPU",
+      "type": "timeseries",
+      "description": "GC CPU seconds per second across the server process.",
+      "gridPos": {"x":16,"y":12,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"rate(pg_lisp_gc_cpu_seconds_total{job=\"pg-lisp\",instance=\"$instance\"}[$__rate_interval])","legendFormat":"CPU cores"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    },
+    {
+      "id": 10,
+      "title": "WAL gap",
+      "type": "timeseries",
+      "description": "On a primary this is insert minus flush. During recovery it is the receiver's flushed position minus replay, when known.",
+      "gridPos": {"x":0,"y":19,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_wal_flush_gap_bytes{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Awaiting flush"},{"refId":"B","expr":"pg_lisp_wal_replay_gap_bytes{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Awaiting replay"}],
+      "fieldConfig": {"defaults":{"unit":"bytes","min":0},"overrides":[]}
+    },
+    {
+      "id": 11,
+      "title": "WAL position change",
+      "type": "timeseries",
+      "description": "LSN bytes per second, including padding. Segment switches can cause spikes. Interpret only within one timeline.",
+      "gridPos": {"x":8,"y":19,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"clamp_min(deriv(pg_lisp_wal_insert_position_bytes{job=\"pg-lisp\",instance=\"$instance\"}[$__rate_interval]), 0)","legendFormat":"Insert"},{"refId":"B","expr":"clamp_min(deriv(pg_lisp_wal_replay_position_bytes{job=\"pg-lisp\",instance=\"$instance\"}[$__rate_interval]), 0)","legendFormat":"Replay"}],
+      "fieldConfig": {"defaults":{"unit":"Bps","min":0},"overrides":[]}
+    },
+    {
+      "id": 12,
+      "title": "Statement store occupancy",
+      "type": "timeseries",
+      "description": "Entries and charged text across all shards. An individual shard can evict while others have space.",
+      "gridPos": {"x":16,"y":19,"w":8,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_statement_entries{job=\"pg-lisp\",instance=\"$instance\"} / pg_lisp_statement_capacity{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Entries"},{"refId":"B","expr":"pg_lisp_statement_max_shard_fill_ratio{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Fullest shard"},{"refId":"C","expr":"pg_lisp_statement_text_bytes{job=\"pg-lisp\",instance=\"$instance\"} / (pg_lisp_statement_text_budget_bytes{job=\"pg-lisp\",instance=\"$instance\"} > 0)","legendFormat":"Text"}],
+      "fieldConfig": {"defaults":{"unit":"percentunit","min":0,"max":1},"overrides":[]}
+    },
+    {
+      "id": 13,
+      "title": "Retained execution failures",
+      "type": "timeseries",
+      "description": "Counts of top-level failures and cancellations in the current statement store. Eviction or reset can reduce them.",
+      "gridPos": {"x":0,"y":26,"w":12,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_retained_execution_errors{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Errors"},{"refId":"B","expr":"pg_lisp_retained_execution_cancellations{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Cancellations"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    },
+    {
+      "id": 14,
+      "title": "Statement evictions",
+      "type": "timeseries",
+      "description": "Sum since reset, sampled one shard at a time. An eviction can remove prior work from the retained totals.",
+      "gridPos": {"x":12,"y":26,"w":12,"h":7},
+      "datasource": {"type":"prometheus","uid":"$source"},
+      "targets": [{"refId":"A","expr":"pg_lisp_statement_evictions{job=\"pg-lisp\",instance=\"$instance\"}","legendFormat":"Evictions"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    }
+  ]
+}

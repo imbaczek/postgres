@@ -75,6 +75,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pg-client-venv"
           "$RUNNER_TEMP/pg-client-venv/bin/python" -m pip install \
             'psycopg2-binary==2.9.11' 'psycopg[binary]==3.2.9'
+      - name: Check SQL metrics, local export and live probes
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/observability.py \
+            --postgres-bin "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee "$RUNNER_TEMP/pg-observability.log"
       - name: Run the paired client matrix
         shell: bash
         run: |
@@ -175,6 +180,7 @@ jobs:
             ${{ runner.temp }}/pg-client-16-evidence
             ${{ runner.temp }}/pg-lisp-build.log
             ${{ runner.temp }}/pg-lisp-regex.log
+            ${{ runner.temp }}/pg-observability.log
             ${{ runner.temp }}/pg-client-matrix.log
             ${{ runner.temp }}/pg-client-16-matrix.log
             ${{ runner.temp }}/pg-wire/wire.log

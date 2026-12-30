@@ -31,6 +31,10 @@
   planner statistics after committed changes cross the table's threshold.
   [Qualification and limits](TODO-analyze.md#qualification) cover paired
   tests, automatic refresh under load and memory growth.
+- **P29, observability.** Added SQL views of statement store pressure and
+  retained work, a local metrics exporter, a Grafana dashboard and an
+  attachable SBCL flight recorder. The [research note](OBSERVABILITY.md)
+  covers the demos, overhead measurements and limitations.
 - **Storage, replication and HA.** Completed the recorded WAL publication,
   acknowledgment and shutdown work, retained-root ownership checks, and
   reseed preparation and handoff milestones. See the [HA roadmap](PHYSICAL-HA.md)

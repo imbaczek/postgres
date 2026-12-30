@@ -60,6 +60,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Covering indexes and heap fallback](TODO-indexes.md#p27-index-only-scans) · [Visibility rules](LOCKING.md#index-only-visibility) · [Measurements](BENCHMARKING.md#native-index-only-scans)
 
+## P29 — Observability experiments
+
+[Demos and findings](OBSERVABILITY.md) · [Research directions](OBSERVABILITY.md#where-to-go-next)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

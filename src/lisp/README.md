@@ -321,6 +321,14 @@ Initialize standbys from a new physical backup of that cluster.
 `./t/wal-namespace.sh` verifies qualified restart and legacy rejection before
 PID repair or storage changes.
 
+## Observability
+
+The [observability demos](OBSERVABILITY.md) show how to read statement
+pressure over SQL, export metrics to Prometheus or StatsD and import a
+Grafana dashboard. The exporter needs no control socket. On a private
+development server, the optional `pg/observe` system can record one SQL
+connection's conditions, waits, commits and index-only scans.
+
 ## Hot reload and control REPL
 
 Send `SIGHUP` to a running server, or call `pg_reload_code()`, to recompile and

@@ -2,6 +2,14 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P29 observability
+
+See the [observability experiments](OBSERVABILITY.md#measurements) for
+recorder CPU and memory overhead, statement collection costs, latency
+under concurrent scrapes and WAL attribution by transaction.
+[Run the five benchmark suites](OBSERVABILITY.md#reproduce-the-checks)
+with `t/observability-performance.py`.
+
 ## P28 coverage, bitmap, and sparse-write qualification
 
 Run the C and Lisp servers from separate fresh data directories on the RAM

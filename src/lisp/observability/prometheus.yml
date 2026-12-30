@@ -1,0 +1,7 @@
+# Append the job to an existing configuration or run a local Prometheus with this file.
+scrape_configs:
+  - job_name: pg-lisp
+    scrape_interval: 10s
+    scrape_timeout: 8s
+    static_configs:
+      - targets: ["127.0.0.1:9188"]
