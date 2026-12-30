@@ -186,7 +186,7 @@ def verify_literal_bounds(db):
                          ("32768::smallint::bigint", "22003"), ("'x'::integer", "22P02")):
         db(f"CREATE TABLE bad_bound PARTITION OF precise FOR VALUES FROM ({value}) TO (MAXVALUE)", error)
     db("CREATE TABLE rounded PARTITION OF precise FOR VALUES FROM (-12.5) TO (+12.5)")
-    # CREATE checks name conflicts first. ATTACH transforms bounds before child lookup.
+    # CREATE checks name conflicts before bounds. ATTACH converts bounds before child lookup.
     db("CREATE TABLE rounded PARTITION OF precise FOR VALUES FROM ('bad') TO (0)", "42P07")
     db("CREATE TABLE rounded PARTITION OF no_such FOR VALUES FROM ('bad') TO (0)", "42P01")
     db("CREATE TABLE IF NOT EXISTS rounded PARTITION OF no_such FOR VALUES FROM ('bad') TO (0)")

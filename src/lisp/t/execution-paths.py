@@ -1,4 +1,4 @@
-"""Check COPY, table rewrites and cursor reads against a disposable C server."""
+"""Compare storage, routine, DDL and portal behavior against a disposable C server."""
 
 import argparse
 from contextlib import closing
@@ -351,6 +351,155 @@ def returning_toast(db):
     db("DROP TABLE ret_toast")
 
 
+def merge_from_partitions(db):
+    """Retry a MERGE after rolling back attachment of a reordered source."""
+    db("CREATE TABLE moves(k bigint PRIMARY KEY, label text, n int CHECK(n>=0)) PARTITION BY RANGE(k)")
+    db("CREATE TABLE minus PARTITION OF moves FOR VALUES FROM (MINVALUE) TO (0)")
+    db("CREATE TABLE plus(n int, label text, k bigint PRIMARY KEY)")
+    db("INSERT INTO moves VALUES(-3,'gone',2),(-2,'hold',3),(-1,'left',1)")
+    db("INSERT INTO plus VALUES(0,'wrong',-4),(2,'right',2)")
+    db("ALTER TABLE plus ADD CONSTRAINT moves_n_check CHECK(n>=0)")
+    attach = "ALTER TABLE moves ATTACH PARTITION plus FOR VALUES FROM (0) TO (10)"
+    db(attach, "23514")
+    db("DELETE FROM plus WHERE k=-4")
+    db("CREATE INDEX moves_by_n ON moves(n) INCLUDE(k,label)")
+    db("CREATE INDEX existing ON plus(n) INCLUDE(k,label)")
+    links = ("SELECT inhparent::regclass FROM pg_inherits "
+             "WHERE inhrelid='existing'::regclass")
+    rows = "SELECT k,label,n FROM merge_copy ORDER BY k"
+    db("CREATE TABLE merge_copy(k bigint PRIMARY KEY,label text,n int CHECK(n>=0))")
+    db("INSERT INTO merge_copy SELECT * FROM moves")
+    db("INSERT INTO merge_copy VALUES(8,'prior',8)")
+    db("BEGIN")
+    db("SAVEPOINT before_attach")
+    db(attach)
+    assert db(links) == [["moves_by_n"]]
+    db("SELECT k,label,n,tableoid::regclass FROM moves ORDER BY k")
+    db("UPDATE moves SET k=3 WHERE k=-2 RETURNING old.k,new.k,old.tableoid::regclass,new.tableoid::regclass")
+    db("ROLLBACK TO before_attach")
+    assert db(links) == []
+    db("SELECT k,label,n,tableoid::regclass FROM moves ORDER BY k")
+    db("SELECT * FROM plus ORDER BY k")
+    db(attach)
+    db("SAVEPOINT batch")
+    before = db(rows)
+    template = ("MERGE INTO merge_copy t USING {source} ON t.k=s.k "
+                "WHEN MATCHED AND s.n=2 THEN DELETE "
+                "WHEN MATCHED AND s.n>2 THEN DO NOTHING "
+                "WHEN MATCHED THEN UPDATE SET n=t.n+s.n "
+                "WHEN NOT MATCHED BY TARGET THEN INSERT VALUES(s.k,s.label,s.n) "
+                "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET label='old'")
+    for source, code in (("(VALUES(-3,'gone',2),(2,'bad',-1)) s(k,label,n)", "23514"),
+                         ("(VALUES(-3,'gone',2),(-3,'gone',1)) s(k,label,n)", "21000")):
+        db(template.format(source=source), code)
+        db("ROLLBACK TO batch")
+        assert db(rows) == before
+    publish = template.format(source="moves s")
+    db(publish)
+    result = db(rows)
+    assert result == [["-2", "hold", "3"], ["-1", "left", "2"], ["2", "right", "2"], ["8", "old", "8"]]
+    db("ROLLBACK TO batch")
+    assert db(rows) == before
+    db(publish)
+    db("COMMIT")
+    assert db(rows) == result
+    check_moved_view(db)
+    db("MERGE INTO merge_copy t USING (VALUES(6,'fresh',8)) s(k,label,n) ON t.k=s.k "
+       "WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES(s.k,s.label,s.n) "
+       "RETURNING merge_action(),old.k,new.k,s.label")
+    db("MERGE INTO merge_copy t USING (VALUES(6,'next',8)) s(k,label,n) ON t.k=s.k "
+       "WHEN MATCHED THEN UPDATE SET label=s.label "
+       "RETURNING merge_action(),old.label,new.label,s.k")
+    db("MERGE INTO merge_copy t USING (VALUES(6)) s(k) ON t.k=s.k "
+       "WHEN MATCHED THEN DELETE RETURNING merge_action(),old.k,new.k,s.k")
+    db("DROP TABLE merge_copy")
+    db("DROP TABLE moves")
+
+
+def check_moved_view(db):
+    """The stored routine must follow the renamed parent and the current set of leaves."""
+    db("CREATE VIEW moved AS SELECT k,label,n FROM moves WHERE n > 0")
+    db("CREATE FUNCTION moved_rows() RETURNS SETOF bigint LANGUAGE SQL STABLE "
+       "BEGIN ATOMIC SELECT k FROM moved ORDER BY k; END")
+    db("SELECT * FROM moved_rows()")
+    db("BEGIN")
+    db("ALTER TABLE moves RENAME TO new_moves")
+    db("SELECT * FROM moved ORDER BY k")
+    db("SELECT * FROM moved_rows()")
+    db("SELECT pg_get_viewdef('moved'::regclass, true)")
+    db("ALTER TABLE new_moves DETACH PARTITION plus")
+    db("SELECT * FROM moved_rows()")
+    db("ROLLBACK")
+    db("DROP VIEW moved", "2BP01")
+    db("DROP VIEW moved CASCADE")
+    db("SELECT * FROM moved_rows()", "42883")
+
+
+def routine_writes(db):
+    """Check that limiting a DML function consumes its effects and survives savepoints."""
+    db("CREATE TABLE workq(k int PRIMARY KEY, label text)")
+    db("INSERT INTO workq SELECT i,'row' FROM generate_series(1,4099) i")
+    db("""CREATE FUNCTION take_rows(n int) RETURNS SETOF int LANGUAGE SQL AS $$
+          DELETE FROM workq WHERE k <= n RETURNING k
+          $$""")
+    db("BEGIN")
+    db("SAVEPOINT call")
+    db("SELECT count(*) FROM (SELECT * FROM take_rows(10) LIMIT 1) limited")
+    assert db("SELECT min(k),count(*) FROM workq") == [["11", "4089"]]
+    db("ROLLBACK TO call")
+    db("SELECT * FROM take_rows(4) ORDER BY 1")
+    db("SELECT min(k),count(*) FROM workq")
+    db("ROLLBACK")
+    db("""CREATE FUNCTION remaining(lo int) RETURNS SETOF int LANGUAGE plpgsql AS $$
+          BEGIN
+            RETURN QUERY SELECT k FROM workq WHERE k < lo ORDER BY k;
+            RETURN QUERY EXECUTE 'SELECT k FROM workq WHERE k >= $1 ORDER BY k DESC' USING lo;
+          END $$""")
+    db("SELECT * FROM remaining(20)")
+    db("""CREATE PROCEDURE retag(lo int) LANGUAGE plpgsql AS $$
+          BEGIN
+            EXECUTE 'UPDATE workq SET label=$1 WHERE k >= $2' USING 'updated',lo;
+          END $$""")
+    db("SET work_mem = '64kB'")
+    db("BEGIN")
+    db("DECLARE retained SCROLL CURSOR WITH HOLD FOR SELECT * FROM remaining(20)")
+    db("FETCH FORWARD 3 FROM retained")
+    db("MOVE RELATIVE 5 FROM retained")
+    db("SAVEPOINT s")
+    db("FETCH BACKWARD 4 FROM retained")
+    db("ROLLBACK TO s")
+    db("COMMIT")
+    db("SELECT count(*) FROM take_rows(10)")
+    assert db("FETCH ABSOLUTE 7 FROM retained") == [["7"]]
+    db("FETCH RELATIVE -2 FROM retained")
+    db("MOVE ALL FROM retained")
+    db("FETCH BACKWARD 4 FROM retained")
+    db("CLOSE retained")
+    db("RESET work_mem")
+    db("CALL retag(20)")
+    db("SELECT label,count(*) FROM workq GROUP BY label ORDER BY label")
+    db("DO $$ BEGIN CALL retag(12); END $$")
+    db("SELECT label,count(*) FROM workq GROUP BY label ORDER BY label")
+    db("""CREATE FUNCTION careful(i int) RETURNS int LANGUAGE plpgsql AS $$
+          DECLARE touched int;
+          BEGIN
+            UPDATE workq SET label = 'dirty' WHERE k = i;
+            GET DIAGNOSTICS touched = ROW_COUNT;
+            INSERT INTO workq VALUES(i,'new');
+            RETURN touched;
+          EXCEPTION WHEN unique_violation THEN
+            RETURN -touched;
+          END $$""")
+    assert db("SELECT careful(20)") == [["-1"]]
+    assert db("SELECT label FROM workq WHERE k=20") == [["updated"]]
+    assert db("SELECT careful(1)") == [["0"]]
+    assert db("SELECT label FROM workq WHERE k=1") == [["new"]]
+    db("DROP FUNCTION careful(int)")
+    db("DROP PROCEDURE retag(int)")
+    db("DROP FUNCTION take_rows(int),remaining(int)")
+    db("DROP TABLE workq")
+
+
 def run(db):
     copy_frame_checks(db)
     copy_checks(db)
@@ -364,6 +513,8 @@ def run(db):
     cascade_pending_checks(db)
     cascade_shared_descriptor(db)
     verify_literal_bounds(db)
+    merge_from_partitions(db)
+    routine_writes(db)
     verify_spilled_binary_fetch_runs((db.reference, db.local))
     cursor_frames(db)
 
