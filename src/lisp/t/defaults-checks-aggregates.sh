@@ -9,8 +9,13 @@ PORT=${PORT:-6732}
 REFERENCE_PORT=${REFERENCE_PORT:-6733}
 test_require_disk_space "${TMPDIR:-/tmp}" /tmp
 export LD_LIBRARY_PATH="${PG_C_LIBDIR:-$PG_C_BINDIR/../lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Exercise failure and rollback paths in their own disposable pair.
-"$PYTHON" "$BASE/t/execution-paths.py" --postgres-bin "$PG_C_BINDIR"
+# The disposable server appends /pg-transaction-response-XXXXXXXX/control/pg.sock.
+# Keep that socket within Linux's pathname limit on long CI artifact paths.
+EXECUTION_TMPDIR=${TMPDIR:-/tmp}
+while [ ${#EXECUTION_TMPDIR} -gt 55 ]; do
+    EXECUTION_TMPDIR=$(dirname "$EXECUTION_TMPDIR")
+done
+TMPDIR=$EXECUTION_TMPDIR "$PYTHON" "$BASE/t/execution-paths.py" --postgres-bin "$PG_C_BINDIR"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-defaults-checks-aggregates.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 NATIVE= C_RUNNING=
