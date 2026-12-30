@@ -10,45 +10,53 @@ The logical schema format cannot represent the relationship."
   (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
     (ereport "0A000" "partition DDL is unsupported during logical replication")))
 
-(defun cook-range-endpoint (expression type typmod)
-  "Convert a literal to the key's internal type once, in the creating session.
-Only literal casts are supported. Never run user code under a catalog lock."
+(defun check-partition-bound-literal (expression)
+  "Check the raw tree before analysis. IMMUTABLE-LITERAL-EXPRESSION-P
+needs analyzed input and admits functions. Range bounds support only
+literal values, signs and built-in casts without catalog lookups."
+  (flet ((unsupported () (ereport "0A000" "partition bounds must be constants")))
+    (case (first expression)
+      ((:const :numeric-literal :bool) t)
+      (:cast
+       (unless (member (third expression) '(:int2 :int4 :int8 :numeric :float4 :float8 :oid
+                                            :date :timestamp :timestamptz :text :varchar :bool))
+         (ereport "42804" "partition bound has the wrong type"))
+       (check-partition-bound-literal (second expression)))
+      (:unary
+       (unless (member (second expression) '("+" "-") :test #'string=) (unsupported))
+       (check-partition-bound-literal (third expression)))
+      (otherwise (unsupported)))))
+
+(defun cook-range-endpoint (expression column)
+  "Apply the key column's assignment cast once, in the creating session.
+PostgreSQL checks assignability before rejecting a NULL range datum."
   (when (member expression '(:minvalue :maxvalue))
     (return-from cook-range-endpoint expression))
-  (let* ((cast (and (consp expression) (eq (first expression) :cast)))
-         (literal (if cast (second expression) expression))
-         (target (if cast (third expression) type))
-         (value (and (consp literal) (second literal))))
-    (when (and (consp literal) (eq (first literal) :bool))
-      (ereport "42804" "partition bound has the wrong type"))
-    (unless (and (consp literal) (eq (first literal) :const))
-      (ereport "0A000" "partition bounds must be constants"))
-    (when (eq value +null+)
+  (check-partition-bound-literal expression)
+  (let* ((assignment (analyze-subquery-assignment (analyze-expr expression nil) column))
+         (datum (eval-subquery-assignment assignment #())))
+    (when (eq datum +null+)
       (ereport "42P17" "cannot specify NULL in range bound"))
-    (unless (or (and (eq type :int8) (member target '(:int2 :int4 :int8)))
-                (and (member type '(:timestamp :timestamptz))
-                     (member target '(:date :timestamp :timestamptz))))
-      (ereport "42804" "partition bound has the wrong type"))
-    (let* ((source (cond ((stringp value) :text)
-                         ((and (integerp value) (eq type :int8)) :int8)
-                         (t (ereport "42804" "partition bound has the wrong type"))))
-           (datum (sql-cast-value value source target (if cast (fourth expression) typmod))))
-      (if cast (sql-cast-value datum target type typmod) datum))))
+    datum))
 
-(defun make-child-bound (parent child endpoints &optional cooked-p)
-  "COOKED-P accepts grid-planner internal datums. The SQL literal cooker would
-  parse them as text and could change timestamp precision or time zone."
-  (let* ((descriptor (pg-class-partitioning parent))
-         (type (partition-descriptor-type descriptor))
-         (attnum (partition-descriptor-attnum descriptor))
-         (typmod (pg-column-typmod (aref (pg-class-columns parent) (1- attnum)))))
-    (make-partition-bound :parent-oid (pg-class-oid parent)
-                          :attnum attnum :child-slots (partition-column-map parent child)
-                          :oid (pg-class-oid child) :name (pg-class-name child)
-                          :lower (if cooked-p (first endpoints)
-                                     (cook-range-endpoint (first endpoints) type typmod))
-                          :upper (if cooked-p (second endpoints)
-                                     (cook-range-endpoint (second endpoints) type typmod)))))
+(defun range-key-column (parent)
+  (let ((attnum (partition-descriptor-attnum (pg-class-partitioning parent))))
+    (aref (pg-class-columns parent) (1- attnum))))
+
+(defun cook-range-endpoints (parent endpoints)
+  "Convert SQL literals before taking the write and catalog mutexes.
+The parent gate and CURRENT-RANGE-PARENT protect use of the resulting
+datums. Maintenance already supplies internal endpoints."
+  (let ((column (range-key-column parent)))
+    (list (cook-range-endpoint (first endpoints) column)
+          (cook-range-endpoint (second endpoints) column))))
+
+(defun make-child-bound (parent child endpoints)
+  (make-partition-bound :parent-oid (pg-class-oid parent)
+                        :attnum (partition-descriptor-attnum (pg-class-partitioning parent))
+                        :child-slots (partition-column-map parent child)
+                        :oid (pg-class-oid child) :name (pg-class-name child)
+                        :lower (first endpoints) :upper (second endpoints)))
 
 (defun require-range-parent (table)
   (when (pg-class-partition-bound table)
@@ -170,9 +178,16 @@ A new relation with the same name must never inherit the request."
   (let ((current (lookup-table-by-name (pg-class-name parent))))
     (unless (and current (eql (pg-class-oid current) (pg-class-oid parent)))
       (missing-sql-relation (pg-class-name parent)))
-    (require-range-parent current)))
+    (require-range-parent current)
+    (unless (eq current parent)
+      (let ((old (range-key-column parent)) (new (range-key-column current)))
+        (unless (and (= (pg-column-attnum old) (pg-column-attnum new))
+                     (eq (pg-column-type old) (pg-column-type new))
+                     (= (pg-column-typmod old) (pg-column-typmod new)))
+          (ereport "40001" "partition key changed during admission"))))
+    current))
 
-(defun stage-create-partition (transaction parent name endpoints &key options cooked-p)
+(defun stage-create-partition (transaction parent name endpoints &key options)
   "Create an empty leaf and update the routing descriptor in the same XID.
 Wait for relation users before taking the catalog mutexes."
   (acquire-transaction-relation-locks (partition-ddl-nodes parent))
@@ -186,7 +201,7 @@ Wait for relation users before taking the catalog mutexes."
           (ereport "42P07" "relation ~s already exists" name))
         (stage-catalog-row-array-displacement transaction name)
         (let* ((table (inherited-partition-table transaction name parent options))
-               (bound (make-child-bound parent table endpoints cooked-p)))
+               (bound (make-child-bound parent table endpoints)))
           (values (stage-partition-membership transaction parent table bound)
                   (table-indexes parent))))
     (catalog-transaction-create-storage (pg-class-relfilenode child) :heap)
@@ -195,14 +210,24 @@ Wait for relation users before taking the catalog mutexes."
       (stage-child-index transaction child index))
     child))
 
+(defun resolve-partition-creation-parent (transaction name ast)
+  "Match CREATE's error order before converting bound literals. IF NOT EXISTS
+can skip parent lookup. Otherwise a missing parent wins over a duplicate name.
+Staging checks the name again after waiting for the relation gate."
+  (with-write-lock
+    (let ((exists (staged-relation-name-in-use-p transaction name)))
+      (unless (and exists (getf ast :if-not-exists))
+        (let ((parent (resolve-table-or-error (getf ast :partition-of) t)))
+          (when exists (ereport "42P07" "relation ~s already exists" name))
+          (require-range-parent parent))))))
+
 (defun exec-create-partition (stream ast)
   (let* ((transaction (begin-catalog-ddl))
          (name (getf ast :name))
-         (parent (with-write-lock
-                   (unless (and (getf ast :if-not-exists) (staged-relation-name-in-use-p transaction name))
-                     (require-range-parent (resolve-table-or-error (getf ast :partition-of) t))))))
+         (parent (resolve-partition-creation-parent transaction name ast)))
     (if parent
-        (stage-create-partition transaction parent name (getf ast :partition-bound)
+        (stage-create-partition transaction parent name
+                                (cook-range-endpoints parent (getf ast :partition-bound))
                                 :options (getf ast :autovacuum-options))
         (send-notice stream (format nil "relation ~s already exists, skipping" name) "NOTICE" "42P07")))
   (send-command-complete stream "CREATE TABLE"))
@@ -474,8 +499,11 @@ constraint names when recursing into existing partitions."
           (parent
            (unless (pg-class-partitioning parent)
              (ereport "42809" "relation ~s is not partitioned" (pg-class-name parent)))
-           (let ((child (with-write-lock (resolve-table-or-error (getf ast :partition) t))))
-             (change-partition-membership transaction parent child (getf ast :partition-bound))))
+           ;; ATTACH transforms bounds before resolving the proposed child.
+           (let* ((raw (getf ast :partition-bound))
+                  (endpoints (when raw (cook-range-endpoints parent raw)))
+                  (child (with-write-lock (resolve-table-or-error (getf ast :partition) t))))
+             (change-partition-membership transaction parent child endpoints)))
           ((getf ast :if-exists)
            (send-notice stream (format nil "relation ~s does not exist, skipping" reference)))
           (t (missing-sql-relation reference))))

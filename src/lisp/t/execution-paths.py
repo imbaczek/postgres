@@ -10,7 +10,8 @@ import struct
 from bitmap import analyze, plans
 from index_only import copy_checks, copy_frame_checks, index_description, index_only_node
 from interop.binary_values import bind, cycle, frame, parse, verify_spilled_binary_fetch_runs
-from partitioning import Connection, ControlClient, Pair, c_server, copy_into, copy_out, owned_server
+from partitioning import (Connection, ControlClient, Pair, c_server, copy_into, copy_out, owned_server,
+                          verify_literal_bounds)
 
 
 def copy_default_order(db):
@@ -362,6 +363,7 @@ def run(db):
     cascade_references(db)
     cascade_pending_checks(db)
     cascade_shared_descriptor(db)
+    verify_literal_bounds(db)
     verify_spilled_binary_fetch_runs((db.reference, db.local))
     cursor_frames(db)
 

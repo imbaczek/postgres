@@ -179,6 +179,43 @@ def verify_bounds(db):
     db("INSERT INTO ts_end VALUES('infinity') RETURNING *")
 
 
+def verify_literal_bounds(db):
+    """Coerce signed numeric and time bounds using the key's assignment rules."""
+    db("CREATE TABLE precise(k bigint) PARTITION BY RANGE(k)")
+    for value, error in (("NULL::text", "42804"), ("NULL::int", "42P17"),
+                         ("32768::smallint::bigint", "22003"), ("'x'::integer", "22P02")):
+        db(f"CREATE TABLE bad_bound PARTITION OF precise FOR VALUES FROM ({value}) TO (MAXVALUE)", error)
+    db("CREATE TABLE rounded PARTITION OF precise FOR VALUES FROM (-12.5) TO (+12.5)")
+    # CREATE checks name conflicts first. ATTACH transforms bounds before child lookup.
+    db("CREATE TABLE rounded PARTITION OF precise FOR VALUES FROM ('bad') TO (0)", "42P07")
+    db("CREATE TABLE rounded PARTITION OF no_such FOR VALUES FROM ('bad') TO (0)", "42P01")
+    db("CREATE TABLE IF NOT EXISTS rounded PARTITION OF no_such FOR VALUES FROM ('bad') TO (0)")
+    for child in ("rounded", "missing_leaf"):
+        db(f"ALTER TABLE precise ATTACH PARTITION {child} FOR VALUES FROM ('bad') TO (0)", "22P02")
+    db("CREATE TABLE shifted(k bigint)")
+    attach = "ALTER TABLE precise ATTACH PARTITION shifted FOR VALUES FROM ({}) TO ('4294967295'::oid)"
+    db(attach.format("'12.49'::numeric"), "42P17")
+    db(attach.format("'13'::text::smallint"))
+    db("SELECT pg_get_expr(relpartbound,oid) FROM pg_class "
+       "WHERE relname IN ('rounded','shifted') ORDER BY relname")
+    db("INSERT INTO precise VALUES(-14)", "23514")
+    db("INSERT INTO precise VALUES(-13),(12),(13),(4294967294)")
+    db("INSERT INTO precise VALUES(4294967295)", "23514")
+    db("SELECT k,tableoid::regclass FROM precise ORDER BY k")
+    db("DROP TABLE precise")
+    db("CREATE TABLE dates(k timestamptz(2)) PARTITION BY RANGE(k)")
+    db("CREATE TABLE bad_bound PARTITION OF dates FOR VALUES FROM (NULL::int) TO (MAXVALUE)", "42804")
+    db("CREATE TABLE bad_bound PARTITION OF dates FOR VALUES FROM (NULL::date) TO (MAXVALUE)", "42P17")
+    db("SET TIME ZONE 'Europe/Warsaw'")
+    db("CREATE TABLE epoch PARTITION OF dates FOR VALUES FROM (timestamp '2000-01-01 00:59:59.995') "
+       "TO (timestamptz '2000-01-01 02:00:00.005+02')")
+    db("SET TIME ZONE 'UTC'")
+    db("SELECT pg_get_expr(relpartbound,oid) FROM pg_class WHERE relname='epoch'")
+    db("INSERT INTO dates VALUES ('2000-01-01 00:00:00+00') RETURNING k")
+    db("INSERT INTO dates VALUES ('2000-01-01 00:00:00.005+00')", "23514")
+    db("DROP TABLE dates")
+
+
 def verify_precision(db):
     for suffix, kind in (("t", "timestamp"), ("z", "timestamptz")):
         db(f"CREATE TABLE rounded_{suffix}(k {kind}(0)) PARTITION BY RANGE(k)")
@@ -656,6 +693,7 @@ def main():
             db.local.query("DROP PUBLICATION broad")
             verify_bounds(db)
             verify_precision(db)
+            verify_literal_bounds(db)
             verify_catalog(db)
             verify_unsupported_operations(db)
             verify_parent_scans(db)

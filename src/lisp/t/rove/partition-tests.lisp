@@ -24,6 +24,37 @@
                always (eq bound (find-range-partition descriptor (partition-bound-lower bound))))
          (null (find-range-partition descriptor +null+)))))
 
+(cl-spec:defproperty partition-assignment-rounds-decimal-bounds
+    ((tenths (range integer -500000 500000)))
+  (:about cook-range-endpoint)
+  (:trials (:normal 128))
+  (multiple-value-bind (whole digit) (truncate (abs tenths) 10)
+    (let* ((column (make-pg-column :attnum 1 :name "k" :type :int8 :typmod -1))
+           (literal (format nil "~:[~;-~]~d.~d" (minusp tenths) whole digit))
+           (raw (list :numeric-literal literal))
+           (expected (* (signum tenths) (+ whole (if (< digit 5) 0 1)))))
+      (= expected (cook-range-endpoint raw column)
+         (cook-range-endpoint (list :cast raw :int4 -1) column)))))
+
+(rove:deftest range-bounds-follow-key-assignment-before-null-check
+    (unit-check-property 'partition-assignment-rounds-decimal-bounds
+                         :seed 280012 :profile :normal :expected-trials 128)
+  (let ((key (make-pg-column :attnum 1 :name "k" :type :int8 :typmod -1)))
+    (flet ((endpoint (text)
+             (let* ((sql (format nil "CREATE TABLE c PARTITION OF p FOR VALUES FROM (~a) TO (MAXVALUE)" text))
+                    (bounds (getf (first (parse-statements sql)) :partition-bound)))
+               (cook-range-endpoint (first bounds) key))))
+      (rove:ok (= -13 (endpoint "-12.5")))
+      (rove:ok (= 13 (endpoint "+12.5")))
+      (rove:ok (= #xffffffff (endpoint "'4294967295'::oid")))
+      (rove:ok (= 42 (endpoint "'42'::text::smallint")))
+      (rove:ok (signals-sqlstate-p "22003" (endpoint "32768::smallint::bigint")))
+      (rove:ok (signals-sqlstate-p "42804" (endpoint "NULL::text")))
+      (rove:ok (signals-sqlstate-p "42P17" (endpoint "NULL::numeric")))
+      (rove:ok (signals-sqlstate-p "42804" (endpoint "'missing'::regclass::bigint")))
+      (dolist (input '("1+2" "abs(1)" "nextval('gone')::bigint" "(SELECT 5)"))
+        (rove:ok (signals-sqlstate-p "0A000" (endpoint input)))))))
+
 (rove:deftest range-bounds-separate-infinity-and-unbounded
     (dolist (type '(:int8 :timestamp :timestamptz))
       (let* ((lo (make-partition-bound :parent-oid 1 :attnum 1 :oid 2 :name "lo"

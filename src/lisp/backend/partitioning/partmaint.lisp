@@ -356,7 +356,7 @@ Manual calls replan under the same gate. A failure leaves rollback with the call
                  (ereport "40001" "partition maintenance parent changed during execution"))
                (let ((child (stage-create-partition
                              transaction parent (aref row 2)
-                             (list (aref row 0) (aref row 1)) :cooked-p t)))
+                             (list (aref row 0) (aref row 1)))))
                  (when admit-automatic
                    (setf (pg-class-partition-autoanalyze-pending-p child) t)))
                (incf generation)
