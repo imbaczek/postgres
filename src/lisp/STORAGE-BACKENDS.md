@@ -257,6 +257,15 @@ rollback.
   a drain, freeze and CLOG reset before reuse. This file differs from
   `global/pg_wal_control`, which carries the recovery positions, independent
   checkpoint facts, identities and policy. A KV revision cannot replace either.
+* Keep [replay visibility](backend/replication/physical-replay-facts.lisp#L76)
+  separate from reserved capacity. In one [reservation test](t/xid-reservation.sh)
+  run, 1,005 rollbacks wrote [abort records](backend/access/transam/subxact.lisp#L19)
+  for XIDs 3003–4007 without row changes. The standby advanced its next XID
+  to 4008. Skipping one unused ID on the primary and checkpointing advanced
+  it to 4009. The same reservation covered IDs through 5002 in both cases.
+  On C PostgreSQL, `pg_waldump` also showed one [abort](../backend/access/transam/xact.c#L1832)
+  per assigned XID. [Redo](../backend/access/transam/xlogrecovery.c#L1916)
+  advances the counter past each record's XID.
 
 ### Checkpoint, crash and reclamation
 

@@ -146,17 +146,22 @@ checked source "(assert (= *next-xid* *xid-batch-end* (load-next-xid) $new_end))
 wait_applied
 assert_target "$new_end" adopted-tail-replica
 
-# Explicit XID requests allocate native IDs without producing row-change WAL.
-python3 - "$TMP/readers.sql" <<'PY'
+# Each rollback writes an XID-bearing abort even without row-change WAL.
+rollbacks=1005
+python3 - "$TMP/readers.sql" "$rollbacks" <<'PY'
 import sys
 with open(sys.argv[1], "w") as stream:
-    for _ in range(1005):
+    for _ in range(int(sys.argv[2])):
         stream.write("BEGIN; SELECT txid_current(); ROLLBACK;\n")
 PY
 PGCONNECT_TIMEOUT=2 "$PSQL" -X -h 127.0.0.1 -p "$PORT" -U postgres -d postgres \
     -qAt -v ON_ERROR_STOP=1 -f "$TMP/readers.sql" >"$TMP/readers.log"
 final_end=$(cat "$TMP/source/global/pg_control")
 test "$final_end" -gt "$new_end"
+last_xid=$(tail -n 1 "$TMP/readers.log")
+visible=$((last_xid + 1))
+test "$visible" -eq "$((new_end + rollbacks))"
+test "$visible" -lt "$final_end"
 wait_applied
 assert_target "$final_end" read-only-floor
 sql "$TARGET_PORT" CHECKPOINT
@@ -164,11 +169,22 @@ checked target "(let* ((rp (physical-restartpoint-read *physical-recovery-state*
 kill -KILL "$TARGET"; wait "$TARGET" 2>/dev/null || :; TARGET=
 start_target
 assert_target "$final_end" restored-read-only-floor
-# A source checkpoint carries actual progress from transactions without row WAL.
+# Skip one unused ID within the reservation. Only the checkpoint can tell
+# the standby about this advance, independently of the abort records above.
+checked source "(sb-thread:with-mutex (*xid-lock*) \
+    (assert (and (null *active-xids*) (= *next-xid* $visible) \
+                 (= *xid-batch-end* $final_end) (< (1+ *next-xid*) *xid-batch-end*))) \
+    (incf *next-xid*))" skip-one-xid
+visible=$((visible + 1))
 sql "$PORT" CHECKPOINT
 python3 "$BASE/t/interop/checkpoint-snapshot.py" "$TMP/source" --save "$TMP/source-checkpoint.json"
-visible=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["next_xid"])' "$TMP/source-checkpoint.json")
-test "$visible" -lt "$final_end"
+python3 - "$TMP/source-checkpoint.json" "$visible" "$final_end" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    checkpoint = json.load(stream)
+assert checkpoint["next_xid"] == int(sys.argv[2]), checkpoint
+assert checkpoint["reserved_through"] == int(sys.argv[3]) - 1, checkpoint
+PY
 wait_applied
 assert_target "$final_end" checkpoint-actual-visibility
 sql "$TARGET_PORT" CHECKPOINT
