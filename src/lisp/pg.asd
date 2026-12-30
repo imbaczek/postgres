@@ -128,7 +128,8 @@
        (:file "vacuum/vacuum-redo")
        (:module "btree"
         :serial t
-        :components ((:file "btree")))
+        :components ((:file "btree")
+                     (:file "btvacuum")))
        (:module "vacuum"
         :serial t
         :components ((:file "vacuumlazy")))))
