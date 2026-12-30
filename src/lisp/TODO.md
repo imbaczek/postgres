@@ -68,6 +68,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Role demos and boundaries](AGENT-VIEWS.md) · [Research directions](AGENT-VIEWS.md#where-to-go-next)
 
+## P31 — Storage backends
+
+[Architecture review](STORAGE-BACKENDS.md) · [Experiments and exit criteria](STORAGE-BACKENDS.md#experiments-and-exit-criteria)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

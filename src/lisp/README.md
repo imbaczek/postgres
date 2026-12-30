@@ -212,16 +212,17 @@ An explicit libpq `application_name` takes precedence over the fallback.
 
 ## Write-ahead logging
 
-The server keeps append-only WAL segments under `PGDATA/pg_wal`. Each transaction
-flushes full-page after-images and a commit record before applying modified heap
-and index pages. Recovery replays only complete batches after the saved
-checkpoint. Page checksums include the relation and block number. A short final
-header, invalid-length record, or incomplete record can be truncated only when
-it starts beyond the durable LSN in the control file. Damage at or before that
-boundary stops startup. The WAL bytes are synced before the control file
-advances the durable LSN. Run `CHECKPOINT` to flush staged pages and catalog/CLOG
-state before advancing the recovery pointer. This is a small physical WAL
-implementation for the server's supported operations.
+The server appends native WAL under `PGDATA/pg_wal`. Batches carry page
+images or supported compact edits and a terminal record. Page checksums
+include the relation, fork and block identity. WAL bytes and new segment
+names are synced before control advances the durable end. Startup can sync
+and adopt complete records beyond that end. Only a damaged tail in the last
+segment starting at or after the saved durable end is eligible for truncation.
+Recovery applies complete batches after the saved checkpoint.
+
+See the [storage review](STORAGE-BACKENDS.md#current-storage-contract) for
+the current I/O, commit, checkpoint and recovery paths and the
+[experiments with external storage](STORAGE-BACKENDS.md#experiments-on-the-current-server).
 
 Maintenance WAL compression is experimental and disabled by default.
 Set `PG_LISP_EXPERIMENTAL_WAL_LZ4=spill` to compress maintenance batches
@@ -2206,8 +2207,8 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
 
 ## Storage and concurrency
 
-- 8 KB pages with PostgreSQL's `PageHeaderData` + `ItemIdData` layout, one file
-  per relation under `$PGDATA/base/<relfilenode>`.
+- 8 KiB pages with PostgreSQL's `PageHeaderData` + `ItemIdData` layout. Main
+  forks live at `$PGDATA/base/<relfilenode>` with optional `.vm` visibility maps.
 - Heap tuples use a versioned 23-byte `HeapTupleHeaderData` layout. The `xmin`,
   `xmax`, `cid`, `ctid`, attribute-count, infomask, and header-offset fields
   follow PostgreSQL's offsets; tuple XIDs are 32-bit `TransactionId`s. A null
@@ -2223,16 +2224,15 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   Before reusing a 32-bit XID cycle, the server blocks new statements, waits for active
   transactions and snapshots to drain, freezes old tuple XIDs, and resets the
   CLog. A per-statement READ COMMITTED snapshot tracks full XIDs and `curcid`.
-  XIDs are handed out in
-  batches of 1000, with `global/pg_control` atomically replaced and its
-  directory fsynced before any XID in the batch is used.
-- Transaction commit is durable at the WAL flush: a commit batch writes any
-  currently staged page after-images (potentially including changes from other
-  active transactions) alongside the committing XID's commit record, then fsyncs
-  WAL before CLog marks that XID committed and applies the page images to
-  heap/index files. Heap and index files are fsynced at CHECKPOINT; the
-  checkpoint pointer advances only after pages, CLog, and the relevant
-  directories are synced.
+  The allocator reserves up to 1,000 XIDs at a time. It flushes the WAL
+  reservation, atomically replaces `global/pg_control` and syncs its directory
+  before using any XID in the batch.
+- A commit batch can include changes from other active transactions. Only
+  the committing XID gains committed status. An eligible asynchronous commit
+  can become visible and return before local durability. The writer flushes
+  WAL before the corresponding raw CLOG update and home page writes.
+  CHECKPOINT syncs relation files, CLOG and directories before publishing
+  the new recovery position.
 - The catalog (`pg_class`/`pg_attribute`/`pg_index` as structs) is serialized to
   `$PGDATA/global/pg_catalog.dat` and fsynced at each DDL commit. It is replaced
   atomically (write a temp file, `rename`, then fsync the directory), so a crash
@@ -2255,8 +2255,9 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
 - Heap insertion consults a volatile 256-category free-space map per
   relfilenode. It is rebuilt from heap pages once on the first insert after a
   restart; successful inserts refresh the page's free-space entry.
-- Heap/catalog writes still use a global write mutex, and page I/O is serialized
-  under an smgr mutex. Relation DDL waits for registered readers. B-tree,
+- Heap/catalog writes still use a global write mutex. The storage manager
+  serializes physical I/O per fork and protects the shared registry and
+  clean cache separately. Relation DDL waits for registered readers. B-tree,
   GIN and BRIN readers and writers acquire index leases in relfilenode
   order. A held lease can delay writes and VACUUM. A suspended portal
   can release these leases while retaining the relation and snapshot.
