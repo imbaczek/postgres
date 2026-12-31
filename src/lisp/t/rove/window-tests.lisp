@@ -1981,6 +1981,41 @@
            (eq (not duplicate) (compact-window-singletons-p index 2))
            (eq (not duplicate) (compact-window-singletons-p index nil))))))
 
+(cl-spec:defproperty compact-window-partitions-match-linear-scan
+    ((size (range integer 1 201))
+     (step (range integer 1 25))
+     (descending boolean)
+     (two-keys boolean))
+  (:about compact-window-prefix-end)
+  (:trials (:normal 64))
+  (let* ((a (make-array size :element-type '(signed-byte 32)))
+         (b (make-array size :element-type '(signed-byte 32)))
+         (run (make-compact-sort-run :leading a :trailing b :count size))
+         (order (list (cons '(:sort-output 1) descending)
+                      (cons '(:sort-output 2) (not descending)))))
+    (dotimes (i size)
+      (setf (aref a i) (- (mod i 5) 3)
+            (aref b i) (floor i step)))
+    (let* ((indices (compact-sort-run-permutation run order))
+           (index (make-compact-sort-index run indices))
+           (prefix (if two-keys 2 1)))
+      (flet ((key (slot)
+               (let ((row (aref indices slot)))
+                 (if two-keys (vector (aref a row) (aref b row)) (vector (aref a row))))))
+        (loop for start = 0 then expected
+              while (< start size)
+              for first = (key start)
+              for expected = (loop for i from (1+ start) below size
+                                   unless (equalp first (key i)) return i
+                                     finally (return size))
+              always (and (equalp (list expected first (= expected size))
+                                  (multiple-value-list (window-sort-partition-bounds index start prefix)))
+                          (equal (list expected nil (= expected size))
+                                 (multiple-value-list (window-sort-partition-bounds index start prefix nil)))))))))
+
+(rove:deftest compact-window-partition-key-and-slide
+    (unit-check-property 'compact-window-partitions-match-linear-scan))
+
 (rove:deftest packed-window-range-ranks-reset-across-partitions
     (dolist (duplicate '(nil t))
       (let ((*backend* nil)

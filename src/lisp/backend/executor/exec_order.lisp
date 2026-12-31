@@ -17,6 +17,25 @@
     ((eq b +null+) -1)
     (t (compare-3way a b))))
 
+(declaim (inline sql-grouping-value-equal-p))
+
+(defun sql-grouping-value-equal-p (left right)
+  "Compare grouping or peer values with SQL NULLs-not-distinct equality."
+  (cond ((and (integerp left) (integerp right)) (= left right))
+        ((or (eq left +null+) (eq right +null+)) (eq left right))
+        (t (sql-compare "=" left right))))
+
+(defun grouping-rows-equal-p (keys left right)
+  "Compare grouping keys in LEFT and RIGHT using SQL not-distinct semantics.
+Two NULLs match, and one NULL does not. As in C ExecBuildGroupingEqual, visit
+the least significant key first and stop at the first unequal key. Record
+equality likewise stops at the first unequal field; an error in a later field
+is raised only if comparison reaches it."
+  (loop for key in (reverse keys)
+        for a = (eval-expr key left)
+        for b = (eval-expr key right)
+        always (sql-grouping-value-equal-p a b)))
+
 (declaim (inline order-descending-p order-key-compare))
 
 (defun order-descending-p (direction)

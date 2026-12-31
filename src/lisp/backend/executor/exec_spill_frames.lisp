@@ -198,6 +198,9 @@
     (write-sequence buffer stream :start start :end end)
     (query-temp-account-space pathname size stream)))
 
+(defun compact-sort-frame-end (frames start)
+  (+ start (logior (ash (aref frames start) 8) (aref frames (1+ start)))))
+
 (defun write-text-sort-spill-item (stream pathname item &optional wire-text-slots)
   "Write the general representation after a compact encoding failed in an empty buffer."
   (query-temp-check-space pathname 1)

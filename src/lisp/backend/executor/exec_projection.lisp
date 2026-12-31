@@ -2,6 +2,8 @@
 
 (in-package #:pg)
 
+(declaim (ftype (function (t t &optional t t t t t) *) make-stored-routine-set-iterator))
+
 (defun materialize-routine-set (produce &key record-fields record-values-only-p wire-text-slots)
   "Finish a FROM routine's body before exposing its first row.
 A single result that fits the memory budget can be held without a spool.

@@ -103,6 +103,17 @@
          (sorted (sort-private-index-entries entries budget)))
     (and (eql (list-length sorted) 129) (every #'eq expected sorted))))
 
+(setf (gethash 'compact-window-prefix-end *unit-hot-probes*)
+      (let ((indices (make-array 6 :element-type '(unsigned-byte 32) :initial-contents '(5 3 2 0 1 4)))
+            (a (make-array 6 :element-type '(signed-byte 32)
+                             :initial-contents '(-9 -3 -9 -9 2147483647 -9)))
+            (b (make-array 6 :element-type '(signed-byte 32)
+                             :initial-contents '(-2147483648 0 4 4 1 4))))
+        (list (list indices a nil 0)
+              (list indices a b 0)
+              (list indices a b 3)
+              (list indices a nil 5))))
+
 (rove:deftest private-index-radix-pass-admission
     (let ((original (symbol-function 'radix-sort-index-byte))
           (passes 0))

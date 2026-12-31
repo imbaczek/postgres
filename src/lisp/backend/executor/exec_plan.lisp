@@ -614,38 +614,6 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                    keys)
         keys)))
 
-(defun window-stage-order (stage)
-  "Partition columns precede the peer keys and use default ascending order."
-  (nconc (mapcar #'list (getf stage :partition)) (getf stage :order)))
-
-(defun window-stage-order-prefix-length (stage order &optional targets)
-  "Count matching keys in a prefix of the order guaranteed by STAGE, including NULL placement.
-Both window and final keys refer to shared projected slots. Final aliases
-and ordinals need TARGETS. Array sorts can require additional checks."
-  (if (getf stage :sort-required)
-      (loop with available = (window-stage-order stage)
-            for entry in order
-            for expected = (pop available)
-            for key = (planner-order-expression entry targets)
-            while (and expected (eq (cdr entry) (cdr expected))
-                       (eq (first key) :col)
-                       (not (sql-array-element-type (expr-type key)))
-                       (analyzed-expression-identical-p key (car expected)))
-            count t)
-      0))
-
-(defun window-stage-satisfies-order-p (stage order &optional targets)
-  "Check a prefix of the order guaranteed by STAGE, including NULL placement.
-Both window and final keys refer to shared projected slots. Final aliases
-and ordinals need TARGETS. Array sorts can require additional checks."
-  (and (getf stage :sort-required)
-       (= (length order) (window-stage-order-prefix-length stage order targets))))
-
-(defun window-satisfies-order-p (projection order)
-  "Match final ORDER BY against the last WindowAgg stage."
-  (and (eq (first projection) :project) (eq (first (third projection)) :window)
-       (window-stage-satisfies-order-p (second (third projection)) order (second projection))))
-
 (defun finish-select-plan-tree (input prepared physical-p &optional ordered-input-p)
   "Add final ordering and limit nodes to INPUT.
 For sorted DISTINCT, omit ORDER BY keys pruned as constant from the final sort
