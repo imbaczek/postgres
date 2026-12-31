@@ -2,6 +2,22 @@
 
 (in-package #:pg)
 
+;; Plain vectors use the same representation in memory and in a spill run.
+;; Terminal wire sorts can retain only projected values. Other consumers need
+;; the row and its origin and presence metadata.
+(defstruct (query-sort-item (:type vector)
+                            (:constructor make-query-sort-item (sequence keys row)))
+  sequence
+  keys
+  row)
+
+(defstruct (query-sort-item-with-metadata
+            (:type vector)
+            (:include query-sort-item)
+            (:constructor make-query-sort-item-with-metadata (sequence keys row origins presence)))
+  origins
+  presence)
+
 (declaim (inline query-sort-item-key))
 
 (defun query-sort-item-key (item entry position)
@@ -369,30 +385,6 @@ is raised only if comparison reaches it."
         for a = (eval-expr key left)
         for b = (eval-expr key right)
         always (sql-grouping-value-equal-p a b)))
-
-(defun datum-origins-for-spill (origins)
-  "Represent detached origins with ordinary vectors and lists for sort/spill."
-  (when origins
-    (map 'vector
-         (lambda (origin)
-           (when origin
-             (list (datum-origin-external-p origin)
-                   (and (datum-origin-compressed origin)
-                        (heap-compressed-varlena-payload (datum-origin-compressed origin)))
-                   (datum-origin-descriptor origin))))
-         origins)))
-
-(defun datum-origins-from-spill (origins)
-  "Restore owned detached origins after a row has been copied or spilled."
-  (when origins
-    (map 'vector
-         (lambda (origin)
-           (when origin
-             (make-datum-origin :external-p (first origin)
-                                :compressed (and (second origin)
-                                                 (make-heap-compressed-varlena :payload (copy-seq (second origin))))
-                                :descriptor (and (third origin) (copy-seq (third origin))))))
-         origins)))
 
 (defun projected-top-n-item (item)
   "Keep evaluated sort keys even when they refer to unprojected columns."

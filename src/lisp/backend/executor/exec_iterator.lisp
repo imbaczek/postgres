@@ -265,6 +265,30 @@ ownership is claimed, close the newly created store."
        (min +query-compact-spill-max-frame-size+
             (floor (query-row-spool-memory-limit spool) 4))))
 
+(defun datum-origins-for-spill (origins)
+  "Represent detached origins with ordinary vectors and lists for sort/spill."
+  (when origins
+    (map 'vector
+         (lambda (origin)
+           (when origin
+             (list (datum-origin-external-p origin)
+                   (and (datum-origin-compressed origin)
+                        (heap-compressed-varlena-payload (datum-origin-compressed origin)))
+                   (datum-origin-descriptor origin))))
+         origins)))
+
+(defun datum-origins-from-spill (origins)
+  "Restore owned detached origins after a row has been copied or spilled."
+  (when origins
+    (map 'vector
+         (lambda (origin)
+           (when origin
+             (make-datum-origin :external-p (first origin)
+                                :compressed (and (second origin)
+                                                 (make-heap-compressed-varlena :payload (copy-seq (second origin))))
+                                :descriptor (and (third origin) (copy-seq (third origin))))))
+         origins)))
+
 (defun spill-query-replay-rows (spool incoming)
   "Select a sequential replay format before opening the spill file.
 Start with the capacity selected for retained rows. If the incoming

@@ -621,21 +621,3 @@ if a registered TOAST index is missing."
              (pushnew (pg-index-relfilenode (select-scan-path-index input)) nodes)))
          path)))
     (sort nodes #'<)))
-
-;; Plain vectors use the same representation in memory and in a spill run.
-;; Terminal wire sorts can retain only projected values. Other consumers need
-;; the row and its origin and presence metadata.
-(defstruct (query-sort-item (:type vector)
-                            (:constructor make-query-sort-item (sequence keys row)))
-  sequence
-  keys
-  row)
-
-(defstruct (query-sort-item-with-metadata
-            (:type vector)
-            (:include query-sort-item)
-            (:constructor make-query-sort-item-with-metadata (sequence keys row origins presence)))
-  origins
-  presence)
-
-(declaim (inline query-sort-item-key))
