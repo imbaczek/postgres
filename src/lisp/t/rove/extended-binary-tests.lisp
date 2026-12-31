@@ -164,6 +164,68 @@
         (rove:ok (= crc (wal-crc32 expected)))
         (rove:ok (signals-sqlstate-p "54000" (select-row-binary-write record :record nil (1- size)))))))
 
+(cl-spec:defproperty binary-field-spans-are-independent
+    ((pad (range integer 0 29)) (tail (range integer 0 33)) (n (range integer -2147483648 2147483647)))
+  (:about extended-binary-input decode-extended-bind-parameters)
+  (:trials (:normal 64))
+  (let* ((word (extbin-i32 n))
+         (prefix (make-array pad :initial-element 67))
+         (suffix (make-array tail :initial-element 93))
+         (text (string->bytes "λ🙂"))
+         (data (extbin-bytes prefix word text word suffix))
+         (ranges (list (cons pad 4) (cons (+ pad 4) (length text))
+                       (cons (+ pad 4 (length text)) 4)))
+         (decoded (decode-extended-bind-parameters #(:int4 :text :bytea) '(1) ranges data)))
+    (fill data 0)
+    (and (= n (aref decoded 0)) (equal "λ🙂" (aref decoded 1))
+         (equalp word (aref decoded 2)))))
+
+(rove:deftest binary-field-spans-end-at-the-declared-length
+    (unit-check-property 'binary-field-spans-are-independent
+                         :seed 68219 :profile :normal :expected-trials 64)
+  ;; The byte after each truncated field would complete it if the receiver
+  ;; read to the end of the enclosing buffer.
+  (dolist (item (list (list :int4 (extbin-i32 -2))
+                      (list :numeric (extbin-bytes 0 1 0 0 0 0 0 0 0 7))
+                      (list :timetz (extbin-bytes (extbin-i64 42) (extbin-i32 3600)))
+                      (list :inet (extbin-bytes 2 24 0 4 127 0 0 1))
+                      (list :varbit (extbin-bytes 0 0 0 11 1 2))))
+    (destructuring-bind (type payload) item
+      (let* ((data (extbin-bytes 39 40 payload 41))
+             (end (+ 2 (length payload))))
+        (rove:ok (signals-sqlstate-p "08P01" (extended-binary-input data type 3 2 (1- end))))
+        (rove:ok (equalp (extended-binary-input payload type 3)
+                         (extended-binary-input data type 3 2 end)))
+        (rove:ok (signals-sqlstate-p "22P03" (extended-binary-input data type 3 2 (1+ end)))))))
+  (let ((data (extbin-bytes 42 "a🙂" 33)))
+    (rove:ok (signals-sqlstate-p "22021" (extended-binary-input data :text 1 1 5)))
+    (rove:ok (equal "a🙂" (extended-binary-input data :text 1 1 6))))
+  (let* ((bytes (extbin-bytes 1 2 3))
+         (result (extended-binary-input bytes :bytea 1 0 3)))
+    (rove:ok (eq bytes (extended-binary-input bytes :bytea 1)))
+    (fill bytes 4)
+    (rove:ok (equalp result #(1 2 3)))))
+
+(rove:deftest binary-array-receivers-stop-before-the-next-element
+    (flet ((pair (oid first second)
+             (extbin-bytes (extbin-i32 1) (extbin-i32 0) (extbin-i32 oid)
+                           (extbin-i32 2) (extbin-i32 1)
+                           (extbin-i32 (length first)) first
+                           (extbin-i32 (length second)) second)))
+      (dolist (item (list (list :timetz-array 1266 (extbin-bytes (extbin-i64 42) (extbin-i32 0)))
+                          (list :numeric-array 1700 (extbin-bytes 0 1 0 0 0 0 0 0 0 7))))
+        (destructuring-bind (type oid good) item
+          (let ((short (subseq good 0 (1- (length good)))))
+            (rove:ok (signals-sqlstate-p "08P01" (extended-binary-input (pair oid short good) type 1)))
+            (rove:ok (signals-sqlstate-p "22P03"
+                                         (extended-binary-input (pair oid good (extbin-bytes good 1)) type 1))))))
+      (let* ((a (pair 17 #(0 3) #(255 127)))
+             (frame (extbin-bytes 98 0 a 1 7))
+             (range (cons 2 (length a)))
+             (row (decode-extended-bind-parameters #(:bytea-array) '(1) (list range) frame)))
+        (fill frame 0)
+        (rove:ok (equalp #(#(0 3) #(255 127)) (sql-array-elements (aref row 0)))))))
+
 (rove:deftest extended-binary-numeric-codec-coverage
     ;; Special values round-trip cleanly.
     (dolist (special '(:numeric-nan :numeric-positive-infinity :numeric-negative-infinity))

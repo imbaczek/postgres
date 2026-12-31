@@ -134,7 +134,9 @@
                                       (sql-plain-decimal-integer bytes start end type))
                                  (let ((text (decode-extended-parameter-text bytes start end)))
                                    (if (eq type :void) 0 (sql-cast-value text :text type -1))))
-                             (extended-binary-input (if spooled bytes (subseq bytes start end)) type (1+ index)))))))
+                             (if spooled
+                                 (extended-binary-input bytes type (1+ index))
+                                 (extended-binary-input bytes type (1+ index) start end)))))))
     (when (extended-bind-spool-p payload) (extended-verify-bind-spool payload))
     values))
 
