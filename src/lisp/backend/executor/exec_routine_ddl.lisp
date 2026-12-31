@@ -479,9 +479,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
     routines))
 
 (defun admit-staged-routine-ddl (transaction)
-  (admit-staged-catalog-change transaction)
-  (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
-    (ereport "0A000" "routine DDL is unsupported during logical capture")))
+  (admit-local-catalog-change transaction "routine DDL is unsupported during logical capture"))
 
 (defun validate-sql-routine-result (routine targets &optional result-query-p)
   (cond
@@ -879,9 +877,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
             (ereport "40001" "sequence ~s changed during cascade planning" (pg-sequence-name sequence))))
         (ensure-current-cascade-routines routines)
         (dolist (view views) (ensure-current-table view))
-        (admit-staged-catalog-change transaction)
-        (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
-          (ereport "0A000" "DROP SEQUENCE CASCADE is unsupported during logical capture"))
+        (admit-local-catalog-change transaction "DROP SEQUENCE CASCADE is unsupported during logical capture")
         (stage-cascade-dependent-drops transaction routines views expressions indexes)
         (catalog-transaction-remove-publication-sequences transaction (mapcar #'pg-sequence-name sequences))
         (dolist (sequence sequences)

@@ -11,6 +11,59 @@
         ,@body)
       ,database ,kind)))
 
+(defun dependent-views (relations oid &optional attnum)
+  "Find views directly dependent on the relation or on its specified attribute."
+  (loop for candidate being the hash-values of relations
+        for definition = (pg-class-view-definition candidate)
+        when (and definition
+                  (if attnum
+                      (member (list oid attnum)
+                              (pg-view-definition-attribute-dependencies definition)
+                              :test #'equal)
+                      (member oid (pg-view-definition-dependencies definition))))
+          collect candidate))
+
+(defun stage-dependent-view-drops (transaction roots cascade-p &optional attnum)
+  "Check or stage views depending on relations or indexes in ROOTS."
+  (let ((relations (catalog-transaction-merged-name-map transaction :table))
+        (seen (make-hash-table :test #'eql))
+        (pending (mapcar (lambda (relation) (cons relation attnum)) roots))
+        (drops nil))
+    (labels ((object-oid (relation)
+               (etypecase relation
+                 (pg-class (pg-class-oid relation))
+                 (pg-index (pg-index-oid relation))))
+             (object-name (relation)
+               (etypecase relation
+                 (pg-class (pg-class-name relation))
+                 (pg-index (pg-index-name relation)))))
+      (dolist (root roots) (setf (gethash (object-oid root) seen) t))
+      (loop while pending
+            for (relation . attribute) = (pop pending)
+            do (dolist (dependent (dependent-views relations (object-oid relation) attribute))
+                 (unless (gethash (pg-class-oid dependent) seen)
+                   (unless cascade-p
+                     (ereport "2BP01" "view ~s depends on ~s" (pg-class-name dependent)
+                              (object-name relation)))
+                   (setf (gethash (pg-class-oid dependent) seen) t)
+                   (push dependent drops)
+                   (push (cons dependent nil) pending)))))
+    (when drops (admit-staged-view-ddl transaction))
+    (dolist (view drops)
+      (catalog-transaction-stage transaction :table (pg-class-name view) nil))))
+
+(defun drop-index-relation-lock-set (entries table-lookup)
+  "Return each index and owning heap relfilenode from captured ENTRIES."
+  (loop for entry in entries
+        for index = (cdr entry)
+        for table = (when index
+                      (funcall table-lookup (pg-index-table-oid index)))
+        when (partition-index-p index)
+          do (ereport "2BP01" "cannot drop index ~s in a partition hierarchy" (pg-index-name index))
+        when index
+          append (cons (pg-index-relfilenode index)
+                       (when table (list (pg-class-relfilenode table))))))
+
 (defun routine-dependents (transaction roots)
   "Find routines outside ROOTS that transitively depend on their callees."
   (when roots
@@ -250,7 +303,7 @@
 (defun stage-stored-regclass-cascade (transaction routines views expressions &optional indexes)
   "Publish the planned dependent drops with the relation's catalog transaction."
   (when (or routines expressions indexes)
-    (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
+    (when (logical-ddl-active-p transaction)
       (ereport "0A000" "stored expression cascade is unsupported during logical capture"))
     (ensure-current-cascade-routines routines)
     (dolist (view views) (ensure-current-table view))

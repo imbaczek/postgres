@@ -904,6 +904,42 @@
       (rove:ok (and failure (string= "0A000" (pg-error-sqlstate failure))))
       (rove:ok (search "cannot be staged" (princ-to-string failure)))))
 
+(rove:deftest staged-ddl-checks-the-slot-before-object-specific-restrictions
+    (let* ((*wal-replication-slots* (make-hash-table :test #'equal))
+           (*wal-logical-catalog-event-interests* (make-hash-table :test #'eq))
+           (*logical-capture-xid-modes* (make-hash-table :test #'eql))
+           (*logical-capture-force* nil)
+           (*wal-level* :replica)
+           (*wal-logical-info* nil)
+           (*backend* (make-backend :xid 42 :state :in-progress))
+           (database (make-database :name "ddl" :oid 91))
+           (slot (make-wal-replication-slot :name "ddl" :database-oid 91
+                                            :plugin "pg_lisp_transactional")))
+      (flet ((admit (function &key apply)
+               (let ((*applying-transaction-ddl* apply)
+                     (transaction (make-catalog-transaction database)))
+                 (handler-case
+                     (with-write-catalog-locks
+                       (funcall function transaction)
+                       :admitted)
+                   (pg-error (condition)
+                     (list (pg-error-sqlstate condition) (pg-error-message condition)))))))
+        (rove:ok (eq :admitted (admit #'admit-staged-view-ddl)))
+        (rove:ok (equal '("0A000" "view DDL is unsupported during logical capture")
+                        (admit #'admit-staged-view-ddl :apply t)))
+        ;; Column evolution and foreign keys have publisher-only guards.
+        (rove:ok (eq :admitted (admit #'admit-staged-column-evolution :apply t)))
+        (rove:ok (eq :admitted (admit #'admit-staged-foreign-key-ddl :apply t)))
+        (setf (gethash "ddl" *wal-replication-slots*) slot)
+        (rove:ok (equal '("0A000" "routine DDL is unsupported during logical capture")
+                        (admit #'admit-staged-routine-ddl)))
+        (rove:ok (equal '("0A000" "foreign key DDL is unsupported during logical capture")
+                        (admit #'admit-staged-foreign-key-ddl)))
+        ;; A slot appearing after this XID skipped capture wins over the view error.
+        (setf (gethash 42 *logical-capture-xid-modes*) :skip-written)
+        (rove:ok (equal '("0A000" "transactional DDL requires compatible logical replication slots")
+                        (admit #'admit-staged-view-ddl))))))
+
 (rove:deftest routine-oid-registry-resolves-native-and-staged-descriptors
     (let* ((*catalog* (make-catalog :next-oid 20000))
            (*backend* (make-backend))

@@ -165,6 +165,9 @@ been qualified for trigram extraction."
                            (aref (pg-class-columns table) (1- (first columns)))
                            (getf ast :opclass)))))
 
+(defun expression-index-definition-p (ast)
+  (or (getf ast :index-keys) (getf ast :predicate)))
+
 (defun make-plain-index-definition (table ast columns)
   (let ((index (make-index-object nil (getf ast :name) table columns
                                   :method (getf ast :method :btree)

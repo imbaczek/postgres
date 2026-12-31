@@ -227,21 +227,6 @@
                   (getf *logical-event-schema-contract* :schema-after) :after))))))
     (send-command-complete stream "DROP TABLE")))
 
-(defun drop-index-relation-lock-set (entries table-lookup)
-  "Return each index and owning heap relfilenode from captured ENTRIES."
-  (loop for entry in entries
-        for index = (cdr entry)
-        for table = (when index
-                      (funcall table-lookup (pg-index-table-oid index)))
-        when (partition-index-p index)
-          do (ereport "2BP01" "cannot drop index ~s in a partition hierarchy" (pg-index-name index))
-        when index
-          append (cons (pg-index-relfilenode index)
-                       (when table (list (pg-class-relfilenode table))))))
-
-(defun expression-index-definition-p (ast)
-  (or (getf ast :index-keys) (getf ast :predicate)))
-
 (defun assign-index-definition-identity (definition oid)
   "Give a detached index and its provisional storage the same identity."
   (setf (pg-index-oid definition) oid
@@ -368,18 +353,6 @@ Release these locks before waiting for commit or sending replies."
                    (format nil "relation \"~a\" already exists, skipping" name)
                    "NOTICE" "42P07"))
     (send-command-complete stream "CREATE INDEX")))
-
-(defun refresh-index-ddl-target (name original &optional if-exists)
-  "Follow catalog versions of the same locked index, never a replacement."
-  (let ((current (lookup-index name)))
-    (cond
-      ((and current (= (pg-index-oid current) (pg-index-oid original))
-            (eql (pg-index-relfilenode current) (pg-index-relfilenode original)))
-       current)
-      (current
-       (ereport "55000" "index \"~a\" changed while waiting for lock" name))
-      ((not if-exists)
-       (ereport "42704" "index \"~a\" does not exist" name)))))
 
 (defun logical-index-drop-ast (database ast entries)
   "Exclude local-only indexes and relations that appeared after target capture."

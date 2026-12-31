@@ -2,14 +2,6 @@
 
 (in-package #:pg)
 
-(defun admit-partition-ddl (transaction)
-  "Partition hierarchy changes require the native catalog WAL contract.
-The logical schema format cannot represent the relationship."
-  (check-partition-publications (catalog-transaction-database transaction))
-  (reject-active-logical-subscriber (catalog-transaction-database transaction))
-  (when (or *applying-transaction-ddl* (catalog-transaction-capture-ddl-p transaction))
-    (ereport "0A000" "partition DDL is unsupported during logical replication")))
-
 (defun check-partition-bound-literal (expression)
   "Check the raw tree before analysis. IMMUTABLE-LITERAL-EXPRESSION-P
 needs analyzed input and admits functions. Range bounds support only
@@ -64,15 +56,6 @@ datums. Maintenance already supplies internal endpoints."
   (unless (pg-class-partitioning table)
     (ereport "42P17" "relation ~s is not partitioned" (pg-class-name table)))
   table)
-
-(defun prepare-partition-index (parent index)
-  "A parent index describes matching leaf indexes. A local unique index
-can enforce the parent rule only when its keys determine the partition."
-  (unless (index-covers-partition-key-p index (pg-class-partitioning parent))
-    (ereport "0A000" "unique constraint on partitioned table must include all partitioning columns"))
-  (setf (pg-index-partitioned-p index) t
-        (pg-index-relfilenode index) nil)
-  index)
 
 (defun make-child-index (transaction child index)
   "Reserve a new index name and constraint identity in the transaction's namespace."
@@ -146,8 +129,7 @@ backend can use the parent index until every child link is valid."
   (with-write-catalog-locks
     (admit-partition-ddl transaction)
     (unless (pg-index-partitioned-p index) (prepare-partition-index parent index))
-    (setf (pg-index-valid-p index) t)
-    (catalog-transaction-stage transaction :index (pg-index-name index) index))
+    (stage-partition-parent-index transaction index))
   (with-fresh-command-snapshot (snapshot (backend-command-id *backend*))
     (dolist (child children)
       (check-dml-target-idle child)

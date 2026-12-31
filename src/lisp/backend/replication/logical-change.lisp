@@ -346,13 +346,3 @@ Other types retain their normal semantic checks and may allocate their values."
              (with-utf8-output (out buffer)
                (write-catalog-readable-data envelope out))))))))
     buffer))
-
-(defun defer-logical-catalog-ddl (envelope)
-  "Capture the DDL snapshot now and defer serialization until a reader needs it."
-  (when envelope
-    (let ((database-oid (getf envelope :database-oid)))
-      (make-pending-catalog-event database-oid
-                                  (lambda () (logical-encode-catalog-ddl database-oid envelope))))))
-
-(defun logical-catalog-event-for-ast (ast)
-  (defer-logical-catalog-ddl (logical-catalog-ddl-envelope ast)))

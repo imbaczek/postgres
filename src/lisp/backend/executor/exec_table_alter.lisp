@@ -56,13 +56,6 @@
           (save-catalog :final-ddl-p t :logical-event
                         (logical-catalog-event-for-ast ast)))))))
 
-(defun find-not-null-constraint-column (table name)
-  (find-if (lambda (column)
-             (and (not (pg-column-dropped-p column))
-                  (pg-column-notnull column)
-                  (equal name (getf (pg-column-not-null-constraint column) :name))))
-           (pg-class-columns table)))
-
 (defun exec-alter-table-constraint (stream db table ast)
   (let* ((name (getf ast :constraint-name))
          (action (getf ast :action))

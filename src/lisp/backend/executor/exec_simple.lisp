@@ -2,6 +2,18 @@
 
 (in-package #:pg)
 
+(defun refresh-index-ddl-target (name original &optional if-exists)
+  "Follow catalog versions of the same locked index, never a replacement."
+  (let ((current (lookup-index name)))
+    (cond
+      ((and current (= (pg-index-oid current) (pg-index-oid original))
+            (eql (pg-index-relfilenode current) (pg-index-relfilenode original)))
+       current)
+      (current
+       (ereport "55000" "index \"~a\" changed while waiting for lock" name))
+      ((not if-exists)
+       (ereport "42704" "index \"~a\" does not exist" name)))))
+
 (defun check-table-ddl-target (table indexes ast)
   "Recheck the original identities after an ordinary DDL lock wait.
 If ATTACH linked an object, leave the ordinary gates before acquiring
