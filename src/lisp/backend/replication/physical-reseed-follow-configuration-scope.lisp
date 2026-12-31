@@ -50,24 +50,17 @@
          (parent (physical-reseed-follow-configuration-role-fd descriptors (second position)))
          (leaf (third position))
          (expected (getf (getf (getf record :configuration) :directories) :receive))
-         (mount (physical-adoption-install-mount-id nil :directory-fd parent))
-         (fd nil))
-    (unwind-protect
-         (progn
-           (funcall check)
-           (sb-sys:without-interrupts
-             (setf fd (physical-image-openat
-                       parent leaf (logior sb-posix:o-rdonly sb-posix:o-directory
-                                           sb-posix:o-nofollow +postmaster-o-cloexec+) 0)))
-           (when (minusp fd) (setf fd nil) (error "cannot open the prescribed receive directory"))
-           (let ((stat (physical-image-check-directory fd)))
-             (unless (and (= (getf expected :device) (sb-posix:stat-dev stat))
-                          (= (getf expected :inode) (sb-posix:stat-ino stat))
-                          (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
-               (error "installation receive directory differs from its saved identity")))
-           (funcall check)
-           (funcall function (append descriptors (list (cons :receive fd)))))
-      (when fd (sb-posix:close fd)))))
+         (mount (physical-adoption-install-mount-id nil :directory-fd parent)))
+    (funcall check)
+    (with-reseed-directories (open-child)
+      (let* ((fd (open-child parent leaf "cannot open the prescribed receive directory"))
+             (stat (physical-image-check-directory fd)))
+        (unless (and (= (getf expected :device) (sb-posix:stat-dev stat))
+                     (= (getf expected :inode) (sb-posix:stat-ino stat))
+                     (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
+          (error "installation receive directory differs from its saved identity"))
+        (funcall check)
+        (funcall function (append descriptors (list (cons :receive fd))))))))
 
 (defun physical-reseed-follow-installation-guard (context)
   (unless (and (physical-reseed-follow-installation-context-active-p context)

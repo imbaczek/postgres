@@ -52,67 +52,86 @@
                (error "reseed old namespace metadata differs from its move prefix"))
           collect current)))
 
+(defun reseed-open-child-directory (parent name message owned)
+  "Add a single descriptor to OWNED with interrupts masked by the caller.
+Allocate the list cells first. Once openat succeeds, registration cannot
+fail for lack of memory."
+  (let* ((next (acons name nil owned))
+         (fd (physical-image-openat parent name
+                                    (logior sb-posix:o-rdonly sb-posix:o-directory
+                                            sb-posix:o-nofollow +postmaster-o-cloexec+) 0)))
+    (when (minusp fd) (error "~a" message))
+    (setf (cdar next) fd)
+    next))
+
+(defmacro with-reseed-directories ((open-child &optional (active (gensym "ACTIVE"))) &body body)
+  "OPEN-CHILD lends a descriptor to BODY. Keep ownership separate from
+the caller's mutable observation lists. Revoke ACTIVE before the first
+close, including on a nonlocal exit. An ordinary close error is reported
+only after a successful body, once all siblings have been drained."
+  (let ((owned (gensym "OWNED")) (complete (gensym "COMPLETE")))
+    `(let ((,owned nil) (,complete nil) (,active t))
+       (flet ((,open-child (parent name message)
+                (unless ,active (error "reseed directory scope has ended"))
+                (sb-sys:without-interrupts
+                  (setf ,owned (reseed-open-child-directory parent name message ,owned))
+                  (cdar ,owned))))
+         (sb-sys:without-interrupts
+           (unwind-protect
+                (multiple-value-prog1
+                    (sb-sys:with-local-interrupts ,@body)
+                  (setf ,complete t))
+             (setf ,active nil)
+             (let ((failure (physical-image-drain-descriptors ,owned nil)))
+               (when (and ,complete failure) (error failure)))))))))
+
 ;; Hold the three incoming data directories while resolving nested names. The
 ;; closures are valid only during FUNCTION and check each named descriptor binding
 ;; and child inventory before and after the caller uses them.
 (defun call-with-physical-reseed-install-new-directories (root-fd incoming-fd plan prefix mount function)
-  (let ((ordinals (make-hash-table :test #'equal)) (children nil) (active nil))
+  (let ((ordinals (make-hash-table :test #'equal)) (children nil))
     (loop for row in (physical-reseed-install-top-rows plan)
           for ordinal from (1+ (length (getf plan :old)))
           do (setf (gethash (first row) ordinals) ordinal))
-    (labels ((top-parent (name)
-               (let ((ordinal (gethash name ordinals)))
-                 (unless ordinal (error "unknown reseed incoming top-level name"))
-                 (values (if (<= ordinal prefix) root-fd incoming-fd) (<= ordinal prefix))))
-             (resolve (name)
-               (unless active (error "reseed new-directory scope has ended"))
-               (let ((slash (position #\/ name)))
-                 (if slash
-                     (let ((child (assoc (subseq name 0 slash) children :test #'equal)))
-                       (unless child (error "unknown reseed incoming child directory"))
-                       (values (cdr child) (subseq name (1+ slash)) nil))
+    (with-reseed-directories (open-child active)
+      (labels ((top-parent (name)
+                 (let ((ordinal (gethash name ordinals)))
+                   (unless ordinal (error "unknown reseed incoming top-level name"))
+                   (values (if (<= ordinal prefix) root-fd incoming-fd) (<= ordinal prefix))))
+               (resolve (name)
+                 (unless active (error "reseed new-directory scope has ended"))
+                 (let ((slash (position #\/ name)))
+                   (if slash
+                       (let ((child (assoc (subseq name 0 slash) children :test #'equal)))
+                         (unless child (error "unknown reseed incoming child directory"))
+                         (values (cdr child) (subseq name (1+ slash)) nil))
+                       (multiple-value-bind (parent renamed) (top-parent name)
+                         (values parent name renamed)))))
+               (check ()
+                 (unless active (error "reseed new-directory scope has ended"))
+                 (dolist (entry children)
+                   (let* ((name (car entry)) (fd (cdr entry))
+                                             (expected (assoc name (getf plan :new) :test #'equal)))
                      (multiple-value-bind (parent renamed) (top-parent name)
-                       (values parent name renamed)))))
-             (check ()
-               (unless active (error "reseed new-directory scope has ended"))
-               (dolist (entry children)
-                 (let* ((name (car entry)) (fd (cdr entry))
-                                           (expected (assoc name (getf plan :new) :test #'equal)))
-                   (multiple-value-bind (parent renamed) (top-parent name)
-                     (let ((current (physical-reseed-install-old-observe parent name mount)))
-                       (unless (and (physical-reseed-install-namespace-row-matches-p expected current renamed)
-                                    (equal (physical-reseed-install-row-file-facts current)
-                                           (physical-reseed-file-facts (physical-image-check-directory fd)))
-                                    (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
-                         (error "reseed new directory lost its named descriptor binding"))))
-                   (let ((expected-names
-                           (loop for row in (getf plan :new) for path = (first row)
-                                 for slash = (position #\/ path)
-                                 when (and slash (string= name path :end2 slash))
-                                   collect (subseq path (1+ slash)))))
-                     (unless (equal (sort expected-names #'string<) (physical-reseed-install-directory-names fd))
-                       (error "reseed new child directory inventory differs")))))))
-      (unwind-protect
-           (progn
-             (dolist (name '("base" "global" "pg_wal"))
-               (sb-sys:without-interrupts
-                 (let ((fd nil))
-                   (unwind-protect
-                        (progn
-                          (setf fd (physical-image-openat
-                                    (top-parent name) name
-                                    (logior sb-posix:o-rdonly sb-posix:o-directory
-                                            sb-posix:o-nofollow +postmaster-o-cloexec+) 0))
-                          (when (minusp fd) (setf fd nil) (error "cannot open reseed new child directory"))
-                          (push (cons name fd) children)
-                          (setf fd nil))
-                     (when fd (sb-posix:close fd))))))
-             (setf active t)
-             (check)
-             (multiple-value-prog1 (funcall function #'resolve #'check)
-               (check)))
-        (setf active nil)
-        (dolist (entry children) (sb-posix:close (cdr entry)))))))
+                       (let ((current (physical-reseed-install-old-observe parent name mount)))
+                         (unless (and (physical-reseed-install-namespace-row-matches-p expected current renamed)
+                                      (equal (physical-reseed-install-row-file-facts current)
+                                             (physical-reseed-file-facts (physical-image-check-directory fd)))
+                                      (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
+                           (error "reseed new directory lost its named descriptor binding"))))
+                     (let ((expected-names
+                             (loop for row in (getf plan :new) for path = (first row)
+                                   for slash = (position #\/ path)
+                                   when (and slash (string= name path :end2 slash))
+                                     collect (subseq path (1+ slash)))))
+                       (unless (equal (sort expected-names #'string<) (physical-reseed-install-directory-names fd))
+                         (error "reseed new child directory inventory differs")))))))
+        (dolist (name '("base" "global" "pg_wal"))
+          (push (cons name (open-child (top-parent name) name "cannot open reseed new child directory"))
+                children))
+        (check)
+        (multiple-value-prog1 (funcall function #'resolve #'check)
+          (check))))))
 
 ;; Recheck every incoming file's contents and metadata at this boundary. Only a
 ;; moved top-level entry gets the rename-aware ctime comparison.

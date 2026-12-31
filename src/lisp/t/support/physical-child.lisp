@@ -72,11 +72,10 @@ Some fixtures deliberately bind a different cache to exercise loader failures."
   (when (and cache (eq cache (car *physical-test-child-image*)))
     (list "--core" (namestring (cdr *physical-test-child-image*)))))
 
-(defun physical-pg-child-arguments (cache form &key before-load (test-package t))
-  "Ordinary PG can use the runner's strict cache. A pre-load compiler policy
-must use its own scratch directory. The test package stub holds symbols in
-mock forms without loading Rove or the physical test suite."
-  (let* ((strict (and (null before-load) *physical-test-plain-cache*))
+(defun physical-pg-child-arguments (cache form &key (test-package t))
+  "Ordinary PG can use the runner's strict cache. The test package stub
+holds symbols in mock forms without loading Rove or the physical test suite."
+  (let* ((strict *physical-test-plain-cache*)
          (translations (physical-child-output-translations (or strict cache))))
     (append
      (physical-child-image-options strict)
@@ -84,9 +83,8 @@ mock forms without loading Rove or the physical test suite."
       (append
        (list '(require :asdf)
              `(asdf:initialize-output-translations ',translations)
-             `(defvar cl-user::*physical-child-verified-cache* ,(not (null strict))))
-       before-load
-       (list `(load ,(asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp")))
+             `(defvar cl-user::*physical-child-verified-cache* ,(not (null strict)))
+             `(load ,(asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp")))
        (when test-package (list '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))))
        (list form))))))
 

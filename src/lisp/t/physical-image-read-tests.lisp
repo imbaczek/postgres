@@ -67,15 +67,36 @@
              (dolist (fd (cons foreign owned))
                (ignore-errors (sb-posix:close fd)))))))))
 
+(defun call-with-cleanup-test-descriptors (scope root borrowed function)
+  "Give all three ownership paths the same close fault and reuse checks."
+  (if (eq scope :configuration)
+      (progn
+        (dolist (name '("staged/" "saved/" "receive/"))
+          (sb-posix:mkdir (namestring (merge-pathnames name root)) #o700))
+        (pg::call-with-physical-reseed-follow-configuration-children
+         nil borrowed
+         (lambda (children facts verify)
+           (declare (ignore facts))
+           (funcall verify)
+           (funcall function (mapcar #'cdr children)))
+         (constantly t)))
+      (funcall (ecase scope
+                 (:backup #'pg::call-with-physical-backup-image-directory)
+                 (:held #'call-with-image-cleanup-held-scope))
+               borrowed
+               (lambda (path)
+                 (declare (ignore path))
+                 (let ((context pg::*physical-image-context*))
+                   (funcall function (cons (pg::physical-image-context-root-fd context)
+                                           (mapcar #'cdr (pg::physical-image-context-children context)))))))))
+
 (deftest physical-image-cleanup-drains-after-close-errors-and-preserves-primary-exit
-    (dolist (case '((:normal 0 nil) (:normal 1 nil) (:normal 2 nil) (:normal 3 nil)
-                    (:throw 1 nil) (:error 1 nil) (:normal 1 t) (:throw 2 t) (:error 0 t)))
+    (dolist (case '((:normal 0 :backup) (:normal 1 :backup) (:normal 2 :backup) (:normal 3 :backup)
+                    (:throw 1 :backup) (:error 1 :backup) (:normal 1 :held) (:throw 2 :held) (:error 0 :held)
+                    (:normal 0 :configuration) (:throw 0 :configuration) (:error 0 :configuration)))
       (call-with-physical-image-read-fixture
        (lambda (root borrowed)
-         (declare (ignore root))
          (let* ((mode (first case))
-                (scope (if (third case) #'call-with-image-cleanup-held-scope
-                           #'pg::call-with-physical-backup-image-directory))
                 (original (symbol-function 'sb-posix:close))
                 (foreign (sb-posix:fcntl borrowed 1030 0))
                 (owned nil) (counts nil) (injected nil) (reused nil)
@@ -85,27 +106,26 @@
                 (let ((result
                         (handler-case
                             (catch 'image-primary-cut
-                              (funcall scope
-                                       borrowed
-                                       (lambda (path)
-                                         (declare (ignore path))
-                                         (setf owned (cons (pg::physical-image-context-root-fd pg::*physical-image-context*)
-                                                           (mapcar #'cdr (pg::physical-image-context-children pg::*physical-image-context*))))
-                                         (setf (symbol-function 'sb-posix:close)
-                                               (lambda (fd)
-                                                 (when (member fd owned) (push fd counts))
-                                                 (prog1 (funcall original fd)
-                                                   (when (and (eql fd (nth (second case) owned)) (not injected))
-                                                     (setf injected t reused fd)
-                                                     (sb-posix:dup2 foreign fd)
-                                                     (error close-error)))))
-                                         (ecase mode
-                                           (:normal (values :one :two))
-                                           (:throw (throw 'image-primary-cut :body-cut))
-                                           (:error (error body-error)))))
+                              (call-with-cleanup-test-descriptors
+                               (third case) root borrowed
+                               (lambda (descriptors)
+                                 (setf owned descriptors)
+                                 (setf (symbol-function 'sb-posix:close)
+                                       (lambda (fd)
+                                         (when (member fd owned) (push fd counts))
+                                         (prog1 (funcall original fd)
+                                           (when (and (eql fd (nth (second case) owned)) (not injected))
+                                             (setf injected t reused fd)
+                                             (sb-posix:dup2 foreign fd)
+                                             (error close-error)))))
+                                 (ecase mode
+                                   (:normal (values :one :two))
+                                   (:throw (throw 'image-primary-cut :body-cut))
+                                   (:error (error body-error)))))
                               :returned)
                           (error (condition) condition))))
                   (ok injected)
+                  (ok (= (if (eq :configuration (third case)) 3 4) (length owned)))
                   (ok (eq result (ecase mode (:normal close-error) (:throw :body-cut) (:error body-error))))
                   (dolist (fd owned)
                     (ok (= 1 (count fd counts)))

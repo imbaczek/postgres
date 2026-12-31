@@ -72,7 +72,7 @@
         (ok (search "Unqualified compilation in physical child" (uiop:read-file-string log)))
         (ok (null (directory (merge-pathnames "**/*.fasl" cache)))))))
 
-(deftest physical-child-load-policy-isolates-special-compilations
+(deftest physical-child-load-policy-separates-plain-and-suite-outputs
     (let ((*physical-test-plain-cache* #p"/verified/")
           (private #p"/private/")
           (*read-eval* nil)
@@ -85,10 +85,9 @@
                        return (second (second form)))))
         (ok (equal (physical-child-output-translations *physical-test-plain-cache*)
                    (translations (physical-pg-child-arguments private '(values)))))
-        (ok (equal (physical-child-output-translations private)
-                   (translations
-                    (physical-pg-child-arguments
-                     private '(values) :before-load '((declaim (notinline sb-posix:close)))))))
+        (let ((*physical-test-plain-cache* nil))
+          (ok (equal (physical-child-output-translations private)
+                     (translations (physical-pg-child-arguments private '(values))))))
         (let* ((suite #p"/suite/")
                (*physical-test-suite-output* (cons (physical-suite-child-registry) suite)))
           (ok (equal (physical-child-output-translations suite)
@@ -108,8 +107,5 @@
                   (physical-test-script-command "t/physical-store-crash-child.lisp" "probe")
                   :test #'equal))
       (ok (not (member "--core" (physical-suite-child-arguments cache '(values)) :test #'equal)))
-      (ok (not (member "--core" (physical-pg-child-arguments
-                                 cache '(values) :before-load '((declaim (notinline sb-posix:close))))
-                       :test #'equal)))
       (dolist (*physical-test-plain-cache* (list nil cache))
         (ok (not (member "--core" (physical-pg-child-arguments cache '(values)) :test #'equal))))))

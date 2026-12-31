@@ -1091,8 +1091,7 @@
          (log (merge-pathnames (format nil "~(~a~).log" kind) driver))
          (arguments
            (physical-pg-child-arguments
-            cache (configured-cancellation-receive-close-child-form root marker kind)
-            :before-load '((require :sb-posix) (declaim (notinline sb-posix:close)))))
+            cache (configured-cancellation-receive-close-child-form root marker kind)))
          (process nil))
     (unwind-protect
          (progn

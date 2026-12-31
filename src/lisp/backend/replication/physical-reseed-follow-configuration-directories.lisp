@@ -6,48 +6,34 @@
   (let* ((plan (physical-reseed-install-copy value-plan))
          (local (getf (getf plan :attempt) :local))
          (mount (physical-adoption-install-mount-id nil :directory-fd root-fd))
-         (children nil) (active nil))
-    (labels ((check ()
-               (unless active (error "follow base directory scope has ended"))
-               (funcall parent-check)
-               (let ((root (physical-image-check-directory root-fd)))
-                 (unless (and (= (getf local :device) (sb-posix:stat-dev root))
-                              (= (getf local :inode) (sb-posix:stat-ino root)))
-                   (error "follow base root differs from the install plan")))
-               (dolist (entry children)
-                 (destructuring-bind (role name fd) entry
-                   (declare (ignore role))
-                   (let ((expected (assoc name (getf plan :new) :test #'equal))
-                         (current (physical-reseed-install-old-observe root-fd name mount)))
-                     (unless (and (equal (subseq expected 0 6) (subseq current 0 6))
-                                  (equal (physical-reseed-install-row-file-facts current)
-                                         (physical-reseed-file-facts (physical-image-check-directory fd)))
-                                  (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
-                       (error "follow base child differs from its held named directory")))))))
-      (unwind-protect
-           (progn
-             (dolist (entry '((:base "base") (:global "global") (:wal "pg_wal")))
-               (funcall parent-check)
-               (destructuring-bind (role name) entry
-                 (sb-sys:without-interrupts
-                   (let ((fd nil))
-                     (unwind-protect
-                          (progn
-                            (setf fd (physical-image-openat
-                                      root-fd name
-                                      (logior sb-posix:o-rdonly sb-posix:o-directory
-                                              sb-posix:o-nofollow +postmaster-o-cloexec+) 0))
-                            (when (minusp fd) (setf fd nil) (error "cannot open follow base child directory"))
-                            (push (list role name fd) children)
-                            (setf fd nil))
-                       (when fd (sb-posix:close fd)))))))
-             (setf children (nreverse children) active t)
-             (check)
-             (multiple-value-prog1
-                 (funcall function (mapcar (lambda (entry) (cons (first entry) (third entry))) children) #'check)
-               (check)))
-        (setf active nil)
-        (dolist (entry children) (sb-posix:close (third entry)))))))
+         (children nil))
+    (with-reseed-directories (open-child active)
+      (labels ((check ()
+                 (unless active (error "follow base directory scope has ended"))
+                 (funcall parent-check)
+                 (let ((root (physical-image-check-directory root-fd)))
+                   (unless (and (= (getf local :device) (sb-posix:stat-dev root))
+                                (= (getf local :inode) (sb-posix:stat-ino root)))
+                     (error "follow base root differs from the install plan")))
+                 (dolist (entry children)
+                   (destructuring-bind (role name fd) entry
+                     (declare (ignore role))
+                     (let ((expected (assoc name (getf plan :new) :test #'equal))
+                           (current (physical-reseed-install-old-observe root-fd name mount)))
+                       (unless (and (equal (subseq expected 0 6) (subseq current 0 6))
+                                    (equal (physical-reseed-install-row-file-facts current)
+                                           (physical-reseed-file-facts (physical-image-check-directory fd)))
+                                    (= mount (physical-adoption-install-mount-id nil :directory-fd fd)))
+                         (error "follow base child differs from its held named directory")))))))
+        (loop for (role name) in '((:base "base") (:global "global") (:wal "pg_wal"))
+              do (funcall parent-check)
+                 (push (list role name (open-child root-fd name "cannot open follow base child directory"))
+                       children))
+        (setf children (nreverse children))
+        (check)
+        (multiple-value-prog1
+            (funcall function (mapcar (lambda (entry) (cons (first entry) (third entry))) children) #'check)
+          (check))))))
 
 ;; Duplicate the borrowed root and child descriptors for a read-only image
 ;; context.  Close only those duplicates when the callback exits.
@@ -82,14 +68,7 @@
                           (error "held base read child changed its named descriptor binding")))))
                   (funcall parent-check)))
          (dolist (entry borrowed)
-           (sb-sys:without-interrupts
-             (let ((fd nil))
-               (unwind-protect
-                    (progn
-                      (setf fd (sb-posix:fcntl (cdr entry) 1030 0))
-                      (physical-image-register-child context (car entry) fd)
-                      (setf fd nil))
-                 (when fd (sb-posix:close fd))))))
+           (physical-image-duplicate-child context (car entry) (cdr entry)))
          (let ((*physical-image-context* context))
            (check)
            (multiple-value-prog1 (funcall function (physical-image-context-root-path context))
@@ -101,45 +80,30 @@
          (configuration (getf record :configuration))
          (expected (getf configuration :directories))
          (workspace (getf configuration :workspace))
-         (children nil) (active nil))
+         (children nil))
     (unless (member (getf configuration :phase) '(:staged :installing :inert))
       (error "fixed configuration directories require staged intent"))
-    (labels ((check ()
-               (unless active (error "fixed configuration directory scope has ended"))
-               (funcall parent-check)
-               (let ((stat (physical-image-check-directory parent)))
-                 (unless (and (= (getf workspace :device) (sb-posix:stat-dev stat))
-                              (= (getf workspace :inode) (sb-posix:stat-ino stat)))
-                   (error "fixed configuration workspace differs from its saved identity")))
-               (dolist (entry children)
-                 (destructuring-bind (role name fd) entry
-                   (unless (equal (getf expected role)
-                                  (physical-reseed-follow-configuration-child-fact parent name fd))
-                     (error "fixed configuration child differs from its saved identity"))))))
-      (unwind-protect
-           (progn
-             (dolist (entry '((:staged "staged") (:saved "saved")))
-               (funcall parent-check)
-               (destructuring-bind (role name) entry
-                 (sb-sys:without-interrupts
-                   (let ((fd nil))
-                     (unwind-protect
-                          (progn
-                            (setf fd (physical-image-openat
-                                      parent name
-                                      (logior sb-posix:o-rdonly sb-posix:o-directory
-                                              sb-posix:o-nofollow +postmaster-o-cloexec+) 0))
-                            (when (minusp fd) (setf fd nil) (error "cannot open fixed configuration directory"))
-                            (push (list role name fd) children)
-                            (setf fd nil))
-                       (when fd (sb-posix:close fd)))))))
-             (setf active t)
-             (check)
-             (multiple-value-prog1
-                 (funcall function (third (assoc :staged children)) (third (assoc :saved children)) #'check)
-               (check)))
-        (setf active nil)
-        (dolist (entry children) (sb-posix:close (third entry)))))))
+    (with-reseed-directories (open-child active)
+      (labels ((check ()
+                 (unless active (error "fixed configuration directory scope has ended"))
+                 (funcall parent-check)
+                 (let ((stat (physical-image-check-directory parent)))
+                   (unless (and (= (getf workspace :device) (sb-posix:stat-dev stat))
+                                (= (getf workspace :inode) (sb-posix:stat-ino stat)))
+                     (error "fixed configuration workspace differs from its saved identity")))
+                 (dolist (entry children)
+                   (destructuring-bind (role name fd) entry
+                     (unless (equal (getf expected role)
+                                    (physical-reseed-follow-configuration-child-fact parent name fd))
+                       (error "fixed configuration child differs from its saved identity"))))))
+        (loop for (role name) in '((:staged "staged") (:saved "saved"))
+              do (funcall parent-check)
+                 (push (list role name (open-child parent name "cannot open fixed configuration directory"))
+                       children))
+        (check)
+        (multiple-value-prog1
+            (funcall function (third (assoc :staged children)) (third (assoc :saved children)) #'check)
+          (check))))))
 
 ;; Staged permits prefix zero; Installing permits the journal step or one
 ;; move ahead; Inert requires the complete prefix of four or five moves.
