@@ -109,13 +109,13 @@
   (multiple-value-bind (start end step) (scroll-cursor-bounds 0 :absolute -1 5)
     (rove:ok (and (= 5 start) (= 5 end) (= 1 step))))
 
-  ;; extended-binary-type-p / extended-binary-output-type-p.
+  ;; extended-binary-format / extended-binary-output-format.
   (dolist (ty '(:int2 :int4 :int8 :float4 :float8 :bool :text :bytea :numeric :date :timestamp :uuid :inet))
-    (rove:ok (extended-binary-type-p ty))
-    (rove:ok (extended-binary-output-type-p ty)))
-  (rove:ok (extended-binary-output-type-p :pg-node-tree))
-  (rove:ok (not (extended-binary-type-p :pg-node-tree)))
-  (rove:ok (not (extended-binary-type-p :unknown-type-xyz)))
+    (rove:ok (extended-binary-format ty))
+    (rove:ok (extended-binary-output-format ty)))
+  (rove:ok (extended-binary-output-format :pg-node-tree))
+  (rove:ok (not (extended-binary-format :pg-node-tree)))
+  (rove:ok (not (extended-binary-format :unknown-type-xyz)))
 
   ;; extended-initial-parameter-types preserves explicit OIDs and leaves 0/UNKNOWNOID inferable.
   (let* ((ast (first (parse-statements "SELECT $1, $2, $3")))

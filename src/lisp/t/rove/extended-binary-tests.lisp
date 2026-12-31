@@ -72,6 +72,98 @@
     (dolist (type '(:pg-lsn :oid8 :xid8))
       (rove:ok (= #xffffffffffffffff (extended-binary-input bits type 1))))))
 
+(cl-spec:defproperty fixed-binary-row-encodings-agree
+    ((month (range integer -2147483648 2147483647))
+     (day (range integer -2147483648 2147483647))
+     (zone (range integer -57599 57599))
+     (clock (range integer 0 86400000000)))
+  (:about encode-small-select-data-row preflight-select-data-row)
+  (:trials (:normal 64))
+  (flet ((word (number width)
+           (loop for index downfrom (1- width) to 0
+                 collect (ldb (byte 8 (* index 8)) number))))
+    (let* ((*select-result-formats* #(1 1 1 1 1))
+           (values (vector (make-sql-interval month day (- clock))
+                           (make-sql-timetz clock zone) nil +null+ #xffffffff))
+           (targets '((:type :interval) (:type :timetz) (:type :bool) (:type :int8) (:type :oid)))
+           (expected (concatenate 'vector
+                                  #(68 0 0 0 59 0 5 0 0 0 16)
+                                  (word (- clock) 8) (word day 4) (word month 4)
+                                  #(0 0 0 12) (word clock 8) (word zone 4)
+                                  #(0 0 0 1 0 255 255 255 255 0 0 0 4 255 255 255 255)))
+           (buffer (make-array 63 :element-type '(unsigned-byte 8) :initial-element 85)))
+      (multiple-value-bind (fields size cached) (preflight-select-data-row values targets)
+        (and cached (= size 59)
+             (equalp expected (make-select-data-row-frame size fields))
+             (null (encode-small-select-data-row values targets buffer 4))
+             (= 63 (encode-small-select-data-row values targets buffer 3))
+             (equalp buffer (concatenate 'vector #(85 85 85) expected)))))))
+
+(rove:deftest binary-rows-agree-at-buffer-boundaries
+    (unit-check-property 'fixed-binary-row-encodings-agree
+                         :seed 61722 :profile :normal :expected-trials 64)
+  (let* ((*select-result-formats* #(1 1))
+         (targets '((:type :bool) (:type :text)))
+         (row (vector nil (make-string 3000 :initial-element #\x))))
+    (multiple-value-bind (fields size cached) (preflight-select-data-row row targets)
+      (rove:ok (not cached))
+      (rove:ok (= 3015 size))
+      (rove:ok (equalp #(0) (data-row-field-octets (aref fields 0))))
+      (rove:ok (= 3000 (data-row-field-length (aref fields 1))))
+      (rove:ok (= (wal-crc32 (string->bytes (aref row 1)))
+                  (data-row-field-checksum (aref fields 1))))
+      (setf (char (aref row 1) 1367) #\y)
+      (rove:ok (rove:signals (emit-data-row-field (aref fields 1) #'identity) 'simple-error)))))
+
+(rove:deftest binary-array-spans-own-octets-and-preserve-bounds
+    (dolist (type '(:bool-array :uuid-array :int4-array :timetz-array))
+      (let* ((element (sql-array-element-type type))
+             (length 513)
+             (values (make-array length))
+             (array (make-sql-array :element-type-id element :elements values
+                                    :dimensions '(3 171) :lower-bounds '(-2 8)))
+             (parts nil))
+        (dotimes (index length)
+          (setf (aref values index)
+                (if (member index '(0 127 255 256 511))
+                    +null+
+                    (ecase element
+                      (:bool (oddp index))
+                      (:uuid (sql-uuid-from-octets
+                              (make-array 16 :element-type '(unsigned-byte 8)
+                                             :initial-element (mod index 251))))
+                      (:int4 (- index 300))
+                      (:timetz (make-sql-timetz (* index 1000000) -3600))))))
+        (multiple-value-bind (size crc)
+            (select-row-binary-write array type (lambda (part) (push part parts)))
+          (setf parts (nreverse parts))
+          (let ((bytes (apply #'concatenate '(simple-array (unsigned-byte 8) (*)) parts)))
+            (rove:ok (= (length bytes) size))
+            (rove:ok (= (wal-crc32 bytes) crc))
+            (rove:ok (equalp array (extended-binary-input bytes type 1)))
+            (when (eq element :uuid)
+              (fill (sql-uuid-bytes (aref values 1)) 98)
+              (rove:ok (equalp bytes (apply #'concatenate 'vector parts))))
+            (rove:ok (signals-sqlstate-p "54000" (select-row-binary-write array type nil (1- size)))))))))
+
+(rove:deftest record-output-keeps-null-false-and-empty-members-distinct
+    (let* ((record (make-sql-record :fields '(("f" :bool) ("n" :int4) ("u" :unknown)
+                                              ("e" :text) ("i" :int2))
+                                    :values (vector nil +null+ "λ" "" -2)))
+           (expected #(0 0 0 5
+                       0 0 0 16 0 0 0 1 0
+                       0 0 0 23 255 255 255 255
+                       0 0 2 193 0 0 0 2 206 187
+                       0 0 0 25 0 0 0 0
+                       0 0 0 21 0 0 0 2 255 254))
+           (parts nil))
+      (multiple-value-bind (size crc)
+          (select-row-binary-write record :record (lambda (part) (push part parts)))
+        (rove:ok (= (length expected) size))
+        (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse parts))))
+        (rove:ok (= crc (wal-crc32 expected)))
+        (rove:ok (signals-sqlstate-p "54000" (select-row-binary-write record :record nil (1- size)))))))
+
 (rove:deftest extended-binary-numeric-codec-coverage
     ;; Special values round-trip cleanly.
     (dolist (special '(:numeric-nan :numeric-positive-infinity :numeric-negative-infinity))

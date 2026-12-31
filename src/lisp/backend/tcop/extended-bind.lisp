@@ -120,7 +120,7 @@
              (when (and (= format 1) (eq type :aclitem))
                (report-missing-aclitem-binary-input))
              (when (and (= format 1)
-                        (not (or (extended-binary-type-p type)
+                        (not (or (extended-binary-format type)
                                  (and (null range) (eq type :pg-node-tree)))))
                (ereport "0A000" "unsupported binary parameter format"))
              (setf (aref values index)

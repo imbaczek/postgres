@@ -20,7 +20,7 @@
                                                               (when (sql-composite-row-type-by-oid oid) :record)
                                                               (extended-type-from-oid oid))))
                                                ;; C resolves the scalar ACL sender when the first row is emitted.
-                                               (or (eq type :aclitem) (extended-binary-output-type-p type)))))
+                                               (or (eq type :aclitem) (extended-binary-output-format type)))))
                  (ereport "0A000" "unsupported binary result format"))
                (setf (aref result index) format
                      (result-column-format column) format))

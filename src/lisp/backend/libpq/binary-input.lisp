@@ -247,7 +247,7 @@ with compact storage for ASCII input."
 (defun extended-binary-input (bytes type parameter-number)
   (let ((element (sql-array-element-type type)))
     (when element
-      (unless (extended-binary-type-p type)
+      (unless (extended-binary-format type)
         (ereport "0A000" "unsupported binary array element type"))
       (return-from extended-binary-input
         (extended-binary-array-input bytes element parameter-number))))

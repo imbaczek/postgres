@@ -2,18 +2,24 @@
 
 (in-package #:pg)
 
-(defun extended-binary-type-p (type)
-  (let ((element (sql-array-element-type type)))
-    (if element
-        (or (eq type :aclitem-array) (extended-binary-type-p element))
-        (member type '(:bool :int2 :int2vector :oidvector :int4 :int8 :float4 :float8 :date :time :timetz
-                       :timestamp :timestamptz :interval :bit :varbit :pg-lsn :oid8 :xid8 :xid :oid
-                       :regclass :regtype :regnamespace :regcollation :regproc :regprocedure :regoperator :uuid :name :char :text
-                       :varchar :cstring :bytea :json :jsonb :numeric :inet :record :void)))))
+(defun extended-binary-format (type)
+  "Classify Bind and DataRow values by wire layout. Containers have variable size."
+  (case type
+    ((:text :varchar :name :cstring :json) :text)
+    ((:bytea :jsonb :numeric :bit :varbit
+             :int2vector :oidvector :inet :record :void :aclitem-array)
+     :variable)
+    ((:bool :char :int2 :float4 :float8 :timetz :interval :uuid) type)
+    ((:int4 :date :oid :xid :regclass :regtype :regnamespace :regcollation
+      :regproc :regprocedure :regoperator) :int4)
+    ((:int8 :time :timestamp :timestamptz :pg-lsn :oid8 :xid8) :int8)
+    (otherwise
+     (let ((element (sql-array-element-type type)))
+       (and element (extended-binary-format element) :variable)))))
 
-(defun extended-binary-output-type-p (type)
+(defun extended-binary-output-format (type)
   "Include types whose output is available despite restricted input."
-  (or (eq type :pg-node-tree) (extended-binary-type-p type)))
+  (if (eq type :pg-node-tree) :text (extended-binary-format type)))
 
 (defun extended-binary-numeric-output (value)
   "Emit numeric_send's network-order fields directly into the result.
