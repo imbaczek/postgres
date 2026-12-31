@@ -213,7 +213,7 @@ synchronous configuration plan against the same source and generation."
 
 (declaim (special *physical-restartpoint-timeout* *physical-restartpoint-wal-bytes*))
 
-(declaim (ftype function directory-pathname parse-port-arg parse-query-temp-file-limit-bytes
+(declaim (ftype function parse-port-arg parse-query-temp-file-limit-bytes
                 parse-query-sort-arena-limit-bytes parse-slot-wal-keep-bytes
                 parse-bind-address-arg))
 

@@ -1,9 +1,13 @@
-;;;; Verified immutable base-image recovery. Streaming replay extends this state later.
+;;;; Recovery control, exclusion markers and signal files.
 (in-package #:pg)
 
 (defun recovery-read-bytes (path &key (maximum (* 16 1024 1024)))
   "Read bounded control metadata without creating or changing any file."
   (read-bounded-regular-file path maximum :minimum 1))
+
+(defun physical-recovery-marker-bytes ()
+  "Canonical recovery exclusion marker shared by creation and both startup paths."
+  (string->bytes (format nil "PGPHYSICAL-RECOVERY-REQUIRED-1~%")))
 
 (defun physical-recovery-check-required-marker ()
   "Validate the exact bounded guard before ordinary or pending reconstruction."
@@ -443,516 +447,42 @@ the outer caller must fence it."
                                     *wal-checkpoint-lsn* *wal-durable-lsn* *next-xid*
                                     :resource-fact (wal-copy-control-resource-fields *wal-checkpoint-snapshot*))))
 
-(defun recovery-decode-manifest (bytes)
-  "Parse the bounded original manifest envelope and return its value and digest.
-This checks bytes only and grants no filesystem authority."
-  (unless (and (typep bytes '(vector (unsigned-byte 8)))
-               (<= 1 (length bytes) (* 16 1024 1024)))
-    (error "invalid physical recovery manifest bytes"))
-  (let* ((newline (position 10 bytes))
-         (header (and newline (bytes->string bytes :end newline))))
-    (unless (and header (= (length header) 26)
-                 (uiop:string-prefix-p "PGPHYSICALBACKUP1 " header)
-                 (= (aref bytes (1- (length bytes))) 10))
-      (error "invalid physical recovery manifest envelope"))
-    (let* ((text-start (1+ newline))
-           (text-end (1- (length bytes)))
-           (crc (ignore-errors (parse-integer header :start 18 :radix 16))))
-      (unless (and crc (= crc (wal-crc32 bytes text-start text-end)))
-        (error "physical recovery manifest checksum mismatch"))
-      (values (recovery-parse-manifest-text
-               (bytes->string bytes :start text-start :end text-end))
-              (physical-store-update-digest #xCBF29CE484222325 bytes)))))
-
-(defun recovery-read-manifest (directory)
-  "Check the envelope CRC before safely reading its bounded literal payload."
-  (recovery-decode-manifest
-   (recovery-read-bytes (merge-pathnames "physical-backup.manifest" directory))))
-
-(defun recovery-history-file-timeline (name)
-  "Return the timeline from a canonical child history path, or NIL if it is invalid."
-  (when (and (stringp name) (= (length name) 23)
-             (uiop:string-prefix-p "pg_wal/" name)
-             (string= name ".history" :start1 15)
-             (every (lambda (character) (find character "0123456789ABCDEF"))
-                    (subseq name 7 15)))
-    (let ((timeline (parse-integer name :start 7 :end 15 :radix 16)))
-      (when (> timeline 1) timeline))))
-
-(defun recovery-manifest-path-p (name &optional (timeline 1))
-  "Check that NAME is a permitted base-image path for TIMELINE.
-Child images may include history files no newer than their selected timeline."
-  (and (stringp name)
-       (or (member name '("PG_VERSION" "pg_xact" "global/pg_control"
-                          "global/pg_catalog.dat" "global/pg_wal_control") :test #'equal)
-           (bootstrap-scram-path-p name)
-           (and (uiop:string-prefix-p "base/" name)
-                (let* ((suffix (subseq name 5))
-                       (digits (if (uiop:string-suffix-p suffix ".vm")
-                                   (subseq suffix 0 (- (length suffix) 3)) suffix)))
-                  (and (plusp (length digits)) (every #'digit-char-p digits))))
-           (and (> timeline 1) (recovery-history-file-timeline name)
-                (<= (recovery-history-file-timeline name) timeline))
-           (and (uiop:string-prefix-p "pg_wal/" name)
-                (uiop:string-suffix-p name ".wal")
-                (let ((stem (subseq name 7 (- (length name) 4))))
-                  (eql timeline (wal-parse-segment-name stem :timeline)))))))
-
-(defun physical-manifest-checkpoint-start (manifest)
-  (getf manifest :checkpoint-start))
-
-(defun recovery-manifest-keys-valid-p (manifest)
-  "Check the required keys and ordered optional suffix of a version 3 manifest."
-  (let* ((keys (loop for (key value) on manifest by #'cddr collect key))
-         (anchor (get-properties manifest '(:logical-base-anchor)))
-         (copy (get-properties manifest '(:logical-slot-copy-id))))
-    (and (eql 3 (getf manifest :version))
-         (eql 1 (getf manifest :auth-policy-required))
-         (member (getf manifest :checksum-intent) '(0 1))
-         (or (not copy)
-             (handler-case-noninterrupt
-              (progn (logical-slot-parse-generation (getf manifest :logical-slot-copy-id)) t)
-              (condition nil)))
-         (equal keys (append '(:version :system-id :cluster-identity :timeline :checkpoint
-                               :checkpoint-start :end :next-xid :source-pin :files)
-                             '(:auth-policy-required :checksum-intent)
-                             (when anchor '(:logical-base-anchor))
-                             (when copy '(:logical-slot-copy-id)))))))
-
-(defun recovery-check-manifest-schema (manifest)
-  (unless (and (listp manifest)
-               (recovery-manifest-keys-valid-p manifest)
-               (typep (getf manifest :timeline) '(integer 1 4294967295))
-               (typep (getf manifest :system-id) '(unsigned-byte 64))
-               (stringp (getf manifest :cluster-identity))
-               (plusp (length (getf manifest :cluster-identity)))
-               (typep (getf manifest :checkpoint) '(integer 32 18446744073709551615))
-               (= (getf manifest :checkpoint) (getf manifest :end))
-               (typep (physical-manifest-checkpoint-start manifest) '(unsigned-byte 64))
-               (wal-checkpoint-record-length-p
-                (- (getf manifest :checkpoint) (physical-manifest-checkpoint-start manifest)))
-               (typep (getf manifest :next-xid) '(integer 3 18446744073709551616))
-               (wal-valid-replication-slot-name-p (getf manifest :source-pin))
-               (listp (getf manifest :files)) (getf manifest :files))
-    (error "unsupported or malformed physical recovery manifest"))
-  (when (get-properties manifest '(:logical-base-anchor))
-    (let ((fact (physical-logical-decode-base-anchor (getf manifest :logical-base-anchor))))
-      (unless (physical-logical-fact-at-p fact (getf manifest :end) (getf manifest :timeline))
-        (error "logical base anchor differs from its manifest frontier"))))
-  (let ((names (make-hash-table :test #'equal)))
-    (dolist (entry (getf manifest :files))
-      (unless (and (listp entry) (= (length entry) 3)
-                   (recovery-manifest-path-p (first entry) (getf manifest :timeline))
-                   (typep (second entry) '(unsigned-byte 64))
-                   (or (not (bootstrap-scram-path-p (first entry)))
-                       (<= 1 (second entry) +bootstrap-scram-maximum-bytes+))
-                   (typep (third entry) '(unsigned-byte 64))
-                   (not (gethash (first entry) names)))
-        (error "invalid or duplicate physical recovery file entry"))
-      (setf (gethash (first entry) names) t)))
-  (when (and (> (getf manifest :timeline) 1)
-             (not (find (concatenate 'string "pg_wal/" (timeline-history-filename (getf manifest :timeline)))
-                        (getf manifest :files) :key #'first :test #'equal)))
-    (error "child physical recovery manifest lacks its timeline history"))
-  manifest)
-
-;; In a receive scope, resolve and read through held descriptors; ordinary
-;; recovery retains its pathname and symlink checks.
-
-(defun recovery-check-manifest-files (manifest directory)
-  "Verify every declared immutable base file before any storage initializer runs."
-  (let ((root (if *physical-image-context* directory (truename directory)))
-        (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
-    (dolist (entry (getf manifest :files))
-      (destructuring-bind (name length digest) entry
-        (let ((path (pgdata-resolve-path name root))
-              (actual #xCBF29CE484222325))
-          (unless (or *physical-image-context* (equal path (truename path)))
-            (error "symlink in physical recovery image"))
-          (with-physical-image-input (stream path :element-type '(unsigned-byte 8))
-            (unless (= length (physical-image-stream-length stream)) (error "physical recovery file length mismatch: ~a" name))
-            (loop for count = (read-sequence buffer stream)
-                  while (plusp count)
-                  do (setf actual (physical-store-update-digest-span actual buffer 0 count))))
-          (unless (= digest actual) (error "physical recovery file checksum mismatch: ~a" name)))))))
-
-(defun physical-recovery-check-checkpoint-resources (snapshot metadata)
-  "Validate checkpoint and copied control resource facts.
-When the snapshot has facts, require an exact match and check their origin
-timeline against selected history. A legacy snapshot without facts remains
-unknown, even if the copied control has known resource metadata."
-  (unless (and (wal-control-resource-fields-valid-p snapshot)
-               (wal-control-resource-fields-valid-p metadata)
-               (or (null (getf snapshot :resource-parameters))
-                   (equal (wal-copy-control-resource-fields snapshot)
-                          (wal-copy-control-resource-fields metadata))))
-    (error "base checkpoint resource facts differ from copied control"))
-  (if (getf snapshot :resource-parameters)
-      (timeline-check-resource-origin snapshot (timeline-read-history (getf snapshot :timeline)))
-      (wal-copy-control-resource-fields snapshot)))
-
-;; Scoped verification enumerates the held child directories.  Its inventory
-;; check describes this verification, not a later installation of the image.
-
-;; Check the exact immediate contents of the base image directories against
-;; the manifest.  Metadata checks can be used separately when an installation
-;; has already proved a different, complete namespace.
-(defun recovery-check-image-directories (manifest directory)
-  (let ((names (sort (mapcar #'first (getf manifest :files)) #'string<)))
-    (dolist (subdirectory '("base/" "global/" "pg_wal/"))
-      (let* ((path (pgdata-resolve-path subdirectory directory))
-             (actual (sort (mapcar (lambda (file)
-                                     (concatenate 'string subdirectory (file-namestring file)))
-                                   (if *physical-image-context*
-                                       (directory-entry-names path :follow-symlinks t)
-                                       (uiop:directory-files path))) #'string<))
-             (expected (remove-if-not
-                        (lambda (name) (uiop:string-prefix-p subdirectory name)) names)))
-        (unless (and (null (uiop:subdirectories path)) (equal expected actual))
-          (error "unexpected files in physical recovery directory ~a" subdirectory))))
+(defun physical-recovery-signal-found-p (name)
+  "Check NAME for a recovery request, following symlinks as stat does.
+Contents and size do not matter. Once stat succeeds, an open or fsync failure
+does not cancel the request. Open nonblocking and fsync only regular files."
+  (let ((path (namestring (merge-pathnames name *pgdata*))))
+    (handler-case (sb-posix:stat path)
+      (sb-posix:syscall-error () (return-from physical-recovery-signal-found-p nil)))
+    (handler-case
+        (let ((fd (port-open-file path
+                                  (logior sb-posix:o-rdwr sb-posix:o-nonblock))))
+          (unwind-protect
+               (when (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:fstat fd)))
+                 (sb-posix:fsync fd))
+            (sb-posix:close fd)))
+      (sb-posix:syscall-error () nil))
     t))
 
-;; Check the image's catalog, checkpoint and reservation facts.  This does not
-;; establish the exact contents of the image directories.
-(defun recovery-check-image-metadata-facts (manifest directory)
-  "Bind catalog identity, declared file inventory, WAL checkpoint and XID reservation."
-  (let* ((*pgdata* directory)
-         (*catalog* (load-catalog))
-         (*wal-checkpoint-lsn* (getf manifest :checkpoint))
-         (*wal-durable-lsn* (getf manifest :end))
-         (control-fields (multiple-value-list (wal-read-control-fields)))
-         (*wal-checkpoint-snapshot* (third control-fields))
-         (*wal-insert-timeline* (fourth control-fields))
-         (*wal-checkpoint-timeline* (fifth control-fields))
-         (*wal-segment-namespace* (sixth control-fields))
-         (names (sort (mapcar #'first (getf manifest :files)) #'string<)))
-    (unless (and (= *wal-insert-timeline* *wal-checkpoint-timeline* (getf manifest :timeline))
-                 (or (= *wal-insert-timeline* 1) (eq *wal-segment-namespace* :timeline))
-                 (equal (catalog-cluster-identity *catalog*) (getf manifest :cluster-identity))
-                 (= (catalog-system-identifier) (getf manifest :system-id))
-                 (gethash "postgres" (catalog-databases *catalog*))
-                 (equal names (physical-bootstrap-inventory)))
-      (error "physical recovery catalog identity or inventory mismatch"))
-    (physical-recovery-check-checkpoint-resources *wal-checkpoint-snapshot* (seventh control-fields))
-    (with-physical-image-input (stream (pgdata-resolve-path "PG_VERSION" directory))
-      (unless (and (equal "16" (read-line stream nil nil)) (null (read-line stream nil nil)))
-        (error "unsupported native physical recovery data version")))
-    (multiple-value-bind (checkpoint durable) (wal-read-control-fields)
-      (unless (and (eql checkpoint *wal-checkpoint-lsn*) (eql durable *wal-durable-lsn*)
-                   (= (physical-manifest-checkpoint-start manifest) (wal-checkpoint-record-start)))
-        (error "physical recovery WAL control differs from manifest")))
-    (unless (and (not (probe-file (xid-wrap-marker-path)))
-                 (<= (getf manifest :next-xid) (load-next-xid)))
-      (error "physical recovery XID reservation mismatch"))
-    (physical-source-pin-check-wal
-     (make-physical-source-pin :name (getf manifest :source-pin)
-                               :system-id (getf manifest :system-id) :timeline (getf manifest :timeline)
-                               :consistent-lsn *wal-checkpoint-lsn*
-                               :restart-lsn (physical-manifest-checkpoint-start manifest)))
-    *catalog*))
+(defun physical-recovery-read-signal-mode ()
+  "Read both signal names once at cold startup; standby takes precedence."
+  (let ((standby (physical-recovery-signal-found-p "standby.signal"))
+        (archive (physical-recovery-signal-found-p "recovery.signal")))
+    (cond (standby :standby) (archive :archive))))
 
-(defun recovery-check-image-metadata (manifest directory)
-  (let ((catalog (recovery-check-image-metadata-facts manifest directory)))
-    (recovery-check-image-directories manifest directory)
-    catalog))
+(defun physical-recovery-signal-retirement-stat (name)
+  "Inspect the signal name itself before retirement, rejecting directories.
+A missing name is harmless; other lstat failures stop cleanup."
+  (handler-case
+      (let ((stat (sb-posix:lstat (namestring (merge-pathnames name *pgdata*)))))
+        (when (sb-posix:s-isdir (sb-posix:stat-mode stat))
+          (error "recovery signal cannot be retired as a file: ~a" name))
+        stat)
+    (sb-posix:syscall-error (condition)
+      (unless (= sb-posix:enoent (sb-posix:syscall-errno condition))
+        (error condition)))))
 
-(declaim (ftype function physical-recovery-read-signal-mode))
-
-(defun physical-recovery-prepare (&key (signal-mode (physical-recovery-read-signal-mode)) (timeline-goal :latest))
-  "Select the base WAL namespace while verifying immutable provenance.
-A nonpending standby cannot fall back to primary startup when validation fails."
-  (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace)
-      (wal-read-control-fields)
-    (declare (ignore checkpoint durable snapshot))
-    (let ((*wal-segment-namespace* namespace)
-          (*wal-insert-timeline* insertion)
-          (*wal-checkpoint-timeline* checkpoint-timeline))
-      (physical-recovery-prepare-with-namespace :signal-mode signal-mode :timeline-goal timeline-goal)
-      (setf (getf *physical-recovery-state* :wal-namespace) namespace))))
-
-(declaim (ftype function physical-recovery-resource-history))
-
-(declaim (ftype function physical-follow-check-startup-config))
-
-;; CONTROL must be decoded from the actual root or saved original recovery
-;; control file, not reconstructed from the manifest.  This core checks
-;; neither the required marker nor the exact directory namespace.  Its caller
-;; must establish those separately before using the result to authorize recovery.
-(defun physical-recovery-verify-base-control-with-namespace (control)
-  "Verify base provenance in the selected namespace without publishing control.
-Return the reconstructed state and durable control; do not install runtime state.
-Derive immutable base facts from the checkpoint and any validated logical anchor.
-Keep them separate from control's later required facts.
-Retain a copy of the base checkpoint for later prefix scans. Require copied checksum intent to agree with its verified base control."
-  ;; Pending control must never fall through the ordinary phase rewrite/redo path.
-  ;; A later milestone will verify and reconcile this exact generation before SQL.
-  (when (= 3 (getf control :phase))
-    (error "pending native promotion requires reconciliation before startup"))
-  (multiple-value-bind (manifest digest) (recovery-read-manifest *pgdata*)
-    (recovery-check-manifest-schema manifest)
-    (unless (and (= (getf control :system-id) (getf manifest :system-id))
-                 (= (getf control :timeline) (getf manifest :timeline))
-                 (= (getf control :checkpoint) (getf manifest :checkpoint))
-                 (or (zerop (getf control :phase))
-                     (= (getf control :manifest-digest) digest)))
-      (error "physical recovery control does not match its base provenance"))
-    (cond
-      ((= 2 (getf control :phase))
-       (physical-recovery-check-streaming-base manifest control))
-      (t
-       (recovery-check-manifest-files manifest *pgdata*)
-       (recovery-check-image-metadata-facts manifest *pgdata*)
-       (unless (and (= (getf control :applied) (getf manifest :end))
-                    (= (getf control :next-xid)
-                       (getf manifest :next-xid)))
-         (error "physical recovery control does not match its immutable base image"))))
-    (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace metadata)
-        (wal-read-control-fields)
-      (declare (ignore namespace))
-      (unless (eql (getf manifest :checksum-intent)
-                   (if (getf metadata :page-checksum-version) 1 0))
-        (error "recovery checksum intent differs from its base control"))
-      (wal-require-supported-timelines insertion checkpoint-timeline)
-      (unless (and (= insertion checkpoint-timeline (getf manifest :timeline))
-                   (eql checkpoint (getf manifest :checkpoint))
-                   (eql durable (getf manifest :end))
-                   (= (physical-manifest-checkpoint-start manifest)
-                      (wal-checkpoint-record-start checkpoint snapshot)))
-        (error "base checkpoint control differs from manifest"))
-      (physical-recovery-check-checkpoint-resources snapshot metadata)
-      (setf (getf manifest :source-checkpoint) snapshot
-            (getf manifest :outcome-max-time) (getf snapshot :outcome-max-time)
-            (getf manifest :base-source-checkpoint) (copy-tree snapshot)))
-    (when (getf (getf manifest :source-checkpoint) :resource-parameters)
-      (setf (getf manifest :source-resource-fact)
-            (wal-copy-control-resource-fields (getf manifest :source-checkpoint))
-            (getf manifest :base-source-resource-fact)
-            (wal-copy-control-resource-fields (getf manifest :source-checkpoint))))
-    (when (getf control :resource-fact)
-      (setf (getf manifest :required-resource-fact)
-            (wal-copy-control-resource-fields (getf control :resource-fact))))
-    (let* ((snapshot (getf manifest :source-checkpoint))
-           (fact (physical-fpw-fact-from-state
-                  (wal-fpw-state-from-checkpoint snapshot (make-symbol "FPW-BASE"))
-                  (getf manifest :end) (getf manifest :timeline))))
-      (when fact
-        (setf (getf manifest :source-fpw-fact) (physical-fpw-copy-fact fact)
-              (getf manifest :base-source-fpw-fact) (physical-fpw-copy-fact fact))))
-    (when (getf control :fpw-fact)
-      (setf (getf manifest :required-fpw-fact) (physical-fpw-copy-fact (getf control :fpw-fact))))
-    (let ((fact (physical-logical-base-fact
-                 manifest (getf manifest :source-checkpoint)
-                 (physical-recovery-resource-history nil manifest))))
-      (when fact
-        (setf (getf manifest :source-logical-fact) (physical-logical-copy-fact fact)
-              (getf manifest :base-source-logical-fact) (physical-logical-copy-fact fact))))
-    (when (getf control :logical-fact)
-      (setf (getf manifest :required-logical-fact) (physical-logical-copy-fact (getf control :logical-fact))))
-    (setf (getf manifest :source-reservation) (physical-recovery-initial-reservation manifest))
-    (when (getf control :archive-plan)
-      (setf (getf manifest :archive-plan) (getf control :archive-plan)))
-    (setf (getf manifest :manifest-digest) digest
-          (getf manifest :phase) (if (= 2 (getf control :phase)) 2 1)
-          (getf manifest :required-applied) (getf control :applied)
-          (getf manifest :required-timeline) (getf control :applied-timeline (getf control :timeline))
-          (getf manifest :replay-timeline) (getf manifest :timeline)
-          (getf manifest :history-target) (getf control :history-target)
-          (getf manifest :history-digest) (getf control :history-digest)
-          (getf manifest :observed-next-xid) (getf control :next-xid)
-          (getf manifest :previous-db-state) (getf control :db-state)
-          (getf manifest :previous-state-time) (getf control :state-time))
-    (values manifest control)))
-
-;; Ordinary recovery checks the marker before reading the root control.  For a
-;; non-streaming base it also checks the exact image directory contents.
-(defun physical-recovery-verify-base-with-namespace ()
-  "Verify the real root control and base without publishing recovery state."
-  (physical-recovery-check-required-marker)
-  (let ((control (physical-recovery-read-control *pgdata*)))
-    (multiple-value-bind (manifest checked-control)
-        (physical-recovery-verify-base-control-with-namespace control)
-      (unless (= 2 (getf checked-control :phase))
-        (recovery-check-image-directories manifest *pgdata*))
-      (values manifest checked-control))))
-
-(defun physical-recovery-verify-base-state ()
-  "Read the WAL namespace and verify the base without changing recovery state."
-  (multiple-value-bind (checkpoint durable snapshot insertion checkpoint-timeline namespace)
-      (wal-read-control-fields)
-    (declare (ignore checkpoint durable snapshot))
-    (let ((*wal-segment-namespace* namespace)
-          (*wal-insert-timeline* insertion)
-          (*wal-checkpoint-timeline* checkpoint-timeline))
-      (multiple-value-bind (state control) (physical-recovery-verify-base-with-namespace)
-        (setf (getf state :wal-namespace) namespace)
-        (values state control)))))
-
-(declaim (ftype function physical-follow-startup-owner-check physical-follow-prepare-startup
-                physical-follow-check-startup-admission))
-
-(declaim (ftype function physical-recovery-prepare-timeline-policy))
-
-(declaim (ftype function physical-follow-standard-management-p))
-
-(declaim (ftype function archive-recovery-check-receipt physical-follow-unattached-p))
-
-(defun archive-recovery-prepare-plan (state signal-mode managed)
-  "Bind targeted recovery to a fresh backup or its own previous attempt.
-A missing signal or changed selector must never turn a stopped recovery
-into unrestricted standby replay. The requested action can change."
-  (let ((saved (getf state :archive-plan))
-        (target (startup-recovery-target)))
-    (unless (eq signal-mode :archive)
-      (when (or saved target)
-        (error "targeted recovery requires recovery.signal without standby.signal"))
-      (return-from archive-recovery-prepare-plan nil))
-    (unless target (error "recovery.signal requires a recovery target"))
-    (recovery-target-check-coverage target (getf state :base-source-checkpoint))
-    (when (or managed (and (not saved) (= 2 (getf state :phase))))
-      (error "targeted recovery requires a fresh native backup"))
-    (when (and (eq (recovery-target-kind target) :lsn)
-               (< (recovery-target-value target) (getf state :end)))
-      (error "recovery target precedes backup consistency"))
-    (if saved
-        (let ((previous (archive-recovery-plan-target saved))
-              (copy (copy-archive-recovery-plan saved)))
-          (unless (and (eq (recovery-target-kind target) (recovery-target-kind previous))
-                       (equal (recovery-target-value target) (recovery-target-value previous))
-                       (eq (recovery-target-inclusive-p target) (recovery-target-inclusive-p previous))
-                       (eql (recovery-target-timeline target) (recovery-target-timeline previous)))
-            (error "recovery target differs from durable recovery control"))
-          (setf (archive-recovery-plan-target copy) target)
-          copy)
-        (make-archive-recovery-plan :target target))))
-
-(defun physical-recovery-prepare-with-namespace (&key signal-mode (timeline-goal :latest))
-  "Verify the base and reconcile saved follow state before ordinary startup.
-Resolve policy before active or unbound admission, then re-resolve after pending
-reconciliation and compare protected fields. Install the original policy object.
-Publish dirty recovery control before installing state and allowing redo."
-  (physical-recovery-check-required-marker)
-  (physical-follow-startup-owner-check)
-  (let ((manifest (physical-recovery-verify-base-with-namespace)))
-    (let* ((managed (physical-follow-standard-management-p manifest signal-mode))
-           (plan (archive-recovery-prepare-plan manifest signal-mode managed))
-           ;; The archive receiver pins its own ancestry before receipt.
-           (goal (if plan :latest timeline-goal))
-           (policy (physical-recovery-prepare-timeline-policy manifest goal))
-           (config (physical-follow-prepare-startup manifest :policy policy)))
-      (when (and plan config (not (physical-follow-unattached-p config)))
-        (error "targeted archive recovery cannot use a saved follow source"))
-      (setf manifest (physical-recovery-verify-base-with-namespace))
-      (let ((checked (physical-recovery-prepare-timeline-policy manifest goal)))
-        (unless (every (lambda (key) (equalp (getf policy key) (getf checked key)))
-                       '(:target :startup-anchor :original-required :original-observed-next-xid
-                         :startup-seed :history))
-          (error "follow startup reconciliation changed the recovery timeline policy")))
-      (when plan (setf (getf manifest :archive-plan) plan))
-      (setf (getf manifest :follow-startup-config) config
-            (getf manifest :standard-follow-managed-p) managed
-            (getf manifest :timeline-policy) policy)
-      (setf *physical-recovery-state*
-            (physical-recovery-write-control
-             manifest (getf manifest :phase) (getf manifest :end)
-             (getf manifest :observed-next-xid))))))
-
-(declaim (ftype function physical-recovery-attach-selected-store physical-recovery-check-required-pair))
-
-(declaim (ftype function physical-recovery-publish-selected-history))
-
-(defun physical-recovery-open-storage ()
-  "Open verified recovery after follow startup admission. In phase 2, attach the
-receive store and redo its retained prefix before loading slots and serving SQL.
-A saved binding must have been reconciled and admitted before this point.
-Restore a missing empty base directory only after the backup is verified; missing
-listed relation forks still fail validation. The caller supplies startup
-exclusion; reject pending page and CLOG debt and rotate local WAL identity before
-installing the recovery store."
-  (require-primary-wal-writer-retired)
-  (wal-require-no-pending-storage)
-  (unless (recovery-in-progress-p) (error "physical recovery image was not verified"))
-  (physical-follow-check-startup-admission *physical-recovery-state*)
-  ;; Cold resources make every relation stream cached during this initialization
-  ;; part of its cleanup scope under the caller's startup exclusion.
-  (unless (and (not *catalog*) (not *clog-stream*) (not *physical-receive-store*)
-               (not *wal-output-stream*) (not *wal-ready*)
-               (zerop (hash-table-count *relation-streams*)))
-    (error "recovery storage requires cold resources"))
-  (let ((namespace (getf *physical-recovery-state* :wal-namespace))
-        (store nil) (finished nil))
-    (unless (eq namespace :timeline)
-      (error "physical recovery requires a timeline-qualified WAL namespace"))
-    (wal-require-qualified-segment-names)
-    (unwind-protect
-         (progn
-           (wal-replace-storage-incarnation)
-           (wal-ensure-directory-durable (merge-pathnames "base/" *pgdata*))
-           (let ((streaming (= 2 (getf *physical-recovery-state* :phase))))
-             (setf (getf *physical-recovery-state* :replay-timeline) (getf *physical-recovery-state* :timeline)
-                   *wal-segment-namespace* namespace
-                   *wal-insert-timeline* (getf *physical-recovery-state* :timeline)
-                   *wal-checkpoint-timeline* (getf *physical-recovery-state* :timeline)
-                   *wal-checkpoint-snapshot* (copy-tree (getf *physical-recovery-state* :source-checkpoint))
-                   *wal-checkpoint-lsn* (getf *physical-recovery-state* :checkpoint)
-                   *wal-durable-lsn* (getf *physical-recovery-state* :end)
-                   *wal-end-lsn* *wal-durable-lsn*
-                   *last-replay-lsn* *wal-durable-lsn*
-                   *wal-ready* t
-                   *wal-poisoned* nil
-                   *next-xid* (getf *physical-recovery-state* :next-xid)
-                   *xid-batch-end* *next-xid*
-                   *active-xids* nil
-                   *catalog* (load-catalog))
-             (when streaming
-               ;; Capture the validated store before its opener returns so this
-               ;; scope can close it if later initialization exits.
-               (physical-recovery-open-receive-store :on-open (lambda (opened) (setf store opened)))
-               (setf *physical-receive-store* store)
-               (unless (= (physical-store-base-lsn *physical-receive-store*)
-                          (getf *physical-recovery-state* :end))
-                 (error "streaming receive base differs from verified backup"))
-               (setf *physical-recovery-state*
-                     (physical-recovery-attach-selected-store *physical-recovery-state* *physical-receive-store*)
-                     (getf *physical-recovery-state* :receive-lsn)
-                     (physical-store-flushed-lsn *physical-receive-store*))
-               (unless (<= (getf *physical-recovery-state* :required-applied)
-                           (physical-store-flushed-lsn *physical-receive-store*))
-                 (error "streaming receive spool lost previously applied WAL"))
-               (when (getf *physical-recovery-state* :archive-plan)
-                 (archive-recovery-check-receipt store (getf *physical-recovery-state* :archive-plan)))
-               (physical-recovery-publish-selected-history *physical-receive-store*)
-               (multiple-value-bind (start required-clog-reset)
-                   (physical-restartpoint-prepare-storage *physical-receive-store* :allow-clog-reset t)
-                 (clog-init)
-                 (let ((*physical-replay-restarting-p* t)
-                       (*wal-recovery-required-clog-reset* required-clog-reset))
-                   (physical-replay-from start))
-                 (when (and required-clog-reset (< *last-replay-lsn* required-clog-reset))
-                   (error "truncated pg_xact requires replay of its durable CLOG reset")))
-               (physical-recovery-check-required-pair *physical-receive-store*)
-               (unless (<= (getf *physical-recovery-state* :observed-next-xid) *next-xid*)
-                 (error "streaming redo did not restore its observed XID visibility floor"))
-               (physical-recovery-check-live-files)
-               (physical-recovery-save-progress *last-replay-lsn* *next-xid*))
-             (unless streaming
-               (clog-open-read-only))
-             (if streaming
-                 (logical-slot-restore-standby-inventory store)
-                 (wal-load-replication-slots))
-             (catalog-refresh-oldest-relfrozenxid))
-           (setf finished t))
-      (unless finished
-        ;; Leave partial recovery state fenced until restart.  Defer
-        ;; queued interrupts while nested cleanup keeps each later close reachable
-        ;; even when an earlier close exits.
-        (sb-sys:without-interrupts
-          (setf *physical-recovery-failed-p* t)
-          (unwind-protect
-               (smgr-close-all)
-            (unwind-protect
-                 (when *clog-stream* (close *clog-stream*))
-              (setf *clog-stream* nil)
-              (unwind-protect
-                   (when store (physical-store-close store))
-                (setf *physical-receive-store* nil))))))))
-  (values))
+(defun physical-recovery-unlink-signal (name)
+  "Unlink the signal name if present, leaving any symlink target untouched."
+  (when (physical-recovery-signal-retirement-stat name)
+    (sb-posix:unlink (namestring (merge-pathnames name *pgdata*)))))

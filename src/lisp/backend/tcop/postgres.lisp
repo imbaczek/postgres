@@ -966,22 +966,6 @@ finish outer connection accounting after unregistering."
 (defun parse-args (argv)
   (startup-argument-values argv))
 
-(defun directory-pathname (path)
-  "Return PATH as an absolute directory pathname (trailing slash).
-
-Relative data directories are resolved against the current working
-directory, matching PostgreSQL.  Making them absolute matters because
-CL's RENAME-FILE merges a relative target with the source's directory."
-  (let* ((s (string path))
-         (with-slash (if (and (> (length s) 0)
-                              (char= (char s (1- (length s))) #\/))
-                         s
-                         (concatenate 'string s "/")))
-         (pn (pathname with-slash)))
-    (if (eq (first (pathname-directory pn)) :absolute)
-        pn
-        (merge-pathnames pn (uiop:getcwd)))))
-
 (defun serve (host port)
   (let ((listener (make-listener host port)))
     (postmaster-note-listener listener)

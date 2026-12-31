@@ -1,9 +1,5 @@
 (in-package #:pg)
 
-(declaim (ftype function physical-recovery-check-store-point))
-
-(declaim (ftype function physical-follow-call-with-startup-candidate physical-restartpoint-read))
-
 (defun physical-recovery-policy-history (state store)
   (timeline-check-lineage
    (or (and store (getf (physical-store-selection store) :history))
@@ -71,17 +67,6 @@ not a public GUC."
             :history target-history :original-required required
             :original-observed-next-xid (getf state :observed-next-xid)
             :startup-seed seed))))
-
-(defun physical-recovery-prepare-timeline-policy (state goal)
-  "Resolve the startup policy against the checked prospective receive selection.
-A pending candidate can supply numeric target history before its publication."
-  (if (= 2 (getf state :phase))
-      (physical-follow-call-with-startup-candidate
-       state (lambda (store)
-               (multiple-value-bind (metadata catalog prefix digest) (physical-restartpoint-read state)
-                 (declare (ignore catalog prefix digest))
-                 (physical-recovery-resolve-timeline-policy state store metadata goal))))
-      (physical-recovery-resolve-timeline-policy state nil nil goal)))
 
 (defun physical-recovery-policy-check-seed (state store metadata)
   (let ((policy (getf state :timeline-policy)))

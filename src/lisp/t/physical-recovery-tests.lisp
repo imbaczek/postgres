@@ -1095,6 +1095,8 @@
                                    (= 3 (aref (first rows) 1))))))
                    (setf (symbol-function 'pg::toast-fetch-value) old))))
           (pg::release-snapshot-registration registration)
+          ;; Direct plan execution still acquires a transaction-scoped reader.
+          (pg::abort-transaction)
           (when pg::*clog-stream* (close pg::*clog-stream*))
           (pg::smgr-close-all)))))
 

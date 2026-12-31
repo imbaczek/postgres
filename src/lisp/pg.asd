@@ -533,18 +533,23 @@
                     :depends-on ("metadata-literal.hot"))
                    (:file "physical-checksums")
                    (:file "physical-bootstrap.hot")
-                   (:file "physical-bootstrap"
-                    :depends-on ("metadata-literal-envelope"
-                                 "physical-bootstrap.hot"))
+                   (:file "../storage/wal-namespace")
                    (:file "physical-recovery"
                     :depends-on ("metadata-literal-envelope"))
+                   (:file "physical-backup-stage")
+                   (:file "physical-rewind-stage")
+                   (:file "physical-bootstrap")
+                   (:file "physical-manifest"
+                    :depends-on ("metadata-literal-envelope"
+                                 "physical-bootstrap.hot"))
+                   (:file "../tcop/auth-startup")
+                   (:file "physical-rewind-sql")
                    (:file "physical-store-history")
                    (:file "physical-replay-facts"
                     :depends-on ("physical-recovery"
                                  "physical-fpw"
                                  "physical-logical-status"))
                    (:file "physical-recovery-policy")
-                   (:file "../storage/wal-namespace")
                    (:file "../storage/wal-lineage")
                    (:file "logical-wal-record-provider")
                    (:file "logical-wal-cursor")
@@ -558,6 +563,7 @@
                    (:file "physical-replay-history"
                     :depends-on ("physical-replay-facts"
                                  "physical-replay"))
+                   (:file "physical-base-proof")
                    (:file "physical-row-replay"
                     :depends-on ("physical-replay-facts"
                                  "physical-replay"
@@ -581,6 +587,7 @@
                    (:file "physical-backup-lease-allocation-store")
                    (:file "physical-backup-lease-allocation-graph")
                    (:file "physical-backup-lease-authority")
+                   (:file "physical-backup-copy")
                    (:file "physical-export-origin")
                    (:file "physical-backup-lease-startup")
                    (:file "physical-backup-lease-capture-owner")
@@ -600,15 +607,19 @@
                    (:file "physical-page-anchors")
                    (:file "physical-retained-project")
                    (:file "physical-restartpoint")
+                   (:file "physical-standby-lifecycle")
                    (:file "physical-standby-backup")))
      (:module "physical-follow-runtime"
       :pathname "replication"
       :depends-on ("physical-retention-runtime")
       :serial t
       :components ((:file "protocol")
+                   (:file "physical-backup-send")
+                   (:file "physical-backup-receive")
                    (:file "physical-stream")
                    (:file "physical-client")
                    (:file "physical-libpq")
+                   (:file "physical-backup-client")
                    (:file "physical-backup-lease-wire")
                    (:file "physical-backup-lease-client")
                    (:file "physical-follow-fence")
@@ -635,6 +646,7 @@
                    (:file "physical-follow-reconcile")
                    (:file "physical-follow-controller")
                    (:file "physical-follow")
+                   (:file "physical-shutdown")
                    (:file "archive-recovery")
                    (:file "physical-promotion")
                    (:file "physical-promotion-wal")
@@ -645,6 +657,7 @@
                    (:file "physical-origin-proof")
                    (:file "physical-slot-recovery")
                    (:file "physical-slots")
+                   (:file "physical-backup-export")
                    (:file "physical-promotion-primary")))
      (:module "slot-startup-runtime"
       :pathname "replication"
@@ -657,7 +670,8 @@
                    (:file "logical-slot-imported-startup-principal")
                    (:file "logical-slot-startup-progress")
                    (:file "logical-slot-startup")
-                   (:file "logical-slot-copy-source")))
+                   (:file "logical-slot-copy-source")
+                   (:file "physical-startup")))
      (:module "physical-reseed-runtime"
       :pathname "replication"
       :depends-on ("slot-startup-runtime")
