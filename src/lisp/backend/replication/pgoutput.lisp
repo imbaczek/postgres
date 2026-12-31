@@ -168,9 +168,8 @@ NIL SINK skips conversion to bytes. Admission rejects NULs before Bind."
         (t
          (let ((text (pgoutput-value-text value type)))
            (unless (stringp text) (error "invalid pgoutput text value"))
-           (when (and reject-nul-p (find (code-char 0) text))
-             (error "logical value contains a zero byte"))
-           (let ((size (interruptible-utf8-size text)))
+           (let ((size (interruptible-utf8-size
+                        text (and reject-nul-p "logical value contains a zero byte"))))
              (pgoutput-emit-u32 sink size)
              (when sink (pgoutput-emit-string sink text))
              size)))))

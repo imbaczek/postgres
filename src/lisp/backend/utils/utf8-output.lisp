@@ -50,8 +50,8 @@ larger blocks. Both bounds are at most 4096 characters."
                     (direct (and (zerop used) (>= (- end start) capacity)))
                     (count (min (if direct (or direct-limit capacity) (- capacity used)) (- end start)))
                     (next (+ start count)))
-               (when (and reject-nul-p (position (code-char 0) string :start start :end next))
-                 (error "SQL query contains a null byte"))
+               (when reject-nul-p
+                 (check-nul-free-span string start next "SQL query contains a null byte"))
                (if direct
                    (emit-utf8-span stream string start next)
                    (let ((filled (+ used count)))

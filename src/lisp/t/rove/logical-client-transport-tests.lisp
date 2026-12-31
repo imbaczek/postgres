@@ -375,6 +375,24 @@
     (setf (char text 4096) (code-char 0))
     (rove:ok (rove:signals (logical-admission-measure-value text :text) 'simple-error))))
 
+(rove:deftest admission-checks-cancellation-before-each-text-block
+    (let* ((*backend* (make-backend))
+           (text (make-string 8193 :initial-element #\x))
+           (original (symbol-function 'check-for-interrupts))
+           (polls 0))
+      (setf (char text 8192) (code-char 0))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'check-for-interrupts)
+                   (lambda ()
+                     (when (= 2 (incf polls))
+                       (setf (backend-cancel-pending *backend*) t))
+                     (funcall original)))
+             (rove:ok (signals-sqlstate-p "57014" (logical-admission-measure-value text :text)))
+             (rove:ok (= 2 polls)))
+        (setf (symbol-function 'check-for-interrupts) original))
+      (rove:ok (rove:signals (logical-admission-measure-value text :text) 'simple-error))))
+
 (rove:deftest test-large-row-admission-validates-identity-and-copy
     (let* ((old (vector 1 9 "old'🙂"))
            (new (vector 2 10 "new'ž"))

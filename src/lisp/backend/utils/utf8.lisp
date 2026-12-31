@@ -12,15 +12,23 @@
   (or (and (stringp string) (%string-span-utf8-size string start end))
       (length (sb-ext:string-to-octets string :start start :end end :external-format :utf-8))))
 
-(defun bounded-utf8-size (string &optional interruptible-p)
-  "Count a streamed text field with an optional cancellation point per block."
+(defun check-nul-free-span (string start end message)
+  "Reject embedded NUL in one bounded protocol span without copying it."
+  (when (find (code-char 0) string :start start :end end)
+    (error "~a" message)))
+
+(defun bounded-utf8-size (string &optional interruptible-p nul-message)
+  "Count streamed text. Poll before inspecting each block when interruptible.
+If NUL-MESSAGE is supplied, reject NULs after validating the same block."
   (loop with length = (length string)
         for start from 0 below length by 4096
+        for end = (min length (+ start 4096))
         when interruptible-p do (check-for-interrupts)
-          sum (utf8-span-size string start (min length (+ start 4096)))))
+          sum (utf8-span-size string start end)
+        when nul-message do (check-nul-free-span string start end nul-message)))
 
-(defun interruptible-utf8-size (string)
-  (bounded-utf8-size string t))
+(defun interruptible-utf8-size (string &optional nul-message)
+  (bounded-utf8-size string t nul-message))
 
 (defun sql-text-octet-length (text)
   "Count a SQL string, keeping the common short value on the direct path."
