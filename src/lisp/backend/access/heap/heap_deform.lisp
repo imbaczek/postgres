@@ -341,6 +341,15 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                (page-u16 bytes (+ start +heap-tuple-ctid-offnum-off+))
                physical-compressed)))))
 
+(declaim (inline retained-heap-version-p))
+
+(defun retained-heap-version-p (tuple removal-horizon &optional my-xid)
+  "Retain the same tuple versions during a heap rewrite and an index build.
+A new insertion by the current writer is retained without consulting CLOG."
+  (and tuple
+       (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
+           (not (tuple-prunable-p (htup-xmin tuple) (htup-xmax tuple) removal-horizon)))))
+
 (defun deform-live-heap-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots my-xid raw-filter)
   "Deform a tuple whose bounds were verified by the enclosing heap slot walk.
 MY-XID is the active full transaction ID. Its rolled-back rows are rejected by

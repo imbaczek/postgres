@@ -418,49 +418,40 @@ under their exclusive build gates. ATTACH can replace both as we wait."
                 when value do (setf (aref values i) value))
           (toast-plan-tuple values columns :external-p nil)))))
 
-(defun vacuum-full-copy-tuple (source-table target-table target-relfilenode tuple oldest-xmin freeze-cutoff)
-  (when (and tuple
-             (not (tuple-prunable-p (htup-xmin tuple)
-                                    (htup-xmax tuple) oldest-xmin)))
-    (let* ((xmin (htup-xmin tuple))
-           (xmax (htup-xmax tuple))
-           (copy-xmin
-             (vacuum-normalized-xmin (xid32-of xmin) xmin freeze-cutoff))
-           (copy-xmax
-             (vacuum-normalized-xmax (xid32-of xmax) xmax)))
-      (multiple-value-bind (target-block target-offnum)
-          (heapam-insert target-relfilenode
-                         (pg-class-columns source-table)
-                         (vacuum-full-rewrite-values source-table target-table tuple copy-xmin copy-xmax)
-                         copy-xmin (htup-cid tuple))
-        (unless (zerop copy-xmax)
-          (let ((page (buf-read target-relfilenode target-block)))
-            (unless (with-live-heap-item (page target-offnum offset len)
-                      (page-set-u32 page (+ offset +heap-tuple-xmax-off+) (xid32-of copy-xmax))
-                      t)
-              (ereport "XX001" "missing target tuple during VACUUM FULL"))
-            (with-wal-page-batch
-              (buf-write target-relfilenode target-block page :main :take-ownership)
-              (visibilitymap-clear target-relfilenode target-block))
-            (mark-dirty target-relfilenode)))
-        t))))
-
-(defun vacuum-full-copy-heap (table target-table target-relfilenode oldest-xmin
-                              freeze-cutoff)
-  "Copy every non-prunable tuple version to compact detached storage."
+(defun vacuum-full-copy-heap (table target-table target-relfilenode oldest-xmin freeze-cutoff)
+  "Copy retained versions into a detached heap, publishing one page at a time.
+As in raw_heap_insert, form the historical header before insertion. The
+rewrite writer supplies self CTIDs and copies bytes before the next row."
   (let* ((source-relfilenode (pg-class-relfilenode table))
+         (columns (pg-class-columns table))
          (nblocks (buf-nblocks source-relfilenode))
+         (layout (make-heap-layout-scratch (length columns)))
+         (text-scratch (make-array (length columns) :initial-element nil))
+         (bytes nil)
          (copied 0))
-    (dotimes (block nblocks)
-      (check-for-interrupts)
-      (with-buf-read-page (page source-relfilenode block)
-        (when page
-          (do-live-heap-items (page offnum off len)
-            (when (vacuum-full-copy-tuple
-                   table target-table target-relfilenode
-                   (deform-live-heap-item page block offnum off len (pg-class-columns table))
-                   oldest-xmin freeze-cutoff)
-              (incf copied))))))
+    (call-with-heap-rewrite-writer
+     target-relfilenode nil
+     (lambda (emit)
+       (flet ((copy-version (tuple)
+                (when (retained-heap-version-p tuple oldest-xmin)
+                  (let* ((xmin (htup-xmin tuple))
+                         (xmax (htup-xmax tuple))
+                         (new-xmin (vacuum-normalized-xmin (xid32-of xmin) xmin freeze-cutoff))
+                         (new-xmax (vacuum-normalized-xmax (xid32-of xmax) xmax))
+                         (values (vacuum-full-rewrite-values table target-table tuple new-xmin new-xmax)))
+                    (setf bytes (form-heap-tuple values columns new-xmin new-xmax (htup-cid tuple)
+                                                 0 0 nil layout bytes text-scratch))
+                    (funcall emit bytes)
+                    (incf copied)))))
+         (dotimes (block nblocks)
+           (check-for-interrupts)
+           (with-buf-read-page (page source-relfilenode block)
+             (when page
+               (do-live-heap-items (page offnum off len)
+                 (copy-version (deform-live-heap-item page block offnum off len columns))))))
+         (check-for-interrupts))))
+    ;; The writer flushes its last active page after the producer returns.
+    (check-for-interrupts)
     ;; FULL starts with an empty visibility map and counts every copied version.
     (setf (pg-class-vacuum-page-estimate target-table)
           (list target-relfilenode 1 0 0 (buf-nblocks target-relfilenode) copied))))
@@ -601,6 +592,7 @@ Use one data removal horizon for the heap rewrite and index builds."
                                     (pg-index-unique-p old-index))
                        :name (pg-index-name old-index))
                       (setf (pg-index-valid-p new-index) was-valid))
+             (check-for-interrupts)
              (wal-commit-maintenance)
              (dolist (new-index new-indexes)
                (fsync-index new-index))
@@ -616,6 +608,7 @@ Use one data removal horizon for the heap rewrite and index builds."
                (setf (pg-toast-relfrozenxid (pg-class-toast new-table))
                      (pg-class-relfrozenxid new-table))))
            (wal-test-pause :after-vacuum-full-build)
+           (check-for-interrupts)
            (vacuum-full-publish
             db table indexes new-table new-indexes
             :routine-bindings routine-bindings

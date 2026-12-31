@@ -498,7 +498,7 @@ Complete constraints and TOAST writes before evaluating the next row."
          (width (length columns))
          (convert (bind-row-assignment expression))
          (reader (column-rewrite-text-reader expression attnum))
-         (layout (cons (make-array width) (make-array width)))
+         (layout (make-heap-layout-scratch width))
          (toast (pg-class-toast target))
          (toast-locks (when toast (list (pg-toast-index-relfilenode toast))))
          (materialize-p (some (lambda (column)

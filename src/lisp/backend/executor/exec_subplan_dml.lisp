@@ -1459,7 +1459,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
          (values-buffer (unless keep-values-p (make-array width)))
          (branch-scratches (loop repeat (length indexes) collect (make-buf-spill-read-cache :spill-only-p t)))
          (layout-scratch (unless record-reference
-                           (cons (make-array width) (make-array width))))
+                           (make-heap-layout-scratch width)))
          (write-row (make-inline-insert-writer columns xid cid layout-scratch))
          (ordinary-size 64)
          (buffers (make-array ordinary-size :initial-element nil))
@@ -1673,7 +1673,7 @@ page groups for unindexed COPY, which has no delayed index errors."
          (branch-scratch (and (or indexes by-target) (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
          (width (length columns))
-         (layout (cons (make-array width) (make-array width)))
+         (layout (make-heap-layout-scratch width))
          (write-row (make-inline-insert-writer columns xid cid layout))
          ;; Narrow unindexed rows can pack several hundred to a page.
          ;; Bound retained values and tuple bytes as well as row count.
@@ -2471,7 +2471,7 @@ Arithmetic and narrowing can still fail, requiring scalar replay in row order."
 (defun make-inline-update-workspace (columns xid)
   "Pair a statement's heap writer with its bounded successor slots."
   (let* ((width (length columns))
-         (layout (cons (make-array width) (make-array width))))
+         (layout (make-heap-layout-scratch width)))
     (cons (make-inline-insert-writer columns xid (backend-command-id *backend*) layout)
           (make-array +dml-page-batch-size+ :initial-element nil))))
 

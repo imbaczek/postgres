@@ -265,7 +265,7 @@ to the full heap path."
            (values (make-array n))
            (scratch nil)
            (writer (make-heap-batch-writer image 0 0
-                                           (cons (make-array n) (make-array n))
+                                           (make-heap-layout-scratch n)
                                            (make-array n :initial-element nil))))
       (lambda (page off len)
         (let ((mask (index-build-insert-mask page off len my-xid)))
@@ -434,11 +434,7 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
                            (cond (value-slot (funcall function block offnum key))
                                  ((not (eq key :excluded)) (funcall function block offnum key nil nil)))
                            (let ((tuple (deform-live-heap-item page block offnum off len columns nil nil my-xid filter)))
-                             (when (and tuple
-                                        (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
-                                            (not (tuple-prunable-p (htup-xmin tuple)
-                                                                   (htup-xmax tuple)
-                                                                   removal-horizon))))
+                             (when (retained-heap-version-p tuple removal-horizon my-xid)
                                (if value-slot
                                    (funcall function block offnum
                                             (index-build-column-value idx table tuple snapshot value-slot))

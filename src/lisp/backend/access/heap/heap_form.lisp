@@ -2,6 +2,10 @@
 
 (in-package #:pg)
 
+(defun make-heap-layout-scratch (width)
+  "Allocate paired offset and varlena vectors for repeated tuple formation."
+  (cons (make-array width) (make-array width)))
+
 (defun heap-tuple-layout (values columns &optional cached-varlena scratch text-scratch)
   "Compute the exact physical layout used to form a heap tuple.
 Return size, attribute offsets, encoded varlena data, infomask and header size.

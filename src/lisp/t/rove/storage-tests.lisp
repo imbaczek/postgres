@@ -347,6 +347,20 @@ introduce alignment padding after the two-byte prefix."
            (rove:ok (= (page-u32 page (+ offset +heap-tuple-ctid-block-off+)) 0))
            (rove:ok (= (page-u16 page (+ offset +heap-tuple-ctid-offnum-off+)) 2)))))))
 
+(rove:deftest historical-rewrite-rejects-savepoint-journaling
+    (call-with-queued-clog-test
+     (lambda ()
+       (let ((started nil))
+         (setf (backend-savepoints *backend*) (list (make-backend-savepoint)))
+         (rove:ok (rove:signals
+                   (call-with-heap-rewrite-writer 7311 nil
+                                                  (lambda (emit)
+                                                    (declare (ignore emit))
+                                                    (setf started t)))
+                   'error))
+         (rove:ok (not started))
+         (rove:ok (null (backend-heap-undo-log *backend*)))))))
+
 (rove:deftest rewrite-batch-maintenance-and-savepoint-accounting
     (call-with-queued-clog-test
      (lambda ()

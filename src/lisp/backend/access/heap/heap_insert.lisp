@@ -150,14 +150,18 @@ The caller handles any fragmentation through ordinary page insertion."
       (setf (page-lower page) lower (page-upper page) upper)
       (values tuples first slot))))
 
-(defun call-with-heap-rewrite-writer (node xid function)
+(defun call-with-heap-rewrite-writer (node journal-xid function)
   "Pass FUNCTION a tuple sink for an empty, exclusively owned replacement heap.
 Ordinary insertion publishes even partially filled pages at batch boundaries.
 Keep the active page private until the next tuple needs another page.
 Only then look for room left by larger rows on earlier pages.
-Copy the supplied tuple before returning so the caller can reuse its bytes."
+Copy the supplied tuple before returning so the caller can reuse its bytes.
+JOURNAL-XID identifies inserts for savepoint undo. VACUUM FULL preserves
+historical XIDs in the supplied bytes and runs outside savepoints."
   (declare (dynamic-extent function)
            (inline maxalign page-set-u32 page-set-lp write-heap-successor))
+  (when (and (null journal-xid) (heap-savepoint-recording-p))
+    (error "A savepoint rewrite needs a journal XID"))
   (unless (zerop (buf-nblocks node))
     (error "Expected an empty replacement heap for relation ~d" node))
   (let ((fsm (heap-fsm-for-relation node))
@@ -176,7 +180,7 @@ Copy the supplied tuple before returning so the caller can reuse its bytes."
                (with-write-lock
                  (let ((offsets (when (heap-savepoint-recording-p)
                                   (loop for i from slot above prior-slots collect i))))
-                   (publish-heap-insert-page node block page offsets xid nil (- slot prior-slots))
+                   (publish-heap-insert-page node block page offsets journal-xid nil (- slot prior-slots))
                    (heap-fsm-record-page fsm block (- upper lower))
                    (setf largest-gap (max largest-gap (- upper lower))))))
              (next-page (needed)

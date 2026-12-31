@@ -1,8 +1,9 @@
-"""Compare lazy VACUUM CPU, peak RSS and Lisp allocation against C PostgreSQL.
+"""Compare VACUUM CPU, peak RSS and Lisp allocation against C PostgreSQL.
 
 Use a manual VACUUM to time the engine shared with autovacuum without measuring
 the scheduler's polling interval. Forced-freeze mode measures aggressive
 freezing and checks that the relation's freeze horizon advances.
+FULL mode checks that the heap was replaced and verifies its surviving rows.
 Each case starts with fresh server processes.
 Both disposable servers run with ordinary autovacuum disabled so background
 heap or TOAST jobs cannot change the measured input or WAL interval.
@@ -164,7 +165,7 @@ def populate(connection, case, rows, *, single_row=False):
 def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_freeze,
               measure_analyze=False, measure_wal=False, checkpoint_before_vacuum=False,
               measure_gc=False, measure_io=False, measure_cluster=False, measure_checkpoint=False,
-              *, delete_layout, measure_allocations=True):
+              *, delete_layout, measure_allocations=True, full=False):
     if delete_layout == "middle":
         start = max(2, rows // 4 + 1)
         deleted = range(start, start + rows // 2)
@@ -200,15 +201,19 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             connection.query(delete)
         if checkpoint_before_vacuum:
             connection.query("CHECKPOINT")
+
+        def measure_first_vacuum(phase, sql):
+            measure(phase, sql, capture_wal=measure_wal)
+            if measure_checkpoint:
+                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+
         if freeze:
             catalog = (
                 "SELECT relfrozenxid, relpages, relallfrozen FROM pg_catalog.pg_class "
                 "WHERE oid = 'vacuum_probe'::regclass"
             )
             before = int(connection.query(catalog)[0][0])
-            measure("vacuum_freeze", "VACUUM (FREEZE) public.vacuum_probe", capture_wal=measure_wal)
-            if measure_checkpoint:
-                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+            measure_first_vacuum("vacuum_freeze", "VACUUM (FREEZE) public.vacuum_probe")
             after, pages, all_frozen = map(int, connection.query(catalog)[0])
             assert after > before, (case, before, after)
             assert pages > 0 and all_frozen == pages, (case, pages, all_frozen)
@@ -219,10 +224,15 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
                 assert (repeat_pages, repeat_frozen) == (pages, all_frozen), (
                     case, repeat_pages, repeat_frozen,
                 )
+        elif full:
+            filenode = ("SELECT relfilenode FROM pg_catalog.pg_class "
+                        "WHERE oid = 'vacuum_probe'::regclass")
+            before = int(connection.query(filenode)[0][0])
+            measure_first_vacuum("vacuum_full", "VACUUM (FULL) public.vacuum_probe")
+            after = int(connection.query(filenode)[0][0])
+            assert after > 0 and after != before, (case, before, after)
         else:
-            measure("vacuum", "VACUUM public.vacuum_probe", capture_wal=measure_wal)
-            if measure_checkpoint:
-                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+            measure_first_vacuum("vacuum", "VACUUM public.vacuum_probe")
         if measure_analyze:
             measure("analyze", "ANALYZE public.vacuum_probe")
             estimate, analyzed_pages, analyzed_frozen = connection.query(
@@ -237,10 +247,10 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
         assert connection.query("SELECT id FROM vacuum_probe ORDER BY id") == [
             [str(number)] for number in survivors
         ]
-        if freeze and server and case in MULTI_INDEX_CASES:
+        if (freeze or full) and server and case in MULTI_INDEX_CASES:
             for index in ("vacuum_probe_pkey", "vacuum_mod17", "vacuum_mod31"):
                 verify_index_leaf_entries(server, connection, index, len(survivors), 0)
-        if freeze and server and case == INDEXED_ASCII_CASE:
+        if (freeze or full) and server and case == INDEXED_ASCII_CASE:
             verify_index_leaf_entries(server, connection, "vacuum_ascii_payload", len(survivors), 0)
         if case in ("ascii127_heap", INDEXED_ASCII_CASE):
             assert connection.query(
@@ -329,7 +339,9 @@ def main():
     parser.add_argument("--engine", choices=("both", "c", "lisp"), default="both")
     parser.add_argument("--measure-setup", action="store_true",
                         help="report insertion and deletion phases in addition to VACUUM")
-    parser.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
+    mode.add_argument("--full", action="store_true", help="measure VACUUM (FULL) and verify a new heap filenode")
     parser.add_argument("--measure-wal", action="store_true",
                         help="report WAL insert-position advance for each vacuum phase")
     probes = parser.add_mutually_exclusive_group()
@@ -357,7 +369,7 @@ def main():
     for case in args.case or CASES:
         for sample in range(1, args.samples + 1):
             workload = dict(case=case, rows=args.rows, sample=sample, measure_setup=args.measure_setup,
-                            freeze=args.freeze, repeat_freeze=args.repeat_freeze,
+                            freeze=args.freeze, repeat_freeze=args.repeat_freeze, full=args.full,
                             measure_analyze=args.measure_analyze, measure_wal=args.measure_wal,
                             checkpoint_before_vacuum=args.checkpoint_before_vacuum,
                             measure_gc=args.measure_gc, measure_io=args.measure_io,
