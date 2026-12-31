@@ -823,3 +823,33 @@
         (setf (symbol-function 'logical-target-query) original-target
               (symbol-function 'pg-client-bound-field-write) original-size)
         (when (probe-file path) (delete-file path)))))
+
+(rove:deftest bind-writers-cannot-change-in-flight-descriptors
+    (flet ((encode (mutate)
+             (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+               (let* ((formats (list 1 0 0))
+                      (query (make-pg-client-select-query "SELECT $1, $2, $3" formats))
+                      (binary (make-pg-client-binary-parameter
+                               :writer (lambda (emit) (funcall emit #(121)))))
+                      (last (cons 25 (lambda (stream) (write-string "z" stream))))
+                      (calls 0))
+                 (flet ((first-field (stream)
+                          (when (eql (incf calls) mutate)
+                            (setf (car last) 23
+                                  (cdr last) (make-pg-client-binary-parameter
+                                              :writer (lambda (emit) (funcall emit #(122))))
+                                  (pg-client-binary-parameter-writer binary)
+                                  (lambda (emit) (funcall emit #(88)))
+                                  (cdr formats) nil
+                                  (pg-client-bound-query-describe-p query) nil))
+                          (write-string "x" stream)))
+                   (setf (pg-client-bound-query-parameters query)
+                         (list (cons 25 #'first-field) (cons 17 binary) last))
+                   (pg-client-send-bound-query (make-pg-client :stream out) query))
+                 (file-position out 0)
+                 (let ((bytes (make-array (file-length out) :element-type '(unsigned-byte 8))))
+                   (read-sequence bytes out)
+                   bytes)))))
+      (let ((wire (encode nil)))
+        (rove:ok (equalp wire (encode 1)))
+        (rove:ok (equalp wire (encode 2))))))
