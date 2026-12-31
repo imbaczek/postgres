@@ -207,6 +207,37 @@
 (defvar *plpgsql-control-labels* nil
   "Lexically enclosing labeled loop and block targets for the current invocation.")
 
+(defvar *plpgsql-loop-tag* nil
+  "Each loop pushes its kind onto this list and catches its own cons.
+A labeled block uses (:BLOCK . enclosing-loop-tag) without pushing.
+Only a labeled transfer needs to inspect the enclosing loops.")
+
+(declaim (inline execute-plpgsql-loop-control))
+
+(defun plpgsql-transfer-leaves-for-p (target)
+  "Check the loops a labeled jump would bypass in exec_stmt_fori.
+A block sits inside its enclosing loop. A loop target runs its own
+epilogue on EXIT and stays in the body on CONTINUE. Neither counts
+as a skipped FOR."
+  (loop with stop = (if (eq (car target) :block) (cdr target) target)
+        for tag on *plpgsql-loop-tag*
+        until (eq tag stop)
+          thereis (eq (car tag) :integer-for)))
+
+(defun execute-plpgsql-loop-control (ast)
+  "Propagate EXIT or CONTINUE, publishing FOUND for skipped integer FOR epilogues.
+A local CONTINUE stays inside its loop. Errors during the condition or
+body bypass this transfer and leave FOUND at the last completed statement."
+  (let* ((label (getf ast :label))
+         (tag (if label (cdr (assoc label *plpgsql-control-labels* :test #'equal))
+                  *plpgsql-loop-tag*)))
+    (unless tag (validate-plpgsql-exit-target ast nil))
+    (when (or (null (getf ast :condition))
+              (true-p (eval-plpgsql-expression (getf ast :condition) t)))
+      (when (and label (plpgsql-transfer-leaves-for-p tag))
+        (setf (plpgsql-variable-value *plpgsql-found-variable*) t))
+      (throw tag (getf ast :type)))))
+
 (defun extend-plpgsql-control-labels (name tag)
   (if name (acons name tag *plpgsql-control-labels*) *plpgsql-control-labels*))
 
@@ -216,14 +247,14 @@
           (label (getf ast :label)))
       (initialize-plpgsql-block-variables (getf ast :declarations) label)
       (if label
-          (let* ((tag (cons nil nil))
+          (let* ((tag (cons :block *plpgsql-loop-tag*))
                  (*plpgsql-control-labels* (extend-plpgsql-control-labels label tag)))
             (catch tag (execute-plpgsql-block-body stream ast)))
           (execute-plpgsql-block-body stream ast)))))
 
-(defmacro with-plpgsql-loop-context ((label) &body body)
+(defmacro with-plpgsql-loop-context ((label &key integer-for) &body body)
   "Give loop control a fresh target and keep cached expressions in their lexical scope."
-  `(let ((*plpgsql-loop-tag* (cons nil nil))
+  `(let ((*plpgsql-loop-tag* (cons ,(if integer-for :integer-for :loop) *plpgsql-loop-tag*))
          (*plpgsql-loop-expressions*
            (or (current-plpgsql-loop-expression-cache)
                (make-plpgsql-loop-expression-cache :variables *plpgsql-variables*))))
@@ -257,7 +288,9 @@
 
 (defun plpgsql-integer-for-bound (expression description)
   (multiple-value-bind (value type) (eval-plpgsql-expression expression)
-    (let ((bound (plpgsql-cast-value value type :int4 -1)))
+    (let ((bound (if (plpgsql-integer-fits-p value type :int4)
+                     value
+                     (plpgsql-cast-value value type :int4 -1))))
       (when (eq bound +null+)
         (ereport "22004" "~a of FOR loop cannot be null" description))
       bound)))
@@ -269,51 +302,78 @@
       (when (eq (getf statement :type) :do-assign)
         (plpgsql-direct-variable-source (getf statement :expression))))))
 
+(declaim (inline call-with-plpgsql-loop-assignments))
+
+(defun call-with-plpgsql-loop-assignments (statements function)
+  "Keep cached bindings private to this entry into a stored loop.
+The loop body alone sees the vector. Bound stack use for long loop bodies
+and leave anonymous blocks on the uncached path."
+  (declare (dynamic-extent function))
+  (if *plpgsql-routine*
+      (let ((count (length statements)))
+        (if (<= count 32)
+            (let ((assignments (make-array count :initial-element nil)))
+              (declare (dynamic-extent assignments))
+              (funcall function assignments))
+            (funcall function (make-array count :initial-element nil))))
+      (funcall function nil)))
+
+(declaim (inline run-plpgsql-integer-range))
+
+(defun run-plpgsql-integer-range (variable start end delta body)
+  "Run BODY for each inclusive int4 value until it requests EXIT.
+The signed step is nonzero. One extra bit holds the first out-of-range
+value, which fails the bound check before it reaches the loop variable."
+  (declare (type plpgsql-variable variable)
+           (type (signed-byte 32) start end delta)
+           (type function body)
+           (dynamic-extent body))
+  (loop for i of-type (signed-byte 33) = start then (+ i delta)
+        while (if (minusp delta) (>= i end) (<= i end))
+        do (setf (plpgsql-variable-value variable) i)
+           (when (eq (funcall body) :do-exit) (return))))
+
+(defun execute-plpgsql-for-assignment (variable start end delta statement source)
+  "Resolve a stored loop's sole simple assignment once, after entering the loop."
+  (check-for-interrupts)
+  (let ((target (plpgsql-target-variable (getf statement :name)))
+        (source-type (plpgsql-variable-type source)))
+    (run-plpgsql-integer-range
+     variable start end delta
+     (lambda ()
+       (check-for-interrupts)
+       (assign-plpgsql-variable target (plpgsql-variable-value source) source-type)
+       nil))))
+
 (defun execute-plpgsql-integer-for (stream ast)
-  "Evaluate bounds once in the enclosing scope, then bind the private integer variable."
+  "Evaluate bounds in the enclosing scope and publish FOUND when the loop finishes."
   (let* ((start (plpgsql-integer-for-bound (getf ast :start) "lower bound"))
          (end (plpgsql-integer-for-bound (getf ast :end) "upper bound"))
          (step-expression (getf ast :step))
          (step (if step-expression (plpgsql-integer-for-bound step-expression "BY value") 1))
          (reverse-p (getf ast :reverse))
-         (delta (if reverse-p (- step) step))
-         (label (getf ast :label))
-         (variable (make-plpgsql-variable :name (getf ast :name) :qualifier label
-                                          :type :int4 :typmod -1))
-         (*plpgsql-variables* (cons variable *plpgsql-variables*))
-         (statements (getf ast :statements))
-         (found nil))
+         (entered-p (if reverse-p (>= start end) (<= start end))))
     (unless (plusp step)
       (ereport "22023" "BY value of FOR loop must be greater than zero"))
-    (macrolet ((for-values (increment &body actions)
-                 `(with-plpgsql-loop-context (label)
-                    ;; Both bounds fit int4. A step past its limits passes the ending bound.
-                    (loop for value = start then (+ value ,increment)
-                          while (if reverse-p (>= value end) (<= value end))
-                          do (setf found t (plpgsql-variable-value variable) value)
-                          ,@actions))))
-      (flet ((run-loop (assignments)
-               (for-values delta when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
-                           do (return))))
-        (let ((source (and (if reverse-p (>= start end) (<= start end))
-                           (plpgsql-direct-for-assignment-source statements))))
-          (cond (source
-                 (check-for-interrupts)
-                 (let ((target (plpgsql-target-variable (getf (first statements) :name)))
-                       (source-type (plpgsql-variable-type source)))
-                   (for-values delta do (check-for-interrupts)
-                               (assign-plpgsql-variable target (plpgsql-variable-value source) source-type))))
-                ((null *plpgsql-routine*) (run-loop nil))
-                (t
-                 (let ((count (length statements)))
-                   (if (<= count 32)
-                       (let ((assignments (make-array count :initial-element nil)))
-                         ;; The cache holds bindings for this loop entry. Only the
-                         ;; loop body receives it and no plan retains the vector.
-                         (declare (dynamic-extent assignments))
-                         (run-loop assignments))
-                       (run-loop (make-array count :initial-element nil)))))))))
-    (setf (plpgsql-variable-value *plpgsql-found-variable*) found)))
+    (when entered-p
+      (with-plpgsql-variable-pool-scope
+        (let* ((delta (if reverse-p (- step) step))
+               (label (getf ast :label))
+               (variable (borrow-plpgsql-variable :name (getf ast :name) :qualifier label
+                                                  :type :int4 :typmod -1))
+               (*plpgsql-variables* (cons variable *plpgsql-variables*))
+               (statements (getf ast :statements))
+               (source (plpgsql-direct-for-assignment-source statements)))
+          (with-plpgsql-loop-context (label :integer-for t)
+            (if source
+                (execute-plpgsql-for-assignment variable start end delta (first statements) source)
+                (call-with-plpgsql-loop-assignments
+                 statements
+                 (lambda (assignments)
+                   (run-plpgsql-integer-range
+                    variable start end delta
+                    (lambda () (execute-plpgsql-loop-body stream statements assignments))))))))))
+    (setf (plpgsql-variable-value *plpgsql-found-variable*) entered-p)))
 
 (defun execute-do-statement (stream ast)
   "Execute a PL/pgSQL statement in the surrounding transaction."
@@ -326,22 +386,17 @@
                                          :then :else)))
           (execute-do-statement stream statement)))
     (:do-loop
-        (let* ((condition (getf ast :condition))
-               (statements (getf ast :statements))
-               (assignments (when *plpgsql-routine* (make-array (length statements) :initial-element nil))))
+        (let ((condition (getf ast :condition))
+              (statements (getf ast :statements)))
           (with-plpgsql-loop-context ((getf ast :label))
-            (loop while (or (null condition) (true-p (eval-plpgsql-expression condition t)))
-                  when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
-                    do (return)))))
+            (call-with-plpgsql-loop-assignments
+             statements
+             (lambda (assignments)
+               (loop while (or (null condition) (true-p (eval-plpgsql-expression condition t)))
+                     when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
+                       do (return)))))))
     (:do-integer-for (execute-plpgsql-integer-for stream ast))
-    ((:do-exit :do-continue)
-     (let* ((label (getf ast :label))
-            (tag (if label (cdr (assoc label *plpgsql-control-labels* :test #'equal))
-                     *plpgsql-loop-tag*)))
-       (unless tag (validate-plpgsql-exit-target ast nil))
-       (when (or (null (getf ast :condition))
-                 (true-p (eval-plpgsql-expression (getf ast :condition) t)))
-         (throw tag (getf ast :type)))))
+    ((:do-exit :do-continue) (execute-plpgsql-loop-control ast))
     (:do-assign
         (let ((variable (plpgsql-target-variable (getf ast :name))))
           (multiple-value-bind (value type) (eval-plpgsql-expression (getf ast :expression))
@@ -420,7 +475,7 @@
   "Execute a validated block with a fresh procedural frame."
   (with-plpgsql-variable-pool-scope
     (let* ((qualifier (plpgsql-invocation-label routine))
-           (exit-tag (cons nil nil))
+           (exit-tag (list :block))
            (*plpgsql-routine* routine)
            (*plpgsql-row-count* 0)
            (*plpgsql-result-receiver* receive)

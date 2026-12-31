@@ -26,8 +26,6 @@
 (defvar *plpgsql-expected-record-fields* nil
   "Column definitions supplied by the FROM caller of the current RECORD routine.")
 
-(defvar *plpgsql-loop-tag* nil)
-
 (defun own-plpgsql-syntax (syntax)
   "Detach syntax that may be retained or mutated after leaving the procedural executor.
 Stored routines share the validated control-flow tree. Anonymous blocks already
@@ -273,6 +271,16 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                 (eval-expr typed #()))
             (expr-type typed))))
 
+(declaim (inline plpgsql-integer-fits-p))
+
+(defun plpgsql-integer-fits-p (value source target)
+  "Recognize an integer assignment or loop bound needing no copy or conversion."
+  (and (member source '(:int2 :int4 :int8))
+       (case target
+         (:int2 (typep value '(signed-byte 16)))
+         (:int4 (typep value '(signed-byte 32)))
+         (:int8 (typep value '(signed-byte 64))))))
+
 (defun plpgsql-cast-value (value source target typmod)
   (cond ((eq value +null+) +null+)
         ((sql-assignment-coercion-p source target) (sql-cast-value value source target typmod))
@@ -309,11 +317,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
   "Store VALUE and update any positional alias. Fitting integers need no conversion."
   (let* ((target (plpgsql-variable-type variable))
          (coerced (if (or (eq value +null+)
-                          (and (member source '(:int2 :int4 :int8))
-                               (case target
-                                 (:int2 (typep value '(signed-byte 16)))
-                                 (:int4 (typep value '(signed-byte 32)))
-                                 (:int8 (typep value '(signed-byte 64))))))
+                          (plpgsql-integer-fits-p value source target))
                       value
                       (if (eq target :record)
                           (plpgsql-assign-record (copy-query-datum value) (plpgsql-variable-row-type-oid variable))

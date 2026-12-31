@@ -78,6 +78,7 @@
                (:file "t/rove/jsonb-storage-tests")
                (:file "t/rove/json-operator-tests")
                (:file "t/rove/sql-tests")
+               (:file "t/rove/plpgsql-tests")
                (:file "t/rove/catalog-tests")
                (:file "t/rove/protocol-tests")
                (:file "t/rove/extended-binary-tests")
