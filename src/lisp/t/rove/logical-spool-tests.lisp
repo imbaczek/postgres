@@ -488,6 +488,23 @@
                (rove:ok (logical-spool-failed-p spool))))
         (close-logical-spool spool))))
 
+(rove:deftest open-event-spool-rejects-readers-without-losing-writes
+    (dolist (visit (list (lambda (spool) (logical-spool-map-events spool #'identity))
+                         (lambda (spool) (call-with-logical-spool-reader spool 16 #'identity))
+                         (lambda (spool) (call-with-logical-spool-frames spool #'identity #'identity))))
+      (let ((spool (make-logical-spool))
+            (event (make-array 3 :element-type '(unsigned-byte 8) :initial-element 7)))
+        (unwind-protect
+             (progn
+               (logical-spool-append spool event)
+               (rove:ok (rove:signals (funcall visit spool) 'simple-error))
+               (rove:ok (not (logical-spool-visiting-p spool)))
+               (rove:ok (not (logical-spool-failed-p spool)))
+               (logical-spool-append spool (subseq event 0 1))
+               (logical-spool-seal spool)
+               (rove:ok (equalp (logical-spool-events-in-order spool) '(#(7 7 7) #(7)))))
+          (close-logical-spool spool)))))
+
 (rove:deftest spool-guard-distinguishes-rejection-and-partial-visits
     (dolist (mode '(:count :extent :exit :encode))
       (let* ((*logical-capture-memory-bytes* 65536)

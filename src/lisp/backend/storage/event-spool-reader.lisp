@@ -34,6 +34,7 @@ needs per-event checksums to detect a changed frame between pulls."
    spool
    (lambda ()
      (logical-spool-require-single-storage spool)
+     (logical-spool-check-readable spool)
      (let ((active t) (busy nil) (failed nil) (complete nil)
                       (thread sb-thread:*current-thread*)
                       (owner (logical-spool-owner spool)) (stream (logical-spool-stream spool))
@@ -142,9 +143,7 @@ FINISH receives the validated length and checksum at the end of the frame."
    spool
    (lambda ()
      (logical-spool-require-single-storage spool)
-     (when (or (logical-spool-failed-p spool) (not (logical-spool-sealed-p spool))
-               (logical-spool-closed-p spool))
-       (error "logical spool is not readable"))
+     (logical-spool-check-readable spool)
      (with-spool-failure-guard (spool)
        (let ((stream (logical-spool-stream spool)))
          (if stream

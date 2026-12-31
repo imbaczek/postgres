@@ -224,10 +224,14 @@ that borrows the payload until its next read."
       (sb-thread:with-mutex ((logical-spool-visit-lock spool))
         (setf (logical-spool-visiting-p spool) nil)))))
 
+(defun logical-spool-check-readable (spool)
+  "Reject premature visits before seeking or installing a failure guard."
+  (when (logical-spool-failed-p spool) (error "logical spool has failed"))
+  (unless (and (logical-spool-sealed-p spool) (not (logical-spool-closed-p spool)))
+    (error "logical spool is not readable")))
+
 (defun %logical-spool-map-events (spool function reuse-buffer-p)
   "Read and validate each event, retaining only one spilled event at a time."
-  (unless (and (logical-spool-sealed-p spool) (not (logical-spool-closed-p spool)))
-    (error "logical spool is not readable"))
   (let ((stream (logical-spool-stream spool))
         (checksums (logical-spool-prefix-checksums spool))
         (total 0) (remaining (logical-spool-count spool)) (buffer nil))
@@ -254,12 +258,12 @@ that borrows the payload until its next read."
   (values))
 
 (defun logical-spool-map-events (spool function &key reuse-buffer-p)
-  "Visit verified events in order, permanently rejecting this spool after an error.
+  "Visit verified events in order, rejecting further use after an incomplete visit.
 With REUSE-BUFFER-P, FUNCTION must consume event bytes before returning."
   (call-with-logical-spool-visit
    spool
    (lambda ()
-     (when (logical-spool-failed-p spool) (error "logical spool has failed"))
+     (logical-spool-check-readable spool)
      (with-spool-failure-guard (spool)
        (%logical-spool-map-events spool function reuse-buffer-p))))
   (values))
