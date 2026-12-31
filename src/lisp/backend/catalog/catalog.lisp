@@ -2,31 +2,9 @@
 
 (in-package #:pg)
 
-(defstruct pg-column
-  name
-  type              ; :int4 | :int8 | :varchar
-  typmod            ; n+4 for varchar(n), else -1
-  attnum
-  notnull
-  not-null-constraint
-  default-sequence-name
-  default-expression
-  default-sql
-  storage
-  collation-oid
-  (missing-value +null+)
-  dropped-p)
-
-(defun pg-column-effective-storage (column)
-  "Return COLUMN's explicit storage policy or its type default."
-  (or (pg-column-storage column) (sql-type-storage-code (pg-column-type column))))
-
-;; Optional metadata owned by one pg-class, modeling the TOAST table and its
-;; index identities (as in catalog/toasting.c).  This scaffold does not create
-;; relations or implement external-value storage; the OIDs and relfilenodes are
-;; distinct identities, and relfrozenxid belongs to the TOAST heap.
-
 (defstruct pg-toast
+  "Separate heap and index identities for one relation's TOAST storage.
+RELFROZENXID belongs to the TOAST heap."
   oid relfilenode index-oid index-relfilenode relfrozenxid vacuum-page-estimate)
 
 (defstruct pg-foreign-key

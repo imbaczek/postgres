@@ -108,6 +108,10 @@
      (:file "utils/adt/hash-bytes")
      (:file "utils/adt/uuid")
      (:file "utils/adt/varbit")
+     (:file "catalog/pg-attribute")
+     (:file "access/heap/heap_scalar")
+     (:file "access/heap/heapam")
+     (:file "utils/adt/array-storage")
      (:module "access"
       :serial t
       :components
@@ -128,7 +132,15 @@
        (:module "heap"
         :serial t
         :components ((:file "visibilitymap")
-                     (:file "heapam")))
+                     (:file "heap_fsm")
+                     (:file "heap_varlena")
+                     (:file "heap_form")
+                     (:file "heap_deform")
+                     (:file "heap_visibility")
+                     (:file "heap_insert")
+                     (:file "heap_update")
+                     (:file "heap_delete")
+                     (:file "heap_scan")))
        (:file "vacuum/vacuum-redo")
        (:module "btree"
         :serial t
@@ -173,7 +185,6 @@
                    (:file "partdesc")
                    (:file "partmaint")
                    (:file "partprune")))
-     (:file "utils/adt/array-storage")
      (:file "utils/adt/trigram")
      (:file "utils/adt/jsonb-gin")
      (:module "access/gin"
