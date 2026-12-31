@@ -121,7 +121,11 @@ def race_page_delete(connections, counters, case):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         if counters:
-            page_control(counters, "(page-test-arm)", "ARMED")
+            delete_pids = [writer.backend_pid]
+            if not claim and case not in ("update-neighbor", "extension", "cancel"):
+                delete_pids.append(rival.backend_pid)
+            pids = " ".join(map(str, delete_pids))
+            page_control(counters, f"(page-test-arm {pids})", "ARMED")
         completed = False
         try:
             if counters:
@@ -307,7 +311,10 @@ def shared_heap_writers(connections, counters, phase, commit=True):
     if not vacuum:
         writer.query("BEGIN")
     sql = f"DELETE FROM {table} WHERE id=1 RETURNING id"
-    other = f"DELETE FROM {table} WHERE id={n if phase == 'disjoint' else 2} RETURNING id"
+    # Pair a batchable projection with a scalar DELETE on a different page.
+    # Both must reach installation under their own content locks.
+    other = (f"DELETE FROM {table} WHERE id={n} RETURNING id + 0" if phase == "disjoint"
+             else f"DELETE FROM {table} WHERE id=2 RETURNING id")
     tag = rival_tag = "DELETE 1"
     expected = [[str(i), str(i)] for i in range(2, n)]
     if vacuum:

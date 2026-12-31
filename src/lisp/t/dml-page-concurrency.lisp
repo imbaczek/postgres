@@ -43,8 +43,8 @@ A second scalar DELETE records its block while the first is still stopped."
 
 (defun dml-test-arm (pid name phase)
   "Resolve the idle backend's target before the SQL statement starts.
-Interpose only in this test image. Use the same heap primitive in both
-sessions so the disjoint-page check observes both content locks."
+Hook DELETE at installation, after it has taken the content lock and before
+publication. A batched RETURNING can prepare tuple headers without that lock."
   (assert (null *dml-test-gate*))
   (let* ((*backend* (lookup-backend pid))
          (table (with-catalog-read-lock (resolve-table-or-error name)))
@@ -54,7 +54,7 @@ sessions so the disjoint-page check observes both content locks."
                    (pg-class-relfilenode table)))
          (symbol (ecase phase
                    ((:insert :update :toast :extension) 'publish-heap-insert-page)
-                   ((:disjoint :claim :cancel) 'write-heap-delete-header)
+                   ((:disjoint :claim :cancel) 'install-heap-claims)
                    ((:vacuum :undo) 'call-with-heap-page-content)))
          (saved (symbol-function symbol))
          (gate (make-dml-test-gate :owner *backend* :phase phase :node node :indexes indexes
@@ -68,10 +68,8 @@ sessions so the disjoint-page check observes both content locks."
                (funcall saved lock
                         (lambda () (dml-test-pause gate) (funcall function))
                         try-earlier-p)))
-            (publish-heap-insert-page
-             (lambda (&rest args) (dml-test-pause gate) (apply saved args)))
             (otherwise
-             (lambda (&rest args) (multiple-value-prog1 (apply saved args) (dml-test-pause gate)))))))
+             (lambda (&rest args) (dml-test-pause gate) (apply saved args))))))
   :armed)
 
 (defun dml-test-await-pause ()

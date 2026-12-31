@@ -52,7 +52,7 @@ def exercise_writer(process, root, connection, fast):
             (when (and *backend* (= (backend-pid *backend*) {backend_pid}))
               (with-open-file (out {json.dumps(str(ready) + '.tmp')} :direction :output
                                    :if-exists :supersede)
-                (format out "~d ~s" xid (backend-xid *backend*)))
+                  (format out "~d ~s ~d" xid (backend-xid *backend*) *wal-end-lsn*))
               (sb-posix:rename {json.dumps(str(ready) + '.tmp')} {json.dumps(str(ready))})
               (loop repeat 600 until (probe-file {json.dumps(str(release))})
                     do (sleep 0.05)
@@ -72,7 +72,7 @@ def exercise_writer(process, root, connection, fast):
     actor.start()
     try:
         wait_for(ready.exists)
-        xid, owner = ready.read_text().split()
+        xid, owner, assigned_lsn = ready.read_text().split()
         assert xid == owner, (xid, owner)
         control(process, root / 'control.sock', f'''
           (let ((backend (sb-thread:with-mutex (*backend-registry-lock*)
@@ -85,12 +85,14 @@ def exercise_writer(process, root, connection, fast):
         assert outcome and outcome != ['unexpected success'], outcome
         # The frontend may close before sending a FATAL frame. Cleanup is checked
         # independently through the server's control REPL and durable CLOG.
+        # Only reservation advances WAL at assignment. Both aborts log an outcome.
         control(process, root / 'control.sock', f'''
           (assert (null *active-xids*))
           (assert (zerop (hash-table-count *logical-capture-xid-modes*)))
           (assert (= (clog-get {xid}) +clog-aborted+))
           (assert (not *wal-poisoned*))
-          (assert ({'=' if fast else '<'} *owner-test-before* *wal-end-lsn*))
+          (assert ({'=' if fast else '<'} *owner-test-before* {assigned_lsn}))
+          (assert (< {assigned_lsn} *wal-end-lsn*))
           (assert (sb-thread:with-mutex (*backend-registry-lock*)
                     (null (gethash {backend_pid} *backend-registry*))))''')
         print(f'{"cached" if fast else "reserved"} XID {xid}: cleanup passed {outcome}', flush=True)
@@ -110,9 +112,9 @@ def main():
         port = reservation.getsockname()[1]
     print(f'artifacts={root}', flush=True)
     with (root / 'server.log').open('w') as log:
-        process = subprocess.Popen([str(BASE / 'pg-lisp.sh'), '-D', str(root / 'data'),
-                                    '-p', str(port), '--control-socket', str(root / 'control.sock')],
-                                   stdout=log, stderr=log)
+        command = [str(BASE / 'pg-lisp.sh'), '-D', str(root / 'data'),
+                   '-p', str(port), '--control-socket', str(root / 'control.sock')]
+
         def connect():
             return psycopg2.connect(host='127.0.0.1', port=port, user='postgres',
                                     dbname='postgres', connect_timeout=2)
@@ -128,13 +130,26 @@ def main():
             except psycopg2.OperationalError:
                 return False
 
-        try:
+        def wait_for_owner():
             wait_for(ready, 120)
             assert int((root / 'data/postmaster.pid').read_text().splitlines()[0]) == process.pid
+
+        def stop_cleanly():
+            process.send_signal(signal.SIGINT)
+            assert process.wait(30) == 0, f'unclean shutdown: {root}'
+
+        process = subprocess.Popen(command, stdout=log, stderr=log)
+        try:
+            wait_for_owner()
             with closing(connect()) as connection:
                 connection.autocommit = True
                 with connection.cursor() as cursor:
                     cursor.execute('CREATE TABLE owner_test (id integer)')
+            # CREATE TABLE reserves a batch. Restart at its durable upper bound
+            # so the first writer must reserve and the second can reuse it.
+            stop_cleanly()
+            process = subprocess.Popen(command, stdout=log, stderr=log)
+            wait_for_owner()
             for fast in (False, True):
                 connection = connect()
                 connection.autocommit = True
@@ -145,8 +160,7 @@ def main():
                     cursor.execute('SELECT count(*) FROM owner_test')
                     assert cursor.fetchone() == (0,)
                     cursor.execute('INSERT INTO owner_test VALUES (2)')
-            process.send_signal(signal.SIGINT)
-            assert process.wait(30) == 0, f'unclean shutdown: {root}'
+            stop_cleanly()
             print('PASS: SQL ownership cleanup and clean source shutdown', flush=True)
         finally:
             if process.poll() is None:

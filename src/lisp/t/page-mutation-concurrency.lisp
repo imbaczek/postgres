@@ -30,8 +30,10 @@ record the rival's exact page so the test cannot pass on a different layout."
           (unless (sb-thread:wait-on-semaphore (page-test-gate-release gate) :timeout 15)
             (error "timed out waiting to release private DELETE"))))))
 
-(defun page-test-arm ()
-  (assert (and (not *page-test-gate*) (not *lock-observation*)))
+(defun page-test-arm (&rest delete-pids)
+  "Observe private DELETE preparation only. A rival scalar UPDATE also
+uses PREPARE-HEAP-CLAIMS to set xmax while it holds the page mutex."
+  (assert (and delete-pids (not *page-test-gate*) (not *lock-observation*)))
   (let* ((prepare (symbol-function 'prepare-heap-claims))
          (gate (make-page-test-gate :prepare prepare)))
     (setf *page-test-gate* gate
@@ -40,7 +42,9 @@ record the rival's exact page so the test cannot pass on a different layout."
           (lambda (node block page items xid cid &optional successors moving-p)
             (multiple-value-prog1
                 (funcall prepare node block page items xid cid successors moving-p)
-              (unless (or successors moving-p) (page-test-pause gate node block))))))
+              (when (and *backend* (member (backend-pid *backend*) delete-pids)
+                         (not successors) (not moving-p))
+                (page-test-pause gate node block))))))
   :armed)
 
 (defun page-test-map (changes)
