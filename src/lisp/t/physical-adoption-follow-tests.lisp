@@ -140,9 +140,8 @@
            (ok (signals (pg::physical-adoption-check-no-install root)))))
        :fork-distance 0)))
 
-(defun adoption-follow-run-child (root directory log &key start cut (occurrence 1) partial)
-  (let* ((source (asdf:system-source-directory "pg"))
-         (command (if start
+(defun adoption-follow-run-child (cache root directory log &key start cut (occurrence 1) partial)
+  (let* ((command (if start
                       (format nil "(pg::physical-adoption-follow-start owner #P~s)" (namestring directory))
                       "(pg::physical-adoption-follow-resume owner)"))
          (code (format nil
@@ -156,52 +155,43 @@
                                      (when (and (eq point ~s) (= ~d (incf seen)))
                                        (sb-posix:kill (sb-posix:getpid) 9))))
                              ~a)))"
-                       (namestring root) (when partial 1) cut occurrence command))
-         (process (sb-ext:run-program
-                   "/usr/bin/env"
-                   (list (format nil "XDG_CACHE_HOME=/tmp/pg-adoption-follow-crash-cache-~d" (sb-posix:getpid))
-                         (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                         "sbcl" "--noinform" "--disable-debugger" "--non-interactive"
-                         "--eval" "(require :asdf)" "--eval" "(asdf:load-system \"pg\")"
-                         "--eval" code)
-                   :wait t :output log :error :output :if-output-exists :supersede)))
-    (unwind-protect
-         (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-      (sb-ext:process-close process))))
+                       (namestring root) (when partial 1) cut occurrence command)))
+    (physical-test-run-child cache log code)))
 
 (deftest adoption-follow-recovers-sigkill-with-fresh-ownership
-    (dolist (scenario '((:after-follow-journal-rename 1 nil)
-                        (:after-follow-move 2 nil)
-                        (:after-follow-move 5 nil)
-                        (:after-follow-move 8 nil)
-                        (:after-follow-move 10 nil)
-                        (:after-follow-progress-write-chunk 1 t)
-                        (:after-follow-progress-fsync 11 nil)))
-      (call-with-adoption-follow-transaction-fixture
-       (lambda (root owner handoff directory)
-         (declare (ignore handoff))
-         (with-physical-store-directory (logs)
-           (let ((root-inode (pg::physical-adoption-owner-inode owner))
-                 (lock-inode (pg::physical-adoption-owner-lock-inode owner))
-                 (log (merge-pathnames "child.log" logs)))
-             (setf (pg::physical-adoption-owner-active-p owner) nil)
-             (close (pg::physical-adoption-owner-lock owner))
-             (ok (equal '(:signaled 9)
-                        (adoption-follow-run-child root directory log :start t
-                                                                      :cut (first scenario) :occurrence (second scenario)
-                                                                      :partial (third scenario)))
-                 (format nil "~s" scenario))
-             (ok (equal '(:exited 0) (adoption-follow-run-child root directory log))
-                 (format nil "~s" scenario))
-             (pg::call-with-physical-adoption-owner
-              root
-              (lambda (recovered)
-                (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
-                (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
-                (let ((state (pg::physical-adoption-follow-read recovered)))
-                  (ok (= 11 (getf state :step)))
-                  (ok (= 11 (pg::physical-adoption-follow-validate recovered state)))))))))
-       :fork-distance 0)))
+    (with-physical-child-cache (cache)
+      (dolist (scenario '((:after-follow-journal-rename 1 nil)
+                          (:after-follow-move 2 nil)
+                          (:after-follow-move 5 nil)
+                          (:after-follow-move 8 nil)
+                          (:after-follow-move 10 nil)
+                          (:after-follow-progress-write-chunk 1 t)
+                          (:after-follow-progress-fsync 11 nil)))
+        (call-with-adoption-follow-transaction-fixture
+         (lambda (root owner handoff directory)
+           (declare (ignore handoff))
+           (with-physical-store-directory (logs)
+             (let ((root-inode (pg::physical-adoption-owner-inode owner))
+                   (lock-inode (pg::physical-adoption-owner-lock-inode owner))
+                   (log (merge-pathnames "child.log" logs)))
+               (setf (pg::physical-adoption-owner-active-p owner) nil)
+               (close (pg::physical-adoption-owner-lock owner))
+               (ok (equal '(:signaled 9)
+                          (adoption-follow-run-child cache root directory log :start t
+                                                                              :cut (first scenario) :occurrence (second scenario)
+                                                                              :partial (third scenario)))
+                   (format nil "~s" scenario))
+               (ok (equal '(:exited 0) (adoption-follow-run-child cache root directory log))
+                   (format nil "~s" scenario))
+               (pg::call-with-physical-adoption-owner
+                root
+                (lambda (recovered)
+                  (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
+                  (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
+                  (let ((state (pg::physical-adoption-follow-read recovered)))
+                    (ok (= 11 (getf state :step)))
+                    (ok (= 11 (pg::physical-adoption-follow-validate recovered state)))))))))
+         :fork-distance 0))))
 
 (deftest adoption-active-store-check-closes-interrupted-open-handoffs
     (call-with-adoption-follow-transaction-fixture

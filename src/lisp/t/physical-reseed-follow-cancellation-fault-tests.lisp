@@ -376,45 +376,43 @@
       (append (butlast arguments 2) (list "--eval" (write-to-string form))))))
 
 (deftest reseed-cancellation-recovers-sigkill-cuts-in-fresh-images
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "cancel-cache.XXXXXX" cache-root))))))
-        (dolist (cut '(:before-follow-temporary-create :after-follow-temporary-create
-                       :after-follow-write-chunk :after-follow-temporary-fsync
-                       :before-follow-rename :after-follow-rename
-                       :after-follow-directory-fsync :after-follow-readback))
-          (call-with-reseed-follow-installed-fixture
-           (lambda (root stage incoming quarantine plan)
-             (declare (ignore stage incoming quarantine plan))
-             (let ((pending nil)
-                   (marker (merge-pathnames
-                            (format nil "cancel-~(~a~).marker" cut) cache-root))
-                   (log (merge-pathnames
-                         (format nil "cancellation-recovery-~(~a~).log" cut) cache-root)))
-               (pg::call-with-physical-reseed-follow-configuration-owner
-                root
-                (lambda (owner)
-                  (let ((record (reseed-follow-intent-test-record
-                                 (pg::physical-reseed-follow-initial-record owner) root)))
-                    (pg::physical-reseed-follow-publish-intent owner record)
-                    (setf pending (pg::physical-reseed-follow-cancellation-begin-record record)))))
-               (let ((pid (run-retirement-intent-test-crash-child
-                           root cut cache marker :timeout 1200
-                           :argument-builder #'cancellation-test-crash-child-arguments)))
-                 (ok (plusp pid))
-                 (with-open-file (input marker)
-                   (let ((*read-eval* nil) (*package* (find-package :cl-user)))
-                     (ok (equal (list pid cut) (read input)))
-                     (ok (eq :eof (read input nil :eof))))))
-               (let* ((temporary (merge-pathnames "physical-reseed.follow.tmp" root))
-                      (partial (member cut '(:after-follow-temporary-create :after-follow-write-chunk)))
-                      (before (when (probe-file temporary) (lineage-test-bytes temporary)))
-                      (final (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root))))
-                 (multiple-value-bind (status pid)
-                     (reseed-follow-store-run-child
-                      root log
-                      (format nil
-                              "(format t \"~%CANCELLATION-RECOVERY-CHILD ~~d ~~s~%\" (sb-posix:getpid) '~s)
+    (with-physical-child-cache (cache cache-root)
+      (dolist (cut '(:before-follow-temporary-create :after-follow-temporary-create
+                     :after-follow-write-chunk :after-follow-temporary-fsync
+                     :before-follow-rename :after-follow-rename
+                     :after-follow-directory-fsync :after-follow-readback))
+        (call-with-reseed-follow-installed-fixture
+         (lambda (root stage incoming quarantine plan)
+           (declare (ignore stage incoming quarantine plan))
+           (let ((pending nil)
+                 (marker (merge-pathnames
+                          (format nil "cancel-~(~a~).marker" cut) cache-root))
+                 (log (merge-pathnames
+                       (format nil "cancellation-recovery-~(~a~).log" cut) cache-root)))
+             (pg::call-with-physical-reseed-follow-configuration-owner
+              root
+              (lambda (owner)
+                (let ((record (reseed-follow-intent-test-record
+                               (pg::physical-reseed-follow-initial-record owner) root)))
+                  (pg::physical-reseed-follow-publish-intent owner record)
+                  (setf pending (pg::physical-reseed-follow-cancellation-begin-record record)))))
+             (let ((pid (run-retirement-intent-test-crash-child
+                         root cut cache marker :timeout 1200
+                         :argument-builder #'cancellation-test-crash-child-arguments)))
+               (ok (plusp pid))
+               (with-open-file (input marker)
+                 (let ((*read-eval* nil) (*package* (find-package :cl-user)))
+                   (ok (equal (list pid cut) (read input)))
+                   (ok (eq :eof (read input nil :eof))))))
+             (let* ((temporary (merge-pathnames "physical-reseed.follow.tmp" root))
+                    (partial (member cut '(:after-follow-temporary-create :after-follow-write-chunk)))
+                    (before (when (probe-file temporary) (lineage-test-bytes temporary)))
+                    (final (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root))))
+               (multiple-value-bind (status pid)
+                   (reseed-follow-store-run-child
+                    root log
+                    (format nil
+                            "(format t \"~%CANCELLATION-RECOVERY-CHILD ~~d ~~s~%\" (sb-posix:getpid) '~s)
                              (finish-output)
                              (assert (handler-case
                                          (progn (pg::physical-reseed-check-before-pid) nil)
@@ -426,38 +424,38 @@
                                        (error () t)))
                              (format t \"~%CANCELLATION-RECOVERY-VERIFIED ~~d ~~s~%\" (sb-posix:getpid) '~s)
                              (finish-output)"
-                              cut (namestring root)
-                              (cond
-                                (partial
-                                 "(assert (handler-case
+                            cut (namestring root)
+                            (cond
+                              (partial
+                               "(assert (handler-case
                                             (progn (pg::physical-reseed-follow-recover-cancellation owner) nil)
                                           (error () t)))")
-                                ((eq cut :before-follow-temporary-create)
-                                 (format nil "(assert (equal '~a (pg::physical-reseed-follow-begin-cancellation owner)))"
-                                         (pg::physical-bootstrap-manifest-text pending)))
-                                (t
-                                 (format nil "(assert (equal '~a (pg::physical-reseed-follow-recover-cancellation owner)))"
-                                         (pg::physical-bootstrap-manifest-text pending))))
-                              cut)
-                      cache)
-                   (write-string (uiop:read-file-string log))
-                   (format t "~%CANCELLATION-RECOVERY-VERIFIED-CHILD ~d ~s ~s~%" pid status cut)
-                   (finish-output)
-                   (ok (plusp pid))
-                   (ok (equal '(:exited 0) status))
-                   (ok (search (format nil "CANCELLATION-RECOVERY-CHILD ~d ~s" pid cut)
-                               (uiop:read-file-string log)))
-                   (ok (search (format nil "CANCELLATION-RECOVERY-VERIFIED ~d ~s" pid cut)
-                               (uiop:read-file-string log))))
-                 (if partial
-                     (progn
-                       (ok (equalp before (lineage-test-bytes temporary)))
-                       (ok (equalp final (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root)))))
-                     (progn
-                       (ok (equal pending
-                                  (pg::physical-reseed-follow-decode
-                                   (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root)))))
-                       (ok (not (probe-file temporary)))))))))))))
+                              ((eq cut :before-follow-temporary-create)
+                               (format nil "(assert (equal '~a (pg::physical-reseed-follow-begin-cancellation owner)))"
+                                       (pg::physical-bootstrap-manifest-text pending)))
+                              (t
+                               (format nil "(assert (equal '~a (pg::physical-reseed-follow-recover-cancellation owner)))"
+                                       (pg::physical-bootstrap-manifest-text pending))))
+                            cut)
+                    cache)
+                 (write-string (uiop:read-file-string log))
+                 (format t "~%CANCELLATION-RECOVERY-VERIFIED-CHILD ~d ~s ~s~%" pid status cut)
+                 (finish-output)
+                 (ok (plusp pid))
+                 (ok (equal '(:exited 0) status))
+                 (ok (search (format nil "CANCELLATION-RECOVERY-CHILD ~d ~s" pid cut)
+                             (uiop:read-file-string log)))
+                 (ok (search (format nil "CANCELLATION-RECOVERY-VERIFIED ~d ~s" pid cut)
+                             (uiop:read-file-string log))))
+               (if partial
+                   (progn
+                     (ok (equalp before (lineage-test-bytes temporary)))
+                     (ok (equalp final (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root)))))
+                   (progn
+                     (ok (equal pending
+                                (pg::physical-reseed-follow-decode
+                                 (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root)))))
+                     (ok (not (probe-file temporary))))))))))))
 
 (deftest reseed-cancellation-authority-rejects-noncanonical-constructor-bytes
     (call-with-reseed-cancellation-test-fixture

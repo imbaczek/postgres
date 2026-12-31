@@ -44,3 +44,30 @@
         (ok (handler-case (progn (physical-test-child-command argv) nil) (error () t)))))
   (let ((*physical-test-plain-cache* #p"relative-cache/"))
     (ok (handler-case (progn (physical-test-child-command '("owned-sbcl")) nil) (error () t)))))
+
+(deftest physical-child-cache-follows-the-compiler-qualification
+    (let ((argv '("owned-sbcl" "--eval" "(values)")) (path nil))
+      (catch 'stop
+        (with-physical-child-cache (cache)
+          (setf path cache)
+          (ok (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat (namestring cache))))))
+          (let* ((*physical-test-plain-cache* nil)
+                 (command (physical-test-child-command argv cache)))
+            (ok (equal argv (cddr command)))
+            (ok (search (namestring cache) (second command))))
+          (let* ((*physical-test-plain-cache* #p"/verified/")
+                 (command (physical-test-child-command argv cache)))
+            (ok (equal command (physical-test-child-command argv)))
+            (ok (search "/verified/" (second command))))
+          (throw 'stop nil)))
+      (ok (and path (not (probe-file path))))))
+
+(deftest physical-child-rejects-missing-qualified-output-before-compiling
+    (with-physical-child-cache (cache root)
+      (let* ((*physical-test-plain-cache* cache)
+             (log (merge-pathnames "guard.log" root))
+             (status (physical-test-run-child cache log "(error \"unreached\")")))
+        (ok (eq :exited (first status)))
+        (ok (not (zerop (second status))))
+        (ok (search "Unqualified compilation in physical child" (uiop:read-file-string log)))
+        (ok (null (directory (merge-pathnames "**/*.fasl" cache)))))))

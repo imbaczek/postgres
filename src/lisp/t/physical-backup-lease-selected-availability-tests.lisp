@@ -587,87 +587,81 @@
           bootstrap-present))
 
 (deftest selected-startup-recovers-real-process-kills-at-loss-and-install-boundaries
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp
-                     (namestring (merge-pathnames "selected-recovery.XXXXXX" cache-root))))))
-        (dolist (allocated '(nil t))
-          (dolist (closing '(nil t))
-            (dolist (cut '(:before-file-fsync :after-file-fsync
-                           :before-directory-fsync :after-directory-fsync
-                           :before-startup-pin-install :after-startup-pin-install))
-              (call-with-backup-lease-selected-observation-fixture
-               (lambda (root parent pin row)
-                 (declare (ignore row))
-                 (backup-lease-selected-startup-add-suffix pin)
-                 (delete-file (pg::wal-segment-path 0))
-                 (let ((parent-before (lineage-test-bytes
-                                       (pg::physical-backup-lease-path (getf parent :request)))))
-                   (dolist (purpose '(:cut :recover))
-                     (let* ((log (merge-pathnames
-                                  (format nil "selected-~(~a~)-~(~a~).log" cut purpose) root))
-                            (body (selected-startup-recovery-child-body
-                                   parent pin allocated closing cut
-                                   (if (eq purpose :cut)
-                                       (selected-startup-recovery-cut-setup
-                                        (pg::physical-source-pin-name pin) cut)
-                                       "(values)")
-                                   (if (eq purpose :cut)
-                                       "(error \"selected startup failed to reach its crash cut\")"
-                                       (selected-startup-recovery-verification)))))
-                       (multiple-value-bind (result pid)
-                           (reseed-follow-store-run-child root log body cache)
-                         (format t "~a" (uiop:read-file-string log))
-                         (format t "SELECTED-UNAVAILABLE-CHILD-OWNED ~s~%"
-                                 (list pid (namestring root) allocated closing cut purpose result))
-                         (ok (equal (if (eq purpose :cut) '(:signaled 9) '(:exited 0)) result)
-                             (format nil "~s ~s ~a" cut purpose log))))
-                     (ok (equalp parent-before
-                                 (lineage-test-bytes
-                                  (pg::physical-backup-lease-path (getf parent :request))))))))
-               allocated closing)))))))
-
-(deftest selected-startup-recovers-unlinked-bootstrap-debt-after-later-wal-loss
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp
-                     (namestring (merge-pathnames "selected-bootstrap.XXXXXX" cache-root))))))
-        (dolist (allocated '(nil t))
-          (dolist (cut '(:after-release-unlink :after-release-directory-fsync))
+    (with-physical-child-cache (cache)
+      (dolist (allocated '(nil t))
+        (dolist (closing '(nil t))
+          (dolist (cut '(:before-file-fsync :after-file-fsync
+                         :before-directory-fsync :after-directory-fsync
+                         :before-startup-pin-install :after-startup-pin-install))
             (call-with-backup-lease-selected-observation-fixture
              (lambda (root parent pin row)
                (declare (ignore row))
-               (let* ((request (getf parent :request))
-                      (parent-before (lineage-test-bytes (pg::physical-backup-lease-path request)))
-                      (setup
-                        (format nil
-                                "(setf pg::*physical-source-test-hook*
-                                     (lambda (point candidate)
-                                       (when (and (eq point ~s)
-                                                  (equal ~s (pg::physical-source-pin-name candidate)))
-                                         (stop-at-cut))))"
-                                cut (getf request :name))))
+               (backup-lease-selected-startup-add-suffix pin)
+               (delete-file (pg::wal-segment-path 0))
+               (let ((parent-before (lineage-test-bytes
+                                     (pg::physical-backup-lease-path (getf parent :request)))))
                  (dolist (purpose '(:cut :recover))
                    (let* ((log (merge-pathnames
-                                (format nil "bootstrap-~(~a~)-~(~a~).log" cut purpose) root))
+                                (format nil "selected-~(~a~)-~(~a~).log" cut purpose) root))
                           (body (selected-startup-recovery-child-body
-                                 parent pin allocated t cut
-                                 (if (eq purpose :cut) setup "(values)")
+                                 parent pin allocated closing cut
                                  (if (eq purpose :cut)
-                                     "(error \"bootstrap cleanup failed to reach its crash cut\")"
-                                     (selected-startup-recovery-verification nil))
-                                 (if (eq purpose :cut) 152 192))))
+                                     (selected-startup-recovery-cut-setup
+                                      (pg::physical-source-pin-name pin) cut)
+                                     "(values)")
+                                 (if (eq purpose :cut)
+                                     "(error \"selected startup failed to reach its crash cut\")"
+                                     (selected-startup-recovery-verification)))))
                      (multiple-value-bind (result pid)
                          (reseed-follow-store-run-child root log body cache)
                        (format t "~a" (uiop:read-file-string log))
                        (format t "SELECTED-UNAVAILABLE-CHILD-OWNED ~s~%"
-                               (list pid (namestring root) allocated t cut purpose result))
+                               (list pid (namestring root) allocated closing cut purpose result))
                        (ok (equal (if (eq purpose :cut) '(:signaled 9) '(:exited 0)) result)
                            (format nil "~s ~s ~a" cut purpose log))))
                    (ok (equalp parent-before
-                               (lineage-test-bytes (pg::physical-backup-lease-path request))))
-                   (ok (not (probe-file (pg::physical-source-pin-path (getf request :name)))))
-                   (when (eq purpose :cut)
-                     (backup-lease-selected-startup-add-suffix pin)
-                     (delete-file (pg::wal-segment-path 0))))))
-             allocated t))))))
+                               (lineage-test-bytes
+                                (pg::physical-backup-lease-path (getf parent :request))))))))
+             allocated closing))))))
+
+(deftest selected-startup-recovers-unlinked-bootstrap-debt-after-later-wal-loss
+    (with-physical-child-cache (cache)
+      (dolist (allocated '(nil t))
+        (dolist (cut '(:after-release-unlink :after-release-directory-fsync))
+          (call-with-backup-lease-selected-observation-fixture
+           (lambda (root parent pin row)
+             (declare (ignore row))
+             (let* ((request (getf parent :request))
+                    (parent-before (lineage-test-bytes (pg::physical-backup-lease-path request)))
+                    (setup
+                      (format nil
+                              "(setf pg::*physical-source-test-hook*
+                                     (lambda (point candidate)
+                                       (when (and (eq point ~s)
+                                                  (equal ~s (pg::physical-source-pin-name candidate)))
+                                         (stop-at-cut))))"
+                              cut (getf request :name))))
+               (dolist (purpose '(:cut :recover))
+                 (let* ((log (merge-pathnames
+                              (format nil "bootstrap-~(~a~)-~(~a~).log" cut purpose) root))
+                        (body (selected-startup-recovery-child-body
+                               parent pin allocated t cut
+                               (if (eq purpose :cut) setup "(values)")
+                               (if (eq purpose :cut)
+                                   "(error \"bootstrap cleanup failed to reach its crash cut\")"
+                                   (selected-startup-recovery-verification nil))
+                               (if (eq purpose :cut) 152 192))))
+                   (multiple-value-bind (result pid)
+                       (reseed-follow-store-run-child root log body cache)
+                     (format t "~a" (uiop:read-file-string log))
+                     (format t "SELECTED-UNAVAILABLE-CHILD-OWNED ~s~%"
+                             (list pid (namestring root) allocated t cut purpose result))
+                     (ok (equal (if (eq purpose :cut) '(:signaled 9) '(:exited 0)) result)
+                         (format nil "~s ~s ~a" cut purpose log))))
+                 (ok (equalp parent-before
+                             (lineage-test-bytes (pg::physical-backup-lease-path request))))
+                 (ok (not (probe-file (pg::physical-source-pin-path (getf request :name)))))
+                 (when (eq purpose :cut)
+                   (backup-lease-selected-startup-add-suffix pin)
+                   (delete-file (pg::wal-segment-path 0))))))
+           allocated t)))))

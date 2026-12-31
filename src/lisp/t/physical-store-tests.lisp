@@ -1,16 +1,6 @@
 ;;;; Durable receive progress must survive loss of the receiver process.
 (in-package #:pg-physical-tests)
 
-(defun call-with-physical-store-directory (function)
-  (let ((root (merge-pathnames (format nil "pg-physical-store-~d-~a/" (sb-posix:getpid) (gensym))
-                               (uiop:temporary-directory))))
-    (ensure-directories-exist (merge-pathnames "dummy" root))
-    (unwind-protect (funcall function root)
-      (uiop:delete-directory-tree root :validate t :if-does-not-exist :ignore))))
-
-(defmacro with-physical-store-directory ((root) &body body)
-  `(call-with-physical-store-directory (lambda (,root) ,@body)))
-
 (defun sample-physical-record (&optional (start 0))
   (pg::wal-encode-record pg::+wal-record-batch-start+ 0 start (empty-octets)))
 
@@ -1016,11 +1006,8 @@
         (pg::physical-store-close (pg::physical-store-open root 123 1 :create t))
         (multiple-value-bind (output errors status)
             (uiop:run-program
-             (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit"
-                   "--no-userinit" "--script"
-                   (namestring (asdf:system-relative-pathname
-                                "pg" "t/physical-store-crash-child.lisp"))
-                   (namestring root) (symbol-name point))
+             (physical-test-script-command "t/physical-store-crash-child.lisp"
+                                           (namestring root) (symbol-name point))
              :output :string :error-output :string :ignore-error-status t)
           (declare (ignore errors))
           (ok (not (zerop status)) (format nil "child unexpectedly succeeded: ~a" output))

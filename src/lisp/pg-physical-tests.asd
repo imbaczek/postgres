@@ -4,6 +4,7 @@
   :around-compile "pg-test-compilation:around-compile"
   :serial t
   :components ((:file "t/physical-tests")
+               (:file "t/support/physical-child")
                (:file "t/physical-child-command-tests")
                (:file "t/physical-store-tests")
                (:file "t/physical-pid-tests")

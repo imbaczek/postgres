@@ -362,60 +362,38 @@
              (ok (not (pg::physical-adoption-path-present-p (merge-pathnames "physical-reseed.follow" root))))))))))
 
 (defun reseed-follow-store-run-child (root log body cache)
-  (let* ((source (asdf:system-source-directory "pg"))
-         (code (format nil "(let ((pg::*pgdata* #P~s)) ~a)" (namestring root) body))
-         (process nil))
-    (unwind-protect
-         (progn
-           (sb-sys:without-interrupts
-             (setf process
-                   (sb-ext:run-program
-                    "/usr/bin/env"
-                    (list (format nil "XDG_CACHE_HOME=~a" (namestring cache))
-                          (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                          (or (uiop:getenv "SBCL") (namestring sb-ext:*runtime-pathname*))
-                          "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
-                          "--eval" "(require :asdf)" "--eval" "(asdf:load-system \"pg\")" "--eval" code)
-                    :wait nil :output log :error :output :if-output-exists :supersede)))
-           (sb-ext:process-wait process)
-           (values (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-                   (sb-ext:process-pid process)))
-      (when process
-        (when (sb-ext:process-alive-p process)
-          (sb-ext:process-kill process 9)
-          (sb-ext:process-wait process))
-        (sb-ext:process-close process)))))
+  (physical-test-run-child
+   cache log
+   (format nil "(let ((pg::*pgdata* #P~s)) ~a)" (namestring root) body)))
 
 (deftest reseed-follow-intent-recovers-actual-sigkill-cuts-in-fresh-images
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "intent-cache.XXXXXX" cache-root))))))
-        (dolist (cut '(:before-follow-temporary-create :after-follow-temporary-create :after-follow-write-chunk
-                       :after-follow-temporary-fsync :before-follow-rename :after-follow-rename
-                       :after-follow-directory-fsync :after-follow-readback))
-          (call-with-reseed-follow-installed-fixture
-           (lambda (root stage incoming quarantine plan)
-             (declare (ignore stage incoming plan))
-             (let* ((log (merge-pathnames "intent-child.log" cache-root))
-                    (paths (list (pg::physical-reseed-attempt-path root)
-                                 (pg::physical-reseed-install-path root)
-                                 (merge-pathnames "postmaster.pid" quarantine)
-                                 (merge-pathnames "physical-recovery.control" root)))
-                    (before (mapcar (lambda (path)
-                                      (list path (lineage-test-bytes path)
-                                            (pg::physical-reseed-file-facts (sb-posix:lstat (namestring path)))))
-                                    paths))
-                    (generation nil))
-               (pg::call-with-physical-reseed-follow-owner
-                root (lambda (owner)
-                       (setf generation (getf (reseed-follow-intent-test-record
-                                               (pg::physical-reseed-follow-initial-record owner) root)
-                                              :generations))))
-               (let ((status
-                       (reseed-follow-store-run-child
-                        root log
-                        (format nil
-                                "(pg::call-with-physical-reseed-follow-owner #P~s
+    (with-physical-child-cache (cache cache-root)
+      (dolist (cut '(:before-follow-temporary-create :after-follow-temporary-create :after-follow-write-chunk
+                     :after-follow-temporary-fsync :before-follow-rename :after-follow-rename
+                     :after-follow-directory-fsync :after-follow-readback))
+        (call-with-reseed-follow-installed-fixture
+         (lambda (root stage incoming quarantine plan)
+           (declare (ignore stage incoming plan))
+           (let* ((log (merge-pathnames "intent-child.log" cache-root))
+                  (paths (list (pg::physical-reseed-attempt-path root)
+                               (pg::physical-reseed-install-path root)
+                               (merge-pathnames "postmaster.pid" quarantine)
+                               (merge-pathnames "physical-recovery.control" root)))
+                  (before (mapcar (lambda (path)
+                                    (list path (lineage-test-bytes path)
+                                          (pg::physical-reseed-file-facts (sb-posix:lstat (namestring path)))))
+                                  paths))
+                  (generation nil))
+             (pg::call-with-physical-reseed-follow-owner
+              root (lambda (owner)
+                     (setf generation (getf (reseed-follow-intent-test-record
+                                             (pg::physical-reseed-follow-initial-record owner) root)
+                                            :generations))))
+             (let ((status
+                     (reseed-follow-store-run-child
+                      root log
+                      (format nil
+                              "(pg::call-with-physical-reseed-follow-owner #P~s
                                  (lambda (owner)
                                    (let ((record (pg::physical-reseed-follow-initial-record owner))
                                          (pg::*physical-reseed-follow-write-limit* 257)
@@ -425,16 +403,16 @@
                                              (when (eq point ~s) (sb-posix:kill (sb-posix:getpid) 9)))))
                                      (setf (getf record :generations) '~a)
                                      (pg::physical-reseed-follow-publish-intent owner record))))"
-                                (namestring root) cut (pg::physical-bootstrap-manifest-text generation))
-                        cache)))
-                 (ok (equal '(:signaled 9) status) (format nil "intent SIGKILL ~s ~a" cut log)))
-               (let* ((temporary (merge-pathnames "physical-reseed.follow.tmp" root))
-                      (bytes (when (pg::physical-adoption-path-present-p temporary) (lineage-test-bytes temporary)))
-                      (status
-                        (reseed-follow-store-run-child
-                         root log
-                         (format nil
-                                 "(assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil) (error () t)))
+                              (namestring root) cut (pg::physical-bootstrap-manifest-text generation))
+                      cache)))
+               (ok (equal '(:signaled 9) status) (format nil "intent SIGKILL ~s ~a" cut log)))
+             (let* ((temporary (merge-pathnames "physical-reseed.follow.tmp" root))
+                    (bytes (when (pg::physical-adoption-path-present-p temporary) (lineage-test-bytes temporary)))
+                    (status
+                      (reseed-follow-store-run-child
+                       root log
+                       (format nil
+                               "(assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil) (error () t)))
                                 (pg::call-with-physical-reseed-follow-owner #P~s
                                   (lambda (owner)
                                     (cond
@@ -449,20 +427,20 @@
                                          (assert (eq :preparing (getf (first (getf record :generations)) :phase)))
                                          (assert (equal record (pg::physical-reseed-follow-read owner))))))))
                                 (assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil) (error () t)))"
-                                 (namestring root) cut cut)
-                         cache)))
-                 (ok (equal '(:exited 0) status) (format nil "fresh intent recovery ~s ~a" cut log))
-                 (when (member cut '(:after-follow-temporary-create :after-follow-write-chunk))
-                   (let ((unchanged (equalp bytes (lineage-test-bytes temporary))))
-                     (ok unchanged))))
-               (let ((unchanged
-                       (every (lambda (entry)
-                                (and (equalp (second entry) (lineage-test-bytes (first entry)))
-                                     (equal (third entry)
-                                            (pg::physical-reseed-file-facts
-                                             (sb-posix:lstat (namestring (first entry)))))))
-                              before)))
-                 (ok unchanged)))))))))
+                               (namestring root) cut cut)
+                       cache)))
+               (ok (equal '(:exited 0) status) (format nil "fresh intent recovery ~s ~a" cut log))
+               (when (member cut '(:after-follow-temporary-create :after-follow-write-chunk))
+                 (let ((unchanged (equalp bytes (lineage-test-bytes temporary))))
+                   (ok unchanged))))
+             (let ((unchanged
+                     (every (lambda (entry)
+                              (and (equalp (second entry) (lineage-test-bytes (first entry)))
+                                   (equal (third entry)
+                                          (pg::physical-reseed-file-facts
+                                           (sb-posix:lstat (namestring (first entry)))))))
+                            before)))
+               (ok unchanged))))))))
 
 (deftest reseed-follow-intent-refuses-an-equal-but-replaced-final-before-rename
     (call-with-reseed-follow-installed-fixture

@@ -85,9 +85,8 @@
          (pg::physical-store-close store)
          (multiple-value-bind (output errors status)
              (uiop:run-program
-              (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-                    (namestring (asdf:system-relative-pathname "pg" "t/physical-store-rewind-crash-child.lisp"))
-                    (namestring root) (symbol-name point))
+              (physical-test-script-command "t/physical-store-rewind-crash-child.lisp"
+                                            (namestring root) (symbol-name point))
               :output :string :error-output :string :ignore-error-status t)
            (ok (not (zerop status)))
            (ok (probe-file (merge-pathnames "rewind-crash.marker" root))
@@ -668,9 +667,8 @@
               (pg::physical-store-close store)))
           (multiple-value-bind (output errors status)
               (uiop:run-program
-               (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-                     (namestring (asdf:system-relative-pathname "pg" "t/physical-store-history-crash-child.lisp"))
-                     (namestring root) mode (symbol-name point))
+               (physical-test-script-command "t/physical-store-history-crash-child.lisp"
+                                             (namestring root) mode (symbol-name point))
                :output :string :error-output :string :ignore-error-status t)
             (ok (not (zerop status)) (format nil "~a ~a: unexpectedly succeeded" mode point))
             (ok (probe-file (merge-pathnames "history-crash.marker" root))

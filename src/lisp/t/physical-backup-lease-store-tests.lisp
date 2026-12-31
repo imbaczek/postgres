@@ -323,71 +323,54 @@
                  (ok (or (null actual) (eq :interrupted (getf actual :phase))))))))))))
 
 (defun backup-lease-store-run-child (root log body cache)
-  (let ((stat (sb-posix:lstat (string-right-trim "/" (namestring cache)))))
-    (unless (and (sb-posix:s-isdir (sb-posix:stat-mode stat))
-                 (= (sb-posix:geteuid) (sb-posix:stat-uid stat))
-                 (zerop (logand #o077 (sb-posix:stat-mode stat))))
-      (error "child verification cache requires an owned private directory")))
-  (let* ((source (asdf:system-source-directory "pg"))
-         (code (format nil
-                       "(let ((pg::*pgdata* #P~s)
-                              (pg::*catalog* (pg::make-catalog :cluster-identity \"backup-lease-codec\"))
-                              (pg::*wal-insert-timeline* 2))
-                          ~a)"
-                       (namestring root) body))
-         (process (sb-ext:run-program
-                   "/usr/bin/env"
-                   (list (format nil "XDG_CACHE_HOME=~a" (namestring cache))
-                         (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                         "sbcl" "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
-                         "--eval" "(require :asdf)" "--eval" "(asdf:load-system \"pg\")"
-                         "--eval" code)
-                   :wait t :output log :error :output :if-output-exists :supersede)))
-    (unwind-protect
-         (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-      (sb-ext:process-close process))))
+  (physical-test-run-child
+   cache log
+   (format nil
+           "(let ((pg::*pgdata* #P~s)
+                  (pg::*catalog* (pg::make-catalog :cluster-identity \"backup-lease-codec\"))
+                  (pg::*wal-insert-timeline* 2))
+              ~a)"
+           (namestring root) body)))
 
 (deftest backup-lease-store-recovers-real-sigkill-and-reopens-in-a-fresh-image
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "child-cache.XXXXXX" cache-root))))))
-        (dolist (point '(:before-write :after-write :after-file-fsync :after-rename
-                         :after-directory-fsync :before-memory))
-          (dolist (phase '(:requested :closing))
-            (call-with-backup-lease-store-fixture
-             (lambda (root)
-               (let* ((record (backup-lease-test-record))
-                      (log (merge-pathnames "lease-child.log" root)))
-                 (when (eq phase :closing)
-                   (setf (getf record :phase) :closing (getf record :outcome) :aborted))
-                 (let ((result
-                         (backup-lease-store-run-child
-                          root log
-                          (format nil
-                                  "(setf pg::*physical-backup-lease-test-hook*
+    (with-physical-child-cache (cache)
+      (dolist (point '(:before-write :after-write :after-file-fsync :after-rename
+                       :after-directory-fsync :before-memory))
+        (dolist (phase '(:requested :closing))
+          (call-with-backup-lease-store-fixture
+           (lambda (root)
+             (let* ((record (backup-lease-test-record))
+                    (log (merge-pathnames "lease-child.log" root)))
+               (when (eq phase :closing)
+                 (setf (getf record :phase) :closing (getf record :outcome) :aborted))
+               (let ((result
+                       (backup-lease-store-run-child
+                        root log
+                        (format nil
+                                "(setf pg::*physical-backup-lease-test-hook*
                                    (lambda (point value)
                                      (declare (ignore value))
                                      (when (eq point ~s) (sb-posix:kill (sb-posix:getpid) 9))))
                              (pg::physical-backup-lease-publish nil '~a)"
-                                  point (pg::physical-bootstrap-manifest-text record)) cache)))
-                   (ok (equal '(:signaled 9) result) (format nil "~s/~s; ~a" phase point log)))
-                 (let* ((path (pg::physical-backup-lease-path (getf record :request)))
-                        (present (probe-file path))
-                        (expected (when present (if (eq phase :requested) :interrupted :closing)))
-                        (result
-                          (backup-lease-store-run-child
-                           root log
-                           (format nil
-                                   "(pg::physical-backup-lease-load-records)
+                                point (pg::physical-bootstrap-manifest-text record)) cache)))
+                 (ok (equal '(:signaled 9) result) (format nil "~s/~s; ~a" phase point log)))
+               (let* ((path (pg::physical-backup-lease-path (getf record :request)))
+                      (present (probe-file path))
+                      (expected (when present (if (eq phase :requested) :interrupted :closing)))
+                      (result
+                        (backup-lease-store-run-child
+                         root log
+                         (format nil
+                                 "(pg::physical-backup-lease-load-records)
                               (let ((record (gethash ~s pg::*physical-backup-lease-records*)))
                                 (assert (eq ~s (getf record :phase))))"
-                                   (backup-lease-store-test-name record) expected) cache)))
-                   (ok (equal '(:exited 0) result) (format nil "fresh reopen; ~a" log))
-                   (pg::physical-backup-lease-load-records)
-                   (let ((actual (gethash (backup-lease-store-test-name record)
-                                          pg::*physical-backup-lease-records*)))
-                     (ok (eq expected (getf actual :phase)))
-                     (when actual
-                       (ok (intake-fails-p
-                            (lambda () (pg::physical-backup-lease-publish actual
-                                                                          (backup-lease-test-record))))))))))))))))
+                                 (backup-lease-store-test-name record) expected) cache)))
+                 (ok (equal '(:exited 0) result) (format nil "fresh reopen; ~a" log))
+                 (pg::physical-backup-lease-load-records)
+                 (let ((actual (gethash (backup-lease-store-test-name record)
+                                        pg::*physical-backup-lease-records*)))
+                   (ok (eq expected (getf actual :phase)))
+                   (when actual
+                     (ok (intake-fails-p
+                          (lambda () (pg::physical-backup-lease-publish actual
+                                                                        (backup-lease-test-record)))))))))))))))

@@ -1,10 +1,5 @@
 ;;;; Task-owned subprocess for receive-store SIGKILL durability boundaries.
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-(asdf:load-system "pg")
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (let* ((args (uiop:command-line-arguments))
        (root (pathname (first args)))
        (point (find (second args)

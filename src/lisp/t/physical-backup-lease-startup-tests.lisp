@@ -334,66 +334,64 @@
           operation))
 
 (deftest backup-lease-handoff-recovers-process-kills-with-successor-retention
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "handoff-cache.XXXXXX" cache-root))))))
-        (dolist (cut (append
-                      (loop for phase in '(:closing :closed)
-                            append (loop for point in '(:before-write :after-write :after-file-fsync
-                                                        :after-rename :after-directory-fsync :before-memory)
-                                         collect (list :lease phase point)))
-                      (loop for point in '(:before-release-unlink :after-release-unlink
-                                           :after-release-directory-fsync)
-                            collect (list :pin nil point))))
-          (call-with-backup-lease-authority-fixture
-           (lambda (root)
-             (multiple-value-bind (record bootstrap) (backup-lease-authority-prepare t)
-               (declare (ignore bootstrap))
-               (backup-lease-startup-save-origin record)
-               (let* ((pin (backup-lease-startup-prepare-successor record))
-                      (request (getf record :request))
-                      (name (pg::physical-source-pin-name pin))
-                      (image (pg::physical-source-pin-encode pin))
-                      (successor (list :name name :anchor-digest
-                                       (pg::physical-follow-anchor-digest
-                                        (pg::physical-follow-pin-anchor pin))))
-                      (log (merge-pathnames "handoff-child.log" root))
-                      (operation
-                        (format nil
-                                "(setf ~a
+    (with-physical-child-cache (cache)
+      (dolist (cut (append
+                    (loop for phase in '(:closing :closed)
+                          append (loop for point in '(:before-write :after-write :after-file-fsync
+                                                      :after-rename :after-directory-fsync :before-memory)
+                                       collect (list :lease phase point)))
+                    (loop for point in '(:before-release-unlink :after-release-unlink
+                                         :after-release-directory-fsync)
+                          collect (list :pin nil point))))
+        (call-with-backup-lease-authority-fixture
+         (lambda (root)
+           (multiple-value-bind (record bootstrap) (backup-lease-authority-prepare t)
+             (declare (ignore bootstrap))
+             (backup-lease-startup-save-origin record)
+             (let* ((pin (backup-lease-startup-prepare-successor record))
+                    (request (getf record :request))
+                    (name (pg::physical-source-pin-name pin))
+                    (image (pg::physical-source-pin-encode pin))
+                    (successor (list :name name :anchor-digest
+                                     (pg::physical-follow-anchor-digest
+                                      (pg::physical-follow-pin-anchor pin))))
+                    (log (merge-pathnames "handoff-child.log" root))
+                    (operation
+                      (format nil
+                              "(setf ~a
                                   (lambda (point value)
                                     (when (and (eq point ~s) ~a)
                                       (sb-posix:kill (sb-posix:getpid) 9))))
                                (pg::physical-backup-lease-handoff request successor)"
-                                (if (eq (first cut) :lease)
-                                    "pg::*physical-backup-lease-test-hook*"
-                                    "pg::*physical-source-test-hook*")
-                                (third cut)
-                                (if (eq (first cut) :lease)
-                                    (format nil "(eq (getf value :phase) ~s)" (second cut))
-                                    "(equal (pg::physical-source-pin-name value) (getf request :name))")))
-                      (result (backup-lease-store-run-child
-                               root log (backup-lease-handoff-child-body request successor operation) cache)))
-                 (ok (equal '(:signaled 9) result) (format nil "~s; ~a" cut log))
-                 (ok (equalp image (pg::physical-source-pin-encode
-                                    (pg::physical-source-pin-read-retirement name))))
-                 (let ((recovered
-                         (backup-lease-store-run-child
-                          root log
-                          (backup-lease-handoff-child-body
-                           request successor
-                           "(let ((closed (pg::physical-backup-lease-handoff request successor))
+                              (if (eq (first cut) :lease)
+                                  "pg::*physical-backup-lease-test-hook*"
+                                  "pg::*physical-source-test-hook*")
+                              (third cut)
+                              (if (eq (first cut) :lease)
+                                  (format nil "(eq (getf value :phase) ~s)" (second cut))
+                                  "(equal (pg::physical-source-pin-name value) (getf request :name))")))
+                    (result (backup-lease-store-run-child
+                             root log (backup-lease-handoff-child-body request successor operation) cache)))
+               (ok (equal '(:signaled 9) result) (format nil "~s; ~a" cut log))
+               (ok (equalp image (pg::physical-source-pin-encode
+                                  (pg::physical-source-pin-read-retirement name))))
+               (let ((recovered
+                       (backup-lease-store-run-child
+                        root log
+                        (backup-lease-handoff-child-body
+                         request successor
+                         "(let ((closed (pg::physical-backup-lease-handoff request successor))
                                 (pin (gethash (getf successor :name) pg::*physical-source-pins*)))
                             (assert (eq :closed (getf closed :phase)))
                             (assert (eq :handed-off (getf closed :outcome)))
                             (assert (equal successor (getf closed :successor)))
                             (assert (not (probe-file (pg::physical-source-pin-path (getf request :name)))))
                             (assert (= 152 (gethash pin pg::*wal-snapshot-retention-pins*))))")
-                          cache)))
-                   (ok (equal '(:exited 0) recovered) (format nil "fresh handoff recovery ~s; ~a" cut log)))
-                 (ok (equalp image (pg::physical-source-pin-encode
-                                    (pg::physical-source-pin-read-retirement name))))
-                 (ok (not (probe-file (pg::physical-source-pin-path (getf request :name)))))))))))))
+                        cache)))
+                 (ok (equal '(:exited 0) recovered) (format nil "fresh handoff recovery ~s; ~a" cut log)))
+               (ok (equalp image (pg::physical-source-pin-encode
+                                  (pg::physical-source-pin-read-retirement name))))
+               (ok (not (probe-file (pg::physical-source-pin-path (getf request :name))))))))))))
 
 (deftest backup-lease-standby-handoff-recovers-a-disk-only-successor
     (call-with-backup-lease-authority-fixture

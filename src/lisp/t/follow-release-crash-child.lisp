@@ -1,10 +1,5 @@
 ;;;; Owned subprocess for follow-pin deletion and cold retry.
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-(asdf:load-system "pg")
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (defun follow-release-crash-main ()
   (let* ((args (uiop:command-line-arguments))
          (pg::*pgdata* (pathname (first args)))

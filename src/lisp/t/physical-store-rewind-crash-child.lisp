@@ -1,27 +1,5 @@
 ;;;; Owned subprocess for receive rewind crash cuts.
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-
-(defvar *physical-child-pg-compilations* 0)
-
-(defmethod asdf:perform :before ((operation asdf:compile-op) (component asdf:cl-source-file))
-  ;; Count every source compilation, including dependencies, so a zero count
-  ;; conservatively checks the expected cache in this fresh child.
-  (declare (ignore operation component))
-  (incf *physical-child-pg-compilations*))
-
-(let ((start (get-internal-real-time)) (cpu (get-internal-run-time)))
-  (asdf:load-system "pg")
-  (format t "~&CHILD-PG-LOAD wall=~,6f cpu=~,6f compiles=~d~%"
-          (/ (- (get-internal-real-time) start) internal-time-units-per-second)
-          (/ (- (get-internal-run-time) cpu) internal-time-units-per-second)
-          *physical-child-pg-compilations*)
-  (finish-output)
-  (when (uiop:getenv "PG_LISP_TEST_CHILD_CACHE_EXPECTED")
-    (assert (zerop *physical-child-pg-compilations*))))
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (defun physical-store-rewind-crash-main ()
   (let* ((args (uiop:command-line-arguments))
          (root (pathname (first args)))

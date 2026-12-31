@@ -214,11 +214,10 @@
                  pg::*physical-adoption-install-progress-write-limit* nil)
            (ok (= last (getf (pg::physical-adoption-install-resume owner) :step))))))))
 
-(defun adoption-install-run-child (root log &key cut (occurrence 1) publication partial)
-  (let* ((source (asdf:system-source-directory "pg"))
-         (code
-           (format nil
-                   "(pg::call-with-physical-adoption-owner #P~s
+(defun adoption-install-run-child (cache root log &key cut (occurrence 1) publication partial)
+  (let ((code
+          (format nil
+                  "(pg::call-with-physical-adoption-owner #P~s
                      (lambda (owner)
                        (let ((seen 0) (finished 0))
                          (setf pg::*physical-adoption-install-progress-write-limit* ~s
@@ -232,54 +231,43 @@
                                    (sb-posix:kill (sb-posix:getpid) 9))
                                  (when (eq point :after-attempt-readback) (incf finished))))
                          (pg::physical-adoption-install-resume owner))))"
-                   (namestring root) (when partial 1) (when partial 1) cut publication publication occurrence))
-         (process
-           (sb-ext:run-program
-            "/usr/bin/env"
-            (list (format nil "XDG_CACHE_HOME=/tmp/pg-adoption-install-crash-cache-~d" (sb-posix:getpid))
-                  (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                  "sbcl" "--noinform" "--disable-debugger" "--eval" "(require :asdf)"
-                  "--eval" (format nil "(asdf:load-asd #P~s)" (namestring (merge-pathnames "pg.asd" source)))
-                  "--eval" "(asdf:load-system \"pg\")"
-                  "--eval" code "--eval" "(uiop:quit 0)")
-            :wait t :output log :error :output :if-output-exists :supersede)))
-    (unwind-protect
-         (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-      (sb-ext:process-close process))))
+                  (namestring root) (when partial 1) (when partial 1) cut publication publication occurrence)))
+    (physical-test-run-child cache log code)))
 
 (deftest adoption-install-recovers-after-sigkill-in-a-fresh-lisp
-    (dolist (scenario '((:after-attempt-write-chunk 1 t)
-                        (:after-attempt-rename 1 nil)
-                        (:after-evacuation-rename nil nil)
-                        (:after-move-source-fsync nil nil)
-                        (:after-progress-write-chunk nil t)
-                        (:after-installation-rename nil nil)
-                        (:after-attempt-write-chunk 2 t)
-                        (:after-attempt-rename 2 nil)))
-      (call-with-adoption-install-prepared-fixture
-       (lambda (root owner stage client workspace prepared)
-         (declare (ignore stage client workspace))
-         (with-physical-store-directory (logs)
-           (let* ((plan (getf prepared :plan))
-                  (log (merge-pathnames "child.log" logs))
-                  (root-inode (pg::physical-adoption-owner-inode owner))
-                  (lock-inode (pg::physical-adoption-owner-lock-inode owner)))
-             (setf (pg::physical-adoption-owner-active-p owner) nil)
-             (close (pg::physical-adoption-owner-lock owner))
-             (ok (equal '(:signaled 9)
-                        (adoption-install-run-child root log :cut (first scenario)
-                                                             :publication (second scenario) :partial (third scenario)))
-                 (format nil "~s" scenario))
-             (ok (equal '(:exited 0) (adoption-install-run-child root log)) (format nil "~s" scenario))
-             (pg::call-with-physical-adoption-owner
-              root
-              (lambda (recovered)
-                (let ((state (pg::physical-adoption-install-read recovered)))
-                  (ok (= (pg::physical-adoption-install-last-step plan) (getf state :step)))
-                  (ok (eq :installed (getf (pg::physical-adoption-attempt-read recovered) :phase)))
-                  (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
-                  (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
-                  (ok (integerp (pg::physical-adoption-install-validate recovered state))))))))))))
+    (with-physical-child-cache (cache)
+      (dolist (scenario '((:after-attempt-write-chunk 1 t)
+                          (:after-attempt-rename 1 nil)
+                          (:after-evacuation-rename nil nil)
+                          (:after-move-source-fsync nil nil)
+                          (:after-progress-write-chunk nil t)
+                          (:after-installation-rename nil nil)
+                          (:after-attempt-write-chunk 2 t)
+                          (:after-attempt-rename 2 nil)))
+        (call-with-adoption-install-prepared-fixture
+         (lambda (root owner stage client workspace prepared)
+           (declare (ignore stage client workspace))
+           (with-physical-store-directory (logs)
+             (let* ((plan (getf prepared :plan))
+                    (log (merge-pathnames "child.log" logs))
+                    (root-inode (pg::physical-adoption-owner-inode owner))
+                    (lock-inode (pg::physical-adoption-owner-lock-inode owner)))
+               (setf (pg::physical-adoption-owner-active-p owner) nil)
+               (close (pg::physical-adoption-owner-lock owner))
+               (ok (equal '(:signaled 9)
+                          (adoption-install-run-child cache root log :cut (first scenario)
+                                                                     :publication (second scenario) :partial (third scenario)))
+                   (format nil "~s" scenario))
+               (ok (equal '(:exited 0) (adoption-install-run-child cache root log)) (format nil "~s" scenario))
+               (pg::call-with-physical-adoption-owner
+                root
+                (lambda (recovered)
+                  (let ((state (pg::physical-adoption-install-read recovered)))
+                    (ok (= (pg::physical-adoption-install-last-step plan) (getf state :step)))
+                    (ok (eq :installed (getf (pg::physical-adoption-attempt-read recovered) :phase)))
+                    (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
+                    (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
+                    (ok (integerp (pg::physical-adoption-install-validate recovered state)))))))))))))
 
 (deftest adoption-install-makes-original-bytes-and-all-path-ancestors-durable-before-authority
     (call-with-adoption-proof-driver-fixture

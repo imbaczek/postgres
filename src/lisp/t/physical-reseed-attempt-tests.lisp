@@ -449,28 +449,26 @@
                 (ok (intake-fails-p #'pg::physical-reseed-check-before-pid))))))))))
 
 (deftest reseed-attempt-recovers-real-sigkill-in-a-fresh-image
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "reseed-cache.XXXXXX" cache-root))))))
-        (dolist (phase '(:premanifest :aborting :aborted))
-          (dolist (point '(:after-create :after-write :after-file-fsync :before-rename
-                           :after-rename :after-directory-fsync :before-readback :after-readback))
-            (call-with-reaped-reseed-pid
-             (lambda (pid)
-               (call-with-reseed-owner-directory
-                (lambda (root)
-                  (let* ((pid-path (reseed-test-write-pid root pid))
-                         (old-bytes (lineage-test-bytes pid-path))
-                         (old-inode (sb-posix:stat-ino (sb-posix:lstat (namestring pid-path))))
-                         (log (merge-pathnames "reseed-child.log" cache-root))
-                         (record nil))
-                    (pg::call-with-physical-reseed-owner
-                     root (lambda (owner) (setf record (reseed-attempt-test-record owner))))
-                    (let ((result
-                            (backup-lease-store-run-child
-                             root log
-                             (format nil
-                                     "(pg::call-with-physical-reseed-owner #P~s
+    (with-physical-child-cache (cache cache-root)
+      (dolist (phase '(:premanifest :aborting :aborted))
+        (dolist (point '(:after-create :after-write :after-file-fsync :before-rename
+                         :after-rename :after-directory-fsync :before-readback :after-readback))
+          (call-with-reaped-reseed-pid
+           (lambda (pid)
+             (call-with-reseed-owner-directory
+              (lambda (root)
+                (let* ((pid-path (reseed-test-write-pid root pid))
+                       (old-bytes (lineage-test-bytes pid-path))
+                       (old-inode (sb-posix:stat-ino (sb-posix:lstat (namestring pid-path))))
+                       (log (merge-pathnames "reseed-child.log" cache-root))
+                       (record nil))
+                  (pg::call-with-physical-reseed-owner
+                   root (lambda (owner) (setf record (reseed-attempt-test-record owner))))
+                  (let ((result
+                          (backup-lease-store-run-child
+                           root log
+                           (format nil
+                                   "(pg::call-with-physical-reseed-owner #P~s
                                         (lambda (owner)
                                           (let* ((record (pg::physical-reseed-attempt-copy '~a))
                                                  (previous (unless (eq ~s :premanifest)
@@ -487,16 +485,16 @@
                                                       (sb-posix:kill (sb-posix:getpid) 9))))
                                             (pg::physical-reseed-attempt-publish
                                              owner record :previous previous :receipt '~a))))"
-                                     (namestring root) (pg::physical-bootstrap-manifest-text record)
-                                     phase phase phase point
-                                     (pg::physical-bootstrap-manifest-text
-                                      (reseed-attempt-test-abort-receipt record))) cache)))
-                      (ok (equal '(:signaled 9) result) (format nil "~s/~s ~a" phase point log)))
-                    (let ((result
-                            (backup-lease-store-run-child
-                             root log
-                             (format nil
-                                     "(assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil)
+                                   (namestring root) (pg::physical-bootstrap-manifest-text record)
+                                   phase phase phase point
+                                   (pg::physical-bootstrap-manifest-text
+                                    (reseed-attempt-test-abort-receipt record))) cache)))
+                    (ok (equal '(:signaled 9) result) (format nil "~s/~s ~a" phase point log)))
+                  (let ((result
+                          (backup-lease-store-run-child
+                           root log
+                           (format nil
+                                   "(assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil)
                                                 (error (condition)
                                                   (search \"pending offline reseed\" (princ-to-string condition)))))
                                       (pg::call-with-physical-reseed-owner #P~s
@@ -508,7 +506,7 @@
                                               (assert (eq ~s (getf (pg::physical-reseed-attempt-recover owner) :phase))))))
                                       (assert (handler-case (progn (pg::physical-reseed-check-before-pid) nil)
                                                 (error () t)))"
-                                     (namestring root) point phase) cache)))
-                      (ok (equal '(:exited 0) result) (format nil "fresh reopen ~s/~s ~a" phase point log)))
-                    (ok (equalp old-bytes (lineage-test-bytes pid-path)))
-                    (ok (= old-inode (sb-posix:stat-ino (sb-posix:lstat (namestring pid-path)))))))))))))))
+                                   (namestring root) point phase) cache)))
+                    (ok (equal '(:exited 0) result) (format nil "fresh reopen ~s/~s ~a" phase point log)))
+                  (ok (equalp old-bytes (lineage-test-bytes pid-path)))
+                  (ok (= old-inode (sb-posix:stat-ino (sb-posix:lstat (namestring pid-path))))))))))))))

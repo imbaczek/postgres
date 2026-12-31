@@ -1149,9 +1149,8 @@
   (pg::physical-store-close store)
   (multiple-value-bind (output errors status)
       (uiop:run-program
-       (append (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-                     (namestring (asdf:system-relative-pathname "pg" "t/follow-pending-crash-child.lisp"))
-                     (namestring root) (namestring (pg::physical-store-directory store)) (symbol-name point))
+       (append (physical-test-script-command "t/follow-pending-crash-child.lisp"
+                                             (namestring root) (namestring (pg::physical-store-directory store)) (symbol-name point))
                (when rooted (list "rooted")))
        :output :string :error-output :string :ignore-error-status t)
     (ok (not (zerop status)))
@@ -1189,9 +1188,8 @@
            (follow-pending-proof-run-crash root store base point)
            (multiple-value-bind (output errors status)
                (uiop:run-program
-                (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-                      (namestring (asdf:system-relative-pathname "pg" "t/follow-pending-crash-child.lisp"))
-                      (namestring root) (namestring (pg::physical-store-directory store)) "VERIFY-SAME")
+                (physical-test-script-command "t/follow-pending-crash-child.lisp"
+                                              (namestring root) (namestring (pg::physical-store-directory store)) "VERIFY-SAME")
                 :output :string :error-output :string :ignore-error-status t)
              (ok (zerop status) (format nil "~a: ~a ~a" point output errors))
              (ok (search "same-timeline pending cold verification PASS" output)))
@@ -1258,9 +1256,8 @@
            (follow-pending-proof-run-crash root store base point t)
            (multiple-value-bind (output errors status)
                (uiop:run-program
-                (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-                      (namestring (asdf:system-relative-pathname "pg" "t/follow-pending-crash-child.lisp"))
-                      (namestring root) (namestring (pg::physical-store-directory store)) "VERIFY" "rooted")
+                (physical-test-script-command "t/follow-pending-crash-child.lisp"
+                                              (namestring root) (namestring (pg::physical-store-directory store)) "VERIFY" "rooted")
                 :output :string :error-output :string :ignore-error-status t)
              (ok (zerop status) (format nil "~a ~a" output errors))
              (ok (search "pending rooted cold verification PASS" output)))

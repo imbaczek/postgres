@@ -602,82 +602,79 @@
      nil t))
 
 (deftest selected-cleanup-recovers-real-kills-before-and-after-terminal-publication
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp
-                     (namestring (merge-pathnames "selected-cleanup.XXXXXX" cache-root))))))
-        (dolist (allocated '(nil t))
-          (dolist (absent '(nil t))
-            (dolist (cut '(:before-release-unlink :after-release-unlink
-                           :after-release-directory-fsync :after-release-memory
-                           :before-write :after-write :after-file-fsync
-                           :after-rename :after-directory-fsync :before-memory))
-              (call-with-backup-lease-selected-observation-fixture
-               (lambda (root parent pin row)
-                 (declare (ignore row))
-                 (let* ((request (getf parent :request))
-                        (name (pg::physical-source-pin-name pin))
-                        (path (pg::physical-source-pin-path name))
-                        (before nil))
-                   (pg::with-write-lock
-                     (pg::with-wal-publication-fence (begin-publication)
-                       (begin-publication)
-                       (if absent
-                           (progn
-                             (delete-file path)
-                             (pg::fsync-directory (pg::physical-source-pin-directory))
-                             (remhash name pg::*physical-source-pins*)
-                             (remhash pin pg::*wal-snapshot-retention-pins*))
-                           (progn
-                             (setf (pg::physical-source-pin-lost-p pin) t)
-                             (pg::physical-source-pin-save pin)
-                             (setf before (lineage-test-bytes path))))))
-                   (backup-lease-selected-startup-add-suffix pin)
-                   (pg::with-write-lock
-                     (sb-thread:with-mutex (pg::*wal-lock*)
-                       (delete-file (pg::wal-segment-path 0))))
-                   (dolist (purpose '(:cut :recover))
-                     (let* ((log (merge-pathnames
-                                  (format nil "cleanup-~(~a~)-~(~a~).log" cut purpose) root))
-                            (pin-cut (member cut '(:before-release-unlink :after-release-unlink
-                                                   :after-release-directory-fsync :after-release-memory)))
-                            (setup
-                              (if (eq purpose :recover)
-                                  "(values)"
-                                  (format nil
-                                          "(setf ~a
+    (with-physical-child-cache (cache)
+      (dolist (allocated '(nil t))
+        (dolist (absent '(nil t))
+          (dolist (cut '(:before-release-unlink :after-release-unlink
+                         :after-release-directory-fsync :after-release-memory
+                         :before-write :after-write :after-file-fsync
+                         :after-rename :after-directory-fsync :before-memory))
+            (call-with-backup-lease-selected-observation-fixture
+             (lambda (root parent pin row)
+               (declare (ignore row))
+               (let* ((request (getf parent :request))
+                      (name (pg::physical-source-pin-name pin))
+                      (path (pg::physical-source-pin-path name))
+                      (before nil))
+                 (pg::with-write-lock
+                   (pg::with-wal-publication-fence (begin-publication)
+                     (begin-publication)
+                     (if absent
+                         (progn
+                           (delete-file path)
+                           (pg::fsync-directory (pg::physical-source-pin-directory))
+                           (remhash name pg::*physical-source-pins*)
+                           (remhash pin pg::*wal-snapshot-retention-pins*))
+                         (progn
+                           (setf (pg::physical-source-pin-lost-p pin) t)
+                           (pg::physical-source-pin-save pin)
+                           (setf before (lineage-test-bytes path))))))
+                 (backup-lease-selected-startup-add-suffix pin)
+                 (pg::with-write-lock
+                   (sb-thread:with-mutex (pg::*wal-lock*)
+                     (delete-file (pg::wal-segment-path 0))))
+                 (dolist (purpose '(:cut :recover))
+                   (let* ((log (merge-pathnames
+                                (format nil "cleanup-~(~a~)-~(~a~).log" cut purpose) root))
+                          (pin-cut (member cut '(:before-release-unlink :after-release-unlink
+                                                 :after-release-directory-fsync :after-release-memory)))
+                          (setup
+                            (if (eq purpose :recover)
+                                "(values)"
+                                (format nil
+                                        "(setf ~a
                                                (lambda (point value)
                                                  (when (and (eq point ~s) ~a)
                                                    (stop-at-cut))))"
-                                          (if pin-cut "pg::*physical-source-test-hook*"
-                                              "pg::*physical-backup-lease-test-hook*")
-                                          cut
-                                          (if pin-cut
-                                              (format nil "(equal ~s (pg::physical-source-pin-name value))"
-                                                      (getf request :name))
-                                              "(eq :closed (getf value :phase))"))))
-                            (operation
-                              (if (eq purpose :recover)
-                                  (selected-cleanup-recovery-operation pin absent)
-                                  "(pg::physical-backup-lease-cleanup-selected
+                                        (if pin-cut "pg::*physical-source-test-hook*"
+                                            "pg::*physical-backup-lease-test-hook*")
+                                        cut
+                                        (if pin-cut
+                                            (format nil "(equal ~s (pg::physical-source-pin-name value))"
+                                                    (getf request :name))
+                                            "(eq :closed (getf value :phase))"))))
+                          (operation
+                            (if (eq purpose :recover)
+                                (selected-cleanup-recovery-operation pin absent)
+                                "(pg::physical-backup-lease-cleanup-selected
                                   (getf parent :request) (getf parent :successor))
                                  (error \"selected cleanup missed its crash cut\")")))
-                       (multiple-value-bind (result pid)
-                           (reseed-follow-store-run-child
-                            root log
-                            (selected-startup-recovery-child-body
-                             parent pin allocated t cut setup operation)
-                            cache)
-                         (format t "~a" (uiop:read-file-string log))
-                         (format t "SELECTED-CLEANUP-CHILD-OWNED ~s~%"
-                                 (list pid (namestring root) allocated absent cut purpose result))
-                         (ok (equal (if (eq purpose :cut) '(:signaled 9) '(:exited 0)) result)
-                             (format nil "~s ~s ~a" cut purpose log))))
-                     (if (eq purpose :cut)
-                         (ok (if absent (not (probe-file path))
-                                 (equalp before (lineage-test-bytes path))))
-                         (ok (not (probe-file path)))))))
-               allocated t)))))))
+                     (multiple-value-bind (result pid)
+                         (reseed-follow-store-run-child
+                          root log
+                          (selected-startup-recovery-child-body
+                           parent pin allocated t cut setup operation)
+                          cache)
+                       (format t "~a" (uiop:read-file-string log))
+                       (format t "SELECTED-CLEANUP-CHILD-OWNED ~s~%"
+                               (list pid (namestring root) allocated absent cut purpose result))
+                       (ok (equal (if (eq purpose :cut) '(:signaled 9) '(:exited 0)) result)
+                           (format nil "~s ~s ~a" cut purpose log))))
+                   (if (eq purpose :cut)
+                       (ok (if absent (not (probe-file path))
+                               (equalp before (lineage-test-bytes path))))
+                       (ok (not (probe-file path)))))))
+             allocated t))))))
 
 (deftest selected-cleanup-fences-sync-and-readback-failures
     (dolist (fault '(:bootstrap-sync :closed-file-sync :closed-directory-sync :closed-readback))

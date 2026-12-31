@@ -201,30 +201,28 @@
          (ok (not pg::*wal-poisoned*))))))
 
 (deftest backup-lease-allocation-store-recovers-real-sigkill-before-and-after-cancellation
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "allocation-cache.XXXXXX" cache-root))))))
-        (dolist (point '(:before-write :after-write :after-file-fsync :after-rename :after-directory-fsync))
-          (dolist (state '(:live :canceled))
-            (call-with-backup-lease-store-fixture
-             (lambda (root)
-               (let* ((parent (backup-lease-test-record :ready))
-                      (row (backup-lease-allocation-test-record))
-                      (log (merge-pathnames "allocation-child.log" root))
-                      (expected (if (member point '(:after-rename :after-directory-fsync))
-                                    state (when (eq state :canceled) :live))))
-                 (pg::with-write-lock
-                   (pg::with-wal-publication-fence (begin-publication)
-                     (begin-publication)
-                     (pg::physical-backup-lease-write parent)))
-                 (backup-lease-allocation-store-test-save-bootstrap parent)
-                 (when (eq state :canceled) (backup-lease-allocation-store-test-write row))
-                 (setf (getf row :state) state)
-                 (let ((result
-                         (backup-lease-store-run-child
-                          root log
-                          (format nil
-                                  "(setf pg::*physical-backup-lease-allocation-test-hook*
+    (with-physical-child-cache (cache)
+      (dolist (point '(:before-write :after-write :after-file-fsync :after-rename :after-directory-fsync))
+        (dolist (state '(:live :canceled))
+          (call-with-backup-lease-store-fixture
+           (lambda (root)
+             (let* ((parent (backup-lease-test-record :ready))
+                    (row (backup-lease-allocation-test-record))
+                    (log (merge-pathnames "allocation-child.log" root))
+                    (expected (if (member point '(:after-rename :after-directory-fsync))
+                                  state (when (eq state :canceled) :live))))
+               (pg::with-write-lock
+                 (pg::with-wal-publication-fence (begin-publication)
+                   (begin-publication)
+                   (pg::physical-backup-lease-write parent)))
+               (backup-lease-allocation-store-test-save-bootstrap parent)
+               (when (eq state :canceled) (backup-lease-allocation-store-test-write row))
+               (setf (getf row :state) state)
+               (let ((result
+                       (backup-lease-store-run-child
+                        root log
+                        (format nil
+                                "(setf pg::*physical-backup-lease-allocation-test-hook*
                                    (lambda (point value)
                                      (declare (ignore value))
                                      (when (eq point ~s) (sb-posix:kill (sb-posix:getpid) 9))))
@@ -232,14 +230,14 @@
                                    (pg::with-wal-publication-fence (begin-publication)
                                      (begin-publication)
                                      (pg::physical-backup-lease-allocation-write '~a)))"
-                                  point (pg::physical-bootstrap-manifest-text row))
-                          cache)))
-                   (ok (equal '(:signaled 9) result) (format nil "~s/~s; ~a" state point log)))
-                 (let ((result
-                         (backup-lease-store-run-child
-                          root log
-                          (format nil
-                                  "(pg::physical-backup-lease-load-records)
+                                point (pg::physical-bootstrap-manifest-text row))
+                        cache)))
+                 (ok (equal '(:signaled 9) result) (format nil "~s/~s; ~a" state point log)))
+               (let ((result
+                       (backup-lease-store-run-child
+                        root log
+                        (format nil
+                                "(pg::physical-backup-lease-load-records)
                                  (assert (equal '~a
                                    (gethash ~s pg::*physical-backup-lease-records*)))
                                  (let ((row (gethash ~s pg::*physical-backup-lease-allocations*)))
@@ -248,13 +246,13 @@
                                      (pg::physical-backup-lease-allocation-inventory)
                                    (declare (ignore paths))
                                    (assert (null temporaries)))"
-                                  (pg::physical-bootstrap-manifest-text parent)
-                                  (getf (getf parent :request) :name) (getf row :name) expected)
-                          cache)))
-                   (ok (equal '(:exited 0) result) (format nil "fresh reopen ~s/~s; ~a" state point log)))
-                 (pg::physical-backup-lease-load-records)
-                 (ok (eq expected
-                         (getf (gethash (getf row :name) pg::*physical-backup-lease-allocations*) :state)))))))))))
+                                (pg::physical-bootstrap-manifest-text parent)
+                                (getf (getf parent :request) :name) (getf row :name) expected)
+                        cache)))
+                 (ok (equal '(:exited 0) result) (format nil "fresh reopen ~s/~s; ~a" state point log)))
+               (pg::physical-backup-lease-load-records)
+               (ok (eq expected
+                       (getf (gethash (getf row :name) pg::*physical-backup-lease-allocations*) :state))))))))))
 
 (deftest backup-lease-allocation-startup-fail-stops-on-invalid-durable-coordinates
     (call-with-backup-lease-store-fixture

@@ -457,41 +457,39 @@
         (format nil "~s; ~a~%~a" cut log (subseq text (max 0 (- (length text) 4000)))))))
 
 (deftest backup-lease-allocation-recovery-survives-real-cleanup-process-kills
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "allocation-recovery.XXXXXX" cache-root))))))
-        (dolist (cut '((:allocation :after-directory-fsync)
-                       (:allocation :before-memory)
-                       (:pin :before-release-unlink)
-                       (:pin :after-release-unlink)
-                       (:pin :after-release-directory-fsync)
-                       (:pin :after-release-memory)))
-          (call-with-backup-lease-allocation-authority-fixture
-           (lambda (root parent row)
-             (pg::physical-backup-lease-allocation-publish nil row)
-             (let* ((pin (backup-lease-allocation-authority-save-pin row))
-                    (closing (pg::physical-backup-lease-copy parent))
-                    (name (getf row :name))
-                    (parent-name (getf (getf parent :request) :name))
-                    (log (merge-pathnames "allocation-recovery-child.log" root)))
-               (setf (pg::physical-follow-pin-stage pin) :retaining
-                     (pg::physical-source-pin-confirmed-lsn pin) nil
-                     (pg::physical-source-pin-restart-lsn pin) (getf (getf row :coordinates) :overlap-start)
-                     (getf closing :phase) :closing (getf closing :outcome) :aborted)
-               (pg::physical-source-pin-save pin)
-               (backup-lease-startup-inject-closing parent closing)
-               (delete-file (pg::wal-segment-path 0))
-               (let* ((setup
-                        (if (eq (first cut) :allocation)
-                            (format nil
-                                    "(setf pg::*physical-backup-lease-allocation-test-hook*
+    (with-physical-child-cache (cache)
+      (dolist (cut '((:allocation :after-directory-fsync)
+                     (:allocation :before-memory)
+                     (:pin :before-release-unlink)
+                     (:pin :after-release-unlink)
+                     (:pin :after-release-directory-fsync)
+                     (:pin :after-release-memory)))
+        (call-with-backup-lease-allocation-authority-fixture
+         (lambda (root parent row)
+           (pg::physical-backup-lease-allocation-publish nil row)
+           (let* ((pin (backup-lease-allocation-authority-save-pin row))
+                  (closing (pg::physical-backup-lease-copy parent))
+                  (name (getf row :name))
+                  (parent-name (getf (getf parent :request) :name))
+                  (log (merge-pathnames "allocation-recovery-child.log" root)))
+             (setf (pg::physical-follow-pin-stage pin) :retaining
+                   (pg::physical-source-pin-confirmed-lsn pin) nil
+                   (pg::physical-source-pin-restart-lsn pin) (getf (getf row :coordinates) :overlap-start)
+                   (getf closing :phase) :closing (getf closing :outcome) :aborted)
+             (pg::physical-source-pin-save pin)
+             (backup-lease-startup-inject-closing parent closing)
+             (delete-file (pg::wal-segment-path 0))
+             (let* ((setup
+                      (if (eq (first cut) :allocation)
+                          (format nil
+                                  "(setf pg::*physical-backup-lease-allocation-test-hook*
                                     (lambda (point value)
                                       (when (and (eq point ~s) (eq :canceled (getf value :state))
                                                  (equal ~s (getf value :name)))
                                         (sb-posix:kill (sb-posix:getpid) 9))))"
-                                    (second cut) name)
-                            (format nil
-                                    "(setf pg::*physical-source-test-hook*
+                                  (second cut) name)
+                          (format nil
+                                  "(setf pg::*physical-source-test-hook*
                                     (lambda (point value)
                                       (when (and (eq point ~s)
                                                  (equal ~s (pg::physical-source-pin-name value)))
@@ -503,30 +501,30 @@
                                               (assert (eq value (gethash ~s pg::*physical-source-pins*)))
                                               (assert (gethash value pg::*wal-snapshot-retention-pins*))))
                                         (sb-posix:kill (sb-posix:getpid) 9))))"
-                                    (second cut) name name name)))
-                      (result
-                        (backup-lease-store-run-child
-                         root log (backup-lease-allocation-recovery-child-body setup "(values)") cache)))
-                 (ok (equal '(:signaled 9) result)
-                     (backup-lease-allocation-recovery-child-label '(:signaled 9) result cut log)))
-               (ok (eq :canceled
-                       (getf (pg::physical-backup-lease-allocation-read
-                              (pg::physical-backup-lease-allocation-path row)) :state)))
-               (let* ((verify
-                        (format nil
-                                "(assert (eq :closed (getf (gethash ~s pg::*physical-backup-lease-records*) :phase)))
+                                  (second cut) name name name)))
+                    (result
+                      (backup-lease-store-run-child
+                       root log (backup-lease-allocation-recovery-child-body setup "(values)") cache)))
+               (ok (equal '(:signaled 9) result)
+                   (backup-lease-allocation-recovery-child-label '(:signaled 9) result cut log)))
+             (ok (eq :canceled
+                     (getf (pg::physical-backup-lease-allocation-read
+                            (pg::physical-backup-lease-allocation-path row)) :state)))
+             (let* ((verify
+                      (format nil
+                              "(assert (eq :closed (getf (gethash ~s pg::*physical-backup-lease-records*) :phase)))
                                (assert (eq :aborted (getf (gethash ~s pg::*physical-backup-lease-records*) :outcome)))
                                (assert (eq :canceled (getf (gethash ~s pg::*physical-backup-lease-allocations*) :state)))
                                (assert (not (probe-file (pg::physical-source-pin-path ~s))))
                                (assert (not (probe-file (pg::physical-source-pin-path ~s))))
                                (assert (zerop (hash-table-count pg::*physical-source-pins*)))
                                (assert (zerop (hash-table-count pg::*wal-snapshot-retention-pins*)))"
-                                parent-name parent-name name name parent-name))
-                      (result
-                        (backup-lease-store-run-child
-                         root log (backup-lease-allocation-recovery-child-body "(values)" verify) cache)))
-                 (ok (equal '(:exited 0) result)
-                     (backup-lease-allocation-recovery-child-label '(:exited 0) result cut log))))))))))
+                              parent-name parent-name name name parent-name))
+                    (result
+                      (backup-lease-store-run-child
+                       root log (backup-lease-allocation-recovery-child-body "(values)" verify) cache)))
+               (ok (equal '(:exited 0) result)
+                   (backup-lease-allocation-recovery-child-label '(:exited 0) result cut log)))))))))
 
 (cl-spec:defproperty backup-lease-allocation-pin-graph-preserves-debt-and-inputs
     ((advanced boolean) (canceled boolean) (aborted boolean) (lost boolean))

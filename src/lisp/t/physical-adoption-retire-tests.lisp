@@ -252,10 +252,9 @@
                (rename-file saved pid)))))
        :marker nil)))
 
-(defun adoption-retire-run-child (root log &key cut (occurrence 1) partial)
-  (let* ((source (asdf:system-source-directory "pg"))
-         (code (format nil
-                       "(progn
+(defun adoption-retire-run-child (cache root log &key cut (occurrence 1) partial)
+  (let ((code (format nil
+                      "(progn
                          (setf pg::*pgdata* #P~s)
                          (let ((seen 0))
                            (setf pg::*physical-adoption-retire-write-limit* ~s
@@ -274,56 +273,47 @@
                            (pg::postmaster-remove-pid-file)
                            (close pg::*postmaster-data-lock*)
                            (setf pg::*postmaster-data-lock* nil)))"
-                       (namestring root) (when partial 1) cut occurrence))
-         (process (sb-ext:run-program
-                   "/usr/bin/env"
-                   (list (format nil "XDG_CACHE_HOME=/tmp/pg-adoption-startup-crash-cache-~d" (sb-posix:getpid))
-                         (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                         "sbcl" "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
-                         "--eval" "(require :asdf)" "--eval" "(asdf:load-system \"pg\")"
-                         "--eval" code)
-                   :wait t :output log :error :output :if-output-exists :supersede)))
-    (unwind-protect
-         (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-      (sb-ext:process-close process))))
+                      (namestring root) (when partial 1) cut occurrence)))
+    (physical-test-run-child cache log code)))
 
 (deftest adoption-retirement-recovers-real-postmaster-sigkill
-    (loop for scenario in '((:before-retire-marker-write 1 nil)
-                            (:after-retire-marker-write-chunk 7 t)
-                            (:after-retire-marker-fsync 1 nil)
-                            (:after-retire-authority-unlink 1 nil)
-                            (:after-retire-authority-unlink 2 nil)
-                            (:after-retire-authority-unlink 3 nil)
-                            (:after-retire-authority-fsync 1 nil)
-                            (:after-retire-authority-fsync 2 nil)
-                            (:after-retire-authority-fsync 3 nil)
-                            (:before-retire-follow-unlink 1 nil)
-                            (:after-retire-follow-unlink 1 nil)
-                            (:after-retire-follow-fsync 1 nil))
-          for index from 0 do
-            (call-with-adoption-follow-transaction-fixture
-             (lambda (root owner handoff directory)
-               (declare (ignore handoff))
-               (pg::physical-adoption-follow-start owner directory)
-               (sb-posix:chmod (namestring (merge-pathnames ".pg_lisp.lock" root)) #o600)
-               (let ((before (adoption-retire-test-protected-image root))
-                     (root-inode (pg::physical-adoption-owner-inode owner))
-                     (lock-inode (pg::physical-adoption-owner-lock-inode owner)))
-                 (setf (pg::physical-adoption-owner-active-p owner) nil)
-                 (close (pg::physical-adoption-owner-lock owner))
-                 (with-physical-store-directory (logs)
-                   (let ((log (merge-pathnames "child.log" logs)))
-                     (ok (equal '(:signaled 9)
-                                (adoption-retire-run-child root log :cut (first scenario)
-                                                                    :occurrence (second scenario)
-                                                                    :partial (third scenario)))
-                         (format nil "~s" scenario))
-                     (ok (equal '(:exited 0) (adoption-retire-run-child root log))
-                         (format nil "~s" scenario))))
-                 (ok (equal before (adoption-retire-test-protected-image root)))
-                 (pg::call-with-physical-adoption-owner
-                  root
-                  (lambda (recovered)
-                    (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
-                    (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))))))
-             :fork-distance (if (oddp index) 64 0) :generations 3)))
+    (with-physical-child-cache (cache)
+      (loop for scenario in '((:before-retire-marker-write 1 nil)
+                              (:after-retire-marker-write-chunk 7 t)
+                              (:after-retire-marker-fsync 1 nil)
+                              (:after-retire-authority-unlink 1 nil)
+                              (:after-retire-authority-unlink 2 nil)
+                              (:after-retire-authority-unlink 3 nil)
+                              (:after-retire-authority-fsync 1 nil)
+                              (:after-retire-authority-fsync 2 nil)
+                              (:after-retire-authority-fsync 3 nil)
+                              (:before-retire-follow-unlink 1 nil)
+                              (:after-retire-follow-unlink 1 nil)
+                              (:after-retire-follow-fsync 1 nil))
+            for index from 0 do
+              (call-with-adoption-follow-transaction-fixture
+               (lambda (root owner handoff directory)
+                 (declare (ignore handoff))
+                 (pg::physical-adoption-follow-start owner directory)
+                 (sb-posix:chmod (namestring (merge-pathnames ".pg_lisp.lock" root)) #o600)
+                 (let ((before (adoption-retire-test-protected-image root))
+                       (root-inode (pg::physical-adoption-owner-inode owner))
+                       (lock-inode (pg::physical-adoption-owner-lock-inode owner)))
+                   (setf (pg::physical-adoption-owner-active-p owner) nil)
+                   (close (pg::physical-adoption-owner-lock owner))
+                   (with-physical-store-directory (logs)
+                     (let ((log (merge-pathnames "child.log" logs)))
+                       (ok (equal '(:signaled 9)
+                                  (adoption-retire-run-child cache root log :cut (first scenario)
+                                                                            :occurrence (second scenario)
+                                                                            :partial (third scenario)))
+                           (format nil "~s" scenario))
+                       (ok (equal '(:exited 0) (adoption-retire-run-child cache root log))
+                           (format nil "~s" scenario))))
+                   (ok (equal before (adoption-retire-test-protected-image root)))
+                   (pg::call-with-physical-adoption-owner
+                    root
+                    (lambda (recovered)
+                      (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
+                      (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))))))
+               :fork-distance (if (oddp index) 64 0) :generations 3))))

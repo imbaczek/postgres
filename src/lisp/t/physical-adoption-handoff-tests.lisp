@@ -144,9 +144,8 @@
         (sb-posix:symlink "missing" (namestring (pg::physical-adoption-handoff-path root)))
         (ok (intake-fails-p #'pg::physical-adoption-check-startup)))))
 
-(defun adoption-handoff-run-child (root handoff log &key start cut (occurrence 1) partial)
-  (let* ((source (asdf:system-source-directory "pg"))
-         (command (if start
+(defun adoption-handoff-run-child (cache root handoff log &key start cut (occurrence 1) partial)
+  (let* ((command (if start
                       (format nil "(pg::physical-adoption-handoff-start owner #P~s)" (namestring handoff))
                       "(pg::physical-adoption-handoff-resume owner)"))
          (code (format nil
@@ -160,55 +159,46 @@
                                      (when (and (eq point ~s) (= ~d (incf seen)))
                                        (sb-posix:kill (sb-posix:getpid) 9))))
                              ~a)))"
-                       (namestring root) (when partial 1) cut occurrence command))
-         (process (sb-ext:run-program
-                   "/usr/bin/env"
-                   (list (format nil "XDG_CACHE_HOME=/tmp/pg-adoption-handoff-crash-cache-~d" (sb-posix:getpid))
-                         (format nil "CL_SOURCE_REGISTRY=~a//:" (namestring source))
-                         "sbcl" "--noinform" "--disable-debugger" "--non-interactive"
-                         "--eval" "(require :asdf)" "--eval" "(asdf:load-system \"pg\")"
-                         "--eval" code)
-                   :wait t :output log :error :output :if-output-exists :supersede)))
-    (unwind-protect
-         (list (sb-ext:process-status process) (sb-ext:process-exit-code process))
-      (sb-ext:process-close process))))
+                       (namestring root) (when partial 1) cut occurrence command)))
+    (physical-test-run-child cache log code)))
 
 (deftest adoption-handoff-recovers-sigkill-with-fresh-ownership
-    (dolist (scenario '((:after-handoff-spool-create 1 nil nil)
-                        (:after-handoff-intent-write-chunk 1 nil t)
-                        (:after-handoff-intent-rename 1 t nil)
-                        (:after-handoff-workspace-fsync 1 t nil)
-                        (:after-handoff-spool-rename 1 t nil)
-                        (:after-handoff-workspace-fsync 3 t nil)
-                        (:after-handoff-root-fsync 3 t nil)))
-      (call-with-adoption-handoff-fixture
-       (lambda (root owner stage workspace installed handoff)
-         (declare (ignore stage workspace))
-         (with-physical-store-directory (logs)
-           (let ((root-inode (pg::physical-adoption-owner-inode owner))
-                 (lock-inode (pg::physical-adoption-owner-lock-inode owner))
-                 (log (merge-pathnames "child.log" logs)))
-             (setf (pg::physical-adoption-owner-active-p owner) nil)
-             (close (pg::physical-adoption-owner-lock owner))
-             (ok (equal '(:signaled 9)
-                        (adoption-handoff-run-child
-                         root handoff log :start t :cut (first scenario)
-                         :occurrence (second scenario) :partial (fourth scenario)))
-                 (format nil "~s" scenario))
-             (when (third scenario)
-               (ok (equal '(:exited 0) (adoption-handoff-run-child root handoff log))
-                   (format nil "~s" scenario)))
-             (pg::call-with-physical-adoption-owner
-              root
-              (lambda (recovered)
-                (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
-                (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
-                (if (third scenario)
-                    (ok (eq :ready (pg::physical-adoption-handoff-validate
-                                    recovered (pg::physical-adoption-handoff-read recovered))))
-                    (progn
-                      (ok (not (probe-file (pg::physical-adoption-handoff-path root))))
-                      (ok (integerp (pg::physical-adoption-install-validate recovered installed)))))))))))))
+    (with-physical-child-cache (cache)
+      (dolist (scenario '((:after-handoff-spool-create 1 nil nil)
+                          (:after-handoff-intent-write-chunk 1 nil t)
+                          (:after-handoff-intent-rename 1 t nil)
+                          (:after-handoff-workspace-fsync 1 t nil)
+                          (:after-handoff-spool-rename 1 t nil)
+                          (:after-handoff-workspace-fsync 3 t nil)
+                          (:after-handoff-root-fsync 3 t nil)))
+        (call-with-adoption-handoff-fixture
+         (lambda (root owner stage workspace installed handoff)
+           (declare (ignore stage workspace))
+           (with-physical-store-directory (logs)
+             (let ((root-inode (pg::physical-adoption-owner-inode owner))
+                   (lock-inode (pg::physical-adoption-owner-lock-inode owner))
+                   (log (merge-pathnames "child.log" logs)))
+               (setf (pg::physical-adoption-owner-active-p owner) nil)
+               (close (pg::physical-adoption-owner-lock owner))
+               (ok (equal '(:signaled 9)
+                          (adoption-handoff-run-child cache
+                                                      root handoff log :start t :cut (first scenario)
+                                                      :occurrence (second scenario) :partial (fourth scenario)))
+                   (format nil "~s" scenario))
+               (when (third scenario)
+                 (ok (equal '(:exited 0) (adoption-handoff-run-child cache root handoff log))
+                     (format nil "~s" scenario)))
+               (pg::call-with-physical-adoption-owner
+                root
+                (lambda (recovered)
+                  (ok (= root-inode (pg::physical-adoption-owner-inode recovered)))
+                  (ok (= lock-inode (pg::physical-adoption-owner-lock-inode recovered)))
+                  (if (third scenario)
+                      (ok (eq :ready (pg::physical-adoption-handoff-validate
+                                      recovered (pg::physical-adoption-handoff-read recovered))))
+                      (progn
+                        (ok (not (probe-file (pg::physical-adoption-handoff-path root))))
+                        (ok (integerp (pg::physical-adoption-install-validate recovered installed))))))))))))))
 
 (deftest adoption-handoff-syncs-spool-and-workspace-ancestors-before-authority
     (call-with-adoption-handoff-fixture

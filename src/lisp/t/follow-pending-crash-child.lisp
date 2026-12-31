@@ -1,10 +1,5 @@
 ;;;; Owned subprocess for interrupted local follow reconciliation.
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-(asdf:load-system "pg")
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (defun follow-pending-verify-same (store base)
   (let* ((config (pg::physical-follow-read-config))
          (binding (fifth config))

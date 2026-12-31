@@ -313,9 +313,8 @@
             (merge-pathnames (format nil "input-~d.image" number) root) image))
   (multiple-value-bind (output errors status)
       (uiop:run-program
-       (list (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit" "--script"
-             (namestring (asdf:system-relative-pathname "pg" "t/retained-inventory-crash-child.lisp"))
-             (namestring root) token)
+       (physical-test-script-command "t/retained-inventory-crash-child.lisp"
+                                     (namestring root) token)
        :output :string :error-output :string :ignore-error-status t)
     (ok (= status 137) (format nil "~a: status ~a ~a ~a" token status output errors)))
   (let ((fields (pg::wal-split-fields

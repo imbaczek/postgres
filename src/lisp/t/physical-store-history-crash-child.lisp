@@ -1,10 +1,5 @@
 ;;;; Owned subprocess; terminate only this process at a durable receive boundary.
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-(asdf:load-system "pg")
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (let* ((args (uiop:command-line-arguments))
        (root (pathname (first args)))
        (mode (second args))

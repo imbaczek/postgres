@@ -1,9 +1,4 @@
-(require :asdf)
-(push (uiop:pathname-parent-directory-pathname
-       (uiop:pathname-directory-pathname *load-truename*))
-      asdf:*central-registry*)
-(asdf:load-system "pg")
-
+(load (merge-pathnames "physical-child-boot.lisp" *load-truename*))
 (defun retained-inventory-crash-main ()
   (let* ((args (uiop:command-line-arguments))
          (root (pathname (first args)))

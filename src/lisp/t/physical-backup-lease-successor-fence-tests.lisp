@@ -185,29 +185,27 @@
             (backup-lease-handoff-child-body request successor operation))))
 
 (deftest backup-lease-historical-successor-fence-survives-fresh-source-images
-    (with-physical-store-directory (cache-root)
-      (let ((cache (uiop:ensure-directory-pathname
-                    (sb-posix:mkdtemp (namestring (merge-pathnames "successor-cache.XXXXXX" cache-root))))))
-        (call-with-backup-lease-closed-successor-fixture
-         (lambda (root closed pin anchor)
-           (dolist (mode '(:observe :absent))
-             (when (eq :absent mode)
-               (ok (eq :released
-                       (pg::physical-source-follow-release
-                        (pg::physical-source-pin-name pin) (pg::physical-follow-anchor-digest anchor)))))
-             (let ((log (merge-pathnames (format nil "successor-~(~a~).log" mode) root)))
-               (multiple-value-bind (status pid)
-                   (reseed-follow-store-run-child
-                    root log (backup-lease-successor-fence-child-body closed anchor mode) cache)
-                 (let ((raw (uiop:read-file-string log)))
-                   (write-string raw *standard-output*)
-                   (format t "~%SOURCE-NAME-FENCE-CHILD-OWNED ~d ~s ~s ~s~%"
-                           pid (namestring root) mode status)
-                   (ok (equal '(:exited 0) status))
-                   (ok (search (format nil "SOURCE-NAME-FENCE-CHILD-START ~d ~s ~s"
-                                       pid (namestring root) mode) raw))
-                   (ok (search (format nil "SOURCE-NAME-FENCE-CHILD-VERIFIED ~d ~s ~s"
-                                       pid (namestring root) mode) raw)))))))))))
+    (with-physical-child-cache (cache)
+      (call-with-backup-lease-closed-successor-fixture
+       (lambda (root closed pin anchor)
+         (dolist (mode '(:observe :absent))
+           (when (eq :absent mode)
+             (ok (eq :released
+                     (pg::physical-source-follow-release
+                      (pg::physical-source-pin-name pin) (pg::physical-follow-anchor-digest anchor)))))
+           (let ((log (merge-pathnames (format nil "successor-~(~a~).log" mode) root)))
+             (multiple-value-bind (status pid)
+                 (reseed-follow-store-run-child
+                  root log (backup-lease-successor-fence-child-body closed anchor mode) cache)
+               (let ((raw (uiop:read-file-string log)))
+                 (write-string raw *standard-output*)
+                 (format t "~%SOURCE-NAME-FENCE-CHILD-OWNED ~d ~s ~s ~s~%"
+                         pid (namestring root) mode status)
+                 (ok (equal '(:exited 0) status))
+                 (ok (search (format nil "SOURCE-NAME-FENCE-CHILD-START ~d ~s ~s"
+                                     pid (namestring root) mode) raw))
+                 (ok (search (format nil "SOURCE-NAME-FENCE-CHILD-VERIFIED ~d ~s ~s"
+                                     pid (namestring root) mode) raw))))))))))
 
 (defun backup-lease-successor-admission-request ()
   (let ((request (pg::physical-backup-lease-request-copy (backup-lease-test-request))))
