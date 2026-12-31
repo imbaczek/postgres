@@ -31,6 +31,22 @@
       (rove:ok (equal (sql-bytea-output value) (pgoutput-value-text value :bytea))
                "pgoutput uses text-format bytea output")))
 
+(rove:deftest replication-lease-verbs-route-as-whole-tokens
+    (flet ((routed (string)
+             (replication-query-payload-p (string->bytes string))))
+      (dolist (entry *physical-backup-lease-wire-verbs*)
+        (let ((verb (car entry)))
+          (rove:ok (routed (format nil " ~c~(~a~) arg" #\Tab verb)))
+          (rove:ok (routed (format nil "~a;~c" verb #\Nul)))
+          (rove:ng (routed (format nil "/* sql */ ~a" verb)))
+          (rove:ng (routed (format nil "~a_2" verb)))
+          (rove:ng (routed (subseq verb 0 (1- (length verb)))))))
+      (rove:ok (routed " SHOW wal_level"))
+      (rove:ng (routed " -- comment
+IDENTIFY_SYSTEM"))
+      (rove:ng (routed ""))
+      (rove:ng (replication-query-payload-p nil))))
+
 (defun unit-read-pgoutput-tuple (payload position)
   (let ((cursor (make-logical-wire-cursor :bytes payload :remaining (- (length payload) position)))
         (*logical-wire-field-owner* nil))

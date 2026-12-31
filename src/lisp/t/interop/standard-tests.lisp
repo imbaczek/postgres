@@ -488,12 +488,25 @@
        (ok (handler-case (progn (pg::standard-stream-check state) nil)
              (pg::standard-replication-timeout () t))))))
 
+(defun standard-test-truncate-data ()
+  '(:tables ("a" "b") :relation-oids (10 11)
+    :relations ((:oid 10 :name "a" :key-attnums (1)
+                 :columns ((:attnum 1 :name "id" :type :int4 :typmod -1)))
+                (:oid 11 :name "b" :key-attnums (1)
+                 :columns ((:attnum 1 :name "id" :type :int4 :typmod -1))))))
+
+(defun standard-test-truncate-change (data)
+  (pg::make-logical-change
+   :kind :truncate
+   :publication-selection '((:relation-oid 10 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))
+                            (:relation-oid 11 :publications nil))
+   :event-payload (pg::catalog-readable-data-string data)))
+
 (deftest standard-truncate-announces-relation-before-first-change
-    (let* ((relation (pg::make-logical-change
-                      :relation-oid 10 :relation-name "a" :key-attnums '(1)
-                      :columns '((:attnum 1 :name "id" :type :int4 :typmod -1))))
+    (let* ((change (standard-test-truncate-change (standard-test-truncate-data)))
            (transaction (pg::make-logical-transaction :xid 7 :commit-record-lsn 160
-                                                      :commit-lsn 192 :commit-timestamp 0))
+                                                      :commit-lsn 192 :commit-timestamp 0
+                                                      :changes (list change)))
            (state (pg::make-standard-stream :emit-floor 0))
            (original (symbol-function 'pg::standard-xlog-data))
            (frames nil))
@@ -504,23 +517,14 @@
                      (declare (ignore ignored))
                      (push (list (code-char (aref payload 0)) end) frames)
                      t))
-             (ok (pg::standard-send-transaction
-                  state transaction (list (cons :truncate (list relation)))))
+             (ok (pg::standard-send-scoped-transaction state transaction '("p")))
              (ok (equal '((#\B 0) (#\R 0) (#\T 0) (#\C 192)) (nreverse frames))))
         (setf (symbol-function 'pg::standard-xlog-data) original))))
 
 (deftest standard-native-truncate-selection
     (let* ((selection '("p"))
-           (data '(:tables ("a" "b") :relation-oids (10 11)
-                   :relations ((:oid 10 :name "a" :key-attnums (1)
-                                :columns ((:attnum 1 :name "id" :type :int4 :typmod -1)))
-                               (:oid 11 :name "b" :key-attnums (1)
-                                :columns ((:attnum 1 :name "id" :type :int4 :typmod -1))))))
-           (change (pg::make-logical-change
-                    :kind :truncate
-                    :publication-selection '((:relation-oid 10 :publications ((:name "p" :oid 100 :generation 1 :unsupported nil)))
-                                             (:relation-oid 11 :publications nil))
-                    :event-payload (pg::catalog-readable-data-string data)))
+           (data (standard-test-truncate-data))
+           (change (standard-test-truncate-change data))
            (transaction (pg::make-logical-transaction
                          :xid 1 :commit-record-lsn 160 :commit-lsn 192
                          :changes (list change))))

@@ -1,10 +1,6 @@
 ;;;; standard.lisp -- native nonstreamed pgoutput sender.
 (in-package #:pg)
 
-(declaim (ftype function wal-sender-stream-logical-ready
-                wal-sender-acknowledge-logical-shutdown
-                wal-sender-check-logical-shutdown-completion))
-
 (defconstant +standard-stream-boundary-limit+ 1024)
 
 (define-condition standard-replication-timeout (error) ())
@@ -190,13 +186,6 @@
                               :columns (getf description :columns)
                               :key-attnums (getf description :key-attnums))))
      oids)))
-
-(defun standard-transaction-changes (transaction names)
-  "Materialize selected changes for callers that require a list."
-  (let ((changes nil))
-    (standard-map-selected-changes transaction names
-                                   (lambda (change) (push change changes)))
-    (nreverse changes)))
 
 (defun standard-map-selected-changes (transaction names function &optional (mapper #'logical-transaction-map-changes))
   "Apply historic publication selection one change at a time."
@@ -508,40 +497,6 @@ Continue checking completion while writing, then close the connection."
     (let ((requested (not (standard-stream-reply-p state))))
       (setf (standard-stream-reply-p state) nil)
       (standard-keepalive state requested))))
-
-(defun standard-send-transaction (state transaction changes)
-  "Send an eligible transaction; only its fully sent Commit advertises progress.
-The stream loop filters before resolving historic selection, so skipped legacy
-records need not decode their publication history. Keep eligibility there."
-  (when changes
-    (unless (standard-xlog-data state (pgoutput-standard-begin transaction))
-      (return-from standard-send-transaction nil))
-    (dolist (change changes)
-      (when (standard-stream-stop-reason state)
-        (return-from standard-send-transaction nil))
-      (if (and (consp change) (eq (car change) :truncate))
-          (progn
-            (dolist (relation (cdr change))
-              (unless (standard-xlog-data state (pgoutput-build-relation relation))
-                (return-from standard-send-transaction nil)))
-            (unless (standard-xlog-data
-                     state (pgoutput-build-truncate
-                            (mapcar #'logical-change-relation-oid (cdr change))))
-              (return-from standard-send-transaction nil)))
-          (progn
-            (unless (standard-xlog-data state (pgoutput-build-relation change))
-              (return-from standard-send-transaction nil))
-            (unless (if *pgoutput-binary-bytea*
-                        (standard-xlog-row state change)
-                        (standard-xlog-data state (pgoutput-build-row-change change)))
-              (return-from standard-send-transaction nil))))
-      (standard-maybe-keepalive state))
-    (logical-test-failpoint :before-standard-commit (standard-stream-slot-name state)
-                            (logical-transaction-commit-lsn transaction) transaction)
-    (unless (standard-xlog-data state (pgoutput-standard-commit transaction)
-                                (logical-transaction-commit-lsn transaction))
-      (return-from standard-send-transaction nil)))
-  (not (standard-stream-stop-reason state)))
 
 (defun standard-stream-loop (state)
   "Stream logical transactions and process real standby feedback.

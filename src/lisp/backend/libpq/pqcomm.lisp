@@ -248,6 +248,66 @@ branch while the general branch respects fill pointers."
   (let ((end (zero-octet-position payload)))
     (and end (= end (1- (length payload))) end)))
 
+(defun simple-query-payload-starts-with-word-p
+    (payload words &optional (end (and payload
+                                       (or (zero-octet-position payload) (length payload)))) (sql-trivia-p t))
+  "Classify a raw query's first word before reload admission and full decoding."
+  (unless payload
+    (return-from simple-query-payload-starts-with-word-p nil))
+  (let ((start 0))
+    (labels ((whitespace-byte-p (byte)
+               (member byte '(9 10 11 12 13 32)))
+             (word-byte-p (byte)
+               (or (<= 65 byte 90) (<= 97 byte 122)
+                   (<= 48 byte 57) (= byte 95) (= byte 36)
+                   (>= byte 128)))
+             (skip-line-comment ()
+               (loop while (and (< start end) (/= (aref payload start) 10))
+                     do (incf start)))
+             (skip-block-comment ()
+               (incf start 2)
+               (loop while (< start end)
+                     do (if (and (< (1+ start) end)
+                                 (= (aref payload start) 42)
+                                 (= (aref payload (1+ start)) 47))
+                            (progn (incf start 2) (return))
+                            (incf start))))
+             (skip-leading-trivia ()
+               (loop
+                 (cond
+                   ((and (< start end) (whitespace-byte-p (aref payload start)))
+                    (incf start))
+                   ((and (< (1+ start) end)
+                         (and sql-trivia-p (= (aref payload start) 45))
+                         (= (aref payload (1+ start)) 45))
+                    (skip-line-comment))
+                   ((and (< (1+ start) end)
+                         (and sql-trivia-p (= (aref payload start) 47))
+                         (= (aref payload (1+ start)) 42))
+                    (skip-block-comment))
+                   ((and sql-trivia-p (< start end) (= (aref payload start) 59))
+                    (incf start))
+                   (t (return)))))
+             (matches-word-p (word from to)
+               (and (= (- to from) (length word))
+                    (loop for index from from below to
+                          for expected across word
+                          for byte = (aref payload index)
+                          for upper = (if (<= 97 byte 122) (- byte 32) byte)
+                          always (= upper (char-code expected))))))
+      (skip-leading-trivia)
+      (let ((word-start start))
+        (loop while (and (< start end) (word-byte-p (aref payload start)))
+              do (incf start))
+        (some (lambda (word) (matches-word-p word word-start start)) words)))))
+
+(defun simple-query-payload-starts-with-transaction-end-p
+    (payload &optional (end (and payload
+                                 (or (zero-octet-position payload) (length payload)))))
+  "Recognize a possible transaction end; the SQL parser remains authoritative."
+  (simple-query-payload-starts-with-word-p
+   payload '("COMMIT" "ROLLBACK" "END" "ABORT") end))
+
 (defun validate-frontend-frame (type-byte length-bytes payload)
   "Check the envelope and type-specific constraints before using PAYLOAD.
 

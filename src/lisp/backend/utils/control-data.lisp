@@ -10,8 +10,6 @@
 
 (in-package #:pg)
 
-(declaim (ftype (function () (values)) wal-sender-capture-logical-shutdown-target))
-
 (defvar *native-control-test-hook* nil)
 
 (defun native-control-test-point (point)

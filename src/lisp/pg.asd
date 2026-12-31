@@ -581,6 +581,7 @@
                    (:file "physical-slot-lifetime")
                    (:file "logical-sender-state")
                    (:file "logical-retention")
+                   (:file "logical-shutdown")
                    (:file "physical-backup-lease-codec")
                    (:file "physical-backup-lease-allocation-codec")
                    (:file "physical-backup-lease-store")
@@ -613,7 +614,10 @@
       :pathname "replication"
       :depends-on ("physical-retention-runtime")
       :serial t
-      :components ((:file "protocol")
+      :components ((:file "replication-command")
+                   (:file "replication-frame")
+                   (:file "pgoutput")
+                   (:file "pgoutput-stream")
                    (:file "physical-backup-send")
                    (:file "physical-backup-receive")
                    (:file "physical-stream")
@@ -792,6 +796,9 @@
       :serial t
       :components ((:file "../replication/physical-promotion-online")
                    (:file "../replication/standard")
+                   (:file "../replication/logical-stream-io")
+                   (:file "../replication/logical-sender")
+                   (:file "../replication/protocol")
                    (:file "../replication/worker.hot")
                    (:file "../replication/worker")
                    (:file "../replication/standard-subscriber")
@@ -956,8 +963,7 @@
                    (:file "pg-stat-rows")
                    (:file "pg-replication-rows")
                    (:file "pg-procedure-rows")))
-     (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))
-     (:file "replication/logical-shutdown")))))
+     (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))))))
 
 (asdf:defsystem "pg/observe"
   :description "Optional live recorder for one pg-lisp SQL connection"
@@ -974,7 +980,8 @@
   :depends-on ("pg")
   :serial t
   :components ((:file "t/support/logical-slot-fixtures")
-               (:file "t/support/logical-wal-fixtures")))
+               (:file "t/support/logical-wal-fixtures")
+               (:file "t/support/pgoutput-fixtures")))
 
 (asdf:defsystem "pg/wal-page-fixtures"
   :description "Materialized page images for WAL comparison and recovery tests"
