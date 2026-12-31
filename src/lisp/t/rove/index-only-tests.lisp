@@ -833,6 +833,51 @@ so a missing group or misplaced terminator reverses the comparison."
                  (rove:ok (null *select-index-scans*))))))))
      2))
 
+(rove:deftest synchronous-index-cursor-restores-domain-after-key-evaluation
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (let* ((node (pg-index-relfilenode (select-scan-path-index path)))
+              (domain (make-select-index-lease-domain :nodes (list node)))
+              (*select-index-lease-domain* domain)
+              (keys 0) (nodes 0) (restored nil) (scoped nil))
+         (call-with-select-index-lease-group
+          domain
+          (lambda ()
+            (let* ((outer (covering-select-index-lease-group domain))
+                   (original (cdar (select-index-lease-group-leases outer))))
+              (flet ((park ()
+                       (incf keys)
+                       (release-btree-read-lease original)
+                       (select-scan-index-key table path nil)))
+                (rove:ok
+                 (equal '(0 . 1)
+                        (catch 'first-tid
+                          (with-select-btree-cursor (cursor lease) ((park) (progn (incf nodes) node))
+                            (let ((group (covering-select-index-lease-group domain)))
+                              (setf restored (cdar (select-index-lease-group-leases group))
+                                    scoped lease)
+                              (rove:ok (and (not (eq group outer))
+                                            (btree-read-lease-active-p restored)
+                                            (btree-read-lease-active-p lease)))
+                              (throw 'first-tid (select-index-cursor-next-tid cursor)))))))
+                (rove:ok (and (= keys nodes 1) (not (btree-read-lease-active-p original))))
+                (rove:ok (and restored scoped
+                              (not (btree-read-lease-active-p restored))
+                              (not (btree-read-lease-active-p scoped))))
+                (rove:ok (null (covering-select-index-lease-group domain)))))))))
+     2))
+
+(rove:deftest synchronous-index-null-key-skips-domain-and-node
+    (let ((calls 0)
+          (nodes 0)
+          (*select-index-lease-domain* (make-select-index-lease-domain :nodes nil)))
+      (rove:ok (equal '(0 :empty)
+                      (multiple-value-list
+                       (with-select-btree-cursor (cursor lease)
+                           ((progn (incf calls) nil) (incf nodes) (values 0 :empty))
+                         (list cursor lease)))))
+      (rove:ok (and (= calls 1) (zerop nodes)))))
+
 (rove:deftest index-only-push-vm-miss-rechecks-lost-lease
     (call-with-bitmap-heap
      (lambda (table path)

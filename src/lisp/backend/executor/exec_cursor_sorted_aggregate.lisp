@@ -161,20 +161,15 @@ The private argument pairs are reused because stepping copies their contents."
      (lambda ()
        (unless done
          (setf done t)
-         (with-query-temp-files ()
-                                (let ((states nil))
-                                  (unwind-protect
-                                       (progn
-                                         (setf states (make-aggregate-transition-states descriptors))
-                                         (loop
-                                           (multiple-value-bind (row present) (sql-iterator-next input)
-                                             (unless present (return))
-                                             (dotimes (index (length pairs))
-                                               (let ((pair (svref pairs index)))
-                                                 (setf (svref pair 0) (aref row (svref slots index)))
-                                                 (append-string-aggregate-value (svref states index) pair)))))
-                                         (values (aggregate-transition-results states descriptors t #()) t nil))
-                                    (close-aggregate-transition-states states))))))
+         (with-aggregate-transition-states (states descriptors)
+           (loop
+             (multiple-value-bind (row present) (sql-iterator-next input)
+               (unless present (return))
+               (dotimes (index (length pairs))
+                 (let ((pair (svref pairs index)))
+                   (setf (svref pair 0) (aref row (svref slots index)))
+                   (append-string-aggregate-value (svref states index) pair)))))
+           (values (aggregate-transition-results states descriptors t #()) t nil))))
      (lambda () (close-sql-iterator input)))))
 
 (defun aggregate-group-prefix-equal-p (group row)
@@ -267,34 +262,29 @@ including when finalization or input evaluation fails."
          (unless pending (funcall pull-pending))
          (if (and keys (null pending))
              (progn (setf done t) (values nil nil))
-             (with-query-temp-files ()
-                                    (let ((states nil)
-                                          (group (if pending (subseq pending 0 width) #()))
-                                          (group-origins (and pending-origins (subseq pending-origins 0 width)))
-                                          (transition-origins (make-array (length descriptors) :initial-element nil)))
-                                      (unwind-protect
-                                           (progn
-                                             (setf states (make-aggregate-transition-states descriptors))
-                                             (loop while pending
-                                                   do (when (and tracks-transition-origins-p *datum-origin-capture*)
-                                                        (step-aggregate-transition-origins
-                                                         states descriptors pending pending-origins transition-origins width))
-                                                      (cond
-                                                        ((and read-string-input (not *datum-origin-capture*))
-                                                         ;; Sort accepted strings even when the argument is NULL.
-                                                         (let ((value (svref pending 0)))
-                                                           (unless (eq value :aggregate-filter-rejected)
-                                                             (append-ordered-aggregate-row (svref states 0) value))))
-                                                        (t (step-aggregate-transition-states states descriptors pending width)))
-                                                      (funcall pull-pending)
-                                                   until (and pending keys (not (aggregate-group-prefix-equal-p group pending))))
-                                             (setf done (null pending))
-                                             (values (concatenate 'vector group (aggregate-transition-results states descriptors t group))
-                                                     t (and *datum-origin-capture*
-                                                            (concatenate 'vector
-                                                                         (or group-origins (make-array width :initial-element nil))
-                                                                         transition-origins))))
-                                        (close-aggregate-transition-states states)))))))
+             (with-aggregate-transition-states (states descriptors)
+               (let ((group (if pending (subseq pending 0 width) #()))
+                     (group-origins (and pending-origins (subseq pending-origins 0 width)))
+                     (transition-origins (make-array (length descriptors) :initial-element nil)))
+                 (loop while pending
+                       do (when (and tracks-transition-origins-p *datum-origin-capture*)
+                            (step-aggregate-transition-origins
+                             states descriptors pending pending-origins transition-origins width))
+                          (cond
+                            ((and read-string-input (not *datum-origin-capture*))
+                             ;; Sort accepted strings even when the argument is NULL.
+                             (let ((value (svref pending 0)))
+                               (unless (eq value :aggregate-filter-rejected)
+                                 (append-ordered-aggregate-row (svref states 0) value))))
+                            (t (step-aggregate-transition-states states descriptors pending width)))
+                          (funcall pull-pending)
+                       until (and pending keys (not (aggregate-group-prefix-equal-p group pending))))
+                 (setf done (null pending))
+                 (values (concatenate 'vector group (aggregate-transition-results states descriptors t group))
+                         t (and *datum-origin-capture*
+                                (concatenate 'vector
+                                             (or group-origins (make-array width :initial-element nil))
+                                             transition-origins))))))))
      (lambda () (close-sql-iterator ordered)))))
 
 (defun aggregate-descriptors-for-admitted-input (descriptors groups child relations)

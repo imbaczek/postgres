@@ -2,6 +2,60 @@
 
 (in-package #:pg)
 
+(defun make-distinct-on-hash-input (input order node)
+  "Hash materialized grouping keys and restore the first input row and its metadata."
+  (let* ((width (length order))
+         (keys (loop for index in (second node)
+                     for expression = (car (nth index order))
+                     collect (annotate-expression-collation
+                              (list :col (1+ index) :type (expr-type expression))
+                              (expr-collation expression) nil)))
+         (source (lambda (emit)
+                   (map-sql-iterator
+                    input
+                    (lambda (row)
+                      (let ((record (make-array (+ width 3))))
+                        (loop for entry in order for index from 0
+                              do (setf (aref record index) (select-order-value (car entry) row)))
+                        (setf (aref record width) row
+                              (aref record (+ width 1)) (datum-origins-for-spill *query-row-origins*)
+                              (aref record (+ width 2)) *query-row-presence*)
+                        (let ((*query-row-origins* nil))
+                          (funcall emit record)))))))
+         (winners (instrument-physical-plan-iterator
+                   node (make-hash-aggregate-batch-iterator
+                         source keys nil (max 1 (effective-query-work-memory-bytes)) 0 :input input))))
+    (make-sql-iterator
+     (lambda ()
+       (multiple-value-bind (record present) (sql-iterator-next winners)
+         (when present
+           (values (cons (subseq record 0 (fourth node)) (aref record width))
+                   t (datum-origins-from-spill (aref record (+ width 1)))
+                   nil (aref record (+ width 2))))))
+     (lambda () (close-sql-iterator winners)))))
+
+(defun hash-distinct-on-sort-order (input-order distinct-node)
+  "Sort the already evaluated DISTINCT ON keys by output position."
+  (loop for (expression . options) in input-order
+        for position from 1 to (fourth distinct-node)
+        collect (cons (annotate-expression-collation
+                       (list :sort-output position :type (expr-type expression))
+                       (expr-collation expression) nil)
+                      options)))
+
+(defun make-plan-sort-buffer (node input order metadata sorted-item-consumer distinct-node
+                              &key limit scratch source projected-only-p)
+  "Bind the plan's DISTINCT ON strategy before entering the shared sorter.
+Building hash winners can itself require a plain overflow sort. Open that
+input lazily under the sorter's temporary owner, even for an unordered result."
+  (let ((hash-p (eq (first distinct-node) :hash-distinct-on)))
+    (make-select-sort-iterator
+     input (if hash-p (hash-distinct-on-sort-order order distinct-node) order)
+     :metadata metadata :sorted-item-consumer sorted-item-consumer
+     :distinct-node distinct-node :sort-node node
+     :hash-input-factory (when hash-p (lambda () (make-distinct-on-hash-input input order distinct-node)))
+     :limit limit :scratch scratch :source source :projected-only-p projected-only-p)))
+
 (defun sorted-project-set-keys (order deferred target-count)
   "Return normalized sort keys and their extra source expressions in SQL order."
   (let ((extra nil) (slot target-count))
@@ -58,9 +112,7 @@ separate projection. Closing the result closes the sort and its source."
                      (values row t origins)))))
              (source (make-mapping-sql-iterator
                       (make-physical-plan-iterator (third set-node) relations) transform))
-             (sorted (make-select-sort-iterator source order :metadata metadata
-                                                             :sorted-item-consumer sorted-item-consumer
-                                                             :distinct-node distinct-node :sort-node node))
+             (sorted (make-plan-sort-buffer node source order metadata sorted-item-consumer distinct-node))
              (input
                (make-mapping-sql-iterator
                 sorted
@@ -343,11 +395,9 @@ the projected vector and evaluated keys survive the next scan pull."
                         (make-sorted-window-input child relations (second node))))
                 (if borrowed (values borrowed nil nil order)
                     (make-physical-plan-iterator child relations))))
-        (let ((buffer (make-select-sort-iterator
-                       input (or remapped-order (second node)) :scratch scratch :source source
-                       :limit (and bounded-p (third node))
-                       :metadata metadata :sorted-item-consumer sorted-item-consumer
-                       :distinct-node distinct-node :sort-node node
+        (let ((buffer (make-plan-sort-buffer
+                       node input (or remapped-order (second node)) metadata sorted-item-consumer distinct-node
+                       :scratch scratch :source source :limit (and bounded-p (third node))
                        :projected-only-p projected-only-p)))
           (if deferred
               (make-mapping-sql-iterator

@@ -2,6 +2,126 @@
 
 (in-package #:pg)
 
+(declaim (inline check-physical-scan-relation))
+
+(defun check-physical-scan-relation (node relation)
+  (let ((table (getf relation :table)))
+    (unless (and table (integerp (third node)) (= (third node) (pg-class-oid table)))
+      (error "Physical scan relation does not match its registered table")))
+  relation)
+
+(defun physical-scan-relation (node registered-relations)
+  "Resolve the registered table and validate the scan node's relation identity."
+  (let ((index (second node)))
+    (check-physical-scan-relation node
+                                  (and (integerp index) (<= 0 index) (nth index registered-relations)))))
+
+(defun physical-index-scan-parameter (node)
+  (seventh node))
+
+(defun matching-physical-index-path (node relation)
+  "Return the registered index path if it still matches the resolved scan."
+  (let ((path (getf relation :path)))
+    (when (and path (eq (select-scan-path-kind path) (first node)))
+      (ecase (first node)
+        (:bitmap-heap-scan
+         (when (equal (fourth node) (bitmap-input-plan (select-scan-path-key path))) path))
+        ((:index-scan :index-only-scan)
+         (let ((index (select-scan-path-index path)))
+           (and index (= (pg-index-oid index) (fourth node))
+                (= (pg-index-table-oid index) (third node)) path)))))))
+
+(defun checked-physical-index-path (node relation)
+  "Require a matching path once admission can no longer downgrade the scan."
+  (or (matching-physical-index-path node relation)
+      (error "Physical IndexScan has no matching registered index")))
+
+(defun physical-scan-path (node relation)
+  "Resolve a registered scan handle and verify it matches the physical node.
+Treat the result as read-only. Matching expressions can share the registered path."
+  (check-physical-scan-relation node relation)
+  (case (first node)
+    (:seq-scan (make-select-scan-path :kind :seq-scan))
+    (:bitmap-heap-scan (checked-physical-index-path node relation))
+    ((:index-scan :index-only-scan)
+     (let ((path (checked-physical-index-path node relation)))
+       (when (and (eq (select-scan-path-qual path) (fifth node))
+                  (eq (select-scan-path-key path) (sixth node))
+                  (eq (select-scan-path-parameter-expr path) (physical-index-scan-parameter node)))
+         (return-from physical-scan-path path))
+       (make-select-scan-path :kind (first node)
+                              :index (select-scan-path-index path)
+                              :qual (fifth node)
+                              :key (sixth node)
+                              :range (select-scan-path-range path)
+                              :parameter-expr (physical-index-scan-parameter node)
+                              :selectivity
+                              (select-scan-path-selectivity path))))))
+
+(defvar *session-toast-index* nil
+  "One verified TOAST index extent per frontend session, initially :COLD.")
+
+(defstruct toast-index-extent
+  node token generation incarnation streams pgdata)
+
+(defun toast-index-clean-token (node)
+  "A clean primary interval can certify a physical minimum across probes.
+No index lease is held at plan preflight, so this cannot depend on the
+B-tree branch cache or authorize reading any index contents."
+  (let ((token *wal-clean-read-token*))
+    (when (and *session-toast-index* *backend-mutex-spins* token
+               (eq (car token) *wal-page-cache*) (buf-index-cache-eligible-p node))
+      (cdr token))))
+
+(defun check-plan-toast-index (node)
+  "Require at least two visible blocks before taking the ordered index leases.
+Remember only successful checks across an unchanged clean interval.
+Storage writes, reset and forget advance the generation under SMGR exclusion."
+  (let ((token (toast-index-clean-token node))
+        (extent *session-toast-index*)
+        (generation *smgr-page-generation*))
+    (unless (and token (toast-index-extent-p extent)
+                 (eql node (toast-index-extent-node extent))
+                 (eq token (toast-index-extent-token extent))
+                 (eql generation (toast-index-extent-generation extent))
+                 (eq *wal-storage-incarnation* (toast-index-extent-incarnation extent))
+                 (eq *relation-streams* (toast-index-extent-streams extent))
+                 (equal *pgdata* (toast-index-extent-pgdata extent)))
+      (when (< (buf-nblocks node) 2)
+        (ereport "XX001" "TOAST index is missing"))
+      (when (and token (eq token (toast-index-clean-token node))
+                 (eql generation *smgr-page-generation*))
+        (setf *session-toast-index*
+              (make-toast-index-extent :node node :token token :generation generation
+                                       :incarnation *wal-storage-incarnation*
+                                       :streams *relation-streams* :pgdata *pgdata*)))))
+  (values))
+
+(defun query-plan-index-relfilenodes (plan registered-relations)
+  "Validate scan handles and return sorted, unique index lease relfilenodes.
+Include selected scan indexes and registered TOAST indexes, signalling an error
+if a registered TOAST index is missing."
+  (map-query-plan-nodes
+   (lambda (node)
+     (when (member (first node) '(:index-scan :index-only-scan :bitmap-heap-scan))
+       (checked-physical-index-path node (physical-scan-relation node registered-relations))))
+   (query-plan-physical plan))
+  (let ((nodes nil))
+    (dolist (relation registered-relations)
+      (let ((toast-nodes (getf relation :registered-toast-nodes))
+            (path (getf relation :path)))
+        (when toast-nodes
+          (check-plan-toast-index (second toast-nodes))
+          (pushnew (second toast-nodes) nodes))
+        (map-selected-index-paths
+         (lambda (input)
+           ;; Only a suspendable similarity scan is certain to bypass its
+           ;; index for the entire query. Work memory can change before open.
+           (unless (and *select-can-suspend-p* (trigram-similarity-path-p input))
+             (pushnew (pg-index-relfilenode (select-scan-path-index input)) nodes)))
+         path)))
+    (sort nodes #'<)))
+
 (defun aggregate-toast-demand (node relations)
   "Prove source demand for supported single-table aggregate plans.
 All group keys, aggregate inputs, filters, and index recheck expressions are

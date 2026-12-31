@@ -1,6 +1,10 @@
 ;;;; exec_iterator.lisp -- same-thread resumable rows and appendable replay storage.
 (in-package #:pg)
 
+;; Recursive entry points for node factories. Dispatch lives in exec_cursor.
+(declaim (ftype (function (t t &optional t) *) make-physical-plan-iterator)
+         (ftype (function (t t) *) make-count-input-iterator))
+
 (defvar *sql-open-iterators* nil)
 
 ;; NEXT returns (values row present-p); a false PRESENT-P means exhaustion,

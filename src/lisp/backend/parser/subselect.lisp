@@ -42,6 +42,13 @@
   ;; already rewritten to group output slots, avoiding a second slot rewrite.
   kind prepared plan test depths grouped-contexts)
 
+(defun where-conjuncts (where)
+  "Return WHERE's top-level AND terms in source order."
+  (if (and where (eq (first where) :and))
+      (append (where-conjuncts (second where))
+              (where-conjuncts (third where)))
+      (if where (list where) nil)))
+
 (defun local-expression-operand-shape (tag)
   "Identify the executable operand layout for an analyzed expression tag."
   (case tag

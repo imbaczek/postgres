@@ -74,27 +74,20 @@ Only the caller evaluates the full predicate on each visible tuple."
                                             (and *backend* (backend-xid *backend*)))))
                                 (deliver-select-tuple table tuple snapshot callback)))))))
              (if (btree-index-p index)
-                 (let ((key (select-scan-index-key table path environment)))
-                   (when key
-                     (call-with-current-select-index-domain
-                      (pg-index-relfilenode index)
-                      (lambda ()
-                        (call-with-select-btree-cursor
-                         (pg-index-relfilenode index) key
-                         (lambda (cursor lease)
-                           (let* ((layout (when (eq (select-scan-path-kind path) :index-only-scan)
-                                            (index-return-layout index table)))
-                                  (proof (when layout (open-index-only-visibility table index snapshot lease))))
-                             (call-with-select-index-cursor
-                              cursor lease
-                              (lambda (tid)
-                                (check-for-interrupts)
-                                (let ((row (and layout
-                                                (index-only-current-row proof cursor layout (car tid) stats))))
-                                  (if row
-                                      (deliver (car tid) (cdr tid) row)
-                                      (visit (car tid) (cdr tid) proof cursor layout))))
-                              proof))))))))
+                 (with-select-btree-cursor (cursor lease)
+                     ((select-scan-index-key table path environment) (pg-index-relfilenode index))
+                   (let* ((layout (when (eq (select-scan-path-kind path) :index-only-scan)
+                                    (index-return-layout index table)))
+                          (proof (when layout (open-index-only-visibility table index snapshot lease))))
+                     (call-with-select-index-cursor
+                      cursor lease
+                      (lambda (tid)
+                        (check-for-interrupts)
+                        (let ((row (and layout (index-only-current-row proof cursor layout (car tid) stats))))
+                          (if row
+                              (deliver (car tid) (cdr tid) row)
+                              (visit (car tid) (cdr tid) proof cursor layout))))
+                      proof)))
                  (multiple-value-bind (pull retire) (make-lossy-index-puller path)
                    (unwind-protect
                         (loop for tid = (funcall pull)

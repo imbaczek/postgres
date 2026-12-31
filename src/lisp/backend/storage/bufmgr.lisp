@@ -585,6 +585,18 @@ the only changes made to a stamped heap page by this writer."
     (if replacement (relation-replacement-nblocks replacement)
         (wal-buffer-nblocks relfilenode fork))))
 
+(declaim (inline buf-index-cache-eligible-p))
+
+(defun buf-index-cache-eligible-p (node)
+  "Reject private or unsettled index views before testing a session cache.
+Eligibility alone never proves freshness. Readers still check the clean
+interval and storage identity, and page readers must also hold a lease."
+  (and *wal-ready* (not *wal-poisoned*) (not *wal-page-batch*)
+       (not *wal-pending-page-publication*) (not *wal-pending-page-publication-tail*)
+       (not (recovery-in-progress-p))
+       (not (smgr-deferred-relation-owner node :main))
+       (not (current-relation-replacement node :main))))
+
 (defun buf-cached-index-meta (relfilenode decode &optional root-handle)
   "Return the level and root from a resident clean metapage, or NIL on a miss.
 DECODE reads only scalar header fields under the WAL and storage locks.

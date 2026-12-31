@@ -13,13 +13,6 @@
 
 (defstruct select-index-range lower upper equality-count runtime-terms page-fraction ordered-p backward-p (loop-count 1))
 
-(defun where-conjuncts (where)
-  "Return WHERE's top-level AND terms in source order."
-  (if (and where (eq (first where) :and))
-      (append (where-conjuncts (second where))
-              (where-conjuncts (third where)))
-      (if where (list where) nil)))
-
 (defconstant +select-index-tid-bytes+ 6)
 
 (defconstant +select-index-tid-chunk-size+ 256)
@@ -243,53 +236,6 @@ bounds need the range planner's conversion, even for equality."
                   prefix-bound)
        :upper (or upper prefix-bound)
        :equality-count (length prefix)))))
-
-(defun immutable-index-routine-call-p (routine arguments &key prove-omissions-p)
-  "Recognize immutable calls and optionally prove unused slots during index analysis."
-  (when routine
-    (let ((declared-immutable-p (eq (pg-routine-volatility routine) :immutable)))
-      (if (and declared-immutable-p (not prove-omissions-p))
-          (values t 0)
-          (multiple-value-bind (admitted-p omitted)
-              (portal-inline-sql-routine-p routine arguments)
-            (if admitted-p
-                (values t omitted)
-                (values declared-immutable-p 0)))))))
-
-(defun index-expression-identical-p (stored query)
-  "Compare stored routines by OID, arguments and types, ignoring call spelling."
-  (labels ((mutable-call-p (node walk)
-             (declare (ignore walk))
-             (let ((oid (catalog-routine-call-oid node)))
-               (when oid
-                 (let ((routine (or (getf (cdddr node) :portal-inline-routine)
-                                    (sql-stored-routine-by-oid oid))))
-                   (not (immutable-index-routine-call-p routine (third node)))))))
-           (invalid-omission-p (node walk)
-             (declare (ignore walk))
-             (let* ((oid (catalog-routine-call-oid node))
-                    (binding (and oid (getf (cdddr node) :index-inline-omitted))))
-               (and binding (not (current-index-inline-mask (sql-stored-routine-by-oid oid) node binding)))))
-           (normalize (node)
-             (if (atom node)
-                 node
-                 (let* ((copy (map-local-expression-operands #'normalize node))
-                        (oid (catalog-routine-call-oid copy)))
-                   (when oid
-                     (setf (second copy) oid)
-                     (remf (cdddr copy) :portal-inline-routine)
-                     (remf (cdddr copy) :portal-unary-routine-evaluator)
-                     (remf (cdddr copy) :portal-unary-routine-length-evaluator)
-                     (remf (cdddr copy) :portal-inline-unused-arguments)
-                     (remf (cdddr copy) :index-inline-omitted)
-                     (remf (cdddr copy) :routine-signature)
-                     (remf (cdddr copy) :routine-named-arguments))
-                   copy))))
-    (if (catalog-expression-uses-routine-p stored)
-        (and (not (some-local-plan-expression #'invalid-omission-p stored))
-             (not (some-local-plan-expression #'mutable-call-p query))
-             (analyzed-expression-identical-p (normalize stored) (normalize query)))
-        (analyzed-expression-identical-p stored query))))
 
 (defun index-conjunct-implies-p (query predicate)
   "Recognize exact conjuncts and constant bounds on the same column."

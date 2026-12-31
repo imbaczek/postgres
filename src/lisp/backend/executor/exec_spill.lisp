@@ -1012,27 +1012,33 @@ paths were omitted."
                   (setf truncated t))))))
       (list :records records :open-streams streams :paths (nreverse paths) :truncated truncated))))
 
-(defmacro with-query-temp-files (&body body)
-  "Own temporary streams and files at the outermost scope, including callbacks.
+(defun call-with-new-query-temp-files (function)
+  "Own the outermost temporary files through every exit from FUNCTION.
+An existing owner would keep the files alive after return. Allocate a
+fresh owner here so even interrupted cleanup can be retried."
+  (let* ((*query-temp-files* nil)
+         (*query-temp-file-scope-active-p* t)
+         (*query-temp-scope-directory* nil)
+         (*query-temp-quota* (or *query-temp-quota* (backend-query-temp-quota *backend*)))
+         (*query-temp-cleanup-owner* (make-query-temp-scope-owner *query-temp-quota*)))
+    (setf (query-temp-cleanup-owner-temporary-directory *query-temp-cleanup-owner*)
+          *query-temp-directory*)
+    (sb-sys:without-interrupts
+      (unwind-protect
+           (progn
+             (retry-pending-query-temp-cleanup)
+             (sb-sys:with-local-interrupts (funcall function)))
+        (finish-query-temp-scope)))))
 
-Preallocate fallback ownership before BODY.  On exit, publish the owner and
-attempt bounded cleanup without replacing an error, FATAL or nonlocal exit."
-  `(if *query-temp-file-scope-active-p*
-       (progn ,@body)
-       (let* ((*query-temp-files* nil)
-              (*query-temp-file-scope-active-p* t)
-              (*query-temp-scope-directory* nil)
-              (*query-temp-quota* (or *query-temp-quota*
-                                      (backend-query-temp-quota *backend*)))
-              (*query-temp-cleanup-owner* (make-query-temp-scope-owner *query-temp-quota*)))
-         (setf (query-temp-cleanup-owner-temporary-directory *query-temp-cleanup-owner*)
-               *query-temp-directory*)
-         (sb-sys:without-interrupts
-           (unwind-protect
-                (progn
-                  (retry-pending-query-temp-cleanup)
-                  (sb-sys:with-local-interrupts (progn ,@body)))
-             (finish-query-temp-scope))))))
+(defmacro with-query-temp-files (&body body)
+  "Reuse the caller's scope or own a fresh one. Compile BODY just once
+even when it contains a large join, sort or index build loop."
+  (let ((run (gensym "TEMP-FILE-BODY-")))
+    `(flet ((,run () ,@body))
+       (declare (dynamic-extent #',run))
+       (if *query-temp-file-scope-active-p*
+           (,run)
+           (call-with-new-query-temp-files #',run)))))
 
 (defun query-temp-file-pathname ()
   (ensure-query-temp-acquisition-ready)

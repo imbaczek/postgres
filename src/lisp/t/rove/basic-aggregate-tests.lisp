@@ -753,6 +753,32 @@
                                                    (close-aggregate-transition-state state)))))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest aggregate-scope-releases-spills-before-outer-owner
+    (with-test-temp-dir (directory)
+      (let ((*query-temp-directory* directory) (sibling nil))
+        (with-query-temp-files
+          (setf sibling (with-query-temp-output (path stream t)
+                          (write-query-sort-spill-item stream path (make-query-sort-spill-buffer) #(7))
+                          path))
+          (let* ((quota *query-temp-quota*)
+                 (before (query-temp-quota-used-bytes quota))
+                 (path nil)
+                 (writer nil))
+            (flet ((fail-after-spill ()
+                     (with-aggregate-transition-states (states nil (vector (make-query-row-spool 1)))
+                       (let ((spool (svref states 0)))
+                         (query-row-spool-append spool #(123))
+                         (setf path (query-row-spool-pathname spool)
+                               writer (query-row-spool-output-stream spool))
+                         (rove:ok (and (open-stream-p writer) (probe-file path)
+                                       (> (query-temp-quota-used-bytes quota) before)))
+                         (ereport "22012" "division by zero")))))
+              (rove:ok (signals-sqlstate-p "22012" (fail-after-spill))))
+            (rove:ok (and writer (not (open-stream-p writer))))
+            (rove:ok (and path (not (probe-file path))))
+            (rove:ok (and (= before (query-temp-quota-used-bytes quota)) (probe-file sibling)))))
+        (rove:ok (not (probe-file sibling))))))
+
 (rove:deftest failing-sort-input-releases-only-its-own-runs
     (let* ((directory (merge-pathnames (format nil "pg-sort-input-~a/" (gensym))
                                        (uiop:temporary-directory)))

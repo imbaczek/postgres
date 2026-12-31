@@ -494,6 +494,17 @@ so arena-backed objects cannot outlive that call."
   (when states
     (loop for state across states do (close-aggregate-transition-state state))))
 
+(defmacro with-aggregate-transition-states ((states descriptors &optional initial-states) &body body)
+  "Own one group's transitions and close them before releasing temporary
+files. A replayed join can hand over scalar transitions via INITIAL-STATES."
+  `(with-query-temp-files
+     (let ((,states nil))
+       (unwind-protect
+            (progn
+              (setf ,states (or ,initial-states (make-aggregate-transition-states ,descriptors)))
+              ,@body)
+         (close-aggregate-transition-states ,states)))))
+
 (defun sum-small-integer-transition (state value)
   "Implement the non-strict int2_sum and int4_sum transitions in numeric.c."
   (cond ((eq value +null+) state)
@@ -597,7 +608,7 @@ For supported strict ordered transitions the aggregate has one input."
                  (:json-agg (append-json-aggregate-value state value))
                  (t (advance-scalar-aggregate states index state value kind))))))
 
-(declaim (ftype function make-select-sort-iterator aggregate-transition-results))
+(declaim (ftype function aggregate-transition-results))
 
 (defun call-with-ordered-aggregate-input (state sort function &key reuse-consumed-items-p)
   "Open the completed sort and keep its replay resources alive for FUNCTION."

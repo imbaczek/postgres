@@ -360,6 +360,23 @@ A temporary repair group would release its leases before the next iterator pull.
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 
+(defmacro with-select-btree-cursor ((cursor lease) (key relfilenode &optional empty-result) &body body)
+  "Evaluate KEY once before taking any lease. It can park the current scan
+and release the plan's index domain. A NULL parameter needs no index.
+Otherwise restore domain coverage before opening the synchronous cursor."
+  (let ((bound (gensym "KEY-"))
+        (node (gensym "NODE-"))
+        (visit (gensym "VISIT-"))
+        (open (gensym "OPEN-")))
+    `(let ((,bound ,key))
+       (if ,bound
+           (let ((,node ,relfilenode))
+             (labels ((,visit (,cursor ,lease) ,@body)
+                      (,open () (call-with-select-btree-cursor ,node ,bound #',visit)))
+               (declare (dynamic-extent #',visit #',open))
+               (call-with-current-select-index-domain ,node #',open)))
+           ,empty-result))))
+
 (defvar *select-can-suspend-p* nil
   "A bounded Execute, FETCH or routine scan can see SET between rows.")
 

@@ -193,11 +193,7 @@ The lease owns every handle before acquisition, including on cancellation."
          (eq sb-thread:*current-thread* (btree-read-lease-thread lease))
          (btree-read-lease-active-p lease)
          (not (btree-read-lease-writer-reentrant-p lease))
-         *wal-ready* (not *wal-poisoned*) (not *wal-page-batch*)
-         (not *wal-pending-page-publication*) (not *wal-pending-page-publication-tail*)
-         (not (recovery-in-progress-p))
-         (not (smgr-deferred-relation-owner node :main))
-         (not (current-relation-replacement node :main))
+         (buf-index-cache-eligible-p node)
          state)))
 
 (defun btree-branch-cache-current-p (cache node)

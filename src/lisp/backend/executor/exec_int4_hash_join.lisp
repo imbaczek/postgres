@@ -319,22 +319,22 @@ The generic page store accepts vectors with arbitrary element types."
   "Use a 40 KiB paired-word frequency table under the minimum SQL work_mem.
 A mixed-key leaf has at most the load-limit row count, so 16-bit frequencies
 suffice. Partitions with a single distinct key multiply full counts directly."
-  (with-query-temp-files ()
-                         (let* ((bits 5)
-                                (batch (make-array (* 2 +int4-hash-batch-size+) :element-type '(signed-byte 32)))
-                                (builds (spill-int8-hash-table-keys build snapshot batch bits nil observe-build))
-                                (probes (spill-int8-hash-table-keys probe snapshot batch bits builds observe-probe))
-                                (lows (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
-                                (highs (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
-                                (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte 16))))
-                           (when stats
-                             (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
-                             (setf (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ 10)))
-                           (count-fixed-hash-partitions builds probes (- 64 bits) +int4-hash-load-limit+
-                                                        #'split-int8-hash-part
-                                                        (lambda (build probe)
-                                                          (count-int8-hash-leaf build probe lows highs counts))
-                                                        stats))))
+  (with-query-temp-files
+    (let* ((bits 5)
+           (batch (make-array (* 2 +int4-hash-batch-size+) :element-type '(signed-byte 32)))
+           (builds (spill-int8-hash-table-keys build snapshot batch bits nil observe-build))
+           (probes (spill-int8-hash-table-keys probe snapshot batch bits builds observe-probe))
+           (lows (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
+           (highs (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
+           (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte 16))))
+      (when stats
+        (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
+        (setf (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ 10)))
+      (count-fixed-hash-partitions builds probes (- 64 bits) +int4-hash-load-limit+
+                                   #'split-int8-hash-part
+                                   (lambda (build probe)
+                                     (count-int8-hash-leaf build probe lows highs counts))
+                                   stats))))
 
 (defun append-interval-hash-spill-key (part low days high)
   (declare (type (signed-byte 32) low days high))
@@ -480,27 +480,27 @@ suffice. Partitions with a single distinct key multiply full counts directly."
   "Count with 10-byte canonical interval keys and a 48 KiB frequency table.
 The high word combines at most five remainder bits with the upper day
 bits of the canonical span, so a signed 16-bit array holds it exactly."
-  (with-query-temp-files ()
-                         (let* ((bits 6)
-                                (slots +int4-hash-slot-count+)
-                                (batch (make-array (* 3 +int4-hash-batch-size+) :element-type '(signed-byte 32)))
-                                (builds (spill-interval-hash-table-keys build snapshot batch bits nil observe-build))
-                                (probes (spill-interval-hash-table-keys probe snapshot batch bits builds observe-probe))
-                                (lows (make-array slots :element-type '(signed-byte 32)))
-                                (day-words (make-array slots :element-type '(signed-byte 32)))
-                                (highs (make-array slots :element-type '(signed-byte 16)))
-                                (counts (make-array slots :element-type '(unsigned-byte 16)))
-                                ;; The 48 KiB table and at most sixteen 672-byte split writers coexist.
-                                (read-buffer (make-array 4096 :element-type '(unsigned-byte 8))))
-                           (when stats
-                             (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
-                             (setf (hash-join-stats-peak-build-bytes stats) (* slots 12)))
-                           (count-fixed-hash-partitions builds probes (- 96 bits) +int4-hash-load-limit+
-                                                        (lambda (part shift fanout present)
-                                                          (split-interval-hash-part part shift fanout present read-buffer))
-                                                        (lambda (build probe)
-                                                          (count-interval-hash-leaf build probe lows day-words highs counts read-buffer))
-                                                        stats (lambda (part) (interval-hash-shift-limit part read-buffer))))))
+  (with-query-temp-files
+    (let* ((bits 6)
+           (slots +int4-hash-slot-count+)
+           (batch (make-array (* 3 +int4-hash-batch-size+) :element-type '(signed-byte 32)))
+           (builds (spill-interval-hash-table-keys build snapshot batch bits nil observe-build))
+           (probes (spill-interval-hash-table-keys probe snapshot batch bits builds observe-probe))
+           (lows (make-array slots :element-type '(signed-byte 32)))
+           (day-words (make-array slots :element-type '(signed-byte 32)))
+           (highs (make-array slots :element-type '(signed-byte 16)))
+           (counts (make-array slots :element-type '(unsigned-byte 16)))
+           ;; The 48 KiB table and at most sixteen 672-byte split writers coexist.
+           (read-buffer (make-array 4096 :element-type '(unsigned-byte 8))))
+      (when stats
+        (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
+        (setf (hash-join-stats-peak-build-bytes stats) (* slots 12)))
+      (count-fixed-hash-partitions builds probes (- 96 bits) +int4-hash-load-limit+
+                                   (lambda (part shift fanout present)
+                                     (split-interval-hash-part part shift fanout present read-buffer))
+                                   (lambda (build probe)
+                                     (count-interval-hash-leaf build probe lows day-words highs counts read-buffer))
+                                   stats (lambda (part) (interval-hash-shift-limit part read-buffer))))))
 
 (defmacro define-resident-hash-count (name heap-reader slot-function count-bits &rest key-bits)
   "Specialize one build/probe loop for each fixed heap representation.
@@ -563,18 +563,18 @@ A bound projected reader supplies the same batch layout for wider rows."
   "Count matches within the minimum SQL work_mem using compact key partitions.
 Scan one input at a time, then reserve 48 KiB for the frequency table. A
 repartition opens at most 16 charged writers and one reader beside that table."
-  (with-query-temp-files ()
-                         (let* ((bits 5)
-                                (batch (make-array +int4-hash-batch-size+ :element-type '(signed-byte 32)))
-                                (builds (spill-int4-hash-table-keys build snapshot batch bits nil observe-build))
-                                (probes (spill-int4-hash-table-keys probe snapshot batch bits builds observe-probe))
-                                (keys (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
-                                (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte 64))))
-                           (when stats
-                             (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
-                             (setf (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ 12)))
-                           (count-fixed-hash-partitions builds probes (- 32 bits) +int4-hash-load-limit+
-                                                        #'split-int4-hash-part
-                                                        (lambda (build probe)
-                                                          (count-int4-hash-leaf build probe keys counts))
-                                                        stats))))
+  (with-query-temp-files
+    (let* ((bits 5)
+           (batch (make-array +int4-hash-batch-size+ :element-type '(signed-byte 32)))
+           (builds (spill-int4-hash-table-keys build snapshot batch bits nil observe-build))
+           (probes (spill-int4-hash-table-keys probe snapshot batch bits builds observe-probe))
+           (keys (make-array +int4-hash-slot-count+ :element-type '(signed-byte 32)))
+           (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte 64))))
+      (when stats
+        (unless (hash-join-stats-key-probes stats) (setf (hash-join-stats-key-probes stats) 0))
+        (setf (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ 12)))
+      (count-fixed-hash-partitions builds probes (- 32 bits) +int4-hash-load-limit+
+                                   #'split-int4-hash-part
+                                   (lambda (build probe)
+                                     (count-int4-hash-leaf build probe keys counts))
+                                   stats))))

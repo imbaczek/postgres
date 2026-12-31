@@ -8,20 +8,14 @@
   (let ((*datum-origin-capture* nil))
     (make-buffered-sql-iterator
      (lambda (emit)
-       (let* ((index (select-scan-path-index path))
-              (key (if key-p key (select-scan-index-key table path environment))))
-         (when key
-           (call-with-current-select-index-domain
-            (pg-index-relfilenode index)
-            (lambda ()
-              (call-with-select-btree-cursor
-               (pg-index-relfilenode index) key
-               (lambda (cursor lease)
-                 (call-with-select-index-cursor
-                  cursor lease
-                  (lambda (tid)
-                    (check-for-interrupts)
-                    (funcall emit (vector (car tid) (cdr tid)))))))))))
+       (let ((index (select-scan-path-index path)))
+         (with-select-btree-cursor (cursor lease)
+             ((if key-p key (select-scan-index-key table path environment)) (pg-index-relfilenode index))
+           (call-with-select-index-cursor
+            cursor lease
+            (lambda (tid)
+              (check-for-interrupts)
+              (funcall emit (vector (car tid) (cdr tid)))))))
        (detach-select-index-scans)))))
 
 (defstruct select-index-tid-state

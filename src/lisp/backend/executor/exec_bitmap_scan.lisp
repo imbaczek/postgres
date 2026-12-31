@@ -9,28 +9,21 @@ Only the complete TID set crosses a portal or executor callback."
   (let* ((node (pg-index-relfilenode (select-scan-path-index path)))
          (key (select-scan-index-key table path environment))
          (blocks (tbm-owner-blocks (tid-bitmap-owner map))))
-    (if key
-        (call-with-current-select-index-domain
-         node
-         (lambda ()
-           (call-with-select-btree-cursor
-            node key
-            (lambda (cursor lease)
-              (declare (ignore lease))
-              (loop with pair = (cons nil nil)
-                    with scratch = (list nil)
-                    with slot = nil
-                    for tid = (select-index-cursor-next-tid cursor scratch pair)
-                    while tid
-                    sum 1 into seen
-                    do (when (zerop (logand seen 255)) (check-for-interrupts))
-                       ;; A concurrent extension past the captured extent
-                       ;; cannot contain a visible row for this snapshot.
-                       (when (< (car tid) blocks)
-                         (setf slot (tbm-add-tid map (car tid) (cdr tid) nil slot))
-                         (when (tbm-all-pages-p map) (return seen)))
-                    finally (return seen))))))
-        0)))
+    (with-select-btree-cursor (cursor lease) (key node 0)
+      (declare (ignore lease))
+      (loop with pair = (cons nil nil)
+            with scratch = (list nil)
+            with slot = nil
+            for tid = (select-index-cursor-next-tid cursor scratch pair)
+            while tid
+            sum 1 into seen
+            do (when (zerop (logand seen 255)) (check-for-interrupts))
+               ;; A concurrent extension past the captured extent
+               ;; cannot contain a visible row for this snapshot.
+               (when (< (car tid) blocks)
+                 (setf slot (tbm-add-tid map (car tid) (cdr tid) nil slot))
+                 (when (tbm-all-pages-p map) (return seen)))
+            finally (return seen)))))
 
 (defun bitmap-collect-lossy (map path)
   "Drain the access method directly under one ordered lease group. The

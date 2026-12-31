@@ -83,15 +83,15 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
          (unless done
            ;; Check before the input initializes.
            (multiple-value-bind (value present) (read-value nil)
-             (with-query-temp-files ()
-                                    (let ((state (make-sum-transition :type type)))
-                                      (loop while present
-                                            do (setf (sum-transition-value state)
-                                                     (sum-aggregate-transition (sum-transition-value state) value type))
-                                               (multiple-value-setq (value present) (read-value scan-polls-p)))
-                                      (setf done t)
-                                      (values (vector (scalar-aggregate-transition-result state))
-                                              t (and *datum-origin-capture* (vector nil))))))))
+             (with-query-temp-files
+               (let ((state (make-sum-transition :type type)))
+                 (loop while present
+                       do (setf (sum-transition-value state)
+                                (sum-aggregate-transition (sum-transition-value state) value type))
+                          (multiple-value-setq (value present) (read-value scan-polls-p)))
+                 (setf done t)
+                 (values (vector (scalar-aggregate-transition-result state))
+                         t (and *datum-origin-capture* (vector nil))))))))
        (lambda () (close-sql-iterator input))))))
 
 (defun ungrouped-sum-descriptor (groups descriptors)
@@ -247,12 +247,10 @@ Keep the row-producing path for residuals, row context and EXPLAIN ANALYZE."
                  (lambda ()
                    (unless done
                      (setf done t)
-                     (with-query-temp-files ()
-                                            (setf states (make-aggregate-transition-states descriptors))
-                                            (unwind-protect
-                                                 (progn (sql-iterator-next input)
-                                                        (values (aggregate-transition-results states descriptors) t))
-                                              (close-aggregate-transition-states states)))))
+                     (with-aggregate-transition-states (active descriptors)
+                       (setf states active)
+                       (sql-iterator-next input)
+                       (values (aggregate-transition-results states descriptors) t))))
                  (lambda () (close-sql-iterator input)))))))))))
 
 (defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p initial-states direct-slots)
@@ -296,16 +294,12 @@ must rule out row context and evaluate every residual before using it."
         (make-sql-iterator
          (lambda ()
            (unless done
-             (with-query-temp-files ()
-                                    (let ((states (or initial-states (make-aggregate-transition-states descriptors)))
-                                          (retained (when *datum-origin-capture*
-                                                      (make-array (length descriptors) :initial-element nil))))
-                                      (unwind-protect
-                                           (progn
-                                             (consume states retained)
-                                             (setf done t)
-                                             (values (aggregate-transition-results states descriptors) t retained))
-                                        (close-aggregate-transition-states states))))))
+             (with-aggregate-transition-states (states descriptors initial-states)
+               (let ((retained (when *datum-origin-capture*
+                                 (make-array (length descriptors) :initial-element nil))))
+                 (consume states retained)
+                 (setf done t)
+                 (values (aggregate-transition-results states descriptors) t retained)))))
          (lambda () (close-sql-iterator input)))))))
 
 (defun bind-cross-sum (join input)
