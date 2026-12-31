@@ -2847,6 +2847,32 @@
             (rove:ok (eq :select (getf (first (parse-statements rendered)) :type))
                      (format nil "reparse mode=~s ~a" mode sql)))))))
 
+(cl-spec:defproperty drop-targets-keep-order-and-dependency-clause
+    ((kind (range integer 0 3)) (action (range integer 0 2)) (guard boolean)
+                                (n (range integer 1 32)))
+  (:about parse-drop-targets)
+  (:trials (:normal 120))
+  (let* ((object (aref #("TABLE" "VIEW" "SEQUENCE" "INDEX") kind))
+         (tag (aref #(:drop-table :drop-view :drop-sequence :drop-index) kind))
+         (names (cons "if" (loop for i below n collect (format nil "obj~d" i))))
+         (sql (format nil "DROP ~a ~:[~;IF EXISTS ~]~{\"~a\"~^, ~}~a"
+                      object guard names (aref #("" " CASCADE" " RESTRICT") action)))
+         (ast (first (parse-statements sql))))
+    (and (eq tag (getf ast :type))
+         (equal names (getf ast :names))
+         (eq guard (getf ast :if-exists))
+         (eq (= action 1) (getf ast :cascade)))))
+
+(rove:deftest drop-clauses-reject-partial-and-conflicting-syntax
+    (unit-check-property 'drop-targets-keep-order-and-dependency-clause)
+  (dolist (sql '("DROP VIEW IF v" "DROP TABLE IF NOT EXISTS t"
+                 "DROP SEQUENCE IF EXISTS a, b CASCADE RESTRICT"
+                 "CREATE TABLE IF EXISTS t (i integer)"))
+    (rove:ok (signals-sqlstate-p "42601" (parse-statements sql)) sql))
+  (dolist (sql '("DROP INDEX CONCURRENTLY IF EXISTS a, b"
+                 "DROP INDEX CONCURRENTLY IF EXISTS a CASCADE"))
+    (rove:ok (signals-sqlstate-p "0A000" (parse-statements sql)) sql)))
+
 (rove:deftest sql-grammar-statement-dispatch-coverage
     (dolist (c '(("CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL DEFAULT '', CHECK (id > 0))" :create-table)
                  ("ALTER TABLE t ADD COLUMN extra int, DROP COLUMN name, RENAME COLUMN id TO tid" :alter-table)

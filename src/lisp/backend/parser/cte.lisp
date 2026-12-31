@@ -207,36 +207,6 @@
        (ereport "42P19" "aggregate functions are not allowed in a recursive query's recursive term"))))
   prepared)
 
-(defun parse-with-select (p)
-  (expect-kw p "with")
-  (let* ((recursive-p (match-kw p "recursive"))
-         (definitions
-           (loop collect
-                 (let* ((name (pident p))
-                        (aliases (when (punct-p p #\()
-                                   (with-parens (p) (parse-ident-list p)))))
-                   (expect-kw p "as")
-                   (let ((policy (cond ((match-kw p "materialized") :always)
-                                       ((match-kw p "not") (expect-kw p "materialized") :never))))
-                     (list :name name :aliases aliases :materialized policy
-                           :query (with-parens (p)
-                                    (when (member (pval p) '("insert" "update" "delete" "merge")
-                                                  :test #'equal)
-                                      (ereport "0A000" "data-modifying CTEs are not supported"))
-                                    (parse-select-expression p)))))
-                 while (match-punct p #\,))))
-    (when (or (kw-p p "search") (kw-p p "cycle"))
-      (ereport "0A000" "recursive SEARCH and CYCLE clauses are not supported"))
-    (unless (or (kw-p p "select") (kw-p p "values") (kw-p p "table") (punct-p p #\()
-                (kw-p p "insert") (kw-p p "update") (kw-p p "delete") (kw-p p "merge"))
-      (ereport "0A000" "unsupported statement after WITH"))
-    (let ((query (if (or (kw-p p "insert") (kw-p p "update") (kw-p p "delete") (kw-p p "merge"))
-                     (parse-statement p) (parse-select-expression p))))
-      (when (getf query :with) (syntax-error p "multiple WITH clauses"))
-      (setf (getf query :with) definitions
-            (getf query :with-recursive) recursive-p)
-      query)))
-
 (defun prepare-with-definitions (definitions &optional recursive-p)
   ;; Nonrecursive WITH publishes bindings sequentially; RECURSIVE first orders
   ;; forward references, and publishes a seed-shaped worktable for each self use.
