@@ -14,7 +14,13 @@ Return true for external or compressed values so ordinary deformation qualifies 
         (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
           (or (not begin) (funcall matches page begin end)))))))
 
-(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader tid-only-p)
+(declaim (inline heap-raw-match-p))
+
+(defun heap-raw-match-p (predicate page offset length infomask)
+  "Expose only the validated extent of a visible item to a scan predicate."
+  (or (null predicate) (funcall predicate page offset (+ offset length) infomask)))
+
+(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout inline-text-reader)
   (declare (type (simple-array (unsigned-byte 8) (*)) page))
   ;; Keep visibility state private to this page and snapshot, as in the
   ;; fixed-width scans. Only accepted tuples need expanded HTUP metadata.
@@ -22,39 +28,35 @@ Return true for external or compressed values so ordinary deformation qualifies 
     (declare (dynamic-extent committed-xid-cache))
     (do-visible-heap-items (page offnum off len infomask reference)
         (snapshot (and *backend* (backend-xid *backend*)) committed-xid-cache)
-      (when (and (or (null raw-filter)
-                     (funcall raw-filter page off (+ off len) infomask))
+      (when (and (heap-raw-match-p raw-filter page off len infomask)
                  (or (null prefilter)
                      (funcall prefilter (deform-heap-tuple page columns :demand demand
                                                                         :start off :limit (+ off len)))))
-        (if tid-only-p
-            (when (eq (funcall callback block offnum) :stop)
-              (return-from heapam-scan-page :stop))
-            ;; Deform within this line pointer's bounds while the page is held.
-            ;; Decoded values do not borrow the page. A caller-supplied row buffer
-            ;; is reused for the next tuple and must not escape the callback.
-            (multiple-value-bind (values raw-xmin raw-xmax raw-cid raw-infomask
-                                  ctid-block ctid-offnum physical-compressed)
-                (cond (row-buffer
-                       (or (and fixed-layout
-                                (decode-fixed-heap-row page off (+ off len) infomask fixed-layout row-buffer))
-                           (deform-heap-tuple page columns :start off :limit (+ off len)
-                                                           :metadata :none :destination row-buffer :inline-text-reader inline-text-reader :decode-through decode-through)))
-                      (decode-through
+        ;; Deform within this line pointer's bounds while the page is held.
+        ;; Decoded values do not borrow the page. A caller-supplied row buffer
+        ;; is reused for the next tuple and must not escape the callback.
+        (multiple-value-bind (values raw-xmin raw-xmax raw-cid raw-infomask
+                              ctid-block ctid-offnum physical-compressed)
+            (cond (row-buffer
+                   (or (and fixed-layout
+                            (decode-fixed-heap-row page off (+ off len) infomask fixed-layout row-buffer))
                        (deform-heap-tuple page columns :start off :limit (+ off len)
-                                                       :decode-through decode-through))
-                      (t (deform-heap-tuple page columns :start off :limit (+ off len))))
-              (declare (ignore raw-infomask))
-              (when (or (null values-filter) (funcall values-filter values))
-                (let ((tuple (or row-buffer
-                                 (make-htup :block block :offnum offnum
-                                            :ctid-block ctid-block :ctid-offnum ctid-offnum
-                                            :xmin (full-xid-from-32 raw-xmin reference)
-                                            :xmax (full-xid-from-32 raw-xmax reference)
-                                            :cid raw-cid :infomask infomask
-                                            :values values :physical-compressed physical-compressed))))
-                  (when (eq (funcall callback tuple) :stop)
-                    (return-from heapam-scan-page :stop))))))))))
+                                                       :metadata :none :destination row-buffer :inline-text-reader inline-text-reader :decode-through decode-through)))
+                  (decode-through
+                   (deform-heap-tuple page columns :start off :limit (+ off len)
+                                                   :decode-through decode-through))
+                  (t (deform-heap-tuple page columns :start off :limit (+ off len))))
+          (declare (ignore raw-infomask))
+          (when (or (null values-filter) (funcall values-filter values))
+            (let ((tuple (or row-buffer
+                             (make-htup :block block :offnum offnum
+                                        :ctid-block ctid-block :ctid-offnum ctid-offnum
+                                        :xmin (full-xid-from-32 raw-xmin reference)
+                                        :xmax (full-xid-from-32 raw-xmax reference)
+                                        :cid raw-cid :infomask infomask
+                                        :values values :physical-compressed physical-compressed))))
+              (when (eq (funcall callback tuple) :stop)
+                (return-from heapam-scan-page :stop)))))))))
 
 (defun acquire-delete-scan-page (handle relfilenode block &optional window)
   "Pin the heap version and check its visibility map bit under one WAL lock.
@@ -64,17 +66,27 @@ but the heap handle protects this version through subsequent callbacks."
     (values (buf-acquire-scan-page handle relfilenode block window)
             (logtest +vm-all-visible-bit+ (visibilitymap-status relfilenode block)))))
 
-(defun scan-visible-page-tids (page block callback raw-filter)
-  "Visit qualified slots on a page already visible to the DELETE snapshot.
-Like page_collect_tuples in heapam.c, avoid per-row
-transaction lookups. Still exclude invalidated subtransaction inserts."
-  (declare (type (simple-array (unsigned-byte 8) (*)) page))
-  (do-live-heap-items (page offnum off len)
-    (let ((infomask (page-u16 page (+ off +heap-tuple-infomask-off+))))
-      (when (and (not (logtest +heap-xmin-invalid+ infomask))
-                 (or (null raw-filter) (funcall raw-filter page off (+ off len) infomask))
-                 (eq (funcall callback block offnum) :stop))
-        (return-from scan-visible-page-tids :stop)))))
+(defun scan-heap-page-tids (page block callback raw-filter snapshot all-visible-p)
+  "Deliver matching TIDs in slot order, stopping immediately on :STOP.
+ALL-VISIBLE-P requires a visibility map check for the pinned heap version.
+Even a certified page can contain invalidated subtransaction inserts."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (inline page-u16) (optimize (speed 3)))
+  (flet ((visit (slot offset length infomask)
+           (when (and (heap-raw-match-p raw-filter page offset length infomask)
+                      (eq (funcall callback block slot) :stop))
+             (return-from scan-heap-page-tids :stop))))
+    (declare (inline visit))
+    (if all-visible-p
+        (do-live-heap-items (page slot offset length)
+          (let ((infomask (page-u16 page (+ offset +heap-tuple-infomask-off+))))
+            (unless (logtest +heap-xmin-invalid+ infomask)
+              (visit slot offset length infomask))))
+        (let ((cache (list nil)))
+          (declare (dynamic-extent cache))
+          (do-visible-heap-items (page slot offset length infomask)
+              (snapshot (and *backend* (backend-xid *backend*)) cache)
+            (visit slot offset length infomask))))))
 
 (defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through row-buffer inline-text-reader tid-only-p claim-pages-p (blocks :all))
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
@@ -128,11 +140,11 @@ supplies distinct blocks in order and returns NIL at end of scan."
                       (incf density (- (page-lp-count page) 40)))
                     (when (and page
                                (eq :stop
-                                   (if visible
-                                       (scan-visible-page-tids page block callback raw-filter)
+                                   (if tid-only-p
+                                       (scan-heap-page-tids page block callback raw-filter snapshot visible)
                                        (heapam-scan-page page block columns snapshot callback prefilter demand
                                                          values-filter raw-filter decode-through row-buffer
-                                                         fixed-layout inline-text-reader tid-only-p))))
+                                                         fixed-layout inline-text-reader))))
                       (return-from heapam-scan (values))))
                (sb-sys:without-interrupts (buf-release-page handle)))))
       (cond (nblocks (dotimes (block nblocks) (scan-block block)))

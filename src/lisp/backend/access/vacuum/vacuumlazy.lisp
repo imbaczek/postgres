@@ -347,29 +347,41 @@ Compact redo actions cannot describe these additional changes."
        (>= xmin freeze-cutoff)
        (xid-committed-p xmin)))
 
+(defun vacuum-committed-before-p (raw-xid reference horizon)
+  "Check one candidate for freezing or removal against the page's XID epoch."
+  (let ((xid (full-xid-from-32 raw-xid reference)))
+    (and (< xid horizon) (xid-committed-p xid))))
+
 (defun vacuum-pack-visible-survivors (source page oldest-xmin indexed)
   "Pack old committed rows, preserving reusable slots from earlier pruning.
 Return the number removed, indexed offsets, live count and action bytes. NIL requires
 the general scan. Unlike PAGE-COMPACT, classify and freeze each survivor
 as it moves, without first copying the source or making a second pass."
   (declare (type (simple-array (unsigned-byte 8) (*)) source page)
-           (optimize (speed 3)) (inline maxalign page-u32 page-set-u32 page-set-lp))
-  (let ((upper +blcksz+) (xmin-cache nil) (xmax-cache nil)
-                         (live 0) (removed 0) (offsets nil)
-                         (actions *vacuum-packed-actions*) (used 0))
+           (optimize (speed 3)) (inline heap-page-xid-fields maxalign page-u32 page-set-u32 page-set-lp))
+  ;; The source image is stable for the whole pass. Decode the single
+  ;; relevant XID against one epoch, and only on a cache miss.
+  (let ((upper +blcksz+)
+        (reference *next-xid*)
+        (xmin-cache nil) (xmax-cache nil)
+        (live 0) (removed 0) (offsets nil)
+        (actions *vacuum-packed-actions*) (used 0))
     (declare (type fixnum upper live removed used)
+             (type (or null (unsigned-byte 32)) xmin-cache xmax-cache)
              (type (or null (simple-array (unsigned-byte 8) (*))) actions))
     (do-heap-page-items (source slot off flags len :initialize-copy (page lower))
       (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
       ;; As in PAGE-COMPACT, the cleared line pointer already encodes LP_UNUSED.
       (unless (= flags +lp-unused+)
         (unless (= flags +lp-normal+) (return-from vacuum-pack-visible-survivors nil))
-        (multiple-value-bind (raw-xmin xmin raw-xmax xmax) (vacuum-tuple-xids source off)
+        (multiple-value-bind (raw-xmin raw-xmax)
+            (heap-page-xid-fields source (+ off +heap-tuple-xmin-off+))
           (cond
             ((zerop raw-xmax)
-             (unless (or (= raw-xmin +frozen-xid+) (eql xmin xmin-cache)
-                         (and (>= raw-xmin +first-normal-xid+) (< xmin oldest-xmin)
-                              (xid-committed-p xmin) (setf xmin-cache xmin)))
+             (unless (or (= raw-xmin +frozen-xid+) (eql raw-xmin xmin-cache)
+                         (and (>= raw-xmin +first-normal-xid+)
+                              (vacuum-committed-before-p raw-xmin reference oldest-xmin)
+                              (setf xmin-cache raw-xmin)))
                (return-from vacuum-pack-visible-survivors nil))
              (when (and actions (/= raw-xmin +frozen-xid+))
                (setf used (wal-set-vacuum-action actions used slot +wal-vacuum-freeze-xmin+)))
@@ -377,8 +389,9 @@ as it moves, without first copying the source or making a second pass."
              (setf upper (compact-checked-page-item source page slot off len upper lower))
              (unless (= raw-xmin +frozen-xid+)
                (page-set-u32 page (+ upper +heap-tuple-xmin-off+) +frozen-xid+)))
-            ((or (eql xmax xmax-cache)
-                 (and (< xmax oldest-xmin) (xid-committed-p xmax) (setf xmax-cache xmax)))
+            ((or (eql raw-xmax xmax-cache)
+                 (and (vacuum-committed-before-p raw-xmax reference oldest-xmin)
+                      (setf xmax-cache raw-xmax)))
              (when actions
                (setf used (wal-set-vacuum-action actions used slot
                                                  (if indexed +wal-vacuum-mark-dead+ +wal-vacuum-mark-unused+))))

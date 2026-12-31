@@ -1860,7 +1860,7 @@ introduce alignment padding after the two-byte prefix."
 
 (cl-spec:defproperty visible-tid-filter-agrees-with-heap-scan
     ((invalid (range integer 0 65535)) (stride (range integer 1 6)) (stop (range integer 1 16)))
-  (:about scan-visible-page-tids)
+  (:about scan-heap-page-tids heapam-scan-page)
   (:trials (:normal 64))
   (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
          (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
@@ -1879,13 +1879,15 @@ introduce alignment padding after the two-byte prefix."
            (accept (bytes start limit infomask)
              (declare (ignore bytes start limit infomask))
              (zerop (mod (incf checked) stride))))
-      (let ((result (heapam-scan-page page 7 columns snapshot #'visit
-                                      nil nil nil #'accept nil nil nil nil t))
+      (let ((result (heapam-scan-page page 7 columns snapshot
+                                      (lambda (tuple) (visit (htup-block tuple) (htup-offnum tuple)))
+                                      nil nil nil #'accept))
             (expected seen)
             (calls checked))
-        (setf checked 0 seen nil)
-        (and (eq result (scan-visible-page-tids page 7 #'visit #'accept))
-             (= checked calls) (equal expected seen))))))
+        (loop for all-visible-p in '(nil t)
+              do (setf checked 0 seen nil)
+              always (and (eq result (scan-heap-page-tids page 7 #'visit #'accept snapshot all-visible-p))
+                          (= checked calls) (equal expected seen)))))))
 
 (rove:deftest visible-tid-scan-preserves-filter-and-stop-order
     (unit-check-property 'visible-tid-filter-agrees-with-heap-scan))
@@ -1899,13 +1901,12 @@ introduce alignment padding after the two-byte prefix."
       (dolist (xmin (list 100 +frozen-xid+ +frozen-xid+ +frozen-xid+))
         (page-add-item page (form-heap-tuple #(1) columns xmin 0 0 0 0)))
       (rove:ok (eq :stop
-                   (heapam-scan-page page 7 columns snapshot
-                                     (lambda (block slot) (push (list block slot) seen) :stop)
-                                     nil nil nil
-                                     (lambda (bytes start limit infomask)
-                                       (declare (ignore bytes start limit infomask))
-                                       (> (incf checked) 1))
-                                     nil nil nil nil t)))
+                   (scan-heap-page-tids page 7
+                                        (lambda (block slot) (push (list block slot) seen) :stop)
+                                        (lambda (bytes start limit infomask)
+                                          (declare (ignore bytes start limit infomask))
+                                          (> (incf checked) 1))
+                                        snapshot nil)))
       (rove:ok (= checked 2))
       (rove:ok (equal seen '((7 3))))))
 
