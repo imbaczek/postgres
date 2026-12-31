@@ -48,7 +48,7 @@
 ;; Check the original installed image before and after FUNCTION.  Workspace
 ;; evidence is established by the individual operations, not this factory.
 (defun call-with-physical-reseed-follow-configuration-owner (directory function)
-  (call-with-physical-adoption-directory-owner
+  (call-with-physical-reseed-directory-owner
    directory
    (lambda (owner)
      (flet ((verify ()

@@ -38,7 +38,7 @@
   ;; Move the pending follow control aside before placing the active image.
   ;; Recovery controls, history, and the receive directory are unchanged.
   (physical-reseed-follow-activation-plan-record value binding)
-  (physical-adoption-attempt-value-copy
+  (copy-metadata-literal
    '(("follow.pending" :root "physical-follow.control" :saved "follow.pending")
      ("follow.active" :staged "follow.active" :root "physical-follow.control"))))
 

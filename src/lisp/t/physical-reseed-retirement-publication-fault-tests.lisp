@@ -314,7 +314,7 @@
                                (multiple-value-prog1 (funcall publish witness authority)
                                  (setf changed t
                                        (pg::retirement-startup-evidence owner)
-                                       (append (pg::physical-adoption-attempt-value-copy
+                                       (append (pg::copy-metadata-literal
                                                 (pg::retirement-startup-evidence owner))
                                                (list :unexpected-proof t))))))
                        (ok (handler-case

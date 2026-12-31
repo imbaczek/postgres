@@ -139,7 +139,7 @@
             (error "receipt consumption layout changed around receive validation"))
           (append proof
                   (list :journal
-                        (physical-adoption-attempt-value-copy (receipt-consumer-journal consumer)))))))))
+                        (copy-metadata-literal (receipt-consumer-journal consumer)))))))))
 
 (defun physical-reseed-follow-consumption-check (consumer)
   ;; Require a fresh observation to match the frozen proof.
@@ -325,9 +325,9 @@
                                  :owner owner :root root :descriptors (copy-tree descriptors)
                                  :store store :base base :binding binding :check check :pid pid
                                  :stream stream :bytes (copy-seq (getf source :bytes))
-                                 :snapshot (physical-adoption-attempt-value-copy snapshot)
+                                 :snapshot (copy-metadata-literal snapshot)
                                  :journal (loop for key in '(:geometry :follow :receipt :mount)
-                                                append (list key (physical-adoption-attempt-value-copy
+                                                append (list key (copy-metadata-literal
                                                                   (getf source key))))
                                  :row (copy-list (getf snapshot :row))
                                  :phase :ready :active-p t :thread sb-thread:*current-thread*))

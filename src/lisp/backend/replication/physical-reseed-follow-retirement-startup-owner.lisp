@@ -146,7 +146,7 @@
                         (error "retirement startup differs from its PID handover evidence"))
                       (funcall verify)
                       (let ((private-descriptors (copy-tree descriptors))
-                            (names (physical-adoption-attempt-value-copy (getf (getf state :layout) :names))))
+                            (names (copy-metadata-literal (getf (getf state :layout) :names))))
                         (multiple-value-prog1 (funcall function descriptors state verify)
                           (setf stamp (physical-reseed-follow-retirement-role-stamp private-descriptors names))))))
                (if retired
@@ -182,7 +182,7 @@
             :pid-stream *postmaster-pid-stream* :pid-inode *postmaster-pid-inode*
             :pid-state (physical-reseed-read-pid directory)
             :thread sb-thread:*current-thread* :active-p t
-            :evidence (physical-adoption-attempt-value-copy (getf expected :evidence)))))
+            :evidence (copy-metadata-literal (getf expected :evidence)))))
     (unwind-protect
          (progn
            (physical-reseed-follow-retirement-check-startup-idle owner)

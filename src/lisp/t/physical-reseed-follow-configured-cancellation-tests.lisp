@@ -119,7 +119,7 @@
          (pg::call-with-physical-reseed-follow-cancellation-owner
           root
           (lambda (owner)
-            (let ((original (pg::physical-adoption-attempt-value-copy
+            (let ((original (pg::copy-metadata-literal
                              (pg::physical-reseed-follow-owner-binding owner)))
                   (changed (pg::physical-reseed-follow-copy record)))
               (incf (getf (getf changed :configuration) :time))
@@ -135,7 +135,7 @@
                                              :configuration) :time)))
                        (ok (signals (pg::physical-reseed-follow-check-binding owner changed) 'error)))
                   (setf (pg::physical-reseed-follow-owner-binding owner)
-                        (pg::physical-adoption-attempt-value-copy original))))
+                        (pg::copy-metadata-literal original))))
               (ok (equal record (pg::physical-reseed-follow-check-binding owner record)))
               (ok (equal record (pg::physical-reseed-follow-read-configured-cancellation owner))))))))))
 
@@ -153,7 +153,7 @@
           (lambda (owner)
             (let* ((opaque (pg::physical-reseed-follow-observe-configured-cancellation owner))
                    (observation (pg::physical-reseed-follow-cancellation-observation-data opaque))
-                   (expected (pg::physical-adoption-attempt-value-copy observation))
+                   (expected (pg::copy-metadata-literal observation))
                    (layout (getf observation :layout))
                    (stamp (getf observation :stamp)))
               (ok (pg::physical-reseed-follow-cancellation-observation-p opaque))

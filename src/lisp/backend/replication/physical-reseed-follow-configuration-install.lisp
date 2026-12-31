@@ -43,7 +43,7 @@
     ;; Prepare both copies before updating the record and snapshot together.
     (physical-reseed-follow-check-snapshot root-fd snapshot)
     (let ((record (physical-reseed-follow-copy candidate))
-          (published (physical-adoption-attempt-value-copy snapshot)))
+          (published (copy-metadata-literal snapshot)))
       (sb-sys:without-interrupts
         (setf (physical-reseed-follow-installation-context-record context) record
               (physical-reseed-follow-installation-context-snapshot context) published))))

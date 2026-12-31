@@ -4,7 +4,7 @@
   (let ((record (pg::physical-reseed-follow-copy (reseed-cancellation-codec-fixture 6 selected))))
     (when multiple
       (let* ((old (first (getf record :generations)))
-             (next (pg::physical-adoption-attempt-value-copy old)))
+             (next (pg::copy-metadata-literal old)))
         (setf (getf old :phase) :canceled
               (getf next :generation) 2
               (getf next :name) "target_follow_2"

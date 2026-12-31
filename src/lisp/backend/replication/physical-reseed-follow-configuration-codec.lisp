@@ -121,33 +121,37 @@
   (physical-reseed-install-check-literal (list value core))
   (%physical-reseed-follow-configuration-copy value (physical-reseed-follow-core-copy core)))
 
+(defun %physical-reseed-follow-configuration-check-transition (before after)
+  "Compare normalized configurations after their immutable cores agree."
+  (unless after
+    (when before (error "configuration intent cannot be removed"))
+    (return-from %physical-reseed-follow-configuration-check-transition t))
+  (unless before
+    (unless (eq :building (getf after :phase))
+      (error "configuration selection must begin with building intent"))
+    (return-from %physical-reseed-follow-configuration-check-transition t))
+  (unless (every (lambda (key) (equal (getf before key) (getf after key)))
+                 '(:generation :anchor-digest :time :workspace :images))
+    (error "configuration intent cannot be rebound"))
+  (let ((old (getf before :phase)) (new (getf after :phase))
+                                   (old-step (getf before :step)) (new-step (getf after :step)))
+    (unless (or (and (eq old :building) (eq new :staged))
+                (and (equal (getf before :directories) (getf after :directories))
+                     (equal (getf before :entries) (getf after :entries))))
+      (error "staged configuration identities cannot change"))
+    (unless (cond
+              ((eq old new)
+               (if (eq old :installing) (<= old-step new-step (1+ old-step)) (= old-step new-step)))
+              ((and (eq old :building) (eq new :staged)) t)
+              ((and (eq old :staged) (eq new :installing)) (zerop new-step))
+              ((and (eq old :installing) (eq new :inert)) (= old-step new-step)))
+      (error "configuration cannot reverse phases or skip its installation prefix")))
+  t)
+
 ;; Check configuration progress against the immutable core and saved image facts.
 ;; The driver publishes installation progress through inert.  Activation is
 ;; a separate operation.
 (defun physical-reseed-follow-configuration-check-transition (previous candidate core)
-  (let ((before (and previous (physical-reseed-follow-configuration-copy previous core)))
-        (after (and candidate (physical-reseed-follow-configuration-copy candidate core))))
-    (unless after
-      (when before (error "configuration intent cannot be removed"))
-      (return-from physical-reseed-follow-configuration-check-transition t))
-    (unless before
-      (unless (eq :building (getf after :phase))
-        (error "configuration selection must begin with building intent"))
-      (return-from physical-reseed-follow-configuration-check-transition t))
-    (unless (every (lambda (key) (equal (getf before key) (getf after key)))
-                   '(:generation :anchor-digest :time :workspace :images))
-      (error "configuration intent cannot be rebound"))
-    (let ((old (getf before :phase)) (new (getf after :phase))
-                                     (old-step (getf before :step)) (new-step (getf after :step)))
-      (unless (or (and (eq old :building) (eq new :staged))
-                  (and (equal (getf before :directories) (getf after :directories))
-                       (equal (getf before :entries) (getf after :entries))))
-        (error "staged configuration identities cannot change"))
-      (unless (cond
-                ((eq old new)
-                 (if (eq old :installing) (<= old-step new-step (1+ old-step)) (= old-step new-step)))
-                ((and (eq old :building) (eq new :staged)) t)
-                ((and (eq old :staged) (eq new :installing)) (zerop new-step))
-                ((and (eq old :installing) (eq new :inert)) (= old-step new-step)))
-        (error "configuration cannot reverse phases or skip its installation prefix")))
-    t))
+  (%physical-reseed-follow-configuration-check-transition
+   (and previous (physical-reseed-follow-configuration-copy previous core))
+   (and candidate (physical-reseed-follow-configuration-copy candidate core))))

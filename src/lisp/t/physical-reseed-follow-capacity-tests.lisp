@@ -8,7 +8,7 @@
               (mapcar (lambda (group) (reseed-follow-with-retirement active group)) retirement)))))
 
 (defun reseed-follow-capacity-outcome (record phase)
-  (let* ((copy (pg::physical-adoption-attempt-value-copy record))
+  (let* ((copy (pg::copy-metadata-literal record))
          (settlement (getf copy :settlement))
          (receipt (getf settlement :receipt)))
     (unless (eq phase :handed-off)
@@ -27,7 +27,7 @@
   (let* ((states (reseed-follow-capacity-states selected))
          (record (reseed-follow-capacity-outcome
                   (nth state states) (nth branch '(:handoff-pending :handed-off :source-aborted))))
-         (before (pg::physical-adoption-attempt-value-copy record))
+         (before (pg::copy-metadata-literal record))
          (bound (funcall (symbol-function 'pg::physical-reseed-follow-future-completion-size-bound) record))
          (candidates (if (= branch 2) (list record) states)))
     (and (integerp bound)

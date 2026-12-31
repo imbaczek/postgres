@@ -75,7 +75,7 @@
     (call-with-retirement-alias-test-states
      (lambda (kind root workspace root-fd saved record name check)
        (let ((captured nil) (escaped nil)
-                            (before (pg::physical-adoption-attempt-value-copy record))
+                            (before (pg::copy-metadata-literal record))
                             (reference (if (eq kind :install) (getf record :install)
                                            (getf (getf record :retirement) :attempt-file))))
          (ok (handler-case

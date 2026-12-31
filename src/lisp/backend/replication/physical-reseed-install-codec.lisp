@@ -21,36 +21,67 @@
 (defconstant +physical-reseed-install-maximum-bytes+
   (+ +physical-reseed-install-body-maximum+ (* 4 1024 1024)))
 
+(declaim (inline reseed-literal-atom-weight))
+
+(defun reseed-literal-atom-weight (node allow-true)
+  (cond
+    ((stringp node)
+     (when (> (length node) +physical-reseed-install-body-maximum+)
+       (error "oversized reseed install string"))
+     (+ 2 (* 2 (bounded-utf8-size node))))
+    ((integerp node) (+ 2 (max 1 (ceiling (integer-length node) 3))))
+    ((or (null node) (and allow-true (eq node t))) 3)
+    ((keywordp node) (1+ (length (symbol-name node))))
+    (t (error "unsupported reseed install literal"))))
+
+(defun grow-reseed-literal-stack (stack top active)
+  "Index the active path once, when traversal outgrows the local stack."
+  (unless active
+    (setf active (make-hash-table :test #'eq :size top))
+    (dotimes (i top)
+      (let ((parent (svref stack i)))
+        (when parent (setf (gethash parent active) t)))))
+  (values (replace (make-array (* 2 (length stack))) stack) active))
+
 ;; Bound the work and allocation needed to inspect an untrusted plan.  Shared
 ;; lists are allowed, but cycles and values outside the literal format are not.
 (defun physical-reseed-install-check-literal (value &key allow-true)
-  ;; ALLOW-TRUE is for checked in-memory bindings, not the journal grammar.
-  (let ((todo (list (cons :enter value))) (active (make-hash-table :test #'eq))
-                                          (cells 0) (weight 0))
-    (loop while todo
-          do (let* ((frame (pop todo)) (node (cdr frame)))
-               (if (eq :leave (car frame))
-                   (remhash node active)
-                   (cond
-                     ((consp node)
-                      (when (gethash node active) (error "cyclic reseed install plan"))
-                      (setf (gethash node active) t)
-                      (incf cells)
-                      (incf weight 2)
-                      (push (cons :leave node) todo)
-                      (push (cons :enter (cdr node)) todo)
-                      (push (cons :enter (car node)) todo))
-                     ((stringp node)
-                      (when (> (length node) +physical-reseed-install-body-maximum+)
-                        (error "oversized reseed install string"))
-                      (incf weight (+ 2 (* 2 (length (string->bytes node))))))
-                     ((integerp node) (incf weight (+ 2 (max 1 (ceiling (integer-length node) 3)))))
-                     ((or (null node) (and allow-true (eq node t))) (incf weight 3))
-                     ((keywordp node) (incf weight (+ 1 (length (symbol-name node)))))
-                     (t (error "unsupported reseed install literal")))))
+  "Check every occurrence, including shared tails. Use a stack because an
+untrusted input can be deeper than the Lisp call stack. A pending right
+branch is marked by NIL immediately above its parent. Switch from a
+bounded ancestor scan to an identity set on long paths. ALLOW-TRUE
+is for in-memory bindings outside the journal grammar."
+  (declare (optimize (speed 3) (safety 1)))
+  (let* ((local (make-array 64 :initial-element nil))
+         (stack local) (top 0) (active nil) (cells 0) (weight 0))
+    (declare (dynamic-extent local) (type simple-vector stack)
+             (type fixnum top cells weight))
+    (loop with node = value
+          for branch = (consp node)
+          do (cond
+               (branch
+                (when (> (+ top 2) (length stack))
+                  (multiple-value-setq (stack active)
+                    (grow-reseed-literal-stack stack top active)))
+                (when (if active (gethash node active) (find node stack :end top :test #'eq))
+                  (error "cyclic reseed install plan"))
+                (when active (setf (gethash node active) t))
+                (incf cells)
+                (incf weight 2)
+                (setf (svref stack top) node (svref stack (1+ top)) nil
+                      node (car node))
+                (incf top 2))
+               (t (incf weight (reseed-literal-atom-weight node allow-true))))
              (when (or (> cells 4000000) (> weight (* 2 +physical-reseed-install-body-maximum+)))
-               (error "reseed install plan exceeds its literal bound")))
-    t))
+               (error "reseed install plan exceeds its literal bound"))
+             (unless branch
+               (loop
+                 (when (zerop top) (return-from physical-reseed-install-check-literal t))
+                 (let ((parent (svref stack (decf top))))
+                   (unless parent
+                     (setf node (cdr (svref stack (1- top))))
+                     (return))
+                   (when active (remhash parent active))))))))
 
 (defun physical-reseed-install-register (device inode expected identities)
   (let ((key (list device inode)))
@@ -111,14 +142,13 @@
     (loop for row in rows
           collect
           (progn
-            (unless (and (listp row) (= 10 (length row))
-                         (physical-reseed-install-row-facts-p (subseq row 0 9) device)
+            (unless (and (physical-reseed-install-row-facts-p row device 10)
                          (stringp (first row))
                          (<= (- (length (first row))
                                 (let ((slash (position #\/ (first row) :from-end t)))
                                   (if slash (1+ slash) 0))) 255)
                          (or (null previous) (string< previous (first row)))
-                         (<= (incf name-bytes (length (string->bytes (first row)))) 16777216))
+                         (<= (incf name-bytes (bounded-utf8-size (first row))) 16777216))
               (error "invalid or unordered reseed incoming inventory"))
             (let* ((name (first row)) (spec (gethash name expected))
                                       (directory (eq :directory (first spec))) (size (seventh row)) (digest (tenth row)))
@@ -243,7 +273,7 @@ The caller reuses the CRC to bind the installed follow configuration to this jou
                                    +physical-reseed-install-body-maximum+ "reseed install journal"
                                    :maximum-header 64 :maximum-size-digits 8)
     (let* ((plan (physical-reseed-install-copy
-                  (recovery-parse-manifest-text (bytes->string bytes :start start :end end))))
+                  (pg.metadata-literal:parse-literal-span bytes start end)))
            (header-length (1+ end)))
       (when (mismatch bytes (string->bytes (physical-bootstrap-manifest-text plan))
                       :start1 start :end1 end)

@@ -85,7 +85,7 @@
       (unless (and (equal record (retirement-intent-candidate intent))
                    (equal snapshot (retirement-intent-final-snapshot intent)))
         (error "retirement terminal returned another publication"))
-      (let ((copy (physical-adoption-attempt-value-copy snapshot)))
+      (let ((copy (copy-metadata-literal snapshot)))
         (sb-sys:without-interrupts
           (setf (retirement-terminal-final-snapshot witness) copy
                 (retirement-terminal-phase witness) :done)))
@@ -113,13 +113,13 @@
        (dolist (field '(:prefix :location :layout :install :attempt))
          (unless (equal (getf expected field) (getf proof field))
            (error "retirement terminal changed after its startup observation")))
-       (setf (retirement-intent-proof intent) (physical-adoption-attempt-value-copy proof))
+       (setf (retirement-intent-proof intent) (copy-metadata-literal proof))
        (physical-reseed-follow-retirement-intent-check intent)
        (let ((witness (make-physical-reseed-follow-retirement-terminal-witness
                        :intent intent :thread sb-thread:*current-thread* :active-p t
-                       :binding (physical-adoption-attempt-value-copy
+                       :binding (copy-metadata-literal
                                  (physical-reseed-follow-retirement-intent-binding intent))
-                       :proof (physical-adoption-attempt-value-copy proof) :phase :ready)))
+                       :proof (copy-metadata-literal proof) :phase :ready)))
          (unwind-protect
               (multiple-value-prog1 (funcall function witness)
                 (physical-reseed-follow-retirement-terminal-check-outer witness '(:done))
@@ -151,7 +151,7 @@
              (when (getf expected :temporary-file)
                (error "terminal publication retry requires stable Retired2"))
              (values (physical-reseed-follow-copy record)
-                     (physical-adoption-attempt-value-copy (getf expected :snapshot))))
+                     (copy-metadata-literal (getf expected :snapshot))))
            (multiple-value-prog1
                (call-with-physical-reseed-follow-retirement-terminal-context
                 owner expected #'physical-reseed-follow-retirement-terminal-run)

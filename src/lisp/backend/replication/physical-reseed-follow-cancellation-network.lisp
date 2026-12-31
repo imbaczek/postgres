@@ -5,7 +5,7 @@
 
 (defun physical-reseed-follow-cancellation-snapshot-at (root-fd)
   (let ((mount (physical-adoption-install-mount-id nil :directory-fd root-fd)))
-    (physical-adoption-attempt-value-copy
+    (copy-metadata-literal
      (list :follow (physical-reseed-follow-snapshot-at root-fd)
            :attempt (physical-reseed-follow-attempt-snapshot-at root-fd)
            :install (list :record (physical-reseed-install-read-at root-fd "physical-reseed.install")

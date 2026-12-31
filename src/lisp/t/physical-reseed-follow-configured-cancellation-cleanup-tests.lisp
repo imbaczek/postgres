@@ -200,7 +200,7 @@
                                    (reseed-cancellation-codec-fixture 6 nil)))
                          (closed (pg::physical-reseed-follow-cancellation-source-closed-record
                                   foreign (reseed-cancellation-source-parent foreign :closed :aborted t)))
-                         (stale (pg::physical-adoption-attempt-value-copy previous)))
+                         (stale (pg::copy-metadata-literal previous)))
                     (ok (equal "configured cancellation owner changed its frozen history"
                                (handler-case
                                    (pg::physical-reseed-follow-cancellation-cleanup-candidate owner closed previous)

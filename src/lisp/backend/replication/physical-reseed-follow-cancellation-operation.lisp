@@ -128,7 +128,7 @@
                   (unless (eq phase :publishing) (error "cancellation publication has no active operation"))
                   (physical-reseed-follow-cancellation-check-held-state owner root current fd))
                 (evidence-guard ()
-                  (let ((frozen (physical-adoption-attempt-value-copy current)) (guarding nil))
+                  (let ((frozen (copy-metadata-literal current)) (guarding nil))
                     (lambda ()
                       (when guarding (error "cleanup evidence cannot reenter its readiness guard"))
                       (let ((previous-checking checking))
@@ -152,7 +152,7 @@
                          (unless (or (eq action :snapshot) (equal expected current))
                            (error "cancellation operation changed its expected predecessor"))
                          (ecase action
-                           (:snapshot (physical-adoption-attempt-value-copy current))
+                           (:snapshot (copy-metadata-literal current))
                            (:check
                             (unless (member phase '(:ready :network))
                               (error "cancellation operation is publishing"))
@@ -200,16 +200,16 @@
                                      (let ((after (physical-reseed-follow-cancellation-network-snapshot owner)))
                                        (physical-reseed-follow-cancellation-check-adopted-state
                                         current candidate record final after)
-                                       (setf current (physical-adoption-attempt-value-copy after)
+                                       (setf current (copy-metadata-literal after)
                                              recovery nil phase :ready published t adopted t)
                                        (values (physical-reseed-follow-copy record)
-                                               (physical-adoption-attempt-value-copy current))))
+                                               (copy-metadata-literal current))))
                                 (when (and finalized (not adopted))
                                   (setf (physical-reseed-follow-owner-uncertain-p owner) t)))))))
                     (setf checking nil))))
              (setf operation
                    (%make-physical-reseed-follow-cancellation-operation
-                    :owner owner :thread thread :root (physical-adoption-attempt-value-copy root) :dispatch #'dispatch))
+                    :owner owner :thread thread :root (copy-metadata-literal root) :dispatch #'dispatch))
              (let ((*physical-reseed-follow-cancellation-operation* operation))
                (setf phase :ready)
                (multiple-value-prog1 (funcall function operation)
@@ -228,7 +228,7 @@
 
 (defun call-with-physical-reseed-follow-cancellation-source
     (operation expected function &key helper)
-  (let* ((snapshot (physical-adoption-attempt-value-copy expected))
+  (let* ((snapshot (copy-metadata-literal expected))
          (record (getf (getf snapshot :follow) :record))
          (source (physical-follow-source-copy (getf (getf record :attempt) :source)))
          (request (physical-backup-lease-request-copy (getf (getf record :attempt) :request)))
@@ -238,7 +238,7 @@
                (physical-adoption-attempt-check-client client (physical-follow-source-copy source)))
              (raw-rpc (function)
                (check)
-               (multiple-value-prog1 (physical-adoption-attempt-value-copy (funcall function))
+               (multiple-value-prog1 (copy-metadata-literal (funcall function))
                  (check)))
              (authenticate ()
                (raw-rpc (lambda ()
@@ -256,7 +256,7 @@
                     (or helper (physical-libpq-helper-path :on-spawn (lambda (actor) (setf client actor))))
                     frozen :on-spawn (lambda (actor) (setf client actor))))
              (authenticate)
-             (setf result (physical-adoption-attempt-value-copy (funcall function client #'rpc)))
+             (setf result (copy-metadata-literal (funcall function client #'rpc)))
              (authenticate))
         (when client (physical-client-close client)))
       (physical-reseed-follow-cancellation-operation-call operation :network-end snapshot)
@@ -284,7 +284,7 @@
 
   (defun call-with-physical-reseed-follow-cleanup-operation-evidence
       (operation expected function &key helper)
-    (let* ((snapshot (physical-adoption-attempt-value-copy expected))
+    (let* ((snapshot (copy-metadata-literal expected))
            (record (getf (getf snapshot :follow) :record))
            (plan (physical-reseed-follow-cancellation-snapshot-ack-plan snapshot))
            (request (physical-backup-lease-request-copy (getf (getf record :attempt) :request)))
@@ -310,7 +310,7 @@
                             (error "cleanup evidence changed operation, predecessor, thread or lifetime"))
                           (setf claimed t)
                           (funcall readiness)
-                          (physical-adoption-attempt-value-copy confirmed)))
+                          (copy-metadata-literal confirmed)))
                  (setf confirmed
                        (call-with-physical-reseed-follow-cancellation-source
                         operation snapshot

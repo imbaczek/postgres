@@ -4,12 +4,12 @@
   ;; The encoded image has the tag and 11 framing bytes in addition to the
   ;; UTF-8 literal.  Count bytes rather than characters.
   (+ (length "PGRESEEDFOLLOW1") 11
-     (length (string->bytes (physical-bootstrap-manifest-text value)))))
+     (bounded-utf8-size (physical-bootstrap-manifest-text value))))
 
 (defun physical-reseed-follow-group-size (key value)
   ;; Adding a key/value pair to a nonempty plist replaces its closing
   ;; parenthesis with a space, the pair, and a closing parenthesis.
-  (1- (length (string->bytes (physical-bootstrap-manifest-text (list key value))))))
+  (1- (bounded-utf8-size (physical-bootstrap-manifest-text (list key value)))))
 
 (defun physical-reseed-follow-completion-growth (record)
   ;; These are sizing templates, not records to normalize or publish.  Maximum
@@ -69,3 +69,54 @@
       (error "target follow completion requires ~d bytes; capacity ~d is short by ~d"
              required maximum (- required maximum)))
     t))
+
+;; Before a future connection or STATUS request, check the image size needed
+;; for the possible terminal receipts and both later phases.  A known receipt
+;; is reused; otherwise consider abort and, when a generation exists, handoff.
+;; An unknown anchor uses the maximum 64-bit digest for the size bound.  A
+;; cleaned record needs only its existing image.  This preflight checks journal
+;; capacity; it does not perform cleanup or source I/O.
+
+(defun physical-reseed-follow-cancellation-check-cleanup-capacity
+    (value &optional (maximum +physical-reseed-follow-maximum-bytes+))
+  (let* ((record (physical-reseed-follow-copy value))
+         (group (getf record :cancellation))
+         (phase (getf group :phase))
+         (required (length (physical-reseed-follow-image record))))
+    (unless group
+      (error "cleanup capacity requires durable cancellation intent"))
+    (unless (eq :cleaned phase)
+      (let* ((frozen (or (getf group :receipt)
+                         (getf (getf record :settlement) :receipt)))
+             (generation (car (last (getf record :generations))))
+             (anchor (when generation
+                       (physical-reseed-follow-generation-anchor generation)))
+             (request (getf (getf record :attempt) :request))
+             (base (physical-reseed-follow-settlement-base record))
+             (receipts
+               (if frozen
+                   (list frozen)
+                   (loop for outcome in (if generation '(:aborted :handed-off) '(:aborted))
+                         collect
+                         (physical-backup-lease-copy
+                          (list :version 1 :request request :phase :closed :outcome outcome
+                                :base base :successor
+                                (when (eq :handed-off outcome)
+                                  (list :name (getf generation :name)
+                                        :anchor-digest
+                                        (if anchor (physical-follow-anchor-digest anchor)
+                                            #xffffffffffffffff)))))))))
+        (dolist (receipt receipts)
+          (dolist (next-phase '(:source-closed :cleaned))
+            (let* ((candidate (copy-list record))
+                   (next-group (list :phase next-phase :receipt receipt)))
+              (when (eq :cleaned next-phase)
+                (setf next-group
+                      (append next-group
+                              (list :ack (if (eq :aborted (getf receipt :outcome))
+                                             :parent-abort :selected-release)))))
+              (setf (getf candidate :cancellation) next-group)
+              (setf required (max required (length (physical-reseed-follow-image candidate)))))))))
+    (unless (<= required maximum)
+      (error "target follow journal lacks room for its source cleanup outcomes"))
+    required))

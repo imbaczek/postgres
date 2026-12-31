@@ -203,7 +203,7 @@
              (next (pg::physical-reseed-follow-copy first))
              (second (copy-tree (first (getf next :generations)))))
         (setf (getf second :generation) 2 (getf second :name) "target_follow_2"
-              (getf next :generations) (list (pg::physical-adoption-attempt-value-copy (first (getf canceled :generations))) second))
+              (getf next :generations) (list (pg::copy-metadata-literal (first (getf canceled :generations))) second))
         (ok (pg::physical-reseed-follow-check-transition canceled next))
         (ok (intake-fails-p (lambda () (pg::physical-reseed-follow-check-transition first next))))
         (setf (getf (first (getf next :generations)) :source-history)

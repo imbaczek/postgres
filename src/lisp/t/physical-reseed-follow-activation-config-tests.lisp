@@ -19,7 +19,7 @@
   (:about pg::physical-reseed-follow-activation-config)
   (:trials (:normal 80))
   (multiple-value-bind (record binding) (reseed-follow-activation-config-fixture selected)
-    (let* ((before (pg::physical-adoption-attempt-value-copy (list record binding)))
+    (let* ((before (pg::copy-metadata-literal (list record binding)))
            (expected (pg::physical-reseed-follow-pending-config record binding)))
       (setf (getf (fifth expected) :phase) :active
             (getf (sixth expected) :enabled) t)
@@ -35,7 +35,7 @@
   (:about pg::physical-reseed-follow-activation-config)
   (:trials (:normal 80))
   (multiple-value-bind (record binding) (reseed-follow-activation-config-fixture selected)
-    (let* ((before (pg::physical-adoption-attempt-value-copy (list record binding)))
+    (let* ((before (pg::copy-metadata-literal (list record binding)))
            (actual (funcall (symbol-function 'pg::physical-reseed-follow-activation-config)
                             record binding))
            (child (getf (fifth actual) :child-history))
@@ -81,7 +81,7 @@
 (deftest reseed-follow-activation-config-refuses-rebound-pending-image
     (assert (fboundp 'pg::physical-reseed-follow-activation-config))
   (multiple-value-bind (record binding) (reseed-follow-activation-config-fixture t)
-    (let* ((other (pg::physical-adoption-attempt-value-copy binding))
+    (let* ((other (pg::copy-metadata-literal binding))
            (after (getf other :after))
            (text (concatenate 'string (getf other :child-history)
                               (string #\Newline) "# alternative child history" (string #\Newline))))

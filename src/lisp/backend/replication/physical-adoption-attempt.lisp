@@ -21,16 +21,9 @@
   (when *physical-adoption-attempt-test-hook*
     (funcall *physical-adoption-attempt-test-hook* point path)))
 
-(defun physical-adoption-attempt-value-copy (value)
-  (typecase value
-    (string (copy-seq value))
-    (cons (cons (physical-adoption-attempt-value-copy (car value))
-                (physical-adoption-attempt-value-copy (cdr value))))
-    (t value)))
-
 (defun physical-adoption-attempt-fields-copy (value keys)
   (loop for key in keys
-        append (list key (physical-adoption-attempt-value-copy (getf value key)))))
+        append (list key (copy-metadata-literal (getf value key)))))
 
 (defun physical-adoption-attempt-u64-fields-p (value keys)
   (every (lambda (key) (typep (getf value key) '(unsigned-byte 64))) keys))
@@ -125,7 +118,7 @@ govern standby startup after the journaled base replacement."
                               (or (plusp (second entry))
                                   (= #xCBF29CE484222325 (third entry))))))
             do (error "invalid adoption authentication or controller commitment")
-          collect (physical-adoption-attempt-value-copy entry))))
+          collect (copy-metadata-literal entry))))
 
 (defun physical-adoption-attempt-stage-copy (value local)
   (let ((keys (append *physical-adoption-attempt-stage-keys*

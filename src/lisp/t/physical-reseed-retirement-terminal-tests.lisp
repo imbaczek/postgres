@@ -6,7 +6,7 @@
     (call-with-retirement-intent-test-owner
      (lambda (owner root root-fd snapshot)
        (let* ((before (getf snapshot :record))
-              (reference (pg::physical-adoption-attempt-value-copy
+              (reference (pg::copy-metadata-literal
                           (getf (getf before :retirement) :attempt-file)))
               (points nil)
               (pg::*physical-reseed-follow-test-hook*

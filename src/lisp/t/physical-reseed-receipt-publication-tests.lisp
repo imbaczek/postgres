@@ -47,11 +47,11 @@
     (let* ((proof (receipt-test-proof 1 7 100))
            (normal (pg::physical-reseed-follow-receipt-stable-proof proof)))
       (dolist (field '(1 2 3 5 6 7))
-        (let ((copy (pg::physical-adoption-attempt-value-copy proof)))
+        (let ((copy (pg::copy-metadata-literal proof)))
           (incf (nth field (getf (getf copy :snapshot) :row)))
           (ok (not (equal normal (pg::physical-reseed-follow-receipt-stable-proof copy))))))
       (dolist (field '(0 1 2 4 5 6))
-        (let ((copy (pg::physical-adoption-attempt-value-copy proof)))
+        (let ((copy (pg::copy-metadata-literal proof)))
           (incf (nth field (getf (getf copy :snapshot) :identity)))
           (ok (not (equal normal (pg::physical-reseed-follow-receipt-stable-proof copy))))))
       (dolist (change
@@ -64,7 +64,7 @@
                 (lambda (copy) (incf (ninth (cdr (assoc :saved (getf (getf copy :layout) :directories))))))
                 (lambda (copy) (push "foreign" (getf (getf (getf copy :layout) :names) :root)))
                 (lambda (copy) (push "physical-reseed.retired" (getf (getf (getf copy :layout) :names) :saved)))))
-        (let ((copy (pg::physical-adoption-attempt-value-copy proof)))
+        (let ((copy (pg::copy-metadata-literal proof)))
           (funcall change copy)
           (ok (not (equal normal (pg::physical-reseed-follow-receipt-stable-proof copy))))))))
 

@@ -13,7 +13,7 @@
     (unless (and (eq :inert (getf (getf record :configuration) :phase))
                  (eq :handed-off (getf (getf record :settlement) :phase)))
       (error "activation configuration requires settled inert handoff"))
-    (let ((config (physical-adoption-attempt-value-copy
+    (let ((config (copy-metadata-literal
                    (physical-reseed-follow-pending-config record binding))))
       (setf (getf (fifth config) :phase) :active
             (getf (sixth config) :enabled) t)

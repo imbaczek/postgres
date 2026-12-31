@@ -33,7 +33,7 @@
                        (equal candidate (physical-reseed-follow-cancellation-cleaned-candidate before plan))
                        (equal row (nth-value 1 (physical-reseed-follow-entry root-fd "physical-reseed.follow.tmp"))))
             (error "cleanup recovery temporary differs from its exact acknowledged successor"))
-          (physical-adoption-attempt-value-copy
+          (copy-metadata-literal
            (append snapshot
                    (list :temporary
                          (list :record candidate :identity identity :row row
@@ -79,8 +79,8 @@
   (multiple-value-bind (snapshot root) (physical-reseed-follow-observe-cleaned-recovery owner)
     (%make-physical-reseed-follow-cleaned-recovery
      :owner owner :thread sb-thread:*current-thread*
-     :root (physical-adoption-attempt-value-copy root)
-     :snapshot (physical-adoption-attempt-value-copy snapshot)
+     :root (copy-metadata-literal root)
+     :snapshot (copy-metadata-literal snapshot)
      :bytes (physical-reseed-follow-image (getf (getf snapshot :temporary) :record)))))
 
 (defun physical-reseed-follow-cleaned-recovery-network-snapshot (owner context &optional expected)
@@ -95,7 +95,7 @@
                  (equalp (physical-reseed-follow-cleaned-recovery-bytes context)
                          (physical-reseed-follow-image (getf (getf snapshot :temporary) :record))))
       (error "cleanup recovery changed its captured predecessor or temporary"))
-    (physical-adoption-attempt-value-copy snapshot)))
+    (copy-metadata-literal snapshot)))
 
 (defun physical-reseed-follow-check-cleaned-recovery-temporary-at (root-fd temporary candidate)
   (unless (and (equal candidate (getf temporary :record))

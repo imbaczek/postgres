@@ -36,7 +36,7 @@
 (defun call-with-physical-reseed-follow-retirement-directory (root value function parent-check)
   ;; Borrow ROOT and hold the named directory and both guard streams around
   ;; the callback.  VERIFY is valid only on this thread within the scope.
-  (let ((expected (physical-adoption-attempt-value-copy value))
+  (let ((expected (copy-metadata-literal value))
         (fd nil) (active nil) (thread sb-thread:*current-thread*))
     (unwind-protect
          (progn
@@ -330,7 +330,7 @@
                        t))
                 (verify)
                 (multiple-value-prog1
-                    (funcall function (copy-tree descriptors) (physical-adoption-attempt-value-copy state) #'verify)
+                    (funcall function (copy-tree descriptors) (copy-metadata-literal state) #'verify)
                   (verify))))
          (setf active nil)))
      check)))
@@ -351,7 +351,7 @@
   ;; directory descriptors, guard streams and local store for the callback.
   ;; Capture the stamp from private copies while all ten roles are held, before
   ;; the mandatory final verifier.  Audit it after the owned resources close.
-  (let* ((snapshot (physical-adoption-attempt-value-copy snapshot))
+  (let* ((snapshot (copy-metadata-literal snapshot))
          (record (physical-reseed-follow-copy (getf snapshot :record)))
          (stamp nil))
     (flet ((root-check ()
@@ -366,7 +366,7 @@
               descriptors snapshot base binding
               (lambda (held state verify)
                 (let ((private-descriptors (copy-tree held))
-                      (names (physical-adoption-attempt-value-copy (getf (getf state :layout) :names))))
+                      (names (copy-metadata-literal (getf (getf state :layout) :names))))
                   (multiple-value-prog1 (funcall function held state verify)
                     (setf stamp (physical-reseed-follow-retirement-role-stamp private-descriptors names)))))
               check layout-reader))
@@ -375,7 +375,7 @@
 
 (defun call-with-physical-reseed-follow-retirement-observation-at
     (root snapshot parent-check function extra-reader candidate &optional pid-evidence)
-  (let ((snapshot (physical-adoption-attempt-value-copy snapshot)))
+  (let ((snapshot (copy-metadata-literal snapshot)))
     (call-with-physical-reseed-follow-retirement-observation-core
      root snapshot parent-check function extra-reader
      (lambda (descriptors check)
@@ -392,7 +392,7 @@
 
 (defun call-with-physical-reseed-follow-retirement-observation (root snapshot parent-check function)
   ;; Use the strict policy that refuses a temporary journal.
-  (let ((snapshot (physical-adoption-attempt-value-copy snapshot)))
+  (let ((snapshot (copy-metadata-literal snapshot)))
     (call-with-physical-reseed-follow-retirement-observation-at
      root snapshot parent-check function
      (lambda (fd) (physical-reseed-follow-retirement-extra-at fd snapshot))
@@ -402,7 +402,7 @@
   ;; Hold the temporary or its absence while proving the final layout and
   ;; optional next candidate.  The callback receives copied facts and a check
   ;; valid only in this scope.  It grants no mutation or startup authority.
-  (let ((snapshot (physical-adoption-attempt-value-copy snapshot)))
+  (let ((snapshot (copy-metadata-literal snapshot)))
     (call-with-physical-reseed-follow-retirement-next-temporary
      root snapshot parent-check
      (lambda (temporary verify)
@@ -411,6 +411,6 @@
                 (append (physical-reseed-follow-retirement-final-extra-at fd snapshot)
                         (when temporary
                           (list (cons (copy-seq "physical-reseed.follow.tmp")
-                                      (physical-adoption-attempt-value-copy (getf temporary :row))))))))
+                                      (copy-metadata-literal (getf temporary :row))))))))
          (call-with-physical-reseed-follow-retirement-observation-at
           root snapshot parent-check function #'extra (getf temporary :record)))))))

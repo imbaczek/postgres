@@ -123,7 +123,7 @@
   ;; use this authority even if its owner and journal values match.
   (let* ((frozen (physical-reseed-follow-cancellation-publication-record owner candidate))
          (context (physical-reseed-follow-cancellation-publication-context owner))
-         (before (physical-adoption-attempt-value-copy previous))
+         (before (copy-metadata-literal previous))
          (image (copy-seq bytes))
          (thread sb-thread:*current-thread*)
          (authority nil))
@@ -156,7 +156,7 @@
             (%make-physical-reseed-follow-cancellation-authority
              :owner owner :root-fd root-fd :thread thread :mode mode :fd fd
              :candidate (physical-reseed-follow-copy frozen)
-             :previous (physical-adoption-attempt-value-copy before) :bytes (copy-seq image)
+             :previous (copy-metadata-literal before) :bytes (copy-seq image)
              :scope #'scope :check #'verify :phase :acquiring :active-p t))
       (let ((*physical-reseed-follow-cancellation-authority* authority))
         (unwind-protect
@@ -194,5 +194,5 @@
        (merge-pathnames "physical-reseed.follow.tmp" (physical-image-fd-path root-fd))
        "cancellation publication retained its temporary")
       (setf (physical-reseed-follow-cancellation-authority-published authority)
-            (physical-adoption-attempt-value-copy snapshot))))
+            (copy-metadata-literal snapshot))))
   (call-next-method))

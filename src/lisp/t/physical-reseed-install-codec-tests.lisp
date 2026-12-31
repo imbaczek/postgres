@@ -174,6 +174,25 @@
                                   (pg::physical-reseed-install-image plan (pg::physical-reseed-install-last-step plan))
                                   (pg::string->bytes "S"))))))))
 
+(deftest reseed-install-repeated-input-rechecks-schema-and-progress
+    (let* ((plan (reseed-install-codec-fixture))
+           (encoded (pg::physical-reseed-install-image plan 1))
+           (changed (copy-seq encoded)))
+      (pg.metadata-literal:with-literal-parse-cache
+        (let ((prior (getf (pg::physical-reseed-install-decode encoded) :plan)))
+          (fill (caar (getf prior :old)) #\z)
+          (setf (getf prior :version) 7))
+        (let ((again (pg::physical-reseed-install-decode (copy-seq encoded))))
+          (ok (equal plan (getf again :plan)))
+          (ok (= 1 (getf again :step))))
+        (let ((pg::*physical-reseed-install-unresolved-names*
+                (cons "old-0000" pg::*physical-reseed-install-unresolved-names*)))
+          (ok (intake-fails-p (lambda () (pg::physical-reseed-install-decode encoded)))))
+        (setf (aref changed (1- (length changed))) 0)
+        (ok (intake-fails-p (lambda () (pg::physical-reseed-install-decode changed))))
+        (ok (= 2 (getf (pg::physical-reseed-install-decode (pg::physical-reseed-install-image plan 2))
+                       :step))))))
+
 (deftest reseed-install-decoder-bounds-progress-limit-traversals
     (let* ((plan (reseed-install-codec-fixture 32))
            (last (pg::physical-reseed-install-last-step plan))

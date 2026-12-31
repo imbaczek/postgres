@@ -17,7 +17,7 @@
   (declare (notinline sb-posix:close))
   (unless (eq owner (physical-reseed-follow-cancellation-operation-owner operation))
     (error "cleanup publication changed its operation owner"))
-  (let* ((snapshot (physical-adoption-attempt-value-copy expected))
+  (let* ((snapshot (copy-metadata-literal expected))
          (plan (physical-reseed-follow-claim-cleanup-operation-evidence evidence operation snapshot))
          (previous (getf snapshot :follow))
          (candidate (physical-reseed-follow-cancellation-cleaned-candidate (getf previous :record) plan))
@@ -89,7 +89,7 @@
                                 (%make-physical-reseed-follow-cancellation-ack-authority
                                  :owner owner :root-fd root-fd :thread thread :mode mode :fd fd
                                  :candidate (physical-reseed-follow-copy candidate)
-                                 :previous (physical-adoption-attempt-value-copy previous) :bytes (copy-seq bytes)
+                                 :previous (copy-metadata-literal previous) :bytes (copy-seq bytes)
                                  :scope #'scope :check #'verify :phase :acquiring :active-p t))
                           (let ((*physical-reseed-follow-cancellation-authority* authority))
                             (unwind-protect
@@ -103,7 +103,7 @@
                                             candidate previous #'verify)
                                            (physical-reseed-follow-write-intent
                                             owner root-fd candidate bytes previous #'verify))
-                                     (setf published (physical-adoption-attempt-value-copy final))
+                                     (setf published (copy-metadata-literal final))
                                      (values record final)))
                               (setf live nil
                                     (physical-reseed-follow-cancellation-authority-active-p authority) nil))))

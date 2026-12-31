@@ -379,7 +379,7 @@
                        (setf (symbol-function 'pg::physical-reseed-follow-retirement-intent-publish-held)
                              (lambda (witness &optional authority)
                                (multiple-value-bind (record actual) (funcall publish witness authority)
-                                 (setf published-snapshot (pg::physical-adoption-attempt-value-copy actual))
+                                 (setf published-snapshot (pg::copy-metadata-literal actual))
                                  (reseed-test-replace-follow-record root record)
                                  (setf replaced t
                                        replacement-inode

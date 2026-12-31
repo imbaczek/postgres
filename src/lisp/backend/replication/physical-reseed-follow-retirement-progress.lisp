@@ -6,7 +6,7 @@
 (defun physical-reseed-follow-retirement-archive-stable-proof (proof step operation)
   ;; Project the facts allowed to change for one link or unlink.  The caller
   ;; compares the remaining facts across complete observations.
-  (let* ((copy (physical-adoption-attempt-value-copy proof))
+  (let* ((copy (copy-metadata-literal proof))
          (layout (getf copy :layout))
          (names (getf layout :names))
          (key (if (zerop step) :install :attempt))
@@ -376,14 +376,14 @@
     (physical-reseed-follow-retirement-archive-check witness)
     (sb-sys:without-interrupts
       (setf (retirement-archive-phase witness) :moved-durable
-            (retirement-intent-proof intent) (physical-adoption-attempt-value-copy (retirement-archive-proof witness))))
+            (retirement-intent-proof intent) (copy-metadata-literal (retirement-archive-proof witness))))
     (multiple-value-bind (record snapshot)
         (physical-reseed-follow-retirement-intent-publish-held intent witness)
       (unless (equal record (retirement-intent-candidate intent))
         (error "retirement archive publication returned another record"))
       (sb-sys:without-interrupts
         (setf (retirement-archive-final-snapshot witness)
-              (physical-adoption-attempt-value-copy snapshot)
+              (copy-metadata-literal snapshot)
               (retirement-archive-phase witness) :done))
       (values record snapshot))))
 
@@ -436,7 +436,7 @@
              (setf witness
                    (make-physical-reseed-follow-retirement-archive-witness
                     :intent intent :thread sb-thread:*current-thread* :active-p t
-                    :binding (physical-adoption-attempt-value-copy
+                    :binding (copy-metadata-literal
                               (physical-reseed-follow-retirement-intent-binding intent))
                     :step step :prefix prefix :alias alias :phase :ready :proof proof
                     :root-row root-row
@@ -490,7 +490,7 @@
                           (null (getf expected :temporary-file)))
                (error "~a archive retry requires stable Retiring~d" name (1+ step)))
              (values (physical-reseed-follow-copy record)
-                     (physical-adoption-attempt-value-copy (getf expected :snapshot))))
+                     (copy-metadata-literal (getf expected :snapshot))))
            (multiple-value-prog1
                (call-with-physical-reseed-follow-retirement-archive-context
                 owner expected #'physical-reseed-follow-retirement-archive-run)

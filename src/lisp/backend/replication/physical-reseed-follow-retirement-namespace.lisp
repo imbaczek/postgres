@@ -136,7 +136,7 @@
                 (verify)
                 (append (when alias (list :location :alias))
                         (list :prefix prefix :layout layout :install install :attempt attempt
-                              :snapshot (physical-adoption-attempt-value-copy snapshot))
+                              :snapshot (copy-metadata-literal snapshot))
                         (when candidate
                           (list :temporary (physical-reseed-follow-copy candidate))))))))))))
 

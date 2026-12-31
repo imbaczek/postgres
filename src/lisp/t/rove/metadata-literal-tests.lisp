@@ -115,6 +115,73 @@
     (rove:ok (string= (unit-metadata-reference-text deep)
                       (physical-bootstrap-manifest-text deep)))))
 
+(cl-spec:defproperty reseed-literal-walk-tracks-only-active-ancestors
+    ((depth (range integer 1 257)) (mode (member :left :right)))
+  (:about physical-reseed-install-check-literal)
+  (:trials (:normal 200))
+  (let* ((tail (list :shared "café" 19))
+         (tree (loop repeat depth for value = (list tail) then (list value) finally (return value)))
+         (shared (cons tree tree)))
+    (and (physical-reseed-install-check-literal shared)
+         (progn
+           (if (eq mode :left)
+               (setf (car tail) shared)
+               (setf (cdr (last tail)) shared))
+           (handler-case (progn (physical-reseed-install-check-literal shared) nil)
+             (error (condition)
+               (not (null (search "cyclic reseed install plan" (princ-to-string condition))))))))))
+
+(rove:deftest reseed-literal-walk-handles-sharing-depth-and-atom-policy
+    (unit-check-property 'reseed-literal-walk-tracks-only-active-ancestors :seed 863 :profile :normal)
+  (dolist (n '(1 31 32 33 63 64 65 8192))
+    (let ((spine (make-list n :initial-element :item)))
+      (rove:ok (physical-reseed-install-check-literal spine))
+      (setf (cdr (last spine)) spine)
+      (rove:ok (rove:signals (physical-reseed-install-check-literal spine)))))
+  (rove:ok (physical-reseed-install-check-literal (cons :entry -3)))
+  (rove:ok (physical-reseed-install-check-literal '(:active t) :allow-true t))
+  (rove:ok (rove:signals (physical-reseed-install-check-literal '(:active t))))
+  (rove:ok (rove:signals (physical-reseed-install-check-literal '(1/3))))
+  (rove:ok (= 20 (reseed-literal-atom-weight "aλ漢字" nil))))
+
+(rove:deftest metadata-repeated-literals-own-their-trees-and-check-each-frame
+    (let* ((body '(:id 37 :path ("tête" :flag nil)))
+           (encoded (metadata-literal-envelope-image "TEST1" body 4096 "test"))
+           (bad (copy-seq encoded))
+           (calls 0))
+      (flet ((decode (bytes)
+               (metadata-literal-envelope-decode
+                "TEST1" bytes 4096 (lambda (value) (incf calls) value) "test")))
+        (pg.metadata-literal:with-literal-parse-cache
+          (let ((first (decode bad)))
+            (setf (getf first :id) 81)
+            (fill (car (getf first :path)) #\Z))
+          (setf (aref bad (- (length bad) 3)) 0)
+          (rove:ok (rove:signals (decode bad)))
+          (let ((second (decode encoded)))
+            (rove:ok (equal body second))
+            (setf (cdr (getf second :path)) nil))
+          (rove:ok (equal body (decode (copy-seq encoded))))
+          (rove:ok (= calls 3))
+          (let ((other (metadata-literal-envelope-image "TEST1" '(:id 38 :path ("tête" :flag nil))
+                                                        4096 "test")))
+            (rove:ok (= (length encoded) (length other)))
+            (rove:ok (= 38 (getf (decode other) :id))))))))
+
+(rove:deftest metadata-literal-copy-detaches-long-and-dotted-evidence
+    (let* ((name (copy-seq "original"))
+           (pairs (list* (list name) name))
+           (source (make-list 40000 :initial-element pairs))
+           (copy (copy-metadata-literal source)))
+      (rove:ok (= (length source) (length copy)))
+      (rove:ok (equalp (car (last copy)) pairs))
+      (fill name #\x)
+      (rove:ok (string= "original" (cdar copy)))
+      (setf (char (cdar copy) 0) #\A)
+      (rove:ok (string= "original" (caaar copy)))
+      (rove:ok (string= "original" (cdr (second copy))))
+      (rove:ok (string= "xxxxxxxx" name))))
+
 (rove:deftest metadata-literal-fast-guard-rejects-unsafe-shapes
     (dolist (value (list nil t :ok 0 (ash 1 100) "" (list :ok "text" (list 1 nil))))
       (rove:ok (%metadata-literal-tree-p value 0)))

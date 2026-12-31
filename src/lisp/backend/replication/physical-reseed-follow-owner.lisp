@@ -269,7 +269,7 @@
 ;; their own workspace locks.  Recheck the image after a normal return.
 
 (defun call-with-physical-reseed-follow-owner (directory function)
-  (call-with-physical-adoption-directory-owner
+  (call-with-physical-reseed-directory-owner
    directory
    (lambda (owner)
      (flet ((verify ()

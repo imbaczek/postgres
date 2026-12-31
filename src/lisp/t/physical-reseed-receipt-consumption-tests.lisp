@@ -525,7 +525,7 @@
           (pg::call-with-physical-reseed-follow-retirement-startup-owner
            after
            (lambda (owner)
-             (let* ((evidence (pg::physical-adoption-attempt-value-copy (pg::retirement-startup-evidence owner)))
+             (let* ((evidence (pg::copy-metadata-literal (pg::retirement-startup-evidence owner)))
                     (source (pg::physical-reseed-follow-retired-journal-at root-fd (constantly t)))
                     (names '(sb-posix:fsync pg::port-unlinkat
                              pg::physical-recovery-resolve-timeline-policy

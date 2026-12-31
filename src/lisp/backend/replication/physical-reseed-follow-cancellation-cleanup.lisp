@@ -33,7 +33,7 @@
                             (lambda (verify)
                               (physical-reseed-follow-write-intent
                                owner root-fd candidate bytes previous verify)))))
-                   (setf published (physical-adoption-attempt-value-copy final))
+                   (setf published (copy-metadata-literal final))
                    (values record final)))))))
       (values result published))))
 

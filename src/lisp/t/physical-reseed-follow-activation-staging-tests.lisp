@@ -7,7 +7,7 @@
   (multiple-value-bind (base groups) (reseed-follow-activation-codec-fixture selected)
     (let* ((before (reseed-follow-with-activation base (first groups)))
            (entry (getf (second groups) :entry))
-           (saved (pg::physical-adoption-attempt-value-copy (list before entry)))
+           (saved (pg::copy-metadata-literal (list before entry)))
            (actual (funcall (symbol-function 'pg::physical-reseed-follow-activation-staged-record)
                             before entry))
            (expected (reseed-follow-with-activation base (second groups))))
@@ -20,7 +20,7 @@
   (:trials (:normal 100))
   (multiple-value-bind (base groups) (reseed-follow-activation-codec-fixture selected)
     (let* ((before (reseed-follow-with-activation base (second groups)))
-           (saved (pg::physical-adoption-attempt-value-copy before))
+           (saved (pg::copy-metadata-literal before))
            (actual (funcall (symbol-function 'pg::physical-reseed-follow-activation-intent-record) before))
            (expected (reseed-follow-with-activation base (third groups))))
       (and (equal actual expected)
@@ -39,7 +39,7 @@
     (multiple-value-bind (base groups) (reseed-follow-activation-codec-fixture t)
       (dolist (group (cons nil (cons (first groups) (cddr groups))))
         (let* ((record (reseed-follow-with-activation base group))
-               (saved (pg::physical-adoption-attempt-value-copy record)))
+               (saved (pg::copy-metadata-literal record)))
           (ok (signals (activation-test-call 'pg::physical-reseed-follow-activation-intent-record record)))
           (ok (equal saved record))))))
 
@@ -51,7 +51,7 @@
     (loop for (old new) on (cddr groups) while new
           always
           (let* ((before (reseed-follow-with-activation base old))
-                 (saved (pg::physical-adoption-attempt-value-copy before))
+                 (saved (pg::copy-metadata-literal before))
                  (actual (funcall
                           (symbol-function 'pg::physical-reseed-follow-activation-progress-record)
                           before))
@@ -72,7 +72,7 @@
     (multiple-value-bind (base groups) (reseed-follow-activation-codec-fixture t)
       (dolist (group (list nil (first groups) (second groups) (sixth groups)))
         (let* ((record (reseed-follow-with-activation base group))
-               (saved (pg::physical-adoption-attempt-value-copy record)))
+               (saved (pg::copy-metadata-literal record)))
           (ok (signals
                (activation-test-call 'pg::physical-reseed-follow-activation-progress-record record)))
           (ok (equal saved record))))))

@@ -93,7 +93,7 @@
                   (lambda (copy) (incf (eighth (cdr (assoc :saved (getf (getf copy :layout) :directories))))))
                   (lambda (copy) (push "Postmaster.pid" (getf (getf (getf copy :layout) :names) :root)))
                   (lambda (copy) (push "postmaster.pid" (getf (getf (getf copy :layout) :names) :saved)))))
-          (let ((copy (pg::physical-adoption-attempt-value-copy state)))
+          (let ((copy (pg::copy-metadata-literal state)))
             (funcall change copy)
             (ok (not (equal baseline (pg::physical-reseed-follow-startup-projection descriptors copy))))))
         (let ((copy (pg::physical-reseed-follow-startup-projection descriptors state)))

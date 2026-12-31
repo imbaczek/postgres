@@ -33,7 +33,7 @@
                               root-fd
                               (lambda (stream state verify)
                                 (setf held stream held-fd (sb-sys:fd-stream-fd stream) escaped verify
-                                      seen (pg::physical-adoption-attempt-value-copy (getf state :snapshot)))
+                                      seen (pg::copy-metadata-literal (getf state :snapshot)))
                                 (ok (eq geometry (getf state :geometry)))
                                 (ok (equal record (getf seen :record)))
                                 (ok (= (if (eq geometry :alias) 2 1)
@@ -150,7 +150,7 @@
              (:temporary
               (reseed-follow-owner-test-write temporary (make-array 0 :element-type '(unsigned-byte 8))))
              (:wrong-phase
-              (let ((previous (pg::physical-adoption-attempt-value-copy record)))
+              (let ((previous (pg::copy-metadata-literal record)))
                 (setf (getf (getf previous :retirement) :phase) :retiring)
                 (delete-file receipt)
                 (reseed-follow-owner-test-write receipt (pg::physical-reseed-follow-image previous))))

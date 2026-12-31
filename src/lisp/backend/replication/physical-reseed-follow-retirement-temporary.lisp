@@ -19,7 +19,7 @@
   ;; Hold a read-only temporary descriptor or pin its absence during the callback.
   ;; PARENT-CHECK stays independent of layout checks to avoid recursion.  The
   ;; callback gets copied state and a thread-bound check revoked on exit.
-  (let ((snapshot (physical-adoption-attempt-value-copy snapshot))
+  (let ((snapshot (copy-metadata-literal snapshot))
         (thread sb-thread:*current-thread*) (active nil)
         (fd nil) (stream nil) (state nil))
     (unwind-protect
@@ -58,7 +58,7 @@
              (setf active t)
              (verify)
              (multiple-value-prog1
-                 (funcall function (physical-adoption-attempt-value-copy state) #'verify)
+                 (funcall function (copy-metadata-literal state) #'verify)
                (verify))))
       (setf active nil)
       (if stream (close stream) (when fd (sb-posix:close fd))))))

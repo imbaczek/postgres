@@ -6,7 +6,7 @@
     (call-with-retirement-intent-test-owner
      (lambda (owner root root-fd snapshot)
        (let* ((before (getf snapshot :record))
-              (reference (pg::physical-adoption-attempt-value-copy
+              (reference (pg::copy-metadata-literal
                           (getf (getf before :retirement) :attempt-file)))
               (result
                 (handler-case
@@ -56,7 +56,7 @@
                            (retirement-attempt-test-install-facts root-fd (getf snapshot :record))))
                 (temporary-inode (when (probe-file temporary)
                                    (sb-posix:stat-ino (sb-posix:lstat (namestring temporary)))))
-                (reference (pg::physical-adoption-attempt-value-copy
+                (reference (pg::copy-metadata-literal
                             (getf (getf (getf snapshot :record) :retirement) :attempt-file))))
            (unwind-protect
                 (progn
@@ -132,7 +132,7 @@
       (call-with-retirement-intent-test-owner
        (lambda (owner root root-fd snapshot)
          (let* ((original (getf snapshot :record))
-                (reference (pg::physical-adoption-attempt-value-copy
+                (reference (pg::copy-metadata-literal
                             (getf (getf original :retirement) :attempt-file)))
                 (install (retirement-attempt-test-install-facts root-fd original)))
            (multiple-value-bind (record actual)
@@ -357,7 +357,7 @@
       (call-with-retirement-intent-test-owner
        (lambda (owner root root-fd snapshot)
          (let* ((original (getf snapshot :record))
-                (reference (pg::physical-adoption-attempt-value-copy
+                (reference (pg::copy-metadata-literal
                             (getf (getf original :retirement) :attempt-file))))
            (multiple-value-bind (record actual)
                (pg::physical-reseed-follow-retirement-archive-install owner)

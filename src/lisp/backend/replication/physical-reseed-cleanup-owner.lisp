@@ -87,6 +87,6 @@
 ;; durable before ABORT, and ABORTED needs the source's closed abort receipt.
 
 (defun call-with-physical-reseed-cleanup-owner (directory function)
-  (call-with-physical-adoption-directory-owner
+  (call-with-physical-reseed-directory-owner
    directory function :constructor #'make-physical-reseed-cleanup-owner
    :initial-arguments #'physical-reseed-cleanup-initial-arguments))

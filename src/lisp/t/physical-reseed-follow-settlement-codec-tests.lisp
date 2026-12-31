@@ -24,7 +24,7 @@
   (:trials (:normal 80))
   (multiple-value-bind (record pending receipt) (reseed-follow-settlement-fixture selected)
     (declare (ignore receipt))
-    (let* ((before (pg::physical-adoption-attempt-value-copy record))
+    (let* ((before (pg::copy-metadata-literal record))
            (expected (getf pending :successor))
            (actual (pg::physical-reseed-follow-settlement-successor record)))
       (and (equal actual expected)
@@ -45,7 +45,7 @@
       (multiple-value-bind (record pending receipt) (reseed-follow-settlement-fixture selected)
         (declare (ignore receipt))
         (dolist (fault '(:version :generations :phase))
-          (let ((bad (pg::physical-adoption-attempt-value-copy record)))
+          (let ((bad (pg::copy-metadata-literal record)))
             (ecase fault
               (:version (setf (getf bad :version) 0))
               (:generations (setf (getf bad :generations) nil))

@@ -35,7 +35,7 @@
     (error "cancellation authority cannot reenter acquisition or publication"))
   (let* ((frozen (physical-reseed-follow-cancellation-cleanup-candidate owner candidate previous))
          (context (physical-reseed-follow-cancellation-publication-context owner))
-         (before (physical-adoption-attempt-value-copy previous))
+         (before (copy-metadata-literal previous))
          (image (copy-seq bytes))
          (thread sb-thread:*current-thread*)
          (authority nil)
@@ -72,7 +72,7 @@
             (%make-physical-reseed-follow-cancellation-cleanup-authority
              :owner owner :root-fd root-fd :thread thread :mode mode :fd fd
              :candidate (physical-reseed-follow-copy frozen)
-             :previous (physical-adoption-attempt-value-copy before) :bytes (copy-seq image)
+             :previous (copy-metadata-literal before) :bytes (copy-seq image)
              :scope #'scope :check #'verify :phase :acquiring :active-p t))
       (let ((*physical-reseed-follow-cancellation-authority* authority))
         (unwind-protect

@@ -87,7 +87,7 @@
                              owner
                              (lambda (root-fd check)
                                (multiple-value-bind (record final) (funcall function root-fd check)
-                                 (setf snapshot (physical-adoption-attempt-value-copy final)
+                                 (setf snapshot (copy-metadata-literal final)
                                        bytes (physical-reseed-follow-image record)
                                        mount (physical-adoption-install-mount-id nil :directory-fd root-fd))
                                  (unless (equal record (getf snapshot :record))

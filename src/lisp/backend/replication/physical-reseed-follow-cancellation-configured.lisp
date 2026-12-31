@@ -92,7 +92,7 @@
   (defun call-with-physical-reseed-follow-cancellation-owner (directory function &key recover helper)
     (let ((owned nil))
       (unwind-protect
-           (call-with-physical-adoption-directory-owner
+           (call-with-physical-reseed-directory-owner
             directory
             (lambda (owner)
               (flet ((verify ()
@@ -114,7 +114,7 @@
                 (sb-thread:with-mutex (lock)
                   (setf (gethash owned owners)
                         (list sb-thread:*current-thread*
-                              (physical-adoption-attempt-value-copy
+                              (copy-metadata-literal
                                (physical-reseed-follow-owner-binding owned))))))
               owned)
             :initial-arguments #'physical-reseed-follow-cancellation-initial-arguments)
@@ -151,7 +151,7 @@
                   do (unless role (error "configured observation has an unknown image parent"))
                   collect (list logical role leaf row)))
       (let ((observation
-              (physical-adoption-attempt-value-copy
+              (copy-metadata-literal
                (list :record (physical-reseed-follow-cancellation-configured-record (getf snapshot :record))
                      :snapshot snapshot
                      :attempt (physical-reseed-follow-attempt-snapshot-at fd)

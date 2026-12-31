@@ -13,7 +13,7 @@
 (defvar *physical-reseed-install-inventory-test-hook* nil)
 
 (defun physical-reseed-install-old-name-p (name)
-  (and (stringp name) (<= 1 (length (string->bytes name)) 255)
+  (and (stringp name) (<= 1 (bounded-utf8-size name) 255)
        (not (find #\/ name)) (not (find (code-char 0) name))
        (not (member name '("." "..") :test #'equal))
        (not (member name *physical-reseed-install-retained-names* :test #'equal))
@@ -25,8 +25,8 @@
 
 ;; Check the common stat fields carried by old and incoming inventory rows.
 ;; Names and any additional fields are checked by their respective callers.
-(defun physical-reseed-install-row-facts-p (row device)
-  (and (listp row) (= 9 (length row))
+(defun physical-reseed-install-row-facts-p (row device width)
+  (and (listp row) (= width (length row))
        (typep (second row) '(unsigned-byte 64)) (= device (second row))
        (typep (third row) '(integer 1 18446744073709551615))
        (typep (fourth row) '(unsigned-byte 16))
@@ -35,7 +35,8 @@
        (typep (fifth row) '(integer 1 4294967295))
        (typep (sixth row) '(unsigned-byte 32))
        (typep (seventh row) '(signed-byte 64))
-       (every (lambda (time) (typep time '(signed-byte 96))) (nthcdr 7 row))))
+       (typep (eighth row) '(signed-byte 96))
+       (typep (ninth row) '(signed-byte 96))))
 
 ;; Convert row facts to the seconds-resolution stat representation used for
 ;; descriptor comparison.  The original row retains nanosecond timestamps.
@@ -44,7 +45,7 @@
           (list (floor (eighth row) 1000000000) (floor (ninth row) 1000000000))))
 
 (defun physical-reseed-install-old-row-copy (row device forbidden)
-  (unless (and (physical-reseed-install-row-facts-p row device)
+  (unless (and (physical-reseed-install-row-facts-p row device 9)
                (physical-reseed-install-old-name-p (first row))
                (not (member (subseq row 1 3) forbidden :test #'equal)))
     (error "invalid or aliased reseed old inventory row"))
@@ -60,7 +61,7 @@
     (loop for row in rows
           for checked = (physical-reseed-install-old-row-copy row device forbidden)
           do (unless (and (or (null previous) (string< previous (first checked)))
-                          (<= (incf bytes (length (string->bytes (first checked)))) 16777216))
+                          (<= (incf bytes (bounded-utf8-size (first checked))) 16777216))
                (error "reseed old inventory is unordered, duplicate or oversized"))
              (setf previous (first checked))
           collect checked)))

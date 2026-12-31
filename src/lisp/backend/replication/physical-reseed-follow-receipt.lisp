@@ -76,7 +76,7 @@
           (unless (equal proof (layout))
             (error "receipt layout changed around receive validation"))
           (append proof
-                  (list :journal (physical-adoption-attempt-value-copy (receipt-witness-journal witness)))))))))
+                  (list :journal (copy-metadata-literal (receipt-witness-journal witness)))))))))
 
 (defun physical-reseed-follow-receipt-check (witness)
   ;; Require the complete observation to match the frozen proof.
@@ -89,7 +89,7 @@
   ;; Remove transition-owned fields from comparison while preserving independent
   ;; source identity and mtime and the other roles.  The raw seal checks the
   ;; authorized deltas before this comparison.
-  (let* ((copy (physical-adoption-attempt-value-copy proof))
+  (let* ((copy (copy-metadata-literal proof))
          (snapshot (getf copy :snapshot))
          (row (copy-list (getf snapshot :row)))
          (identity (copy-list (getf snapshot :identity)))
@@ -300,8 +300,8 @@
                   :base base :binding binding :check check :pid pid :stream stream
                   :bytes (copy-seq (getf source :bytes))
                   :journal (loop for key in '(:geometry :follow :receipt :mount)
-                                 append (list key (physical-adoption-attempt-value-copy (getf source key))))
-                  :snapshot (physical-adoption-attempt-value-copy (getf source :snapshot))
+                                 append (list key (copy-metadata-literal (getf source key))))
+                  :snapshot (copy-metadata-literal (getf source :snapshot))
                   :active-p t :thread sb-thread:*current-thread* :phase :ready))
            (physical-reseed-follow-receipt-check-source witness)
            (funcall function witness))
@@ -342,7 +342,7 @@
                 (sb-sys:without-interrupts
                   (setf (retirement-startup-evidence owner) evidence
                         (retirement-startup-uncertain-p owner) nil))
-                (physical-adoption-attempt-value-copy evidence))
+                (copy-metadata-literal evidence))
               (lambda () (physical-reseed-follow-retirement-check-stamp stamp))
               (lambda ()
                 (when started (setf (retirement-startup-uncertain-p owner) t))))

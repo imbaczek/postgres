@@ -137,13 +137,17 @@ Normalize a negative single-user PID for probing while preserving its bytes."
   (physical-reseed-check-no-install (physical-adoption-owner-directory owner))
   (physical-reseed-check-original-pid owner))
 
-;; Check installation fences before reading PID evidence, and again whenever
-;; the constructed owner is checked.  Neither check grants install authority.
+(defun call-with-physical-reseed-directory-owner (directory function &key constructor initial-arguments)
+  "Keep repeated journal parsing local to one exclusive reseed operation."
+  (pg.metadata-literal:with-literal-parse-cache
+    (call-with-physical-adoption-directory-owner
+     directory function :constructor constructor :initial-arguments initial-arguments)))
 
 (defun call-with-physical-reseed-owner (directory function)
   "Call FUNCTION with a thread-bound stopped-directory capability.
-Keep the original PID file and dirty data intact; this does not perform reseed."
-  (call-with-physical-adoption-directory-owner
+Check installation fences before reading PID evidence and at every owner
+check. Keep the original PID file and dirty data intact."
+  (call-with-physical-reseed-directory-owner
    directory function :constructor #'make-physical-reseed-owner
    :initial-arguments (lambda (root)
                         (physical-reseed-check-no-install root)

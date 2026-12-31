@@ -8,7 +8,7 @@
 (defun call-with-physical-reseed-follow-retirement-journal (root name expected function check)
   ;; Hold the named journal descriptor around the callback and bind it to the
   ;; expected snapshot.  Close the descriptor when the scope ends.
-  (let ((expected (physical-adoption-attempt-value-copy expected))
+  (let ((expected (copy-metadata-literal expected))
         (fd nil) (stream nil))
     (unwind-protect
          (progn
@@ -32,7 +32,7 @@
              (unless (equal expected state)
                (error "retirement journal differs from its expected held snapshot"))
              (multiple-value-prog1
-                 (funcall function stream (physical-adoption-attempt-value-copy state))
+                 (funcall function stream (copy-metadata-literal state))
                (funcall check))))
       (if stream (close stream) (when fd (sb-posix:close fd))))))
 
@@ -77,7 +77,7 @@
                       (physical-reseed-follow-retirement-journals-at descriptors record prefix alias check)
                     (append (when alias (list :location :alias))
                             (list :prefix prefix :layout layout :install install :attempt attempt
-                                  :receive (physical-adoption-attempt-value-copy
+                                  :receive (copy-metadata-literal
                                             (physical-store-control-tuple store)))))
                   base binding)))))
       (multiple-value-bind (before base binding) (observe)
@@ -103,7 +103,7 @@
                (eql (getf after :prefix) (1+ step)))
     (error "archive move proof has an invalid prefix transition"))
   (flet ((stable (proof)
-           (let* ((copy (physical-adoption-attempt-value-copy proof))
+           (let* ((copy (copy-metadata-literal proof))
                   (layout (getf copy :layout))
                   (names (getf layout :names))
                   (key (if (zerop step) :install :attempt))
@@ -265,12 +265,12 @@
         (error "retirement intent has an unexpected temporary name")))
     (append
      (list (cons "physical-reseed.follow"
-                 (physical-adoption-attempt-value-copy
+                 (copy-metadata-literal
                   (getf (if renamed state (retirement-intent-snapshot witness)) :row))))
      (when (and temporary (not renamed))
-       (list (cons "physical-reseed.follow.tmp" (physical-adoption-attempt-value-copy (getf state :row)))))
+       (list (cons "physical-reseed.follow.tmp" (copy-metadata-literal (getf state :row)))))
      (list (cons "postmaster.pid"
-                 (physical-adoption-attempt-value-copy (getf (retirement-intent-pid witness) :row)))))))
+                 (copy-metadata-literal (getf (retirement-intent-pid witness) :row)))))))
 
 (defun physical-reseed-follow-retirement-intent-durable-scope (witness snapshot outer-check)
   ;; Check the adopted snapshot and owner after publication while the outer
@@ -400,7 +400,7 @@
                                                  root stream "physical-reseed.follow"))
                         :candidate candidate :bytes (physical-reseed-follow-image candidate)
                         :phase :predecessor :written 0))
-                     (frozen (physical-adoption-attempt-value-copy
+                     (frozen (copy-metadata-literal
                               (physical-reseed-follow-retirement-intent-binding witness)))
                      (thread sb-thread:*current-thread*)
                      (active t))
@@ -560,14 +560,14 @@
     (physical-reseed-follow-check-snapshot root snapshot)
     (let ((evidence (physical-reseed-follow-startup-projection
                      descriptors (append state (list :pid-file pid :temporary-file nil))))
-          (final-snapshot (physical-adoption-attempt-value-copy snapshot)))
+          (final-snapshot (copy-metadata-literal snapshot)))
       (sb-sys:without-interrupts
         (physical-reseed-follow-retirement-intent-check-effect witness '(:renamed))
         (setf (retirement-startup-evidence (retirement-intent-owner witness)) evidence
               (retirement-intent-final-snapshot witness) final-snapshot
               (retirement-intent-phase witness) :durable)))
     (values (physical-reseed-follow-copy (retirement-intent-candidate witness))
-            (physical-adoption-attempt-value-copy snapshot))))
+            (copy-metadata-literal snapshot))))
 
 (defun physical-reseed-follow-retirement-intent-promote (witness)
   ;; Sync the complete temporary, rename it over the final journal, then sync
@@ -652,7 +652,7 @@
    owner
    (lambda (descriptors state verify)
      (funcall verify)
-     (let ((copy (physical-adoption-attempt-value-copy state)))
+     (let ((copy (copy-metadata-literal state)))
        (setf (getf copy :layout)
              (physical-reseed-follow-retirement-intent-layout descriptors (getf state :layout)))
        copy))))

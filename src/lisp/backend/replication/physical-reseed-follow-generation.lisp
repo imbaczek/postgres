@@ -12,7 +12,7 @@
 (defun physical-reseed-follow-generation-history (coordinates text)
   (unless (and (stringp text) (<= (length text) +physical-store-history-maximum-bytes+)
                (<= (if (= 1 (getf coordinates :source-timeline)) 0 1)
-                   (length (string->bytes text)) +physical-store-history-maximum-bytes+)
+                   (bounded-utf8-size text) +physical-store-history-maximum-bytes+)
                (or (/= 1 (getf coordinates :source-timeline)) (string= text "")))
     (error "invalid target follow source history"))
   (let ((history (timeline-check-lineage

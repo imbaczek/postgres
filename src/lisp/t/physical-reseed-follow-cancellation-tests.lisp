@@ -33,7 +33,7 @@
   (:trials (:normal 200))
   (let* ((fixture (reseed-cancellation-codec-fixture shape selected))
          (record (if cancel (pg::physical-reseed-follow-cancellation-begin-record fixture) fixture))
-         (saved (pg::physical-adoption-attempt-value-copy record))
+         (saved (pg::copy-metadata-literal record))
          (normalized (pg::physical-reseed-follow-copy record))
          (again (pg::physical-reseed-follow-copy normalized))
          (image (pg::physical-reseed-follow-image normalized))

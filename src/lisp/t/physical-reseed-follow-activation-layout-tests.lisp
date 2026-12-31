@@ -28,7 +28,7 @@
                                (cdr (assoc to-role descriptors)) to-leaf
                                pg::+physical-adoption-rename-noreplace+))
                  (error "activation fixture installation move failed"))))
-           (let* ((candidate (pg::physical-adoption-attempt-value-copy record))
+           (let* ((candidate (pg::copy-metadata-literal record))
                   (configuration (getf candidate :configuration))
                   (successor (pg::physical-reseed-follow-settlement-successor candidate)))
              (setf (getf configuration :phase) :inert
@@ -422,13 +422,13 @@
      :same-timeline
      (lambda (owner root workspace record binding images descriptors check)
        (declare (ignore workspace))
-       (let* ((building (pg::physical-adoption-attempt-value-copy record))
+       (let* ((building (pg::copy-metadata-literal record))
               (path (merge-pathnames "follow.active"
                                      (pg::physical-image-fd-path (cdr (assoc :staged descriptors)))))
               (journal (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root))))
          (setf (getf (getf building :activation) :phase) :building
                (getf (getf building :activation) :entry) nil)
-         (let* ((before (pg::physical-adoption-attempt-value-copy building))
+         (let* ((before (pg::copy-metadata-literal building))
                 (state (funcall (symbol-function 'pg::physical-reseed-follow-activation-output-state)
                                 owner descriptors building binding images check)))
            (ok (equal (getf (getf record :activation) :entry) (getf state :entry)))
@@ -436,7 +436,7 @@
          (ok (intake-fails-p
               (lambda () (funcall (symbol-function 'pg::physical-reseed-follow-activation-output-state)
                                   owner descriptors record binding images check))))
-         (let ((unselected (pg::physical-adoption-attempt-value-copy building)))
+         (let ((unselected (pg::copy-metadata-literal building)))
            (remf unselected :activation)
            (ok (intake-fails-p
                 (lambda () (funcall (symbol-function 'pg::physical-reseed-follow-activation-output-state)
@@ -455,12 +455,12 @@
                                owner descriptors building binding images check)))
            (ok (null (getf state :entry)))
            (ok (not (probe-file path))))
-         (let ((unselected (pg::physical-adoption-attempt-value-copy building)))
+         (let ((unselected (pg::copy-metadata-literal building)))
            (remf unselected :activation)
            (ok (null (getf (funcall
                             (symbol-function 'pg::physical-reseed-follow-activation-output-state)
                             owner descriptors unselected binding images check) :entry))))
-         (let ((bad (pg::physical-adoption-attempt-value-copy building)))
+         (let ((bad (pg::copy-metadata-literal building)))
            (incf (second (getf (getf bad :activation) :image)))
            (ok (pg::physical-reseed-follow-copy bad))
            (ok (intake-fails-p
@@ -473,7 +473,7 @@
      :same-timeline
      (lambda (owner root workspace record binding images descriptors check)
        (declare (ignore root workspace))
-       (let* ((building (pg::physical-adoption-attempt-value-copy record))
+       (let* ((building (pg::copy-metadata-literal record))
               (path (merge-pathnames "follow.active"
                                      (pg::physical-image-fd-path (cdr (assoc :staged descriptors))))))
          (setf (getf (getf building :activation) :phase) :building

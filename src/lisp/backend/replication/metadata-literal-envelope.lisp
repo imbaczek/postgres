@@ -47,6 +47,44 @@ only declines the fast path and does not add a new cycle error."
           (error "trailing recovery manifest data"))
         manifest))))
 
+(defvar *literal-inputs* nil)
+
+(defmacro with-literal-parse-cache (&body body)
+  "Reuse the syntax of small journals during one offline directory operation.
+Three recent bodies cover the attempt, install and follow journals. Each
+reader still checks the frame, schema, canonical bytes and live evidence."
+  `(let ((*literal-inputs* (make-array 3 :initial-element nil)))
+     ,@body))
+
+(defun copy-metadata-literal (value)
+  "Detach strings and conses in a checked literal or in-memory evidence.
+COPY-TREE shares strings. Iterate over long manifest lists and preserve
+the dotted tails used in memory. Other atoms are borrowed."
+  (typecase value
+    (string (copy-seq value))
+    (cons
+     (loop for tail = value then (cdr tail)
+           while (consp tail)
+           collect (copy-metadata-literal (car tail)) into result
+           finally (return (if tail (nconc result (copy-metadata-literal tail)) result))))
+    (t value)))
+
+(defun parse-literal-span (bytes start end)
+  "Parse the exact UTF-8 body, never a checksum or file identity.
+Limit retained input to three 16 KiB bodies. The private parse trees
+never escape, even to normalizers that modify their arguments."
+  (let ((inputs (and (<= (- end start) 16384) *literal-inputs*)))
+    (when inputs
+      (loop for entry across inputs
+            when (and entry (= (- end start) (length (car entry)))
+                      (null (mismatch bytes (car entry) :start1 start :end1 end)))
+              do (return-from parse-literal-span (copy-metadata-literal (cdr entry)))))
+    (let ((value (recovery-parse-manifest-text (bytes->string bytes :start start :end end))))
+      (when (and inputs (%metadata-literal-tree-p value 0))
+        (replace inputs inputs :start1 1)
+        (setf (aref inputs 0) (cons (subseq bytes start end) (copy-metadata-literal value))))
+      value)))
+
 (defun metadata-literal-envelope-image (magic value maximum label)
   "Encode a canonical literal in a magic, CRC and terminal-newline envelope."
   (let* ((body (string->bytes (physical-bootstrap-manifest-text value)))
@@ -73,7 +111,7 @@ only declines the fast path and does not add a new cycle error."
       (unless (and (<= start end) (= 10 (aref bytes end))
                    (= crc (wal-crc32 bytes start end)))
         (error "~a checksum mismatch" label))
-      (recovery-parse-manifest-text (bytes->string bytes :start start)))))
+      (parse-literal-span bytes start (length bytes)))))
 
 (defun metadata-literal-envelope-decode (magic bytes maximum normalize label)
   "Validate framing, apply NORMALIZE to the literal and require canonical bytes."

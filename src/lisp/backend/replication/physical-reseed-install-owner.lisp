@@ -228,7 +228,7 @@
 
 ;; Acquire stopped directory ownership with the recovered install evidence.
 (defun call-with-physical-reseed-install-owner (directory function)
-  (call-with-physical-adoption-directory-owner
+  (call-with-physical-reseed-directory-owner
    directory function :constructor #'make-physical-reseed-install-owner
    :initial-arguments #'physical-reseed-install-initial-arguments))
 

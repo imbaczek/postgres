@@ -1,13 +1,5 @@
 (in-package #:pg)
 
-(defun physical-reseed-follow-retirement-predecessor (record)
-  ;; Validate against the core and all groups through activation, excluding
-  ;; retirement itself.
-  (physical-reseed-follow-copy
-   (append (physical-reseed-follow-core-projection record)
-           (loop for key in '(:configuration :settlement :activation)
-                 append (list key (getf record key))))))
-
 (defun physical-reseed-follow-retirement-attempt-file-copy (value record)
   ;; The identity follows physical-reseed-attempt-file-identity: device,
   ;; inode, mode, UID, link count, size, and two timestamps.  The digest and
@@ -49,15 +41,6 @@
           :attempt-file (physical-reseed-follow-retirement-attempt-file-copy
                          (getf value :attempt-file) record))))
 
-(defun physical-reseed-follow-retirement-copy (value record)
-  ;; Retirement records the attempt-file identity and digest, with an archive
-  ;; prefix in steps 0 to 2.  It requires active step 2; retired is step 2.
-  ;; Retired permits final follow-fence removal; it does not say the fence
-  ;; is already absent.
-  (physical-reseed-install-check-literal (list value record))
-  (physical-follow-check-plist value '(:phase :step :attempt-file))
-  (%physical-reseed-follow-retirement-copy value (physical-reseed-follow-retirement-predecessor record)))
-
 (defun physical-reseed-follow-retirement-check-transition (before after)
   ;; Freeze activation and the attempt-file reference while advancing one
   ;; archive step at a time.  A completed prefix can then become retired.
@@ -78,23 +61,3 @@
                               (eq :retired (getf new :phase))))))))
       (error "retirement cannot regress, skip an archive, rebind or disappear"))
     t))
-
-(defun physical-reseed-follow-retirement-next-record (value attempt-file)
-  ;; Advance one retirement step, using the observed attempt reference for
-  ;; the initial record and the frozen reference thereafter.  Canonical copy
-  ;; and transition checks preserve the other groups.  File and layout proof
-  ;; and publication authority belong to the caller.
-  (let* ((record (physical-reseed-follow-copy value))
-         (activation (getf record :activation))
-         (retirement (getf record :retirement)))
-    (unless (and (eq :active (getf activation :phase))
-                 (= 2 (getf activation :step))
-                 (not (eq :retired (getf retirement :phase))))
-      (error "retirement progress requires Active/2 before Retired/2"))
-    (setf (getf record :retirement)
-          (list :phase (if (and retirement (= 2 (getf retirement :step))) :retired :retiring)
-                :step (if retirement (min 2 (1+ (getf retirement :step))) 0)
-                :attempt-file attempt-file))
-    (let ((candidate (physical-reseed-follow-copy record)))
-      (physical-reseed-follow-check-transition value candidate)
-      candidate)))

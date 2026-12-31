@@ -72,7 +72,7 @@
                       (physical-reseed-follow-configuration-role-fd
                        (physical-reseed-follow-activation-context-descriptors context) :staged)))
         (error "activation source observation lost its staged active file"))
-      (physical-adoption-attempt-value-copy
+      (copy-metadata-literal
        (list :follow (physical-reseed-follow-activation-context-snapshot context)
              :attempt (physical-reseed-follow-activation-context-attempt context)
              :install (physical-reseed-follow-activation-context-install-state context)
@@ -131,7 +131,7 @@
                    (equal before (nth-value 1 (physical-reseed-follow-entry root name t))))
         (error "initial activation temporary differs from its exact next intent"))
       (physical-reseed-follow-activation-guard context)
-      (physical-adoption-attempt-value-copy
+      (copy-metadata-literal
        (list :record record :identity identity :row before)))))
 
 (defun physical-reseed-follow-activation-recovery-network-snapshot (owner &optional expected)
@@ -214,7 +214,7 @@
     (unless (and (eq :building (getf activation :phase)) (zerop (getf activation :step)))
       (error "staged activation requires Building at step zero"))
     (setf (getf activation :phase) :staged
-          (getf activation :entry) (physical-adoption-attempt-value-copy entry))
+          (getf activation :entry) (copy-metadata-literal entry))
     (let ((candidate (physical-reseed-follow-copy record)))
       (physical-reseed-follow-check-transition value candidate)
       candidate)))
@@ -294,11 +294,11 @@
   ;; journal is written and adopted.  Other captured facts remain checked.
   (let* ((layout (physical-reseed-follow-activation-layout
                   context (lambda () (physical-reseed-follow-activation-guard context))))
-         (names (physical-adoption-attempt-value-copy (getf layout :names))))
+         (names (copy-metadata-literal (getf layout :names))))
     (setf (getf names :root)
           (set-difference (getf names :root)
                           '("physical-reseed.follow" "physical-reseed.follow.tmp") :test #'equal))
-    (physical-adoption-attempt-value-copy
+    (copy-metadata-literal
      (list :attempt (physical-reseed-follow-activation-context-attempt context)
            :install (physical-reseed-follow-activation-context-install-state context)
            :plan (physical-reseed-follow-activation-context-plan context)
@@ -349,7 +349,7 @@
          (candidate (physical-reseed-follow-activation-progress-record before))
          (step (getf (getf before :activation) :step))
          (prefix (min 2 (1+ step)))
-         (snapshot (physical-adoption-attempt-value-copy
+         (snapshot (copy-metadata-literal
                     (physical-reseed-follow-activation-context-snapshot context))))
     (when (and recovery (/= prefix (physical-reseed-follow-activation-context-prefix context)))
       (error "activation recovery requires the move already at its candidate prefix"))
@@ -391,7 +391,7 @@
   ;; Recheck the copied facts and candidate.  Recovery checks its temporary
   ;; before rename and requires its absence after publication.
   (let* ((authority (physical-reseed-follow-activation-authority context))
-         (expected (physical-adoption-attempt-value-copy
+         (expected (copy-metadata-literal
                     (physical-reseed-follow-activation-authority-snapshot authority)))
          (temporary (getf expected :temporary))
          (published (physical-reseed-follow-activation-authority-published authority)))
@@ -417,14 +417,14 @@
   ;; context and thread.  Revoke the private authority when the callback exits.
   (when *physical-reseed-follow-activation-authority*
     (error "activation source authority is already active"))
-  (let ((local (physical-adoption-attempt-value-copy snapshot)))
+  (let ((local (copy-metadata-literal snapshot)))
     (remf local :temporary)
     (physical-reseed-follow-activation-local-snapshot context local))
   (let* ((record (getf (getf snapshot :follow) :record))
          (authority (%make-physical-reseed-follow-activation-authority
                      :owner (physical-reseed-follow-activation-context-owner context)
                      :context context :thread sb-thread:*current-thread* :active-p t
-                     :snapshot (physical-adoption-attempt-value-copy snapshot)
+                     :snapshot (copy-metadata-literal snapshot)
                      :anchor (physical-follow-anchor-copy anchor)
                      :candidate (physical-reseed-follow-activation-intent-record record)))
          (*physical-reseed-follow-activation-authority* authority))
@@ -557,14 +557,14 @@
                             (getf (physical-reseed-follow-activation-authority-snapshot authority) :follow)))
           (error "source authority already adopted a journal or changed its predecessor"))
         (setf (physical-reseed-follow-activation-authority-published authority)
-              (physical-adoption-attempt-value-copy snapshot))))
+              (copy-metadata-literal snapshot))))
     (when progress
       (let ((proof (physical-reseed-follow-activation-progress context)))
         (unless (and (null (physical-reseed-follow-activation-progress-published proof))
                      (equal previous (physical-reseed-follow-activation-progress-snapshot proof)))
           (error "activation progress already adopted a journal or changed its predecessor"))
         (setf (physical-reseed-follow-activation-progress-published proof)
-              (physical-adoption-attempt-value-copy snapshot))))
+              (copy-metadata-literal snapshot))))
     (setf (physical-reseed-follow-activation-context-record context) (physical-reseed-follow-copy candidate)
           (physical-reseed-follow-activation-context-snapshot context) snapshot)
     (when intent (physical-reseed-follow-activation-authority-check context))
@@ -893,9 +893,9 @@
              (unless (equal entry actual) (error "durable active output changed before adoption"))
              (held)
              (setf (physical-reseed-follow-activation-context-output-entry context)
-                   (physical-adoption-attempt-value-copy actual)
+                   (copy-metadata-literal actual)
                    (physical-reseed-follow-activation-context-durable-output context)
-                   (list :entry (physical-adoption-attempt-value-copy actual)
+                   (list :entry (copy-metadata-literal actual)
                          :row (physical-reseed-install-old-observe parent "follow.active" mount)))
              (funcall check)
              (held)

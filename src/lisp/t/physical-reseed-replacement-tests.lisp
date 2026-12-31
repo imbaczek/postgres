@@ -85,7 +85,7 @@
                    (lambda (request profile helper)
                      (declare (ignore request profile helper))
                      (bump :discoveries)
-                     (values (pg::physical-adoption-attempt-value-copy (getf (getf record :attempt) :source))
+                     (values (pg::copy-metadata-literal (getf (getf record :attempt) :source))
                              "/unused/helper"))
                    (symbol-function 'pg::call-with-physical-reseed-client)
                    (lambda (owner current callback &key helper capture)

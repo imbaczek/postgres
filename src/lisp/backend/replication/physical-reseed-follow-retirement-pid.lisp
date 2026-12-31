@@ -19,7 +19,7 @@
 
 (defun physical-reseed-follow-retirement-pid-state-copy (state)
   ;; Copy the private PID evidence and its byte vector for the callback.
-  (let ((copy (physical-adoption-attempt-value-copy state)))
+  (let ((copy (copy-metadata-literal state)))
     (when copy
       (setf (getf copy :bytes) (copy-seq (getf state :bytes))))
     copy))
@@ -107,12 +107,12 @@
   ;; Compose PID and temporary checks with the layout proof.  PID verification
   ;; is a parent check, so it does not recurse through the layout.  Pass copied
   ;; private PID and temporary evidence to the callback.
-  (let ((snapshot (physical-adoption-attempt-value-copy snapshot)))
+  (let ((snapshot (copy-metadata-literal snapshot)))
     (funcall
      pid-scope root parent-check
      (lambda (pid verify-pid)
        (let* ((entry (when pid (cons (copy-seq "postmaster.pid")
-                                     (physical-adoption-attempt-value-copy (getf pid :row)))))
+                                     (copy-metadata-literal (getf pid :row)))))
               (evidence (list :entry entry :verify verify-pid)))
          (call-with-physical-reseed-follow-retirement-next-temporary
           root snapshot verify-pid
@@ -122,14 +122,14 @@
                      (append (physical-reseed-follow-retirement-final-extra-at fd snapshot evidence)
                              (when temporary
                                (list (cons (copy-seq "physical-reseed.follow.tmp")
-                                           (physical-adoption-attempt-value-copy (getf temporary :row)))))
-                             (when entry (list (physical-adoption-attempt-value-copy entry))))))
+                                           (copy-metadata-literal (getf temporary :row)))))
+                             (when entry (list (copy-metadata-literal entry))))))
               (call-with-physical-reseed-follow-retirement-observation-at
                root snapshot verify-pid
                (lambda (descriptors state verify)
                  (funcall function descriptors
                           (append state (list :pid-file (physical-reseed-follow-retirement-pid-state-copy pid)
-                                              :temporary-file (physical-adoption-attempt-value-copy temporary)))
+                                              :temporary-file (copy-metadata-literal temporary)))
                           verify))
                #'extra (getf temporary :record) evidence)))))))))
 

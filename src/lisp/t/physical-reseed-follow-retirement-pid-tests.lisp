@@ -136,7 +136,7 @@
                        root-fd snapshot check
                        (lambda (descriptors state verify)
                          (declare (ignore descriptors))
-                         (setf owned-state (pg::physical-adoption-attempt-value-copy state)
+                         (setf owned-state (pg::copy-metadata-literal state)
                                (getf owned-state :pid-file)
                                (pg::physical-reseed-follow-retirement-pid-state-copy (getf state :pid-file))
                                escaped verify)

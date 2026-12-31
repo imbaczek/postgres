@@ -277,7 +277,7 @@
              (pg::physical-reseed-follow-cancellation-confirm-operation-result
               closed plan (reseed-cancellation-source-parent pending :closed
                                                              (if (eq outcome :aborted) :handed-off :aborted) t)) 'error))
-        (let ((changed (pg::physical-adoption-attempt-value-copy plan)))
+        (let ((changed (pg::copy-metadata-literal plan)))
           (setf (getf changed :ack) :caller-asserted)
           (ok (signals
                (pg::physical-reseed-follow-cancellation-confirm-operation-result closed changed receipt) 'error)))
@@ -294,7 +294,7 @@
               (ok (equal plan
                          (pg::physical-reseed-follow-cancellation-confirm-operation-result pending plan receipt)))
               (dolist (key '(:operation :ack :receipt :batch :successor))
-                (let ((changed (pg::physical-adoption-attempt-value-copy plan)))
+                (let ((changed (pg::copy-metadata-literal plan)))
                   (setf (getf changed key) :changed)
                   (ok (signals
                        (pg::physical-reseed-follow-cancellation-confirm-operation-result pending changed receipt)
@@ -310,7 +310,7 @@
             (ok (signals
                  (pg::physical-reseed-follow-cancellation-confirm-operation-result pending release handoff) 'error))
             (dolist (key '(:name :anchor-digest))
-              (let ((changed (pg::physical-adoption-attempt-value-copy release)))
+              (let ((changed (pg::copy-metadata-literal release)))
                 (setf (getf (getf changed :successor) key) :changed)
                 (ok (signals
                      (pg::physical-reseed-follow-cancellation-confirm-operation-result closed changed handoff)

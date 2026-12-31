@@ -30,7 +30,7 @@
   ;; Describe the fixed archive order.  Move the install journal first and
   ;; the attempt journal second.
   (physical-reseed-follow-retirement-plan-record value binding)
-  (physical-adoption-attempt-value-copy
+  (copy-metadata-literal
    '((:install-journal :root "physical-reseed.install" :saved "physical-reseed.install")
      (:attempt-journal :root "physical-reseed.attempt" :saved "physical-reseed.attempt"))))
 

@@ -74,22 +74,3 @@
                           (equal (getf old :receipt) (getf new :receipt)))))
       (error "target follow cancellation cannot disappear or change its frozen predecessors"))
     t))
-
-(defun physical-reseed-follow-cancellation-record (value &optional group)
-  (let* ((before (physical-reseed-follow-copy value))
-         (candidate (copy-list before)))
-    (setf (getf candidate :cancellation)
-          (or group (getf before :cancellation) (list :phase :pending)))
-    (setf candidate (physical-reseed-follow-copy candidate))
-    (physical-reseed-follow-check-transition before candidate)
-    candidate))
-
-(defun physical-reseed-follow-cancellation-begin-record (value)
-  (physical-reseed-follow-cancellation-record value))
-
-(defun physical-reseed-follow-cancellation-source-closed-record (value receipt)
-  (physical-reseed-follow-cancellation-record value (list :phase :source-closed :receipt receipt)))
-
-(defun physical-reseed-follow-cancellation-cleaned-record (value receipt acknowledgment)
-  (physical-reseed-follow-cancellation-record
-   value (list :phase :cleaned :receipt receipt :ack acknowledgment)))

@@ -33,14 +33,14 @@
                                              (if (eq role :root)
                                                  (remove "postmaster.pid" names :test #'equal)
                                                  names))))))))
-      (physical-adoption-attempt-value-copy projection))))
+      (copy-metadata-literal projection))))
 
 (defun physical-reseed-follow-retired-startup-projection (descriptors state)
   ;; Include detached journal geometry in the cross-PID projection.  The
   ;; common projection omits the PID entry and volatile root facts, while
   ;; retaining the remaining layout evidence.
   (append (physical-reseed-follow-startup-projection descriptors state)
-          (list :journal (physical-adoption-attempt-value-copy (getf state :journal)))))
+          (list :journal (copy-metadata-literal (getf state :journal)))))
 
 (defun call-with-physical-reseed-follow-retired-pid-observation
     (root parent-check function pid-scope)
@@ -54,9 +54,9 @@
          root
          (lambda (stream source verify-source)
            (declare (ignore stream))
-           (let* ((snapshot (physical-adoption-attempt-value-copy (getf source :snapshot)))
+           (let* ((snapshot (copy-metadata-literal (getf source :snapshot)))
                   (journal (loop for key in '(:geometry :follow :receipt :mount)
-                                 append (list key (physical-adoption-attempt-value-copy (getf source key)))))
+                                 append (list key (copy-metadata-literal (getf source key)))))
                   (names (ecase (getf journal :geometry)
                            (:follow '("physical-reseed.follow"))
                            (:alias '("physical-reseed.follow" "physical-reseed.retired"))
@@ -65,7 +65,7 @@
               pid-scope root verify-source
               (lambda (pid verify-pid)
                 (let* ((entry (when pid (cons (copy-seq "postmaster.pid")
-                                              (physical-adoption-attempt-value-copy (getf pid :row)))))
+                                              (copy-metadata-literal (getf pid :row)))))
                        (evidence (list :entry entry :verify verify-pid))
                        (expected (append names (when entry '("postmaster.pid")))))
                   (flet ((extra (fd)
@@ -75,17 +75,17 @@
                             (loop for key in '(:follow :receipt)
                                   for row = (getf journal key)
                                   when row collect (cons (copy-seq (first row))
-                                                         (physical-adoption-attempt-value-copy row)))
-                            (when entry (list (physical-adoption-attempt-value-copy entry))))))
+                                                         (copy-metadata-literal row)))
+                            (when entry (list (copy-metadata-literal entry))))))
                     (call-with-physical-reseed-follow-retirement-observation-core
                      root snapshot verify-pid
                      (lambda (descriptors state verify)
                        (let ((private-descriptors (copy-tree descriptors))
-                             (names (physical-adoption-attempt-value-copy (getf (getf state :layout) :names))))
+                             (names (copy-metadata-literal (getf (getf state :layout) :names))))
                          (multiple-value-prog1
                              (funcall function descriptors
                                       (append state
-                                              (list :journal (physical-adoption-attempt-value-copy journal)
+                                              (list :journal (copy-metadata-literal journal)
                                                     :pid-file (physical-reseed-follow-retirement-pid-state-copy pid)))
                                       verify)
                            (setf stamp (physical-reseed-follow-retirement-role-stamp private-descriptors names)))))
@@ -199,7 +199,7 @@
                    (error "retirement evidence changed across PID creation"))
                  (funcall verify)
                  (setf stamp (physical-reseed-follow-retirement-role-stamp
-                              descriptors (physical-adoption-attempt-value-copy (getf (getf state :layout) :names))))
+                              descriptors (copy-metadata-literal (getf (getf state :layout) :names))))
                  (list :branch :retired :evidence evidence)))))
            (:retirement
             (let ((snapshot (physical-reseed-follow-snapshot-at root))
@@ -214,7 +214,7 @@
                      (error "retirement evidence changed across PID creation"))
                    (funcall verify)
                    (setf stamp (physical-reseed-follow-retirement-role-stamp
-                                descriptors (physical-adoption-attempt-value-copy (getf (getf state :layout) :names))))
+                                descriptors (copy-metadata-literal (getf (getf state :layout) :names))))
                    (list :branch :retirement :evidence evidence))))))
            (:ordinary
             (ecase phase

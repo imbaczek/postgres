@@ -258,7 +258,7 @@
                    (verify)
                    (unwind-protect
                         (multiple-value-prog1
-                            (funcall function stream (physical-adoption-attempt-value-copy state) #'verify)
+                            (funcall function stream (copy-metadata-literal state) #'verify)
                           (verify))
                      (setf active nil))))))
         (setf active nil)

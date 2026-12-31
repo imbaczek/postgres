@@ -1,13 +1,5 @@
 (in-package #:pg)
 
-(defun physical-reseed-follow-activation-predecessor (record)
-  ;; Validate only the core, configuration and settlement.  Later groups
-  ;; must not become part of their own predecessor.
-  (physical-reseed-follow-copy
-   (append (physical-reseed-follow-core-projection record)
-           (list :configuration (getf record :configuration)
-                 :settlement (getf record :settlement)))))
-
 (defun physical-reseed-follow-activation-protected-identities (record)
   (let* ((configuration (getf record :configuration))
          (device (getf (getf (getf record :attempt) :local) :device))
@@ -51,15 +43,6 @@
       (error "activation differs from its settled inert predecessor or image phase"))
     (list :phase phase :step step :image (copy-list image)
           :entry (when entry (physical-reseed-follow-activation-entry-copy entry record image)))))
-
-(defun physical-reseed-follow-activation-copy (value record)
-  ;; The image is (byte-count digest); entry describes the private active
-  ;; file.  Building has no entry, staged has one, and activating advances
-  ;; through steps 0 to 2 before active at step 2.
-  ;; These are structural checks, not evidence that a file was published.
-  (physical-reseed-install-check-literal (list value record))
-  (physical-follow-check-plist value '(:phase :step :image :entry))
-  (%physical-reseed-follow-activation-copy value (physical-reseed-follow-activation-predecessor record)))
 
 (defun physical-reseed-follow-activation-check-transition (before after)
   ;; Freeze the predecessor and image, then freeze the entry once staged.

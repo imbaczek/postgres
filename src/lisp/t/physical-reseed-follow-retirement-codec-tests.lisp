@@ -10,11 +10,11 @@
       (values record
               (loop for (phase step) in '((:retiring 0) (:retiring 1) (:retiring 2) (:retired 2))
                     collect (list :phase phase :step step
-                                  :attempt-file (pg::physical-adoption-attempt-value-copy reference)))))))
+                                  :attempt-file (pg::copy-metadata-literal reference)))))))
 
 (defun reseed-follow-with-retirement (record group)
   (append (pg::physical-reseed-follow-copy record)
-          (when group (list :retirement (pg::physical-adoption-attempt-value-copy group)))))
+          (when group (list :retirement (pg::copy-metadata-literal group)))))
 
 (cl-spec:defproperty reseed-follow-retirement-next-preserves-predecessors
     ((selected boolean) (position (range integer 0 3)))
@@ -24,7 +24,7 @@
     (let* ((expected (reseed-follow-with-retirement record (nth position groups)))
            (previous (reseed-follow-with-retirement record (when (plusp position) (nth (1- position) groups))))
            (reference (getf (nth position groups) :attempt-file))
-           (before (pg::physical-adoption-attempt-value-copy (list previous reference)))
+           (before (pg::copy-metadata-literal (list previous reference)))
            (candidate (funcall (symbol-function 'pg::physical-reseed-follow-retirement-next-record)
                                previous reference)))
       (and (equal expected candidate)
@@ -47,7 +47,7 @@
         (dolist (kind '(:retired :missing :digest :rebound :inactive :incomplete))
           (let* ((previous (reseed-follow-with-retirement
                             record (case kind (:retired (fourth groups)) (:rebound (first groups)))))
-                 (reference (pg::physical-adoption-attempt-value-copy (getf (first groups) :attempt-file))))
+                 (reference (pg::copy-metadata-literal (getf (first groups) :attempt-file))))
             (ecase kind
               (:retired)
               (:missing (setf reference nil))
@@ -56,7 +56,7 @@
               (:inactive (setf (getf (getf previous :activation) :phase) :activating))
               (:incomplete (setf (getf (getf previous :activation) :phase) :activating
                                  (getf (getf previous :activation) :step) 1)))
-            (let ((before (pg::physical-adoption-attempt-value-copy (list previous reference))))
+            (let ((before (pg::copy-metadata-literal (list previous reference))))
               (ok (handler-case
                       (progn
                         (funcall (symbol-function 'pg::physical-reseed-follow-retirement-next-record)
@@ -71,7 +71,7 @@
         (dolist (group (butlast groups))
           (let* ((previous (reseed-follow-with-retirement record group))
                  (reference (getf (getf previous :retirement) :attempt-file))
-                 (before (pg::physical-adoption-attempt-value-copy (list previous reference)))
+                 (before (pg::copy-metadata-literal (list previous reference)))
                  (candidate (pg::physical-reseed-follow-retirement-next-record previous reference))
                  (copied (getf (getf candidate :retirement) :attempt-file)))
             (ok (not (eq reference copied)))
@@ -84,7 +84,7 @@
   (:trials (:normal 100))
   (multiple-value-bind (record groups) (reseed-follow-retirement-codec-fixture selected)
     (let* ((group (nth position groups))
-           (before (pg::physical-adoption-attempt-value-copy (list record group)))
+           (before (pg::copy-metadata-literal (list record group)))
            (copy (funcall (symbol-function 'pg::physical-reseed-follow-retirement-copy) group record))
            (journal (reseed-follow-with-retirement record copy)))
       (and (equal group copy)
@@ -114,7 +114,7 @@
               (error () t)))
         (dolist (phase '(:retiring :retired))
           (dotimes (step 4)
-            (let ((group (pg::physical-adoption-attempt-value-copy (first groups))))
+            (let ((group (pg::copy-metadata-literal (first groups))))
               (setf (getf group :phase) phase (getf group :step) step)
               (ok (eq (not (null (if (eq phase :retiring) (<= step 2) (= step 2))))
                       (handler-case
@@ -140,7 +140,7 @@
 (deftest reseed-follow-retirement-binds-the-original-attempt-bytes
     (multiple-value-bind (record groups) (reseed-follow-retirement-codec-fixture nil)
       (dolist (kind '(:size :digest :shape))
-        (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+        (let* ((group (pg::copy-metadata-literal (first groups)))
                (reference (getf group :attempt-file)))
           (ecase kind
             (:size (incf (sixth (getf reference :identity))))
@@ -173,14 +173,14 @@
                                     (list 3 (ash 1 64)) (list 5 0)
                                     (list 6 (1- (- (ash 1 63)))) (list 6 (ash 1 63))
                                     (list 7 (1- (- (ash 1 63)))) (list 7 (ash 1 63)))))
-          (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+          (let* ((group (pg::copy-metadata-literal (first groups)))
                  (identity (getf (getf group :attempt-file) :identity)))
             (setf (nth (first case) identity) (second case))
             (ok (handler-case
                     (progn (funcall (symbol-function 'pg::physical-reseed-follow-retirement-copy)
                                     group record) nil)
                   (error () t)))))
-        (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+        (let* ((group (pg::copy-metadata-literal (first groups)))
                (identity (getf (getf group :attempt-file) :identity)))
           (setf (second identity) (1- (ash 1 64))
                 (fourth identity) (1- (ash 1 64))
@@ -196,7 +196,7 @@
         (ok (handler-case
                 (progn (pg::physical-reseed-follow-check-transition old new) nil)
               (error () t))))
-      (let ((before (pg::physical-adoption-attempt-value-copy record))
+      (let ((before (pg::copy-metadata-literal record))
             (after (reseed-follow-with-retirement record (first groups))))
         (setf (getf (getf before :activation) :phase) :activating)
         (ok (pg::physical-reseed-follow-copy before))
@@ -208,11 +208,11 @@
 (deftest reseed-follow-retirement-keeps-uid-and-link-count-distinct
     (multiple-value-bind (record groups) (reseed-follow-retirement-codec-fixture nil)
       (dolist (uid (list 0 1 1000 (1- (ash 1 64))))
-        (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+        (let* ((group (pg::copy-metadata-literal (first groups)))
                (identity (getf (getf group :attempt-file) :identity)))
           (setf (fourth identity) uid (fifth identity) 1)
           (ok (pg::physical-reseed-follow-retirement-copy group record))))
-      (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+      (let* ((group (pg::copy-metadata-literal (first groups)))
              (identity (getf (getf group :attempt-file) :identity)))
         (setf (fourth identity) 1 (fifth identity) 1000)
         (ok (handler-case
@@ -278,7 +278,7 @@
   (multiple-value-bind (record groups) (reseed-follow-retirement-codec-fixture selected)
     (let ((journal (reseed-follow-with-retirement record (nth position groups))))
       (setf (getf (getf journal :configuration) :time) time)
-      (let* ((before (pg::physical-adoption-attempt-value-copy journal))
+      (let* ((before (pg::copy-metadata-literal journal))
              (first-copy (pg::physical-reseed-follow-copy journal))
              (second-copy (pg::physical-reseed-follow-copy journal)))
         (and (equal before first-copy)
@@ -298,17 +298,17 @@
       (multiple-value-bind (record groups) (reseed-follow-retirement-codec-fixture selected)
         (dolist (group groups)
           (let* ((journal (reseed-follow-with-retirement record group))
-                 (original (symbol-function 'pg::physical-reseed-follow-core-copy))
+                 (original (symbol-function 'pg::%physical-reseed-follow-core-copy))
                  (calls 0)
                  (copy nil))
             (unwind-protect
                  (progn
-                   (setf (symbol-function 'pg::physical-reseed-follow-core-copy)
+                   (setf (symbol-function 'pg::%physical-reseed-follow-core-copy)
                          (lambda (value) (incf calls) (funcall original value)))
                    (setf copy (pg::physical-reseed-follow-copy journal)))
-              (setf (symbol-function 'pg::physical-reseed-follow-core-copy) original))
+              (setf (symbol-function 'pg::%physical-reseed-follow-core-copy) original))
             (ok (equal journal copy))
-            (ok (and (plusp calls) (<= calls 2))
+            (ok (= 1 calls)
                 (format nil "canonical predecessor core copied ~d times" calls)))))))
 
 (deftest reseed-follow-public-group-copiers-keep-predecessor-validation

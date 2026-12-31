@@ -248,7 +248,7 @@
      :same-timeline
      (lambda (root workspace root-fd record)
        (declare (ignore workspace))
-       (let ((pending (pg::physical-adoption-attempt-value-copy record)))
+       (let ((pending (pg::copy-metadata-literal record)))
          (setf (getf (getf pending :retirement) :phase) :retiring)
          (reset-retired-reader-test-files root pending :follow))
        (reseed-follow-owner-test-write
@@ -581,7 +581,7 @@
 
 (defun check-retired-startup-rejected-evidence (expected)
   (dolist (fault '(:branch :missing-journal :geometry :receipt-row))
-    (let* ((changed (pg::physical-adoption-attempt-value-copy expected))
+    (let* ((changed (pg::copy-metadata-literal expected))
            (evidence (getf changed :evidence)) (journal (getf evidence :journal))
            (entered nil) (lock pg::*postmaster-data-lock*) (pid pg::*postmaster-pid-stream*)
            (position (file-position pid)))

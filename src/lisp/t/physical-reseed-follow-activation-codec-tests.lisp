@@ -13,11 +13,11 @@
                                           (:activating 1) (:activating 2) (:active 2))
                     collect (list :phase phase :step step :image (copy-list image)
                                   :entry (unless (eq phase :building)
-                                           (pg::physical-adoption-attempt-value-copy entry))))))))
+                                           (pg::copy-metadata-literal entry))))))))
 
 (defun reseed-follow-with-activation (record group)
   (append (pg::physical-reseed-follow-copy record)
-          (when group (list :activation (pg::physical-adoption-attempt-value-copy group)))))
+          (when group (list :activation (pg::copy-metadata-literal group)))))
 
 (cl-spec:defproperty reseed-follow-activation-copies-preserve-predecessors
     ((selected boolean) (position (range integer 0 5)))
@@ -25,7 +25,7 @@
   (:trials (:normal 100))
   (multiple-value-bind (record groups) (reseed-follow-activation-codec-fixture selected)
     (let* ((group (nth position groups))
-           (before (pg::physical-adoption-attempt-value-copy (list record group)))
+           (before (pg::copy-metadata-literal (list record group)))
            (copy (funcall (symbol-function 'pg::physical-reseed-follow-activation-copy) group record))
            (journal (reseed-follow-with-activation record copy)))
       (and (equal group copy)
@@ -76,7 +76,7 @@
         (dolist (phase '(:building :staged :activating :active))
           (dotimes (step 3)
             (dolist (present '(nil t))
-              (let* ((group (pg::physical-adoption-attempt-value-copy (first groups)))
+              (let* ((group (pg::copy-metadata-literal (first groups)))
                      (expected (not (null
                                      (case phase
                                        (:building (and (zerop step) (not present)))
@@ -107,7 +107,7 @@
                              (loop for entry in (getf config :entries)
                                    collect (fifth (first (second entry)))))))
         (dolist (inode inodes)
-          (let ((group (pg::physical-adoption-attempt-value-copy (second groups))))
+          (let ((group (pg::copy-metadata-literal (second groups))))
             (setf (fifth (getf group :entry)) inode)
             (ok (handler-case
                     (progn (funcall (symbol-function 'pg::physical-reseed-follow-activation-copy) group record) nil)
@@ -117,7 +117,7 @@
     (multiple-value-bind (record groups) (reseed-follow-activation-codec-fixture nil)
       (dolist (kind '(:image :entry))
         (let* ((old (reseed-follow-with-activation record (second groups)))
-               (new (pg::physical-adoption-attempt-value-copy old))
+               (new (pg::copy-metadata-literal old))
                (group (getf new :activation)))
           (ecase kind
             (:image (incf (second (getf group :image))) (incf (seventh (getf group :entry))))
@@ -133,7 +133,7 @@
         (dolist (image (list nil (list 1) (list 1 2 3) (list 0 17)
                              (list (1+ pg::+physical-follow-config-maximum-bytes+) 17)
                              (list 1 -1) (list 1 (ash 1 64)) (list "bad" 17)))
-          (let ((group (pg::physical-adoption-attempt-value-copy prototype)))
+          (let ((group (pg::copy-metadata-literal prototype)))
             (setf (getf group :image) image)
             (ok (handler-case
                     (progn (pg::physical-reseed-follow-activation-copy group record) nil)
@@ -143,18 +143,18 @@
                               (list 3 -1) (list 3 (1+ (fourth entry)))
                               (list 4 0) (list 4 (ash 1 64))
                               (list 5 (1+ (sixth entry))) (list 6 (logxor 1 (seventh entry)))))
-            (let ((group (pg::physical-adoption-attempt-value-copy prototype)))
+            (let ((group (pg::copy-metadata-literal prototype)))
               (setf (nth (first case) (getf group :entry)) (second case))
               (ok (handler-case
                       (progn (pg::physical-reseed-follow-activation-copy group record) nil)
                     (error () t)))))
-          (let ((group (pg::physical-adoption-attempt-value-copy prototype)))
+          (let ((group (pg::copy-metadata-literal prototype)))
             (setf (getf group :entry) (append (getf group :entry) (list 0)))
             (ok (handler-case
                     (progn (pg::physical-reseed-follow-activation-copy group record) nil)
                   (error () t)))))
         (dolist (kind '(:missing :duplicate :extra))
-          (let ((group (pg::physical-adoption-attempt-value-copy prototype)))
+          (let ((group (pg::copy-metadata-literal prototype)))
             (ecase kind
               (:missing (remf group :image))
               (:duplicate (setf group (append group (list :step 0))))
@@ -166,7 +166,7 @@
 (deftest reseed-follow-activation-rejects-unsettled-predecessors-and-bundled-handoff
     (multiple-value-bind (record groups) (reseed-follow-activation-codec-fixture nil)
       (dolist (phase '(:handoff-pending :source-aborted))
-        (let* ((other (pg::physical-adoption-attempt-value-copy record))
+        (let* ((other (pg::copy-metadata-literal record))
                (settlement (getf other :settlement)))
           (setf (getf settlement :phase) phase)
           (if (eq phase :handoff-pending)
