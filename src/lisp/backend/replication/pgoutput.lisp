@@ -33,6 +33,23 @@
     (replication-push-i64 payload 0)
     payload))
 
+(defun pgoutput-standard-begin (transaction)
+  (let ((payload (make-payload)))
+    (payload-push-byte payload (char-code #\B))
+    (replication-push-u64 payload (logical-transaction-commit-record-lsn transaction))
+    (replication-push-i64 payload (logical-transaction-commit-timestamp transaction))
+    (payload-push-u32 payload (logical-transaction-xid transaction))
+    payload))
+
+(defun pgoutput-standard-commit (transaction)
+  (let ((payload (make-payload)))
+    (payload-push-byte payload (char-code #\C))
+    (payload-push-byte payload 0)
+    (replication-push-u64 payload (logical-transaction-commit-record-lsn transaction))
+    (replication-push-u64 payload (logical-transaction-commit-lsn transaction))
+    (replication-push-i64 payload (logical-transaction-commit-timestamp transaction))
+    payload))
+
 (defun pgoutput-build-relation (change)
   ;; pgoutput.c sends Relation before row changes; KEY flags follow the selected
   ;; unique replica identity captured with each immutable WAL row image.

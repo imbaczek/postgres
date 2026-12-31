@@ -3,11 +3,15 @@
 (in-package #:pg)
 
 (defun call-with-pgoutput-buffered-sink (expected receiver producer)
-  "Run PRODUCER with a bounded octet sink and require exactly EXPECTED bytes."
+  "Deliver exactly EXPECTED bytes from PRODUCER in bounded, borrowed chunks.
+RECEIVER consumes the indicated prefix before returning. A short final buffer
+is handed over only after the producer has finished and the count matches."
   (unless (and (integerp expected) (<= 0 expected #x7fffffff))
     (error "invalid pgoutput output length"))
-  (let ((buffer (make-array 65536 :element-type '(unsigned-byte 8)))
+  (let ((buffer (make-array (min expected +logical-copy-chunk-size+)
+                            :element-type '(unsigned-byte 8)))
         (used 0) (total 0))
+    (declare (type fixnum used total))
     (labels ((flush-buffer ()
                (when (plusp used)
                  (funcall receiver buffer used)
@@ -17,29 +21,23 @@
                  (when (> (+ total length) expected)
                    (error "pgoutput row exceeded its measured size"))
                  (incf total length)
+                 (when (and (plusp length) (= used +logical-copy-chunk-size+)) (flush-buffer))
                  (if (integerp part)
                      (progn
-                       (when (= used (length buffer)) (flush-buffer))
                        (setf (aref buffer used) part)
                        (incf used))
-                     (loop for offset from 0 below length
+                     (loop with offset = 0
                            for take = (min (- length offset) (- (length buffer) used))
+                           while (< offset length)
                            do (replace buffer part :start1 used :start2 offset :end2 (+ offset take))
                               (incf used take)
-                              (incf offset (1- take))
-                              (when (= used (length buffer)) (flush-buffer)))))))
+                              (incf offset take)
+                              (when (= used +logical-copy-chunk-size+) (flush-buffer)))))))
+      (declare (dynamic-extent #'emit))
       (funcall producer #'emit)
       (unless (= total expected) (error "pgoutput row differed from its measured size"))
       (flush-buffer)))
   (values))
-
-(defun pgoutput-xlog-envelope (wal-start wal-end timestamp)
-  (let ((data (make-payload)))
-    (payload-push-byte data (char-code #\w))
-    (replication-push-u64 data wal-start)
-    (replication-push-u64 data wal-end)
-    (replication-push-i64 data timestamp)
-    data))
 
 (defun send-logical-row-xlog-data (stream wal-start wal-end change)
   "Send a single CopyData frame with a bounded row encoder."

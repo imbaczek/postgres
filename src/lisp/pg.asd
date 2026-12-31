@@ -796,6 +796,9 @@
       :depends-on ("physical-reseed-runtime")
       :serial t
       :components ((:file "../replication/physical-promotion-online")
+                   (:file "../replication/standard-selection")
+                   (:file "../replication/standard-feedback")
+                   (:file "../replication/standard-output")
                    (:file "../replication/standard")
                    (:file "../replication/logical-stream-io")
                    (:file "../replication/logical-sender")

@@ -6,6 +6,8 @@
 
 (define-condition logical-stream-disconnect (error) ())
 
+(defconstant +logical-copy-chunk-size+ 65536)
+
 (defun replication-push-u64 (payload value)
   (unless (and (integerp value) (<= 0 value #xFFFFFFFFFFFFFFFF))
     (error "replication protocol integer is out of range: ~a" value))
@@ -70,6 +72,14 @@ feedback message after READ-FRAME returns. Reserved XIDs become NIL."
   (if *logical-copy-frame-writer*
       (funcall *logical-copy-frame-writer* stream payload)
       (write-message stream #\d payload)))
+
+(defun pgoutput-xlog-envelope (wal-start wal-end timestamp)
+  (let ((data (make-payload)))
+    (payload-push-byte data (char-code #\w))
+    (replication-push-u64 data wal-start)
+    (replication-push-u64 data wal-end)
+    (replication-push-i64 data timestamp)
+    data))
 
 (defun send-logical-xlog-data (stream wal-start wal-end plugin-data)
   (let ((payload (make-payload)))

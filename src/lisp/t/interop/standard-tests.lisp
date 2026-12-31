@@ -379,30 +379,74 @@
                   (ok (null (read-byte input nil nil)))))
            (setf (symbol-function 'pg::standard-poll-feedback) original))))))
 
-(deftest standard-streamed-frame-retries-short-sends
+(deftest standard-copy-frames-retry-short-sends
+    (dolist (streamed '(nil t))
+      (call-with-standard-socket-pair
+       (lambda (state input)
+         (let* ((original (symbol-function 'pg::standard-send-socket-chunk))
+                (calls 0) (blocked nil) (retried nil)
+                (storage (make-array 50 :element-type '(unsigned-byte 8) :initial-element 201))
+                (payload (make-array 30 :element-type '(unsigned-byte 8)
+                                        :displaced-to storage :displaced-index-offset 3 :fill-pointer 20)))
+           (dotimes (i 20) (setf (aref payload i) (+ 41 i)))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'pg::standard-send-socket-chunk)
+                        (lambda (socket bytes size)
+                          (case (incf calls)
+                            (1 (setf blocked bytes) nil)
+                            (otherwise
+                             (when (= calls 2) (setf retried (eq bytes blocked)))
+                             (funcall original socket bytes (min size 1))))))
+                  (ok (if streamed
+                          (pg::standard-write-streamed-frame
+                           state #\d (length payload) (lambda (sink) (funcall sink payload)) :poll #'identity)
+                          (pg::standard-write-frame state #\d payload :poll #'identity)))
+                  (ok retried)
+                  (ok (= calls (+ 1 5 (length payload))))
+                  (sb-ext:with-timeout 2
+                    (multiple-value-bind (kind bytes) (pg::pg-client-frame input)
+                      (ok (char= kind #\d))
+                      (ok (equalp bytes payload)))))
+             (setf (symbol-function 'pg::standard-send-socket-chunk) original)))))))
+
+(deftest standard-frame-stop-after-blocked-header
     (call-with-standard-socket-pair
      (lambda (state input)
        (let ((original (symbol-function 'pg::standard-send-socket-chunk))
-             (poll (symbol-function 'pg::standard-poll-feedback))
-             (calls 0)
-             (payload (make-array 20 :element-type '(unsigned-byte 8) :initial-element 91)))
+             (attempts 0))
          (unwind-protect
               (progn
-                (setf (symbol-function 'pg::standard-poll-feedback) (lambda (state) (declare (ignore state)))
-                      (symbol-function 'pg::standard-send-socket-chunk)
-                      (lambda (socket bytes)
-                        (incf calls)
-                        (if (= calls 1) nil
-                            (funcall original socket (subseq bytes 0 1)))))
-                (ok (pg::standard-write-streamed-frame
-                     state #\d (length payload) (lambda (sink) (funcall sink payload))))
-                (ok (> calls 20))
-                (sb-ext:with-timeout 2
-                  (multiple-value-bind (kind bytes) (pg::pg-client-frame input)
-                    (ok (char= kind #\d))
-                    (ok (equalp bytes payload)))))
-           (setf (symbol-function 'pg::standard-send-socket-chunk) original
-                 (symbol-function 'pg::standard-poll-feedback) poll))))))
+                (setf (symbol-function 'pg::standard-send-socket-chunk)
+                      (lambda (socket bytes size)
+                        (declare (ignore socket bytes size))
+                        (when (> (incf attempts) 1) (error "retried after stop"))
+                        nil))
+                (ok (not (pg::standard-write-frame
+                          state #\d (octets '(1 2))
+                          :poll (lambda (stream)
+                                  (when (plusp attempts)
+                                    (setf (pg::standard-stream-stop-reason stream) :done))))))
+                (ok (= 1 attempts))
+                (ok (not (pg::standard-stream-raw-partial-p state))))
+           (setf (symbol-function 'pg::standard-send-socket-chunk) original))
+         (ok (pg::standard-write-frame state #\c #() :finish-copy t :poll #'identity))
+         (sb-ext:with-timeout 2
+           (ok (char= #\c (pg::pg-client-frame input))))))))
+
+(deftest standard-frame-respects-live-prefix
+    (call-with-standard-socket-pair
+     (lambda (state input)
+       (let ((payload (make-array 96 :element-type '(unsigned-byte 8) :initial-element 239
+                                     :adjustable t :fill-pointer 3)))
+         (replace payload #(9 8 7))
+         (ok (pg::standard-write-frame state #\d payload :poll #'identity))
+         (ok (pg::standard-write-frame state #\c #() :poll #'identity))
+         ;; The second header must follow the live prefix immediately.
+         (sb-ext:with-timeout 2
+           (let ((bytes (make-array 13 :element-type '(unsigned-byte 8))))
+             (ok (= 13 (read-sequence bytes input)))
+             (ok (equalp bytes #(100 0 0 0 7 9 8 7 99 0 0 0 4)))))))))
 
 (deftest subscriber-reads-fragmented-socket-frame
     (call-with-standard-socket-pair
