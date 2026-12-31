@@ -1,0 +1,92 @@
+;;;; Role identity, membership and role catalogs.
+
+(in-package #:pg)
+
+(defconstant +pg-read-all-stats-role-oid+ 3375)
+
+(defun sql-visible-roles ()
+  (let ((roles (and *catalog* (catalog-roles *catalog*)))
+        (changes (and *backend* (backend-role-changes *backend*))))
+    (append (loop for (oid name) in `((6171 "pg_database_owner")
+                                      (6181 "pg_read_all_data")
+                                      (6182 "pg_write_all_data")
+                                      (3373 "pg_monitor")
+                                      (3374 "pg_read_all_settings")
+                                      (,+pg-read-all-stats-role-oid+ "pg_read_all_stats")
+                                      (3377 "pg_stat_scan_tables")
+                                      (4569 "pg_read_server_files")
+                                      (4570 "pg_write_server_files")
+                                      (4571 "pg_execute_server_program")
+                                      (4200 "pg_signal_backend")
+                                      (4544 "pg_checkpoint")
+                                      (6337 "pg_maintain")
+                                      (4550 "pg_use_reserved_connections")
+                                      (6304 "pg_create_subscription")
+                                      (6392 "pg_signal_autovacuum_worker"))
+                  unless (or (and roles (gethash name roles))
+                             (assoc name changes :test #'string=))
+                    collect (make-pg-role :oid oid :name name))
+            (mapcar #'third changes)
+            (when roles
+              (loop for role being the hash-values of roles
+                    unless (assoc (pg-role-name role) changes :test #'string=)
+                      collect role))
+            (unless (or (and roles (gethash "postgres" roles))
+                        (assoc "postgres" changes :test #'string=))
+              (list (catalog-bootstrap-role))))))
+
+(defparameter +bootstrap-role-memberships+
+  `((10000 3374 3373 10 nil t t)
+    (10001 ,+pg-read-all-stats-role-oid+ 3373 10 nil t t)
+    (10002 3377 3373 10 nil t t))
+  "OID, role, member, grantor, and ADMIN, INHERIT, and SET flags from pg_auth_members.")
+
+(defun sql-role-memberships (&optional (roles (sql-visible-roles)))
+  "Combine bootstrap grants with the grants carried by the visible roles."
+  (append +bootstrap-role-memberships+ (mapcan (lambda (role) (copy-list (pg-role-memberships role))) roles)))
+
+(defun sql-role-membership-rows ()
+  (mapcar (lambda (entry) (coerce entry 'vector)) (sql-role-memberships)))
+
+(defun sql-role-membership-p (member target mode &optional (memberships (sql-role-memberships)))
+  "Follow membership grants allowed by MODE, using one visit per role."
+  (let ((pending (list member))
+        (visited nil))
+    (loop while pending
+          for role = (pop pending)
+          unless (member role visited)
+            do (push role visited)
+               (loop for (nil granted grantee nil admin-p inherit-p set-p)
+                       in memberships
+                     when (and (eql grantee role)
+                               (case mode (:usage inherit-p) (:set set-p) (otherwise t)))
+                       do (when (and (eql granted target)
+                                     (or (not (eq mode :admin)) admin-p))
+                            (return-from sql-role-membership-p t))
+                          (push granted pending)))
+    nil))
+
+(defun sql-roles-rows ()
+  "Project the supported role attributes and C defaults without exposing verifiers."
+  (loop for role in (sql-visible-roles)
+        for oid = (pg-role-oid role)
+        for bootstrap-p = (= oid +bootstrap-role-oid+)
+        collect (vector (pg-role-name role) (pg-role-superuser-p role)
+                        (pg-role-inherit-p role) bootstrap-p bootstrap-p (pg-role-login-p role)
+                        (pg-role-replication-p role) -1 "********"
+                        +null+ bootstrap-p +null+ oid)))
+
+(defun sql-authid-rows ()
+  "Return role identities without exposing password verifiers."
+  (loop for role in (sql-visible-roles)
+        collect (vector (pg-role-oid role) (pg-role-name role))))
+
+(defun sql-current-role-identity ()
+  (let* ((name (and *backend* (backend-startup-user *backend*)))
+         (role (and name (authentication-committed-role name))))
+    (values (cond (role (pg-role-oid role))
+                  ((equal name "postgres") +bootstrap-role-oid+))
+            (if role (pg-role-superuser-p role) (equal name "postgres")))))
+
+(defun current-user-name ()
+  (if *backend* (backend-startup-user *backend*) "postgres"))

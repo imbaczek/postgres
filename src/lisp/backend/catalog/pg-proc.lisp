@@ -131,7 +131,7 @@ use the canonical descriptors; only overload resolution uses these projections."
 (defun sql-rewind-routine-acl (grant roles)
   "Render restricted EXECUTE ACLs from the same grants used by file evaluators."
   (if grant
-      (sql-routine-metadata-array
+      (make-catalog-array
        :aclitem
        (cons "postgres=X/postgres"
              (loop for role in roles
@@ -272,9 +272,9 @@ use the canonical descriptors; only overload resolution uses these projections."
                     (sql-native-signature-type-oid
                      (if (scalar-builtin-record-fields builtin) :record (scalar-builtin-result-type builtin)))
                     (make-sql-oidvector argument-oids)
-                    (if all-oids (sql-routine-metadata-array :oid all-oids) +null+)
-                    (if modes (sql-routine-metadata-array :char modes) +null+)
-                    (if all-names (sql-routine-metadata-array :text all-names) +null+)
+                    (if all-oids (make-catalog-array :oid all-oids) +null+)
+                    (if modes (make-catalog-array :char modes) +null+)
+                    (if all-names (make-catalog-array :text all-names) +null+)
                     (sql-routine-default-list-sql types defaults)
                     +null+ source +null+
                     (or (when (eq language :sql) (sql-native-function-deparsed-body oid nil)) +null+)

@@ -1,0 +1,149 @@
+;;;; Attribute definitions, defaults and expression display.
+
+(in-package #:pg)
+
+(defun sql-attribute-default-rows ()
+  "Snapshot defaults from the relation definitions visible to this transaction."
+  (with-write-lock
+    (let ((rows nil))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (loop for column across (pg-class-columns table)
+               unless (pg-column-dropped-p column)
+                 do (let ((default (catalog-column-default-display-sql column)))
+                      (when default
+                        (push (vector (pg-class-oid table) (pg-column-attnum column) default) rows)))))
+       (current-database) :table)
+      rows)))
+
+(defun sql-publication-filter-display (entry table)
+  (let ((filter (getf entry :filter)))
+    (if filter
+        (catalog-canonical-expression-sql (analyze-expr filter table) table)
+        +null+)))
+
+(defun sql-index-predicate-display (index &optional table)
+  "Render the stored predicate against the transaction-visible table columns.
+Ordinary indexes have no predicate and need no table lookup."
+  (let* ((predicate (pg-index-predicate index))
+         (owner (and predicate (or table (find-table-by-oid (pg-index-table-oid index))))))
+    (if owner
+        (catalog-canonical-expression-sql predicate owner)
+        +null+)))
+
+(defun sql-get-catalog-expression (expression relation-oid &optional pretty)
+  "Deparse captured RANGE bounds and supported stored catalog expressions."
+  (with-write-lock
+    (let ((bound (sql-partition-bound-decode expression)))
+      (when bound
+        (return-from sql-get-catalog-expression
+          (if (or (zerop relation-oid)
+                  (nth-value 2 (sql-relation-size-nodes relation-oid nil)))
+              (sql-partition-bound-output bound)
+              +null+))))
+    (let ((table (find-table-by-oid relation-oid)))
+      (cond
+        ((or (sql-native-routine-catalog-body-p expression)
+             (and (stringp expression) (eql (search "(:PG-LISP-SQL-BODY " expression) 0)))
+         (ereport "22023" "input is a query, not an expression"))
+        ((zerop relation-oid) (sql-routine-default-catalog-expression expression))
+        ((null table) +null+)
+        ((loop for column across (pg-class-columns table)
+                 thereis (and (not (pg-column-dropped-p column))
+                              (equal expression (catalog-column-default-display-sql column))))
+         expression)
+        ((let ((index (find expression (table-indexes table) :test #'equal
+                                                             :key (lambda (index) (sql-index-predicate-display index table)))))
+           (when (and index (pg-index-predicate index))
+             (catalog-display-expression-sql (pg-index-predicate index) table pretty))))
+        ((let* ((database (current-database))
+                (publications (catalog-transaction-publications
+                               (and *backend* (backend-catalog-transaction *backend*)) database)))
+           (loop for publication being the hash-values of publications
+                 for entry = (publication-table-entry publication (pg-class-name table))
+                   thereis (and (getf entry :filter)
+                                (equal expression (sql-publication-filter-display entry table)))))
+         expression)
+        (t (ereport "0A000" "pg_get_expr only supports stored defaults, index predicates, publication filters and partition bounds"))))))
+
+(defun sql-attribute-row (oid name type number typmod notnull &optional storage dropped-p missing-p has-default-p
+                                                                (collation (sql-type-collation-oid type)) index-key-p)
+  (let ((type-oid (type-oid type)))
+    (multiple-value-bind (key-oid key-length)
+        (when index-key-p (sql-btree-key-storage-description type-oid))
+      (vector oid name (if dropped-p 0 (or key-oid type-oid)) number (or typmod -1) notnull 0 dropped-p
+              (char-code (or storage (sql-type-storage-code type))) missing-p has-default-p 0
+              (if dropped-p 0 collation) 0 +null+
+              (or key-length (sql-expression-type-length type))))))
+
+(defun sql-attribute-rows ()
+  "Expose original attribute numbers; virtual executor slots remain dense internally."
+  (with-write-lock
+    (let ((database (current-database)) (rows nil))
+      (dolist (entry +sql-system-relations+)
+        (loop for (name type notnull number) in (sql-system-relation-descriptor-fields entry)
+              for collation = (if (char= (sql-system-relation-descriptor-kind entry) #\r)
+                                  (sql-system-field-collation-oid type)
+                                  (sql-type-collation-oid type))
+              do (push (sql-attribute-row
+                        (sql-system-relation-descriptor-oid entry) name type number -1 notnull
+                        nil nil nil nil collation)
+                       rows)))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (loop for column across (pg-class-columns table)
+               do (push (sql-attribute-row
+                         (pg-class-oid table) (pg-column-name column) (pg-column-type column)
+                         (pg-column-attnum column) (pg-column-typmod column)
+                         (pg-column-notnull column) (pg-column-effective-storage column)
+                         (pg-column-dropped-p column)
+                         (not (eq (pg-column-missing-value column) +null+))
+                         (and (not (pg-column-dropped-p column))
+                              (not (null (or (pg-column-default-sql column)
+                                             (pg-column-default-sequence-name column)))))
+                         (sql-column-collation-oid column)) rows))
+         (let ((toast (pg-class-toast table)))
+           (when toast
+             (dolist (relation (list (cons (pg-toast-oid toast) t)
+                                     (cons (pg-toast-index-oid toast) nil)))
+               (loop for (column type) in '(("chunk_id" :oid) ("chunk_seq" :int4) ("chunk_data" :bytea))
+                     for number from 1
+                     when (or (cdr relation) (< number 3))
+                       do (push (sql-attribute-row (car relation) column type number -1 nil #\p) rows))))))
+       database :table)
+      (catalog-map-visible-relations
+       (lambda (name index)
+         (declare (ignore name))
+         (let ((table (find-table-by-oid (pg-index-table-oid index)))
+               (nkeys (length (index-key-specifications index))))
+           (loop for key in (index-attribute-specifications index) for number from 1
+                 for names = (pg-index-key-names index) then (cdr names)
+                 for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
+                 for storage = (and (eq :gin (pg-index-method index))
+                                    (seventh (assoc (pg-index-opclass index) +lossy-index-classes+)))
+                 do (push (if column
+                              (sql-attribute-row (pg-index-oid index) (or (car names) (pg-column-name column))
+                                                 (or storage (pg-column-type column))
+                                                 number (if storage -1 (pg-column-typmod column))
+                                                 nil (unless storage (pg-column-effective-storage column)) nil nil nil
+                                                 (if (<= number nkeys) (sql-column-collation-oid column) 0)
+                                                 (<= number nkeys))
+                              (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
+                                                 number (expr-typmod key) nil nil nil nil nil
+                                                 (expr-collation key) t))
+                          rows))))
+       database :index)
+      (maphash
+       (lambda (name sequence)
+         (declare (ignore name))
+         (loop for (column type) in '(("last_value" :int8) ("log_cnt" :int8) ("is_called" :bool))
+               for number from 1
+               do (push (sql-attribute-row (pg-sequence-oid sequence) column type number -1 t)
+                        rows)))
+       (catalog-visible-sequences database))
+      (sort rows (lambda (left right)
+                   (or (< (aref left 0) (aref right 0))
+                       (and (= (aref left 0) (aref right 0))
+                            (< (aref left 3) (aref right 3)))))))))

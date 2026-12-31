@@ -45,9 +45,6 @@
 (defvar *explain-estimates-p* nil
   "Capture planner estimates for EXPLAIN with costs enabled.")
 
-(defun internal-time-ticks->milliseconds (ticks)
-  (* 1000.0d0 (/ ticks internal-time-units-per-second)))
-
 (defun query-plan-sexp (plan)
   "Return the inspectable logical/physical plan artifact."
   (list :logical (query-plan-logical plan)

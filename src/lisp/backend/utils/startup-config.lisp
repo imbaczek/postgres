@@ -1236,8 +1236,7 @@ SELECT current_setting or pg_settings may first wait while settling a snapshot."
 (defun setting-descriptor-enum-values (spec)
   (let ((choices (setting-descriptor-enum-choices spec)))
     (if choices
-        (make-sql-array :element-type-id :text :elements (coerce choices 'vector)
-                        :dimensions (list (length choices)) :lower-bounds '(1))
+        (make-catalog-array :text choices)
         +null+)))
 
 (defun startup-settings-row (name entry &optional (configuration (startup-capture-configuration)))

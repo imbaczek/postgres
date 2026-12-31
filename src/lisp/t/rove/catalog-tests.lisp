@@ -10,6 +10,22 @@
   (rove:ok (null (sql-system-relation-definition "PG_CLASS")))
   (rove:ok (null (sql-system-relation-definition 0))))
 
+(rove:deftest system-relation-providers-and-wire-attribute-numbers
+    (dolist (entry +sql-system-relations+)
+      (let* ((table (make-sql-system-relation entry))
+             (provider (sql-system-row-source table)))
+        (rove:ok (and (symbolp provider) (fboundp provider)))
+        (rove:ok (loop for column across (pg-class-columns table) for slot from 1
+                       always (= slot (pg-column-attnum column))))))
+  ;; The fields omitted from these catalogs leave gaps in the C Anum_* values.
+  (dolist (example '(("pg_class" "relkind" 18)
+                     ("pg_attribute" "attnum" 5)
+                     ("pg_constraint" "conindid" 11)))
+    (destructuring-bind (relation name number) example
+      (let* ((table (make-sql-system-relation (sql-system-relation-definition relation)))
+             (column (find name (pg-class-columns table) :key #'pg-column-name :test #'equal)))
+        (rove:ok (= number (sql-result-column-attnum (pg-class-oid table) (pg-column-attnum column))))))))
+
 (rove:deftest native-catalog-integer-argument-default
     (let ((builtin (find-scalar-builtin-signature "pg_promote" '(:bool :int4))))
       (rove:ok (equal '(("wait" :bool t) ("wait_seconds" :int4 60))

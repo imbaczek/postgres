@@ -11,6 +11,9 @@
   (m2 0.0d0 :type double-float)
   (extrema-empty-p t))
 
+(defun internal-time-ticks->milliseconds (ticks)
+  (* 1000.0d0 (/ ticks internal-time-units-per-second)))
+
 (defun record-statement-phase-time (statistics milliseconds)
   "Accumulate a successful phase using the Welford recurrence used by pg_stat_statements."
   (declare (type double-float milliseconds))

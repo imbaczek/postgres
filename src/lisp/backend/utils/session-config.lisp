@@ -1,7 +1,6 @@
 ;;;; Session settings, transaction undo and client parameter reporting.
 ;;;; Transaction cleanup changes in-memory state; wire reports are sent later.
 
-;;;; Session startup options and USERSET values; no extension execution is implied.
 (in-package #:pg)
 
 (defun session-custom-setting-p (name)
@@ -431,42 +430,6 @@ A configuration reload can change the application name even without SET."
       (when (string= name "temp_file_limit")
         (refresh-backend-query-temp-quota *backend*)))))
 
-(defun session-set-extra-setting (name value)
-  "Set or reset a session setting, saving the transaction's settings before changes.
-The saved settings allow an abort to restore the values in effect at transaction start."
-  (when (member name *session-local-descriptor-names* :test #'string=)
-    (return-from session-set-extra-setting (session-assign-descriptor-setting name value)))
-  (when (string= name "application_name")
-    (return-from session-set-extra-setting (session-set-application-name value)))
-  (when (string= name "synchronous_commit")
-    (session-set-synchronous-commit value)
-    (return-from session-set-extra-setting (session-synchronous-commit-value)))
-  (when (and *statement-statistics-store*
-             (member name '("pg_stat_statements.track" "pg_stat_statements.track_planning")
-                     :test #'string=))
-    (let* ((user (backend-startup-user *backend*))
-           (role (and user (authentication-committed-role user))))
-      (unless (if role (pg-role-superuser-p role) (equal user "postgres"))
-        (ereport "42501" "permission denied to set parameter ~s" name))))
-  (let* ((settings (backend-settings *backend*))
-         (reset-p (or (eq value :default) (eq value +null+)))
-         (reset (backend-settings-reset *backend*)))
-    (session-remember-settings)
-    (when (and (not (find-session-setting name)) (session-custom-setting-p name))
-      (unless (nth-value 1 (gethash name reset))
-        (setf (gethash name reset) "")))
-    (if reset-p
-        (multiple-value-bind (baseline present-p) (gethash name reset)
-          (if present-p (setf (gethash name settings) baseline) (remhash name settings))
-          (if (gethash (list :source name) reset)
-              (setf (gethash (list :source name) settings) (gethash (list :source name) reset))
-              (remhash (list :source name) settings)))
-        (progn
-          (setf (gethash name settings)
-                (session-normalize-extra-setting name value)
-                (gethash (list :source name) settings) "session")))
-    (session-extra-setting-value name)))
-
 (defun session-extra-float-digits ()
   "Read the normalized integer on every use so SET and rollback take effect.
 SESSION-EXTRA-SETTING-VALUE renders text for SHOW, which would require
@@ -512,63 +475,6 @@ Treat returned strings as read-only. They can belong to session or startup state
                (values (if unit (startup-format-unit value unit) (session-setting-text value)) t)))
             (present-p (values value t))
             (t (gethash name (backend-settings-reset *backend*)))))))))
-
-(defun split-session-options (text)
-  "Match postinit.c:pg_split_opts: backslash escaping, with literal quotes."
-  (let ((position 0) (length (length text)) (arguments nil))
-    (loop
-      (loop while (and (< position length) (sql-array-space-p (char text position)))
-            do (incf position))
-      (when (= position length) (return (nreverse arguments)))
-      (let ((escaped nil))
-        (push (with-output-to-string (stream)
-                (loop while (< position length)
-                      for character = (char text position)
-                      do (when (and (not escaped) (sql-array-space-p character)) (return))
-                         (if (and (not escaped) (char= character #\\))
-                             (setf escaped t)
-                             (progn (write-char character stream) (setf escaped nil)))
-                         (incf position)))
-              arguments)))))
-
-(defun session-option-assignments (text)
-  (let ((arguments (split-session-options text)) (assignments nil))
-    (loop while arguments
-          for option = (pop arguments)
-          for assignment = (cond
-                             ((string= option "-c") (pop arguments))
-                             ((uiop:string-prefix-p "-c" option) (subseq option 2))
-                             ((uiop:string-prefix-p "--" option) (subseq option 2))
-                             (t (ereport "42601" "invalid startup option: ~s" option)))
-          do (unless (and assignment (position #\= assignment))
-               (ereport "42601" "startup option requires name=value"))
-             (let* ((equal (position #\= assignment))
-                    (name (substitute #\_ #\- (string-downcase (subseq assignment 0 equal)))))
-               (push (cons name (subseq assignment (1+ equal))) assignments)))
-    (nreverse assignments)))
-
-(defun session-apply-startup-options (params)
-  "Apply client startup settings and retain them as the session reset baseline."
-  (handler-case
-      (let ((options (startup-last-parameter params "options"))
-            (*session-setting-reports-suppressed-p* t))
-        ;; -c options precede additional startup GUC fields, as in postinit.c.
-        (dolist (assignment
-                 (append (when options (session-option-assignments options))
-                         (remove-if
-                          (lambda (pair)
-                            (member (car pair) '("user" "database" "replication"
-                                                 "options")
-                                    :test #'string=))
-                          params)))
-          (let ((name (string-downcase (car assignment))))
-            (exec-set (make-broadcast-stream) (list :name name :value (cdr assignment)))
-            (when (session-extra-setting-p name)
-              (setf (gethash (list :source name) (backend-settings *backend*)) "client"))))
-        (setf (backend-settings-reset *backend*)
-              (copy-session-settings (backend-settings *backend*))))
-    (pg-error (condition)
-      (ereport-fatal (pg-error-sqlstate condition) "~a" (pg-error-message condition)))))
 
 (defun session-reset-all-settings ()
   (session-remember-settings)

@@ -101,7 +101,7 @@
 
 (defmacro define-partition-auto-status (arguments (variables source) bindings &body columns)
   "Keep the ordered SQL field list and its row vector in one declaration.
-MAKE-STATUS-RECORD-ITERATOR accepts positional rows, so separate definitions
+MAKE-SQL-RECORD-ITERATOR accepts positional rows, so separate definitions
 can silently label a value with the wrong column when the interface grows."
   (loop for (name type expression) in columns
         collect (list name type) into fields
@@ -240,7 +240,7 @@ can silently label a value with the wrong column when the interface grows."
   "Show committed policy and live queue state; an empty runtime state replans after restart."
   (when (eq parent-oid +null+)
     (return-from make-partition-auto-status-iterator
-      (make-status-record-iterator +partition-auto-status-fields+ nil)))
+      (make-sql-record-iterator +partition-auto-status-fields+ nil)))
   (let ((row (with-catalog-read-lock
                (let* ((database (current-database))
                       (parent (loop for table being the hash-values of
@@ -269,7 +269,7 @@ can silently label a value with the wrong column when the interface grows."
                         database parent policy source-entry now clock
                         (and source-entry
                              (equal basis (partition-auto-entry-basis source-entry)))))))))))
-    (make-status-record-iterator +partition-auto-status-fields+ (list row))))
+    (make-sql-record-iterator +partition-auto-status-fields+ (list row))))
 
 (defun partition-auto-delay (seconds)
   (* seconds internal-time-units-per-second))

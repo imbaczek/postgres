@@ -218,7 +218,7 @@ An alternate inherited option keeps the role's outgoing grants valid."
         (when (and revoke-p item (logtest usage (sql-aclitem-grant-options item)))
           (setf items (revoke-dependent-language-grants items grantee cascade-p
                                                         (sql-role-memberships))))))
-    (sql-routine-metadata-array :aclitem items)))
+    (make-catalog-array :aclitem items)))
 
 (defun select-language-grantor (items role superuser-p memberships)
   "Prefer the current role, then the nearest inherited role with a direct grant option.

@@ -113,11 +113,6 @@ Do not perform wire I/O while restoring transaction state."
                  "is_superuser" "search_path")
           :test #'string=))
 
-(defun valid-timezone-value-p (value)
-  (and (sql-timezone-name-valid-p value)
-       (handler-case (progn (sql-load-timezone value) t)
-         (error () nil))))
-
 (defun transaction-isolation-setting-value (value)
   (cond
     ((and (stringp value) (string-equal value "read committed"))
@@ -133,15 +128,6 @@ Do not perform wire I/O while restoring transaction state."
               value))))
 
 (defvar *executing-do-p* nil)
-
-(defun session-set-timezone (value &optional local-p (assign-p t))
-  "Validate a timezone and apply it through the transaction setting stack."
-  (let ((reset-p (or (eq value :default) (eq value +null+))))
-    (unless (or reset-p (valid-timezone-value-p value))
-      (ereport "22023" "invalid value for parameter \"TimeZone\": \"~a\"" value))
-    (when assign-p
-      (session-assign-setting-binding "timezone" value reset-p local-p))
-    (gethash "timezone" (backend-settings *backend*) "UTC")))
 
 (defun exec-set (stream ast)
   (let* ((name (or (and (getf ast :name)
@@ -164,22 +150,10 @@ Do not perform wire I/O while restoring transaction state."
     (cond
       ((and (member name *session-local-setting-names* :test #'string=)
             (getf ast :local-p))
-       (if (or *executing-do-p* (backend-explicit *backend*) (backend-implicit-query-block *backend*))
-           (cond ((string= name "application_name") (session-set-application-name raw-value t))
-                 ((string= name "search_path") (set-session-search-path raw-value t))
-                 ((string= name "timezone") (session-set-timezone raw-value t))
-                 ((member name *session-local-descriptor-names* :test #'string=)
-                  (session-assign-descriptor-setting name raw-value t))
-                 (t (session-set-synchronous-commit raw-value t)))
-           (progn
-             (send-notice stream "SET LOCAL can only be used in transaction blocks" "WARNING" "25P01")
-             (unless (or (eq raw-value :default) (eq raw-value +null+))
-               (cond ((string= name "application_name") (session-application-name-value raw-value))
-                     ((string= name "search_path") (parse-sql-search-path raw-value))
-                     ((string= name "timezone") (session-set-timezone raw-value nil nil))
-                     ((member name *session-local-descriptor-names* :test #'string=)
-                      (session-normalize-extra-setting name raw-value))
-                     (t (session-normalize-synchronous-commit raw-value)))))))
+       (let ((apply-p (or *executing-do-p* (backend-explicit *backend*) (backend-implicit-query-block *backend*))))
+         (unless apply-p
+           (send-notice stream "SET LOCAL can only be used in transaction blocks" "WARNING" "25P01"))
+         (session-set-scoped-value name raw-value t :validate-only (not apply-p))))
       ((session-extra-setting-p name) (session-set-extra-setting name raw-value))
       ((string= name "search_path")
        (set-session-search-path (if (eq raw-value :default) +null+ value)))
@@ -268,8 +242,7 @@ Do not perform wire I/O while restoring transaction state."
        (set-session-search-path (gethash name (backend-settings-reset *backend*) +null+)))
       ((string= name "all")
        (set-session-search-path +null+)
-       (session-reset-all-settings)
-       )
+       (session-reset-all-settings))
       ((string= name "timezone") (session-set-timezone :default))
       ((member name '("transaction_isolation" "client_encoding"
                       "standard_conforming_strings")
@@ -283,44 +256,6 @@ Do not perform wire I/O while restoring transaction state."
        (ereport "42704" "unrecognized configuration parameter \"~a\""
                 name)))
     (send-command-complete stream "RESET")))
-
-(defun sql-setting-value (name &optional missing-ok (configuration nil configuration-p))
-  "Render the effective display value, using a supplied startup snapshot for a bulk read."
-  (setf name (string-downcase name))
-  (when (string= name "effective_wal_level")
-    (return-from sql-setting-value
-      (if configuration-p (startup-effective-wal-level configuration) (startup-effective-wal-level))))
-  (multiple-value-bind (value present-p)
-      (if configuration-p
-          (session-extra-setting-value name configuration)
-          (session-extra-setting-value name))
-    (when present-p (return-from sql-setting-value value)))
-  (multiple-value-bind (value present-p)
-      (if configuration-p
-          (startup-setting-show-value name configuration)
-          (startup-setting-show-value name))
-    (when present-p (return-from sql-setting-value value)))
-  (cond
-    ((string= name "transaction_isolation")
-     (ecase (backend-isolation-level *backend*)
-       (:read-committed "read committed") (:repeatable-read "repeatable read")))
-    ((string= name "transaction_read_only")
-     (if (backend-transaction-read-only-p) "on" "off"))
-    ((string= name "in_hot_standby") (if (recovery-in-progress-p) "on" "off"))
-    ((string= name "default_transaction_read_only") "off")
-    ((string= name "wal_segment_size") (startup-format-unit +wal-segment-size+ :bytes))
-    ((string= name "data_directory_mode")
-     (format nil "~4,'0o" (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring *pgdata*))))))
-    ((string= name "server_version") *server-version*)
-    ((string= name "server_version_num") (princ-to-string *server-version-num*))
-    ((string= name "search_path") (session-search-path))
-    ((member name '("client_encoding" "server_encoding") :test #'string=) "UTF8")
-    ((string= name "timezone") (or (gethash "timezone" (backend-settings *backend*)) "UTC"))
-    ((string= name "datestyle") "ISO, MDY")
-    ((string= name "standard_conforming_strings") "on")
-    ((string= name "is_superuser") "on")
-    (missing-ok +null+)
-    (t (ereport "42704" "unrecognized configuration parameter ~s" name))))
 
 (defun show-result-column (name)
   "Describe a SHOW result using the canonical GUC spelling."

@@ -530,7 +530,7 @@ Typed leaves use the same encoding as catalog persistence."
 
 (defun catalog-acl-from-sexp (encoded)
   "Restore an explicit ACL, including an empty ACL."
-  (sql-routine-metadata-array
+  (make-catalog-array
    :aclitem
    (loop for (grantee grantor privileges grant-options) in encoded
          collect (make-sql-aclitem :grantee grantee :grantor grantor

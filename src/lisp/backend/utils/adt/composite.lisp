@@ -21,6 +21,19 @@
   (%make-sql-oidvector :element-type-id :oid :elements elements
                        :dimensions (list (length elements)) :lower-bounds '(0)))
 
+(defun make-sql-record-iterator (fields rows)
+  "Return records from the captured rows using the supplied field descriptors."
+  (lambda ()
+    (if rows
+        (values (make-sql-record :fields fields :values (pop rows)) t)
+        (values nil nil))))
+
+(defun make-catalog-array (element-type elements)
+  "Build a one-dimensional catalog field with lower bound one. Keep that
+dimension even for an empty field. The oidvector layout uses base zero."
+  (make-sql-array :element-type-id element-type :elements (coerce elements 'vector)
+                  :dimensions (list (length elements)) :lower-bounds '(1)))
+
 (defun copy-query-datum (value)
   "Detach compound SQL data in the current allocation region. COPY-TREE
 shares vector storage and cannot preserve record and array metadata alone.

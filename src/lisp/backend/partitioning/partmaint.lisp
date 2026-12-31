@@ -176,7 +176,7 @@
                       (:timestamptz +partition-maintenance-timestamptz-fields+))
                     (partition-maintenance-captured-plan
                      parent origin stride horizon as-of)))))
-    (make-status-record-iterator fields rows)))
+    (make-sql-record-iterator fields rows)))
 
 (defun make-partition-maintenance-int8-plan-iterator (parent-oid origin stride horizon as-of)
   (make-partition-maintenance-plan-iterator parent-oid origin stride horizon as-of :int8))
@@ -560,7 +560,7 @@ Return SQL rows and the staged count;
              (loop for child in children
                    do (change-partition-membership transaction parent child nil)))
             (:drop (stage-table-drops transaction children nil))))
-        (values (make-status-record-iterator +partition-retention-result-fields+ rows)
+        (values (make-sql-record-iterator +partition-retention-result-fields+ rows)
                 (length bounds))))))
 
 (defun run-partition-retention-int8 (parent-oid as-of max-actions)

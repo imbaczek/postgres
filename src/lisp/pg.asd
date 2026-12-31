@@ -29,7 +29,8 @@
   ((:module "include"
     :serial t
     :components ((:file "pg-limits")
-                 (:file "pg-protocol")))
+                 (:file "pg-protocol")
+                 (:file "pg-settings")))
    (:module "port"
     :serial t
     :components ((:module "sbcl"
@@ -180,7 +181,20 @@
                    (:file "catalog-table")
                    (:file "dependency")
                    (:file "transaction")
-                   (:file "namespace")))
+                   (:file "pg-system-relations")
+                   (:file "pg-roles")
+                   (:file "pg-acl")
+                   (:file "namespace")
+                   (:file "pg-database-rows")
+                   (:file "pg-privileges")
+                   (:file "pg-regclass")
+                   (:file "pg-size")
+                   (:file "pg-operator-rows")
+                   (:file "pg-partition-rows")
+                   (:file "pg-trigger-rows")
+                   (:file "pg-class-rows")
+                   (:file "pg-cast-rows")
+                   (:file "pg-type-rows")))
      (:file "utils/adt/sql-compare")
      (:module "partitioning"
       :serial t
@@ -422,6 +436,8 @@
                    (:file "../utils/startup-config")
                    (:file "../libpq/auth-policy")
                    (:file "../utils/session-config")
+                   (:file "../utils/session-sql")
+                   (:file "session-options")
                    (:file "../access/transam/timeline")
                    (:file "../access/transam/timeline.hot")))
      (:module "physical-recovery-runtime"
@@ -810,7 +826,17 @@
                    (:file "logical-slot-copy-source-proof-publication")
                    (:file "logical-slot-copy-startup")
                    (:file "logical-slot-imported-main-startup")))
-     (:file "tcop/postgres" :depends-on ("logical-slot-runtime"))
+     (:module "catalog-projections"
+      :pathname "catalog"
+      :depends-on ("wire-runtime")
+      :serial t
+      :components ((:file "pg-attribute-rows")
+                   (:file "pg-constraint-rows")
+                   (:file "pg-view-rows")
+                   (:file "pg-stat-rows")
+                   (:file "pg-replication-rows")
+                   (:file "pg-procedure-rows")))
+     (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))
      (:file "replication/logical-retention")
      (:file "replication/logical-shutdown")))))
 
