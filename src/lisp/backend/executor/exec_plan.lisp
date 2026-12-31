@@ -701,7 +701,7 @@ as well. A physical ordered limit can use the bounded top-N node."
         (when join-qual
           ;; A false or NULL constant rejects every joined row. Keep the filter
           ;; on a Result input so scans removed by this test are not initialized.
-          (when (and (window-constant-expression-p join-qual)
+          (when (and (literal-operator-expression-p join-qual)
                      (not (true-p (eval-expr join-qual #()))))
             (setf input '(:result)))
           (if (and physical-p
@@ -724,7 +724,7 @@ as well. A physical ordered limit can use the bounded top-N node."
                         (reduce (lambda (left right) (list :and left right :type :bool :typmod -1))
                                 residual))))))
     (when where
-      (when (and (window-constant-expression-p where) (not (true-p (eval-expr where #()))))
+      (when (and (literal-operator-expression-p where) (not (true-p (eval-expr where #()))))
         (setf input '(:result)))
       (setf input (list :filter where input)))
     (when aggregate-p

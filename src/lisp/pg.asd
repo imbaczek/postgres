@@ -272,6 +272,7 @@
                    (:file "exec_plan_nodes")
                    (:file "exec_const")
                    (:file "exec_select_scope")
+                   (:file "exec_window_prepare")
                    (:file "exec_view")
                    (:file "../utils/adt/ruleutils-routine")
                    (:file "exec_select_prepare")

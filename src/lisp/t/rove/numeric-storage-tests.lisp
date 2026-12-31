@@ -119,10 +119,18 @@ A folded EXPT would also measure SBCL's loading of a 435412-bit literal."
   (let* ((limit (numeric-test-integral-limit))
          (maximum (1- limit)))
     (loop for base in '(2 8 16) for prefix in '("0b" "0o" "0x")
+          for group-size in '(62 20 15)
           for valid = (concatenate 'string "-" prefix (write-to-string maximum :base base :radix nil))
           for overflow = (concatenate 'string prefix (write-to-string limit :base base :radix nil))
           do (rove:ok (= (- maximum) (sql-numeric-coefficient (sql-numeric-input valid))) prefix)
-             (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input overflow)) prefix))))
+             (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input overflow)) prefix)
+             ;; As in set_var_from_non_decimal_integer_str, a bad separator wins
+             ;; until the next complete int64 group has forced an overflow check.
+             (rove:ok (signals-sqlstate-p "22P02"
+                                          (sql-numeric-input (concatenate 'string overflow "_"))) prefix)
+             (let ((zeros (make-string group-size :initial-element #\0)))
+               (rove:ok (signals-sqlstate-p "22003"
+                                            (sql-numeric-input (concatenate 'string overflow zeros "_"))) prefix)))))
 
 (cl-spec:defproperty wide-numeric-input-preserves-place
     ((prefix (range integer 1 99999)) (gap (range integer 1 200))

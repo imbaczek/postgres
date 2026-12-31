@@ -1,6 +1,42 @@
-;;;; Immutable expression checks and constant folding for HAVING and SQL routine arguments.
+;;;; Literal expressions and constant folding for query preparation and planning.
 
 (in-package #:pg)
+
+(defun literal-operator-expression-p (expression &optional immutable-p)
+  "Recognize literal operators and casts in window keys and plan quals.
+The broader HAVING check admits calls and subexpressions such as CASE.
+Window frame offsets also need the stricter IMMUTABLE-P cast and arithmetic checks."
+  (and (consp expression)
+       (case (first expression)
+         ((:const :bool) t)
+         (:binop
+          (let ((left (third expression)) (right (fourth expression))
+                                          (numeric-types '(:int2 :int4 :int8 :float4 :float8 :numeric)))
+            (and (or (not immutable-p)
+                     (and (member (expr-type left) numeric-types)
+                          (member (expr-type right) numeric-types)))
+                 (literal-operator-expression-p left immutable-p)
+                 (literal-operator-expression-p right immutable-p))))
+         (:unary (literal-operator-expression-p (third expression) immutable-p))
+         (:cast
+          (let ((source (second expression)))
+            (and (or (not immutable-p)
+                     (immutable-sql-cast-p (expr-type source) (expr-type expression)))
+                 (literal-operator-expression-p source immutable-p))))
+         (otherwise nil))))
+
+(defvar *select-analysis-only-p* nil
+  "Suppress planning work done during SELECT analysis when the caller will reject execution.")
+
+(defun fold-window-key-constant (expression &optional immutable-p)
+  (if (and (not *select-analysis-only-p*)
+           (not *cte-definition-analysis-p*)
+           (literal-operator-expression-p expression immutable-p))
+      (inherit-expression-collation
+       (list :const (eval-expr expression #()) :type (expr-type expression)
+             :typmod (expr-typmod expression))
+       (list expression))
+      expression))
 
 (defun having-immutable-function-p (name)
   "Determine whether every signature can be folded in a constant gate."
