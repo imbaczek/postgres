@@ -540,8 +540,8 @@ import re
 import struct
 import sys
 
-segment_size = 16 * 1024 * 1024
 page_size = 8192
+gap_flag = 1 << 31
 catalog = open(sys.argv[2], encoding="utf-8").read()
 match = re.search(r'"wal_rows"\)?\s+:relfilenode\s+(\d+)', catalog, re.IGNORECASE)
 if not match:
@@ -567,25 +567,47 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.wal"))):
         if record_type == 6:
             group_images = {}
         elif record_type == 1 and group_images is not None:
+            end = offset + length
+            if payload + 4 > end:
+                raise SystemExit("truncated image count in checkpoint WAL")
             count = struct.unpack_from("<I", data, payload)[0]
             item = payload + 4
             for _ in range(count):
                 page = item + 12
-                item = page + page_size
-                if item + 4 > offset + length:
+                if page > end:
+                    raise SystemExit("truncated image identity in checkpoint WAL")
+                relfilenode, fork_id, block = struct.unpack_from("<III", data, item)
+                # The scan crosses earlier INSERT batches too. Their full
+                # images can omit a zero gap after the stamped page header.
+                gap = 0
+                if fork_id == gap_flag:
+                    if page + 4 > end:
+                        raise SystemExit("truncated image gap in checkpoint WAL")
+                    lower, gap = struct.unpack_from("<HH", data, page)
+                    if lower < 24 or not 0 < gap <= page_size - lower:
+                        raise SystemExit("invalid image gap in checkpoint WAL")
+                    fork_id = 0
+                    page += 4
+                elif fork_id not in (0, 1):
+                    raise SystemExit("unexpected image encoding in checkpoint WAL")
+                item = page + page_size - gap
+                if item + 4 > end:
                     raise SystemExit("truncated page or contributor count in checkpoint WAL")
-                relfilenode, fork_id, block = struct.unpack_from("<III", data, page - 12)
+                if gap and struct.unpack_from("<HH", data, page + 12) != (lower, lower + gap):
+                    raise SystemExit("image gap disagrees with page header in checkpoint WAL")
                 if relfilenode == heap_relfilenode and fork_id == 0:
                     page_lsn = struct.unpack_from("<Q", data, page)[0]
+                    if page_lsn != struct.unpack_from("<Q", data, offset + 12)[0] + length:
+                        raise SystemExit("wrong heap page LSN in checkpoint WAL")
                     group_images[block] = page_lsn
                 tagged_count = struct.unpack_from("<I", data, item)[0]
                 if tagged_count >> 30 == 1:
                     raise SystemExit("invalid page provenance flags")
                 xid_count = tagged_count & 0x3fffffff
                 item += 4 + xid_count * 8
-                if item > offset + length:
+                if item > end:
                     raise SystemExit("truncated contributors in checkpoint WAL")
-            if item != offset + length:
+            if item != end:
                 raise SystemExit("invalid page-image length in checkpoint WAL")
         elif record_type == 4 and group_images is not None:
             checkpoint_images = group_images

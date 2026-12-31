@@ -75,7 +75,7 @@
            (labels ((insert-item (n &optional (page (buf-read node 1)))
                       (btree-try-plain-insert node 1 page (encode-index-key (list n) '(:int4)) n 1))
                     (base ()
-                      (wal-dirty-reference-leaf-base-lsn (wal-visible-page-reference-under-lock key))))
+                      (wal-dirty-reference-insert-base-lsn (wal-visible-page-reference-under-lock key))))
              (unwind-protect
                   (progn
                     (wal-stamp-page leaf 1234 node 1)
@@ -124,7 +124,7 @@
                       (rove:ok (insert-item 25))
                       (rove:ok (= 1234 (base)))
                       (buf-write node 1 (buf-read node 1) :main :take-ownership))
-                    (rove:ok (zerop (wal-dirty-reference-leaf-base-lsn (gethash key *wal-page-cache*)))))
+                    (rove:ok (zerop (wal-dirty-reference-insert-base-lsn (gethash key *wal-page-cache*)))))
                (clear-wal-test-page-cache))))))))
 
 (rove:deftest test-wal-dirty-scratch-seeded-batch-model

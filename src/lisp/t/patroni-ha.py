@@ -22,6 +22,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pitr
+from interop.wal_filler import fill_native_wal
 from pitr import Connection, wait_for
 
 
@@ -1302,23 +1303,13 @@ def archived_segment_name(position, engine):
 
 
 def wait_for_archived_marker(root, port, engine, position):
-    """Rotate the marker segment via Patroni's SQL probe and await its archive.
-
-    pitr.close_segment owns a native Connection and its own filler table; this
-    case also drives C's pg_switch_wal and checks both engines' archive path.
-    """
+    """Rotate the marker segment via Patroni's SQL probe and await its archive."""
     name = archived_segment_name(position, engine)
     if engine == "c":
         require_query(port, "SELECT pg_switch_wal()")
     else:
-        for _ in range(24):
-            current = wal_position(require_query(port, "SELECT pg_current_wal_flush_lsn()")[0][0])
-            if current // WAL_SEGMENT_BYTES > (position - 1) // WAL_SEGMENT_BYTES:
-                break
-            require_query(port, "INSERT INTO ha_filler SELECT i,'" + "p" * 900 +
-                          "' FROM generate_series(1,1000) s(i)")
-        else:
-            raise AssertionError("native WAL did not cross a segment boundary")
+        boundary = ((position - 1) // WAL_SEGMENT_BYTES + 1) * WAL_SEGMENT_BYTES
+        fill_native_wal(lambda sql: require_query(port, sql), "ha_filler", boundary)
     archive = root / "soak-archive"
     wait_for(f"archived marker WAL {name}",
              lambda: (archive / name).is_file() and

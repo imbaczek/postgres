@@ -561,8 +561,9 @@ SCRATCH is private to this reader for that entire extent."
   "Stage PAGE. OWNED-P gives up the private vector at the call boundary.
 REUSABLE-P lets WAL normalize a private workspace and retain only a copy.
 OWNED-P of :RECYCLE also allows WAL to recycle the vector after retirement.
-:INSERT-LEAF transfers the same ownership and certifies that the only
-edits since the batch read were plain insertions preserving existing tuples.
+:INSERT-LEAF and :INSERT-HEAP also retain the prior stamp for WAL.
+Publication checks the unmodified byte ranges before using it. A slot
+reuse or compaction can require a full image even on an insert path.
 CERTIFIED-ZERO-GAP is the number of bytes the builder guarantees are zero
 between the line pointers and tuples of this exact page version. HEAP-CLAIM describes
 the only changes made to a stamped heap page by this writer."

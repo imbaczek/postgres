@@ -19,6 +19,19 @@ def index_state(db, name):
                     f"WHERE c.relname='{name}'")
 
 
+def check_serial_leaf(server, db, name, keys, absent):
+    """KEYS are in heap insertion order, independent of the leaf's key order."""
+    [[node]] = db.query(f"SELECT relfilenode FROM pg_class WHERE relname='{name}'")
+    values = " ".join(str(int(key)) for key in keys)
+    result = ControlClient(server.control_socket).control(
+        f"""(flet ((lookup (i) (btree-search {int(node)} (encode-index-key (list i) '(:int4)))))
+             (format t "~&INSERT-LEAF=~a~%"
+                     (and (null (lookup {int(absent)}))
+                          (loop for i in '({values}) for slot from 1
+                                always (equal (lookup i) (list (cons 0 slot)))))))""")
+    assert "INSERT-LEAF=T" in result, result
+
+
 def crash(server, db, point, statement, verify):
     fixture["crash_during_statement"](server, db, point, statement)
     for attempt in range(2):

@@ -5,14 +5,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+from wal_filler import SEGMENT as SIZE, fill_native_wal, lsn_number as lsn
+
 # Reuse the admission oracle's ownership-checked startup and control client.
 peer = importlib.import_module('backend-admission')
-SIZE = 16 * 1024 * 1024
-
-
-def lsn(value):
-    high, low = value.split('/')
-    return (int(high, 16) << 32) + int(low, 16)
 
 
 def exercise(base, root, port, native):
@@ -57,7 +53,7 @@ def exercise_checkpoint_loss(root, port, native):
         config.write_text('wal_keep_size=32\nmax_slot_wal_keep_size=1\n')
         assert connection.query('SELECT pg_reload_conf()') == [['t']]
         peer.wait(lambda: connection.query('SHOW max_slot_wal_keep_size') == [['1MB']], 120)
-        connection.query('CREATE TABLE slot_cap_payload(id integer)')
+        connection.query('CREATE TABLE slot_cap_payload(id integer, payload text)')
         connection.query("SELECT pg_create_physical_replication_slot('cap_test', true)")
         restart = connection.query("SELECT restart_lsn FROM pg_replication_slots WHERE slot_name='cap_test'")[0][0]
         segment = lsn(restart) // SIZE
@@ -65,12 +61,7 @@ def exercise_checkpoint_loss(root, port, native):
         filename = f'00000001{segment // 256:08X}{segment % 256:08X}' + ('.wal' if native else '')
         retained = root / 'data/pg_wal' / filename
         if native:
-            for index in range(6000):
-                connection.query(f'INSERT INTO slot_cap_payload VALUES ({index})')
-                if index % 64 == 0 and lsn(connection.query('SELECT pg_current_wal_lsn()')[0][0]) >= boundary:
-                    break
-            else:
-                raise AssertionError('native writer did not cross the slot retention boundary')
+            fill_native_wal(connection.query, 'slot_cap_payload', boundary)
         else:
             for step in range(2):
                 connection.query(f"SELECT pg_create_restore_point('cap_loss_{step}')")

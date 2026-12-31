@@ -55,6 +55,9 @@
 (defconstant +wal-record-heap-claims+ 23
   "Sparse DELETE and UPDATE headers relative to completed full page images.")
 
+(defconstant +wal-record-page-inserts+ 24
+  "Heap and B-tree insertions relative to completed full page images.")
+
 (defconstant +wal-version+ 9)
 
 (declaim (ftype function wal-end-of-recovery-record-info))
@@ -215,7 +218,8 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
                  +wal-record-relation-reset+ +wal-record-parameter-change+
                  +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+
                  +wal-record-catalog-transaction-commit+ +wal-record-vacuum-pages+
-                 +wal-record-abort+ +wal-record-restore-point+ +wal-record-heap-claims+)
+                 +wal-record-abort+ +wal-record-restore-point+ +wal-record-heap-claims+
+                 +wal-record-page-inserts+)
            t)))
 
 (defun wal-record-header-valid-p (bytes version expected-lsn)

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 from pathlib import Path
+import random
 from threading import Barrier, Event
 import time
 
@@ -29,7 +30,7 @@ def ready_rss(pid):
     return support["rss_status"](pid)
 
 
-def measure(pid, client, ready, mode, workload, trial, count, operation):
+def batch_cost(pid, client, ready, count, operation):
     before = support["allocation_and_gc_cpu"](client) if client else None
     cpu, hwm, rss = support["resources"](pid)
     start = time.monotonic_ns()
@@ -37,7 +38,7 @@ def measure(pid, client, ready, mode, workload, trial, count, operation):
         operation(i)
     wall_ns = time.monotonic_ns() - start
     cpu_end, peak, end_rss = support["resources"](pid)
-    data = dict(trial=trial, mode=mode, workload=workload, count=count, ready_kib=ready,
+    data = dict(count=count, ready_kib=ready,
                 hwm_start_kib=hwm, rss_start_kib=rss, process_peak_kib=peak, rss_end_kib=end_rss,
                 process_growth_kib=max(0, peak - ready), wall_us=wall_ns / count / 1000,
                 cpu_us=support["server_cpu_delta_ns"](cpu, cpu_end) / count / 1000)
@@ -45,7 +46,12 @@ def measure(pid, client, ready, mode, workload, trial, count, operation):
         allocated, gc = support["allocation_and_gc_cpu"](client)
         data.update(allocated_bytes=(allocated - before[0]) / count,
                     gc_us=(gc - before[1]) / count / 1000)
-    print(json.dumps(data), flush=True)
+    return data
+
+
+def measure(pid, client, ready, mode, workload, trial, count, operation):
+    data = batch_cost(pid, client, ready, count, operation)
+    print(json.dumps(dict(trial=trial, mode=mode, workload=workload, **data)), flush=True)
 
 
 def run_sql(db, pid, client, ready, mode, trial, iterations):
@@ -318,7 +324,7 @@ def commit_totals(client, token, frames):
     return dict(zip(keys, map(int, totals.strip("()").split()), strict=True))
 
 
-def commit_batch(db, client, trial, kind, grouped):
+def commit_batch(db, client, trial, kind, grouped, process, order="ascending"):
     column, literal = reference["TYPES"][kind]
     seed_rows, inserts = 32, 256
     frames = inserts + (2 if grouped else 0)
@@ -326,46 +332,67 @@ def commit_batch(db, client, trial, kind, grouped):
     db.execute(f"CREATE TABLE batch_write (k {column} PRIMARY KEY) WITH (autovacuum_enabled=false)")
     db.execute("INSERT INTO batch_write VALUES " + ",".join(f"({literal(i)})" for i in range(seed_rows)))
     statements = [f"INSERT INTO batch_write VALUES ({literal(seed_rows + i)})" for i in range(inserts)]
-    # Exclude table setup and seed rows. The ring covers inserts and, for the
-    # grouped case, the BEGIN and COMMIT frames as well.
-    before = insert_position(db)
-    scope = recording(client, db, f":capacity {frames}") if client else contextlib.nullcontext()
-    with scope as token:
+    if order == "shuffled":
+        random.Random(trial).shuffle(statements)
+
+    def run(_):
         if grouped:
             db.execute("BEGIN")
         for sql in statements:
             assert db.execute(sql).rowcount == 1
         if grouped:
             db.execute("COMMIT")
-        data = commit_totals(client, token, frames) if client else {}
+
+    # Exclude setup and LSN queries. Measure the complete batch including
+    # BEGIN and COMMIT, either with the recorder or on an unprobed server.
+    before = insert_position(db)
+    if process:
+        data = batch_cost(*process, 1, run)
+    elif client:
+        with recording(client, db, f":capacity {frames}") as token:
+            run(0)
+            data = commit_totals(client, token, frames)
+    else:
+        run(0)
+        data = {}
     growth = insert_position(db) - before
     assert growth > 0
     assert db.execute("SELECT count(*) FROM batch_write").fetchone() == (seed_rows + inserts,)
-    if client:
+    if client and not process:
         assert data["commit_calls"] == (1 if grouped else inserts)
         assert 0 < data["commit_bytes"] <= data["storage_bytes"]
-    print(json.dumps(dict(trial=trial, mode="lisp" if client else "c", workload="commits",
-                          kind=kind, grouped=grouped, lsn_bytes=growth, **data)), flush=True)
+    print(json.dumps(dict(trial=trial, mode="lisp" if client else "c",
+                          workload="publication" if process else "commits", inserts=inserts,
+                          kind=kind, grouped=grouped, order=order, lsn_bytes=growth, **data)), flush=True)
 
 
-def commits(args):
+def commits(args, *, unprobed=False):
     """Use identical inserts to separate publication work from row processing."""
     with reference["c_server"](args.postgres_bin) as port, connect(port) as c, \
             lisp_server() as (server, client), connect(server.port) as db:
-        load_recorder(client)
+        c_process = lisp_process = None
+        if unprobed:
+            c_pid, pid = c.info.backend_pid, server.process.pid
+            c_process = c_pid, None, ready_rss(c_pid)[1]
+            lisp_process = pid, client, ready_rss(pid)[1]
+        else:
+            load_recorder(client)
         for trial in range(1, args.samples + 1):
             for kind in reference["TYPES"]:
                 # Alternate transaction order across trials to limit order bias.
                 for grouped in (False, True) if trial % 2 else (True, False):
-                    commit_batch(c, None, trial, kind, grouped)
-                    commit_batch(db, client, trial, kind, grouped)
+                    commit_batch(c, None, trial, kind, grouped, c_process, args.order)
+                    commit_batch(db, client, trial, kind, grouped, lisp_process, args.order)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
-    suites = dict(recorder=recorder, scrape=scrape, clients=clients, footprint=footprint, commits=commits)
+    suites = dict(recorder=recorder, scrape=scrape, clients=clients, footprint=footprint,
+                  commits=commits, publication=lambda args: commits(args, unprobed=True))
     parser.add_argument("--suite", choices=[*suites, "all"], default="all")
+    parser.add_argument("--order", choices=("ascending", "shuffled"), default="ascending",
+                        help="insert order in the commits and publication suites")
     parser.add_argument("--entries", action="append", type=int,
                         help="seed this many statement entries in the clients suite (repeatable)")
     parser.add_argument("--pollers", type=int, default=1, help="independent exporters in the clients suite")
@@ -373,6 +400,8 @@ def main():
     parser.add_argument("--iterations", type=int, default=1500)
     parser.add_argument("--reads", type=int, default=30)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("enable assertions to verify the measured operations")
     if min(args.samples, args.iterations, args.reads, args.pollers, *(args.entries or ())) < 1:
         parser.error("sample, entry, poller and repetition counts must be positive")
     prepare_fixtures()

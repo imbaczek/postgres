@@ -236,6 +236,22 @@ wait_for_slot_confirmation() {
     return 1
 }
 
+wait_for_slot_release() {
+    # Reaping the subscriber does not join the publisher's sender. It may
+    # still be between keepalives when the next transaction commits.
+    attempt=0
+    while [ "$attempt" -lt 200 ]; do
+        active=$(sql "$1" "SELECT active FROM pg_replication_slots WHERE slot_name = '$2'")
+        case "$active" in
+            f) return 0 ;;
+            t) attempt=$((attempt + 1)); sleep 0.05 ;;
+            *) echo "logical-replication: missing or invalid slot $2" >&2; return 1 ;;
+        esac
+    done
+    echo "logical-replication: sender did not release slot $2" >&2
+    return 1
+}
+
 cleanup() {
     for pid in "$WORKER_ONE_PID" "$WORKER_TWO_PID" "$SOURCE_DDL_PID" \
                "$SOURCE_PID" "$SOURCE_DRIFT_PID" \
@@ -344,11 +360,15 @@ if [ "$(sql "$REPLICA_DRIFT_PORT" "SELECT id, amount, label FROM replicated_rows
     echo "logical-replication: initial drift rejection changed target rows or sequence state" >&2
     exit 1
 fi
-kill "$SOURCE_DRIFT_PID" 2>/dev/null || true
-wait "$SOURCE_DRIFT_PID" 2>/dev/null || true
+# The rejected copy left a retryable snapshot on its private publisher.
+# Release it before asking for a clean shutdown.
+wait_for_slot_release "$SOURCE_DRIFT_PORT" logical_initial_drift
+sql "$SOURCE_DRIFT_PORT" "SELECT pg_drop_replication_slot('logical_initial_drift')" >/dev/null
+kill "$SOURCE_DRIFT_PID"
+wait "$SOURCE_DRIFT_PID"
 SOURCE_DRIFT_PID=
-kill "$REPLICA_DRIFT_PID" 2>/dev/null || true
-wait "$REPLICA_DRIFT_PID" 2>/dev/null || true
+kill "$REPLICA_DRIFT_PID"
+wait "$REPLICA_DRIFT_PID"
 REPLICA_DRIFT_PID=
 
 PG_LISP_SUBSCRIBE_COPY_DELAY_MS=5000 \
@@ -840,6 +860,7 @@ wait_for_lsn_barrier "$REPLICA_TWO_PORT" logical_replica_two "$row_fault_barrier
 kill -KILL "$WORKER_TWO_PID"
 wait "$WORKER_TWO_PID" 2>/dev/null || true
 WORKER_TWO_PID=
+wait_for_slot_release "$SOURCE_PORT" logical_replica_two
 progress_two_before=$(sql "$REPLICA_TWO_PORT" \
     "SELECT source_lsn FROM pg_lisp_subscription_progress WHERE source_slot = 'logical_replica_two' AND state = 'ready'")
 bulk_values=
@@ -871,7 +892,7 @@ slot_retained=$(sql "$SOURCE_PORT" \
 slot_active=$(sql "$SOURCE_PORT" \
     "SELECT active FROM pg_replication_slots WHERE slot_name = 'logical_replica_two'")
 if [ "$slot_active" != f ] || [ -z "$slot_retained" ] || [ "$slot_retained" -le 0 ]; then
-    echo "logical-replication: lagging slot did not retain its unapplied WAL" >&2
+    echo "logical-replication: lagging slot active=$slot_active retained_wal_bytes=$slot_retained" >&2
     exit 1
 fi
 "$BASE/pg-lisp-subscribe" --slot logical_replica_two \
@@ -895,6 +916,7 @@ fi
 kill -KILL "$WORKER_TWO_PID"
 wait "$WORKER_TWO_PID" 2>/dev/null || true
 WORKER_TWO_PID=
+wait_for_slot_release "$SOURCE_PORT" logical_replica_two
 sql "$SOURCE_PORT" "INSERT INTO replicated_rows VALUES (40001, 400010, 'reconnect-two')" >/dev/null
 "$BASE/pg-lisp-subscribe" --slot logical_replica_two \
     --source-port "$SOURCE_PORT" --target-port "$REPLICA_TWO_PORT" \

@@ -173,10 +173,10 @@ both spans in bytes. Word equality is independent of byte order."
 (defun (setf page-lower) (v page) (page-set-u16 page +pd-lower-off+ v))
 (defun (setf page-upper) (v page) (page-set-u16 page +pd-upper-off+ v))
 
-(declaim (inline btree-leaf-bounds-p))
+(declaim (inline slotted-page-bounds-p))
 
-(defun btree-leaf-bounds-p (lower upper special)
-  "Check the same header geometry on a resident leaf or a WAL byte span."
+(defun slotted-page-bounds-p (lower upper special)
+  "Check heap and B-tree line pointer geometry without an opaque trailer."
   (and (<= +size-of-page-header+ lower upper +blcksz+)
        (= special +blcksz+)
        (zerop (mod (- lower +size-of-page-header+) +size-of-item-id+))))

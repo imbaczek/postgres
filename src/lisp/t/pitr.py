@@ -10,19 +10,15 @@ import struct
 import subprocess
 import tempfile
 
+from index_recovery import check_serial_leaf
 from interop.control_client import ControlClient
 from interop.crc32c_reference import crc32c
+from interop.wal_filler import SEGMENT, fill_native_wal, lsn_number as lsn
 from partitioning import Connection, OwnedLisp, wait_for
 
 
 BASE = Path(__file__).resolve().parents[1]
-SEGMENT = 16 * 1024 * 1024
 HEADER = struct.Struct("<4sHHIQQI")
-
-
-def lsn(text):
-    high, low = text.split("/")
-    return (int(high, 16) << 32) + int(low, 16)
 
 
 def position(number):
@@ -97,12 +93,7 @@ def backup_from(source, backup):
 
 def close_segment(db, archive, end, timeline=1):
     segment = (end - 1) // SEGMENT
-    for _ in range(24):
-        if flush(db) // SEGMENT > segment:
-            break
-        db.query("INSERT INTO filler SELECT i,'" + "p" * 900 + "' FROM generate_series(1,1000) s(i)")
-    else:
-        raise AssertionError("source failed to rotate WAL")
+    fill_native_wal(db.query, "filler", (segment + 1) * SEGMENT)
     proof = archive / (segment_name(segment, timeline) + ".proof")
     wait_for("closed WAL archive proof", proof.is_file, timeout=60)
 
@@ -115,7 +106,7 @@ def outcomes(wal, base):
         if kind == 6:
             previous = applied
             continue
-        if kind in (1, 7, 10, 11, 15, 20, 23):
+        if kind in (1, 7, 10, 11, 15, 20, 23, 24):
             continue
         assert previous is not None, (kind, start)
         if kind in (2, 19, 21, 22) or (kind in (3, 8) and xid):
@@ -400,6 +391,71 @@ def check_compact_claims(root):
     print("PASS archived DELETE and two-pass VACUUM, before/after commit and crash restart", flush=True)
 
 
+def check_compact_inserts(root):
+    """Recover both sides of a commit between two edits of the same pages."""
+    root.mkdir(mode=0o700)
+    with source_database(root) as (source, db, archive):
+        # Give both pages enough occupied space to keep several edits on
+        # one full image. Very small pages can be cheaper to rebase early.
+        db.query("INSERT INTO events VALUES " + ",".join(f"({i},'entry-{i}')" for i in range(2, 34)))
+        backup_from(source, root / "base")
+        base = flush(db)
+        # Fill most of the segment before establishing the full image.
+        # A long run of unrelated writes can evict the writer's hints and
+        # legitimately rebase the very edit this test needs to span files.
+        boundary = (base // SEGMENT + 1) * SEGMENT
+        fill_native_wal(db.query, "filler", boundary - 2 * 1024 * 1024)
+        db.query("CHECKPOINT")
+        for i in range(34, 42):
+            # Recover the target from an edit whose full image is in an
+            # earlier archive object. Filler writes leave both pages alone.
+            if i == 39:
+                close_segment(db, archive, flush(db))
+            db.query(f"INSERT INTO events VALUES ({i},'entry-{i}')")
+        target = flush(db)
+        db.query("INSERT INTO events VALUES (42,'too late')")
+        through = flush(db)
+        close_segment(db, archive, through)
+    wal = list(records(archive, base, through))
+    [item] = [row for row in outcomes(wal, base) if row["end"] == target]
+    full = {(start, end) for kind, start, end, _, _ in wal if kind == 1}
+    edits = [(start, data) for kind, start, _, _, data in wal if kind == 24]
+    assert len(edits) >= 3 and edits[-1][0] >= target, edits
+    bases = set()
+    target_edits = []
+    for start, data in edits:
+        pages, writer = struct.unpack_from("<IQ", data)
+        assert pages == 2 and writer >= 3
+        if writer == item["xid"]:
+            target_edits.append(start)
+        # Inspect the first page independently. All edits refer directly to
+        # the completed full record, even those after the target commit.
+        batch, record, end = struct.unpack_from("<QQQ", data, 12 + 8)
+        assert base <= batch < record < end < start and (record, end) in full
+        bases.add((batch, record, end))
+    assert len(bases) == 1, bases
+    [(_, full_start, _)] = bases
+    [target_edit] = target_edits
+    assert item["before"] <= target_edit < item["start"]
+    assert full_start // SEGMENT < target_edit // SEGMENT
+    for inclusive in (False, True):
+        selector = ("recovery_target_lsn", position(item["start"]))
+        with native(options(root, selector, inclusive), root / "base") as server:
+            for attempt in range(2):
+                server.start()
+                with closing(Connection(server.port)) as db:
+                    applied = lsn(db.query("SELECT pg_last_wal_replay_lsn()")[0][0])
+                    assert applied == (target if inclusive else item["before"]), applied
+                    assert db.query("SELECT pg_is_wal_replay_paused()") == [["t"]]
+                    rows = [["1", "base"]] + [[str(i), f"entry-{i}"] for i in range(2, 41 + inclusive)]
+                    assert db.query("SELECT id,label FROM events ORDER BY id") == rows
+                    check_serial_leaf(server, db, "events_pkey", range(1, 41 + inclusive), 41 + inclusive)
+                    assert db.query("SELECT label FROM events WHERE id=41") == ([["entry-41"]] if inclusive else [])
+                if not attempt:
+                    server.stop(immediate=True)
+    print("PASS archived cumulative INSERTs across segments, before/after commit and crash restart", flush=True)
+
+
 def check_lsn(root, info):
     for inclusive in (True, False):
         target = ("recovery_target_lsn", position(info["start"]))
@@ -557,7 +613,7 @@ def check_clocks(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--only", choices=("lsn", "selectors", "clocks", "coverage", "claims"))
+    parser.add_argument("--only", choices=("lsn", "selectors", "clocks", "coverage", "claims", "inserts"))
     args = parser.parse_args()
     root = args.root or Path(tempfile.mkdtemp(prefix="pg-pitr-"))
     root.mkdir(exist_ok=True, mode=0o700)
@@ -577,6 +633,8 @@ def main():
         check_clocks(root / "clock")
     if args.only in (None, "claims"):
         check_compact_claims(root / "claims")
+    if args.only in (None, "inserts"):
+        check_compact_inserts(root / "inserts")
     if args.only in (None, "coverage"):
         check_unknown_coverage(root / "coverage")
     if args.root is None:

@@ -26,7 +26,12 @@
   (records (make-hash-table :test #'eql))
   (charge 0)
   (claims (make-hash-table :test #'eql))
-  (ranges (make-hash-table :test #'eql)))
+  (ranges (make-hash-table :test #'eql))
+  ;; Bounded insert hints retain no page vectors. An index collision
+  ;; discards only an opportunity to use the smaller record.
+  (inserts (make-array 512 :initial-element nil))
+  ;; Only the current append may borrow these bytes under *WAL-LOCK*.
+  insert-buffer)
 
 (defstruct wal-claim-anchor batch start end terminal identities)
 
@@ -220,7 +225,7 @@ verifies the dirty bytes before handing a complete record to the write path."
          (lsn (wal-record-end record)))
     (unless (= (wal-record-type record) +wal-record-heap-claims+)
       (error "unexpected record in primary WAL spool"))
-    (let* ((spans (wal-read-heap-claims record :locations))
+    (let* ((spans (wal-read-row-edits record :locations))
            (directory (when (and visitor (sb-thread:holding-mutex-p *wal-lock*))
                         (wal-current-claim-directory)))
            (claims nil))

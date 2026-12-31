@@ -1,7 +1,6 @@
 """Exercise native standby WAL archiving and archive-to-stream recovery."""
 
 import argparse
-from contextlib import closing
 import ctypes
 import hashlib
 import importlib.util
@@ -14,6 +13,8 @@ import socket
 import subprocess
 import tempfile
 
+from wal_filler import SEGMENT, fill_native_wal
+
 
 spec = importlib.util.spec_from_file_location(
     "standby_archive_follow", Path(__file__).with_name("patroni-follow.py"))
@@ -22,17 +23,9 @@ spec.loader.exec_module(follow)
 
 
 def advance_wal(port, start, endpoint):
-    with closing(follow.psycopg2.connect(host="127.0.0.1", port=port,
-                                        user="postgres", dbname="postgres")) as connection:
-        connection.autocommit = True
-        with connection.cursor() as cursor:
-            for row in range(start, start + 6000):
-                cursor.execute("INSERT INTO archive_probe VALUES (%s)", (row,))
-                if row % 100 == 0:
-                    cursor.execute("SELECT pg_current_wal_flush_lsn() >= %s::pg_lsn", (endpoint,))
-                    if cursor.fetchone() == (True,):
-                        return row
-    raise AssertionError(f"source did not reach {endpoint}")
+    last = fill_native_wal(lambda sql: follow.query(port, sql), "archive_probe", endpoint, start)
+    assert last >= start, "archive probe must add rows before reaching its target"
+    return last
 
 
 def check_primary_archive_handoff(node, port, data, archive, attempts, command, last):
@@ -48,14 +41,14 @@ def check_primary_archive_handoff(node, port, data, archive, attempts, command, 
     assert node.restart(timeout=90) is True
     assert follow.query(port, "SHOW archive_mode") == [("on",)]
     assert follow.query(port, "SELECT pg_is_in_recovery()") == [(False,)]
-    last = advance_wal(port, last + 1, "0/3000000")
+    last = advance_wal(port, last + 1, 3 * SEGMENT)
     assert follow.query(port, "SELECT max(id) FROM archive_probe") == [(last,)]
     child = "000000020000000000000002.wal"
     proof_name = child + ".proof"
     follow.wait_for((archive_status / (proof_name + ".done")).is_file)
     proof = (archive / proof_name).read_bytes()
     assert len(proof) == 52 and proof[:4] == b"PWAP"
-    end = 2 * 16 * 1024 * 1024 + (archive / child).stat().st_size
+    end = 2 * SEGMENT + (archive / child).stat().st_size
     assert int.from_bytes(proof[32:40], "little") == end
     new_attempts = attempts.read_text().splitlines()[len(previous_attempts):]
     assert child in new_attempts and proof_name in new_attempts
@@ -83,11 +76,11 @@ def check_second_promotion(upstream, upstream_port, root, archive, command, last
                            {"conn_url": f"postgres://127.0.0.1:{upstream_port}/postgres"})
     try:
         assert node.follow(member, timeout=90) is True
-        follow.query(upstream_port, f"INSERT INTO archive_probe VALUES ({last + 1})")
+        follow.query(upstream_port, f"INSERT INTO archive_probe(id) VALUES ({last + 1})")
         follow.wait_for(lambda: follow.query(port, "SELECT max(id) FROM archive_probe") == [(last + 1,)])
         assert upstream.stop(mode="fast", checkpoint=False, stop_timeout=45)
         assert follow.query(port, "SELECT pg_promote(true,30)") == [(True,)]
-        follow.query(port, f"INSERT INTO archive_probe VALUES ({last + 2})")
+        follow.query(port, f"INSERT INTO archive_probe(id) VALUES ({last + 2})")
         assert follow.query(port, "SELECT max(id) FROM archive_probe") == [(last + 2,)]
 
         status = data / "pg_wal/archive_status"
@@ -100,7 +93,7 @@ def check_second_promotion(upstream, upstream_port, root, archive, command, last
         assert timeline == b"2"
         high, low = (int(part, 16) for part in location.split(b"/"))
         fork = (high << 32) + low
-        segment, offset = divmod(fork, 16 * 1024 * 1024)
+        segment, offset = divmod(fork, SEGMENT)
         assert offset > 0
         partial = f"00000002{segment // 256:08X}{segment % 256:08X}.wal.partial"
         proof_name = partial + ".proof"
@@ -137,7 +130,7 @@ def exercise(root, source_port, target_port):
              "--control-socket", str(source_socket)], stdout=log, stderr=log)
         try:
             follow.wait_for(lambda: follow.query(source_port, "SELECT 1") == [(1,)])
-            follow.query(source_port, "CREATE TABLE archive_probe(id integer PRIMARY KEY)")
+            follow.query(source_port, "CREATE TABLE archive_probe(id integer PRIMARY KEY, payload text)")
             follow.query(source_port, "SELECT pg_create_physical_replication_slot('follow_one',true)")
             target_data.mkdir(mode=0o700)
             follow.control(source, source_socket,
@@ -156,7 +149,7 @@ def exercise(root, source_port, target_port):
             assert node.follow(member, timeout=90) is True
             assert follow.query(target_port, "SHOW archive_mode") == [("always",)]
             follow.query(target_port, "SELECT pg_wal_replay_pause()")
-            last = advance_wal(source_port, 1, "0/1000000")
+            last = advance_wal(source_port, 1, SEGMENT)
             first = "000000010000000000000000.wal"
             second = "000000010000000000000001.wal"
             follow.wait_for(lambda: (queue / first).is_file())
@@ -168,7 +161,7 @@ def exercise(root, source_port, target_port):
             print("standby-archive: staged durable WAL with replay paused and command failing", flush=True)
 
             queue.chmod(0o755)
-            last = advance_wal(source_port, last + 1, "0/2000000")
+            last = advance_wal(source_port, last + 1, 2 * SEGMENT)
             follow.query(target_port, "SELECT pg_wal_replay_resume()")
             follow.wait_for(lambda: follow.query(target_port, "SELECT max(id) FROM archive_probe") == [(last,)])
             assert not (queue / second).exists()
@@ -192,7 +185,7 @@ def exercise(root, source_port, target_port):
                 assert hashlib.sha256(raw).digest() == expected[name]
                 proof = (primary_archive / (raw_name + ".proof")).read_bytes()
                 assert len(proof) == 52 and proof[:4] == b"PWAP"
-                assert int.from_bytes(proof[32:40], "little") == index * 16 * 1024 * 1024 + len(raw)
+                assert int.from_bytes(proof[32:40], "little") == index * SEGMENT + len(raw)
             source.send_signal(signal.SIGINT)
             assert source.wait(timeout=45) == 0
             queue.chmod(0o700)
@@ -203,7 +196,7 @@ def exercise(root, source_port, target_port):
             print("standby-archive: clean shutdown kept unstaged WAL and cold restart staged it offline", flush=True)
             assert follow.query(target_port, "SELECT pg_promote(true,30)") == [(True,)]
             assert follow.query(target_port, "SELECT pg_is_in_recovery()") == [(False,)]
-            follow.query(target_port, f"INSERT INTO archive_probe VALUES ({last + 1})")
+            follow.query(target_port, f"INSERT INTO archive_probe(id) VALUES ({last + 1})")
             assert follow.query(target_port, "SELECT max(id) FROM archive_probe") == [(last + 1,)]
             allow.touch()
             for name in (first, second):
@@ -217,7 +210,7 @@ def exercise(root, source_port, target_port):
                 follow.wait_for(lambda: (queue / "archive_status" / (proof_name + ".done")).is_file())
                 proof = (archive / proof_name).read_bytes()
                 assert len(proof) == 52 and proof[:4] == b"PWAP"
-                end = index * 16 * 1024 * 1024 + (archive / name).stat().st_size
+                end = index * SEGMENT + (archive / name).stat().st_size
                 assert int.from_bytes(proof[32:40], "little") == end
             print("standby-archive: promoted writer archived receive WAL and its end proofs", flush=True)
             last = check_primary_archive_handoff(node, target_port, target_data,
@@ -282,7 +275,7 @@ def restore_then_stream(root, source_port, target_port, reload_restore):
         source = subprocess.Popen(args, stdout=log, stderr=log)
         try:
             follow.wait_for(lambda: follow.query(source_port, "SELECT 1") == [(1,)])
-            follow.query(source_port, "CREATE TABLE archive_probe(id integer PRIMARY KEY)")
+            follow.query(source_port, "CREATE TABLE archive_probe(id integer PRIMARY KEY, payload text)")
             follow.query(source_port, "SELECT pg_create_physical_replication_slot('follow_one',true)")
             target_data.mkdir(mode=0o700)
             follow.control(source, source_socket,
@@ -300,7 +293,7 @@ def restore_then_stream(root, source_port, target_port, reload_restore):
             assert follow.query(target_port, "SELECT count(*) FROM archive_probe") == [(0,)]
             assert node.stop(mode="fast", checkpoint=False, stop_timeout=45)
 
-            last = advance_wal(source_port, 1, "0/2000000")
+            last = advance_wal(source_port, 1, 2 * SEGMENT)
             for segment in (0, 1):
                 name = f"0000000100000000{segment:08X}.wal"
                 receipt = source_data / "pg_wal/archive_status" / (name + ".proof.done")
@@ -359,7 +352,7 @@ def restore_then_stream(root, source_port, target_port, reload_restore):
             follow.wait_for(lambda: follow.query(source_port, "SELECT 1") == [(1,)])
             if reload_restore:
                 assert node.follow(member, do_reload=True) is True
-            follow.query(source_port, f"INSERT INTO archive_probe VALUES ({last + 1})")
+            follow.query(source_port, f"INSERT INTO archive_probe(id) VALUES ({last + 1})")
             follow.wait_for(lambda: follow.query(target_port, rows) == [(last + 1, last + 1)])
             follow.wait_for(lambda: follow.query(target_port, receiver) == [("streaming", "follow_one")])
             assert not list((target_data / "pg_wal").glob(".pg-restore.*"))

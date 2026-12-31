@@ -418,13 +418,14 @@ PROVENANCE :INFER consumes the primary cache's private XID markers instead of wr
                              (incf copied amount))))
               (setf output finish))))))))
 
-(defun wal-read-page-image-record (payload lsn start mode &optional scratch page-key)
+(defun wal-read-page-image-record (payload lsn start mode &optional scratch page-key (limit (length payload)))
   "Validate a page record and optionally collect owned images or encoded spans.
+LIMIT excludes the unused tail of a borrowed encoder buffer.
 With PAGE-KEY, decode only matching images while still validating the full record.
 A compact main-fork image carries its zero gap before the remaining spans.
 An LZ4 image preserves the stamped prefix outside the compressed block.
 The second return value is reusable scratch whose contents are unspecified."
-  (when (< (- (length payload) start) 4)
+  (unless (<= (+ start 4) limit (length payload))
     (error "WAL page-image record is too short"))
   (let ((offset (+ start 4))
         (images nil)
@@ -432,7 +433,6 @@ The second return value is reusable scratch whose contents are unspecified."
           (when (and (not (eq mode :decode)) (plusp lsn)
                      (typep payload '(simple-array (unsigned-byte 8) (*))))
             (wal-encoded-gap-crc-table)))
-        (limit (length payload))
         (page-count (wal-u32 payload start)))
     (loop repeat page-count
           do (unless (<= (+ offset 12) limit)
@@ -544,8 +544,7 @@ The second return value is reusable scratch whose contents are unspecified."
 (defun wal-page-gap-zero-p (page lower upper)
   "Check a resident gap in bulk before stamping the corresponding encoded bytes."
   #-linux
-  (declare (ignore page lower upper))
-  #-linux nil
+  (loop for i from lower below upper always (zerop (aref page i)))
   #+linux
   (let ((zeros (load-time-value (make-array +blcksz+ :element-type '(unsigned-byte 8)
                                                      :initial-element 0) t)))
@@ -570,7 +569,7 @@ extend the tuple area downwards and leave the old suffix unchanged."
          (upper (page-u16 bytes (+ start +pd-upper-off+)))
          (size (+ +wal-leaf-redo-header-size+ lower (- cut upper))))
     (when (and (= (aref bytes (+ start +pd-flags-off+)) +btree-page-leaf+)
-               (btree-leaf-bounds-p lower upper (page-u16 bytes (+ start +pd-special-off+)))
+               (slotted-page-bounds-p lower upper (page-u16 bytes (+ start +pd-special-off+)))
                (< upper cut +blcksz+)
                (< size +blcksz+))
       (values size lower upper))))
@@ -586,8 +585,7 @@ NIL without writing when the page requires a full image instead."
   (multiple-value-bind (size lower upper) (wal-leaf-redo-layout page start cut)
     (when (and size (<= 0 batch-start)
                (< batch-start anchor-start anchor-end (page-u64 page start))
-               #+linux (wal-page-gap-zero-p page (+ start lower) (+ start upper))
-               #-linux (loop for i from (+ start lower) below (+ start upper) always (zerop (aref page i)))
+               (wal-page-gap-zero-p page (+ start lower) (+ start upper))
                (= suffix-crc (wal-crc32 page (+ start cut) (+ start +blcksz+))))
       (let ((body (+ offset +wal-leaf-redo-header-size+))
             (end (+ offset size)))
@@ -629,7 +627,7 @@ scope. Only return the private destination after verifying the full page."
                        (eq :main (wal-page-image-fork image))
                        (= (length source) +blcksz+)
                        (= (aref source +pd-flags-off+) +btree-page-leaf+)
-                       (btree-leaf-bounds-p (page-lower source) cut (page-u16 source +pd-special-off+))
+                       (slotted-page-bounds-p (page-lower source) cut (page-u16 source +pd-special-off+))
                        (= (page-upper source) cut) (< (page-lower source) lower)
                        (= (page-u64 source +pd-lsn-off+) anchor-end)
                        (wal-verify-page source node block))

@@ -38,7 +38,7 @@ Zero is valid when every registered snapshot is covered."
        (and (typep xid '(integer 3 18446744073709551615))
             (>= (xid32-of xid) 3) (>= xid horizon)))
       ((= type +wal-record-checkpoint+) (eql xid 0))
-      (t (member type (list +wal-record-batch-start+ +wal-record-pages+ +wal-record-heap-claims+
+      (t (member type (list +wal-record-batch-start+ +wal-record-pages+ +wal-record-heap-claims+ +wal-record-page-inserts+
                             +wal-record-logical-changes+ +wal-record-xid-reservation+
                             +wal-record-running-xacts+ +wal-record-parameter-change+
                             +wal-record-abort+ +wal-record-restore-point+

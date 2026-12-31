@@ -59,7 +59,9 @@ wait_target() {
 }
 mkdir -m 700 "$TMP/copy"
 start_source
-sql "$PORT" -c "CREATE TABLE data (id integer PRIMARY KEY,payload varchar(120)); INSERT INTO data VALUES (-1,'base')"
+sql "$PORT" -c "CREATE TABLE data (id integer PRIMARY KEY,payload varchar(120));
+                CREATE TABLE pin_padding (id integer, payload text);
+                INSERT INTO data VALUES (-1,'base')"
 checked source "(physical-base-backup \"$TMP/copy/\" \"advance\")" backup
 checked source '(format t "OLDSEG=~d~%" (floor (physical-source-pin-restart-lsn (gethash "advance" *physical-source-pins*)) +wal-segment-size+))' old-segment
 old_segment=$(awk -F= '/OLDSEG=/{print $2}' "$TMP/old-segment.log")
@@ -86,13 +88,7 @@ done
 sql "$TARGET_PORT" -c 'SELECT pg_wal_replay_pause()' >/dev/null
 replay_before=$(sql "$TARGET_PORT" -c 'SELECT pg_last_wal_replay_lsn()')
 # The configured byte trigger must use applied progress, not receive flush.
-python3 - "$TMP/writes.sql" <<'PY'
-import sys
-with open(sys.argv[1], "w") as stream:
-    for index in range(1800):
-        stream.write("INSERT INTO data VALUES (%d,'%s');\n" % (index, "x" * 100))
-PY
-sql "$PORT" -f "$TMP/writes.sql" >"$TMP/writes.log"
+python3 "$BASE/t/interop/wal_filler.py" "$PORT" data >"$TMP/writes.log"
 source_flush=$(sql "$PORT" -c 'SELECT pg_current_wal_flush_lsn()')
 wait_target "SELECT pg_last_wal_receive_lsn() >= '$source_flush'::pg_lsn" t
 test "$(sql "$TARGET_PORT" -c 'SELECT pg_last_wal_replay_lsn()')" = "$replay_before"
@@ -145,8 +141,11 @@ diff -u "$TMP/expected.rows" "$TMP/restarted.rows"
 checked target '(physical-follow-stop)' stop
 printf "max_slot_wal_keep_size = '0MB'\n" >"$TMP/source/postgresql.auto.conf"
 checked source '(assert (configuration-reload-step))' cap
+# A single simple Query would still have the INSERT uncommitted at the
+# pin-save crash inside CHECKPOINT. Require its commit before arming the hook.
+sql "$PORT" -c "INSERT INTO data VALUES (9999,'unreceived')"
 checked source '(setf *physical-source-test-hook* (lambda (point pin) (when (and (eq point :after-save) (physical-source-pin-lost-p pin)) (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill))))' lost-crash-hook
-sql "$PORT" -c "INSERT INTO data VALUES (9999,'unreceived'); CHECKPOINT" >"$TMP/lost-writer.log" 2>&1 || :
+sql "$PORT" -c 'CHECKPOINT' >"$TMP/lost-writer.log" 2>&1 || :
 attempt=0
 while kill -0 "$SOURCE" 2>/dev/null; do
     case $(ps -o stat= -p "$SOURCE" 2>/dev/null || :) in Z*|'') break;; esac
@@ -158,6 +157,7 @@ test "$crash_status" -eq 137
 SOURCE=
 start_source
 test "$(sql "$PORT" -c 'SELECT count(*) FROM data')" = 1803
+test "$(sql "$PORT" -c 'SELECT payload FROM data WHERE id=9999')" = unreceived
 checked source '(assert (physical-source-pin-lost-p (gethash "advance" *physical-source-pins*)))' lost-restarted
 checked target "(physical-follow-start \"127.0.0.1\" $PORT \"advance\")" lost-follow
 attempt=0

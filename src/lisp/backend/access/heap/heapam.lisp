@@ -1218,7 +1218,7 @@ buffer and visibility operations. Only insertions can request an EOF check."
                    (ereport "40001" "heap length changed during extension")))))
          (buf-write ,node ,number ,page
                     ,@(when owned-p
-                        (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
+                        (list :main (case owned-p ((:recycle :insert-heap) owned-p) (t :take-ownership)))))
          (visibilitymap-clear ,node ,number)
          t))))
 
@@ -1250,7 +1250,7 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
                                    collect (list :insert relfilenode block offnum xid))
                              prior)))))))
     (with-heap-publication (relfilenode journal (and maintenance-p inserted-count))
-      (publish-heap-page relfilenode block page :recycle extending-p))))
+      (publish-heap-page relfilenode block page :insert-heap extending-p))))
 
 (declaim (sb-ext:maybe-inline write-heap-successor))
 

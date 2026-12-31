@@ -32,17 +32,12 @@ control() {
     test_lisp_control "$TMP/control.sock" "$1"
 }
 start
-sql -c 'CREATE TABLE physical_pin_fixture (id integer PRIMARY KEY, payload varchar(120)); CHECKPOINT;'
+sql -c 'CREATE TABLE physical_pin_fixture (id integer PRIMARY KEY, payload varchar(120));
+        CREATE TABLE pin_padding (id integer, payload text); CHECKPOINT;'
 control '(let ((pin (pg::physical-source-pin-create "native_bootstrap"))) (assert (probe-file (pg::physical-source-pin-path "native_bootstrap"))) (assert (= (pg::physical-source-pin-consistent-lsn pin) pg::*wal-checkpoint-lsn*)) (format t "PIN-CREATED~%"))' >"$TMP/create.log"
 grep -q 'PIN-CREATED$' "$TMP/create.log"
-python3 - "$TMP/writes.sql" <<'PY'
-import sys
-with open(sys.argv[1], "w") as stream:
-    for index in range(1800):
-        stream.write("INSERT INTO physical_pin_fixture VALUES (%d, '%s');\n" % (index, "x" * 100))
-    stream.write("CHECKPOINT;\n")
-PY
-sql -f "$TMP/writes.sql" >"$TMP/writes.log"
+python3 "$BASE/t/interop/wal_filler.py" "$PORT" physical_pin_fixture >"$TMP/writes.log"
+sql -c CHECKPOINT
 control '(let* ((pin (gethash "native_bootstrap" pg::*physical-source-pins*)) (segment (floor (pg::physical-source-pin-restart-lsn pin) pg::+wal-segment-size+))) (assert (> (floor pg::*wal-checkpoint-lsn* pg::+wal-segment-size+) segment)) (assert (probe-file (pg::wal-segment-path segment))) (format t "PIN-RETAINED~%"))' >"$TMP/retained.log"
 grep -q 'PIN-RETAINED$' "$TMP/retained.log"
 sql -c 'SELECT id, payload FROM physical_pin_fixture ORDER BY id;' >"$TMP/rows.expected"

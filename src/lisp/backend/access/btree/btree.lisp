@@ -1313,8 +1313,8 @@ compare a key, including holes, segmented keys and invalid extents."
     (when (or (zerop count) (not (or lower upper)))
       (return-from btree-scan-leaf-range (values 1 count t)))
     (unless (and (= (length page) +blcksz+)
-                 (btree-leaf-bounds-p lower-offset (page-upper page)
-                                      (page-u16 page +pd-special-off+)))
+                 (slotted-page-bounds-p lower-offset (page-upper page)
+                                        (page-u16 page +pd-special-off+)))
       (return-from btree-scan-leaf-range (values 1 count nil)))
     (flet ((edge (bound lower-p low)
              (let* ((slot (if lower-p 1 count))
@@ -2089,7 +2089,7 @@ A segmented key, non-normal pointer or overlapping posting needs a rebuild."
 (declaim (inline btree-page-layout-p))
 
 (defun btree-page-layout-p (page)
-  (btree-leaf-bounds-p (page-lower page) (page-upper page) (page-u16 page +pd-special-off+)))
+  (slotted-page-bounds-p (page-lower page) (page-upper page) (page-u16 page +pd-special-off+)))
 
 (defun btree-right-edge-below-bound-p (relfilenode lower)
   "Prove the physical index ends before the inclusive LOWER bound.

@@ -5,8 +5,8 @@
 
 (defvar *wal-recovery-vacuum-pages-seen-p* nil)
 
-(defvar *wal-recovery-heap-claim-xid* nil
-  "FullXID required at the terminal of a batch containing heap claims.")
+(defvar *wal-recovery-row-edit-xid* nil
+  "FullXID required at the terminal of a batch containing compact row edits.")
 
 (defvar *wal-recovery-page-spool* nil
   "Recovery page spool, with an ordinary cleanup owner rather than WAL's domain.")
@@ -122,7 +122,7 @@
         *wal-recovery-relation-resets* nil
         *wal-recovery-page-records-seen-p* nil
         *wal-recovery-vacuum-pages-seen-p* nil
-        *wal-recovery-heap-claim-xid* nil
+        *wal-recovery-row-edit-xid* nil
         *wal-recovery-catalog-chunk-count* nil
         *wal-recovery-catalog-next-chunk* 0
         *wal-recovery-logical-catalog-event-p* nil)
@@ -187,11 +187,11 @@
   (when (and *wal-recovery-vacuum-pages-seen-p*
              (/= (wal-record-type record) +wal-record-maintenance+))
     (error "compact vacuum WAL requires a maintenance terminal"))
-  (when (and *wal-recovery-heap-claim-xid*
+  (when (and *wal-recovery-row-edit-xid*
              (or (/= (wal-record-type record) +wal-record-commit+)
-                 (not (eql (wal-record-xid record) *wal-recovery-heap-claim-xid*))
+                 (not (eql (wal-record-xid record) *wal-recovery-row-edit-xid*))
                  *wal-recovery-relation-resets*))
-    (error "WAL heap claims require their writer's ordinary commit"))
+    (error "WAL row edits require their writer's ordinary commit"))
   (multiple-value-bind (decoded length)
       (wal-decode-batch-terminal record *wal-recovery-group-active*
                                  *wal-recovery-reservation-batch-clean-p*
@@ -302,7 +302,7 @@ Redo and history supply their own page handling after the common ordering checks
          (*wal-recovery-relation-resets* nil)
          (*wal-recovery-page-records-seen-p* nil)
          (*wal-recovery-vacuum-pages-seen-p* nil)
-         (*wal-recovery-heap-claim-xid* nil)
+         (*wal-recovery-row-edit-xid* nil)
          (*wal-recovery-page-spool* nil)
          (*wal-recovery-catalog-spool* nil)
          (*wal-recovery-catalog-chunk-count* nil)
@@ -337,13 +337,13 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
                     (error "invalid WAL predecessor batch start")))
                  ((= type +wal-record-batch-start+)
                   (return-from wal-find-completed-page-record nil)))
-           ;; Only a full image can supply bytes. Check sibling claims and
+           ;; Only a full image can supply bytes. Check sibling row edits and
            ;; their committing FullXID without following their own predecessors.
            (cond
-             ((= type +wal-record-heap-claims+)
+             ((wal-row-edit-record-p record)
               (wal-note-recovery-batch-record record)
               (wal-recovery-note-page-record)
-              (wal-recovery-check-heap-claims record nil)
+              (wal-recovery-check-row-edits record nil)
               nil)
              ((wal-recovery-stage-batch-record
                record
@@ -563,21 +563,21 @@ A location scan validates every header and action without accessing storage."
 (defun wal-record-page-locations (record)
   "Identify every touched page for rewind, including XID-free maintenance."
   (ecase (wal-record-type record)
-    (#.+wal-record-heap-claims+ (wal-read-heap-claims record :locations))
+    ((#.+wal-record-heap-claims+ #.+wal-record-page-inserts+) (wal-read-row-edits record :locations))
     (#.+wal-record-vacuum-pages+
      (wal-decode-vacuum-page-record record nil :locations-p t))
     (#.+wal-record-pages+
      (wal-read-page-image-record (wal-record-payload record) (wal-record-end record) 0 :locations))))
 
-(defun wal-recovery-check-heap-claims (record reader)
+(defun wal-recovery-check-row-edits (record reader)
   "Check every edit and tie the batch to one committing FullXID.
 Logical policy scans pass NIL. They need the writer and batch checks, while
 physical replay and catalog history also verify both page fingerprints."
-  (multiple-value-bind (images xid) (wal-read-heap-claims record reader)
+  (multiple-value-bind (images xid) (wal-read-row-edits record reader)
     (when (or *wal-recovery-vacuum-pages-seen-p* *wal-recovery-relation-resets*
-              (and *wal-recovery-heap-claim-xid* (/= xid *wal-recovery-heap-claim-xid*)))
-      (error "WAL heap claim outside its writer's batch"))
-    (setf *wal-recovery-heap-claim-xid* xid)
+              (and *wal-recovery-row-edit-xid* (/= xid *wal-recovery-row-edit-xid*)))
+      (error "WAL row edit outside its writer's batch"))
+    (setf *wal-recovery-row-edit-xid* xid)
     images))
 
 (defun wal-recovery-decode-compact-pages (record anchor-reader &key logical-policy-only-p)
@@ -587,12 +587,12 @@ scan may omit the storage reader and check the record structure alone."
     (error "compact WAL requires an authorized redo reader"))
   (wal-recovery-note-page-record)
   (cond ((= (wal-record-type record) +wal-record-vacuum-pages+)
-         (unless (and (eql (wal-record-xid record) 0) (null *wal-recovery-heap-claim-xid*))
+         (unless (and (eql (wal-record-xid record) 0) (null *wal-recovery-row-edit-xid*))
            (error "unexpected transaction ID for compact vacuum WAL"))
          (prog1 (wal-decode-vacuum-page-record record anchor-reader :locations-p logical-policy-only-p)
            (setf *wal-recovery-vacuum-pages-seen-p* t)))
-        ((= (wal-record-type record) +wal-record-heap-claims+)
-         (wal-recovery-check-heap-claims record (unless logical-policy-only-p anchor-reader)))
+        ((wal-row-edit-record-p record)
+         (wal-recovery-check-row-edits record (unless logical-policy-only-p anchor-reader)))
         (t (error "expected compact WAL page record"))))
 
 (defun wal-recovery-stage-compact-page-record (record anchor-reader)

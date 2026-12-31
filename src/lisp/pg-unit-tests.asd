@@ -126,6 +126,7 @@
                (:file "t/rove/wal-accepted-clog-tests")
                (:file "t/rove/wal-page-publication-tests")
                (:file "t/rove/wal-heap-claim-tests")
+               (:file "t/rove/wal-insert-tests")
                (:file "t/rove/wal-record-tests")
                (:file "t/rove/recovery-target-tests")
                (:file "t/rove/wal-catalog-storage-tests")

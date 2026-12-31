@@ -19,6 +19,7 @@ from threading import Event
 import time
 from unittest.mock import patch
 from patroni_native_node import native_node
+from wal_filler import SEGMENT, fill_native_wal, lsn_number
 
 from patroni import thread_pool
 from patroni.dcs import Cluster, Leader, Member
@@ -216,11 +217,6 @@ def preserved_entry(path):
 def preserved_tree(root):
     return {str(path.relative_to(root)): preserved_entry(path)
             for path in sorted(root.rglob("*")) if path != root / ".pg_lisp.lock"}
-
-
-def lsn_number(value):
-    high, low = value.split("/")
-    return (int(high, 16) << 32) | int(low, 16)
 
 
 class FormerPrimaryAcceptance(Acceptance):
@@ -493,7 +489,7 @@ class ArchiveHistoryAcceptance(RewindSharedHistoryAcceptance):
         assert stat.S_ISREG(destination.lstat().st_mode)
         assert destination.read_bytes() == (wal / name).read_bytes() == promoted["history"].encode()
         fork = lsn_number(promoted["history"].split()[1])
-        segment, offset = divmod(fork, 16 * 1024 * 1024)
+        segment, offset = divmod(fork, SEGMENT)
         assert offset > 0
         partial, = wal.glob("*.wal.partial")
         assert partial.name in {f"{segment:016X}.wal.partial",
@@ -526,23 +522,13 @@ class ArchiveDescendantAcceptance(ArchiveHistoryAcceptance):
 
     def verify_promotion(self, port):
         super().verify_promotion(port)
-        follow.query(port, "CREATE TABLE archive_descendant_padding(id integer)")
-        with closing(follow.psycopg2.connect(
-                host="127.0.0.1", port=port, user="postgres", dbname="postgres")) as connection:
-            connection.autocommit = True
-            with connection.cursor() as cursor:
-                for row in range(3000):
-                    cursor.execute("INSERT INTO archive_descendant_padding VALUES (%s)", (row,))
-                    if row % 100 == 0:
-                        cursor.execute("SELECT pg_current_wal_flush_lsn() >= '0/1000000'::pg_lsn")
-                        if cursor.fetchone() == (True,):
-                            break
-                else:
-                    raise AssertionError("promoted source did not close the child segment")
+        follow.query(port, "CREATE TABLE archive_descendant_padding(id integer, payload text)")
+        fill_native_wal(lambda sql: follow.query(port, sql), "archive_descendant_padding", SEGMENT)
         proof = "000000020000000000000000.wal.proof"
         follow.wait_for((self.archive / proof).is_file)
 
-        root = self.server.root / "archive-observer"
+        # Leave room for target.sock under a private RAM-disk test root.
+        root = self.server.root / "obs"
         data = root / "data"
         root.mkdir(mode=0o700)
         shutil.copytree(self.origin, data)
@@ -808,6 +794,48 @@ class RewindCliAcceptance(RewindInstallAcceptance):
         self.check_rejoined(target, port)
 
 
+class RewindInsertAcceptance(RewindCliAcceptance):
+    """Rewind divergent edits of the same heap block and index leaf."""
+
+    label = "rewind-inserts"
+
+    def insert_branch(self, high, middle):
+        for key in (high, middle):
+            follow.query(self.server.port, f"INSERT INTO rewind_inserts VALUES({key})")
+        # Both pages must occur in the same compact record. Each branch
+        # has independently established its full image since the fork.
+        hook = cancellation.lisp_string(cancellation.LISP / "t/wal-heap-claims.lisp")
+        self.control(f"(load #P{hook})")
+        ends = []
+        for relation, block in (("rewind_inserts", 0), ("rewind_inserts_pkey", 1)):
+            (node,), = follow.query(self.server.port,
+                                    f"SELECT relfilenode FROM pg_class WHERE relname='{relation}'")
+            output = self.control(f"(test-last-page-wal {int(node)} {block} nil)")
+            match = re.search(r"PAGE-WAL=INSERT END=(\d+)", output)
+            assert match, output
+            ends.append(int(match[1]))
+        assert ends[0] == ends[1]
+
+    def create_rewind_target(self):
+        follow.query(self.server.port, "CREATE TABLE rewind_inserts(id integer PRIMARY KEY)")
+        follow.query(self.server.port, "INSERT INTO rewind_inserts VALUES(10)")
+        target = super().create_rewind_target()
+        self.insert_branch(50, 20)
+        return target
+
+    def prove_divergence(self):
+        self.start()
+        self.insert_branch(60, 30)
+        follow.query(self.server.port, "INSERT INTO patroni_reseed_probe VALUES(999)")
+        divergent = identity(self.server.port)
+        self.stop()
+        return divergent
+
+    def check_standby(self, port, expected):
+        super().check_standby(port, expected)
+        assert follow.query(port, "SELECT id FROM rewind_inserts ORDER BY id") == [(10,), (20,), (50,)]
+
+
 class RewindMultiSegmentAcceptance(RewindCliAcceptance):
     label = "rewind-cli-multi-segment"
 
@@ -831,7 +859,7 @@ class RewindMultiSegmentAcceptance(RewindCliAcceptance):
         origins = list((self.server.data / "pg_physical_origins").glob("*.origin"))
         assert len(origins) == 1, origins
         base = int(origins[0].stem.split("-")[2], 16)
-        boundary = (base // (16 * 1024 * 1024) + 1) * 16 * 1024 * 1024
+        boundary = (base // SEGMENT + 1) * SEGMENT
         while lsn_number(identity(self.server.port)["position"]) <= boundary + 1024 * 1024:
             assert self.padding_rows < 20000, "WAL did not cross the next segment"
             first = self.padding_rows + 1
@@ -851,20 +879,19 @@ class RewindMultiSegmentAcceptance(RewindCliAcceptance):
         assert len(origins) == 1, origins
         base = int(origins[0].stem.split("-")[2], 16)
         fork = self.result["former_primary"]["fork_lsn"]
-        segment_bytes = 16 * 1024 * 1024
-        first_segment = base // segment_bytes
-        fork_segment = fork // segment_bytes
+        first_segment = base // SEGMENT
+        fork_segment = fork // SEGMENT
         assert fork_segment > first_segment, (base, fork)
         receipt = origins[0].read_text().split()
         assert len(receipt) == 8 and receipt[0] == "PGPHYSORIGIN1", receipt
         assert int(receipt[3]) == base and int(receipt[2]) == 1, receipt
         proven = int(receipt[5])
-        assert (first_segment + 1) * segment_bytes <= proven <= fork, (base, proven, fork)
+        assert (first_segment + 1) * SEGMENT <= proven <= fork, (base, proven, fork)
         missing_target_segments = []
         for segment in range(first_segment, fork_segment):
             name = f"00000001{segment // 256:08X}{segment % 256:08X}.wal"
             assert not (stage_wal / name).exists(), name
-            if segment < proven // segment_bytes:
+            if segment < proven // SEGMENT:
                 assert not (workspace / "quarantine/pg_wal" / name).exists(), name
                 missing_target_segments.append(segment)
         assert missing_target_segments
@@ -954,16 +981,10 @@ class RewindWorkerArchiveAcceptance(RewindArchiveCliAcceptance):
                 "\narchive_mode = on\narchive_command = '" + command.replace("'", "''") + "'\n").encode())
             self.start()
             follow.query(self.server.port, "INSERT INTO patroni_reseed_probe VALUES(999)")
-            follow.query(self.server.port, "CREATE TABLE archive_wal_padding(id integer)")
-            with closing(follow.psycopg2.connect(
-                    host="127.0.0.1", port=self.server.port, user="postgres",
-                    dbname="postgres", connect_timeout=2)) as connection:
-                connection.autocommit = True
-                with connection.cursor() as cursor:
-                    for row in range(2200):
-                        cursor.execute("INSERT INTO archive_wal_padding VALUES (%s)", (row,))
+            follow.query(self.server.port, "CREATE TABLE archive_wal_padding(id integer, payload text)")
+            fill_native_wal(lambda sql: follow.query(self.server.port, sql), "archive_wal_padding", SEGMENT)
             divergent = identity(self.server.port)
-            assert lsn_number(divergent["position"]) >= 16 * 1024 * 1024
+            assert lsn_number(divergent["position"]) >= SEGMENT
             wal = data / "pg_wal"
             name = "000000010000000000000000.wal"
             receipt = wal / "archive_status" / (name + ".done")
@@ -985,7 +1006,7 @@ class RewindWorkerArchiveAcceptance(RewindArchiveCliAcceptance):
                     auto_conf.write_bytes(old_config)
 
     def prepare_target_archive(self, target):
-        assert self.result["former_primary"]["fork_lsn"] < 16 * 1024 * 1024
+        assert self.result["former_primary"]["fork_lsn"] < SEGMENT
         name = self.produced["name"]
         wal = target / "pg_wal"
         receipt = wal / "archive_status" / (name + ".done")
@@ -1332,7 +1353,6 @@ class RewindPatroniScramAcceptance(PatroniLifecycleAcceptance):
 
 class RewindDirtyPatroniAcceptance(RewindPatroniAcceptance):
     label = "rewind-patroni-dirty"
-    segment_size = 16 * 1024 * 1024
     checksum_version_on_invalid_page = "1"
 
     def prove_divergence(self):
@@ -1357,7 +1377,7 @@ class RewindDirtyPatroniAcceptance(RewindPatroniAcceptance):
                 payload = hashlib.shake_256(str(index).encode()).hexdigest(65536)
                 cursor.execute("INSERT INTO rewind_dirty_payload VALUES (%s)", (payload,))
                 cursor.execute("SELECT pg_current_wal_flush_lsn()")
-                if lsn_number(cursor.fetchone()[0]) >= start + self.segment_size:
+                if lsn_number(cursor.fetchone()[0]) >= start + SEGMENT:
                     break
             else:
                 raise AssertionError("dirty target did not cross a WAL segment")
@@ -1396,7 +1416,7 @@ class RewindDirtyPatroniAcceptance(RewindPatroniAcceptance):
         assert facts["Database cluster state"] == "shut down"
         assert (target / "global/pg_wal_control").read_bytes().split()[-2] == b"C1"
         fork = self.result["former_primary"]["fork_lsn"]
-        assert lsn_number(facts["Latest checkpoint location"]) // self.segment_size > fork // self.segment_size
+        assert lsn_number(facts["Latest checkpoint location"]) // SEGMENT > fork // SEGMENT
         self.check_retained_origin(target, fork)
         self.old_tree = preserved_tree(target)
         (self.output / "former-primary-inventory.json").write_text(json.dumps(self.old_tree, indent=2) + "\n")
@@ -1507,6 +1527,7 @@ def main():
                "rewind-page-reuse": RewindPageReuseAcceptance,
              "rewind-install": RewindInstallAcceptance,
              "rewind-cli": RewindCliAcceptance,
+             "rewind-inserts": RewindInsertAcceptance,
                "rewind-cli-multi-segment": RewindMultiSegmentAcceptance,
                "rewind-cli-target-archive": RewindArchiveCliAcceptance,
                 "rewind-worker-target-archive": RewindWorkerArchiveAcceptance,

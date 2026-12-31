@@ -6,6 +6,11 @@
 ;; page from a retained, completed WAL image and verify the whole result.
 (defconstant +wal-claim-record-header+ 12) ; page count, writer FullXID
 (defconstant +wal-claim-page-header+ 42) ; node, block, three LSNs, two CRCs, count
+(defconstant +wal-insert-page-header+ 44
+  "Node, block, three LSNs, two CRCs and the starts of literal pointers and retained tuples.")
+
+(defconstant +wal-insert-page-prefix+ (+ +wal-insert-page-header+ (- +size-of-page-header+ +pd-flags-off+))
+  "Fixed fields plus the new page header, omitting the normalized stamp.")
 (defconstant +wal-claim-slot-size+ 12) ; slot, cid, ctid
 (defconstant +wal-claim-slot-limit+ 32)
 
@@ -49,15 +54,20 @@ unstamped dirty pages and repeated or unordered edits to full images."
                                  :end2 (+ offset +heap-tuple-natts-off+))))
   claim)
 
-(defun wal-encode-heap-claim (bytes at node block batch start claim result-crc)
-  "Encode the sparse edits and the location-bound checksum of the dirty page."
+(defun wal-encode-row-edit-header (bytes at node block batch start end source-crc result-crc)
+  "Bind an ordinary page edit to one exact full record and both page identities."
   (wal-set-u32 bytes at node)
   (wal-set-u32 bytes (+ at 4) block)
   (wal-set-u64 bytes (+ at 8) batch)
   (wal-set-u64 bytes (+ at 16) start)
-  (wal-set-u64 bytes (+ at 24) (wal-heap-claim-end claim))
-  (wal-set-u32 bytes (+ at 32) (wal-heap-claim-crc claim))
-  (wal-set-u32 bytes (+ at 36) result-crc)
+  (wal-set-u64 bytes (+ at 24) end)
+  (wal-set-u32 bytes (+ at 32) source-crc)
+  (wal-set-u32 bytes (+ at 36) result-crc))
+
+(defun wal-encode-heap-claim (bytes at node block batch start claim result-crc)
+  "Encode the sparse edits and the location-bound checksum of the dirty page."
+  (wal-encode-row-edit-header bytes at node block batch start
+                              (wal-heap-claim-end claim) (wal-heap-claim-crc claim) result-crc)
   (let ((edits (wal-heap-claim-edits claim)))
     (wal-set-u16 bytes (+ at 40) (truncate (length edits) +wal-claim-slot-size+))
     (replace bytes edits :start1 (+ at +wal-claim-page-header+))
@@ -75,7 +85,7 @@ unstamped dirty pages and repeated or unordered edits to full images."
                  (wal-verify-page page node block)
                  (<= +size-of-page-header+ (page-lower page) (page-upper page) +blcksz+)
                  (zerop (mod (- (page-lower page) +size-of-page-header+) +size-of-item-id+)))
-      (error "invalid predecessor for WAL heap claim"))
+      (error "invalid predecessor for WAL row edit"))
     (copy-seq page)))
 
 (defun wal-redo-heap-claim-slot (page slot bytes at xid)
@@ -89,60 +99,108 @@ unstamped dirty pages and repeated or unordered edits to full images."
     (replace page bytes :start1 (+ offset +heap-tuple-cid-off+) :start2 (+ at 2)
                         :end2 (+ at +wal-claim-slot-size+))))
 
-(defun wal-read-heap-claims (record &optional reader)
+(defun wal-read-claim-slots (bytes at page xid)
+  "Check ordered DELETE or UPDATE edits, applying them to a private PAGE if supplied."
+  (let* ((count (wal-u16 bytes (+ at 40)))
+         (first (+ at +wal-claim-page-header+))
+         (end (+ first (* count +wal-claim-slot-size+)))
+         (previous 0))
+    (unless (and (<= 1 count +wal-claim-slot-limit+) (<= end (length bytes)))
+      (error "invalid WAL heap claim page"))
+    (loop for pos from first below end by +wal-claim-slot-size+
+          for slot = (wal-u16 bytes pos)
+          do (unless (and (< previous slot) (plusp (wal-u16 bytes (+ pos 10))))
+               (error "invalid WAL heap claim slot or successor"))
+             (setf previous slot)
+             (when page (wal-redo-heap-claim-slot page slot bytes pos xid)))
+    end))
+
+(defun wal-insert-layout (at cut lower upper old-upper)
+  "Return the end, pointer start and tuple start of a cumulative row edit.
+The omitted region in the page is always [LOWER, UPPER). Both codecs
+use these offsets after checking the field widths of the fixed prefix."
+  (let* ((data (+ at +wal-insert-page-prefix+))
+         (tuples (+ data (- lower cut))))
+    (values (+ tuples (- old-upper upper)) data tuples)))
+
+(defun wal-read-page-insert (bytes at page)
+  "Check a cumulative insert and rebuild it directly from the full image.
+A leaf may replace all pointers while keeping its tuple suffix. Never depend on
+an intermediate edit or read from the home page during recovery."
+  (let* ((header (- (+ at +wal-insert-page-header+) +pd-flags-off+))
+         (cut (wal-u16 bytes (+ at 40)))
+         (old-upper (wal-u16 bytes (+ at 42)))
+         (lower (page-u16 bytes (+ header +pd-lower-off+)))
+         (upper (page-u16 bytes (+ header +pd-upper-off+))))
+    (multiple-value-bind (end data tuples) (wal-insert-layout at cut lower upper old-upper)
+      (unless (and (slotted-page-bounds-p cut old-upper +blcksz+)
+                   (slotted-page-bounds-p lower upper (page-u16 bytes (+ header +pd-special-off+)))
+                   (< cut lower) (< upper old-upper) (<= end (length bytes))
+                   (< (- end at) +blcksz+))
+        (error "invalid WAL insert page geometry"))
+      (when page
+        (unless (and (< (page-lower page) lower) (= old-upper (page-upper page))
+                     (or (= cut (page-lower page))
+                         (and (= cut +size-of-page-header+)
+                              (= (aref bytes (+ header +pd-flags-off+)) +btree-page-leaf+)))
+                     (= +blcksz+ (page-u16 page +pd-special-off+)))
+          (error "WAL insert disagrees with predecessor bounds"))
+        (replace page bytes :start1 +pd-flags-off+ :start2 (+ header +pd-flags-off+) :end2 data)
+        (replace page bytes :start1 cut :start2 data :end2 tuples)
+        (fill page 0 :start lower :end upper)
+        (replace page bytes :start1 upper :start2 tuples :end2 end))
+      end)))
+
+(defun wal-row-edit-record-p (record)
+  (let ((type (wal-record-type record)))
+    (or (eql type +wal-record-heap-claims+) (eql type +wal-record-page-inserts+))))
+
+(defun wal-read-row-edits (record &optional reader)
   "Validate a whole record and return its entries and writer FullXID.
 A redo reader supplies authorized predecessor images. :LOCATIONS returns
-changed page identities and result checksums. Logical readers may start after the earlier
-image and need just the contributor, so NIL checks the wire format only."
+changed page identities and result checksums. Logical readers may start
+after the full image, so NIL checks the complete wire format only."
   (let* ((bytes (wal-record-payload record))
          (limit (length bytes))
          (at +wal-claim-record-header+)
+         (inserts (= (wal-record-type record) +wal-record-page-inserts+))
+         (minimum (if inserts +wal-insert-page-prefix+ +wal-claim-page-header+))
          (entries nil) (last-node 0) (last-block 0))
-    (unless (and (eql (wal-record-xid record) 0) (>= limit at)
+    (unless (and (wal-row-edit-record-p record) (eql (wal-record-xid record) 0) (>= limit at)
                  (<= 1 (wal-u32 bytes 0) +wal-max-page-images-per-record+)
                  (wal-normal-transaction-xid-p (wal-u64 bytes 4)))
-      (error "invalid WAL heap claim header"))
+      (error "invalid WAL row edit header"))
     (let ((xid (wal-u64 bytes 4)))
       (dotimes (index (wal-u32 bytes 0))
-        (unless (<= (+ at +wal-claim-page-header+) limit)
-          (error "truncated WAL heap claim"))
-        (let* ((node (wal-u32 bytes at))
-               (block (wal-u32 bytes (+ at 4)))
-               (count (wal-u16 bytes (+ at 40)))
-               (first (+ at +wal-claim-page-header+))
-               (end (+ first (* count +wal-claim-slot-size+))))
+        (unless (<= (+ at minimum) limit)
+          (error "truncated WAL row edit"))
+        (let ((node (wal-u32 bytes at)) (block (wal-u32 bytes (+ at 4))))
           (unless (and (plusp node) (or (> node last-node) (and (= node last-node) (> block last-block)))
                        (< (wal-u64 bytes (+ at 8)) (wal-u64 bytes (+ at 16))
-                          (wal-u64 bytes (+ at 24)) (wal-record-start record))
-                       (<= 1 count +wal-claim-slot-limit+) (<= end limit))
-            (error "invalid WAL heap claim page"))
-          (let ((page (when (and reader (not (eq reader :locations)))
-                        (wal-claim-base-page reader node block bytes at)))
-                (previous 0))
-            (loop for pos from first below end by +wal-claim-slot-size+
-                  for slot = (wal-u16 bytes pos)
-                  do (unless (and (< previous slot) (plusp (wal-u16 bytes (+ pos 10))))
-                       (error "invalid WAL heap claim slot or successor"))
-                     (setf previous slot)
-                     (when page (wal-redo-heap-claim-slot page slot bytes pos xid)))
+                          (wal-u64 bytes (+ at 24)) (wal-record-start record)))
+            (error "invalid WAL row edit page"))
+          (let* ((page (when (and reader (not (eq reader :locations)))
+                         (wal-claim-base-page reader node block bytes at)))
+                 (end (if inserts (wal-read-page-insert bytes at page)
+                          (wal-read-claim-slots bytes at page xid))))
             (cond (page
                    (unless (= (wal-u32 bytes (+ at 36))
                               (wal-dirty-checksum (list node :main block) (wal-clear-page-stamp page)))
-                     (error "WAL heap claim reconstruction mismatch"))
+                     (error "WAL row edit reconstruction mismatch"))
                    (wal-stamp-page page (wal-record-end record) node block)
                    (push (make-wal-page-image :relfilenode node :block block :page page
                                               :xids (list xid) :provenance :row)
                          entries))
-                  ((eq reader :locations) (push (list node block :main (wal-u32 bytes (+ at 36))) entries))))
-          (setf last-node node last-block block at end)))
-      (unless (= at limit) (error "trailing bytes in WAL heap claim"))
+                  ((eq reader :locations) (push (list node block :main (wal-u32 bytes (+ at 36))) entries)))
+            (setf last-node node last-block block at end))))
+      (unless (= at limit) (error "trailing bytes in WAL row edit"))
       (values (nreverse entries) xid))))
 
 (defun wal-page-contributor-record-p (record)
-  (member (wal-record-type record) (list +wal-record-pages+ +wal-record-heap-claims+)))
+  (or (= (wal-record-type record) +wal-record-pages+) (wal-row-edit-record-p record)))
 
 (defun wal-compact-page-record-p (record)
-  (member (wal-record-type record) (list +wal-record-vacuum-pages+ +wal-record-heap-claims+)))
+  (or (= (wal-record-type record) +wal-record-vacuum-pages+) (wal-row-edit-record-p record)))
 
 (defun wal-page-record-p (record)
   "Include maintenance changes even when they have no contributing XID."
@@ -150,8 +208,8 @@ image and need just the contributor, so NIL checks the wire format only."
 
 (defun wal-map-page-contributor-xids (record function)
   "Report each writer after checking the whole record, without copying pages."
-  (if (= (wal-record-type record) +wal-record-heap-claims+)
-      (funcall function (nth-value 1 (wal-read-heap-claims record)))
+  (if (wal-row-edit-record-p record)
+      (funcall function (nth-value 1 (wal-read-row-edits record)))
       (let ((payload (wal-record-payload record)))
         (loop for (nil begin end) in (wal-read-page-image-record payload (wal-record-end record) 0 :anchor-locations)
               do (loop for offset from begin below end by 8

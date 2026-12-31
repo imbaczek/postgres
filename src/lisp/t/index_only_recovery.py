@@ -8,7 +8,7 @@ import re
 
 from bitmap import analyze, load_hooks, plans
 from index_only import index_only_node
-from index_recovery import COUNT, crash, index_state, logical_copy, recovery, replay_changes
+from index_recovery import COUNT, check_serial_leaf, crash, index_state, logical_copy, recovery, replay_changes
 from interop.control_client import ControlClient
 from partitioning import Connection, copy_into, fixture, owned_server, wait_for
 
@@ -393,6 +393,199 @@ def check_claim_wal(server, node, expected, block=0):
     return int(match[1])
 
 
+def insert_series(db, first, stop):
+    for i in range(first, stop):
+        db.query(f"INSERT INTO inserted VALUES ({i},'entry-{i}')")
+
+
+def insert_pages(db):
+    db.query("CREATE TABLE inserted(k integer PRIMARY KEY, v text) WITH (autovacuum_enabled=false)")
+    return relation(db, "inserted"), relation(db, "inserted_pkey")
+
+
+def check_insert_series(server, db, keys, absent):
+    assert db.query("SELECT k,v FROM inserted ORDER BY k") == [[str(i), f"entry-{i}"] for i in sorted(keys)]
+    check_serial_leaf(server, db, "inserted_pkey", keys, absent)
+
+
+def check_insert_record(server, pages, kind):
+    heap, index = pages
+    end = check_claim_wal(server, heap, kind)
+    assert end == check_claim_wal(server, index, kind, 1)
+    return end
+
+
+def insert_crash(point):
+    """Lose both home pages. Recovery must rebuild the last complete transaction."""
+    with owned_server() as server:
+        with closing(Connection(server.port)) as db:
+            pages = insert_pages(db)
+            insert_series(db, 0, 5)
+            db.query("CHECKPOINT")
+            # Put the highest key in the full anchor. Every later insertion
+            # must move old line pointers while retaining its tuple bytes.
+            insert_series(db, 12, 13)
+            anchor = check_insert_record(server, pages, "FULL")
+            insert_series(db, 6, 12)
+            prior = check_insert_record(server, pages, "INSERT")
+            assert prior > anchor
+            fixture["crash_during_statement"](server, db, point, "INSERT INTO inserted VALUES (5,'entry-5')")
+        for block, node in enumerate(pages):
+            with (server.data / "base" / str(node)).open("r+b") as home:
+                home.seek(block * 8192)
+                assert any(home.read(8192))
+                home.seek(block * 8192)
+                home.write(bytes(8192))
+        committed = point == "after-wal-flush"
+        keys = [*range(5), 12, *range(6, 12)]
+        if committed:
+            keys.append(5)
+        for attempt in range(2):
+            server.start()
+            with closing(Connection(server.port)) as db:
+                check_insert_series(server, db, keys, 13 if committed else 5)
+                if committed:
+                    assert check_insert_record(server, pages, "INSERT") > prior
+            if not attempt:
+                server.stop(immediate=True)
+    print(f"PASS INSERT {point}, missing heap and primary leaf, two restarts", flush=True)
+
+
+def insert_wal():
+    for point in ("after-page-images", "after-wal-flush"):
+        insert_crash(point)
+    with owned_server() as source, closing(Connection(source.port)) as writer:
+        pages = insert_pages(writer)
+        insert_series(writer, 0, 32)
+        with recovery["backup"](source, "inserts_base") as standby:
+            writer.query("CHECKPOINT")
+            replay_changes(source, standby, lambda: insert_series(writer, 32, 36))
+            check_insert_record(source, pages, "INSERT")
+            with closing(Connection(standby.port)) as reader:
+                check_insert_series(standby, reader, range(36), 36)
+                reader.query("CHECKPOINT")
+            # A single edit here must refer to a full image before the restartpoint.
+            replay_changes(source, standby, lambda: insert_series(writer, 36, 37))
+            check_insert_record(source, pages, "INSERT")
+            standby.stop(immediate=True)
+            standby.start()
+            with closing(Connection(standby.port)) as reader:
+                check_insert_series(standby, reader, range(37), 37)
+    print("PASS INSERT physical redo across a restartpoint and standby crash", flush=True)
+
+
+def insert_batch():
+    """Rebuild the P29 workload from WAL and compare every affected home byte."""
+    for grouped in (False, True):
+        with owned_server() as server:
+            with closing(Connection(server.port)) as db:
+                db.query("CREATE TABLE batch_write(k integer PRIMARY KEY) WITH (autovacuum_enabled=false)")
+                db.query("INSERT INTO batch_write VALUES " + ",".join(f"({i})" for i in range(32)))
+                nodes = [relation(db, name) for name in ("batch_write", "batch_write_pkey")]
+                db.query("CHECKPOINT")
+                if grouped:
+                    db.query("BEGIN")
+                for i in range(32, 288):
+                    db.query(f"INSERT INTO batch_write VALUES ({i})")
+                if grouped:
+                    db.query("COMMIT")
+                control = ControlClient(server.control_socket)
+                control.control(f'(load "{fixture["LISP"]}/t/wal-heap-claims.lisp")')
+                counts = control.control("(test-insert-batch-wal)")
+                match = re.search(r"BATCH-WAL=(\d+),(\d+),(\d+)", counts)
+                assert match, counts
+                full, edits, rebases = map(int, match.groups())
+                if grouped:
+                    assert (full, edits, rebases) == (1, 0, 0), counts
+                else:
+                    assert full + edits == 256 and 0 < rebases < full < edits, counts
+            server.stop(immediate=True)
+            saved = {}
+            for block, node in enumerate(nodes):
+                path = server.data / "base" / str(node)
+                saved[path] = path.read_bytes()
+                # The index metapage predates the checkpoint. Preserve that
+                # block but erase the leaf and both heap blocks.
+                offset = block * 8192
+                assert len(saved[path]) == 2 * 8192
+                with path.open("r+b") as home:
+                    home.seek(offset)
+                    home.write(bytes(len(saved[path]) - offset))
+            server.start()
+            for path, expected in saved.items():
+                assert path.read_bytes() == expected, path
+            with closing(Connection(server.port)) as db:
+                assert db.query("SELECT k FROM batch_write ORDER BY k") == [[str(i)] for i in range(288)]
+        print(f"PASS 256 indexed INSERTs grouped={grouped} full={full} edits={edits} "
+              f"early_rebases={rebases}, byte-exact restart", flush=True)
+
+
+def insert_fault():
+    """Damage just the wire form. A healthy local spool must not authorize commit."""
+    for mode, cause in (("full", "compact WAL page image gap disagrees"),
+                        ("xid", "WAL insert record changed while appending"),
+                        ("edit", "WAL insert record changed while appending")):
+        with owned_server() as server:
+            with closing(Connection(server.port)) as db:
+                pages = insert_pages(db)
+                insert_series(db, 0, 4)
+                db.query("CHECKPOINT")
+                prior = 4
+                if mode == "edit":
+                    insert_series(db, 4, 5)
+                    check_insert_record(server, pages, "FULL")
+                    prior += 1
+                control = ControlClient(server.control_socket)
+                control.control(f'(load "{fixture["LISP"]}/t/wal-heap-claims.lisp")')
+                control.control(f"(test-damage-insert-append :{mode})")
+                db.send(b"Q", b"INSERT INTO inserted VALUES (9,'entry-9')\0")
+                try:
+                    frame = db.receive()
+                except (EOFError, ConnectionResetError):
+                    pass
+                else:
+                    raise AssertionError(f"damaged {mode} emitted {frame!r}")
+            server.process.wait(timeout=15)
+            log = (server.root / "server.log").read_text()
+            assert cause in log, log[-1200:]
+            server.stop()
+            server.start()
+            with closing(Connection(server.port)) as db:
+                check_insert_series(server, db, range(prior), 9)
+        print(f"PASS damaged {mode} INSERT WAL failed before commit and recovered", flush=True)
+
+
+def insert_slot():
+    """Decode edits without requiring a logical slot to retain their full image."""
+    from compact_wal_wire import verify_compact_wal_slot
+
+    with owned_server() as source:
+        with closing(Connection(source.port)) as db:
+            db.query("CREATE TABLE events (id integer PRIMARY KEY) WITH (autovacuum_enabled=false)")
+            pages = relation(db, "events"), relation(db, "events_pkey")
+            db.query("CREATE PUBLICATION compact_wal_pub FOR TABLE events")
+            db.query("INSERT INTO events VALUES (10)")
+            db.query("CHECKPOINT")
+            db.query("INSERT INTO events VALUES (30)")
+            check_insert_record(source, pages, "FULL")
+            [[before]] = db.query("SELECT pg_current_wal_flush_lsn()")
+            [[_, start]] = db.query(
+                "SELECT * FROM pg_create_logical_replication_slot('compact_wal_slot','pgoutput')")
+            assert db.query(f"SELECT '{start}'::pg_lsn >= '{before}'::pg_lsn") == [["t"]]
+            for key in (20, 5):
+                db.query(f"INSERT INTO events VALUES ({key})")
+                check_insert_record(source, pages, "INSERT")
+        source.stop(immediate=True)
+        source.start()
+        with closing(Connection(source.port)) as db:
+            check_serial_leaf(source, db, "events_pkey", [10, 30, 20, 5], 40)
+            verify_compact_wal_slot(source.port, start, [(b"I", [20]), (b"I", [5])], acknowledge_with=db)
+        source.stop(immediate=True)
+        source.start()
+        verify_compact_wal_slot(source.port, start, [(b"I", [5])])
+    print("PASS INSERT logical slot after full image, restart before and after acknowledgment", flush=True)
+
+
 def claim_crash(operation, point, checkpoint=False):
     """The first claimed page must be recoverable even with its tuple bytes lost."""
     with owned_server() as server:
@@ -700,7 +893,9 @@ def main():
         parser.error("enable assertions")
     cases = {"leases": leases, "spill": spill, "crashes": crashes, "claims": claims,
              "claim-slot": claim_slot, "claim-follow": claim_follow, "claim-vacuum": claim_vacuum,
-             "leaf-vacuum": leaf_vacuum, "physical": physical, "logical": logical}
+             "leaf-vacuum": leaf_vacuum, "insert-wal": insert_wal, "insert-batch": insert_batch,
+             "insert-slot": insert_slot, "insert-fault": insert_fault,
+             "physical": physical, "logical": logical}
     for selected in args.cases or cases:
         if selected not in cases:
             parser.error(f"choose from {', '.join(cases)}")

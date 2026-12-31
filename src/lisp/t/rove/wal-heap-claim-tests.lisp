@@ -33,7 +33,7 @@
 
 (cl-spec:defproperty wal-claim-replays-delete-and-update-headers
     ((count (range integer 1 32)) (lo (range integer 3 65535)) (epoch (range integer 0 3)))
-  (:about wal-read-heap-claims)
+  (:about wal-read-row-edits)
   (:trials (:normal 64))
   (let ((xid (+ lo (ash epoch 32))))
     (multiple-value-bind (record old expected) (test-heap-claim-record count xid (evenp lo))
@@ -41,11 +41,11 @@
              (decoded (wal-decode-record
                        (wal-encode-record +wal-record-heap-claims+ 0 30000 (wal-record-payload record))
                        30000))
-             (image (first (wal-read-heap-claims decoded (test-heap-claim-reader old)))))
+             (image (first (wal-read-row-edits decoded (test-heap-claim-reader old)))))
         (and (equalp expected (wal-page-image-page image))
              (equalp original old) (eq :row (wal-page-image-provenance image))
              (equal (list xid) (wal-page-image-xids image))
-             (equal (list (list 5511 17 :main (wal-dirty-checksum (wal-page-key 5511 17) (wal-copy-dirty-page expected)))) (wal-read-heap-claims record :locations))
+             (equal (list (list 5511 17 :main (wal-dirty-checksum (wal-page-key 5511 17) (wal-copy-dirty-page expected)))) (wal-read-row-edits record :locations))
              (= xid (wal-map-page-contributor-xids record #'identity)))))))
 
 (rove:deftest wal-heap-claim-round-trip
@@ -92,18 +92,18 @@
     (multiple-value-bind (record old new) (test-heap-claim-record 3 #x100000005 nil)
       (let ((reader (test-heap-claim-reader old))
             (bytes (wal-record-payload record)))
-        (rove:ok (rove:signals (wal-read-heap-claims record (constantly nil)) 'error))
+        (rove:ok (rove:signals (wal-read-row-edits record (constantly nil)) 'error))
         (dolist (position '(20 28 44 48 56))
           (let ((copy (copy-seq bytes)))
             (setf (aref copy position) (logxor (aref copy position) 1)
                   (wal-record-payload record) copy)
-            (rove:ok (rove:signals (wal-read-heap-claims record reader) 'error))))
+            (rove:ok (rove:signals (wal-read-row-edits record reader) 'error))))
         (setf (wal-record-payload record) bytes)
         (let ((bad (copy-seq old)))
           (page-mark-dead bad 1)
           (wal-stamp-page bad 29344 5511 17)
           (wal-set-u32 bytes 44 (wal-crc32 bad))
-          (rove:ok (rove:signals (wal-read-heap-claims record (test-heap-claim-reader bad)) 'error))
+          (rove:ok (rove:signals (wal-read-row-edits record (test-heap-claim-reader bad)) 'error))
           (wal-set-u32 bytes 44 (wal-crc32 old)))
         (dolist (*wal-recovery-page-spool-enabled* '(nil t))
           (with-wal-replay-staging ()
@@ -125,7 +125,7 @@
               (setf (wal-record-xid commit) #x100000005)
               (wal-recovery-decode-terminal commit)
               (wal-recovery-reset-batch t)
-              (rove:ok (null *wal-recovery-heap-claim-xid*))))))))
+              (rove:ok (null *wal-recovery-row-edit-xid*))))))))
 
 (rove:deftest wal-claim-receipt-identifies-the-published-version
     (multiple-value-bind (record old expected items) (test-heap-claim-record 4 #x100000005 t)
@@ -522,7 +522,7 @@
             (= (length claims) 1)
             (let* ((record (first claims))
                    (reader (wal-make-startup-page-anchor-reader (lambda () (wal-record-start record))))
-                   (results (wal-read-heap-claims record reader)))
+                   (results (wal-read-row-edits record reader)))
               (equalp (smgr-read 7310 0) (wal-page-image-page (first results)))))))))
 
 (rove:deftest wal-claims-can-use-durable-catalog-images
@@ -575,7 +575,7 @@
                    "physical history still needs the actual predecessor")
           (wal-recovery-reset-batch t)
           (observe record)
-          (rove:ok (eql writer *wal-recovery-heap-claim-xid*))
+          (rove:ok (eql writer *wal-recovery-row-edit-xid*))
           (rove:ok (null *wal-recovery-page-images*))
           (rove:ok (null *wal-recovery-page-spool*))
           (rove:ok (rove:signals (observe other) 'error) "mixed FullXIDs")
@@ -583,4 +583,4 @@
           (setf (wal-record-xid commit) writer)
           (observe commit)
           (rove:ok (not *wal-recovery-group-active*))
-          (rove:ok (null *wal-recovery-heap-claim-xid*))))))
+          (rove:ok (null *wal-recovery-row-edit-xid*))))))
