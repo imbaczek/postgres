@@ -260,6 +260,53 @@
     (and (= expected (bounded-utf8-size text))
          (= expected (interruptible-utf8-size text)))))
 
+(cl-spec:defproperty streaming-utf8-character-positions
+    ((cut (range integer 0 4096))
+     (tail (range integer 0 7))
+     (split (range integer 1 11))
+     (bytes-first (member t nil)))
+  (:about call-with-utf8-input)
+  (:trials (:normal 160))
+  (let* ((expected (concatenate 'string (make-string cut :initial-element #\x)
+                                "λ🙂ह" (make-string tail :initial-element #\ż)))
+         (encoded (string->bytes expected))
+         (result (make-string (length expected)))
+         (next 0))
+    (flet ((feed (consume block-input)
+             (loop for i from 0 below (length encoded) by split
+                   for end = (min (length encoded) (+ i split))
+                   for bytes-p = bytes-first then (not bytes-p)
+                   do (if bytes-p
+                          (loop for j from i below end do (funcall consume (aref encoded j)))
+                          (funcall block-input encoded i end))))
+           (visit (character index)
+             (unless (= index next) (error "UTF-8 position skipped"))
+             (setf (schar result index) character)
+             (incf next)))
+      (and (= (length expected)
+              (call-with-utf8-input "test" nil #'feed)
+              (call-with-utf8-input "test" #'visit #'feed))
+           (string= result expected)))))
+
+(rove:deftest streaming-utf8-split-and-coalesced-input
+    (unit-check-property 'streaming-utf8-character-positions :seed 33072 :profile :normal))
+
+(rove:deftest streaming-utf8-boundaries-fail-before-next-field
+    (dolist (tail '((#xc2) (#xe2 #x82) (#xf0 #x9f #x99) (#xc2 65)
+                    (#xe0 #x80 #x80) (#xed #xa0 #x80) (#xf4 #x90 #x80 #x80)))
+      (let* ((size (+ 4095 (length tail)))
+             (encoded (make-array (1+ size) :element-type '(unsigned-byte 8)
+                                            :initial-element 65)))
+        (replace encoded tail :start1 4095)
+        (let ((cursor (make-logical-cursor :bytes encoded)))
+          (rove:ok (rove:signals (logical-validate-utf8 cursor size) 'simple-error)))
+        (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+          (write-sequence encoded out)
+          (file-position out 0)
+          (let ((cursor (make-logical-cursor :stream out :size (length encoded))))
+            (rove:ok (rove:signals (logical-validate-utf8 cursor size) 'simple-error))
+            (rove:ok (<= (file-position out) size)))))))
+
 (rove:deftest utf8-size-counters-generated-contract
     (unit-check-property 'utf8-size-counters-match-encoder :seed 7515 :profile :normal))
 

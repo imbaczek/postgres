@@ -68,30 +68,17 @@
 OCTET-CONSUMER, when supplied, receives each bounded input block."
   (unless (<= size (logical-wire-cursor-remaining cursor))
     (error "truncated logical replication value"))
-  (let ((remaining size) (needed 0) (code 0) (minimum 0))
-    (loop while (plusp remaining) do
-      (let* ((count (min remaining 65536))
-             (bytes (logical-wire-octets cursor count)))
-        (decf remaining count)
-        (loop for byte across bytes do
-          (if (zerop needed)
-              (cond
-                ((< byte #x80) (when output (write-char (code-char byte) output)))
-                ((<= #xc2 byte #xdf) (setf needed 1 code (logand byte #x1f) minimum #x80))
-                ((<= #xe0 byte #xef) (setf needed 2 code (logand byte #x0f) minimum #x800))
-                ((<= #xf0 byte #xf4) (setf needed 3 code (logand byte #x07) minimum #x10000))
-                (t (error "invalid UTF-8 in logical replication value")))
-              (progn
-                (unless (<= #x80 byte #xbf)
-                  (error "invalid UTF-8 in logical replication value"))
-                (setf code (logior (ash code 6) (logand byte #x3f)))
-                (decf needed)
-                (when (zerop needed)
-                  (unless (and (<= minimum code #x10ffff) (not (<= #xd800 code #xdfff)))
-                    (error "invalid UTF-8 in logical replication value"))
-                  (when output (write-char (code-char code) output))))))
-        (when octet-consumer (funcall octet-consumer bytes))))
-    (unless (zerop needed) (error "truncated UTF-8 in logical replication value"))))
+  (flet ((read-field (byte block-input)
+           (declare (ignore byte))
+           (loop for remaining = size then (- remaining count)
+                 while (plusp remaining)
+                 for count = (min remaining 65536)
+                 for bytes = (logical-wire-octets cursor count)
+                 do (funcall block-input bytes)
+                    (when octet-consumer (funcall octet-consumer bytes)))))
+    (declare (dynamic-extent #'read-field))
+    (call-with-utf8-input "logical replication value" output #'read-field))
+  (values))
 
 (defun logical-wire-text (cursor size)
   "Decode a field from the frame or from bounded stream blocks.

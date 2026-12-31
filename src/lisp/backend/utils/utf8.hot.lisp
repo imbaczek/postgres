@@ -1,5 +1,4 @@
-;;; Allocation-free ASCII span kernels. The caller validates the simple octet
-;;; vector and fixnum bounds and keeps inputs stable throughout both calls.
+;;;; Allocation-free ASCII and UTF-8 kernels for validated, stable spans.
 (in-package #:pg)
 
 (declaim (optimize (speed 3) (safety 0) (debug 0)))

@@ -469,37 +469,10 @@ Like PostgreSQL toast_raw_datum_size, this does not inspect TOAST chunks."
 (defun toast-map-text-characters (toast pointer snapshot function
                                   &key (index-reader #'call-with-btree-relation-read-lock))
   "Validate complete UTF-8 under one lease, visiting each decoded character."
-  (let ((needed 0) (code 0) (minimum 0) (position 0))
-    (labels ((emit (value)
-               (when function (funcall function (code-char value) position))
-               (incf position))
-             (consume (byte)
-               (if (zerop needed)
-                   (cond ((< byte #x80) (emit byte))
-                         ((<= #xc2 byte #xdf) (setf needed 1 code (logand byte #x1f) minimum #x80))
-                         ((<= #xe0 byte #xef) (setf needed 2 code (logand byte #x0f) minimum #x800))
-                         ((<= #xf0 byte #xf4) (setf needed 3 code (logand byte #x07) minimum #x10000))
-                         (t (error "invalid UTF-8 in TOAST text")))
-                   (progn
-                     (unless (<= #x80 byte #xbf) (error "invalid UTF-8 in TOAST text"))
-                     (setf code (logior (ash code 6) (logand byte #x3f)))
-                     (decf needed)
-                     (when (zerop needed)
-                       (unless (and (<= minimum code #x10ffff)
-                                    (not (<= #xd800 code #xdfff)))
-                         (error "invalid UTF-8 in TOAST text"))
-                       (emit code)))))
-             (consume-chunk (data)
-               ;; A pending continuation must be checked even if this entire
-               ;; chunk is ASCII. Slices still need each character position.
-               (if (and (null function) (zerop needed)
-                        (typep data '(simple-array (unsigned-byte 8) (*)))
-                        (%octet-span-ascii-p data 0 (length data)))
-                   (incf position (length data))
-                   (loop for byte across data do (consume byte)))))
-      (toast-map-value-octets toast pointer snapshot #'consume #'consume-chunk :index-reader index-reader)
-      (unless (zerop needed) (error "truncated UTF-8 in TOAST text"))
-      position)))
+  (flet ((read-value (consume block-input)
+           (toast-map-value-octets toast pointer snapshot consume block-input :index-reader index-reader)))
+    (declare (dynamic-extent #'read-value))
+    (call-with-utf8-input "TOAST text" function #'read-value)))
 
 (defun toast-fetch-text-slice (toast pointer snapshot start count
                                &key (index-reader #'call-with-btree-relation-read-lock))
