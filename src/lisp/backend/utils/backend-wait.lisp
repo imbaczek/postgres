@@ -95,12 +95,17 @@ and observed by admission without taking the WAL mutex.")
     (ereport-fatal "08006" "connection closed after unconfirmed synchronous commit"))
   (values))
 
+(defvar *exiting-backend* nil
+  "The backend whose session this thread is retiring. Like proc_exit_inprogress
+in C, this defers termination during cleanup. Waiters still receive wakeups.")
+
 (defun deliver-backend-termination (backend)
   ;; Consume only at delivery, and let termination supersede query cancel.
   ;; A queued helper becomes a no-op if a cooperative check delivered it first.
   ;; A failed backend keeps its original WAL error; other backends still terminate.
   ;; Likewise, let the cold-cleanup owner deliver its error before process exit.
   (when (and backend (backend-termination-pending backend)
+             (not (eq backend *exiting-backend*))
              (not (backend-wal-failure backend))
              (not (eq backend *physical-slot-cold-cleanup-owner*)))
     (setf (backend-termination-pending backend) nil

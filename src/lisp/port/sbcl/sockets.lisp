@@ -47,7 +47,7 @@ spinning at full speed while it retries."
    :buffering :full))
 
 (defun close-connection (sock stream)
-  (when stream
-    (ignore-errors (finish-output stream))
-    (ignore-errors (close stream)))
+  "Release the endpoint after the caller's final output attempt.
+An interrupted flush must not be retried while retiring the socket."
+  (when stream (ignore-errors (close stream :abort t)))
   (ignore-errors (sb-bsd-sockets:socket-close sock)))

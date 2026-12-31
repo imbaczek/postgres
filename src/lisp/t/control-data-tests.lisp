@@ -349,7 +349,7 @@
                         (lambda ()
                           (setf pg::*physical-slot-cold-cleanup-owner* backend)
                           (sb-thread:signal-semaphore waiting))))
-                  (pg::with-live-operation-cold-cleanup-fallback
+                  (pg::with-live-operation-cleanup-fallback
                       ((not (sb-thread:holding-mutex-p pg::*live-operation-lock*)))
                     (pg::with-live-operation-internal (nil) :wrong-lane)))))))
       (unwind-protect

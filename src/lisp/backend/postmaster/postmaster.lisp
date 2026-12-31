@@ -454,6 +454,10 @@ are killed abruptly."
            (wal-sender-request-stopping)
            (wal-sender-shutdown-terminate-nonparticipants))
          (terminate-all-backends))
+     ;; A teardown can be waiting before registration or after removal.
+     ;; The per-backend wakeups above do not reach those connections.
+     (sb-thread:with-mutex (*live-operation-lock*)
+       (sb-thread:condition-broadcast *live-operation-cv*))
      (maybe-finish-shutdown))
     ((eql mode +immediate-shutdown+)
      (admin-log "received immediate shutdown request")

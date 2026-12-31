@@ -3207,6 +3207,189 @@ DROP VIEW IF EXISTS v, w CASCADE")
         (rove:ok (zerop *live-operation-count*))
         (rove:ok (zerop (hash-table-count *live-operation-backend-counts*))))))
 
+(defun request-empty-registry-shutdown ()
+  "Exercise the shutdown broadcast with no backend to interrupt individually."
+  (let ((*managed-worker-slots* nil)
+        (*managed-worker-registration-closed-p* nil)
+        (*wal-ready* nil)
+        (*wal-sender-shutdown-plan* nil)
+        (*shutdown* +no-shutdown+)
+        (*backend-registry* (make-hash-table))
+        (*n-connections* 1)
+        (*error-output* (make-string-output-stream)))
+    (process-shutdown-request +fast-shutdown+)))
+
+(defun exercise-connection-exit-wait (mode)
+  "Put the connection at the reload gate before requesting termination."
+  (let* ((backend (unless (eq mode :unregistered) (make-backend :pid 987052)))
+         (waiting (sb-thread:make-semaphore))
+         (gate (sb-thread:make-mutex))
+         (cv (sb-thread:make-waitqueue))
+         (reopened (sb-thread:make-semaphore))
+         (observed nil)
+         (actor
+           (sb-thread:make-thread
+            (lambda ()
+              (let* ((*live-operation-lock* gate)
+                     (*live-operation-cv* cv)
+                     (*live-operation-admission-open* nil)
+                     (*live-operation-drain-open* nil)
+                     (*live-operation-terminal-shutdown* nil)
+                     (*live-operation-count* 0)
+                     (*live-operation-backend-counts* (make-hash-table :test #'eq))
+                     (*live-operation-cleanup-backends* nil)
+                     (*live-operation-depth* 0)
+                     (*backend-registry* (make-hash-table))
+                     (*n-backends* 0)
+                     (*n-connections* 3)
+                     (*shutdown* 0)
+                     (*shutdown-abandoned-backends* nil)
+                     (*backend* backend)
+                     (out (make-string-output-stream))
+                     (*live-operation-admission-wait-hook*
+                       (lambda ()
+                         ;; The driver cannot take the gate mutex to terminate us
+                         ;; until CONDITION-WAIT has actually released it.
+                         (unless (eq mode :admin)
+                           (setf *shutdown* +fast-shutdown+))
+                         (sb-thread:signal-semaphore waiting))))
+                (when backend
+                  (setf (backend-thread backend) sb-thread:*current-thread*)
+                  (register-backend backend))
+                (handler-case
+                    (progn
+                      (when (eq mode :transaction)
+                        (setf (backend-xid backend) 456)
+                        (let ((*exiting-backend* backend))
+                          (retire-connection-transaction)))
+                      (finish-backend-connection backend nil out)
+                      (list :connections *n-connections*
+                            :retired (and (zerop *n-backends*) (zerop (hash-table-count *backend-registry*))
+                                          (or (null backend) (null (backend-thread backend)))
+                                          (not (open-stream-p out)))
+                            :credits *live-operation-count*
+                            :handoff (equal *shutdown-abandoned-backends* (when (eq mode :transaction) (list backend)))
+                            :reopened *live-operation-admission-open*
+                            :deferred observed))
+                  (error (e) (princ-to-string e))))))))
+    (let ((*live-operation-lock* gate)
+          (*live-operation-cv* cv))
+      (unwind-protect
+           (progn
+             (assert (sb-thread:wait-on-semaphore waiting :timeout 5))
+             (if backend (terminate-backend backend) (request-empty-registry-shutdown))
+             (when (eq mode :admin)
+               ;; An ordinary termination must wait for reload to reopen the gate.
+               ;; Queue this action after the termination callback.
+               (sb-thread:interrupt-thread
+                actor
+                (lambda ()
+                  (setf observed (and (backend-termination-pending backend)
+                                      (not *live-operation-admission-open*))
+                        *live-operation-admission-open* t)
+                  (sb-thread:signal-semaphore reopened)))
+               (assert (sb-thread:wait-on-semaphore reopened :timeout 5))
+               (sb-thread:with-mutex (gate)
+                 (sb-thread:condition-broadcast cv)))
+             (sb-thread:join-thread actor :timeout 5 :default :timeout))
+        (when (sb-thread:thread-alive-p actor)
+          (sb-thread:terminate-thread actor)
+          (sb-thread:join-thread actor :default nil))))))
+
+(rove:deftest termination-while-waiting-for-connection-cleanup
+    (dolist (mode '(:admin :fast :transaction :unregistered))
+      (let ((admin (eq mode :admin)))
+        (rove:ok (equal (exercise-connection-exit-wait mode)
+                        (list :connections 2 :retired t :credits 0 :handoff t
+                              :reopened admin :deferred admin))
+                 (symbol-name mode)))))
+
+(defclass exit-test-stream (sb-gray:fundamental-binary-output-stream)
+  ((bytes :initform (make-payload) :reader exit-stream-bytes)
+   (flushing :initarg :flushing :initform nil :reader exit-stream-flushing)
+   (flushes :initform 0 :accessor exit-stream-flushes)
+   (flushed-p :initform nil :accessor exit-stream-flushed-p)
+   (aborted-p :initform nil :accessor exit-stream-aborted-p)))
+
+(defmethod sb-gray:stream-write-sequence ((stream exit-test-stream) sequence
+                                          &optional (start 0) end)
+  (payload-push (exit-stream-bytes stream) (subseq sequence start end))
+  sequence)
+
+(defmethod sb-gray:stream-finish-output ((stream exit-test-stream))
+  (incf (exit-stream-flushes stream))
+  (when (exit-stream-flushing stream)
+    (sb-thread:signal-semaphore (exit-stream-flushing stream))
+    (sb-thread:wait-on-semaphore (sb-thread:make-semaphore) :timeout 10))
+  (setf (exit-stream-flushed-p stream) t))
+
+(defmethod close :before ((stream exit-test-stream) &key abort)
+  (setf (exit-stream-aborted-p stream) abort))
+
+(defun interrupt-connection-flush ()
+  (let* ((backend (make-backend))
+         (flushing (sb-thread:make-semaphore))
+         (stream (make-instance 'exit-test-stream :flushing flushing))
+         (actor
+           (sb-thread:make-thread
+            (lambda ()
+              (let ((*n-connections* 3))
+                (setf (backend-thread backend) sb-thread:*current-thread*)
+                (finish-backend-connection backend nil stream)
+                *n-connections*)))))
+    (unwind-protect
+         (progn
+           (assert (sb-thread:wait-on-semaphore flushing :timeout 5))
+           (terminate-backend backend)
+           (list (sb-thread:join-thread actor :timeout 5 :default :timeout)
+                 (exit-stream-flushes stream)
+                 (exit-stream-flushed-p stream)
+                 (exit-stream-aborted-p stream)
+                 (open-stream-p stream)
+                 (backend-thread backend)))
+      (when (sb-thread:thread-alive-p actor)
+        (sb-thread:terminate-thread actor)
+        (sb-thread:join-thread actor :default nil)))))
+
+(rove:deftest termination-can-interrupt-the-final-flush
+    (rove:ok (equal (interrupt-connection-flush) '(2 1 nil t nil nil))))
+
+(rove:deftest termination-preserves-the-selected-error
+    (dolist (code '("57P01" "28000"))
+      (let* ((pending (string= code "57P01"))
+             (backend (make-backend :thread sb-thread:*current-thread* :termination-pending pending))
+             (*before-frontend-message*
+               (unless pending
+                 (lambda (stream)
+                   (declare (ignore stream))
+                   (terminate-backend backend))))
+             (stream (make-instance 'exit-test-stream))
+             (*n-connections* 3)
+             (failure (make-condition 'pg-error :severity "FATAL" :sqlstate code :message "first failure")))
+        (finish-backend-connection backend nil stream failure)
+        (let ((bytes (exit-stream-bytes stream)))
+          (rove:ok (and (>= (length bytes) 5)
+                        (= (char-code #\E) (aref bytes 0))
+                        (= (bytes-to-u32 bytes 1) (1- (length bytes)))
+                        (search (string->bytes (concatenate 'string "C" code)) bytes)
+                        (search (string->bytes "Mfirst failure") bytes))
+                   code))
+        (rove:ok (exit-stream-flushed-p stream))
+        (rove:ok (not (open-stream-p stream)))
+        (rove:ok (= *n-connections* 2)))))
+
+(rove:deftest blocked-final-error-times-out-before-unregister
+    (let ((backend (make-backend :thread sb-thread:*current-thread*))
+          (stream (make-instance 'exit-test-stream :flushing (sb-thread:make-semaphore)))
+          (*n-connections* 3))
+      (finish-backend-connection backend nil stream (make-condition 'pg-error :severity "FATAL"))
+      (rove:ok (plusp (length (exit-stream-bytes stream))))
+      (rove:ok (= (exit-stream-flushes stream) 1))
+      (rove:ok (not (exit-stream-flushed-p stream)))
+      (rove:ok (exit-stream-aborted-p stream))
+      (rove:ok (null (backend-thread backend)))
+      (rove:ok (= *n-connections* 2))))
+
 (rove:deftest select-portal-connection-finish-invalidates-before-retirement
     (call-with-select-portal-test
      (lambda (stream)

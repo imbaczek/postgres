@@ -2,13 +2,32 @@
 
 (in-package #:pg)
 
-(defun finish-backend-connection (backend sock stream)
+(defun finish-connection-output (backend stream failure)
+  "Try the selected error once, even after a second termination request.
+Bound the final error write in case the peer stopped reading. Ordinary flushes
+stay interruptible and never get retried by CLOSE."
+  (when stream
+    (handler-case
+        (if failure
+            ;; Keep the chosen error even if another die request arrives at
+            ;; the first byte. A timeout can still break a blocked write.
+            (sb-ext:with-timeout 1
+              (send-error-response stream failure)
+              (finish-output stream))
+            (let ((*exiting-backend* nil))
+              (deliver-backend-termination backend)
+              (finish-output stream)))
+      ((or error sb-ext:timeout) () nil))))
+
+(defun finish-backend-connection (backend sock stream &optional failure)
   "Finish through the backend's captured cleanup lane.
 Always unregister after backend cleanup, even if cleanup exits abnormally, and
 finish outer connection accounting after unregistering."
   (with-live-operation-backend-shutdown-cleanup (backend)
     (unwind-protect
-         (close-connection sock stream)
+         (unwind-protect
+              (finish-connection-output backend stream failure)
+           (close-connection sock stream))
       ;; Install accounting before unregistering: a concurrent administrator may
       ;; have retained this backend from a registry lookup and interrupt it
       ;; immediately after removal. Keep both transitions indivisible to that
@@ -49,9 +68,22 @@ finish outer connection accounting after unregistering."
           (read-startup-until-ready stream))
       (sb-sys:deadline-timeout () nil))))
 
+(defun retire-connection-transaction ()
+  "Abort under admission or leave the session for MAIN to retire after fast shutdown.
+Cold slot reconciliation requires an unclean exit. The slot owner signals
+that exit after connection teardown. Startup recovers the open transactions."
+  (when (and *backend* (backend-session-has-transaction-p *backend*))
+    (with-live-operation-cleanup-fallback
+        ((unless *physical-slot-cold-cleanup-owner*
+           (postmaster-remember-abandoned-backend *backend*)))
+      (with-live-operation-transaction-drain
+        (end-backend-session)))))
+
 (defun handle-connection (sock)
   (let ((stream nil)
-        (backend nil))
+        (backend nil)
+        (failure nil)
+        (*exiting-backend* nil))
     (unwind-protect
          (handler-case
              (progn
@@ -69,57 +101,31 @@ finish outer connection accounting after unregistering."
                      (*sql-search-path-cache* '(nil))
                      (*sql-regex-cache* nil)
                      (*sql-regex-scratch* nil))
-                 (setf backend *backend*)
-                 ;; Track the connection before any blocking startup read so
-                 ;; fast shutdown can interrupt a client stalled in its first
-                 ;; header. CancelRequest removes this provisional backend once
-                 ;; its request code is known.
-                 (register-backend backend)
-                 ;; A dropped connection must not strand an open transaction.
+                 ;; Publish only after installing the cleanup guard. The active
+                 ;; binding unwinds before transaction and connection teardown.
+                 (setf backend *backend* *exiting-backend* backend)
                  (unwind-protect
-                      (let ((body (receive-client-startup stream)))
-                        (when body
-                          (when *dead-end-startup-p*
-                            (ereport-fatal "53300" "sorry, too many clients already"))
-                          (setf (backend-client-hostname backend) (startup-client-hostname sock))
-                          (when (eq (process-startup stream body) :authentication-timeout)
-                            (return-from handle-connection))
-                          ;; Use the startup identity even if the source changed before registration.
-                          (when (backend-replication-mode *backend*)
-                            (wal-sender-register *backend* (backend-replication-source-id *backend*)))
-                          ;; Reuse this backend's registered protocol state across frames.
-                          ;; Connection teardown remains responsible for retiring it.
-                          (let ((*extended-query-state* (extended-query-state-for-backend backend)))
-                            (backend-loop stream))))
-                   ;; Fast teardown cannot wait behind a closed reload gate.
-                   ;; MAIN retires its captured transaction after all clients exit.
-                   (when (and *backend*
-                              (or (backend-xid *backend*)
-                                  (not (eq (backend-state *backend*) :idle))))
-                     (cond
-                       (*physical-slot-cold-cleanup-owner* nil)
-                       ((>= (shutdown-mode) +fast-shutdown+)
-                        (postmaster-remember-abandoned-backend *backend*))
-                       (t
-                        (with-live-operation-cold-cleanup-fallback ()
-                          (with-live-operation-transaction-drain
-                            (end-backend-session)))))))))
-           (pg-error (e)
-             (with-live-operation-backend-shutdown-cleanup (backend)
-               (when stream (ignore-errors (send-error-response stream e)))))
-           (error (e)
-             (with-live-operation-backend-shutdown-cleanup (backend)
-               (when stream
-                 (ignore-errors
-                  (send-error-response
-                   stream
-                   (make-condition 'pg-error :sqlstate "XX000"
-                                             :message (princ-to-string e))))))))
-      ;; Send the final error and close the socket *before* unregistering:
-      ;; during a fast shutdown the last connection's CONNECTION-FINISHED exits
-      ;; the process, and the client must still receive its FATAL.
+                      (let ((*exiting-backend* nil))
+                        ;; Startup reads must remain interruptible during shutdown.
+                        (register-backend backend)
+                        (let ((body (receive-client-startup stream)))
+                          (when body
+                            (when *dead-end-startup-p*
+                              (ereport-fatal "53300" "sorry, too many clients already"))
+                            (setf (backend-client-hostname backend) (startup-client-hostname sock))
+                            (when (eq (process-startup stream body) :authentication-timeout)
+                              (return-from handle-connection))
+                            ;; Use the startup identity even if the source changed before registration.
+                            (when (backend-replication-mode *backend*)
+                              (wal-sender-register *backend* (backend-replication-source-id *backend*)))
+                            ;; Reuse this backend's registered protocol state across frames.
+                            ;; Connection teardown remains responsible for retiring it.
+                            (let ((*extended-query-state* (extended-query-state-for-backend backend)))
+                              (backend-loop stream)))))
+                   (retire-connection-transaction))))
+           (error (e) (setf failure e)))
       (unwind-protect
-           (finish-backend-connection backend sock stream)
+           (finish-backend-connection backend sock stream failure)
         (request-cold-slot-reconciliation-exit backend)))))
 
 (defun serve (host port)

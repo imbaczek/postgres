@@ -548,6 +548,11 @@ Run outside publication locks, clean up the transaction, then handle the outcome
       (set-backend-state *backend* :aborted)))
   (values))
 
+(defun backend-session-has-transaction-p (backend)
+  (or (backend-xid backend)
+      (backend-virtual-reader-xid backend)
+      (not (eq (backend-state backend) :idle))))
+
 (defun end-backend-session ()
   "Abort any transaction still open when a client disconnects.
 
@@ -558,9 +563,7 @@ reclaimable. Idle maintenance readers must also release their virtual XID
 and relation registrations."
   (when *backend*
     (unwind-protect
-         (when (or (backend-xid *backend*)
-                   (backend-virtual-reader-xid *backend*)
-                   (not (eq (backend-state *backend*) :idle)))
+         (when (backend-session-has-transaction-p *backend*)
            (abort-transaction))
       (wal-cleanup-backend-physical-slots *backend*))))
 

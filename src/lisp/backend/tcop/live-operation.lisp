@@ -74,16 +74,25 @@ admission remains closed; the terminal fence closes every lane."
      :drain)
     (t nil)))
 
-(defvar *live-operation-cold-cleanup-escape* nil)
+(defvar *live-operation-cleanup-escape* nil)
 
-(defmacro with-live-operation-cold-cleanup-fallback ((&body fallback) &body body)
+(defun live-operation-cleanup-bypass-p ()
+  "A frozen sender must wait for its own drain lane even during fast shutdown."
+  (or *physical-slot-cold-cleanup-owner*
+      (and (not *live-operation-shutdown-drain-check*)
+           (fboundp 'shutdown-terminates-backends-p)
+           (shutdown-terminates-backends-p))))
+
+(defmacro with-live-operation-cleanup-fallback ((&body fallback) &body body)
+  "Decide before admission and again on each wake. FALLBACK runs outside
+the gate mutex and only before BODY has acquired an admission credit."
   (let ((done (gensym "CLEANUP-DONE-"))
         (wait (gensym "CLEANUP-WAIT-")))
     `(block ,done
        (block ,wait
          (flet ((escape () (return-from ,wait)))
-           (when *physical-slot-cold-cleanup-owner* (escape))
-           (let ((*live-operation-cold-cleanup-escape* #'escape))
+           (when (live-operation-cleanup-bypass-p) (escape))
+           (let ((*live-operation-cleanup-escape* #'escape))
              (return-from ,done (progn ,@body)))))
        ,@fallback)))
 
@@ -92,8 +101,8 @@ admission remains closed; the terminal fence closes every lane."
     (error "parked callbacks cannot enter live operations"))
   (with-live-operation-lock
     ;; Cleanup admission disables these checks so resource retirement can finish.
-    (loop do (when (and *live-operation-cold-cleanup-escape* *physical-slot-cold-cleanup-owner*)
-               (funcall *live-operation-cold-cleanup-escape*))
+    (loop do (when (and *live-operation-cleanup-escape* (live-operation-cleanup-bypass-p))
+               (funcall *live-operation-cleanup-escape*))
              (when (and *live-operation-check-cancel-p*
                         backend
                         (or (backend-termination-pending backend)
@@ -597,7 +606,7 @@ The primary finalizer separately holds reload exclusion."
                             (let ((*live-operation-depth* (1+ *live-operation-depth*))
                                   (*live-operation-current-lane* ,admitted)
                                   (*live-operation-current-token* ,token)
-                                  (*live-operation-cold-cleanup-escape* nil))
+                                  (*live-operation-cleanup-escape* nil))
                               (progn ,@body)))
                        (leave-live-operation ,backend ,token)))))
                ;; A failed attempt holds no credit. Recheck under the mutex
@@ -673,28 +682,33 @@ lane must not run query or storage work."
                                  (progn ,@body)))
                           (leave-live-operation ,backend)))))))))))))
 
+(defun capture-shutdown-drain-check ()
+  (when (fboundp 'wal-sender-shutdown-cleanup-check)
+    (wal-sender-shutdown-cleanup-check *backend*)))
+
+(defun captured-backend-cleanup-p ()
+  (and *backend*
+       (or (member *backend* *live-operation-cleanup-backends* :test #'eq)
+           (member *backend* *live-operation-drain-backends* :test #'eq))))
+
 (defmacro with-live-operation-captured-backend-cleanup (&body body)
   "Run backend bookkeeping for a session connected when reload closed admission."
   `(let ((*live-operation-shutdown-drain-check*
-           (or (and (fboundp 'wal-sender-shutdown-cleanup-check)
-                    (wal-sender-shutdown-cleanup-check *backend*))
-               *live-operation-shutdown-drain-check*)))
-     (with-live-operation-internal
-         ((and *backend*
-               (or (member *backend* *live-operation-cleanup-backends* :test #'eq)
-                   (member *backend* *live-operation-drain-backends* :test #'eq))))
+           (or (capture-shutdown-drain-check) *live-operation-shutdown-drain-check*)))
+     (with-live-operation-internal ((captured-backend-cleanup-p))
        ,@body)))
 
 (defmacro with-live-operation-backend-shutdown-cleanup ((backend) &body body)
-  "Bind BACKEND while admitting its shutdown and teardown cleanup."
-  `(let ((*backend* ,backend))
-     (with-live-operation-cold-cleanup-fallback ((progn ,@body))
-       (let ((*live-operation-shutdown-drain-check*
-               (and (fboundp 'wal-sender-shutdown-cleanup-check)
-                    (wal-sender-shutdown-cleanup-check *backend*))))
-         (if *live-operation-shutdown-drain-check*
-             (with-live-operation-internal (nil) ,@body)
-             (with-live-operation-shutdown-cleanup ,@body))))))
+  "Admit final I/O and bookkeeping for a backend that has left command processing."
+  `(let* ((*backend* ,backend)
+          (*exiting-backend* *backend*)
+          (*live-operation-shutdown-drain-check*
+            (unless *physical-slot-cold-cleanup-owner* (capture-shutdown-drain-check))))
+     (with-live-operation-cleanup-fallback ((progn ,@body))
+       ;; A frozen sender may use only its designated shutdown lane during drain.
+       (with-live-operation-internal
+           ((and (not *live-operation-shutdown-drain-check*) (captured-backend-cleanup-p)))
+         ,@body))))
 
 (defmacro with-live-operation-query-state-cleanup (&body body)
   "Clear query admission state without waiting during backend-terminating shutdown."
