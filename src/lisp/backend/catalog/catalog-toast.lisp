@@ -604,9 +604,7 @@ partial deletion cannot commit."
                 (offnum (third entry))
                 (page (funcall read-page block))
                 (tuple (when page
-                         (with-live-page-item (page offnum offset length)
-                           (heapam-deform-page-item page block offnum offset length
-                                                    *toast-chunk-columns* t '(2))))))
+                         (heapam-deform-page-item page block offnum *toast-chunk-columns* t '(2)))))
            (when tuple
              (let* ((values (htup-values tuple))
                     (chunk-id (aref values 0))

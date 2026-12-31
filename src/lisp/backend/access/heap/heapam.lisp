@@ -134,3 +134,45 @@ leaving the compressed payload and the TOAST descriptor shared."
   "Reserve a null bitmap only when the tuple actually contains SQL NULL."
   (maxalign (+ +size-of-heap-tuple-header+
                (if (find +null+ values :test #'eq) (ceiling (length values) 8) 0))))
+
+(declaim (inline heap-tuple-area-start check-heap-item-bounds))
+
+(defun heap-tuple-area-start (page)
+  "Check the header before fetching any line pointer. Also return the slot count."
+  (declare (inline page-lower page-upper page-u16))
+  (unless (= (length page) +blcksz+)
+    (ereport "XX001" "invalid heap page size"))
+  (let ((lower (page-lower page))
+        (upper (page-upper page)))
+    (unless (slotted-page-bounds-p lower upper (page-u16 page +pd-special-off+))
+      (ereport "XX001" "invalid heap page bounds"))
+    (values (the (unsigned-byte 16) upper) (line-pointer-count-for-lower lower))))
+
+(defun check-heap-item-bounds (upper offset length)
+  "Require a complete tuple header and an extent within the verified tuple area."
+  (declare (type fixnum upper))
+  (unless (and (>= length +size-of-heap-tuple-header+)
+               (<= upper offset)
+               (<= (+ offset length) +blcksz+))
+    (ereport "XX001" "invalid heap tuple bounds")))
+
+(defmacro with-live-heap-item ((page offnum offset length &optional bounds) &body body)
+  "Visit a normal slot after checking the page header and tuple extent.
+BOUNDS (upper count) may be cached only while PAGE remains unchanged."
+  (let ((image (gensym "PAGE-")) (start (gensym "UPPER-")) (slots (gensym "SLOTS-")))
+    `(let ((,image ,page))
+       (declare (inline page-get-lp page-u32))
+       (multiple-value-bind (,start ,slots)
+           ,(if bounds `(values ,@bounds) `(heap-tuple-area-start ,image))
+         (with-live-page-item (,image ,offnum ,offset ,length ,slots)
+           (check-heap-item-bounds ,start ,offset ,length)
+           ,@body)))))
+
+(defmacro do-live-heap-items ((page offnum offset length &optional pin-page-p) &body body)
+  "Scan normal slots of an immutable page, validating each extent before BODY."
+  (let ((image (gensym "PAGE-")) (upper (gensym "UPPER-")))
+    `(let* ((,image ,page) (,upper (heap-tuple-area-start ,image)))
+       (declare (inline page-get-lp page-u32 page-lp-count page-lower page-u16))
+       (do-live-page-items (,image ,offnum ,offset ,length ,pin-page-p)
+         (check-heap-item-bounds ,upper ,offset ,length)
+         ,@body))))

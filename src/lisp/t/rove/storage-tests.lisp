@@ -367,7 +367,7 @@ introduce alignment padding after the two-byte prefix."
          (let* ((page (buf-read node 0))
                 (start (page-get-lp page 1)))
            (flet ((read-entry ()
-                    (heapam-deform-page-item page 0 1 start (length tuple) #() nil nil xid)))
+                    (heapam-deform-page-item page 0 1 #() nil nil xid)))
              (rove:ok (= xid (htup-xmin (read-entry))))
              (page-set-u16 page (+ start +heap-tuple-infomask-off+) +heap-xmin-invalid+)
              (rove:ok (null (read-entry)) "a rolled-back own insert stays invisible")))))))
@@ -1699,6 +1699,81 @@ introduce alignment padding after the two-byte prefix."
       (heapam-scan-page page 0 columns snapshot
                         (lambda (tuple) (push (aref (htup-values tuple) 0) seen)))
       (rove:ok (equal seen '("visible")) "invisible tuple attributes are not read")))
+
+(cl-spec:defproperty live-heap-item-extent
+    ((k (range integer 0 128)) (size (range integer 0 128)))
+  (:about with-live-heap-item check-heap-item-bounds)
+  (:trials (:normal 150))
+  (let* ((page (page-init (make-page)))
+         (slot (page-add-item page (make-array 96 :element-type '(unsigned-byte 8)
+                                                  :initial-element 0)))
+         (offset (- (length page) k))
+         (valid (and (>= k size +size-of-heap-tuple-header+)
+                     (>= offset (page-upper page)))))
+    (page-set-lp page slot offset +lp-normal+ size)
+    (if valid
+        (with-live-heap-item (page slot start width)
+          (and (= start offset) (= size width)))
+        (signals-sqlstate-p "XX001" (with-live-heap-item (page slot start size) t)))))
+
+(rove:deftest heap-readers-check-normal-slots-before-visibility
+    (unit-check-property 'live-heap-item-extent)
+  (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))
+         (page (page-init (make-page)))
+         (bytes (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 0))
+         (slot (page-add-item page bytes))
+         (start (page-get-lp page slot))
+         (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
+         (keys (make-array 1 :element-type '(signed-byte 32))))
+    ;; These extents must fail even if the invalid xmin would hide the row.
+    (page-set-u16 page (+ start +heap-tuple-infomask-off+) +heap-xmin-invalid+)
+    (loop for (off len) in (list (list start (1- +size-of-heap-tuple-header+))
+                                 (list (1- start) (length bytes))
+                                 (list start (1+ (- (length page) start)))
+                                 (list (length page) (length bytes)))
+          do (page-set-lp page slot off +lp-normal+ len)
+             (rove:ok (signals-sqlstate-p "XX001"
+                                          (heapam-deform-page-item page 0 slot columns)))
+             (rove:ok (signals-sqlstate-p "XX001"
+                                          (funcall (make-visible-heap-page-reader page columns snapshot :int4))))
+             (rove:ok (signals-sqlstate-p "XX001"
+                                          (heapam-scan-page page 0 columns snapshot #'identity)))
+             (rove:ok (signals-sqlstate-p "XX001"
+                                          (map-visible-int4-page-key-batches page snapshot nil (list nil) keys #'values))))
+    (page-mark-dead page slot)
+    (rove:ok (null (with-live-heap-item (page slot off len) t)))
+    ;; No candidate, even a dead one, may read a line pointer before
+    ;; the page's directory has been bounded.
+    (dolist (bad (list (1+ +size-of-page-header+) (1+ +blcksz+) #xffff))
+      (setf (page-lower page) bad)
+      (rove:ok (signals-sqlstate-p "XX001"
+                                   (heapam-deform-page-item page 0 3000 columns)))
+      (rove:ok (signals-sqlstate-p "XX001"
+                                   (make-visible-heap-page-reader page columns snapshot :int4)))
+      (rove:ok (signals-sqlstate-p "XX001"
+                                   (heapam-scan-page page 0 columns snapshot #'identity))))))
+
+(rove:deftest heap-scan-refreshes-bounds-and-proof-on-each-pin
+    (let* ((a (page-init))
+           (b (page-init))
+           (columns (vector (make-pg-column :attnum 1 :type :int4)))
+           (tuple (form-heap-tuple #(1) columns +frozen-xid+ 0 0 0 0))
+           (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1)))
+      (page-add-item a tuple)
+      (page-add-item b tuple)
+      (page-add-item b tuple)
+      (let ((state (prepare-heap-page-scan a)))
+        (rove:ok (with-visible-heap-item (a 1 off len mask) (snapshot state nil) t))
+        (rove:ok (eql +frozen-xid+ (heap-page-visibility-cached-xmin state)))
+        (rove:ok (eq state (prepare-heap-page-scan b state)))
+        (rove:ng (heap-page-visibility-cached-xmin state))
+        (rove:ok (with-visible-heap-item (b 2 off len mask) (snapshot state nil) t))
+        (page-set-lp a 1 (page-upper b) +lp-normal+ (length tuple))
+        (prepare-heap-page-scan a state)
+        (rove:ok (= 1 (heap-page-scan-count state)))
+        (rove:ng (with-visible-heap-item (a 2 off len mask) (snapshot state nil) t))
+        (rove:ok (signals-sqlstate-p "XX001"
+                                     (with-visible-heap-item (a 1 off len mask) (snapshot state nil) t))))))
 
 (rove:deftest int4-page-scan-preserves-null-and-visibility
     (let* ((columns (vector (make-pg-column :name "k" :type :int4 :attnum 1)))

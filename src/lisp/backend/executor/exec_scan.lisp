@@ -68,10 +68,10 @@ Only the caller evaluates the full predicate on each visible tuple."
                         (let ((row (index-only-recheck-current-values proof cursor layout)))
                           (if row
                               (deliver block offset row)
-                              (let ((tuple (heapam-deform-page-item
-                                            page block offset tuple-start tuple-length
-                                            (pg-class-columns table) nil nil
-                                            (and *backend* (backend-xid *backend*)))))
+                              (let ((tuple (deform-live-heap-item
+                                               page block offset tuple-start tuple-length
+                                             (pg-class-columns table) nil nil
+                                             (and *backend* (backend-xid *backend*)))))
                                 (deliver-select-tuple table tuple snapshot callback)))))))
              (if (btree-index-p index)
                  (with-select-btree-cursor (cursor lease)
@@ -100,8 +100,8 @@ Only the caller evaluates the full predicate on each visible tuple."
 (defun scan-select-bitmap (table path snapshot callback environment)
   "The push executor expects a heap tuple with its original physical identity."
   (do-visible-bitmap-tuples (page offset length infomask block offnum) (table path snapshot environment)
-    (let ((tuple (heapam-deform-page-item page block offnum offset length (pg-class-columns table)
-                                          nil nil (and *backend* (backend-xid *backend*)))))
+    (let ((tuple (deform-live-heap-item page block offnum offset length (pg-class-columns table)
+                   nil nil (and *backend* (backend-xid *backend*)))))
       (when (eq :stop (deliver-select-tuple table tuple snapshot callback)) (return :stop)))))
 
 (defun scan-select-path (table relfilenode path snapshot callback

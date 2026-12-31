@@ -123,17 +123,12 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
   "Apply BODY to each accepted scalar on one page, preserving visibility
 and fallback decoding without a per-row callback for the consumer."
   (assert (every #'symbolp (list value page snapshot my-xid cache read-value fallback)))
-  (let ((state (gensym)) (offnum (gensym)) (offset (gensym)) (length (gensym))
-                         (visible (gensym)) (infomask (gensym)))
-    `(let ((,state (make-heap-page-visibility ,cache)))
-       (declare (dynamic-extent ,state))
-       (do-live-page-items (,page ,offnum ,offset ,length t)
-         (multiple-value-bind (,visible ,infomask)
-             (heap-page-item-visibility ,page ,offset ,snapshot ,my-xid ,state)
-           (when ,visible
-             (let ((,value (read-visible-scalar-value ,read-value ,fallback ,page ,offset
-                                                      (+ ,offset ,length) ,infomask)))
-               (when ,value ,@body))))))))
+  (let ((offnum (gensym)) (offset (gensym)) (length (gensym)) (infomask (gensym)))
+    `(do-visible-heap-items (,page ,offnum ,offset ,length ,infomask)
+         (,snapshot ,my-xid ,cache t)
+       (let ((,value (read-visible-scalar-value ,read-value ,fallback ,page ,offset
+                                                (+ ,offset ,length) ,infomask)))
+         (when ,value ,@body)))))
 
 (defun bind-integer-scalar-page-reader (columns slot bindings)
   "Read the projected field once when all remaining tests use it.

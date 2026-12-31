@@ -118,7 +118,7 @@ or an interrupted descent."
 
 (defstruct (bitmap-heap (:constructor %make-bitmap-heap (map stats)))
   map stats (handle (make-buf-page-handle)) (next-block 0 :type fixnum) (slot nil :type (or null fixnum))
-  (from 1 :type (unsigned-byte 16)) (limit 0 :type (unsigned-byte 16)) visibility (terminal-cache (make-clog-terminal-status-cache)))
+  (from 1 :type (unsigned-byte 16)) visibility (terminal-cache (make-clog-terminal-status-cache)))
 
 (defun open-bitmap-heap (table path snapshot environment budget &optional stats node observer)
   "Finish construction before exposing the first TID, including on
@@ -144,7 +144,7 @@ ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
 
 (defun bitmap-heap-next-page (scan)
   (declare (type bitmap-heap scan))
-  (with-slots (map stats handle next-block slot from limit visibility) scan
+  (with-slots (map stats handle next-block slot from visibility) scan
     (let ((owner (tid-bitmap-owner map)))
       (when (buf-page-handle-page handle) (buf-release-page handle))
       (loop
@@ -156,8 +156,8 @@ ALL_PAGES fallback. The enclosing scan owns heap and snapshot admission."
             (when page
               (when stats
                 (if exact (incf (bitmap-scan-stats-exact stats)) (incf (bitmap-scan-stats-lossy stats))))
-              (setf slot exact from 1 limit (page-lp-count page)
-                    visibility (reset-heap-page-visibility visibility))
+              (setf slot exact from 1
+                    visibility (prepare-heap-page-scan page visibility))
               (return page))))))))
 
 (declaim (sb-ext:maybe-inline bitmap-heap-next))
@@ -171,18 +171,19 @@ Heap-only updates would require following HOT chains here as in
 heapam_handler.c before treating an exact offset as exhausted."
   (declare (type bitmap-heap scan)
            (inline page-get-lp page-u16 page-u32 page-lower page-upper))
-  (with-slots (map handle next-block slot from limit visibility terminal-cache) scan
+  (with-slots (map handle next-block slot from visibility terminal-cache) scan
     (let ((owner (tid-bitmap-owner map)))
       (loop
-        (when (> from limit)
+        (when (or (null visibility) (> from (heap-page-scan-count visibility)))
           (unless (bitmap-heap-next-page scan) (return)))
-        (let ((offnum (if slot (the (or null (unsigned-byte 16)) (tbm-next-offset map slot from)) from))
+        (let ((limit (heap-page-scan-count visibility))
+              (offnum (if slot (the (or null (unsigned-byte 16)) (tbm-next-offset map slot from)) from))
               (page (the (simple-array (unsigned-byte 8) (*)) (buf-page-handle-page handle))))
           (if (or (not offnum) (> offnum limit))
               (setf from (1+ limit))
               (progn
                 (setf from (1+ offnum))
-                (with-visible-heap-item (page offnum offset length infomask limit)
+                (with-visible-heap-item (page offnum offset length infomask)
                     ((tbm-owner-snapshot owner) visibility terminal-cache)
                   (when (bitmap-heap-stats scan)
                     (incf (bitmap-scan-stats-rechecked (bitmap-heap-stats scan))))

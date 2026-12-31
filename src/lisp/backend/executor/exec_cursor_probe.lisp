@@ -147,8 +147,7 @@ The caller must check the actual value against the indexed width."
   "Copy a single visible result before releasing the heap page and sending any output."
   (with-buf-read-page (page (pg-class-relfilenode table) block)
     (when page
-      (with-live-page-item (page offnum offset length)
-        (check-heap-item-bounds page offset length)
+      (with-live-heap-item (page offnum offset length)
         (when (heap-page-item-visible-p page offset *current-snapshot*)
           (let ((row (decode-visible-index-row
                       page offset (+ offset length) (page-u16 page (+ offset +heap-tuple-infomask-off+))

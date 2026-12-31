@@ -28,9 +28,8 @@ With OWNED-P, BODY must keep the private page local to the edit."
        (with-heap-page-lock (,relfilenode-value ,block-value)
          (let ((,page-value (buf-read ,relfilenode-value ,block-value)))
            (when ,page-value
-             (with-live-page-item (,page-value ,offnum-value
+             (with-live-heap-item (,page-value ,offnum-value
                                                ,tuple-offset ,tuple-length)
-               (check-heap-item-bounds ,page-value ,tuple-offset ,tuple-length)
                (let ((,page ,page-value)
                      (,offset ,tuple-offset)
                      (,journal (when (heap-savepoint-recording-p)
@@ -128,8 +127,7 @@ to preserve concurrent changes to neighboring chunks, including undo."
           (items nil))
       (unless page (return-from heapam-set-page-xmax nil))
       (dolist (offnum offnums)
-        (unless (with-live-page-item (page offnum offset length)
-                  (check-heap-item-bounds page offset length)
+        (unless (with-live-heap-item (page offnum offset length)
                   (push (cons offnum offset) items))
           (return-from heapam-set-page-xmax nil)))
       (publish-heap-claims relfilenode block page (nreverse items) xmax cid nil moving-p))))
@@ -157,8 +155,7 @@ so preparing the proposal cannot allocate a combo command ID."
     (loop for tail on candidates until (eq tail end)
           for candidate = (first tail)
           do (let ((offnum (if (integerp candidate) candidate (htup-offnum candidate))))
-               (unless (with-live-page-item (page offnum offset length)
-                         (check-heap-item-bounds page offset length)
+               (unless (with-live-heap-item (page offnum offset length)
                          ;; Leave conflicts, including an aborted xmax, to the scalar
                          ;; path. No candidate is changed if any one needs rechecking.
                          (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))

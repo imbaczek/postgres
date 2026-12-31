@@ -339,36 +339,40 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                (page-u16 bytes (+ start +heap-tuple-ctid-offnum-off+))
                physical-compressed)))))
 
-(defun heapam-deform-page-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots my-xid raw-filter)
-  "Deform a live line pointer, optionally taking inline sizes for selected slots.
+(defun deform-live-heap-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots my-xid raw-filter)
+  "Deform a tuple whose bounds were verified by the enclosing heap slot walk.
 MY-XID is the active full transaction ID. Its rolled-back rows are rejected by
 the invalid xmin bit before checking transaction status. RAW-FILTER uses the
 HEAPAM-SCAN convention after ruling out abandoned tuple layouts."
-  (when (< len +size-of-heap-tuple-header+)
-    (ereport "XX001" "invalid heap tuple bounds"))
-  (when (logtest +heap-xmin-invalid+ (page-u16 page (+ off +heap-tuple-infomask-off+)))
-    (return-from heapam-deform-page-item nil))
-  (let ((xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+)))))
-    ;; An abandoned ALTER TABLE may have written a tuple in a different shape.
-    (unless (if toast-visibility-p
-                (not (heap-toast-tuple-visible-p
-                      xmin (page-u16 page (+ off +heap-tuple-infomask-off+))))
-                (and (> xmin +frozen-xid+)
-                     (not (eql xmin my-xid))
-                     (= (clog-get-for-visibility xmin) +clog-aborted+)))
-      (when (and raw-filter
-                 (not (funcall raw-filter page off (+ off len)
-                               (page-u16 page (+ off +heap-tuple-infomask-off+)))))
-        (return-from heapam-deform-page-item nil))
-      (multiple-value-bind (values raw-xmin xmax cid infomask
-                            ctid-block ctid-offnum physical-compressed)
-          (deform-heap-tuple page columns :start off :limit (+ off len)
-            :inline-octet-slots inline-octet-slots)
-        (declare (ignore raw-xmin))
-        (make-htup :block block :offnum offnum
-                   :ctid-block ctid-block :ctid-offnum ctid-offnum
-                   :xmin xmin :xmax (full-xid-from-32 xmax) :cid cid
-                   :infomask infomask :values values :physical-compressed physical-compressed)))))
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (unsigned-byte 15) off len)
+           (inline page-u16 page-u32))
+  (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+))))
+    (when (logtest +heap-xmin-invalid+ mask)
+      (return-from deform-live-heap-item nil))
+    (let ((xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+)))))
+      ;; An abandoned ALTER TABLE may have written a tuple in a different shape.
+      (unless (if toast-visibility-p
+                  (not (heap-toast-tuple-visible-p xmin mask))
+                  (and (> xmin +frozen-xid+)
+                       (not (eql xmin my-xid))
+                       (= (clog-get-for-visibility xmin) +clog-aborted+)))
+        (when (and raw-filter (not (funcall raw-filter page off (+ off len) mask)))
+          (return-from deform-live-heap-item nil))
+        (multiple-value-bind (values raw-xmin xmax cid infomask
+                              ctid-block ctid-offnum physical-compressed)
+            (deform-heap-tuple page columns :start off :limit (+ off len)
+              :inline-octet-slots inline-octet-slots)
+          (declare (ignore raw-xmin))
+          (make-htup :block block :offnum offnum
+                     :ctid-block ctid-block :ctid-offnum ctid-offnum
+                     :xmin xmin :xmax (full-xid-from-32 xmax) :cid cid
+                     :infomask infomask :values values :physical-compressed physical-compressed))))))
+
+(defun heapam-deform-page-item (page block offnum columns &optional toast-visibility-p inline-octet-slots my-xid)
+  "Check a single line pointer before decoding either a heap or TOAST tuple."
+  (with-live-heap-item (page offnum off len)
+    (deform-live-heap-item page block offnum off len columns toast-visibility-p inline-octet-slots my-xid)))
 
 (defun heapam-get-tuple (relfilenode block offnum columns &optional toast-visibility-p)
   "Fetch and deform the live tuple at BLOCK and OFFNUM, or return NIL if absent.
@@ -378,19 +382,7 @@ NIL if it fails. This is not an MVCC snapshot check: the caller must establish
 visibility and protect the lifetime of the owning parent separately."
   (with-buf-read-page (page relfilenode block)
     (when page
-      (with-live-page-item (page offnum off len)
-        (heapam-deform-page-item page block offnum off len columns toast-visibility-p)))))
-
-(declaim (inline check-heap-item-bounds))
-
-(defun check-heap-item-bounds (page offset length)
-  "Check the live item extent before reading or altering a tuple header.
-WITH-LIVE-PAGE-ITEM checks the slot flags but leaves bounds to its caller."
-  (declare (inline page-lower page-upper page-u16))
-  (unless (and (>= length +size-of-heap-tuple-header+)
-               (<= +size-of-page-header+ (page-lower page) (page-upper page) offset)
-               (<= (+ offset length) (length page)))
-    (ereport "XX001" "invalid heap tuple bounds")))
+      (heapam-deform-page-item page block offnum columns toast-visibility-p))))
 
 (defun heapam-get-tuple-xids (relfilenode block offnum)
   "Return the full insertion and deletion XIDs for a unique index probe.
@@ -398,8 +390,7 @@ Ordinary tuple fetch deforms the row and checks abort status separately.
 Leave transaction checks to the caller, including uncommitted versions."
   (with-buf-read-page (page relfilenode block)
     (when page
-      (with-live-page-item (page offnum offset length)
-        (check-heap-item-bounds page offset length)
+      (with-live-heap-item (page offnum offset length)
         (unless (logtest +heap-xmin-invalid+ (page-u16 page (+ offset +heap-tuple-infomask-off+)))
           (values (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))
                   (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmax-off+)))))))))

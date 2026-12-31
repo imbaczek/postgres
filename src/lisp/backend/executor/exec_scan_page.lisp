@@ -10,35 +10,32 @@ DECODE writes WORDS signed 32-bit values beginning at INDEX. The result
 counts all visible rows, including NULLs excluded from the batches."
   (let ((visible-count (gensym "VISIBLE-COUNT"))
         (capacity (gensym "CAPACITY"))
-        (state (gensym "VISIBILITY"))
-        (visible (gensym "VISIBLE"))
         (infomask (gensym "INFOMASK"))
         (offnum (gensym "OFFNUM"))
         (offset (gensym "OFFSET"))
         (length (gensym "LENGTH")))
-    `(let ((,index 0) (,visible-count 0) (,capacity (length ,keys))
-                      (,state (make-heap-page-visibility ,cache)))
-       (declare (type fixnum ,index ,visible-count) (dynamic-extent ,state))
+    `(let ((,index 0) (,visible-count 0) (,capacity (length ,keys)))
+       (declare (type fixnum ,index ,visible-count))
        (assert (and (plusp ,capacity) (zerop (mod ,capacity ,words))))
-       (do-live-page-items (,page ,offnum ,offset ,length)
-         (multiple-value-bind (,visible ,infomask)
-             (heap-page-item-visibility ,page ,offset ,snapshot ,my-xid ,state)
-           (when ,visible
-             (incf ,visible-count)
-             (let ((,start (single-fixed-heap-tuple-offset
-                            ,page ,offset (+ ,offset ,length) ,infomask ,width ,alignment)))
-               (when ,start
-                 ,@decode
-                 (incf ,index ,words)
-                 (when (= ,index ,capacity)
-                   (funcall ,consume ,keys ,index)
-                   (setf ,index 0)))))))
+       (do-visible-heap-items (,page ,offnum ,offset ,length ,infomask)
+           (,snapshot ,my-xid ,cache)
+         (incf ,visible-count)
+         (let ((,start (single-fixed-heap-tuple-offset
+                        ,page ,offset (+ ,offset ,length) ,infomask ,width ,alignment)))
+           (declare (type (or null (unsigned-byte 16)) ,start))
+           (when ,start
+             ,@decode
+             (incf ,index ,words)
+             (when (= ,index ,capacity)
+               (funcall ,consume ,keys ,index)
+               (setf ,index 0)))))
        (when (plusp ,index) (funcall ,consume ,keys ,index))
        ,visible-count)))
 
 (defun map-visible-int4-page-key-batches (page snapshot my-xid committed-xid-cache keys consume &optional float-p)
   "Send blocks of visible non-NULL four-byte keys through caller-owned KEYS."
-  (declare (type (simple-array (signed-byte 32) (*)) keys)
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (simple-array (signed-byte 32) (*)) keys)
            (dynamic-extent consume))
   (do-visible-fixed-page-key-batches (page snapshot my-xid committed-xid-cache keys consume)
       (start index 4 4 1)
@@ -53,7 +50,8 @@ counts all visible rows, including NULLs excluded from the batches."
 
 (defun map-visible-int8-page-key-batches (page snapshot my-xid committed-xid-cache keys consume &optional float-p)
   "Visit eight-byte keys as pairs of signed 32-bit words."
-  (declare (type (simple-array (signed-byte 32) (*)) keys)
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (simple-array (signed-byte 32) (*)) keys)
            (dynamic-extent consume))
   (do-visible-fixed-page-key-batches (page snapshot my-xid committed-xid-cache keys consume)
       (start index 8 8 2)
@@ -95,7 +93,8 @@ even when its full 64-bit heap value exceeds the fixnum range."
 
 (defun map-visible-interval-page-key-batches (page snapshot my-xid committed-xid-cache keys consume &optional float-p)
   "Visit canonical interval keys as three signed 32-bit words."
-  (declare (type (simple-array (signed-byte 32) (*)) keys)
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (simple-array (signed-byte 32) (*)) keys)
            (dynamic-extent consume)
            (ignore float-p))
   (do-visible-fixed-page-key-batches (page snapshot my-xid committed-xid-cache keys consume)

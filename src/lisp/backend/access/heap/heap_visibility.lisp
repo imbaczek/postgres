@@ -28,14 +28,26 @@ reading tuples from each replacement page."
 
 (defun reset-heap-page-visibility (visibility)
   "Keep visibility scratch but discard its proofs when a scan changes heap pages."
-  (if visibility
-      (progn
-        (setf (heap-page-visibility-cached-xmin visibility) nil
-              (heap-page-visibility-cached-xmax visibility) nil
-              (heap-page-visibility-cached-reference visibility) nil
-              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
-        visibility)
-      (make-heap-page-visibility)))
+  (setf (heap-page-visibility-cached-xmin visibility) nil
+        (heap-page-visibility-cached-xmax visibility) nil
+        (heap-page-visibility-cached-reference visibility) nil
+        (car (heap-page-visibility-committed-xid-cache visibility)) nil)
+  visibility)
+
+(defstruct (heap-page-scan (:include heap-page-visibility (committed-xid-cache (list nil)))
+                           (:constructor %make-heap-page-scan ()))
+  "Validated slot bounds and visibility proofs for one pinned page image."
+  (upper 0 :type (unsigned-byte 16))
+  (count 0 :type (unsigned-byte 16)))
+
+(defun prepare-heap-page-scan (page &optional state)
+  "Validate PAGE and discard the previous page's visibility proofs together.
+The scan owns the pin. This state never extends the lifetime of the page."
+  (multiple-value-bind (upper count) (heap-tuple-area-start page)
+    (let ((scan (if state (reset-heap-page-visibility state) (%make-heap-page-scan))))
+      (setf (heap-page-scan-upper scan) upper
+            (heap-page-scan-count scan) count)
+      scan)))
 
 (defun heap-page-item-visibility (page offset snapshot my-xid state &optional terminal-status-cache)
   "Return visibility, the tuple's infomask and the XID reference used for this check.
@@ -79,19 +91,32 @@ always need command ID checks, even when both XIDs repeat."
                    (setf cached-xmin raw-xmin cached-xmax raw-xmax cached-reference reference))
                  (values visible infomask reference))))))))
 
-(defmacro with-visible-heap-item ((page offnum offset length infomask &optional count)
+(defmacro do-visible-heap-items ((page offnum offset length infomask &optional reference)
+                                 (snapshot my-xid cache &optional pin-page-p) &body body)
+  "Share page-local visibility state across a batch or a callback scan.
+Read MY-XID per candidate. REFERENCE is the XID epoch used by this check,
+which a tuple consumer needs even if a callback advances the next XID."
+  (let ((image (gensym "PAGE-")) (state (gensym "STATE-")) (visible (gensym "VISIBLE-")))
+    `(let ((,image ,page)
+           (,state (make-heap-page-visibility ,cache)))
+       (declare (dynamic-extent ,state))
+       (do-live-heap-items (,image ,offnum ,offset ,length ,pin-page-p)
+         (multiple-value-bind (,visible ,infomask ,@(when reference (list reference)))
+             (heap-page-item-visibility ,image ,offset ,snapshot ,my-xid ,state)
+           (when ,visible ,@body))))))
+
+(defmacro with-visible-heap-item ((page offnum offset length infomask)
                                   (snapshot state terminal-cache) &body body)
-  "Check a candidate TID against the pinned page and the current snapshot.
-Only a normal line pointer with a valid tuple extent can reach the MVCC
-check. COUNT may cache the line pointer count of this page version."
+  "Check one candidate against the pinned page and its prepared scan state."
   (let ((image (gensym "PAGE-"))
+        (scan (gensym "SCAN-"))
         (visible (gensym "VISIBLE-")))
-    `(let ((,image ,page))
-       (with-live-page-item (,image ,offnum ,offset ,length ,count)
-         (check-heap-item-bounds ,image ,offset ,length)
+    `(let ((,image ,page) (,scan ,state))
+       (with-live-heap-item (,image ,offnum ,offset ,length
+                                    ((heap-page-scan-upper ,scan) (heap-page-scan-count ,scan)))
          (multiple-value-bind (,visible ,infomask)
              (heap-page-item-visibility ,image ,offset ,snapshot (and *backend* (backend-xid *backend*))
-                                        ,state ,terminal-cache)
+                                        ,scan ,terminal-cache)
            (declare (ignorable ,infomask))
            (when ,visible ,@body))))))
 
@@ -113,8 +138,7 @@ check. COUNT may cache the line pointer count of this page version."
 (defun heapam-page-tid-visible-p (page offnum snapshot)
   "Check a line pointer's MVCC visibility without deforming its key."
   (when page
-    (with-live-page-item (page offnum offset length)
-      (check-heap-item-bounds page offset length)
+    (with-live-heap-item (page offnum offset length)
       (heap-page-item-visible-p page offset snapshot))))
 
 (defun heapam-tid-visible-p (relfilenode block offnum snapshot)

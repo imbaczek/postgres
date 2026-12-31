@@ -95,7 +95,7 @@ another visibility check but no acquisition."
       (when stats (incf (index-only-stats-heap-reads stats)))
       (when (if rescan-reader (funcall rescan-reader handle block)
                 (buf-acquire-read-page handle node block))
-        (setf visibility (reset-heap-page-visibility visibility))
+        (setf visibility (prepare-heap-page-scan (buf-page-handle-page handle) visibility))
         (when (and (null terminal-status-cache)
                    (= (incf acquisitions) +index-scan-terminal-cache-min-page-acquisitions+))
           (setf terminal-status-cache (make-clog-terminal-status-cache)))

@@ -466,108 +466,104 @@ MATERIALIZE-FILTER-ROW fetches external operands for a count filter.
 With PATTERN-SLOT, ACCEPT-VALUE receives the decoded row containing both operands.
 When KEY-SLOT or a specialized decoder is supplied, a match may yield only its key.
 Return the row, presence, compression provenance, and possible external values."
-  (declare (inline page-get-lp))
   (let ((offnum 0)
-        (count (page-lp-count page))
-        (visibility (make-heap-page-visibility))
+        (visibility (prepare-heap-page-scan page))
         (count-row (when (and count-only-p accept-value (member values-mode '(:inline :toast-count)))
                      (make-array (length columns)))))
-    (declare (type fixnum offnum count))
+    (declare (type fixnum offnum))
     (let ((pull (lambda ()
                   (loop with matches of-type fixnum = 0
-                        while (< offnum count)
+                        while (< offnum (heap-page-scan-count visibility))
                         do (check-for-interrupts)
                            (incf offnum)
-                           (with-live-page-item (page offnum offset length count)
-                             (multiple-value-bind (visible infomask)
-                                 (heap-page-item-visibility page offset snapshot (and *backend* (backend-xid *backend*)) visibility terminal-status-cache)
-                               (when (and visible
-                                          (or (not page-predicate)
-                                              (multiple-value-bind (matched handled decoded)
-                                                  (funcall page-predicate page offset (+ offset length) infomask)
-                                                (when (and handled matched)
-                                                  (if count-only-p
-                                                      (incf matches)
-                                                      (return
-                                                        (values (or decoded
-                                                                    (decode-page-filter-match page columns offset (+ offset length)
-                                                                                              fixed-layout key-slot))
-                                                                t))))
-                                                (not handled))))
-                                 (cond
-                                   ((and count-only-p (not accept-value)) (incf matches))
-                                   (accept-value
-                                    (let* ((limit (+ offset length))
-                                           (canonical (and fixed-layout
-                                                           (canonical-fixed-heap-row-p
-                                                            page offset limit infomask fixed-layout)))
-                                           (attribute (when canonical (aref (cdr fixed-layout) filter-slot)))
-                                           (row (unless canonical
-                                                  (deform-heap-tuple page columns :start offset
-                                                    :limit limit :metadata :none :destination count-row
-                                                    :wire-text-slots wire-text-slots)))
-                                           (value (if canonical
-                                                      (funcall (cdr attribute) page (+ offset (car attribute)))
-                                                      (aref row filter-slot))))
-                                      (when (and materialize-filter-row
-                                                 (or (heap-external-varlena-p value)
-                                                     (and pattern-slot
-                                                          (heap-external-varlena-p (aref row pattern-slot)))))
-                                        (funcall materialize-filter-row row)
-                                        (setf value (aref row filter-slot)))
-                                      (when (and (eq values-mode :inline)
-                                                 (some #'heap-external-varlena-p row))
-                                        (ereport "XX001" "external value has no owning TOAST relation"))
-                                      (when (funcall accept-value (if pattern-slot row value))
-                                        (if count-only-p
-                                            (incf matches)
-                                            (return
-                                              (values (or row
-                                                          (if key-slot
-                                                              (decode-page-filter-match
-                                                               page columns offset limit fixed-layout key-slot)
-                                                              (decode-canonical-fixed-heap-row
-                                                               page offset fixed-layout filter-slot value)))
-                                                      t))))))
-                                   (t
-                                    (let ((row (cond (slot-reader (funcall slot-reader page offset (+ offset length) infomask))
-                                                     ((and canonical-reader (not wire-text-slots) (not only-slot))
-                                                      (funcall canonical-reader page offset (+ offset length)
-                                                               infomask (car scratch))))))
-                                      (when row (return (values row t))))
-                                    (case values-mode
-                                      (:int4
-                                       (let ((value (single-int4-heap-tuple-value
-                                                     page offset (+ offset length) infomask))
-                                             (row (car scratch)))
-                                         (when row (setf (aref row 0) value))
-                                         (return (values (or row (vector value)) t))))
-                                      ((:fixed :inline)
-                                       (let* ((limit (+ offset length))
-                                              (decoded
-                                                (and fixed-layout
-                                                     (decode-fixed-heap-row page offset limit infomask fixed-layout (car scratch)))))
-                                         (when decoded (return (values decoded t)))
-                                         (let* ((slot (active-top-n-reuse-slot reuse-key))
-                                                (row (deform-heap-tuple page columns :start offset :limit limit
-                                                                                     :metadata :none :destination (car scratch)
-                                                                                     :reuse-slot slot :wire-text-slots wire-text-slots
-                                                                                     :demand only-slot :decode-through only-slot)))
-                                           (when (and (eq values-mode :inline)
-                                                      (some #'heap-external-varlena-p row))
-                                             (ereport "XX001" "external value has no owning TOAST relation"))
-                                           (return (values row t))))))
-                                    (multiple-value-bind (values physical-compressed may-have-external-values-p)
-                                        (deform-heap-tuple page columns :start offset :limit (+ offset length)
-                                          :metadata :compression :destination (car scratch)
-                                          :octet-slots octet-slots :character-slots character-slots :wire-text-slots wire-text-slots
-                                          :demand only-slot :decode-through only-slot)
-                                      (return (values values t physical-compressed may-have-external-values-p))))))))
+                           (with-visible-heap-item (page offnum offset length infomask)
+                               (snapshot visibility terminal-status-cache)
+                             (when (or (not page-predicate)
+                                       (multiple-value-bind (matched handled decoded)
+                                           (funcall page-predicate page offset (+ offset length) infomask)
+                                         (when (and handled matched)
+                                           (if count-only-p
+                                               (incf matches)
+                                               (return
+                                                 (values (or decoded
+                                                             (decode-page-filter-match page columns offset (+ offset length)
+                                                                                       fixed-layout key-slot))
+                                                         t))))
+                                         (not handled)))
+                               (cond
+                                 ((and count-only-p (not accept-value)) (incf matches))
+                                 (accept-value
+                                  (let* ((limit (+ offset length))
+                                         (canonical (and fixed-layout
+                                                         (canonical-fixed-heap-row-p
+                                                          page offset limit infomask fixed-layout)))
+                                         (attribute (when canonical (aref (cdr fixed-layout) filter-slot)))
+                                         (row (unless canonical
+                                                (deform-heap-tuple page columns :start offset
+                                                  :limit limit :metadata :none :destination count-row
+                                                  :wire-text-slots wire-text-slots)))
+                                         (value (if canonical
+                                                    (funcall (cdr attribute) page (+ offset (car attribute)))
+                                                    (aref row filter-slot))))
+                                    (when (and materialize-filter-row
+                                               (or (heap-external-varlena-p value)
+                                                   (and pattern-slot
+                                                        (heap-external-varlena-p (aref row pattern-slot)))))
+                                      (funcall materialize-filter-row row)
+                                      (setf value (aref row filter-slot)))
+                                    (when (and (eq values-mode :inline)
+                                               (some #'heap-external-varlena-p row))
+                                      (ereport "XX001" "external value has no owning TOAST relation"))
+                                    (when (funcall accept-value (if pattern-slot row value))
+                                      (if count-only-p
+                                          (incf matches)
+                                          (return
+                                            (values (or row
+                                                        (if key-slot
+                                                            (decode-page-filter-match
+                                                             page columns offset limit fixed-layout key-slot)
+                                                            (decode-canonical-fixed-heap-row
+                                                             page offset fixed-layout filter-slot value)))
+                                                    t))))))
+                                 (t
+                                  (let ((row (cond (slot-reader (funcall slot-reader page offset (+ offset length) infomask))
+                                                   ((and canonical-reader (not wire-text-slots) (not only-slot))
+                                                    (funcall canonical-reader page offset (+ offset length)
+                                                             infomask (car scratch))))))
+                                    (when row (return (values row t))))
+                                  (case values-mode
+                                    (:int4
+                                     (let ((value (single-int4-heap-tuple-value
+                                                   page offset (+ offset length) infomask))
+                                           (row (car scratch)))
+                                       (when row (setf (aref row 0) value))
+                                       (return (values (or row (vector value)) t))))
+                                    ((:fixed :inline)
+                                     (let* ((limit (+ offset length))
+                                            (decoded
+                                              (and fixed-layout
+                                                   (decode-fixed-heap-row page offset limit infomask fixed-layout (car scratch)))))
+                                       (when decoded (return (values decoded t)))
+                                       (let* ((slot (active-top-n-reuse-slot reuse-key))
+                                              (row (deform-heap-tuple page columns :start offset :limit limit
+                                                                                   :metadata :none :destination (car scratch)
+                                                                                   :reuse-slot slot :wire-text-slots wire-text-slots
+                                                                                   :demand only-slot :decode-through only-slot)))
+                                         (when (and (eq values-mode :inline)
+                                                    (some #'heap-external-varlena-p row))
+                                           (ereport "XX001" "external value has no owning TOAST relation"))
+                                         (return (values row t))))))
+                                  (multiple-value-bind (values physical-compressed may-have-external-values-p)
+                                      (deform-heap-tuple page columns :start offset :limit (+ offset length)
+                                        :metadata :compression :destination (car scratch)
+                                        :octet-slots octet-slots :character-slots character-slots :wire-text-slots wire-text-slots
+                                        :demand only-slot :decode-through only-slot)
+                                    (return (values values t physical-compressed may-have-external-values-p)))))))
                         finally (setf page nil)
                                 (return (if (plusp matches) (values matches t) (values nil nil)))))))
       (values pull
               (lambda (next predicate slots)
-                (reset-heap-page-visibility visibility)
-                (setf page next offnum 0 count (page-lp-count next)
+                (prepare-heap-page-scan next visibility)
+                (setf page next offnum 0
                       page-predicate predicate wire-text-slots slots)
                 pull)))))

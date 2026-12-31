@@ -195,8 +195,7 @@ signed min/max rules. Only the summaries survive the visit."
     (declare (dynamic-extent state row))
     (dolist (key keys)
       (push (make-brin-summary) (cdr key)))
-    (do-live-page-items (page offnum off len t)
-      (check-heap-item-bounds page off len)
+    (do-live-heap-items (page offnum off len t)
       (when (heap-page-item-visibility page off snapshot my-xid state)
         (deform-heap-tuple page columns :start off :limit (+ off len) :metadata :none
           :demand last :decode-through last :destination row)
@@ -257,8 +256,7 @@ leaves while retaining just one origin per sampled tuple."
                        (when page
                          (let ((state (make-heap-page-visibility)))
                            (declare (dynamic-extent state))
-                           (do-live-page-items (page offnum off len t)
-                             (check-heap-item-bounds page off len)
+                           (do-live-heap-items (page offnum off len t)
                              (when (heap-page-item-visibility page off snapshot my-xid state)
                                (incf row-count)
                                (incf tuple-bytes len)

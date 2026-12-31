@@ -429,9 +429,8 @@
       (assert (page-add-item page tuple))
       ;; Present a private page at the same point as a successful pin.
       (setf (buf-page-handle-page (bitmap-heap-handle scan)) page
-            (bitmap-heap-visibility scan) (make-heap-page-visibility)
-            (bitmap-heap-next-block scan) 1
-            (bitmap-heap-limit scan) 1)
+            (bitmap-heap-visibility scan) (prepare-heap-page-scan page)
+            (bitmap-heap-next-block scan) 1)
       (multiple-value-bind (offset flags size) (page-get-lp page 1)
         (flet ((invalid (start length)
                  (setf (bitmap-heap-from scan) 1)

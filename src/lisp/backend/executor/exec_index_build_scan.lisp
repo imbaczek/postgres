@@ -354,12 +354,13 @@ build visits only retained versions. Setting ALL_VISIBLE requires a
 separate check of every slot, including any pending LP_DEAD cleanup.
 Leave mixed inserters and uncertain headers to VACUUM."
   (declare (inline heap-page-xid-fields page-u16) (optimize (speed 3)))
-  (let ((inserter nil)
+  (let ((upper (heap-tuple-area-start page))
+        (inserter nil)
         (reference *next-xid*))
     (do-page-items (page slot offset flags len)
       (unless (= flags +lp-unused+)
         (unless (= flags +lp-normal+) (return-from index-build-visible-page-p nil))
-        (check-heap-item-bounds page offset len)
+        (check-heap-item-bounds upper offset len)
         (when (logtest (logior +heap-xmin-invalid+ +heap-xmax-committed+
                                +heap-xmax-locked-only+ +heap-xmax-is-multi+)
                        (page-u16 page (+ offset +heap-tuple-infomask-off+)))
@@ -429,12 +430,12 @@ VALUE-SLOT passes one logical datum, including NULL, without encoding a key."
                (with-buf-read-page (page heap block :main scratch handle)
                  (when page
                    (when observe (funcall observe block page))
-                   (do-live-page-items (page offnum off len)
+                   (do-live-heap-items (page offnum off len)
                      (let ((key (and reader (funcall reader page off len))))
                        (if key
                            (cond (value-slot (funcall function block offnum key))
                                  ((not (eq key :excluded)) (funcall function block offnum key nil nil)))
-                           (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid filter)))
+                           (let ((tuple (deform-live-heap-item page block offnum off len columns nil nil my-xid filter)))
                              (when (and tuple
                                         (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
                                             (not (tuple-prunable-p (htup-xmin tuple)
