@@ -57,6 +57,30 @@
          (sorted (sort-private-index-entries entries budget)))
     (and (eql (list-length sorted) 129) (every #'eq expected sorted))))
 
+(rove:deftest private-index-radix-pass-admission
+    (let ((original (symbol-function 'radix-sort-index-byte))
+          (passes 0))
+      (flet ((passes-for (a b budget)
+               (setf passes 0)
+               (sort-private-index-entries (list (cons a 1) (cons b 2)) budget)
+               passes))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'radix-sort-index-byte)
+                     (lambda (entries offset heads tails)
+                       (incf passes)
+                       (funcall original entries offset heads tails)))
+               (let ((a (string->bytes "za")) (b (string->bytes "zb")))
+                 (rove:ok (zerop (passes-for b a 4159)))
+                 (rove:ok (= 1 (passes-for b a 4160)))
+                 (rove:ok (zerop (passes-for b b 4160)))
+                 (rove:ok (zerop (passes-for b (string->bytes "z") 4160)))
+                 (rove:ok (zerop (passes-for b #(122 97) 4160))))
+               (let ((a (make-array 25 :element-type '(unsigned-byte 8) :initial-element 0))
+                     (b (make-array 25 :element-type '(unsigned-byte 8) :initial-element 1)))
+                 (rove:ok (zerop (passes-for b a 4160)))))
+          (setf (symbol-function 'radix-sort-index-byte) original)))))
+
 (rove:deftest private-index-radix-and-comparison-sorts-agree
     (unit-check-property 'private-index-sort-preserves-physical-ties)
   (dolist (keys (list (list #(255) #(0) #(255))

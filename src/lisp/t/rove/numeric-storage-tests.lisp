@@ -102,7 +102,7 @@ A folded EXPT would also measure SBCL's loading of a 435412-bit literal."
              (plusp (page-u16 packed (- (length packed) 2)))))))
 
 (cl-spec:defproperty radix-numeric-roundtrip
-    ((index (range integer 0 2)) (bits (range integer 4 512))
+    ((index (range integer 0 2)) (bits (range integer 4 8300))
                                  (tail (range integer 0 65535)) (negative boolean))
   (:about sql-numeric-input)
   (:trials (:normal 150))
@@ -117,12 +117,12 @@ A folded EXPT would also measure SBCL's loading of a 435412-bit literal."
   (dolist (text '("0b" "0x__F" "0O7_" "-0b10_2" "+0X+1" "0x1g" "0o8"))
     (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input text)) text))
   (let* ((limit (numeric-test-integral-limit))
-         (maximum (1- limit))
-         (hex (write-to-string maximum :base 16 :radix nil))
-         (overflow (write-to-string limit :base 16 :radix nil)))
-    (rove:ok (= (- maximum)
-                (sql-numeric-coefficient (sql-numeric-input (concatenate 'string "-0x" hex)))))
-    (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input (concatenate 'string "0x" overflow))))))
+         (maximum (1- limit)))
+    (loop for base in '(2 8 16) for prefix in '("0b" "0o" "0x")
+          for valid = (concatenate 'string "-" prefix (write-to-string maximum :base base :radix nil))
+          for overflow = (concatenate 'string prefix (write-to-string limit :base base :radix nil))
+          do (rove:ok (= (- maximum) (sql-numeric-coefficient (sql-numeric-input valid))) prefix)
+             (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input overflow)) prefix))))
 
 (cl-spec:defproperty wide-numeric-input-preserves-place
     ((prefix (range integer 1 99999)) (gap (range integer 1 200))

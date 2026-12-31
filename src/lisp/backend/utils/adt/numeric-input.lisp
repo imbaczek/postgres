@@ -88,14 +88,24 @@ also accepts signs and lacks PostgreSQL's digit separator rules."
   ;; 2.5 GiB reconstructing it. Use the existing power function at load time.
   (let ((limit (load-time-value (sql-numeric-power-of-ten +numeric-max-integral-digits+) t))
         (group-limit (floor +int8-max+ base))
-        (coefficient 0) (digits 0) (group 0) (multiplier 1)
+        (coefficient 0) (chunk 0) (bits 0)
+        (digits 0) (group 0) (multiplier 1)
         (position start))
-    (declare (type fixnum digits position)
+    (declare (type fixnum bits digits position)
              (type (unsigned-byte 63) group multiplier))
-    (flet ((flush-group ()
-             (setf coefficient (+ (* coefficient multiplier) group))
-             (when (>= coefficient limit)
-               (ereport "22003" "value overflows numeric format"))
+    (flet ((flush-group (&optional last)
+             ;; Accumulate short groups locally. Rebuilding the whole 435412-bit
+             ;; value for every int64 group would copy hundreds of megabytes.
+             (setf chunk (+ (* chunk multiplier) group))
+             (incf bits (1- (integer-length multiplier)))
+             ;; The bound can only be reached once the combined bit length
+             ;; permits it. Preserve overflow timing at the original group.
+             (when (or last (>= bits 4096)
+                       (>= (+ (integer-length coefficient) bits) (integer-length limit)))
+               (setf coefficient (if (zerop coefficient) chunk (+ (ash coefficient bits) chunk))
+                     chunk 0 bits 0)
+               (when (>= coefficient limit)
+                 (ereport "22003" "value overflows numeric format")))
              (setf group 0 multiplier 1)))
       (loop while (< position (length input))
             for char = (char input position)
@@ -112,7 +122,9 @@ also accepts signs and lacks PostgreSQL's digit separator rules."
                         (funcall invalid)))
                      (t (return))))
       (when (zerop digits) (funcall invalid))
-      (flush-group)
+      (if (and (zerop bits) (zerop coefficient))
+          (setf coefficient group)
+          (flush-group t))
       (unless (= position (length input)) (funcall invalid))
       coefficient)))
 
