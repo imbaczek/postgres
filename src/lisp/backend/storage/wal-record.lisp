@@ -237,6 +237,32 @@ specific to the reader's input boundary."
        (= (wal-u64 bytes 12) expected-lsn)
        (wal-valid-type-p (wal-u16 bytes 6))))
 
+(declaim (inline wal-frame-crc32))
+
+(defun wal-frame-crc32 (bytes payload)
+  "Compute the record checksum over BYTES and the optional separate PAYLOAD.
+The decoder has already checked the frame length. Use one body range for either
+layout so a separate payload does not cause a second checksum dispatch."
+  (let ((table (and (boundp '*wal-crc32-table*) *wal-crc32-table*)))
+    (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
+               (or (null payload) (typep payload '(simple-array (unsigned-byte 8) (*))))
+               (>= (length bytes) +wal-header-size+)
+               (typep table '(simple-array (unsigned-byte 32) (256))))
+      (let ((crc (logxor #xffffffff (%wal-crc32-octets bytes 0 28 table))))
+        (declare (type (unsigned-byte 32) crc))
+        (loop repeat 4
+              do (setf crc (logxor (ash crc -8) (aref table (logand crc #xff)))))
+        (return-from wal-frame-crc32
+          (if payload
+              (wal-crc32-typed-range payload 0 (length payload) table crc)
+              (wal-crc32-typed-range bytes +wal-header-size+ (length bytes) table crc))))))
+  (let ((copy (copy-seq bytes)))
+    (wal-set-u32 copy 28 0)
+    (let ((checksum (wal-crc32 copy)))
+      (if payload
+          (wal-crc32 payload 0 (length payload) (logxor #xffffffff checksum))
+          checksum))))
+
 (defun wal-record-crc32 (bytes)
   "Return the final CRC of a WAL record with its checksum field treated as zero.
 For a simple octet record of at least 32 bytes and a typed table, process bytes
@@ -244,16 +270,4 @@ For a simple octet record of at least 32 bytes and a typed table, process bytes
 process bytes 32 onward.  This read-only path allocates no heap storage.
 Other vectors or tables use the copy, zero and public CRC fallback, preserving
 its behavior and allocation.  The record format uses CRC32C (Castagnoli)."
-  (let ((table (and (boundp '*wal-crc32-table*) *wal-crc32-table*)))
-    (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
-               (>= (length bytes) +wal-header-size+)
-               (typep table '(simple-array (unsigned-byte 32) (256))))
-      (let ((crc (logxor #xffffffff (%wal-crc32-octets bytes 0 28 table))))
-        (declare (type (unsigned-byte 32) crc))
-        (loop repeat 4
-              do (setf crc (logxor (ash crc -8) (aref table (logand crc #xff)))))
-        (return-from wal-record-crc32
-          (wal-crc32-typed-range bytes +wal-header-size+ (length bytes) table crc)))))
-  (let ((copy (copy-seq bytes)))
-    (wal-set-u32 copy 28 0)
-    (wal-crc32 copy)))
+  (wal-frame-crc32 bytes nil))

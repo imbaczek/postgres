@@ -906,6 +906,15 @@ The second lookup uses an exact reread from the first record's batch."
 (rove:deftest wal-frame-layouts-share-validation
     (unit-check-property 'wal-scan-frame-agrees-with-encoded-record
                          :seed 7399 :profile :normal :expected-trials 64)
+  (let* ((body (make-array 513 :element-type '(unsigned-byte 8) :initial-element 13))
+         (frame (wal-encode-record +wal-record-maintenance+ 0 42 body))
+         (header (subseq frame 0 +wal-header-size+))
+         (view (make-array 513 :element-type '(unsigned-byte 8)
+                               :displaced-to frame :displaced-index-offset +wal-header-size+)))
+    (dolist (table (list *wal-crc32-table* (coerce *wal-crc32-table* 'simple-vector)))
+      (let ((*wal-crc32-table* table))
+        (rove:ok (= (wal-u32 frame 28) (wal-frame-crc32 header body)
+                    (wal-frame-crc32 header view) (wal-record-crc32 frame))))))
   (let* ((body (make-array 0 :element-type '(unsigned-byte 8)))
          (header (wal-encode-record +wal-record-batch-start+ 0 42 body)))
     (rove:ok (equalp (wal-decode-record header 42)
