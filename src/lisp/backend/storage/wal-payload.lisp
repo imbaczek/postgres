@@ -267,32 +267,43 @@ Batch consumers still verify the complete prefix before using a decision."
                      +wal-record-abort+ +wal-record-restore-point+)
           :test #'=))
 
-(defun wal-decode-record (bytes expected-lsn &key borrow-payload-p)
-  "Validate the record header and checksum at EXPECTED-LSN and decode it.
-The payload owns its bytes by default. With BORROW-PAYLOAD-P, callers must
-keep the octet input unchanged for the lifetime of the read-only payload."
-  (let ((version (and (>= (length bytes) +wal-header-size+)
-                      (wal-u16 bytes 4))))
-    (unless (and (>= (length bytes) +wal-header-size+)
-                 (= (wal-u32 bytes 8) (length bytes))
+(declaim (inline wal-decode-frame))
+(defun wal-decode-frame (bytes expected-lsn &key payload borrow-payload-p)
+  "Validate and decode either a contiguous record or a header and owned PAYLOAD.
+The primary scan reads straight into PAYLOAD. Other readers keep a contiguous
+encoded record and may borrow its body. Validate both layouts in the same order."
+  (let* ((size (length bytes))
+         (length (+ size (length payload)))
+         (version (and (>= size +wal-header-size+) (wal-u16 bytes 4))))
+    (unless (and version
+                 (or (null payload) (= size +wal-header-size+))
+                 (= (wal-u32 bytes 8) length)
                  (wal-record-header-valid-p bytes version expected-lsn))
       (error "invalid WAL record at LSN ~a" expected-lsn))
-    (let ((saved-crc (wal-u32 bytes 28)))
-      (unless (= saved-crc (wal-record-crc32 bytes))
-        (error "WAL checksum mismatch at LSN ~a" expected-lsn)))
-    (let* ((type (wal-u16 bytes 6))
-           (xid (wal-u64 bytes 20))
-           (payload (if borrow-payload-p
-                        (make-array (- (length bytes) +wal-header-size+)
-                                    :element-type '(unsigned-byte 8)
-                                    :displaced-to bytes :displaced-index-offset +wal-header-size+)
-                        (subseq bytes +wal-header-size+)))
-           (end (+ expected-lsn (length bytes))))
-      (let ((record (make-wal-record :version version :type type :xid xid
-                                     :start expected-lsn :end end :payload payload
-                                     :crc (wal-u32 bytes 28))))
+    (let* ((saved (wal-u32 bytes 28))
+           (checksum (wal-record-crc32 bytes)))
+      (when (plusp (length payload))
+        (setf checksum (wal-crc32 payload 0 (length payload) (logxor #xffffffff checksum))))
+      (unless (= saved checksum)
+        (error "WAL checksum mismatch at LSN ~a" expected-lsn))
+      (let* ((type (wal-u16 bytes 6))
+             (body (cond (payload payload)
+                         (borrow-payload-p
+                          (make-array (- size +wal-header-size+)
+                                      :element-type '(unsigned-byte 8)
+                                      :displaced-to bytes :displaced-index-offset +wal-header-size+))
+                         (t (subseq bytes +wal-header-size+))))
+             (record (make-wal-record :version version :type type :xid (wal-u64 bytes 20)
+                                      :start expected-lsn :end (+ expected-lsn length)
+                                      :payload body :crc saved)))
         (when (= type +wal-record-end-of-recovery+)
           (wal-end-of-recovery-record-info record))
         (when (or (= type +wal-record-abort+) (= type +wal-record-restore-point+))
           (wal-record-outcome record))
         record))))
+
+(defun wal-decode-record (bytes expected-lsn &key borrow-payload-p)
+  "Validate the record header and checksum at EXPECTED-LSN and decode it.
+The payload owns its bytes by default. With BORROW-PAYLOAD-P, callers must
+keep the octet input unchanged for the lifetime of the read-only payload."
+  (wal-decode-frame bytes expected-lsn :borrow-payload-p borrow-payload-p))

@@ -53,12 +53,13 @@ and its own horizon and retains responsibility for validating the record."
         (wal-truncate-unflushed-tail segment last-segment offset record-lsn
                                      "incomplete durable WAL record")
         (return-from wal-read-scan-record (values nil nil)))
-      (let ((bytes (wal-read-record-after-header stream header record-length)))
-        (unless bytes
+      (let* ((size (- record-length +wal-header-size+))
+             (payload (make-array size :element-type '(unsigned-byte 8))))
+        (unless (= (read-sequence payload stream) size)
           (error "could not read WAL record at LSN ~a" record-lsn))
         (values
          (handler-case
-             (wal-decode-record bytes record-lsn)
+             (wal-decode-frame header record-lsn :payload payload)
            (error (condition)
              (if (and (eql segment last-segment)
                       (>= record-lsn *wal-durable-lsn*))

@@ -883,6 +883,39 @@ The second lookup uses an exact reread from the first record's batch."
         (read-sequence header stream)
         (rove:ok (null (wal-read-record-after-header stream header (length b))))))))
 
+(cl-spec:defproperty wal-scan-frame-agrees-with-encoded-record
+    ((size (range integer 0 65540)) (seed (range integer 0 255)) (bit (range integer 0 7)))
+  (:about wal-decode-frame wal-decode-record)
+  (:trials (:normal 64))
+  (let* ((body (make-array size :element-type '(unsigned-byte 8) :initial-element seed))
+         (frame (wal-encode-record +wal-record-maintenance+ 0 4711 body))
+         (header (subseq frame 0 +wal-header-size+))
+         (record (wal-decode-frame header 4711 :payload body))
+         (index (mod (* seed 313) (length frame))))
+    (and (eq (wal-record-payload record) body)
+         (equalp record (wal-decode-record frame 4711))
+         (progn
+           (setf (aref frame index) (logxor (aref frame index) (ash 1 bit)))
+           (handler-case
+               (progn
+                 (wal-decode-frame (subseq frame 0 +wal-header-size+) 4711
+                                   :payload (subseq frame +wal-header-size+))
+                 nil)
+             (simple-error () t))))))
+
+(rove:deftest wal-frame-layouts-share-validation
+    (unit-check-property 'wal-scan-frame-agrees-with-encoded-record
+                         :seed 7399 :profile :normal :expected-trials 64)
+  (let* ((body (make-array 0 :element-type '(unsigned-byte 8)))
+         (header (wal-encode-record +wal-record-batch-start+ 0 42 body)))
+    (rove:ok (equalp (wal-decode-record header 42)
+                     (wal-decode-frame header 42 :payload body)))
+    (rove:ok (rove:signals (wal-decode-frame header 43 :payload body) 'simple-error))
+    (dolist (byte '(0 4 6 8 12 20 28 31))
+      (let ((bad (copy-seq header)))
+        (setf (aref bad byte) (logxor (aref bad byte) 1))
+        (rove:ok (rove:signals (wal-decode-frame bad 42 :payload body) 'simple-error))))))
+
 (rove:deftest test-wal-scan-rejects-impossible-rotation-gap
     (let* ((size +wal-segment-size+)
            (end (+ size 64))
