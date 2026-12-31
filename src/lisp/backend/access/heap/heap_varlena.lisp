@@ -88,10 +88,10 @@ validation, allocation, or materialization is performed."
       (page-set-u32 bytes (+ 10 width) relation)
       bytes)))
 
-(defun heap-decode-external-varlena (bytes offset &optional (limit (length bytes)))
-  "Decode an on-disk descriptor at OFFSET and return it and its exclusive end.
-Check the header, supported tag, and bounds; preserve field bits without
-validating TOAST semantics. The result does not retain or own BYTES."
+(defun heap-decode-external-varlena (bytes offset &optional (limit (length bytes)) (fetch-p t) max-raw-size)
+  "Validate an on-disk descriptor and return its detached fields and exclusive end.
+Preserve the fields as opaque bits. For a skipped or too-wide value, return
+NIL and the same end without allocating the descriptor."
   (unless (and (integerp offset) (<= 0 offset)
                (<= (+ offset 2) limit)
                (= (aref bytes offset) 1))
@@ -103,14 +103,16 @@ validating TOAST semantics. The result does not retain or own BYTES."
          (end (+ offset +external-varlena-fixed-size+ width)))
     (when (> end limit)
       (error "Truncated external varlena"))
-    (values (make-heap-external-varlena
-             :raw-size (page-u32 bytes (+ offset 2))
-             :external-info (page-u32 bytes (+ offset 6))
-             :value-id (if (= width 4) (page-u32 bytes (+ offset 10))
-                           (page-u64 bytes (+ offset 10)))
-             :relation-id (page-u32 bytes (+ offset 10 width))
-             :id-width width)
-            end)))
+    (let ((size (page-u32 bytes (+ offset 2))))
+      (values (when (and fetch-p (or (null max-raw-size) (<= size max-raw-size)))
+                (make-heap-external-varlena
+                 :raw-size size
+                 :external-info (page-u32 bytes (+ offset 6))
+                 :value-id (if (= width 4) (page-u32 bytes (+ offset 10))
+                               (page-u64 bytes (+ offset 10)))
+                 :relation-id (page-u32 bytes (+ offset 10 width))
+                 :id-width width))
+              end))))
 
 (defstruct (heap-inline-octet-count (:constructor make-heap-inline-octet-count (size)))
   "The byte count of a varlena datum for callers that need only its size."
@@ -193,34 +195,12 @@ scan predicates can request ordinary deformation and TOAST handling."
         (error "Invalid varlena length"))
       (values (+ offset header-size) end))))
 
-(defun heap-decode-inline-compressed (bytes offset &optional (limit (length bytes)))
-  "Decode one aligned inline PGLZ datum and return its bytes and physical end."
-  (unless (<= (+ offset 8) limit)
-    (ereport "XX001" "truncated compressed varlena"))
-  (let* ((header (page-u32 bytes offset))
-         (total (ash header -2))
-         (end (+ offset total))
-         (info (page-u32 bytes (+ offset 4)))
-         (raw-size (logand info #x3fffffff)))
-    (unless (and (= (logand header 3) 2) (> total 8)
-                 (<= end limit) (zerop (ash info -30))
-                 (> raw-size 0))
-      (ereport "XX001" "invalid compressed varlena"))
-    (values (pglz-decompress bytes raw-size :start (+ offset 8) :end end) end)))
-
 (declaim (inline heap-inline-raw-size))
 
 (defun heap-inline-raw-size (start end)
   "Normalize the header to four bytes even for short inline datums, as
 toast_raw_datum_size does before applying the ANALYZE width limit."
   (+ 4 (- end start)))
-
-(defun heap-inline-varlena-bytes (bytes offset &optional (limit (length bytes)))
-  "Return a fresh uncompressed payload and the physical end of an inline datum."
-  (if (= (logand (aref bytes offset) 3) 2)
-      (heap-decode-inline-compressed bytes offset limit)
-      (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
-        (values (subseq bytes start end) end))))
 
 (defparameter +short-heap-inline-octet-counts+
   (map 'simple-vector #'make-heap-inline-octet-count
@@ -250,21 +230,21 @@ toast_raw_datum_size does before applying the ANALYZE width limit."
   (bytes->string bytes :start start :end end))
 
 #+sbcl
-(declaim (sb-ext:maybe-inline heap-varlena-physical-end-and-raw-size))
+(declaim (sb-ext:maybe-inline heap-inline-varlena-extent))
 
-(defun heap-varlena-physical-end-and-raw-size (bytes offset &optional (limit (length bytes)))
-  "Return an inline or external datum's physical end and uncompressed datum size."
-  (cond ((= (aref bytes offset) 1)
-         (multiple-value-bind (pointer end) (heap-decode-external-varlena bytes offset limit)
-           (values end (heap-external-varlena-raw-size pointer))))
-        ((= (logand (aref bytes offset) 3) 2)
-         (unless (<= (+ offset 8) limit) (ereport "XX001" "truncated compressed varlena"))
-         (let* ((total (ash (page-u32 bytes offset) -2))
-                (info (page-u32 bytes (+ offset 4)))
-                (end (+ offset total)))
-           (unless (and (> total 8) (<= end limit) (zerop (ash info -30))
-                        (> (logand info #x3fffffff) 0))
-             (ereport "XX001" "invalid compressed varlena"))
-           (values end (+ 4 (logand info #x3fffffff)))))
-        (t (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
-             (values end (heap-inline-raw-size start end))))))
+(defun heap-inline-varlena-extent (bytes offset limit)
+  "Return the physical end, normalized raw size and plain payload start.
+A NIL start marks a checked PGLZ span. Only a value consumer decompresses it."
+  (declare (type vector bytes) (type fixnum offset limit))
+  (if (= (logand (aref bytes offset) 3) 2)
+      (progn
+        (unless (<= (+ offset 8) limit) (ereport "XX001" "truncated compressed varlena"))
+        (let* ((total (ash (page-u32 bytes offset) -2))
+               (info (page-u32 bytes (+ offset 4)))
+               (end (+ offset total)))
+          (unless (and (> total 8) (<= end limit) (zerop (ash info -30))
+                       (> (logand info #x3fffffff) 0))
+            (ereport "XX001" "invalid compressed varlena"))
+          (values end (+ 4 (logand info #x3fffffff)) nil)))
+      (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
+        (values end (heap-inline-raw-size start end) start))))

@@ -221,6 +221,46 @@ Return unhandled for compressed or external data, or noncanonical rows."
                                 (decode-plain-heap-value page begin end type slot nil nil nil nil nil))))
                       t))))))))
 
+(declaim (inline decode-heap-varlena))
+
+(defun decode-heap-varlena (bytes offset limit type slot
+                            &key fetch-p max-raw-size wide-value character-count-p
+                              octet-slots inline-octet-slots wire-text-slots text-sample
+                              inline-text-reader reuse retain-compression-p)
+  "Decode one aligned attribute and advance the tuple walk exactly once.
+Return the value, next offset, optional original compressed datum and
+whether this slot needs a TOAST fetch. Even skipped attributes validate
+their framing. The caller owns the row and its compression vector."
+  (declare (type vector bytes) (type fixnum offset limit slot)
+           #+sbcl (inline heap-inline-varlena-extent heap-inline-varlena-range))
+  (when (= (aref bytes offset) 1)
+    (multiple-value-bind (pointer end)
+        (heap-decode-external-varlena bytes offset limit fetch-p max-raw-size)
+      (return-from decode-heap-varlena
+        (values (cond (pointer pointer) (fetch-p wide-value) (t +null+))
+                end nil (not (null pointer))))))
+  (multiple-value-bind (end raw-size start) (heap-inline-varlena-extent bytes offset limit)
+    (cond
+      ((not fetch-p) (values +null+ end))
+      ((and max-raw-size (> raw-size max-raw-size)) (values wide-value end))
+      ((and start (member type '(:text :varchar :json :jsonb :numeric :bytea)))
+       (values (or (and character-count-p (heap-text-character-count bytes start end))
+                   (and inline-text-reader (member type '(:text :varchar))
+                        (funcall inline-text-reader slot bytes start end))
+                   (decode-plain-heap-value bytes start end type slot octet-slots
+                                            inline-octet-slots wire-text-slots text-sample reuse))
+               end))
+      ((member slot octet-slots) (values (heap-inline-octet-count-for-size (- raw-size 4)) end))
+      (t
+       (let ((payload (if start (subseq bytes start end)
+                          (pglz-decompress bytes (- raw-size 4) :start (+ offset 8) :end end))))
+         (values (if character-count-p
+                     (heap-text-character-count payload 0 (length payload))
+                     (heap-decode-varlena-payload payload type))
+                 end
+                 (and retain-compression-p (not start)
+                      (make-heap-compressed-varlena :payload (subseq bytes (+ offset 4) end)))))))))
+
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
                                           (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots text-sample inline-text-reader)
   "Return values, XIDs, command ID, infomask, and successor TID.
@@ -269,46 +309,21 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                       (unless (and (< cursor limit) (not (zerop (aref bytes cursor))))
                         (setf cursor (+ start (align-up (- cursor start) (heap-varlena-alignment type)))))
                       (when (>= cursor limit) (ereport "XX001" "truncated heap attribute"))
-                      (if (and (or (null demand) (= i demand))
-                               (member type '(:text :varchar :json :jsonb :numeric :bytea))
-                               (/= 1 (aref bytes cursor))
-                               (/= 2 (logand 3 (aref bytes cursor))))
-                          (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
-                            (setf (aref values i)
-                                  (if (and max-varlena-size
-                                           (> (heap-inline-raw-size start end) max-varlena-size))
-                                      wide-value
-                                      (or (and character-count-p (heap-text-character-count bytes start end))
-                                          (and inline-text-reader (member type '(:text :varchar))
-                                               (funcall inline-text-reader i bytes start end))
-                                          (decode-plain-heap-value bytes start end type i octet-slots
-                                                                   inline-octet-slots wire-text-slots text-sample
-                                                                   (when (eql i reuse-slot) reuse))))
-                                  cursor end))
-                          (multiple-value-bind (physical-end raw-size)
-                              (heap-varlena-physical-end-and-raw-size bytes cursor limit)
-                            (cond ((and demand (/= i demand)) (setf cursor physical-end))
-                                  ((and max-varlena-size (> raw-size max-varlena-size))
-                                   (setf (aref values i) wide-value cursor physical-end))
-                                  ((and (member i octet-slots) (/= (aref bytes cursor) 1))
-                                   (setf (aref values i) (heap-inline-octet-count-for-size (- raw-size 4))
-                                         cursor physical-end))
-                                  (t (if (= (aref bytes cursor) 1)
-                                         (multiple-value-bind (pointer end)
-                                             (heap-decode-external-varlena bytes cursor limit)
-                                           (setf (aref values i) pointer cursor end may-have-external-values-p t))
-                                         (multiple-value-bind (payload end)
-                                             (heap-inline-varlena-bytes bytes cursor limit)
-                                           (when (and (not (eq metadata :none))
-                                                      (= (logand (aref bytes cursor) 3) 2))
-                                             (unless physical-compressed
-                                               (setf physical-compressed (make-array natts :initial-element nil)))
-                                             (setf (aref physical-compressed i)
-                                                   (make-heap-compressed-varlena :payload (subseq bytes (+ cursor 4) end))))
-                                           (setf (aref values i) (if character-count-p
-                                                                     (heap-text-character-count payload 0 (length payload))
-                                                                     (heap-decode-varlena-payload payload type))
-                                                 cursor end))))))))))))
+                      (multiple-value-bind (value end compressed external-p)
+                          (decode-heap-varlena bytes cursor limit type i
+                                               :fetch-p (or (null demand) (= demand i))
+                                               :max-raw-size max-varlena-size :wide-value wide-value
+                                               :character-count-p character-count-p :octet-slots octet-slots
+                                               :inline-octet-slots inline-octet-slots :wire-text-slots wire-text-slots
+                                               :text-sample text-sample :inline-text-reader inline-text-reader
+                                               :reuse (when (eql i reuse-slot) reuse)
+                                               :retain-compression-p (not (eq metadata :none)))
+                        (setf (aref values i) value cursor end)
+                        (when external-p (setf may-have-external-values-p t))
+                        (when compressed
+                          (unless physical-compressed
+                            (setf physical-compressed (make-array natts :initial-element nil)))
+                          (setf (aref physical-compressed i) compressed))))))))
     (loop for i from physical-natts below required-natts
           do (setf (aref values i) (pg-column-missing-value (aref columns i))))
     (ecase metadata

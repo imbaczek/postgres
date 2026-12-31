@@ -3240,6 +3240,51 @@ introduce alignment padding after the two-byte prefix."
           (rove:ok (equalp values decoded) "physical tuple preserves external pointer")
           (rove:ok (logtest infomask +heap-hasexternal+) "external infomask is set")))))
 
+(cl-spec:defproperty heap-varlena-projection-retains-next-offset
+    ((size (range integer 200 5000)) (oid8-p boolean) (suffix (range integer -50000 50000)))
+  (:about deform-heap-tuple decode-heap-varlena)
+  (:trials (:normal 100))
+  (let* ((columns (vector (make-pg-column :type :int2) (make-pg-column :type :text)
+                          (make-pg-column :type :int4)))
+         (external (make-heap-external-varlena :raw-size (+ 4 size) :external-info size
+                                               :value-id (if oid8-p (ash 1 32) 7)
+                                               :relation-id 12 :id-width (if oid8-p 8 4)))
+         (text (make-string size :initial-element #\x))
+         (compressed (toast-compress-datum (string->bytes text)))
+         (destination (make-array 3)))
+    (loop for physical in (list external compressed text)
+          for tuple = (form-heap-tuple (vector 17 physical suffix) columns 3 0 0 0 1)
+          for expected = (if (eq physical external) external text)
+          always
+          (flet ((check (wanted limit value)
+                   (multiple-value-bind (row saved external-p)
+                       (deform-heap-tuple tuple columns :metadata :compression :demand wanted
+                         :destination destination :max-varlena-size limit :wide-value :wide)
+                     (and (eq row destination)
+                          (equalp row (vector 17 value suffix))
+                          (eq external-p (eq value external))
+                          (if (and (eq value text) (eq physical compressed))
+                              (and saved (equalp (aref saved 1) compressed))
+                              (null saved))))))
+            (and (check 1 (+ 4 size) expected)
+                 (check 2 nil +null+)
+                 (check nil (+ 3 size) :wide))))))
+
+(rove:deftest heap-skipped-varlena-still-validates-framing
+    (unit-check-property 'heap-varlena-projection-retains-next-offset)
+  (let* ((columns (vector (make-pg-column :type :text) (make-pg-column :type :int4)))
+         (pointer (make-heap-external-varlena :raw-size 4096 :external-info 4092
+                                              :value-id 7 :relation-id 9 :id-width 4))
+         (tuple (form-heap-tuple (vector pointer 42) columns 3 0 0 0 1))
+         (start (aref tuple +heap-tuple-hoff-off+)))
+    (rove:ok (rove:signals (deform-heap-tuple tuple columns :demand 1 :limit (+ start 3)) 'simple-error))
+    (setf (aref tuple (1+ start)) 0)
+    (rove:ok (rove:signals (deform-heap-tuple tuple columns :demand 1) 'simple-error))
+    (let* ((compressed (toast-compress-datum (string->bytes (make-string 500 :initial-element #\x))))
+           (inline (form-heap-tuple (vector compressed 42) columns 3 0 0 0 1)))
+      (page-set-u32 inline (+ 4 (aref inline +heap-tuple-hoff-off+)) 0)
+      (rove:ok (signals-sqlstate-p "XX001" (deform-heap-tuple inline columns :demand 1))))))
+
 (rove:deftest heap-layout-retains-varwidth-for-null-attributes
     (let* ((fixed (make-pg-column :type :int4))
            (varying (make-pg-column :type :varchar))

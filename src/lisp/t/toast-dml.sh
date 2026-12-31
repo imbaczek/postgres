@@ -1240,10 +1240,11 @@ printf '%s\n(quit)\n' '(setf (symbol-value (intern "*TOAST-TEST-FETCH-COUNT*")) 
 ! grep -q ';; error:' "$TMP/toast-fetch-reset.out"
 [ "$(run -c 'select id from toast_reuse')" = 1 ]
 [ "$(toast_fetch_count)" = 0 ]
-# The primary-key equality uses a nonparameterized index scan. Its recheck
-# needs id, but should not fetch the unreferenced external value.
-run -c 'explain select id from toast_index_demand where id = 1' | grep -q 'Index Scan using'
-[ "$(run -c 'select id from toast_index_demand where id = 1')" = 1 ]
+# A covering plan can answer this from the key alone. Exercise the heap
+# recheck and verify that it leaves the unreferenced external value alone.
+index_probe='select id from toast_index_demand where id = 1'
+run -c "set enable_indexonlyscan = off; explain $index_probe" | grep -q 'Index Scan using toast_index_demand_pkey'
+[ "$(run -c "set enable_indexonlyscan = off; $index_probe")" = 1 ]
 [ "$(toast_fetch_count)" = 0 ]
 [ "$(run -c 'select id + 1 from toast_reuse where id + 0 = 1')" = 2 ]
 [ "$(toast_fetch_count)" = 0 ]
