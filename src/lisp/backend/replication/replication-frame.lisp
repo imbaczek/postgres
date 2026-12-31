@@ -8,12 +8,15 @@
 
 (defconstant +logical-copy-chunk-size+ 65536)
 
-(defun replication-push-u64 (payload value)
-  (unless (and (integerp value) (<= 0 value #xFFFFFFFFFFFFFFFF))
+(declaim (inline checked-replication-u64))
+
+(defun checked-replication-u64 (value)
+  (unless (typep value '(unsigned-byte 64))
     (error "replication protocol integer is out of range: ~a" value))
-  (loop for shift downfrom 56 to 0 by 8
-        do (payload-push-byte payload (logand (ash value (- shift)) #xFF)))
-  payload)
+  value)
+
+(defun replication-push-u64 (payload value)
+  (payload-push-u64 payload (checked-replication-u64 value)))
 
 (defun replication-push-i64 (payload value)
   (replication-push-u64 payload (logand value #xFFFFFFFFFFFFFFFF)))
@@ -21,14 +24,10 @@
 (defun replication-read-u64 (bytes offset)
   (unless (<= (+ offset 8) (length bytes))
     (ereport-fatal "08P01" "truncated logical replication protocol value"))
-  (loop with value = 0
-        for position from offset below (+ offset 8)
-        do (setf value (logior (ash value 8) (aref bytes position)))
-        finally (return value)))
+  (bytes-to-u64 bytes offset))
 
 (defun replication-read-i64 (bytes offset)
-  (let ((value (replication-read-u64 bytes offset)))
-    (if (logbitp 63 value) (- value (ash 1 64)) value)))
+  (signed-word-value (replication-read-u64 bytes offset) 64))
 
 (defun replication-standby-status (stream &optional allow-copy-done feedback-handler (read-frame #'read-message-frame))
   "Read a standby status or NIL at EOF. With ALLOW-COPY-DONE, return NIL and T
@@ -73,27 +72,29 @@ feedback message after READ-FRAME returns. Reserved XIDs become NIL."
       (funcall *logical-copy-frame-writer* stream payload)
       (write-message stream #\d payload)))
 
-(defun pgoutput-xlog-envelope (wal-start wal-end timestamp)
-  (let ((data (make-payload)))
-    (payload-push-byte data (char-code #\w))
-    (replication-push-u64 data wal-start)
-    (replication-push-u64 data wal-end)
-    (replication-push-i64 data timestamp)
+(defun replication-xlog-data (wal-start wal-end timestamp &optional payload)
+  "Encode one XLogData message or just its 25-byte prefix for a streamed row."
+  (let ((data (make-array (+ 25 (length payload)) :element-type '(unsigned-byte 8))))
+    (setf (aref data 0) (char-code #\w))
+    (store-wire-u64 data 1 (checked-replication-u64 wal-start))
+    (store-wire-u64 data 9 (checked-replication-u64 wal-end))
+    (store-wire-u64 data 17 (ldb (byte 64 0) timestamp))
+    (when payload (replace data payload :start1 25))
     data))
 
-(defun send-logical-xlog-data (stream wal-start wal-end plugin-data)
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\w))
-    (replication-push-u64 payload wal-start)
-    (replication-push-u64 payload wal-end)
-    (replication-push-i64 payload (postgres-current-timestamp))
-    (payload-push payload plugin-data)
-    (send-replication-copy-data stream payload)))
+(defun replication-keepalive (wal-end timestamp request-reply)
+  "Build the same primary keepalive for both physical and logical senders."
+  (let ((data (make-array 18 :element-type '(unsigned-byte 8))))
+    (setf (aref data 0) (char-code #\k))
+    (store-wire-u64 data 1 (checked-replication-u64 wal-end))
+    (store-wire-u64 data 9 (ldb (byte 64 0) timestamp))
+    (setf (aref data 17) (if request-reply 1 0))
+    data))
 
-(defun send-logical-keepalive (stream wal-end)
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\k))
-    (replication-push-u64 payload wal-end)
-    (replication-push-i64 payload (postgres-current-timestamp))
-    (payload-push-byte payload 1)
-    (send-replication-copy-data stream payload)))
+(defun send-replication-xlog-data (stream wal-start wal-end data)
+  (send-replication-copy-data
+   stream (replication-xlog-data wal-start wal-end (postgres-current-timestamp) data)))
+
+(defun send-replication-keepalive (stream wal-end)
+  (send-replication-copy-data
+   stream (replication-keepalive wal-end (postgres-current-timestamp) t)))

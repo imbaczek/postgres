@@ -42,7 +42,7 @@ is handed over only after the producer has finished and the count matches."
 (defun send-logical-row-xlog-data (stream wal-start wal-end change)
   "Send a single CopyData frame with a bounded row encoder."
   (let* ((size (pgoutput-row-change-size change))
-         (envelope (pgoutput-xlog-envelope wal-start wal-end (postgres-current-timestamp)))
+         (envelope (replication-xlog-data wal-start wal-end (postgres-current-timestamp)))
          (started nil) (complete nil))
     (when *logical-copy-frame-writer*
       (funcall *logical-copy-frame-writer* stream nil

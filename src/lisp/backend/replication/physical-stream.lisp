@@ -653,11 +653,11 @@ deadline. Feedback processing itself runs outside the socket timeout."
         (physical-stream-validate-status reply previous sent base)))))
 
 (defun physical-stream-send-data (stream start durable bytes)
-  (prog1 (sb-ext:with-timeout 10 (send-logical-xlog-data stream start durable bytes))
+  (prog1 (sb-ext:with-timeout 10 (send-replication-xlog-data stream start durable bytes))
     (wal-sender-note-sent *wal-sender* (+ start (length bytes)))))
 
 (defun physical-stream-send-keepalive (stream durable)
-  (sb-ext:with-timeout 10 (send-logical-keepalive stream durable)))
+  (sb-ext:with-timeout 10 (send-replication-keepalive stream durable)))
 
 (defun physical-stream-complete (stream command owner next limit)
   "Release the sender before the completion result and ReadyForQuery.

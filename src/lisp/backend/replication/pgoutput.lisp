@@ -13,42 +13,35 @@
     (error "unsupported pgoutput type ~a" type))
   (type-oid type))
 
-(defun pgoutput-build-begin (transaction)
-  ;; Compare with pgoutput_send_begin() and logicalrep_write_begin() in C.
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\B))
-    (replication-push-u64 payload (logical-transaction-commit-lsn transaction))
-    (replication-push-i64 payload 0)
-    (payload-push-u32 payload (logical-transaction-xid transaction))
-    payload))
+(defun pgoutput-commit-fields (transaction protocol)
+  "Return the final LSN and timestamp advertised by both Begin and Commit.
+Standard pgoutput reports the commit record start and source timestamp. The
+private protocol uses the end of the record and a zero timestamp."
+  (ecase protocol
+    (:standard (values (logical-transaction-commit-record-lsn transaction)
+                       (logical-transaction-commit-timestamp transaction)))
+    (:native (values (logical-transaction-commit-lsn transaction) 0))))
 
-(defun pgoutput-build-commit (transaction)
-  ;; The source commit record is the transaction end LSN in this WAL format.
-  (let ((lsn (logical-transaction-commit-lsn transaction))
-        (payload (make-payload)))
-    (payload-push-byte payload (char-code #\C))
-    (payload-push-byte payload 0)
-    (replication-push-u64 payload lsn)
-    (replication-push-u64 payload lsn)
-    (replication-push-i64 payload 0)
-    payload))
+(defun pgoutput-build-begin (transaction protocol)
+  "Encode the fixed fields in logicalrep_write_begin order."
+  (multiple-value-bind (lsn timestamp) (pgoutput-commit-fields transaction protocol)
+    (let ((payload (make-array 21 :element-type '(unsigned-byte 8))))
+      (setf (aref payload 0) (char-code #\B))
+      (store-wire-u64 payload 1 (checked-replication-u64 lsn))
+      (store-wire-u64 payload 9 (ldb (byte 64 0) timestamp))
+      (store-wire-u32 payload 17 (ldb (byte 32 0) (logical-transaction-xid transaction)))
+      payload)))
 
-(defun pgoutput-standard-begin (transaction)
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\B))
-    (replication-push-u64 payload (logical-transaction-commit-record-lsn transaction))
-    (replication-push-i64 payload (logical-transaction-commit-timestamp transaction))
-    (payload-push-u32 payload (logical-transaction-xid transaction))
-    payload))
-
-(defun pgoutput-standard-commit (transaction)
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\C))
-    (payload-push-byte payload 0)
-    (replication-push-u64 payload (logical-transaction-commit-record-lsn transaction))
-    (replication-push-u64 payload (logical-transaction-commit-lsn transaction))
-    (replication-push-i64 payload (logical-transaction-commit-timestamp transaction))
-    payload))
+(defun pgoutput-build-commit (transaction protocol)
+  "Encode the flags, commit position, transaction end and timestamp."
+  (multiple-value-bind (lsn timestamp) (pgoutput-commit-fields transaction protocol)
+    (let ((payload (make-array 26 :element-type '(unsigned-byte 8))))
+      (setf (aref payload 0) (char-code #\C)
+            (aref payload 1) 0)
+      (store-wire-u64 payload 2 (checked-replication-u64 lsn))
+      (store-wire-u64 payload 10 (checked-replication-u64 (logical-transaction-commit-lsn transaction)))
+      (store-wire-u64 payload 18 (ldb (byte 64 0) timestamp))
+      payload)))
 
 (defun pgoutput-build-relation (change)
   ;; pgoutput.c sends Relation before row changes; KEY flags follow the selected

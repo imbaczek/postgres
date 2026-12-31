@@ -42,14 +42,10 @@
 (defun pg-client-u64 (bytes offset)
   (unless (<= (+ offset 8) (length bytes))
     (error "truncated PostgreSQL 64-bit field"))
-  (loop with value = 0
-        for i from offset below (+ offset 8)
-        do (setf value (logior (ash value 8) (aref bytes i)))
-        finally (return value)))
+  (bytes-to-u64 bytes offset))
 
 (defun pg-client-i64 (bytes offset)
-  (let ((value (pg-client-u64 bytes offset)))
-    (if (logbitp 63 value) (- value #x10000000000000000) value)))
+  (signed-word-value (pg-client-u64 bytes offset) 64))
 
 (defstruct logical-wire-cursor stream remaining bytes)
 
@@ -736,11 +732,9 @@ to the callback. Otherwise the owner expires as soon as the callback returns."
   (pg-client-frame (pg-client-stream client)))
 
 (defun pg-client-push-u64 (payload value)
-  (unless (and (integerp value) (<= 0 value #xFFFFFFFFFFFFFFFF))
+  (unless (typep value '(unsigned-byte 64))
     (error "PostgreSQL client LSN is out of range"))
-  (loop for shift downfrom 56 to 0 by 8
-        do (payload-push-byte payload (logand (ash value (- shift)) #xFF)))
-  payload)
+  (payload-push-u64 payload value))
 
 (defun pg-client-send-standby-status (client lsn)
   (let ((payload (make-payload)))

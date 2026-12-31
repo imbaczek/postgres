@@ -4,7 +4,7 @@
 
 (defun send-logical-progress (stream lsn)
   "Send LSN only after the logical reader scanned through that safe boundary."
-  (send-logical-xlog-data
+  (send-replication-xlog-data
    stream lsn lsn (pgoutput-build-safe-progress-message lsn)))
 
 (defvar *pgoutput-transactional-ddl-p* nil
@@ -30,29 +30,29 @@
            (unless (and (= count 1)
                         (member (logical-change-kind change) '(:ddl :sequence-state)))
              (error "catalog logical transaction must contain one standalone event"))
-           (send-logical-xlog-data
+           (send-replication-xlog-data
             stream (logical-transaction-commit-lsn transaction) wal-end
             (pgoutput-build-message change transaction))))
         (unless (= count 1)
           (error "catalog logical transaction must contain one standalone event")))
       (progn
-        (send-logical-xlog-data stream (logical-transaction-commit-lsn transaction) wal-end
-                                (pgoutput-build-begin transaction))
+        (send-replication-xlog-data stream (logical-transaction-commit-lsn transaction) wal-end
+                                    (pgoutput-build-begin transaction :native))
         (logical-transaction-map-send-changes
          transaction
          (lambda (change)
            (if (member (logical-change-kind change) '(:truncate :transaction-ddl))
-               (send-logical-xlog-data
+               (send-replication-xlog-data
                 stream (logical-transaction-commit-lsn transaction) wal-end
                 (pgoutput-build-message change transaction))
                (progn
-                 (send-logical-xlog-data
+                 (send-replication-xlog-data
                   stream (logical-transaction-commit-lsn transaction) wal-end
                   (pgoutput-build-relation change))
                  (send-logical-row-xlog-data
                   stream (logical-transaction-commit-lsn transaction) wal-end change)))))
-        (send-logical-xlog-data stream (logical-transaction-commit-lsn transaction) wal-end
-                                (pgoutput-build-commit transaction)))))
+        (send-replication-xlog-data stream (logical-transaction-commit-lsn transaction) wal-end
+                                    (pgoutput-build-commit transaction :native)))))
 
 (defun logical-scan-budget-limit (override failpoint action)
   "Return the scan budget, permitting a narrow value only for crash tests."
@@ -165,7 +165,7 @@ The caller releases the slot before sending shutdown completion."
                     (wal-sender-note-sent *wal-sender* progress-lsn))
                    (t
                     (when exhausted (wal-sender-set-state *wal-sender* "streaming"))
-                    (send-logical-keepalive stream sent-lsn)))
+                    (send-replication-keepalive stream sent-lsn)))
                  (let ((status (logical-stream-read-status stream state)))
                    (when status
                      (let ((position (with-live-operation

@@ -838,7 +838,7 @@
       (payload-push-cstring relation "ż")
       (payload-push-byte relation (char-code #\d))
       (payload-push-u16 relation 0)
-      (setf fixtures (list (pgoutput-build-begin transaction) (pgoutput-build-commit transaction)
+      (setf fixtures (list (pgoutput-build-begin transaction :native) (pgoutput-build-commit transaction :native)
                            relation #(73 0 0 0 7 78 0 0) #(85 0 0 0 7 75 0 2 110 110 78 0 2 110 117)
                            #(68 0 0 0 7 75 0 0) (pgoutput-build-truncate '(7))
                            (pgoutput-build-safe-progress-message 100)))

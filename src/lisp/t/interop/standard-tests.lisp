@@ -180,8 +180,8 @@
 (deftest standard-commit-positions-and-replay-floor
     (let* ((transaction (pg::make-logical-transaction
                          :xid 7 :commit-record-lsn 160 :commit-lsn 192 :commit-timestamp 0))
-           (begin (pg::pgoutput-standard-begin transaction))
-           (commit (pg::pgoutput-standard-commit transaction)))
+           (begin (pg::pgoutput-build-begin transaction :standard))
+           (commit (pg::pgoutput-build-commit transaction :standard)))
       (ok (equalp (octets '(66 0 0 0 0 0 0 0 160 0 0 0 0 0 0 0 0 0 0 0 7)) begin))
       (ok (equalp (octets '(67 0 0 0 0 0 0 0 0 160 0 0 0 0 0 0 0 192 0 0 0 0 0 0 0 0))
                   commit))
@@ -207,9 +207,9 @@
                        :xid 7 :commit-record-lsn 160 :commit-lsn 192
                        :commit-timestamp timestamp)))
     (ok (= timestamp (pg::replication-read-u64
-                      (pg::pgoutput-standard-begin transaction) 9)))
+                      (pg::pgoutput-build-begin transaction :standard) 9)))
     (ok (= timestamp (pg::replication-read-u64
-                      (pg::pgoutput-standard-commit transaction) 18)))))
+                      (pg::pgoutput-build-commit transaction :standard) 18)))))
 
 (defun call-with-standard-socket-pair (function)
   (let ((listener (pg::make-listener "127.0.0.1" 0))
@@ -266,7 +266,7 @@
              (pg::*backend* (pg::make-backend :pid 2358 :replication-mode :database))
              (sender (pg::wal-sender-register pg::*backend*))
              (reader (symbol-function 'pg::wal-logical-slot-read-transactions))
-             (keepalive (symbol-function 'pg::send-logical-keepalive))
+             (keepalive (symbol-function 'pg::send-replication-keepalive))
              (seen nil))
         (unwind-protect
              (progn
@@ -274,7 +274,7 @@
                      (lambda (&rest arguments)
                        (declare (ignore arguments))
                        (values nil 128 exhausted))
-                     (symbol-function 'pg::send-logical-keepalive)
+                     (symbol-function 'pg::send-replication-keepalive)
                      (lambda (&rest arguments)
                        (declare (ignore arguments))
                        (setf seen (getf (first (pg::wal-sender-snapshots)) :state))
@@ -285,7 +285,7 @@
                           (lambda () (pg::stream-logical-replication-loop nil "unused" 128))))))
                (ok (equal (if exhausted "streaming" "catchup") seen)))
           (setf (symbol-function 'pg::wal-logical-slot-read-transactions) reader
-                (symbol-function 'pg::send-logical-keepalive) keepalive)
+                (symbol-function 'pg::send-replication-keepalive) keepalive)
           (pg::wal-sender-unregister pg::*backend* sender)))))
 
 (deftest standard-copydone-finishes-current-partial-frame
@@ -492,7 +492,7 @@
                        :columns '((:attnum 1 :name "id" :type :int4 :typmod -1)
                                   (:attnum 2 :name "value" :type :text :typmod -1))
                        :new-values #(7 "hé🙂")))
-              (expected (pg::pgoutput-xlog-envelope 0 0 30)))
+              (expected (pg::payload-push (pg::make-payload) #(119 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 30))))
          (unwind-protect
               (progn
                 (pg::payload-push expected (pg::pgoutput-build-row-change change))

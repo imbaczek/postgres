@@ -53,6 +53,7 @@
      (:file "utils/backend-state")
      (:file "utils/backend-wait")
      (:file "utils/timestamp")
+     (:file "utils/byteorder")
      (:file "utils/lwlock")
      (:file "utils/query-observation")
      (:file "utils/query-owner-registry")

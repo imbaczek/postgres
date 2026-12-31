@@ -89,12 +89,7 @@ Continue checking completion while writing, then close the connection."
       (ignore-errors (close (standard-stream-stream state) :abort t)))))
 
 (defun standard-xlog-data (state payload &optional (end 0))
-  (let ((data (make-payload)))
-    (payload-push-byte data (char-code #\w))
-    (replication-push-u64 data end)
-    (replication-push-u64 data end)
-    (replication-push-i64 data (postgres-current-timestamp))
-    (payload-push data payload)
+  (let ((data (replication-xlog-data end end (postgres-current-timestamp) payload)))
     (when (standard-write-frame state #\d data)
       (when (plusp end) (wal-sender-note-sent *wal-sender* end))
       t)))
@@ -109,7 +104,7 @@ Continue checking completion while writing, then close the connection."
 (defun standard-xlog-row (state change &optional (end 0))
   "Send one pgoutput row as one XLogData frame, without a row-sized buffer."
   (let* ((size (pgoutput-row-change-size change))
-         (envelope (pgoutput-xlog-envelope end end (postgres-current-timestamp))))
+         (envelope (replication-xlog-data end end (postgres-current-timestamp))))
     (standard-write-streamed-frame
      state #\d (+ (length envelope) size)
      (lambda (sink)
@@ -117,11 +112,8 @@ Continue checking completion while writing, then close the connection."
        (pgoutput-emit-row-change change sink)))))
 
 (defun standard-keepalive (state request-reply)
-  (let ((payload (make-payload)))
-    (payload-push-byte payload (char-code #\k))
-    (replication-push-u64 payload (standard-stream-safe-frontier state))
-    (replication-push-i64 payload (postgres-current-timestamp))
-    (payload-push-byte payload (if request-reply 1 0))
+  (let ((payload (replication-keepalive (standard-stream-safe-frontier state)
+                                        (postgres-current-timestamp) request-reply)))
     (when (standard-write-frame state #\d payload)
       (wal-sender-note-sent *wal-sender* (standard-stream-safe-frontier state))
       t)))

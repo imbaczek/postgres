@@ -14,7 +14,7 @@
              (pgoutput-build-truncate (mapcar #'logical-change-relation-oid (cdr change))))
            (progn (pgoutput-build-relation change) (pgoutput-row-change-size change)))))
     (unless selected (return-from standard-send-scoped-transaction t))
-    (unless (standard-xlog-data state (pgoutput-standard-begin transaction))
+    (unless (standard-xlog-data state (pgoutput-build-begin transaction :standard))
       (return-from standard-send-scoped-transaction nil))
     (standard-map-selected-send-changes
      transaction names
@@ -38,7 +38,7 @@
        (standard-maybe-keepalive state)))
     (logical-test-failpoint :before-standard-commit (standard-stream-slot-name state)
                             (logical-transaction-commit-lsn transaction) transaction)
-    (unless (standard-xlog-data state (pgoutput-standard-commit transaction)
+    (unless (standard-xlog-data state (pgoutput-build-commit transaction :standard)
                                 (logical-transaction-commit-lsn transaction))
       (return-from standard-send-scoped-transaction nil))
     (not (standard-stream-stop-reason state))))

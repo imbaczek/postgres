@@ -818,7 +818,7 @@
                        replication-standby-status
                        send-logical-progress
                        send-logical-transaction
-                       send-logical-keepalive))
+                       send-replication-keepalive))
             (originals (mapcar (lambda (symbol)
                                  (cons symbol (symbol-function symbol)))
                                symbols))
@@ -874,7 +874,7 @@
                ;; Model the subscriber COMMIT followed by its feedback.
                (push :target-commit actions)
                (incf pending-statuses))
-             (symbol-function 'send-logical-keepalive)
+             (symbol-function 'send-replication-keepalive)
              (lambda (stream lsn)
                (declare (ignore stream lsn))
                (incf keepalives)))

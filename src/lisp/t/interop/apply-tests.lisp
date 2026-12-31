@@ -840,7 +840,7 @@ ORDER BY 1,2"
                 runtime
                 (pg::logical-pgoutput-read-operation
                  runtime
-                 (pg::pgoutput-build-begin (pg::make-logical-transaction :xid 999 :commit-lsn 100))))
+                 (pg::pgoutput-build-begin (pg::make-logical-transaction :xid 999 :commit-lsn 100) :native)))
                (pg::logical-pgoutput-apply-operation
                 runtime
                 (pg::logical-pgoutput-read-operation runtime (pg::pgoutput-build-truncate '(24587 24588))))

@@ -6,53 +6,6 @@
   type
   payload)
 
-;;; ---- byte helpers (network/big-endian, per the PostgreSQL wire protocol) ----
-
-(declaim (sb-ext:maybe-inline bytes-to-u16))
-
-(defun bytes-to-u16 (b off)
-  (logior (ash (aref b off) 8)
-          (aref b (1+ off))))
-
-(declaim (sb-ext:maybe-inline bytes-to-u32))
-
-(defun bytes-to-u32 (b off)
-  (logior (ash (aref b off) 24)
-          (ash (aref b (+ off 1)) 16)
-          (ash (aref b (+ off 2)) 8)
-          (aref b (+ off 3))))
-
-(declaim (inline store-wire-u16))
-
-(defun store-wire-u16 (buffer position value)
-  "Store VALUE in network byte order in two bytes starting at POSITION."
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (type fixnum position)
-           (type (unsigned-byte 16) value))
-  (setf (aref buffer position) (ldb (byte 8 8) value)
-        (aref buffer (1+ position)) (ldb (byte 8 0) value)))
-
-(defun u16-to-bytes (v)
-  (let ((b (make-array 2 :element-type '(unsigned-byte 8))))
-    (store-wire-u16 b 0 (ldb (byte 16 0) v))
-    b))
-
-(declaim (inline store-wire-u32))
-(defun store-wire-u32 (buffer position value)
-  "Store VALUE in network byte order in four bytes starting at POSITION.
-The caller must provide enough space in BUFFER."
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (type fixnum position)
-           (type (unsigned-byte 32) value))
-  (setf (aref buffer position) (ldb (byte 8 24) value)
-        (aref buffer (+ position 1)) (ldb (byte 8 16) value)
-        (aref buffer (+ position 2)) (ldb (byte 8 8) value)
-        (aref buffer (+ position 3)) (ldb (byte 8 0) value)))
-
-(defun u32-to-bytes (v)
-  (let ((bytes (make-array 4 :element-type '(unsigned-byte 8))))
-    (store-wire-u32 bytes 0 (ldb (byte 32 0) v))
-    bytes))
 
 (defun string->bytes (string)
   (sb-ext:string-to-octets string :external-format :utf-8))
@@ -396,6 +349,12 @@ flush must follow the buffered frames with a flushing message."
 (defun payload-push-u16 (p v) (payload-push p (u16-to-bytes v)) p)
 (defun payload-push-u32 (p v) (payload-push p (u32-to-bytes v)) p)
 (defun payload-push-byte (p v) (vector-push-extend v p) p)
+(defun payload-push-u64 (payload value)
+  "Append a checked unsigned word in network byte order without a temporary vector."
+  (declare (type (unsigned-byte 64) value) (type (vector (unsigned-byte 8)) payload))
+  (loop for shift downfrom 56 to 0 by 8
+        do (vector-push-extend (ldb (byte 8 shift) value) payload))
+  payload)
 (defun payload-push-string (p s) (payload-push p (string->bytes s)) p)
 
 (defun payload-push-cstring (p s)
