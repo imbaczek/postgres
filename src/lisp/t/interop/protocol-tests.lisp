@@ -555,7 +555,9 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
     (let* ((class-fields (pg::sql-system-relation-descriptor-fields (pg::sql-system-relation-definition "pg_class")))
            (database-fields (pg::sql-system-relation-descriptor-fields (pg::sql-system-relation-definition "pg_database"))))
       (ok (= 28 (fourth (assoc "relispartition" class-fields :test #'string=))))
-      (ok (equal '(("oid" :oid t 1) ("datname" :name t 2)) database-fields))))
+      (dolist (field '(("oid" :oid t 1) ("datname" :name t 2)
+                       ("dattablespace" :oid t 12) ("datacl" :aclitem-array nil 18)))
+        (ok (equal field (assoc (first field) database-fields :test #'string=))))))
 
 (deftest star-expansion-keeps-merged-join-expressions
     (ok (test-row-equal-p '(#(1) #(2))
@@ -769,12 +771,14 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
       (ok (equal "42883" (sqlstate-of (derived-query-rows sql))))))
 
 (deftest array-aggregate-analysis-errors
-    (dolist (case '(("SELECT array_agg('x')" "42725")
-                    ("SELECT array_agg(1)" "0A000")
-                    ("SELECT array_agg(COUNT(*)::text)" "42803")
-                    ("SELECT 1 WHERE array_agg('x'::text) IS NULL" "42803")
-                    ("SELECT q.x, array_agg(q.x) FROM (SELECT 'x'::text AS x) q" "42803")))
-      (ok (equal (second case) (sqlstate-of (derived-query-rows (first case)))))))
+    (let ((value (aref (first (derived-query-rows "SELECT array_agg(1)")) 0)))
+      (ok (eq :int4 (pg::sql-array-element-type-id value)))
+      (ok (equalp #(1) (pg::sql-array-elements value))))
+  (dolist (case '(("SELECT array_agg('x')" "42725")
+                  ("SELECT array_agg(COUNT(*)::text)" "42803")
+                  ("SELECT 1 WHERE array_agg('x'::text) IS NULL" "42803")
+                  ("SELECT q.x, array_agg(q.x) FROM (SELECT 'x'::text AS x) q" "42803")))
+    (ok (equal (second case) (sqlstate-of (derived-query-rows (first case)))))))
 
 (deftest array-aggregate-result-metadata
     (let* ((plan (pg::plan-select-query (first (pg::parse-statements "SELECT array_agg('x'::text)"))))
@@ -969,14 +973,13 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
           (ok (test-row-equal-p (second case)
                                 (whole-row-query-rows (first case))))))))
 
-(deftest json-aggregate-rejects-unknown-and-unsupported-call-decorations
-    (dolist (case '(("SELECT json_agg('x')" . "42804")
-                    ("SELECT json_agg(NULL)" . "42804")
-                    ("SELECT json_agg(DISTINCT 1)" . "0A000")
-                    ("SELECT json_agg(1 ORDER BY 1)" . "0A000")))
-      (ok (equal (cdr case)
-                 (handler-case (progn (whole-row-query-rows (car case)) nil)
-                   (pg::pg-error (condition) (pg::pg-error-sqlstate condition)))))))
+(deftest json-aggregate-typing-and-call-decorations
+    (dolist (sql '("SELECT json_agg('x')" "SELECT json_agg(NULL)"))
+      (ok (equal "42804" (sqlstate-of (whole-row-query-rows sql)))))
+  (ok (test-row-equal-p '(#("[1, 2]" "[2, 1, 1]"))
+                        (whole-row-query-rows
+                         "SELECT json_agg(DISTINCT x), json_agg(x ORDER BY x DESC)
+                            FROM (SELECT 2 AS x UNION ALL SELECT 1 UNION ALL SELECT 1) q"))))
 
 (deftest whole-row-analysis-retains-column-precedence-and-slot-identity
     (dolist (case
@@ -1112,14 +1115,14 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
   (ok (test-row-equal-p '(#("A") #("a")) (derived-query-rows "SELECT 'a' UNION SELECT 'A' ORDER BY 1")))
   (ok (test-row-equal-p (list (vector pg::+null+) #(2))
                         (derived-query-rows "SELECT NULL UNION ALL SELECT 2")))
+  (ok (null (derived-query-rows "SELECT 1 INTERSECT SELECT 2")))
+  (ok (test-row-equal-p '(#(1)) (derived-query-rows "SELECT 1 EXCEPT SELECT 2")))
   (dolist (case '(("SELECT 1 UNION ALL SELECT 1,2" "42601")
                   ("SELECT 1 UNION ALL SELECT true" "42804")
                   ("SELECT NULL UNION ALL SELECT NULL UNION ALL SELECT 1" "42804")
                   ("SELECT 'bad' UNION ALL SELECT 1" "22P02")
                   ("SELECT 1 AS x UNION ALL SELECT 2 AS y ORDER BY y" "42703")
-                  ("SELECT 1 AS x UNION ALL SELECT 2 ORDER BY x+1" "0A000")
-                  ("SELECT 1 INTERSECT SELECT 2" "0A000")
-                  ("SELECT 1 EXCEPT SELECT 2" "0A000")))
+                  ("SELECT 1 AS x UNION ALL SELECT 2 ORDER BY x+1" "0A000")))
     (ok (equal (second case) (sqlstate-of (derived-query-rows (first case))))
         (first case))))
 
@@ -1230,7 +1233,10 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
       (ok (getf ast :distinct))
       (ok (find :hash-distinct (pg::collect-query-plan-nodes (pg::query-plan-physical plan))
                 :key #'first)))
-  (ok (equal "0A000" (sqlstate-of (pg::parse-statements "SELECT DISTINCT ON (1) 1")))))
+  (ok (test-row-equal-p '(#(1 4))
+                        (derived-query-rows
+                         "SELECT DISTINCT ON (a) a, b FROM (SELECT 1 AS a, 3 AS b UNION ALL SELECT 1, 4) q
+                            ORDER BY a, b DESC"))))
 
 (defun map-test-hash-distinct (rows keys function)
   (pg::with-query-temp-files ()
@@ -1323,16 +1329,13 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
       (ok (equalp rows '(#(1 1))))))
 
 (deftest distinct-order-must-be-selected
-    (let ((table (pg::make-pg-class
-                  :name "d" :oid 10000
-                  :columns (vector (pg::make-pg-column :name "a" :type :int4 :attnum 1)
-                                   (pg::make-pg-column :name "b" :type :int4 :attnum 2)))))
-      (let* ((targets (list (pg::analyze-target '(:expr (:column "a") :alias "value") table)))
-             (order (pg::analyze-distinct-order
-                     '((:expr (:column "value") :desc t)) table targets nil nil)))
-        (ok (= 1 (second (caar order))))
-        (ok (cdar order))
-        (ok (equal "42P10" (sqlstate-of (pg::analyze-distinct-order '((:expr (:column "b"))) table targets nil nil)))))))
+    (ok (test-row-equal-p '(#(2) #(1))
+                          (derived-query-rows
+                           "SELECT DISTINCT a AS value FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 2, 3) q
+                              ORDER BY value DESC")))
+  (ok (equal "42P10" (sqlstate-of
+                      (derived-query-rows
+                       "SELECT DISTINCT a AS value FROM (SELECT 1 AS a, 2 AS b) q ORDER BY b")))))
 
 (deftest distinct-order-noninteger-constants
     (dolist (sql '("SELECT DISTINCT 'x' ORDER BY 'x'"
@@ -1436,11 +1439,13 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
     (ok (equal "22023" (sqlstate-of (pg::search-path-identifiers value))))))
 
 (deftest search-path-setting-is-session-state
-    (let ((pg::*backend* (pg::make-backend)))
+    (let ((pg::*backend* (pg::make-backend :state :in-progress)))
       (ok (string= "" (pg::set-config-value "search_path" "" nil)))
       (ok (string= "" (pg::session-search-path)))
       (ok (eq pg::+null+ (pg::current-schema-name)))
-      (ok (equal "0A000" (sqlstate-of (pg::set-config-value "search_path" "public" t))))
+      (ok (string= "public" (pg::set-config-value "search_path" "public" t)))
+      (ok (string= "public" (pg::session-search-path)))
+      (pg::session-finish-transaction-settings t)
       (ok (string= "" (pg::session-search-path)))
       (ok (string= "\"$user\", public"
                    (pg::set-config-value "search_path" pg::+null+ nil)))))

@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(defvar *select-aggregate-analysis* nil)
-
 (defvar *aggregate-order-mode* nil)
 
 (defun aggregate-output-ref (position type)

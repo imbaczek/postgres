@@ -25,7 +25,17 @@ def observe(connection, query):
             return ('error', error.pgcode)
 
 
+def publication_fields(argument):
+    # Each projected field owns its volatile expression. Resolve generated
+    # catalog OIDs to names so the two clusters can choose different OIDs.
+    return ("SELECT pubname::text AS name, attrs::text AS attrs "
+            "FROM (SELECT (pg_get_publication_tables(VARIADIC "
+            f"array_agg({argument}))).*) AS s JOIN pg_publication p ON s.pubid=p.oid")
+
+
 def check(native, reference):
+    expanded = publication_fields("'p'||nextval('srf_calls'::text)::text")
+    sequence = "SELECT currval('srf_calls')"
     queries = [
         "SELECT * FROM length('abc')",
         "SELECT f FROM length('abc') AS f",
@@ -63,10 +73,21 @@ def check(native, reference):
         'CREATE SEQUENCE scalar_pull_seq',
         "WITH q AS MATERIALIZED (SELECT f.v,f.v AS w FROM (SELECT 1 AS x UNION ALL SELECT 2) d, abs(nextval('scalar_pull_seq')+d.x*0) f(v)) SELECT * FROM q ORDER BY v",
         "SELECT nextval('scalar_pull_seq')",
+        'CREATE SEQUENCE srf_calls',
+        'CREATE TABLE srf_tab(id int PRIMARY KEY)',
+        *[f'CREATE PUBLICATION p{i} FOR TABLE srf_tab' for i in range(1, 6)],
+        expanded,
+        sequence,
+        "SELECT (SELECT (pg_get_publication_tables(VARIADIC array_agg(q.name))).pubid IS NOT NULL) "
+        "FROM (SELECT 'p1'::text AS name, 1 AS k) q GROUP BY k",
     ]
     for query in queries:
         expected, actual = observe(reference, query), observe(native, query)
         assert actual == expected, (query, expected, actual)
+        if query == expanded:
+            assert actual[0] == 'rows' and actual[2] == [('p1', '1')], actual
+        if query == sequence:
+            assert actual[0] == 'rows' and actual[2] == [(4,)], actual
     connections = [wire['RawConnection'](int(c.get_dsn_parameters()['port']), 'scalar-from-extended')
                    for c in (reference, native)]
     try:
@@ -78,10 +99,23 @@ def check(native, reference):
             outputs = [wire['cycle'](connection, frames, with_message=True) for connection in connections]
             assert outputs[0] == outputs[1], outputs
             assert [kind for kind, _ in outputs[0]] == [b'T', b'D'], outputs
+        # Infer text at Parse, then reuse the expanded target for both Binds.
+        statement = publication_fields("$1::text")
+        for index, value in enumerate((b'p1', b'p2')):
+            frames = [wire['parse'](statement)] if index == 0 else []
+            frames += [wire['frame'](b'D', b'S\0'), wire['bind']((value,), (1,), (1,)),
+                       wire['frame'](b'E', b'\0' + struct.pack('!I', 0))]
+            outputs = [wire['cycle'](connection, frames, parameter_description=True)
+                       for connection in connections]
+            assert outputs[0] == outputs[1], outputs
+            assert [kind for kind, _ in outputs[0]] == [b't', b'T', b'D'], outputs
+            assert outputs[0][0][1] == struct.pack('!HI', 1, 25), outputs
+            row = struct.pack('!HI', 2, len(value)) + value + struct.pack('!I', 1) + b'1'
+            assert outputs[0][2][1] == row, outputs
     finally:
         for connection in connections:
             connection.close()
-    print(f'scalar-functions-from: {len(queries)} C/native SQL cases and two binary Bind cases PASS',
+    print(f'scalar-functions-from: {len(queries)} C/native SQL cases and four binary Bind cases PASS',
           flush=True)
 
 

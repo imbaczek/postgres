@@ -332,6 +332,7 @@
                    (:file "analyze-expressions")
                    (:file "analyze-call-bindings")
                    (:file "analyze-calls")
+                   (:file "analyze-probe")
                    (:file "analyze-targets")
                    (:file "analyze-group")
                    (:file "analyze-aggregate")

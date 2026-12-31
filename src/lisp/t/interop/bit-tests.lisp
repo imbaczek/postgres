@@ -70,9 +70,9 @@
                        ("SELECT '1'::bit(65)::bigint" "22003")
                        ("SELECT 1::smallint::bit(8)" "42846")
                        ("SELECT B'1'::smallint" "42846")
-                       ("SELECT B'1'+B'0'" "42883")
-                       ("SELECT B'1'||B'0'" "0A000")))
+                       ("SELECT B'1'+B'0'" "42883")))
       (ok (equal (second example) (sqlstate-of (derived-query-rows (first example))))))
+  (ok (test-row-equal-p '(#("10")) (derived-query-rows "SELECT (B'1'||B'0')::text")))
   (ok (equalp (list (vector pg::+null+))
               (derived-query-rows "SELECT NULL::bit(83886080)"))))
 

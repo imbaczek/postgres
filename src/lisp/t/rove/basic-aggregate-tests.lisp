@@ -1,5 +1,49 @@
 (in-package #:pg)
 
+(cl-spec:defproperty speculative-order-output-count
+    ((selected (range integer 1 5)) (ordered (range integer 1 6)) (grouped boolean))
+  (:about analyze-order-expression call-with-expression-probe)
+  (:trials (:normal 80))
+  (flet ((expressions (n)
+           (loop for i from 1 to n collect (format nil "sum(nextval('s~d'::text))" i))))
+    (let* ((order (expressions ordered))
+           (sql (format nil "SELECT ~{~a~^,~} FROM (SELECT 1 AS k) q ~:[~;GROUP BY k~] ORDER BY ~{~a~^,~}"
+                        (expressions selected) grouped (append order (reverse order))))
+           (plan (plan-select-query (first (parse-statements sql))))
+           (prepared (query-plan-prepared plan)))
+      ;; A repeated ORDER target reuses its selected or hidden expression.
+      (and (= selected (length (getf prepared :targets)))
+           (= (max selected ordered) (length (getf prepared :aggregates)))))))
+
+(rove:deftest expression-probes-own-only-retained-outputs
+    (unit-check-property 'speculative-order-output-count :expected-trials 80)
+  (let* ((sql "WITH q AS (SELECT 'p'::text AS name)
+               SELECT (pg_get_publication_tables((SELECT name FROM q))).*")
+         (prepared (query-plan-prepared (plan-select-query (first (parse-statements sql))))))
+    (rove:ok (= 4 (length (getf prepared :targets))
+                (length (getf prepared :sublinks))
+                (sql-cte-references (first (getf prepared :ctes)))))))
+
+(rove:deftest failed-record-probes-preserve-pending-group-references
+    (let* ((outputs (make-array 3 :fill-pointer 0 :adjustable t :initial-element nil))
+           (*select-analysis-frame* (list :kind :select-target :descriptors outputs
+                                          :group-layout-pending t :pending-aggregate-refs nil))
+           (*select-aggregate-analysis* *select-analysis-frame*))
+      (flet ((raw (sql)
+               (getf (first (getf (first (parse-statements sql)) :targets)) :expr)))
+        (let* ((expression (raw "SELECT sum(1)"))
+               (selected (analyze-expr expression nil))
+               (pending (getf *select-analysis-frame* :pending-aggregate-refs)))
+          (rove:ok (eq selected (first pending)))
+          ;; One rejected probe reuses a transition and the other appends one.
+          (dolist (call (list expression (raw "SELECT sum(2)")))
+            (rove:ok (signals-sqlstate-p "42809" (sql-composite-call-fields call nil)))
+            (rove:ok (eq pending (getf *select-analysis-frame* :pending-aggregate-refs)))
+            (rove:ok (= 1 (length outputs)))
+            (rove:ok (null (aref outputs 1))))
+          (install-aggregate-group-layout *select-analysis-frame* '(:key))
+          (rove:ok (= 2 (second selected)))))))
+
 (rove:deftest analyzed-casts-retain-input-collation
     (dolist (case '(("SELECT 'x'::name" 950 nil)
                     ("SELECT ('x'::name)::text" 950 nil)

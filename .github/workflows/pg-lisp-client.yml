@@ -108,6 +108,9 @@ jobs:
             PYTHON="$RUNNER_TEMP/pg-client-venv/bin/python" \
             PG_C_BINDIR="$RUNNER_TEMP/pg-c/bin" PSQL="$RUNNER_TEMP/pg-c/bin/psql" \
             src/lisp/t/defaults-checks-aggregates.sh 2>&1 | tee "$RUNNER_TEMP/pg-wire/wire.log"
+          TMPDIR="$RUNNER_TEMP/pg-wire" \
+            "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/scalar-functions-from.py \
+            --reference-bin "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee -a "$RUNNER_TEMP/pg-wire/wire.log"
       - name: Run paired DML and RETURNING portals
         shell: bash
         run: |

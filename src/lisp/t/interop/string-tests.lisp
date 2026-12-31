@@ -38,7 +38,7 @@
       (ok (equal "22003" (sqlstate-of (derived-query-rows sql)))))
   (ok (test-row-equal-p '(#("x-1")) (derived-query-rows "SELECT 'x'||(-5 % 2)")))
   (ok (test-row-equal-p '(#(1 -1)) (derived-query-rows "SELECT 5 % -2, -5 % -2")))
-  (ok (equal "0A000" (sqlstate-of (derived-query-rows "SELECT '{}'::text[]||'x'")))))
+  (ok (equal "22P02" (sqlstate-of (derived-query-rows "SELECT '{}'::text[]||'x'")))))
 
 (deftest substr-strict-null-overload-and-error-contract
     (dolist (sql '("SELECT substr(NULL,1,-1)" "SELECT substr('a',NULL)"

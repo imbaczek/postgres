@@ -482,33 +482,17 @@
      (ereport "XX000" "cannot analyze expression ~a" expr))))
 
 (defun analyze-order-expression (raw scope targets &optional (test #'selected-expression-equal-p))
-  "Reuse complete selected expressions, discarding only unused probe transitions."
-  ;; A probe can add transitions or window descriptors; roll them back only when
-  ;; the complete expression matches a target (parse_clause.c SQL99 matching).
-  (let* ((key-targets *window-key-targets*)
-         (contexts (if *select-analysis-frame*
-                       (loop for frame = *select-analysis-frame* then (getf frame :parent)
-                             while frame collect frame)
-                       (list *select-aggregate-analysis*)))
-         (snapshots (loop for context in (append contexts
-                                                 (list (list :descriptors *select-window-functions*)
-                                                       (list :descriptors *select-window-specifications*)))
-                          for descriptors = (getf context :descriptors)
-                          when (and descriptors (array-has-fill-pointer-p descriptors))
-                            collect (cons descriptors (fill-pointer descriptors))))
-         (expression (if (and *query-parameter-types* (untyped-query-parameter-p raw))
-                         (resolve-deferred-query-parameter raw :text scope)
-                         (analyze-expr raw scope)))
-         (position (position expression targets
-                             :key (lambda (target) (getf target :expr))
-                             :test test)))
-    (if position
-        (progn
-          (setf *window-key-targets* key-targets)
-          (dolist (snapshot snapshots)
-            (setf (fill-pointer (car snapshot)) (cdr snapshot)))
-          (getf (nth position targets) :expr))
-        expression)))
+  "Reuse the complete selected expression on a SQL99 match, keeping new outputs otherwise."
+  (flet ((probe ()
+           (let* ((expression
+                    (if (and *query-parameter-types* (untyped-query-parameter-p raw))
+                        (resolve-deferred-query-parameter raw :text scope)
+                        (analyze-expr raw scope)))
+                  (target (find expression targets
+                                :key (lambda (item) (getf item :expr)) :test test)))
+             (if target (values (getf target :expr) nil) (values expression t)))))
+    (declare (dynamic-extent #'probe))
+    (call-with-expression-probe scope #'probe)))
 
 (defun analyze-aggregate-order
     (order scope targets group-keys &optional descriptors allow-new record-positions-p)

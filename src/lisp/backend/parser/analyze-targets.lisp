@@ -76,17 +76,20 @@
           (list analyzed)))))
 
 (defun sql-composite-call-fields (raw scope)
-  "Read the fields from the routine chosen for this composite expansion."
+  "Resolve fields without adding an executable call before the expanded fields."
   (when (eq (first raw) :single-record)
     (setf raw (second raw)))
   (unless (eq (first raw) :func)
     (ereport "42809" "expression is not a supported composite type"))
-  (let* ((*select-set-functions-allowed-p* t)
-         (call (analyze-expr raw scope)))
-    (or (when (and (member (first call) '(:func :set-func))
-                   (eq (expr-type call) :record))
-          (getf (cdddr call) :fields))
-        (ereport "42809" "expression is not a supported composite type"))))
+  (flet ((fields ()
+           (let* ((*select-set-functions-allowed-p* t)
+                  (call (analyze-expr raw scope)))
+             (or (when (and (member (first call) '(:func :set-func))
+                            (eq (expr-type call) :record))
+                   (values (getf (cdddr call) :fields) nil))
+                 (ereport "42809" "expression is not a supported composite type")))))
+    (declare (dynamic-extent #'fields))
+    (call-with-expression-probe scope #'fields :fields-only t)))
 
 (defun expand-select-targets (targets scope)
   "Expand records before analysis, as C ExpandRowReference does with FieldSelect."

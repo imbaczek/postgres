@@ -2,7 +2,8 @@
 (in-package #:pg-interop-tests)
 
 (defun call-with-receiver-monitor (function)
-  (let* ((pg::*physical-follow-runtime*
+  (let* ((pg::*backend* (pg::make-backend :startup-user "postgres"))
+         (pg::*physical-follow-runtime*
            (pg::make-physical-follow-runtime :host "127.0.0.1" :port 5432 :pin "private_pin"))
          (pg::*physical-follow-statistics* nil)
          (pg::*physical-follow-last-end-lsn* 0)
@@ -20,6 +21,17 @@
                   (derived-query-rows "SELECT * FROM pg_catalog.pg_stat_get_wal_receiver()")))
       (ok (equalp '(#(0)) (derived-query-rows
                            "SELECT count(*) FROM pg_stat_get_wal_receiver() WHERE pid IS NOT NULL")))))
+
+(deftest receiver-hides-details-without-statistics-privilege
+    (call-with-receiver-monitor
+     (lambda ()
+       (pg::physical-follow-monitor-message pg::*physical-follow-runtime* 500 10)
+       (let* ((pg::*backend* (pg::make-backend :startup-user "reader"))
+              (rows (derived-query-rows "SELECT * FROM pg_stat_get_wal_receiver()"))
+              (row (first rows)))
+         (ok (= 1 (length rows)))
+         (ok (plusp (aref row 0)))
+         (ok (every (lambda (value) (eq pg::+null+ value)) (subseq row 1)))))))
 
 (deftest receiver-snapshot-keeps-progress-and-source-end-distinct
     (call-with-receiver-monitor

@@ -22,8 +22,8 @@
   (ok (equalp '(#(18446744073709551614))
               (derived-query-rows
                "SELECT sum(q.x) FROM (SELECT 9223372036854775807::bigint AS x UNION ALL SELECT 9223372036854775807::bigint) q")))
-  (ok (= pg::+int8-min+ (pg::sum-aggregate-transition pg::+int8-max+ 1 :int8)))
-  (ok (= pg::+int8-max+ (pg::sum-aggregate-transition pg::+int8-min+ -1 :int8))))
+  (ok (equal "22003" (sqlstate-of (pg::sum-aggregate-transition pg::+int8-max+ 1 :int8))))
+  (ok (equal "22003" (sqlstate-of (pg::sum-aggregate-transition pg::+int8-min+ -1 :int8)))))
 
 (deftest sum-overload-and-context-errors
     (dolist (example '(("SELECT sum(NULL)" "42725") ("SELECT sum('1')" "42725")
