@@ -1624,6 +1624,28 @@ from this repository. For example
 PG_CONFIG=/path/to/c-postgres/bin/pg_config ./t/run-system-tests.sh physical --strict
 ```
 
+For crash and restart tests that launch many children, add
+`--preload-children` to a strict physical run. For example, run
+
+```sh
+./t/run-system-tests.sh physical --strict --preload-children \
+  promotion-cold-resume-closes-interrupted-store-handoffs
+```
+
+Each child still starts a fresh process. By default an ordinary PG child
+loads the strict compiler's production FASLs. With preloading, one extra
+process loads those FASLs without init files, verifies that no backend or
+test system is active, then saves a private SBCL core. The runner reports
+this setup under `TEST-PHASE CHILD-IMAGE` and deletes the core on exit.
+Startup, replay, fault injection and exit checks run in the individual
+children. Leave the option off to measure loading from FASLs.
+
+Children that need the full physical test system always load it separately.
+With preloading enabled, serial children with identical source registries
+can share their own temporary compilation output within the run. This cache
+is separate from both the parent's Quicklisp output and the strict compiler's
+production cache.
+
 This runner selects Rove test heads. The combined `./t/run-unit-tests.sh`
 entry point invokes the `pg-unit-tests/all` ASDF test operation, which runs
 the Rove suite and then the legacy harness. Use `./t/run-unit-tests.sh --list`
@@ -1687,6 +1709,10 @@ and use the path printed by `create` in subsequent commands:
 ./t/test-campaign.sh run /absolute/campaign/path physical --reuse-strict-compile head-name
 ./t/test-campaign.sh close /absolute/campaign/path
 ```
+
+Physical campaigns accept `--preload-children` after `physical`. It can
+be used with a fresh strict compiler or with `--reuse-strict-compile`.
+The private core lasts for one run and the receipt records the choice.
 
 Each command creates a private disk workspace under `TMPDIR` or `/tmp`.
 The filesystem must allow execution, and the workspace must be outside the

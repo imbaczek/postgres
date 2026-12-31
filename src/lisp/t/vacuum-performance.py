@@ -9,8 +9,8 @@ Both disposable servers run with ordinary autovacuum disabled so background
 heap or TOAST jobs cannot change the measured input or WAL interval.
 Resident snapshots and peak RSS cover the Lisp server and the C query backend,
 respectively. The harness measures allocation only for Lisp.
-Optional WAL insert-position samples bracket each vacuum outside the timed
-measurement. They include record framing, padding, and any concurrent WAL
+Optional WAL insert-position samples bracket each measured phase outside
+the timed interval. They include record framing, padding, and any concurrent WAL
 activity on the disposable server.
 Optional GC CPU readings share the Lisp allocation probe and can include
 collector work immediately before or after the timed operation.
@@ -33,20 +33,27 @@ import tempfile
 
 SUPPORT = runpy.run_path(str(Path(__file__).with_name("foreign-key-performance.py")))
 require_test_disk_space = SUPPORT["require_test_disk_space"]
-CASES = ("int4_index", "int8_index", "ascii127_heap", "external_text", "external_bytea")
+BASE_CASES = ("int4_index", "int8_index", "ascii127_heap")
+CASES = (*BASE_CASES, "external_text", "external_bytea")
 SHUFFLED_CASES = {"int4_index_shuffled": "int4_index", "int8_index_shuffled": "int8_index"}
 MULTI_INDEX_CASES = {"int4_multi_index": "int4_index", "int8_multi_index": "int8_index"}
 NETWORK_CASE = "network_multi_index"
 UNSIGNED_INDEX_CASE = "unsigned64_multi_index"
 SEGMENTED_CASES = {"segmented_text": "text", "segmented_bytea": "bytea"}
-RANDOM_BYTEA_CASE = "external_bytea_random"
 INDEXED_ASCII_CASE = "ascii127_index"
 ASCII_PAYLOAD = "a" * 127
-EXTERNAL_PAYLOADS = {
-    "external_text": "PgLisp!" * 512,
-    "external_bytea": r"\x" + "007fff01" * 1792,
+# Repeat a seeded block so compression still leaves multiple TOAST chunks.
+# A None payload requests independent random bytes for every row.
+TOAST_CASES = {
+    "external_text": ("text", "EXTERNAL", "PgLisp!" * 512),
+    "external_bytea": ("bytea", "EXTERNAL", r"\x" + "007fff01" * 1792),
+    "external_bytea_random": ("bytea", "EXTERNAL", None),
+    "extended_text": ("text", "EXTENDED",
+                      ("a" * 300 + "".join(random.Random(227).choices(
+                          "abcdefghijklmnopABCDEFGHIJKLMN0123456789", k=2783))) * 3),
+    "extended_bytea": ("bytea", "EXTENDED", r"\x" + ("2a" * 300 + random.Random(37831).randbytes(2421).hex()) * 3),
+    "extended_bytea_random": ("bytea", "EXTENDED", None),
 }
-EXTERNAL_CASES = (*EXTERNAL_PAYLOADS, RANDOM_BYTEA_CASE)
 
 
 def random_bytea_payload(row):
@@ -110,14 +117,14 @@ def populate(connection, case, rows, *, single_row=False):
         "int4_index": "id integer PRIMARY KEY",
         "int8_index": "id bigint PRIMARY KEY",
         "ascii127_heap": "id integer, payload varchar(127)",
-        "external_text": "id integer PRIMARY KEY, payload text",
-        "external_bytea": "id bigint PRIMARY KEY, payload bytea",
+        "text": "id integer PRIMARY KEY, payload text",
+        "bytea": "id bigint PRIMARY KEY, payload bytea",
         NETWORK_CASE: "id integer PRIMARY KEY, address inet, routes inet[]",
         UNSIGNED_INDEX_CASE: "id integer PRIMARY KEY, lsn pg_lsn, xid xid8, obj oid8",
         **{case: f"id integer PRIMARY KEY, payload {kind}"
            for case, kind in SEGMENTED_CASES.items()},
     }
-    base_case = "external_bytea" if case == RANDOM_BYTEA_CASE else case
+    base_case, storage, fixed = TOAST_CASES.get(case, (case, None, None))
     if case == INDEXED_ASCII_CASE:
         base_case = "ascii127_heap"
     definition = definitions[SHUFFLED_CASES.get(base_case, MULTI_INDEX_CASES.get(base_case, base_case))]
@@ -138,18 +145,18 @@ def populate(connection, case, rows, *, single_row=False):
     payload = ""
     if base_case == "ascii127_heap":
         payload = f",'{ASCII_PAYLOAD}'"
-    elif case in EXTERNAL_CASES:
-        connection.query("ALTER TABLE vacuum_probe ALTER COLUMN payload SET STORAGE EXTERNAL")
-        if case in EXTERNAL_PAYLOADS:
-            payload = ",'" + EXTERNAL_PAYLOADS[case] + "'"
-    batch_size = 1 if single_row else {"external_text": 32, "external_bytea": 8}.get(base_case, 500)
+    elif storage:
+        connection.query(f"ALTER TABLE vacuum_probe ALTER COLUMN payload SET STORAGE {storage}")
+        if fixed is not None:
+            payload = f",'{fixed}'"
+    batch_size = 1 if single_row else {"text": 32, "bytea": 8}.get(base_case, 500)
     ids = range(1, rows + 1)
     if case in SHUFFLED_CASES:
         ids = list(ids)
         random.Random(123811).shuffle(ids)
     for start in range(0, rows, batch_size):
         batch = ids[start:start + batch_size]
-        if case == RANDOM_BYTEA_CASE:
+        if storage and fixed is None:
             values = ",".join(f"({number},'{random_bytea_payload(number)}')" for number in batch)
         elif case == NETWORK_CASE:
             values = ",".join(map(network_row, batch))
@@ -162,10 +169,56 @@ def populate(connection, case, rows, *, single_row=False):
         connection.query("INSERT INTO vacuum_probe VALUES " + values)
 
 
+def verify_compressed_chunks(connection, server, parent, node, rows, raw_size):
+    """Check every survivor after FULL, when only live chunks remain in the new heap."""
+    if server is None:
+        chunks = connection.query(
+            f"SELECT count(*), sum(octet_length(chunk_data)) FROM pg_toast.pg_toast_{parent} GROUP BY chunk_id"
+        )
+        assert len(chunks) == rows and all(int(n) > 1 and int(size) < raw_size for n, size in chunks)
+        return
+    # Native pg_class exposes the TOAST filenode but the SQL namespace
+    # doesn't expose the chunk relation. Inspect its new pages off the clock.
+    output = server.control(f"""
+      (let ((sizes (make-hash-table)))
+        (dotimes (block (pg::buf-nblocks {node}))
+          (pg::with-buf-read-page (page {node} block)
+            (pg::do-live-page-items (page slot offset size)
+              (let ((fields (pg::deform-heap-tuple page pg::*toast-chunk-columns*
+                                                   :start offset :limit (+ offset size))))
+                (incf (gethash (aref fields 0) sizes 0) (length (aref fields 2)))))))
+        (format t "~%VALUES=~d MULTI=~d~%" (hash-table-count sizes)
+                (loop for size being the hash-values of sizes
+                      count (< pg::+toast-oid-chunk-size+ size {raw_size}))))
+    """)
+    assert f"VALUES={rows} MULTI={rows}" in output.splitlines(), output
+
+
+def verify_toast(connection, server, case, survivors, freeze, full):
+    kind, storage, fixed = TOAST_CASES[case]
+    toast = connection.query(
+        "SELECT pg_relation_size(t.oid), t.relpages, t.relallfrozen, p.oid, t.relfilenode "
+        "FROM pg_catalog.pg_class p "
+        "JOIN pg_catalog.pg_class t ON t.oid = p.reltoastrelid "
+        "WHERE p.oid = 'vacuum_probe'::regclass"
+    )
+    size, pages, frozen, parent, node = map(int, toast[0])
+    assert size > 0, (case, toast)
+    if freeze:
+        assert pages > 0 and frozen == pages, (case, toast)
+    if full and storage == "EXTENDED" and fixed is not None:
+        raw_size = len(fixed) if kind == "text" else (len(fixed) - 2) // 2
+        verify_compressed_chunks(connection, server, parent, node, len(survivors), raw_size)
+    probe_rows = sorted({survivors[0], survivors[-1]})
+    assert connection.query(
+        f"SELECT payload FROM vacuum_probe WHERE id IN ({survivors[0]}, {survivors[-1]}) ORDER BY id"
+    ) == [[fixed if fixed is not None else random_bytea_payload(row)] for row in probe_rows]
+
+
 def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_freeze,
               measure_analyze=False, measure_wal=False, checkpoint_before_vacuum=False,
               measure_gc=False, measure_io=False, measure_cluster=False, measure_checkpoint=False,
-              *, delete_layout, measure_allocations=True, full=False):
+              *, delete_layout, measure_allocations=True, full=False, gc_before_delete=False):
     if delete_layout == "middle":
         start = max(2, rows // 4 + 1)
         deleted = range(start, start + rows // 2)
@@ -196,6 +249,9 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             populate(connection, case, rows)
         if server and case in SEGMENTED_CASES:
             verify_index_leaf_entries(server, connection, "vacuum_payload", rows, rows)
+        if server and gc_before_delete:
+            result = server.control('(progn (sb-ext:gc :full t) (format t "~&READY-DELETE~%"))')
+            assert "READY-DELETE" in result.splitlines(), result
         if measure_setup:
             measure("setup_delete", delete)
         else:
@@ -276,25 +332,8 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
                 assert connection.query(
                     "SELECT id FROM vacuum_probe WHERE payload = " + segmented_payload_literal(case, number)
                 ) == expected
-        if case in EXTERNAL_CASES:
-            toast = connection.query(
-                "SELECT pg_relation_size(t.oid), t.relpages, t.relallfrozen FROM pg_catalog.pg_class p "
-                "JOIN pg_catalog.pg_class t ON t.oid = p.reltoastrelid "
-                "WHERE p.oid = 'vacuum_probe'::regclass"
-            )
-            size, toast_pages, toast_frozen = map(int, toast[0])
-            assert size > 0, (case, toast)
-            if freeze:
-                assert toast_pages > 0 and toast_frozen == toast_pages, (case, toast)
-            if case == RANDOM_BYTEA_CASE:
-                probe_rows = sorted({survivors[0], survivors[-1]})
-                assert connection.query(
-                    f"SELECT payload FROM vacuum_probe WHERE id IN ({survivors[0]}, {survivors[-1]}) ORDER BY id"
-                ) == [[random_bytea_payload(row)] for row in probe_rows]
-            else:
-                assert connection.query("SELECT payload FROM vacuum_probe WHERE id = 1") == [
-                    [EXTERNAL_PAYLOADS[case]]
-                ]
+        if case in TOAST_CASES:
+            verify_toast(connection, server, case, survivors, freeze, full)
 
 
 def benchmark_c(binaries, **workload):
@@ -333,13 +372,15 @@ def main():
     parser.add_argument("--rows", type=int, default=20_000)
     parser.add_argument("--delete-layout", choices=("alternating", "middle"), default="alternating",
                         help="delete alternating IDs or a contiguous middle range of IDs")
-    parser.add_argument("--case", choices=(*CASES, *SHUFFLED_CASES, *MULTI_INDEX_CASES,
-                                          RANDOM_BYTEA_CASE, INDEXED_ASCII_CASE, NETWORK_CASE, UNSIGNED_INDEX_CASE,
+    parser.add_argument("--case", choices=(*BASE_CASES, *TOAST_CASES, *SHUFFLED_CASES, *MULTI_INDEX_CASES,
+                                          INDEXED_ASCII_CASE, NETWORK_CASE, UNSIGNED_INDEX_CASE,
                                           *SEGMENTED_CASES),
                         action="append")
     parser.add_argument("--engine", choices=("both", "c", "lisp"), default="both")
     parser.add_argument("--measure-setup", action="store_true",
                         help="report insertion and deletion phases in addition to VACUUM")
+    parser.add_argument("--gc-before-delete", action="store_true",
+                        help="force a full Lisp GC between measured INSERT and DELETE phases")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
     mode.add_argument("--full", action="store_true", help="measure VACUUM (FULL) and verify a new heap filenode")
@@ -367,6 +408,8 @@ def main():
         parser.error("require positive samples and at least two rows")
     if args.repeat_freeze and not args.freeze:
         parser.error("--repeat-freeze requires --freeze")
+    if args.gc_before_delete and not args.measure_setup:
+        parser.error("--gc-before-delete requires --measure-setup")
     for case in args.case or CASES:
         for sample in range(1, args.samples + 1):
             workload = dict(case=case, rows=args.rows, sample=sample, measure_setup=args.measure_setup,
@@ -375,7 +418,8 @@ def main():
                             checkpoint_before_vacuum=args.checkpoint_before_vacuum,
                             measure_gc=args.measure_gc, measure_io=args.measure_io,
                             measure_cluster=args.measure_cluster, measure_checkpoint=args.measure_checkpoint,
-                            delete_layout=args.delete_layout, measure_allocations=not args.no_allocations)
+                            delete_layout=args.delete_layout, measure_allocations=not args.no_allocations,
+                            gc_before_delete=args.gc_before_delete)
             engines = ("c", "lisp") if sample % 2 else ("lisp", "c")
             for engine in engines:
                 if args.engine not in ("both", engine):
