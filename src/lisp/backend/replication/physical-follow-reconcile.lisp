@@ -5,19 +5,25 @@
 ;;; Join workers outside admission and lifecycle locks. Final publication checks
 ;;; decide whether an asynchronous attempt still owns receipt authority.
 
-(defvar *physical-follow-desired-applied* nil)
-(defvar *physical-follow-manual-generation* nil)
-(defvar *physical-follow-desired-worker* nil)
-(defvar *physical-follow-desired-stopping-p* nil)
-(defvar *physical-follow-desired-last-error* nil)
-
-(defun physical-follow-check-desired-active (desired)
-  (unless (and (eq desired *physical-follow-desired*)
-               (not *physical-follow-desired-stopping-p*)
-               (not (eq desired *physical-follow-manual-generation*))
-               (not *physical-follow-manual-reservation*))
-    (error 'physical-follow-generation-changed))
-  (physical-follow-require-generation desired))
+(defun physical-follow-call-with-controller-blocked (function)
+  "Block new transitions, cancel and join the current operation, then run FUNCTION.
+The caller must not hold command, reload or live-operation admission locks."
+  (physical-follow-call-with-desired-paused
+   (lambda ()
+     (let ((nested nil))
+       (with-physical-follow-lock
+         (cond ((eq *physical-follow-controller-block-owner* sb-thread:*current-thread*)
+                (setf nested t))
+               (*physical-follow-controller-blocked-p* (error "native follow lifecycle operation is already active"))
+               (t (setf *physical-follow-controller-blocked-p* t
+                        *physical-follow-controller-block-owner* sb-thread:*current-thread*))))
+       (if nested (funcall function)
+           (unwind-protect
+                (progn (physical-follow-controller-cancel-join) (funcall function))
+             (with-physical-follow-lock
+               (unless *physical-follow-controller-stopping-p*
+                 (setf *physical-follow-controller-blocked-p* nil
+                       *physical-follow-controller-block-owner* nil)))))))))
 
 (defun physical-follow-disable-desired-receipt (desired)
   "Disable old receipt before a configured replacement or an empty conninfo.
@@ -57,7 +63,7 @@ and the generation fence. Receiver stop and join precede fenced publication."
                  (physical-follow-persist-management base)
                  (unless (equal disabled current)
                    (physical-follow-controller-save-config disabled))
-                 (sb-thread:with-mutex (*physical-follow-lock*)
+                 (with-physical-follow-lock
                    (when *physical-follow-runtime*
                      (setf (physical-follow-runtime-config *physical-follow-runtime*) (copy-tree disabled))))))))
          (when (and *physical-follow-runtime* (not keep-archive)
@@ -69,7 +75,7 @@ and the generation fence. Receiver stop and join precede fenced publication."
          disabled)))))
 
 (defun physical-follow-mark-desired-applied (desired)
-  (sb-thread:with-mutex (*physical-follow-lock*)
+  (with-physical-follow-lock
     (physical-follow-check-desired-active desired)
     (setf *physical-follow-desired-applied* desired
           *physical-follow-desired-last-error* nil))
@@ -83,7 +89,7 @@ or the applied marker; cleanup of its exact saved preparation remains allowed.
 The join is outside the generation fence. The native source must support this
 controller's preparation and cleanup protocol; this worker does not provide
 an external failover coordinator."
-  (let ((desired (sb-thread:with-mutex (*physical-follow-lock*) *physical-follow-desired*)))
+  (let ((desired (with-physical-follow-lock *physical-follow-desired*)))
     (cond
       ((not (physical-follow-desired-claimed-p desired)) :unmanaged)
       ((or *physical-follow-desired-stopping-p* (shutdown-in-progress-p)) :shutdown)
@@ -118,7 +124,7 @@ an external failover coordinator."
          (physical-recovery-worker-shutdown () :shutdown)
          ((or error sb-ext:timeout) (condition)
            (let ((message (princ-to-string condition)))
-             (sb-thread:with-mutex (*physical-follow-lock*)
+             (with-physical-follow-lock
                (when (handler-case (physical-follow-check-desired-active desired)
                        (physical-follow-generation-changed () nil))
                  (setf *physical-follow-desired-last-error* message))))
@@ -144,7 +150,7 @@ an external failover coordinator."
                (member (getf *physical-recovery-state* :phase) '(1 2)))
     (return-from physical-follow-desired-start-worker :inactive))
   (check-physical-recovery-worker-start)
-  (sb-thread:with-mutex (*physical-follow-lock*)
+  (with-physical-follow-lock
     (unless (and *physical-follow-desired-worker*
                  (sb-thread:thread-alive-p *physical-follow-desired-worker*))
       (let ((ready nil))
@@ -163,7 +169,7 @@ an external failover coordinator."
   "Stop the configured worker and cancel its operation before joining it.
 Join outside the follow lock; failure to stop marks recovery failed."
   (let ((worker nil) (client nil))
-    (sb-thread:with-mutex (*physical-follow-lock*)
+    (with-physical-follow-lock
       (setf *physical-follow-desired-stopping-p* t
             worker *physical-follow-desired-worker*)
       (let ((operation *physical-follow-operation*))
@@ -173,71 +179,11 @@ Join outside the follow lock; failure to stop marks recovery failed."
     (sb-thread:signal-semaphore *physical-follow-desired-wake*)
     (when client (ignore-errors (physical-client-stop client)))
     (when worker
-      (when (eq worker sb-thread:*current-thread*)
-        (error "configured follow worker cannot join itself"))
-      (sb-thread:join-thread worker :timeout 30 :default :timeout)
-      (when (sb-thread:thread-alive-p worker)
-        (setf *physical-recovery-failed-p* t)
-        (error "configured follow worker has not stopped"))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (join-recovery-worker worker "configured follow worker" :timeout 30 :fence-on-timeout-p t)
+      (with-physical-follow-lock
         (when (eq worker *physical-follow-desired-worker*)
           (setf *physical-follow-desired-worker* nil))))
     (not (null worker))))
-
-(defun startup-current-source-incarnation ()
-  (nth-value 0 (sync-replication-configuration-state)))
-
-(defun startup-capture-installation-basis ()
-  "Capture one installation basis under the generation, follow, sender and root
-locks in that order. Read source and synchronous generation from current sender
-state, not from the previously installed root."
-  (call-with-physical-follow-generation-fence
-   (lambda ()
-     (sb-thread:with-mutex (*physical-follow-lock*)
-       (sb-thread:with-mutex (*wal-sender-lock*)
-         (make-startup-installation-basis
-          :root (startup-capture-configuration)
-          :desired *physical-follow-desired*
-          :source (sync-replication-state-source-id *sync-replication-state*)
-          :sync-generation (sync-replication-state-generation *sync-replication-state*)
-          :timeline-policy (getf *physical-recovery-state* :timeline-policy)
-          :managed-p (getf *physical-recovery-state* :standard-follow-managed-p)))))))
-
-(defun physical-follow-plan-settings-from-basis
-    (settings previous timeline-policy managed-p &optional force-claim)
-  "Plan desired settings using only the captured follow inputs."
-  (let* ((entry (and settings (gethash "primary_conninfo" settings)))
-         (slot (and settings (gethash "primary_slot_name" settings)))
-         (cluster (and settings (gethash "cluster_name" settings)))
-         (name (and cluster (getf cluster :value)))
-         (conninfo (if entry (getf entry :value) ""))
-         (restore (and settings (startup-setting-value settings "restore_command"))))
-    (physical-follow-next-desired
-     previous conninfo
-     (if slot (getf slot :value) "")
-     (if (and (stringp name) (plusp (length name))) name "walreceiver")
-     timeline-policy
-     (or force-claim managed-p
-         (and entry (not (eq :default (getf entry :source)))))
-     (and (zerop (length conninfo)) (stringp restore) (plusp (length restore))))))
-
-(defun physical-follow-plan-settings (settings &optional force-claim)
-  "Snapshot configured settings and retain an existing management claim."
-  (physical-follow-plan-settings-from-basis
-   settings *physical-follow-desired*
-   (getf *physical-recovery-state* :timeline-policy)
-   (getf *physical-recovery-state* :standard-follow-managed-p)
-   force-claim))
-
-(defun physical-follow-activate-standard-desired ()
-  (let ((desired (physical-follow-plan-settings
-                  *startup-server-settings* (getf *physical-recovery-state* :standard-follow-managed-p))))
-    (physical-follow-install-desired desired)))
-
-(defun physical-follow-standard-management-p (base signal-mode)
-  (let ((marker (physical-follow-managed-marker-p base)))
-    (or marker (eq signal-mode :standby)
-        (physical-follow-desired-claimed-p *physical-follow-desired*))))
 
 (defun physical-follow-restart-desired-worker-p ()
   (and (recovery-in-progress-p)
@@ -272,7 +218,7 @@ A later desired generation can resume configured reconciliation."
     ;; Reserve before joining the manager so a competing command cannot
     ;; consume the interval in which the worker pointer is cleared.
     (sb-thread:with-mutex (*physical-follow-command-lock*)
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (when *physical-follow-manual-reservation*
           (error "another manual follow command is active"))
         (setf *physical-follow-manual-reservation* reservation
@@ -283,12 +229,12 @@ A later desired generation can resume configured reconciliation."
            (when resume-p (physical-follow-desired-stop-worker))
            (let ((result (funcall function generation)))
              (when (member result '(:started :stopped))
-               (sb-thread:with-mutex (*physical-follow-lock*)
+               (with-physical-follow-lock
                  (physical-follow-require-generation generation)
                  (when (physical-follow-desired-claimed-p generation)
                    (setf *physical-follow-manual-generation* generation))))
              result))
-      (sb-thread:with-mutex (*physical-follow-lock*)
+      (with-physical-follow-lock
         (when (eq reservation *physical-follow-manual-reservation*)
           (setf *physical-follow-manual-reservation* nil)))
       (when (and resume-p (physical-follow-restart-desired-worker-p))

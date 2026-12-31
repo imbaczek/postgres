@@ -100,6 +100,17 @@
             (shutdown-in-progress-p))
     (error 'physical-recovery-worker-shutdown)))
 
+(defun join-recovery-worker (thread name &key (timeout 15) fence-on-timeout-p)
+  "Wait for a cancelled worker, fencing recovery on a lost transition owner.
+JOIN-THREAD's default can mean abnormal termination or timeout. Only a
+still-live thread prevents retirement. Call outside the worker's locks."
+  (when (eq thread sb-thread:*current-thread*)
+    (error "~a cannot join itself" name))
+  (sb-thread:join-thread thread :timeout timeout :default :timeout)
+  (when (sb-thread:thread-alive-p thread)
+    (when fence-on-timeout-p (setf *physical-recovery-failed-p* t))
+    (error "~a has not stopped" name)))
+
 (defun check-recovery-available ()
   (when (eql 3 (getf *physical-recovery-state* :phase))
     (ereport "57P03" "pending native promotion requires reconciliation"))

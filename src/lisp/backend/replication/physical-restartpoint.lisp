@@ -747,9 +747,7 @@ using a fresh configuration for that decision."
   (let ((worker (sb-thread:with-mutex (*physical-restartpoint-start-lock*)
                   *physical-restartpoint-worker*)))
     (when worker
-      (sb-thread:join-thread worker :timeout 15 :default :timeout)
-      (when (sb-thread:thread-alive-p worker)
-        (error "native standby restartpoint worker has not stopped"))
+      (join-recovery-worker worker "native standby restartpoint worker")
       (sb-thread:with-mutex (*physical-restartpoint-start-lock*)
         (when (eq worker *physical-restartpoint-worker*)
           (setf *physical-restartpoint-worker* nil))))))

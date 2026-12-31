@@ -1,7 +1,5 @@
 (in-package #:pg)
 
-(declaim (special *physical-follow-lock*))
-
 ;;; Desired source settings and the durable claim to manage native follow.
 ;;; Snapshots own their setting bytes; opaque tokens fence old asynchronous work.
 ;;; Live claims are durable before publication. Cold startup establishes the
@@ -193,13 +191,13 @@ publication; a wake failure does not undo publication."
                (setf *physical-follow-desired* desired changed t))))
       (call-with-physical-follow-generation-publication
        (lambda ()
-         (sb-thread:with-mutex (*physical-follow-lock*)
+         (with-physical-follow-lock
            (when preflight (funcall preflight))
            (physical-follow-check-desired-predecessor desired))
          (when claim-preflight (funcall claim-preflight))
          (physical-follow-prepare-managed-claim desired)
          (when publication-preflight (funcall publication-preflight))
-         (sb-thread:with-mutex (*physical-follow-lock*)
+         (with-physical-follow-lock
            (when preflight (funcall preflight))
            (physical-follow-check-desired-predecessor desired)
            (if publication-wrapper

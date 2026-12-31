@@ -406,6 +406,25 @@
                     (ok (not pg::*physical-recovery-failed-p*)))
                (dolist (entry saved) (setf (symbol-function (car entry)) (cdr entry))))))))))
 
+(deftest recovery-join-fences-only-when-a-live-transition-owner-times-out
+    (let* ((pg::*physical-recovery-failed-p* nil)
+           (finish (sb-thread:make-semaphore))
+           (worker (sb-thread:make-thread (lambda () (sb-thread:wait-on-semaphore finish)))))
+      (unwind-protect
+           (progn
+             (ok (intake-fails-p (lambda () (pg::join-recovery-worker worker "receiver" :timeout 0.005))))
+             (ok (not pg::*physical-recovery-failed-p*))
+             (ok (intake-fails-p (lambda ()
+                                   (pg::join-recovery-worker worker "configured follow"
+                                                             :timeout 0.005 :fence-on-timeout-p t))))
+             (ok pg::*physical-recovery-failed-p*))
+        (sb-thread:signal-semaphore finish)
+        (sb-thread:join-thread worker))
+      (let ((pg::*physical-recovery-failed-p* nil))
+        (pg::join-recovery-worker worker "configured follow" :fence-on-timeout-p t)
+        (ok (not pg::*physical-recovery-failed-p*))
+        (ok (intake-fails-p (lambda () (pg::join-recovery-worker sb-thread:*current-thread* "self")))))))
+
 (defun call-with-controller-publication-test-locks (function)
   "Supply component-test ownership and hold the command and reload mutexes."
   (let ((pg::*live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
@@ -413,6 +432,22 @@
     (sb-thread:with-mutex (pg::*physical-follow-command-lock*)
       (sb-thread:with-mutex (pg::*reload-run-lock*)
         (funcall function)))))
+
+(deftest controller-publication-rejects-lock-inversion
+    (let ((pg::*physical-receive-store* (pg::%make-physical-store)))
+      (call-with-controller-publication-test-locks
+       (lambda ()
+         (dolist (lock (list pg::*physical-follow-generation-lock* pg::*physical-follow-lock*
+                             pg::*startup-configuration-lock* pg::*wal-sender-lock* pg::*wal-lock*
+                             (pg::physical-store-mutex pg::*physical-receive-store*)))
+           (let ((entered nil))
+             (sb-thread:with-mutex (lock)
+               (ok (intake-fails-p
+                    (lambda ()
+                      (pg::with-physical-follow-controller-publication (obsolete)
+                        (setf entered t)))))
+               (ok (sb-thread:holding-mutex-p lock)))
+             (ok (not entered))))))))
 
 (deftest controller-intent-and-active-publication-use-one-fenced-commit-boundary
     (let* ((pg::*sync-replication-state* (pg::make-sync-replication-state :source-id :source-a))
