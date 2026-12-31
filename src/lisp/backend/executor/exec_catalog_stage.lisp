@@ -2,6 +2,10 @@
 
 (in-package #:pg)
 
+(defun send-relation-exists-notice (stream name)
+  (send-notice stream (format nil "relation \"~a\" already exists, skipping" name)
+               "NOTICE" "42P07"))
+
 (defun find-not-null-constraint-column (table name)
   (find-if (lambda (column)
              (and (not (pg-column-dropped-p column))

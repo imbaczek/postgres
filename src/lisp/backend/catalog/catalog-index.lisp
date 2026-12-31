@@ -246,9 +246,12 @@ ROW is the logical row. No heap storage descriptor can outlive it here."
       (gethash name (database-indexes db))
       (gethash name (database-sequences db))))
 
-(defun check-new-relation-name (db name)
-  (when (relation-name-in-use-p db name)
-    (ereport "42P07" "relation \"~a\" already exists" name)))
+(defun check-new-relation-name (db name &key if-not-exists)
+  "Return true if NAME is free. A conflict raises 42P07 unless the
+caller specified IF NOT EXISTS, in which case return NIL to skip creation."
+  (cond ((not (relation-name-in-use-p db name)) t)
+        (if-not-exists nil)
+        (t (ereport "42P07" "relation \"~a\" already exists" name))))
 
 (defun generate-index-name (db table-name suffix &optional reserved-names
                                                    (name-in-use-p #'relation-name-in-use-p))

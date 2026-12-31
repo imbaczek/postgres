@@ -78,7 +78,7 @@
          (puller (symbol-function 'make-restarting-range-puller))
          (resume (symbol-function 'resume-select-index-range))
          (gate (make-range-test-gate :reader *backend* :state (btree-relation-lock node)
-                                     :generation (btree-split-generation node)
+                                     :generation (btree-mutation-generation node)
                                      :puller puller :resume resume :pause-at pause-at)))
     (when (eq pause-at :before) (range-test-before-lease gate))
     (flet ((target (pair)
@@ -165,14 +165,14 @@
               thereis (eq reader (relation-wait-owner dependency))))))
 
 (defun range-test-check-node (phase)
-  "Compare the captured state and split generation after a completed DDL phase."
+  "Compare the captured state and mutation generation after a completed DDL phase."
   (let* ((gate *range-test-gate*)
          (state (range-test-gate-state gate))
          (node (btree-relation-lock-state-node state))
          (before (range-test-gate-generation gate))
          (current (sb-thread:with-mutex (*btree-relation-lock-map-lock*)
                     (gethash node *btree-relation-locks*)))
-         (now (btree-split-generation node)))
+         (now (btree-mutation-generation node)))
     (assert (plusp before))
     (assert (equal '(0 0 nil 0 0 nil) (range-test-owners)))
     (ecase phase

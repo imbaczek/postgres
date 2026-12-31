@@ -209,7 +209,7 @@ The lease owns every handle before acquisition, including on cancellation."
             (btree-branch-cache-checksum cache))))
 
 (defun btree-new-branch-cache (node)
-  "Issue a clean token under WAL exclusion. A split generation alone cannot
+  "Issue a clean token under WAL exclusion. A mutation generation alone cannot
 account for private batches, rollback or publication after the writer exits."
   (let ((state (btree-branch-read-state node)))
     ;; Alternating reads and writes in a transaction would repeatedly

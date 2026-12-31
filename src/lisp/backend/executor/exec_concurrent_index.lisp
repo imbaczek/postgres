@@ -135,11 +135,6 @@ old identity before publishing the event and replacement catalog object."
       (send-notice stream (format nil "index \"~a\" does not exist, skipping" name)))
     (send-command-complete stream "DROP INDEX")))
 
-(defun concurrent-index-name-available-p (database name if-not-exists)
-  (or (not (relation-name-in-use-p database name))
-      (and (not if-not-exists)
-           (ereport "42P07" "relation \"~a\" already exists" name))))
-
 (defun reserve-concurrent-index (database table ast)
   (with-write-catalog-locks
     (ensure-current-table table)
@@ -148,7 +143,7 @@ old identity before publishing the event and replacement catalog object."
            (columns (unless advanced-p (resolve-attnums table (getf ast :columns)))))
       (unless advanced-p
         (check-index-definition table columns))
-      (when (concurrent-index-name-available-p database name (getf ast :if-not-exists))
+      (when (check-new-relation-name database name :if-not-exists (getf ast :if-not-exists))
         (let ((index (allocate-index-definition table ast columns)))
           (setf (pg-index-ready-p index) nil
                 (pg-index-logical-visible-p index) nil)
@@ -163,7 +158,7 @@ old identity before publishing the event and replacement catalog object."
          (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
          (let ((name (pg-index-name index))
                (old-indexes (pg-class-indexes table)))
-           (when (concurrent-index-name-available-p database name if-not-exists)
+           (when (check-new-relation-name database name :if-not-exists if-not-exists)
              (call-with-catalog-durability-rollback-under-lock
               (lambda ()
                 (remhash name (database-indexes database))
@@ -245,9 +240,7 @@ old identity before publishing the event and replacement catalog object."
           (run-concurrent-index-create database table index ast routine-bindings)
           (setf built t))))
     (unless built
-      (send-notice stream
-                   (format nil "relation \"~a\" already exists, skipping" (getf ast :name))
-                   "NOTICE" "42P07"))
+      (send-relation-exists-notice stream (getf ast :name)))
     (send-command-complete stream "CREATE INDEX")))
 
 (defun exec-alter-index (stream ast)

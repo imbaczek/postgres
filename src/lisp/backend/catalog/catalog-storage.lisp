@@ -554,9 +554,9 @@ longer contain transaction-status references."
         (error condition)))))
 
 (defun call-with-catalog-mutation-rollback-under-lock (database function)
-  ;; tablecmds.c rolls catalog changes back with the surrounding transaction.
-  ;; This project has no catalog transaction manager, so snapshot the supported
-  ;; catalog maps and pending relfile deletes through the same WAL boundary.
+  "Protect a direct edit to the shared catalog outside the transaction overlay.
+Restore the maps and pending file deletes together on a pre-durable failure.
+After WAL publication both must remain visible for recovery."
   (let ((snapshot (catalog-capture-mutation-snapshot database)))
     (call-with-catalog-durability-rollback-under-lock
      (lambda () (catalog-restore-mutation-snapshot snapshot))
@@ -566,8 +566,6 @@ longer contain transaction-status references."
   `(call-with-catalog-mutation-rollback-under-lock
     ,database
     (lambda () ,@body)))
-
-                                        ; errors after the WAL terminal leave its state published.
 
 (defun call-with-catalog-durability-rollback (rollback function)
   "Run a catalog mutation and undo pre-durable failures under the catalog locks.

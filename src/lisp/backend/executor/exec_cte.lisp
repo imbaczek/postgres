@@ -294,39 +294,39 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
          (worktables *recursive-cte-worktables*)
          (generation-caches *recursive-cte-generation-caches*)
          (plan (or reference-plan (sql-cte-plan definition)))
-         (relations (subquery-registered-relations plan))
-         (input
-           (let ((*datum-origin-capture* capture-p)
-                 (*iterator-index-scan-domain-p* lazy-index-p)
-                 (*subquery-outer-frames* producer-frames)
-                 (*cte-execution-context* context)
-                 (*recursive-cte-worktables* worktables)
-                 (*recursive-cte-generation-caches* generation-caches)
-                 (*active-query-plan* plan))
-             (make-physical-plan-iterator (query-plan-physical plan) relations)))
-         (producer
-           (make-sql-iterator
-            (lambda ()
-              (let ((*datum-origin-capture* capture-p)
-                    (*iterator-index-scan-domain-p* lazy-index-p)
-                    (*subquery-outer-frames* producer-frames)
-                    (*cte-execution-context* context)
-                    (*recursive-cte-worktables* worktables)
-                    (*recursive-cte-generation-caches* generation-caches)
-                    (*active-query-plan* plan))
-                (multiple-value-bind (row present origins) (sql-iterator-next input)
-                  (values (when present (car row)) present origins))))
-            (lambda ()
-              (unwind-protect
-                   (close-sql-iterator input)
-                (unwind-protect
-                     (close-cte-frame-cache (cdr own-frame))
-                  (setf input nil producer-frames nil own-frame nil context nil relations nil plan nil))))))
-         (state (make-cte-execution-state
-                 :definition definition :cache cache :store (make-query-replay-store producer))))
-    (when cache (setf (gethash definition cache) state))
-    (when *cte-open-states* (setf (gethash state *cte-open-states*) t))
-    state))
+         (relations (subquery-registered-relations plan)))
+    (flet ((call-with-producer-context (thunk)
+             (let ((*datum-origin-capture* capture-p)
+                   (*iterator-index-scan-domain-p* lazy-index-p)
+                   (*subquery-outer-frames* producer-frames)
+                   (*cte-execution-context* context)
+                   (*recursive-cte-worktables* worktables)
+                   (*recursive-cte-generation-caches* generation-caches)
+                   (*active-query-plan* plan))
+               (funcall thunk))))
+      (declare (inline call-with-producer-context))
+      (let* ((input
+               (call-with-producer-context
+                (lambda ()
+                  (make-physical-plan-iterator (query-plan-physical plan) relations))))
+             (producer
+               (make-sql-iterator
+                (lambda ()
+                  (call-with-producer-context
+                   (lambda ()
+                     (multiple-value-bind (row present origins) (sql-iterator-next input)
+                       (values (when present (car row)) present origins)))))
+                (lambda ()
+                  (unwind-protect
+                       (close-sql-iterator input)
+                    (unwind-protect
+                         (close-cte-frame-cache (cdr own-frame))
+                      (setf input nil producer-frames nil own-frame nil context nil relations nil plan nil))))))
+             (state (make-cte-execution-state
+                     :definition definition :cache cache :store (make-query-replay-store producer))))
+        (when cache (setf (gethash definition cache) state))
+        (when *cte-open-states* (setf (gethash state *cte-open-states*) t))
+        state))))
 
 (defun make-cte-scan-iterator (relation)
   ;; Shared readers have independent cursors over a lazy appendable replay store.

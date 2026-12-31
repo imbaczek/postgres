@@ -64,7 +64,7 @@
                 (*wal-dirty-store* nil)
                 (*wal-page-cache* (make-wal-page-map 4))
                 (*wal-page-cache-xids* (make-wal-page-map 4))
-                (*btree-split-generations* (make-hash-table))
+                (*btree-mutation-generations* (make-hash-table))
                 (*wal-end-lsn* 2048)
                 (*wal-ready* t) (*wal-poisoned* nil)
                 (*backend* (make-backend :xid 44))

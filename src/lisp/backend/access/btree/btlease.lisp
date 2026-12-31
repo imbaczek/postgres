@@ -2,8 +2,8 @@
 
 (in-package #:pg)
 
-(defvar *btree-split-generations* (make-hash-table :test #'eql))
-(defvar *btree-split-lock* (sb-thread:make-mutex :name "pg btree split generation"))
+(defvar *btree-mutation-generations* (make-hash-table :test #'eql))
+(defvar *btree-mutation-lock* (sb-thread:make-mutex :name "pg btree mutation generation"))
 (defvar *btree-relation-locks* (make-hash-table :test #'eql))
 (defvar *btree-relation-lock-map-lock*
   (sb-thread:make-mutex :name "pg btree relation lock map"))
@@ -317,16 +317,18 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 (defmacro with-btree-relation-read-locks ((relfilenodes) &body body)
   `(call-with-btree-relation-read-locks ,relfilenodes (lambda () ,@body)))
 
-(defun btree-split-generation (relfilenode)
-  (sb-thread:with-mutex (*btree-split-lock*)
-    (gethash relfilenode *btree-split-generations* 0)))
+(defun btree-mutation-generation (relfilenode)
+  "Read the counter VACUUM uses to detect edits beyond its own leaf writes.
+An insert can advance it even when the page does not split."
+  (sb-thread:with-mutex (*btree-mutation-lock*)
+    (gethash relfilenode *btree-mutation-generations* 0)))
 
 (defun btree-record-mutation (relfilenode &optional (count 1))
-  (sb-thread:with-mutex (*btree-split-lock*)
-    (incf (gethash relfilenode *btree-split-generations* 0) count)))
+  (sb-thread:with-mutex (*btree-mutation-lock*)
+    (incf (gethash relfilenode *btree-mutation-generations* 0) count)))
 
 (defun btree-forget (relfilenode)
-  "Discard split-generation state after RELFILENODE is permanently deleted."
+  "Discard mutation generation state after RELFILENODE is permanently deleted."
   (let ((lock-state (btree-relation-lock relfilenode)))
     (call-with-btree-relation-write-lock
      relfilenode
@@ -336,6 +338,6 @@ The nested scopes retain cleanup ownership even if a lease is released early."
        (sb-thread:with-mutex (*btree-relation-lock-map-lock*)
          (when (eq (gethash relfilenode *btree-relation-locks*) lock-state)
            (remhash relfilenode *btree-relation-locks*)))
-       (sb-thread:with-mutex (*btree-split-lock*)
-         (remhash relfilenode *btree-split-generations*)))))
+       (sb-thread:with-mutex (*btree-mutation-lock*)
+         (remhash relfilenode *btree-mutation-generations*)))))
   (values))

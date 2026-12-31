@@ -1177,7 +1177,7 @@
                     "a single optimistic pass removes the dead TID"))
            (with-write-lock
              (btree-insert rel dead-key 90000 1))
-           (let ((initial-generation (btree-split-generation rel)))
+           (let ((initial-generation (btree-mutation-generation rel)))
              (btree-vacuum-delete-tids
               rel '((90000 . 1))
               :after-page-function
@@ -1185,7 +1185,7 @@
                 (declare (ignore index-relfilenode))
                 (when (zerop block)
                   (incf pass-count)
-                  (let ((generation (btree-split-generation rel)))
+                  (let ((blocks (buf-nblocks rel)))
                     (dotimes (i 700)
                       (with-write-lock
                         (btree-insert
@@ -1193,16 +1193,16 @@
                                                '(:int4))
                          91000 i)))
                     (incf inserted 700)
-                    (when (> (btree-split-generation rel) generation)
+                    (when (> (buf-nblocks rel) blocks)
                       (incf split-pass-count))))))
-             (check (= pass-count (1+ +btree-vacuum-max-split-retries+))
+             (check (= pass-count (1+ +btree-vacuum-max-retries+))
                     "B-tree VACUUM bounds retries before its exclusive final pass")
              (check (= split-pass-count pass-count)
                     "each optimistic cleanup pass overlaps a real B-tree split")
-             (check (> (btree-split-generation rel) initial-generation)
-                    "interleaved inserts advance the split generation")
+             (check (> (btree-mutation-generation rel) initial-generation)
+                    "interleaved inserts advance the mutation generation")
              (check (null (btree-search rel dead-key))
                     "the final stable pass removes the dead TID")))
       (smgr-forget rel :delete t))
-    (check (not (nth-value 1 (gethash rel *btree-split-generations*)))
-           "permanently forgetting an index clears its split generation")))
+    (check (not (nth-value 1 (gethash rel *btree-mutation-generations*)))
+           "permanently forgetting an index clears its mutation generation")))

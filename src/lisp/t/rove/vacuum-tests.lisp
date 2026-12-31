@@ -1,6 +1,31 @@
 ;;;; vacuum-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest btree-vacuum-retries-a-leaf-insert-without-a-split
+    (dolist (insert-p '(nil t))
+      (call-with-queued-clog-test
+       (lambda ()
+         (let* ((*btree-mutation-generations* (make-hash-table))
+                (rel 7321)
+                (dead (encode-index-key '(10) '(:int4)))
+                (live (encode-index-key '(20) '(:int4)))
+                (passes 0))
+           (btree-init rel)
+           (with-write-lock
+             (btree-insert rel dead 1 1))
+           (let ((pages (buf-nblocks rel)))
+             (btree-vacuum-delete-tids
+              rel '((1 . 1))
+              :after-page-function
+              (lambda (node block)
+                (when (and (= block (1- pages)) (= 1 (incf passes)) insert-p)
+                  (with-write-lock
+                    (btree-insert node live 2 1)))))
+             (rove:ok (= pages (buf-nblocks rel)))
+             (rove:ok (= (if insert-p 2 1) passes))
+             (rove:ok (null (btree-search rel dead)))
+             (rove:ok (equal (when insert-p '((2 . 1))) (btree-search rel live)))))))))
+
 (rove:deftest visibilitymap-count-clips-bytes-and-map-pages
     (let* ((first (make-page))
            (second (make-page))

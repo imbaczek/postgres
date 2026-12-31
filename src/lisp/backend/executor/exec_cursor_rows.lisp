@@ -120,21 +120,8 @@ A terminal consumer can request just the projected values."
                (setf attempt-values (make-array (length targets))
                      attempt-origins
                      (and capture-p (make-array (length targets) :initial-element nil)))
-               (loop for target in targets for index from 0
-                     for expression = (getf target :expr)
-                     do (if (and (eq (first expression) :col)
-                                 (< width (second expression))
-                                 (<= (second expression) (+ width (length calls))))
-                            (let ((slot (- (second expression) width 1)))
-                              (funcall step-set slot)
-                              (setf (aref attempt-values index) (aref set-values slot)))
-                            (multiple-value-bind (value origin)
-                                (if capture-p
-                                    (eval-expr-with-origin expression environment *query-row-origins*)
-                                    (values (eval-expr expression environment) nil))
-                              (setf (aref attempt-values index) value)
-                              (when capture-p
-                                (setf (aref attempt-origins index) origin)))))))))
+               (fill-project-set-attempt targets width environment set-values step-set
+                                         attempt-values attempt-origins)))))
       (make-mapping-sql-iterator
        expanded
        (lambda (environment)

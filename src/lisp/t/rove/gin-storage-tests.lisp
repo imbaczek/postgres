@@ -7,7 +7,7 @@
    nil 0
    (lambda ()
      (with-test-wal-env ()
-       (let* ((*btree-split-generations* (make-hash-table))
+       (let* ((*btree-mutation-generations* (make-hash-table))
               (index (make-pg-index :method :gin :opclass 10091 :relfilenode 1903)))
          (unwind-protect
               (progn

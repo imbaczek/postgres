@@ -16,15 +16,10 @@
        (when created
          (remhash name (database-sequences db))))
      (lambda ()
-       (when (relation-name-in-use-p db name)
-         (if (getf ast :if-not-exists)
-             (progn
-               (send-notice stream
-                            (format nil "relation \"~a\" already exists, skipping" name)
-                            "NOTICE" "42P07")
-               (send-command-complete stream "CREATE SEQUENCE")
-               (return-from exec-create-sequence nil))
-             (ereport "42P07" "relation \"~a\" already exists" name)))
+       (unless (check-new-relation-name db name :if-not-exists (getf ast :if-not-exists))
+         (send-relation-exists-notice stream name)
+         (send-command-complete stream "CREATE SEQUENCE")
+         (return-from exec-create-sequence nil))
        (multiple-value-bind (default-min default-max)
            (sequence-default-limits increment)
          (setf minimum (or minimum default-min)

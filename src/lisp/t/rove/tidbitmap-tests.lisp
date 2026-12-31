@@ -138,7 +138,7 @@
    nil 0
    (lambda ()
      (with-test-wal-env ()
-       (let* ((*btree-split-generations* (make-hash-table))
+       (let* ((*btree-mutation-generations* (make-hash-table))
               (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 50 :curcid 1))
               (columns (vector (make-pg-column :attnum 1 :name "id" :type :int4 :typmod -1)
                                (make-pg-column :attnum 2 :name "k" :type :int4 :typmod -1)))

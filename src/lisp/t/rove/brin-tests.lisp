@@ -60,7 +60,7 @@
    nil 0
    (lambda ()
      (with-test-wal-env ()
-       (let* ((*btree-split-generations* (make-hash-table))
+       (let* ((*btree-mutation-generations* (make-hash-table))
               (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 50 :curcid 1))
               (index (make-pg-index :method :brin :columns '(1) :opclass 10099
                                     :pages-per-range 2 :relfilenode 2401))

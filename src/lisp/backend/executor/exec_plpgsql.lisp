@@ -212,8 +212,6 @@
 A labeled block uses (:BLOCK . enclosing-loop-tag) without pushing.
 Only a labeled transfer needs to inspect the enclosing loops.")
 
-(declaim (inline execute-plpgsql-loop-control))
-
 (defun plpgsql-transfer-leaves-for-p (target)
   "Check the loops a labeled jump would bypass in exec_stmt_fori.
 A block sits inside its enclosing loop. A loop target runs its own
@@ -223,6 +221,8 @@ as a skipped FOR."
         for tag on *plpgsql-loop-tag*
         until (eq tag stop)
           thereis (eq (car tag) :integer-for)))
+
+(declaim (inline execute-plpgsql-loop-control))
 
 (defun execute-plpgsql-loop-control (ast)
   "Propagate EXIT or CONTINUE, publishing FOUND for skipped integer FOR epilogues.

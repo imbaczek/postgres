@@ -183,6 +183,37 @@ with a second argument of T. Only in-memory retention requires copying it."
       (when origins (replace result origins :end1 (min input-width (length origins))))
       result)))
 
+(declaim (inline project-set-output-slot))
+
+(defun project-set-output-slot (expression width count)
+  "Return the zero-based slot of a bare set result after WIDTH source columns."
+  (when (eq (first expression) :col)
+    (let ((column (second expression)))
+      (and (integerp column) (< width column) (<= column (+ width count))
+           (- column width 1)))))
+
+(defun fill-project-set-attempt (targets width environment set-values step-set values origins &optional deferred)
+  "Fill one expansion attempt in target order, including the final empty attempt.
+A sorted input supplies cached values and origins. Only deferred scalars need
+evaluation again. STEP-SET advances each referenced slot at most once."
+  (declare (type list targets) (type (integer 0 *) width)
+           (type simple-vector set-values values)
+           (type (or null simple-vector) origins deferred)
+           (type function step-set))
+  (loop for target in targets for index from 0
+        for expression = (getf target :expr)
+        for slot = (project-set-output-slot expression width (length set-values))
+        do (cond
+             (slot
+              (funcall step-set slot)
+              (setf (aref values index) (aref set-values slot)))
+             ((or (null deferred) (aref deferred index))
+              (if origins
+                  (multiple-value-bind (value origin)
+                      (eval-expr-with-origin expression environment *query-row-origins*)
+                    (setf (aref values index) value (aref origins index) origin))
+                  (setf (aref values index) (eval-expr expression environment)))))))
+
 (defun project-set-next-values (environment sets values visited attempt-function)
   "Advance each set at most once, padding exhausted calls and suppressing an all-empty row.
 ATTEMPT-FUNCTION lets fused projection advance sets in target-list order.
@@ -285,9 +316,7 @@ ORDER may contain extra projection expressions. A sort-output reference
 uses a visible target which is already checked."
   (flet ((bare-p (expression)
            (or (not (project-set-expression-dependent-p expression width count targets))
-               (and (eq (first expression) :col)
-                    (< width (second expression))
-                    (<= (second expression) (+ width count))))))
+               (project-set-output-slot expression width count))))
     (and (every (lambda (target) (bare-p (getf target :expr))) targets)
          (every (lambda (item)
                   (or (eq (caar item) :sort-output) (bare-p (car item))))
@@ -325,8 +354,7 @@ uses a visible target which is already checked."
   (some-local-plan-expression
    (lambda (form walk)
      (case (first form)
-       (:col (let ((slot (second form)))
-               (and (integerp slot) (< width slot) (<= slot (+ width count)))))
+       (:col (not (null (project-set-output-slot form width count))))
        (:sort-output
         (let ((slot (second form)))
           (if (and (integerp slot) (<= 1 slot (length targets)))

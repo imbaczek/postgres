@@ -714,7 +714,7 @@ introduce alignment padding after the two-byte prefix."
      nil 0
      (lambda ()
        (let ((*relation-streams* (make-hash-table :test #'equal))
-             (*btree-split-generations* (make-hash-table))
+             (*btree-mutation-generations* (make-hash-table))
              (*wal-ready* nil)
              (*backend* (make-backend :xid 44))
              (scalar 8813)
@@ -766,7 +766,7 @@ introduce alignment padding after the two-byte prefix."
                   ;; The first two keys descend. Only checked probes can group them.
                   (rove:ok (> first-checked 1))
                   (dolist (node (list batched checked))
-                    (rove:ok (= (btree-split-generation scalar) (btree-split-generation node)))
+                    (rove:ok (= (btree-mutation-generation scalar) (btree-mutation-generation node)))
                     (rove:ok (= (buf-nblocks scalar) (buf-nblocks node)))
                     (let ((start (+ +pd-checksum-off+ 2)))
                       (rove:ok (loop for block below (buf-nblocks scalar)
@@ -1233,7 +1233,7 @@ introduce alignment padding after the two-byte prefix."
               (progn
                 (btree-init node)
                 (with-btree-relation-lock (node)
-                  (let ((before (btree-split-generation node)))
+                  (let ((before (btree-mutation-generation node)))
                     ;; Ten groups leave room for part of the eleventh.
                     (loop for base from 0 to 1280 by 128
                           for entries = (loop for i from base repeat 128 collect (list key i 1))
@@ -1245,7 +1245,7 @@ introduce alignment padding after the two-byte prefix."
                     (let* ((page (buf-read node 1))
                            (entries (btree-page-entries page nil)))
                       (rove:ok (< (btree-posting-span-limit (length key) (page-free-space page)) 2))
-                      (rove:ok (= (length entries) (- (btree-split-generation node) before)))
+                      (rove:ok (= (length entries) (- (btree-mutation-generation node) before)))
                       (rove:ok (loop for (nil block off) in entries for i from 0
                                      always (and (= block i) (= off 1))))))))
            (smgr-close-all)
@@ -1286,7 +1286,7 @@ introduce alignment padding after the two-byte prefix."
                   (rove:ok (= routed-reads 1)
                            "the writer route reads metadata once even as the root splits")
                   (rove:ok (>= (btree-read-meta routed) 2))
-                  (rove:ok (= (btree-split-generation original) (btree-split-generation routed)))
+                  (rove:ok (= (btree-mutation-generation original) (btree-mutation-generation routed)))
                   (rove:ok (= (buf-nblocks original) (buf-nblocks routed)))
                   ;; WAL position and checksum are specific to the relation.
                   (let ((start (+ +pd-checksum-off+ 2)))
@@ -1357,7 +1357,7 @@ introduce alignment padding after the two-byte prefix."
      nil 0
      (lambda ()
        (let ((*relation-streams* (make-hash-table :test #'equal))
-             (*btree-split-generations* (make-hash-table))
+             (*btree-mutation-generations* (make-hash-table))
              (*wal-ready* nil)
              (*backend* (make-backend :xid 44))
              (node 8813)
@@ -2725,6 +2725,36 @@ introduce alignment padding after the two-byte prefix."
     (and (project-set-expression-dependent-p set width count nil)
          (not (project-set-expression-dependent-p base width count nil))
          (not (project-set-expression-dependent-p (list :subplan set) width count nil)))))
+
+(cl-spec:defproperty project-set-output-slot-matches-dependency
+    ((width (range integer 0 16)) (count (range integer 1 8)))
+  (:about project-set-expression-dependent-p)
+  (:trials (:normal 64))
+  (let ((columns (loop for n from 1 to count collect (+ width n))))
+    (loop for column from (max 1 width) to (+ width count 1)
+          for expression = (list :col column)
+          for slot = (project-set-output-slot expression width count)
+          always (and (eql slot (position column columns))
+                      (eql (not (null slot))
+                           (project-set-expression-dependent-p expression width count nil))))))
+
+(rove:deftest project-set-attempt-keeps-cached-targets-and-steps-in-order
+    (unit-check-property 'project-set-output-slot-matches-dependency :seed 33033 :expected-trials 64)
+  (let* ((*query-row-origins* #(:source))
+         (steps nil)
+         (calls (vector (lambda () (push :left steps) (values 10 t))
+                        (lambda () (push :right steps) (values nil nil))))
+         (targets '((:expr (:col 1)) (:expr (:col 3)) (:expr (:col 2))
+                    (:expr (:col 1)) (:expr (:col 2))))
+         (out (vector :cached nil nil nil nil))
+         (origins (vector :stored nil nil nil nil)))
+    (project-set-next-values
+     #(71) calls (make-array 2) (make-array 2 :element-type 'bit)
+     (lambda (environment values step-set)
+       (fill-project-set-attempt targets 1 environment values step-set out origins #(nil t t t t))))
+    (rove:ok (equal (reverse steps) '(:right :left)))
+    (rove:ok (equalp out (vector :cached +null+ 10 71 10)))
+    (rove:ok (equalp origins #(:stored nil nil :source nil)))))
 
 (cl-spec:defgenerator sort-projection-expression-arguments ()
   (list (nth (random 7)

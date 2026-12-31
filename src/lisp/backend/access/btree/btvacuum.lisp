@@ -1,7 +1,7 @@
 ;;;; B-tree VACUUM and redo for whole-item removals.
 (in-package #:pg)
 
-(defconstant +btree-vacuum-max-split-retries+ 2)
+(defconstant +btree-vacuum-max-retries+ 2)
 
 (declaim (inline btree-vacuum-encoded-tid))
 
@@ -341,13 +341,13 @@ REBUILD supplies another TID method's (block, borrowed page, dead) callback."
                  (when (eq outcome :stopped)
                    (return-from btree-vacuum-delete-from-store :stopped))
                  outcome)))
-        (loop for generation = (btree-split-generation relfilenode)
+        (loop for generation = (btree-mutation-generation relfilenode)
               ;; Every leaf write is counted here and bumps the generation.
               ;; Any additional advance means another writer changed the index.
               do (let ((writes (scan-and-commit nil)))
-                   (when (= (+ generation writes) (btree-split-generation relfilenode))
+                   (when (= (+ generation writes) (btree-mutation-generation relfilenode))
                      (return)))
-                 (if (< retries +btree-vacuum-max-split-retries+)
+                 (if (< retries +btree-vacuum-max-retries+)
                      (incf retries)
                      (progn
                        ;; Stabilize the page set without blocking unrelated indexes.

@@ -56,9 +56,7 @@
     (when existing
       (if (getf ast :if-not-exists)
           (progn
-            (send-notice stream
-                         (format nil "relation \"~a\" already exists, skipping" name)
-                         "NOTICE" "42P07")
+            (send-relation-exists-notice stream name)
             (send-command-complete stream "CREATE TABLE")
             (return-from exec-create-table nil))
           (ereport "42P07" "relation \"~a\" already exists" name)))
@@ -268,9 +266,7 @@ Release these locks before waiting for commit or sending replies."
     (when existing
       (if if-not-exists
           (progn
-            (send-notice stream
-                         (format nil "relation \"~a\" already exists, skipping" name)
-                         "NOTICE" "42P07")
+            (send-relation-exists-notice stream name)
             (send-command-complete stream "CREATE INDEX")
             (return-from exec-create-index nil))
           (ereport "42P07" "relation \"~a\" already exists" name)))
@@ -285,11 +281,7 @@ Release these locks before waiting for commit or sending replies."
         (with-write-catalog-locks
           (setf table (admitted-partition-table table))
           (let ((attnums (unless advanced-p (resolve-attnums table columns))))
-            (setf existing (relation-name-in-use-p db name))
-            (when existing
-              (if if-not-exists
-                  (setf skipped t)
-                  (ereport "42P07" "relation \"~a\" already exists" name)))
+            (setf skipped (not (check-new-relation-name db name :if-not-exists if-not-exists)))
             (when (and skipped (not advanced-p)) (plain-index-opclass table attnums ast))
             (unless skipped
               (setf idx (allocate-index-definition table ast attnums)
@@ -303,11 +295,7 @@ Release these locks before waiting for commit or sending replies."
                 (wal-test-pause :after-ordinary-index-build)
                 (with-logical-ddl-publication (ast)
                   (ensure-current-table table)
-                  (setf existing (relation-name-in-use-p db name))
-                  (when existing
-                    (if if-not-exists
-                        (setf skipped t)
-                        (ereport "42P07" "relation \"~a\" already exists" name)))
+                  (setf skipped (not (check-new-relation-name db name :if-not-exists if-not-exists)))
                   (unless skipped
                     (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
                     (validate-index-build-logical-capture routine-bindings db))
@@ -349,9 +337,7 @@ Release these locks before waiting for commit or sending replies."
                     (declare (ignore cleanup-condition)))))
               (error condition))))))
     (when skipped
-      (send-notice stream
-                   (format nil "relation \"~a\" already exists, skipping" name)
-                   "NOTICE" "42P07"))
+      (send-relation-exists-notice stream name))
     (send-command-complete stream "CREATE INDEX")))
 
 (defun logical-index-drop-ast (database ast entries)

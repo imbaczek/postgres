@@ -134,23 +134,8 @@ separate projection. Closing the result closes the sort and its source."
                    (lambda (environment set-values step-set)
                      (setf attempt-values (copy-seq cache)
                            attempt-origins (and capture-p (copy-seq cache-origins)))
-                     (loop for target in targets for index from 0
-                           for expression = (getf target :expr)
-                           do (cond
-                                ((and (eq (first expression) :col)
-                                      (< width (second expression))
-                                      (<= (second expression) (+ width (length calls))))
-                                 (let ((slot (- (second expression) width 1)))
-                                   (funcall step-set slot)
-                                   (setf (aref attempt-values index) (aref set-values slot))))
-                                ((aref deferred index)
-                                 (multiple-value-bind (value origin)
-                                     (if capture-p
-                                         (eval-expr-with-origin expression environment *query-row-origins*)
-                                         (values (eval-expr expression environment) nil))
-                                   (setf (aref attempt-values index) value)
-                                   (when attempt-origins
-                                     (setf (aref attempt-origins index) origin)))))))))))
+                     (fill-project-set-attempt targets width environment set-values step-set
+                                               attempt-values attempt-origins deferred))))))
              (output
                (instrument-physical-plan-iterator
                 project
