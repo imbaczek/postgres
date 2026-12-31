@@ -89,8 +89,13 @@
                    (translations
                     (physical-pg-child-arguments
                      private '(values) :before-load '((declaim (notinline sb-posix:close)))))))
-        (ok (equal (physical-child-output-translations private)
-                   (translations (physical-suite-child-arguments private '(values))))))))
+        (let* ((suite #p"/suite/")
+               (*physical-test-suite-output* (cons (physical-suite-child-registry) suite)))
+          (ok (equal (physical-child-output-translations suite)
+                     (translations (physical-suite-child-arguments private '(values)))))
+          (setf (car *physical-test-suite-output*) '(:source-registry :changed))
+          (ok (equal (physical-child-output-translations private)
+                     (translations (physical-suite-child-arguments private '(values)))))))))
 
 (deftest physical-child-image-stays-with-its-own-plain-cache
     (let* ((*physical-test-plain-cache* #p"/verified/")

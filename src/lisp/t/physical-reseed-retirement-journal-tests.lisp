@@ -27,7 +27,8 @@
 
 (deftest reseed-retirement-crash-child-cache-retains-source-directory-hierarchy
     (with-physical-store-directory (driver)
-      (let* ((cache (merge-pathnames "cache/" driver))
+      (let* ((*physical-test-suite-output* nil)
+             (cache (merge-pathnames "cache/" driver))
              (arguments (retirement-intent-test-child-arguments
                          driver :after-retirement-rename cache (merge-pathnames "marker" driver)))
              (*package* (find-package :cl-user))

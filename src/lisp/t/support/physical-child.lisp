@@ -37,19 +37,29 @@ The pretty printer can lose sharing within the generated SETF forms."
           (loop for form in forms
                 append (list "--eval" (physical-child-print-form form)))))
 
+(defvar *physical-test-suite-output* nil
+  "Private no-init suite outputs for the exact source registry of this run.")
+
+(defun physical-suite-child-registry ()
+  (let ((directories
+          (remove-duplicates
+           (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
+           :test #'equal)))
+    `(:source-registry
+      ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
+      :ignore-inherited-configuration)))
+
 (defun physical-suite-child-arguments (cache form)
-  "A child using test helpers needs the entire suite and its own private FASLs."
-  (let* ((directories
-           (remove-duplicates
-            (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
-            :test #'equal))
-         (registry `(:source-registry
-                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
-                     :ignore-inherited-configuration)))
+  "Suite children need test helpers. They share only their own serial FASLs
+when preloading is enabled. Keep the parent and plain PG caches separate."
+  (let* ((registry (physical-suite-child-registry))
+         (output (if (equal registry (car *physical-test-suite-output*))
+                     (cdr *physical-test-suite-output*)
+                     cache)))
     (physical-child-eval-arguments
      (list '(require :asdf)
            `(asdf:initialize-source-registry ',registry)
-           `(asdf:initialize-output-translations ',(physical-child-output-translations cache))
+           `(asdf:initialize-output-translations ',(physical-child-output-translations output))
            '(asdf:load-system "pg-physical-tests")
            form))))
 
@@ -179,13 +189,16 @@ These children must see the same plain runtime as ordinary crash fixtures."
   "Bind the strict compiler cache and optional private image for one selection.
 Each fixture still launches a fresh process. Never publish an image for reuse."
   (let ((*physical-test-plain-cache* cache)
-        (*physical-test-child-image* nil))
+        (*physical-test-child-image* nil)
+        (*physical-test-suite-output* nil))
     (unless image-directory (return-from call-with-physical-test-children (funcall execute)))
     (unless cache (error "Physical child preloading needs a verified strict cache"))
     (let ((path (merge-pathnames "physical-child.core" image-directory)))
       (unwind-protect
            (progn
              (funcall phase :child-image (lambda () (prepare-physical-child-image image-directory path)))
-             (let ((*physical-test-child-image* (cons cache path)))
-               (funcall execute)))
+             (with-physical-child-cache (suite)
+               (let ((*physical-test-child-image* (cons cache path))
+                     (*physical-test-suite-output* (cons (physical-suite-child-registry) suite)))
+                 (funcall execute))))
         (uiop:delete-file-if-exists path)))))
