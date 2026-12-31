@@ -354,7 +354,7 @@
                           (with-output-to-string (out)
                             (logical-write-update out relation null-old all-unchanged)))))))
 
-(rove:deftest test-large-row-admission-literal-measurements-match-sql
+(rove:deftest admission-field-lengths-match-bind-payloads
     (dolist (entry (list (list :int4 23 -42)
                          (list :text 25 "ž🙂'\\")
                          (list :bytea 17 (make-array 4 :element-type '(unsigned-byte 8)
@@ -362,15 +362,18 @@
                          (list :json 114 "{\"a\":\"'ž\"}")
                          (list :jsonb 3802 (sql-jsonb-input "{\"b\":\"'🙂\",\"a\":1}"))))
       (destructuring-bind (type oid value) entry
-        (let* ((proxy (logical-admission-measure-value value type))
-               (text (pgoutput-value-text value type))
-               (actual (logical-admission-query-size
-                        (lambda (stream) (logical-write-value-literal stream oid text))))
-               (measured (logical-admission-query-size
-                          (lambda (stream) (logical-write-value-literal stream oid proxy)))))
-          (rove:ok (= measured actual))
-          (rove:ok (= (logical-admission-value-bytes proxy)
-                      (length (string->bytes text))))))))
+        (let* ((text (pgoutput-value-text value type))
+               (size (logical-admission-measure-value value type))
+               (writer (logical-parameter-writer oid text)))
+          (rove:ok (= size (length (string->bytes text)) (pg-client-bound-parameter-write writer nil)))
+          (when (eq type :bytea)
+            (let* ((*pgoutput-binary-bytea* t)
+                   (binary (logical-parameter-writer oid (make-logical-binary-bytea :data value))))
+              (rove:ok (= (length value) (logical-admission-measure-value value type)
+                          (pg-client-bound-parameter-write binary nil))))))))
+  (let ((text (make-string 4097 :initial-element #\x)))
+    (setf (char text 4096) (code-char 0))
+    (rove:ok (rove:signals (logical-admission-measure-value text :text) 'simple-error))))
 
 (rove:deftest test-large-row-admission-validates-identity-and-copy
     (let* ((old (vector 1 9 "old'🙂"))
@@ -392,41 +395,20 @@
                    (progn (logical-validate-large-row-change update new) nil)
                  (error () t)))))
 
-(rove:deftest test-large-row-admission-query-measurements-match-writers
-    (let* ((columns (logical-test-columns))
-           (subscriber-columns
-             (mapcar (lambda (column)
-                       (make-pgoutput-column :name (getf column :name)
-                                             :type-oid (pgoutput-type-oid (getf column :type))
-                                             :key-p (= (getf column :attnum) 1)))
-                     columns))
-           (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns))
-           (old (vector 1 +null+ +null+))
-           (new (vector 2 10 +logical-unchanged-toast+))
-           (full (vector 2 10 "🙂'test"))
-           (old-proxy (logical-admission-row columns old))
-           (new-proxy (logical-admission-row columns new))
-           (full-proxy (logical-admission-row columns full))
-           (old-text (vector "1" nil nil))
-           (new-text (vector "2" "10" :unchanged-toast))
-           (full-text (vector "2" "10" "🙂'test"))
-           (copy-columns (mapcar (lambda (column)
-                                   (make-pg-client-column :name (pgoutput-column-name column)
-                                                          :type-oid (pgoutput-column-type-oid column)))
-                                 subscriber-columns)))
-      (flet ((measured (writer) (logical-admission-query-size writer)))
-        (rove:ok (= (measured (lambda (stream)
-                                (logical-write-update stream relation old-proxy new-proxy)))
-                    (measured (lambda (stream)
-                                (logical-write-update stream relation old-text new-text)))))
-        (rove:ok (= (measured (lambda (stream)
-                                (logical-write-delete stream relation old-proxy)))
-                    (measured (lambda (stream)
-                                (logical-write-delete stream relation old-text)))))
-        (rove:ok (= (measured (lambda (stream)
-                                (logical-write-copy-insert stream "logical_rows" copy-columns full-proxy)))
-                    (measured (lambda (stream)
-                                (logical-write-copy-insert stream "logical_rows" copy-columns full-text))))))))
+(rove:deftest admission-preserves-null-empty-and-unchanged-fields
+    (let ((columns (logical-test-columns)))
+      (rove:ok (equalp #(1 nil 0)
+                       (logical-admission-row columns (vector 7 +null+ ""))))
+      (rove:ok (equalp #(1 2 :unchanged-toast)
+                       (logical-admission-row columns (vector 7 11 +logical-unchanged-toast+))))
+      (rove:ok (rove:signals (logical-admission-row columns #(7)) 'simple-error))
+      (let ((relation (make-pgoutput-relation
+                       :name "t" :columns (list (make-pgoutput-column :name "v" :type-oid 25)))))
+        (flet ((size (field)
+                 (logical-admission-bound-query-size
+                  (lambda (out) (logical-write-insert out relation (vector field))))))
+          (rove:ok (= (size nil) 12))
+          (rove:ok (= (size 0) 16))))))
 
 (rove:deftest test-large-row-admission-update-new-key-predicate
     (let* ((columns (logical-test-columns))
@@ -439,34 +421,31 @@
            (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns))
            (proxy (logical-admission-row columns (vector 2 10 "quoted'")))
            (value (vector "2" "10" "quoted'")))
-      (rove:ok (= (logical-admission-query-size
-                   (lambda (stream) (logical-write-update stream relation nil proxy)))
-                  (logical-admission-query-size
-                   (lambda (stream) (logical-write-update stream relation nil value)))))))
+      ;; The new key appears twice, once in SET and again in WHERE.
+      (let ((query (logical-bound-query (lambda (out) (logical-write-update out relation nil value)))))
+        (rove:ok (string= (pg-client-bound-query-sql query)
+                          "UPDATE logical_rows SET id = $1, amount = $2, label = $3 WHERE id = $4"))
+        (rove:ok (equal '(23 20 1043 23) (mapcar #'car (pg-client-bound-query-parameters query))))
+        (rove:ok (= (+ 12 (* 4 4) 1 2 7 1)
+                    (logical-admission-bound-query-size
+                     (lambda (out) (logical-write-update out relation nil proxy))))))))
 
-(rove:deftest test-large-row-admission-sql-frame-boundary
-    (let ((at-limit (make-logical-admission-value :bytes (- +max-query-message-size+ 7) :quotes 0))
-          (over-limit (make-logical-admission-value :bytes (- +max-query-message-size+ 6) :quotes 0)))
-      (rove:ok (= (- +max-query-message-size+ 5)
-                  (logical-admission-query-size
-                   (lambda (out) (logical-write-value-literal out 25 at-limit)))))
-      (rove:ok (handler-case
-                   (progn (logical-admission-query-size
-                           (lambda (out) (logical-write-value-literal out 25 over-limit))) nil)
-                 (error () t)))))
+(rove:deftest admission-rejects-one-too-many-parameters
+    (flet ((measure (count)
+             (logical-admission-bound-query-size
+              (lambda (out)
+                (loop repeat count do (logical-write-value-literal out 25 0))))))
+      (rove:ok (= (+ 12 (* 4 #xffff)) (measure #xffff)))
+      (rove:ok (rove:signals (measure #x10000) 'logical-transport-frame-overflow))))
 
 (rove:deftest test-large-row-admission-bind-boundary
-    (let* ((at-limit (make-logical-admission-value :bytes (- +max-query-message-size+ 16)
-                                                   :quotes (- +max-query-message-size+ 16)))
-           (over (make-logical-admission-value :bytes (- +max-query-message-size+ 15) :quotes 0))
-           (writer (lambda (value)
-                     (lambda (out)
-                       (write-string "INSERT INTO t (v) VALUES (" out)
-                       (logical-write-value-literal out 25 value)
-                       (write-char #\) out)))))
-      (rove:ok (= +max-query-message-size+ (logical-admission-bound-query-size (funcall writer at-limit))))
-      (rove:ok (handler-case (progn (logical-admission-bound-query-size (funcall writer over)) nil)
-                 (error () t)))))
+    (dolist (*pgoutput-binary-bytea* '(nil t))
+      (let ((at-limit (- +max-query-message-size+ (if *pgoutput-binary-bytea* 18 16))))
+        (flet ((measure (bytes)
+                 (logical-admission-bound-query-size
+                  (lambda (out) (logical-write-value-literal out 17 bytes)))))
+          (rove:ok (= +max-query-message-size+ (measure at-limit)))
+          (rove:ok (rove:signals (measure (1+ at-limit)) 'logical-transport-frame-overflow))))))
 
 (rove:deftest test-large-row-admission-matches-bind-wire-lengths
     (let* ((columns (logical-test-columns))
@@ -645,10 +624,10 @@
              (setf (symbol-function 'logical-admission-measure-value)
                    (lambda (value type)
                      (if (and (stringp value) (string= value "oversized"))
-                         (make-logical-admission-value :bytes +max-query-message-size+ :quotes 0)
+                         +max-query-message-size+
                          (funcall original value type))))
              (rove:ok (handler-case (progn (logical-validate-large-row-change change full) nil)
-                        (error () t))))
+                        (logical-transport-frame-overflow (c) (search "initial copy" (princ-to-string c))))))
         (setf (symbol-function 'logical-admission-measure-value) original))))
 
 (rove:deftest test-large-row-admission-failure-poisons-spool-before-append
@@ -729,7 +708,7 @@
                    (lambda (value type)
                      (if (eq type :jsonb-array)
                          (progn (incf measured)
-                                (make-logical-admission-value :bytes (1+ +max-query-message-size+) :quotes 0))
+                                (1+ +max-query-message-size+))
                          (funcall old-measure value type))))
              (rove:ok (handler-case
                           (progn (logical-note-row-change :insert table :new-values (vector 1 array)) nil)
@@ -766,18 +745,21 @@
         (rove:ok (= 1 calls)))))
 
 (rove:deftest test-logical-copy-frame-counts-sql-escaping
-    (let* ((columns (list (make-pg-client-column :name "prefix" :type-oid 25)
-                          (make-pg-client-column :name "body" :type-oid 25)))
-           (prefix (make-logical-admission-value :bytes 0 :quotes 0))
-           (row (vector prefix (make-string 8192 :initial-element #\a)))
+    (let* ((columns (list (make-pg-client-column :name "body" :type-oid 25)))
+           (row (vector (make-string 8192 :initial-element #\a)))
+           (padding (make-string 4096 :element-type 'base-char :initial-element #\Space))
+           (pad 0)
            (plan (make-pg-client-query-plan
-                  :writer (lambda (out) (logical-write-copy-insert out "t" columns row))))
+                  :writer (lambda (out)
+                            (multiple-value-bind (whole rest) (floor pad (length padding))
+                              (loop repeat whole do (write-string padding out))
+                              (write-string padding out :end rest))
+                            (logical-write-copy-insert out "t" columns row))))
            (limit (- +max-query-message-size+ 5)))
-      ;; Model a large preceding value and send the actual quoted field
-      ;; through the writer. Only doubling the apostrophe overflows the frame.
-      (setf (logical-admission-value-bytes prefix) (- limit (pg-client-query-plan-size plan)))
+      ;; Only doubling the apostrophe overflows this frame.
+      (setf pad (- limit (pg-client-query-plan-size plan)))
       (rove:ok (= limit (pg-client-query-plan-size plan)))
-      (setf (char (aref row 1) 4095) #\')
+      (setf (char (aref row 0) 4095) #\')
       (rove:ok (handler-case (progn (pg-client-query-plan-size plan) nil)
                  (simple-error (condition) (search "message length" (princ-to-string condition)))))))
 

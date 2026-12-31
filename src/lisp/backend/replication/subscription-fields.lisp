@@ -127,11 +127,6 @@ unchanged for standard-conforming strings."
     (let ((sql (with-output-to-string (out) (funcall writer out))))
       (make-pg-client-bound-query :sql sql :parameters (nreverse (logical-bind-state-parameters state))))))
 
-(defvar *logical-admission-binary-bytea* nil
-  "Measure bytea as binary for capability-gated admission.")
-
-(defstruct logical-admission-value bytes quotes)
-
 (defun logical-parameter-writer (type value)
   "Select the Bind representation while the source field owner is live.
 Validate large hex strings before choosing binary. If a borrowed field
@@ -156,7 +151,7 @@ changes between passes, the second conversion must fail closed."
   "Number the same placeholders for admission and apply."
   (declare (type logical-bind-state state))
   (if (logical-bind-state-measuring-p state)
-      (incf (logical-bind-state-bytes state) (logical-admission-value-bytes value))
+      (incf (logical-bind-state-bytes state) value)
       (push (cons type (logical-parameter-writer type value))
             (logical-bind-state-parameters state)))
   (format stream "$~d" (incf (logical-bind-state-count state))))
@@ -169,15 +164,6 @@ COPY and pgoutput provide different diagnostics for malformed integers."
     ((eq value :unchanged-toast) (error "unchanged TOAST value cannot be used here"))
     (*logical-bind-state* (logical-write-parameter stream type value *logical-bind-state*))
     ((logical-binary-bytea-p value) (error "binary bytea requires a bound bytea parameter"))
-    ((logical-admission-value-p value)
-     (unless (and (typep stream 'pg-client-query-output-stream)
-                  (null (utf8-output-buffer stream)))
-       (error "logical admission values require a counting stream"))
-     (flush-utf8-output stream)
-     (incf (utf8-output-size stream)
-           (+ (logical-admission-value-bytes value)
-              (if (member type '(20 21 23)) 0
-                  (+ 2 (logical-admission-value-quotes value))))))
     ((member type '(20 21 23))
      (if (logical-wire-field-p value)
          (logical-write-integer-field stream value context)

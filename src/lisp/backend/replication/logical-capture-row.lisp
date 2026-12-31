@@ -158,8 +158,7 @@ executor, so capture the same operation before transaction commit."
                             (handler-case
                                 (logical-validate-large-row-change change full-new)
                               (logical-transport-frame-overflow ()
-                                (let ((*logical-admission-binary-bytea* t)
-                                      (*pgoutput-binary-bytea* t))
+                                (let ((*pgoutput-binary-bytea* t))
                                   (logical-validate-large-row-change change full-new))
                                 (logical-require-binary-bytea-for-xid
                                  (backend-xid *backend*) (logical-change-database-oid change))))))))))

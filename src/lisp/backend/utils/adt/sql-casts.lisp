@@ -569,17 +569,27 @@ are supported."
     result))
 
 (defun fill-sql-bytea-hex-span (bytes start end result offset)
-  "Encode byte pairs into an already allocated ASCII span."
+  "Encode one byte span into SQL text or a pgoutput wire block.
+Specialize the same loop for both destinations without a temporary string."
   (declare (type (vector (unsigned-byte 8)) bytes)
-           (type simple-base-string result)
-           (type fixnum start end offset))
-  (loop for index fixnum from start below end
-        for position fixnum from offset by 2
-        for byte = (aref bytes index)
-        do (setf (schar result position)
-                 (the base-char (char "0123456789abcdef" (ash byte -4)))
-                 (schar result (the fixnum (1+ position)))
-                 (the base-char (char "0123456789abcdef" (logand byte 15))))))
+           (type fixnum start end offset)
+           (optimize (speed 3) (safety 1)))
+  (sb-kernel:with-array-data ((data bytes) (first start) (last end))
+    (declare (type (simple-array (unsigned-byte 8) (*)) data))
+    (flet ((encode (target digits)
+             (loop for index fixnum from first below last
+                   for position fixnum from offset by 2
+                   for byte = (aref data index)
+                   do (setf (aref target position) (aref digits (ash byte -4))
+                            (aref target (the fixnum (1+ position))) (aref digits (logand byte 15))))))
+      (declare (inline encode))
+      (etypecase result
+        (simple-base-string
+         (encode result (the simple-base-string
+                             (load-time-value (coerce "0123456789abcdef" 'simple-base-string) t))))
+        ((simple-array (unsigned-byte 8) (*))
+         (encode result (the (simple-array (unsigned-byte 8) (*))
+                             (load-time-value (string->bytes "0123456789abcdef") t))))))))
 
 (defun write-sql-bytea-escape (stream bytes)
   "Write traditional bytea escape format in bounded ASCII blocks."

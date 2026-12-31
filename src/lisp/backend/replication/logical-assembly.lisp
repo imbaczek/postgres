@@ -50,11 +50,8 @@
                    (query-temp-account-space (logical-spool-path spool) size)
                    (write-sequence bytes (logical-spool-stream spool)))))
         (replace (logical-recovery-assembler-buffer assembler) bytes :start1 offset))
-    (loop for byte across bytes
-          do (setf (logical-recovery-assembler-crc assembler)
-                   (logxor (ash (logical-recovery-assembler-crc assembler) -8)
-                           (aref *wal-crc32-table*
-                                 (logand (logxor (logical-recovery-assembler-crc assembler) byte) #xff)))))
+    (setf (logical-recovery-assembler-crc assembler)
+          (logxor #xffffffff (wal-crc32 bytes 0 size (logical-recovery-assembler-crc assembler))))
     (incf (logical-recovery-assembler-received assembler) size)
     (when (= (logical-recovery-assembler-received assembler) total)
       (return-from logical-recovery-assembler-append

@@ -68,7 +68,7 @@ private protocol uses the end of the record and a zero timestamp."
   (if (eq value +null+)
       nil
       (case type
-        ((:int2 :int4 :int8) (princ-to-string value))
+        ((:int2 :int4 :int8) (format nil "~d" value))
         ((:varchar :text :json) value)
         (:bytea (sql-bytea-output value))
         (:jsonb (sql-jsonb-output value))
@@ -88,12 +88,19 @@ private protocol uses the end of the record and a zero timestamp."
 
 (defun pgoutput-emit-u16 (sink value)
   (unless (typep value '(unsigned-byte 16)) (error "pgoutput u16 is out of range"))
-  (funcall sink (ldb (byte 8 8) value))
-  (funcall sink (ldb (byte 8 0) value)))
+  (when sink
+    (funcall sink (ldb (byte 8 8) value))
+    (funcall sink (ldb (byte 8 0) value)))
+  2)
 
 (defun pgoutput-emit-u32 (sink value)
   (unless (typep value '(unsigned-byte 32)) (error "pgoutput u32 is out of range"))
-  (loop for shift in '(24 16 8 0) do (funcall sink (ldb (byte 8 shift) value))))
+  (when sink
+    (funcall sink (ldb (byte 8 24) value))
+    (funcall sink (ldb (byte 8 16) value))
+    (funcall sink (ldb (byte 8 8) value))
+    (funcall sink (ldb (byte 8 0) value)))
+  4)
 
 (defun pgoutput-emit-string (sink string)
   (loop for start from 0 below (length string) by 4096
@@ -101,124 +108,126 @@ private protocol uses the end of the record and a zero timestamp."
         do (funcall sink (sb-ext:string-to-octets string :external-format :utf-8 :start start :end end)))
   (values))
 
-(defun pgoutput-emit-event-slice (sink slice type)
-  (unless (eq type (logical-event-slice-type slice))
-    (error "logical event slice type mismatch"))
-  (let ((length (logical-event-slice-length slice)))
-    (if (eq type :bytea)
-        (let ((digits #(48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102)))
-          (pgoutput-emit-u32 sink (+ 2 (* 2 length)))
-          (funcall sink 92)
-          (funcall sink 120)
-          (logical-event-slice-visit
-           slice
-           (lambda (bytes)
-             (let ((hex (make-array (* 2 (length bytes)) :element-type '(unsigned-byte 8))))
-               (loop for byte across bytes for offset from 0 by 2
-                     do (setf (aref hex offset) (aref digits (ash byte -4))
-                              (aref hex (1+ offset)) (aref digits (logand byte 15))))
-               (funcall sink hex)))))
-        (progn
-          (pgoutput-emit-u32 sink length)
-          (logical-event-slice-visit slice sink))))
-  (values))
+(defun pgoutput-emit-bytea-hex (sink bytes)
+  "Emit owned blocks of at most 64 KiB, excluding the field's hex prefix."
+  (declare (type (vector (unsigned-byte 8)) bytes))
+  (loop for start fixnum from 0 below (length bytes) by 32768
+        for end fixnum = (min (length bytes) (+ start 32768))
+        for hex = (make-array (* 2 (- end start)) :element-type '(unsigned-byte 8))
+        do (fill-sql-bytea-hex-span bytes start end hex 0)
+           (funcall sink hex)))
 
-(defun pgoutput-emit-text-value (sink value type)
-  "Write one pgoutput text field without constructing its full encoded text."
-  (when (logical-event-slice-p value)
-    (return-from pgoutput-emit-text-value (pgoutput-emit-event-slice sink value type)))
-  (case type
-    (:bytea
-     (check-type value (vector (unsigned-byte 8)))
-     (let ((length (+ 2 (* 2 (length value))))
-           (digits #(48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102))
-           (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
-       (pgoutput-emit-u32 sink length)
-       (funcall sink 92) (funcall sink 120)
-       (loop for start from 0 below (length value) by 32768
-             for end = (min (length value) (+ start 32768))
-             do (loop for i from start below end for offset from 0 by 2
-                      for byte = (aref value i)
-                      do (setf (aref buffer offset) (aref digits (ash byte -4))
-                               (aref buffer (1+ offset)) (aref digits (logand byte 15))))
-                (funcall sink (subseq buffer 0 (* 2 (- end start)))))))
-    (:jsonb (write-length-prefixed-jsonb value sink #'pgoutput-emit-u32))
-    (otherwise
-     (let ((text (pgoutput-value-text value type)))
-       (unless (stringp text) (error "invalid pgoutput text value"))
-       (pgoutput-emit-u32 sink (interruptible-utf8-size text))
-       (pgoutput-emit-string sink text))))
-  (values))
+(defun pgoutput-emit-bytea (sink value binary-p)
+  "Write a length and a resident or leased bytea. Return the payload size.
+A sizing pass must visit every leased block to validate its checksum."
+  (let* ((slice-p (logical-event-slice-p value))
+         (length (if slice-p
+                     (progn
+                       (unless (eq (logical-event-slice-type value) :bytea)
+                         (error "logical event slice type mismatch"))
+                       (logical-event-slice-length value))
+                     (progn (check-type value (vector (unsigned-byte 8))) (length value))))
+         (size (if binary-p length (+ 2 (* 2 length)))))
+    (pgoutput-emit-u32 sink size)
+    (when (and sink (not binary-p))
+      (funcall sink (char-code #\\))
+      (funcall sink (char-code #\x)))
+    (cond (slice-p
+           (logical-event-slice-visit
+            value (cond ((null sink) #'identity)
+                        (binary-p sink)
+                        (t (lambda (bytes) (pgoutput-emit-bytea-hex sink bytes))))))
+          ((null sink))
+          (binary-p
+           (loop for start from 0 below length by 65536
+                 do (funcall sink (subseq value start (min length (+ start 65536))))))
+          (t (pgoutput-emit-bytea-hex sink value)))
+    size))
+
+(defun pgoutput-emit-text-value (sink value type &optional reject-nul-p)
+  "Write one length-prefixed text field and return its payload length.
+NIL SINK skips conversion to bytes. Admission rejects NULs before Bind."
+  (cond ((eq type :bytea) (pgoutput-emit-bytea sink value nil))
+        ((logical-event-slice-p value)
+         (unless (eq type (logical-event-slice-type value))
+           (error "logical event slice type mismatch"))
+         (let ((size (logical-event-slice-length value)))
+           (pgoutput-emit-u32 sink size)
+           (logical-event-slice-visit value (or sink #'identity))
+           size))
+        ((member type '(:int2 :int4 :int8))
+         (check-for-interrupts)
+         (let ((size (wire-integer-size value)))
+           (pgoutput-emit-u32 sink size)
+           (when sink
+             (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+               (store-wire-integer value bytes size)
+               (funcall sink bytes)))
+           size))
+        ((eq type :jsonb) (write-length-prefixed-jsonb value sink #'pgoutput-emit-u32))
+        (t
+         (let ((text (pgoutput-value-text value type)))
+           (unless (stringp text) (error "invalid pgoutput text value"))
+           (when (and reject-nul-p (find (code-char 0) text))
+             (error "logical value contains a zero byte"))
+           (let ((size (interruptible-utf8-size text)))
+             (pgoutput-emit-u32 sink size)
+             (when sink (pgoutput-emit-string sink text))
+             size)))))
 
 (defvar *pgoutput-binary-bytea* nil
   "Emit bytea in pgoutput binary format for the negotiated stream.")
 
-(defun pgoutput-emit-binary-bytea (sink value)
-  "Emit a bytea length and raw octets from a value or scoped event slice."
-  (if (logical-event-slice-p value)
-      (progn
-        (unless (eq (logical-event-slice-type value) :bytea)
-          (error "logical event slice type mismatch"))
-        (pgoutput-emit-u32 sink (logical-event-slice-length value))
-        (logical-event-slice-visit value sink))
-      (progn
-        (check-type value (vector (unsigned-byte 8)))
-        (pgoutput-emit-u32 sink (length value))
-        (loop for start from 0 below (length value) by 65536
-              do (funcall sink (subseq value start (min (length value) (+ start 65536)))))))
-  (values))
-
 (defun pgoutput-emit-tuple (sink columns values &optional key-attnums unchanged-allowed-p)
+  "Visit each column in wire order. Every column has a one-byte marker.
+Only non-null, changed fields also carry a four-byte length and payload."
+  (declare (type (or null vector) values) (type list columns)
+           (optimize (speed 3) (safety 1)))
   (unless (= (length values) (length columns))
     (error "logical row image no longer matches its relation schema"))
-  (pgoutput-emit-u16 sink (length columns))
-  (dolist (column columns)
-    (let* ((attnum (getf column :attnum))
-           (value (if (or (null key-attnums) (member attnum key-attnums))
-                      (aref values (1- attnum)) +null+)))
-      (cond ((eq value +logical-unchanged-toast+)
-             (unless unchanged-allowed-p (error "invalid unchanged TOAST marker in pgoutput tuple"))
-             (funcall sink (char-code #\u)))
-            ((eq value +null+) (funcall sink (char-code #\n)))
-            ((and *pgoutput-binary-bytea* (eq (getf column :type) :bytea))
-             (funcall sink (char-code #\b))
-             (pgoutput-emit-binary-bytea sink value))
-            (t (funcall sink (char-code #\t))
-               (pgoutput-emit-text-value sink value (getf column :type))))))
-  (values))
+  (let ((size (pgoutput-emit-u16 sink (length columns))))
+    (declare (type fixnum size))
+    (dolist (column columns size)
+      (let* ((attnum (the fixnum (getf column :attnum)))
+             (type (getf column :type))
+             (value (if (or (null key-attnums) (member attnum key-attnums))
+                        (aref values (1- attnum)) +null+)))
+        (incf size)
+        (cond ((eq value +logical-unchanged-toast+)
+               (unless unchanged-allowed-p (error "invalid unchanged TOAST marker in pgoutput tuple"))
+               (when sink (funcall sink (char-code #\u))))
+              ((eq value +null+) (when sink (funcall sink (char-code #\n))))
+              ((and *pgoutput-binary-bytea* (eq type :bytea))
+               (when sink (funcall sink (char-code #\b)))
+               (incf size (the fixnum (+ 4 (pgoutput-emit-bytea sink value t)))))
+              (t
+               (when sink (funcall sink (char-code #\t)))
+               (incf size (the fixnum (+ 4 (pgoutput-emit-text-value sink value type))))))))))
 
 (defun pgoutput-emit-row-change (change sink)
-  "Emit a pgoutput row in the stream's negotiated format."
+  "Emit and measure a negotiated row. With NIL SINK only validate and count."
   (logical-validate-unchanged-toast change)
-  (let ((keys (logical-change-key-attnums change))
-        (columns (logical-change-columns change)))
-    (case (logical-change-kind change)
-      (:insert
-       (funcall sink (char-code #\I))
-       (pgoutput-emit-u32 sink (logical-change-relation-oid change))
-       (funcall sink (char-code #\N))
-       (pgoutput-emit-tuple sink columns (logical-change-new-values change)))
-      (:update
-       (funcall sink (char-code #\U))
-       (pgoutput-emit-u32 sink (logical-change-relation-oid change))
-       (when (logical-change-old-values change)
-         (funcall sink (char-code (if keys #\K #\O)))
-         (pgoutput-emit-tuple sink columns (logical-change-old-values change) keys))
-       (funcall sink (char-code #\N))
-       (pgoutput-emit-tuple sink columns (logical-change-new-values change) nil t))
-      (:delete
-       (funcall sink (char-code #\D))
-       (pgoutput-emit-u32 sink (logical-change-relation-oid change))
-       (funcall sink (char-code (if keys #\K #\O)))
-       (pgoutput-emit-tuple sink columns (logical-change-old-values change) keys))
-      (otherwise (error "unsupported logical change kind"))))
-  (values))
+  (let* ((keys (logical-change-key-attnums change))
+         (columns (logical-change-columns change))
+         (kind (logical-change-kind change))
+         (old (logical-change-old-values change))
+         (tag (case kind
+                (:insert #\I) (:update #\U) (:delete #\D)
+                (otherwise (error "unsupported logical change kind")))))
+    (when sink (funcall sink (char-code tag)))
+    (let ((size (1+ (pgoutput-emit-u32 sink (logical-change-relation-oid change)))))
+      (when (or (eq kind :delete) (and (eq kind :update) old))
+        (when sink (funcall sink (char-code (if keys #\K #\O))))
+        (incf size (1+ (pgoutput-emit-tuple sink columns old keys))))
+      (unless (eq kind :delete)
+        (when sink (funcall sink (char-code #\N)))
+        (incf size (1+ (pgoutput-emit-tuple sink columns (logical-change-new-values change)
+                                            nil (eq kind :update)))))
+      size)))
 
 (defun pgoutput-row-change-size (change)
   "Validate and measure the row before its frame header is emitted."
-  (let ((size 0))
-    (pgoutput-emit-row-change
-     change (lambda (part) (incf size (if (integerp part) 1 (length part)))))
+  (let ((size (pgoutput-emit-row-change change nil)))
     (unless (<= (+ 4 25 size) #x7fffffff)
       (error "pgoutput row frame exceeds the protocol length limit"))
     size))

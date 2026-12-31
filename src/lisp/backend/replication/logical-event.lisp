@@ -63,10 +63,7 @@ Discard the cursor after a read error; the stream may have advanced."
                                          (error "truncated logical event slice"))
                                        buffer)
                                      (subseq (logical-cursor-bytes cursor) position (+ position count)))
-                     do (loop for byte across bytes
-                              do (setf crc (logxor (ash crc -8)
-                                                   (aref *wal-crc32-table*
-                                                         (logand (logxor crc byte) #xff)))))
+                     do (setf crc (logxor #xffffffff (wal-crc32 bytes 0 count crc)))
                         (funcall function bytes))
                (let ((checksum (logxor crc #xffffffff)))
                  (when (and check-crc (/= checksum (logical-event-slice-checksum slice)))

@@ -97,9 +97,14 @@ Values at depth greater than 512 are rejected with SQLSTATE 54001; the root has 
     (emit (sql-jsonb-value jsonb) out)))
 
 (defun write-length-prefixed-jsonb (value sink write-size)
-  "Stream canonical JSONB, letting the enclosing protocol choose its byte order."
-  (funcall write-size sink (with-utf8-output (out nil) (sql-jsonb-write value out)))
-  (with-utf8-output (out sink) (sql-jsonb-write value out)))
+  "Stream canonical JSONB, letting the enclosing protocol choose its byte order.
+A NIL sink measures and validates the length without a second rendering."
+  (let ((size (with-utf8-output (out nil) (sql-jsonb-write value out))))
+    (funcall write-size sink size)
+    (when sink
+      (unless (= size (with-utf8-output (out sink) (sql-jsonb-write value out)))
+        (error "JSONB size changed during output")))
+    size))
 
 (defun sql-jsonb-output (jsonb)
   "Render normalized JSONB in PostgreSQL's spaced, canonical text form."

@@ -643,12 +643,72 @@ IDENTIFY_SYSTEM"))
                   (rove:ok (equal text (aref (logical-change-new-values decoded) 2)))))))
         (close-logical-spool spool))))
 
+(cl-spec:defproperty pgoutput-row-size-agrees-with-encoded-bytes
+    ((kind (member :insert :update :delete :new-key :unchanged))
+     (type (member :text :jsonb :bytea))
+     (width (member 0 1 127 4095 4096 4097 32767 32768 32769 65535 65536 65537)))
+  (:about pgoutput-row-change-size pgoutput-emit-row-change)
+  (:trials (:normal 96))
+  (let* ((value (ecase type
+                  (:text (make-string width :initial-element #\λ))
+                  (:jsonb (make-sql-jsonb (vector (make-string width :initial-element #\x) :json-true)))
+                  (:bytea (let ((bytes (make-array width :element-type '(unsigned-byte 8))))
+                            (dotimes (i width bytes) (setf (aref bytes i) (mod i 256)))))))
+         (change (logical-test-change
+                  (case kind ((:new-key :unchanged) :update) (t kind)) 7 701
+                  :old-values (unless (member kind '(:insert :new-key)) (vector 1 +null+ value))
+                  :new-values (case kind
+                                (:delete nil)
+                                (:unchanged (vector 2 3 +logical-unchanged-toast+))
+                                (t (vector 2 3 value)))))
+         (actual (make-payload)))
+    (setf (getf (third (logical-change-columns change)) :type) type)
+    (let ((expected (pgoutput-build-row-change change))
+          (size (pgoutput-row-change-size change)))
+      (call-with-pgoutput-buffered-sink
+       size (lambda (block count) (payload-push actual (subseq block 0 count)))
+       (lambda (sink) (pgoutput-emit-row-change change sink)))
+      (and (= size (length expected)) (equalp actual expected)))))
+
+(rove:deftest pgoutput-sized-and-streamed-block-boundaries
+    (unit-check-property 'pgoutput-row-size-agrees-with-encoded-bytes :seed 33016 :profile :normal))
+
+(rove:deftest bytea-hex-writer-honors-displacement-and-output-offset
+    (let* ((data (make-array 8 :element-type '(unsigned-byte 8)
+                               :initial-contents '(9 8 7 0 128 255 6 5)))
+           (input (make-array 5 :element-type '(unsigned-byte 8)
+                                :displaced-to data :displaced-index-offset 2 :fill-pointer 4))
+           (text (make-string 8 :element-type 'base-char :initial-element #\_))
+           (wire (make-array 8 :element-type '(unsigned-byte 8) :initial-element 95)))
+      (fill-sql-bytea-hex-span input 1 4 text 1)
+      (fill-sql-bytea-hex-span input 1 4 wire 1)
+      (rove:ok (string= "_0080ff_" text))
+      (rove:ok (equalp (string->bytes text) wire))))
+
+(rove:deftest pgoutput-integer-text-uses-decimal-at-all-print-bases
+    (dolist (entry '((:int2 -32768) (:int4 2147483647)
+                     (:int8 -9223372036854775808) (:int8 9223372036854775807) (:int8 0)))
+      (destructuring-bind (type value) entry
+        (let ((expected (format nil "~d" value))
+              (result (make-payload)))
+          (flet ((emit (part)
+                   (if (integerp part) (payload-push-byte result part) (payload-push result part))))
+            (multiple-value-bind (measured emitted rendered)
+                (let ((*print-base* 16) (*print-radix* t))
+                  (values (pgoutput-emit-text-value nil value type)
+                          (pgoutput-emit-text-value #'emit value type)
+                          (pgoutput-value-text value type)))
+              (rove:ok (= (length expected) measured emitted (bytes-to-u32 result 0)))
+              (rove:ok (string= expected (bytes->string result :start 4)))
+              (rove:ok (string= expected rendered))))))))
+
 (rove:deftest test-publisher-bytea-slice-and-corruption
     (let* ((*query-temp-directory* (uiop:temporary-directory))
            (*logical-capture-memory-bytes* 1)
            (bytes (make-array 70000 :element-type '(unsigned-byte 8)
                                     :initial-element 255))
            (change (logical-test-change :insert 7 701 :new-values (vector 1 2 bytes)))
+           (saved nil)
            (spool (make-logical-spool)))
       (setf (getf (third (logical-change-columns change)) :type) :bytea)
       (unwind-protect
@@ -658,6 +718,7 @@ IDENTIFY_SYSTEM"))
              (logical-transaction-map-send-changes
               (make-logical-transaction :spool spool)
               (lambda (decoded)
+                (setf saved decoded)
                 (let ((slice (aref (logical-change-new-values decoded) 2))
                       (output (make-array 0 :element-type '(unsigned-byte 8)
                                             :adjustable t :fill-pointer 0)))
@@ -683,9 +744,15 @@ IDENTIFY_SYSTEM"))
                                  nil)
                              (error () t)))
                   (incf (logical-event-slice-checksum slice))
-                  (rove:ok (handler-case
-                               (progn (pgoutput-row-change-size decoded) nil)
-                             (error () t)))))))
+                  (dolist (*pgoutput-binary-bytea* '(nil t))
+                    (rove:ok (handler-case (progn (pgoutput-row-change-size decoded) nil)
+                               (simple-error (condition)
+                                 (search "checksum mismatch" (princ-to-string condition))))))
+                  (decf (logical-event-slice-checksum slice)))))
+             (dolist (*pgoutput-binary-bytea* '(nil t))
+               (rove:ok (handler-case (progn (pgoutput-row-change-size saved) nil)
+                          (simple-error (condition)
+                            (search "expired or busy" (princ-to-string condition)))))))
         (close-logical-spool spool))))
 
 (rove:deftest test-publisher-rechecks-event-after-decode
