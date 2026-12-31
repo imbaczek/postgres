@@ -103,6 +103,7 @@ Use two inclusive bounds instead of the compact TID-only cursor."
     (btree-scan-cursor (btree-scan-next-tid cursor leaf-scratch tid-scratch))))
 
 (defun clone-select-index-cursor (cursor)
+  "Copy the cursor position, including independent mutable range scan frames."
   (etypecase cursor
     (btree-equal-cursor (clone-btree-equal-cursor cursor))
     (btree-scan-cursor
@@ -293,6 +294,8 @@ when the original path is still current, and whether acquisition waited."
 
 (declaim (inline pull-held-index-tid))
 (defun pull-held-index-tid (scan pull tid-scratch)
+  "Pull a TID while the scan's lease still protects its cursor.
+Signal an error if the scan has outlived that lease."
   (unless (btree-read-lease-active-p (select-index-scan-lease scan))
     (error "iterator index scan outlived its group lease"))
   (funcall pull (select-index-scan-cursor scan) (select-index-scan-leaf-scratch scan) tid-scratch))

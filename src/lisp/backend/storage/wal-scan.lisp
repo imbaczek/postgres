@@ -9,6 +9,8 @@
     (fsync-stream stream)))
 
 (defun wal-truncate-unflushed-tail (segment last-segment offset lsn reason)
+  "Repair an incomplete tail only in the last segment at or beyond durable WAL.
+Signal an error when the damaged record may belong to durable WAL."
   (unless (and (eql segment last-segment)
                (>= lsn *wal-durable-lsn*))
     (error "~a at LSN ~a before durable LSN ~a"

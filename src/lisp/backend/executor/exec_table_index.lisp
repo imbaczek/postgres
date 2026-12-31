@@ -363,6 +363,8 @@ Release these locks before waiting for commit or sending replies."
      nil)))
 
 (defun exec-drop-index (stream ast)
+  "Capture targets, lock their relations, and revalidate them before dropping.
+Preflight dependencies before publishing the catalog changes."
   (let* ((names (getf ast :names))
          (if-exists (getf ast :if-exists))
          (database nil)

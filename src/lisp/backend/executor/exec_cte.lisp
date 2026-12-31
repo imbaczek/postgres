@@ -216,6 +216,7 @@
     (loop for state being the hash-keys of *cte-open-states* collect state)))
 
 (defun close-cte-execution-state (state)
+  "Close the producer once and remove its registrations even if close fails."
   (sb-sys:without-interrupts
     (unless (cte-execution-state-closed-p state)
       (setf (cte-execution-state-closed-p state) t)
@@ -283,6 +284,8 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
       (if (and owner generation) (recursive-cte-parameter-cache owner generation) owner))))
 
 (defun make-cte-producer-state (definition frames context cache &optional reference-plan)
+  "Create a replay store whose producer restores its captured execution context.
+The store owns the input iterator and its private frame cache."
   (when (eq *cte-open-states* :deferred)
     (setf *cte-open-states* (make-hash-table :test #'eq)))
   (let* ((capture-p *datum-origin-capture*)
@@ -330,6 +333,7 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
 
 (defun make-cte-scan-iterator (relation)
   ;; Shared readers have independent cursors over a lazy appendable replay store.
+  ;; A cached state survives reader close and belongs to its enclosing cache.
   (let* ((definition (getf relation :cte))
          (binding (assoc definition *cte-execution-context* :test #'eq)))
     (unless binding (error "CTE reader has no lexical declaration owner"))
