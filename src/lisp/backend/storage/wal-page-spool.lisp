@@ -53,7 +53,6 @@ repairs or truncates a segment."
 
 (defun wal-maintenance-receipt-source (keys)
   "Use local WAL for bounded batches that would spill their page images."
-  (declare (special *logical-capture-memory-bytes*))
   ;; Normal maintenance batches smaller than half a record use the spool
   ;; without a second sizing walk.
   (when (nthcdr 256 keys)

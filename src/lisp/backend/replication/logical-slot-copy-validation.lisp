@@ -52,7 +52,7 @@
   (let ((*query-temp-directory* nil) (*query-temp-root-directory* nil)
                                      (*query-temp-instance-directory* nil) (*query-temp-scope-directory* nil)
                                      (*query-temp-cleanup-owner* nil) (*query-temp-cleanup-domain* nil)
-                                     (*query-temp-file-scope-active-p* nil) (*query-temp-files* nil) (*query-temp-quota* nil)
+                                     (*query-temp-file-scope-active-p* nil) (*query-temp-quota* nil)
                                      (*query-temp-session-id* (next-query-temp-session-id))
                                      (clean nil))
     (unwind-protect

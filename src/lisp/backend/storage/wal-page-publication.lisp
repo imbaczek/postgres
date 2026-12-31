@@ -105,7 +105,6 @@ This may be called again after materialization while page retirement is pending.
   "Complete CLOG and apply a durable owner, then retire its spool and references.
 Only the FIFO head can retire, and it is removed last. Failure leaves debt for
 fail-stop handling."
-  (declare (notinline pg::logical-spool-events))
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (sb-sys:without-interrupts
     (wal-check-healthy)

@@ -547,7 +547,7 @@
                                        (delete-query-temp-file pathname)
                                     (setf (symbol-function 'unlink-query-temp-file)
                                           original-unlink))
-                                  (check (member pathname *query-temp-files* :test #'equal)
+                                  (check (member pathname (query-temp-owned-pathnames) :test #'equal)
                                          "failed early spill deletion retains scope cleanup tracking"))
            (check (and pathname (not (probe-file pathname)))
                   "scope cleanup retries a failed early spill deletion")

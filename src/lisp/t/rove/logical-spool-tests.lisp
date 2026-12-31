@@ -2,6 +2,29 @@
 
 (in-package #:pg)
 
+(rove:deftest closed-spool-forgets-its-released-private-directory
+    (let* ((*query-temp-instance-directory*
+             (merge-pathnames (format nil "private-spool-~d-~d/" (sb-posix:getpid) (random 1000000))
+                              (uiop:temporary-directory)))
+           (*query-temp-directory* nil)
+           (*logical-capture-memory-bytes* 0)
+           (spool (make-logical-spool))
+           (owner (logical-spool-owner spool)))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 3 :element-type '(unsigned-byte 8)
+                                                       :initial-element 65))
+             (let ((scope (query-temp-cleanup-owner-directory owner)))
+               (rove:ok (and scope (probe-file scope)))
+               (close-logical-spool spool)
+               (rove:ok (eq :resolved (query-temp-cleanup-owner-state owner)))
+               (rove:ok (not (probe-file scope)))
+               (rove:ok (null (query-temp-cleanup-owner-directory owner)))
+               (rove:ok (not (query-temp-owner-unresolved-p owner)))))
+        (unless (logical-spool-closed-p spool) (close-logical-spool spool))
+        (uiop:delete-directory-tree *query-temp-instance-directory*
+                                    :validate t :if-does-not-exist :ignore))))
+
 (rove:deftest test-logical-spool-spills-and-cleans-up
     (let* ((directory (merge-pathnames
                        (format nil "pg-logical-spool-~d-~d/" (sb-posix:getpid) (random 1000000))

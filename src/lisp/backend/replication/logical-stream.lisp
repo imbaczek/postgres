@@ -113,10 +113,6 @@ Discard the cursor after a read error; the stream may have advanced."
 
 (defvar *logical-reader-spool-scope* nil)
 
-(declaim (notinline logical-spool-bytes))
-
-(declaim (special *query-temp-file-limit-bytes*))
-
 (defun call-with-logical-reader-spools (function)
   "Own all slot-reader spools until FUNCTION returns or unwinds."
   (let ((*logical-reader-spool-scope* (list nil)))

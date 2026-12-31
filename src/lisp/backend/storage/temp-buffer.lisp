@@ -1,4 +1,4 @@
-;;; Small UTF-8 buffers for the hash join's temporary replay files.
+;;;; Bounded temporary-file streams for hash partitions and replay.
 (in-package #:pg)
 
 (defconstant +hash-spill-buffer-bytes+ 512)

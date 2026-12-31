@@ -43,7 +43,6 @@ resident event. Only these immutable events survive the end of the spool."
 
 (defun wal-primary-map-page-receipts (spool source visitor)
   "Validate or apply receipts against the exact local WAL retained by the FIFO."
-  (declare (notinline logical-spool-count))
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (unless (and (eq (wal-primary-receipt-source-incarnation source) *wal-storage-incarnation*)
                (eql (wal-primary-receipt-source-timeline source) *wal-insert-timeline*)

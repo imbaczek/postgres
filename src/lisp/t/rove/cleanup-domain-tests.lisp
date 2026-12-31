@@ -419,6 +419,31 @@
          (rove:ok (not (probe-file spill)))
          (rove:ok (probe-file marker))))))
 
+(rove:deftest resumed-temp-owner-retains-delete-obligations
+    (let* ((*query-temp-instance-directory*
+             (merge-pathnames (format nil "resumed-owner-~d-~d/" (sb-posix:getpid) (random 1000000))
+                              (uiop:temporary-directory)))
+           (*query-temp-directory* nil)
+           (owner (make-private-query-temp-scope-owner nil))
+           (file nil))
+      (unwind-protect
+           (progn
+             (call-with-query-temp-owner
+              owner (lambda ()
+                      (multiple-value-bind (path stream) (open-query-temp-io)
+                        (setf file path)
+                        (finish-query-temp-stream stream t))))
+             (rove:ok (probe-file file))
+             (call-with-query-temp-owner
+              owner (lambda ()
+                      (rove:ok (equal (list file) (query-temp-owned-pathnames)))
+                      (rove:ok (delete-query-temp-file file))
+                      (rove:ok (null (query-temp-owned-pathnames)))))
+             (rove:ok (not (probe-file file))))
+        (close-query-temp-owner owner)
+        (uiop:delete-directory-tree *query-temp-instance-directory*
+                                    :validate t :if-does-not-exist :ignore))))
+
 (rove:deftest fileless-temp-scope-still-removes-private-directory
     (call-with-cleanup-domain-file-test
      (lambda (root lock identity domain)

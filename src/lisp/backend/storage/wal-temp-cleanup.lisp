@@ -2,11 +2,6 @@
 
 (in-package #:pg)
 
-(declaim (special *query-temp-file-limit-bytes*)
-         (notinline query-temp-cleanup-domain-identity query-temp-cleanup-domain-lock
-                    query-temp-cleanup-owner-domain query-temp-cleanup-owner-state
-                    logical-spool-owner logical-spool-closed-p logical-spool-failed-p))
-
 (defvar *wal-temp-cleanup-domain* nil
   "Cleanup authority for primary WAL spools, tied to the WAL lock and store identity.
 Publication and shared scratch references still determine each spool's lifetime.")

@@ -192,11 +192,9 @@ runs at teardown, including after an early stop."
                (let ((path (and delete-runs-p (query-temp-owned-stream-pathname input))))
                  (finish-query-temp-stream input t)
                  (setf streams (delete input streams :test #'eq :count 1))
-                 (when path
-                   (delete-query-temp-file path)
-                   ;; A failed unlink keeps the path for teardown to retry.
-                   (unless (member path *query-temp-files* :test #'equal)
-                     (setf runs (remove path runs :test #'equal :count 1))))))
+                 ;; Retain a failed unlink for teardown to retry.
+                 (when (and path (delete-query-temp-file path))
+                   (setf runs (remove path runs :test #'equal :count 1)))))
              (initialize ()
                (setf buffer (make-query-sort-spill-buffer))
                (dolist (path runs)

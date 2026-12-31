@@ -1,8 +1,6 @@
 ;;;; Admission pressure for retained primary WAL publication resources.
 (in-package #:pg)
 
-(declaim (special *logical-capture-memory-bytes* *query-temp-directory*))
-
 (defstruct wal-pressure-ticket
   "A publication's retained resource counts, captured before FIFO handoff."
   (page-entries 0 :read-only t)

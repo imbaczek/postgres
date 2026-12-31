@@ -118,7 +118,7 @@
              (pg::delete-query-temp-file path))
            (ok (open-stream-p stream))
            (ok (probe-file path))
-           (ok (member path pg::*query-temp-files* :test #'equal))))
+           (ok (member path (pg::query-temp-owned-pathnames) :test #'equal))))
        (ok (null (uiop:directory-files root))))))
 
 (deftest failed-registration-retains-unmapped-stream-before-and-after-path-registration

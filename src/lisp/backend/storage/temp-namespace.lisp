@@ -1,4 +1,4 @@
-;;;; Session directories and ownership checks for abandoned executor files.
+;;;; Private temporary directories, backend namespaces and orphan checks.
 
 (in-package #:pg)
 

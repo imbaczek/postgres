@@ -681,9 +681,9 @@ so a missing group or misplaced terminator reverses the comparison."
                               (funcall emit i 1 key nil nil)
                               (when (stringp (svref data 1))
                                 (fill (svref data 1) #\y)))
-                            (when *query-temp-files* (setf file (first *query-temp-files*))))))
+                            (unless file (setf file (first (query-temp-owned-pathnames)))))))
                   (rove:ok (try-private-index-build index table nil 3 t))
-                  (rove:ok (and file (not (probe-file file)) (null *query-temp-files*)))
+                  (rove:ok (and file (not (probe-file file)) (null (query-temp-owned-pathnames))))
                   (call-with-btree-relation-read-lease
                    node
                    (lambda (lease)

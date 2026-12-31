@@ -306,8 +306,6 @@ Revoke before staging the first new page, even in a private batch.")
 
 (defvar *wal-dirty-store* nil)
 
-(declaim (notinline logical-spool-path logical-spool-stream))
-
 (defvar *wal-page-batch* nil)
 (defvar *wal-page-batch-xids* nil)
 (defvar *wal-page-batch-scratch* nil

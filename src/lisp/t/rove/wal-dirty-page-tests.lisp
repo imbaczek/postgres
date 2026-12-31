@@ -2110,7 +2110,7 @@
                                   (rove:ok (rove:signals (detach-select-index-scan scan) 'error))
                                   (rove:ok (and failed-path (not (probe-file failed-path)))))
                              (setf (symbol-function 'query-row-spool-seal) seal)))
-                         (rove:ok (null *query-temp-files*))
+                         (rove:ok (null (query-temp-owned-pathnames)))
                          (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))))
                        (rove:ok (and (eq cursor (select-index-scan-cursor scan))
                                      (eq live-scratch (select-index-scan-leaf-scratch scan))

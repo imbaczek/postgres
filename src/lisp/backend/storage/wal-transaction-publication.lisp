@@ -293,7 +293,6 @@ The resident spool owns its images. A successful disk append releases its source
   "Durably publish staged storage maintenance without committing a user XID.
 When DIRTY-PAGE-WATERMARK is supplied, recheck the active page count under the
 WAL lock before publishing. Return true only if a batch was published."
-  (declare (notinline logical-spool-events))
   (unless *wal-ready*
     (return-from wal-commit-maintenance (values)))
   (when *wal-lz4-maintenance-mode* (wal-ensure-lz4-compressor))

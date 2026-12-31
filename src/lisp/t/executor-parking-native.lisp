@@ -185,7 +185,7 @@ A later HUP reload restores the production functions."
                   ;; its transition state and projects the result.
                   (when (and (eq (first minima) :released)
                              (= (1+ *resource-parking-visits*) *resource-parking-after*))
-                    (setf input-files (copy-list *query-temp-files*))
+                    (setf input-files (query-temp-owned-pathnames))
                     (assert (every #'probe-file input-files)))
                   (cond
                     ((/= *resource-parking-after* *resource-parking-visits*) "visited")

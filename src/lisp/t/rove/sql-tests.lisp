@@ -65,7 +65,7 @@
                  (map-sql-iterator join (lambda (row) (push (aref row 2) matches)))
               (close-sql-iterator join)))
           (close-sql-iterator (make-hash-join-iterator (input nil) (input nil) #(0) #(0) #(:int4))))
-        (rove:ok (null *query-temp-files*)))
+        (rove:ok (null (query-temp-owned-pathnames))))
       (rove:ok (equal (sort matches #'string<) (list "other" "small" wide)))
       (rove:ok (= closed 4))))
 
@@ -94,7 +94,7 @@
                 (close-sql-iterator join))
               (rove:ok (= (length actual) (length expected)))
               (rove:ok (null (set-exclusive-or actual expected :test #'equalp)))
-              (rove:ok (null *query-temp-files*))))))))
+              (rove:ok (null (query-temp-owned-pathnames)))))))))
 
 (rove:deftest full-hash-join-reads-single-block-probe-partitions-once
     (let ((*query-temp-directory* (uiop:temporary-directory))
@@ -121,7 +121,7 @@
               (unwind-protect
                    (map-sql-iterator join (lambda (row) (push (list (aref row 1) (aref row 3)) actual)))
                 (close-sql-iterator join)))
-            (rove:ok (null *query-temp-files*)))
+            (rove:ok (null (query-temp-owned-pathnames))))
           (rove:ok (= (hash-join-stats-spill-batches stats) 2))
           (rove:ok (= (hash-join-stats-build-blocks stats) 2))
           (rove:ok (and (= (length actual) 3)
@@ -171,7 +171,7 @@
             (unwind-protect
                  (map-sql-iterator join (lambda (row) (push row found)))
               (close-sql-iterator join))))
-        (rove:ok (null *query-temp-files*)))
+        (rove:ok (null (query-temp-owned-pathnames))))
       (rove:ok (= (length found) row-count))
       (rove:ok (every (lambda (row) (eql (aref row 0) (aref row 1))) found))
       (rove:ok (zerop (hash-join-stats-spill-batches stats)))))
@@ -198,7 +198,7 @@
                                          (rove:ok (eql (aref row 3) (if (< id 16) id +null+))))))
                 (close-sql-iterator join))
               (rove:ok (every (lambda (count) (= count 1)) seen))
-              (rove:ok (null *query-temp-files*))))))))
+              (rove:ok (null (query-temp-owned-pathnames)))))))))
 
 (rove:deftest inner-hash-join-spills-and-replays-skewed-batches
     (let ((*query-temp-directory* (uiop:temporary-directory)))
@@ -225,7 +225,7 @@
                                          (push (+ (* 100 (aref row 1)) (aref row 3)) result)))
                   (close-sql-iterator join))))
             (rove:ok (equal (sort expected #'<) (sort result #'<)))
-            (rove:ok (null *query-temp-files*)))))))
+            (rove:ok (null (query-temp-owned-pathnames))))))))
 
 (rove:deftest inner-hash-join-retains-duplicates-and-row-presence
     (let ((closed 0)
