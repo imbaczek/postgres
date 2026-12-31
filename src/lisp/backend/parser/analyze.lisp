@@ -2,6 +2,10 @@
 
 (in-package #:pg)
 
+;; Each analyzer recurses through this entry point for its child expressions.
+;; The dispatcher loads after the handlers.
+(declaim (ftype (function (t t) *) analyze-expr))
+
 (defvar *select-source-identity-counter* 0)
 
 (defvar *select-source-identity-lock*
@@ -68,6 +72,46 @@
   columns
   (source-index-base 0)
   (width 0))
+
+(defun select-relation-columns (relation &optional (table (select-relation-table relation)))
+  (when (and (select-relation-origins relation)
+             (/= (length (select-relation-origins relation))
+                 (length (pg-class-columns table))))
+    (error "Derived column origins do not match projected columns"))
+  (loop with descriptor = (sql-system-relation-definition (pg-class-oid table))
+        with bootstrap-p = (and descriptor
+                                (char= (sql-system-relation-descriptor-kind descriptor) #\r))
+        for column across (pg-class-columns table)
+        for origin in (or (select-relation-origins relation)
+                          (make-list (select-relation-width relation)))
+        for slot = (pg-column-attnum column)
+        for table-oid = (if origin (getf origin :table-oid)
+                            (pg-class-oid table))
+        for attnum = (if origin (getf origin :attnum) slot)
+        for expr = (list :col (+ (select-relation-offset relation) slot)
+                         :type (pg-column-type column) :typmod (pg-column-typmod column)
+                         :notnull (pg-column-notnull column)
+                         :table-oid table-oid :attnum attnum)
+        unless (pg-column-dropped-p column)
+          do (let ((input (getf origin :expr))
+                   (type (pg-column-type column)))
+               (when (eq type :record)
+                 (let ((oid (expression-named-row-type-oid input)))
+                   (when oid (setf (getf (cddr expr) :row-type-oid) oid))))
+               (when (or input bootstrap-p (pg-column-collation-oid column))
+                 (let ((oid (or (pg-column-collation-oid column)
+                                (getf origin :collation-oid)
+                                (if input (expr-collation input)
+                                    (sql-system-field-collation-oid type)))))
+                   ;; A projected column has implicit strength even when its
+                   ;; defining expression selected the collation explicitly.
+                   (unless (= oid (sql-type-collation-oid type))
+                     (nconc expr (list :collation-oid oid :explicit-collation-p nil))))))
+          and
+            collect (make-select-column
+                     :name (pg-column-name column) :expr expr
+                     :type (pg-column-type column) :typmod (pg-column-typmod column)
+                     :table-oid table-oid :attnum attnum)))
 
 (defun select-relation-qualifier (relation)
   (or (select-relation-alias relation)
@@ -249,6 +293,73 @@ scope structures have disjoint identities, so they can share one EQ table."
       (query prepared)))
   prepared)
 
+(defun in-unknown-constant-p (expr)
+  (and (eq (first expr) :const)
+       (not (getf (cddr expr) :explicit-cast))
+       (or (stringp (second expr)) (eq (second expr) +null+))))
+
+(defun cast-target-default-name (ast)
+  "A cast supplies a weak type label. Stronger inner labels take precedence."
+  (let ((argument (second ast))
+        (type (third ast)))
+    (loop while (eq (first argument) :cast) do (setf argument (second argument)))
+    (case (first argument)
+      (:func (second argument))
+      ((:column :count-star :coalesce :nullif :window :array-literal :row-constructor)
+       (target-default-name argument))
+      (t (cond ((named-row-syntax-p type) (second type))
+               ((eq type :pg-lsn) "pg_lsn")
+               (t (string-downcase (symbol-name (or (sql-array-element-type type) type)))))))))
+
+(defun target-default-name (ast)
+  (case (first ast)
+    ((:window :array-subscript :array-slice) (target-default-name (second ast)))
+    (:column
+     (if (third ast) (third ast) (second ast)))
+    (:array-literal "array")
+    (:row-constructor "row")
+    (:coalesce "coalesce")
+    (:nullif "nullif")
+    ((:collate :default-collation) (target-default-name (second ast)))
+    ((:case :simple-case) "case")
+    (:count-star "count")
+    (:func (second ast))
+    (:record-field (third ast))
+    (:cast (cast-target-default-name ast))
+    (:view-bound-constant (third ast))
+    (t "?column?")))
+
+(defun select-column-target (column)
+  (let ((expr (select-column-expr column)))
+    (list :expr expr
+          :name (select-column-name column)
+          :type (select-column-type column)
+          :typmod (select-column-typmod column)
+          :table-oid (select-column-table-oid column)
+          :attnum (select-column-attnum column))))
+
+(defun qualified-star-targets (qualifier scope)
+  (multiple-value-bind (relation depth) (resolve-select-qualified-relation scope qualifier)
+    (loop for column in (select-relation-columns relation)
+          for target = (select-column-target column)
+          do (setf (getf target :expr) (select-outer-reference (getf target :expr) depth))
+          collect target)))
+
+(defun routine-call-record-fields (options)
+  "Reuse the analyzed named descriptor without advertising it as a caller column list."
+  (or (getf options :expected-record-fields)
+      (and (getf options :row-type-oid) (getf options :fields))))
+
+(defun analyzed-expression-contains-set-p (form &key include-single-record)
+  "Check for a local SRF, optionally including scalar records lifted by ProjectSet."
+  (some-local-plan-expression
+   (lambda (node walk)
+     (declare (ignore walk))
+     (values (or (eq (first node) :set-func)
+                 (and include-single-record (eq (first node) :single-record)))
+             (member (first node) '(:subplan :outer-ref))))
+   form))
+
 (defun expr-type (expr)
   (let ((tail (member :type expr)))
     (and tail (second tail))))
@@ -347,12 +458,6 @@ NIL means no collatable input and zero means conflicting implicit inputs."
 
 (defvar *defer-function-constant-coercion-p* nil
   "Defer input conversion while checking decorated scalar calls.")
-
-(defun coerce-catalog-oid-argument (argument name)
-  (unless (or (in-unknown-constant-p argument)
-              (member (expr-type argument) '(:int2 :int4 :int8 :oid)))
-    (ereport "42883" "function ~a(~a) does not exist" name (typed-arg-name argument)))
-  (coerce-numeric-expression-to-oid (coerce-in-constant argument :oid)))
 
 (defun check-case-mapping-collation (call name)
   "Report an indeterminate collation for a strict text case-mapping call."

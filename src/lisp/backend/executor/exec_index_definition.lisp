@@ -6,25 +6,6 @@
   "True while applying an ordered publisher operation inside the subscriber transaction.
 Declare before index analysis, which rejects unsupported routine-backed replay.")
 
-(defun immutable-index-cast-p (source target)
-  "Classify resolved casts whose result is independent of session settings."
-  (let ((function (sql-scalar-cast-function source target)))
-    (when function
-      (return-from immutable-index-cast-p (eq (or (eighth function) :immutable) :immutable))))
-  (or (eq source target)
-      (and (member source '(:date :timestamp :time))
-           (member target '(:date :timestamp :time)))
-      (and (or (eq source :bytea) (eq target :bytea))
-           (member source '(:bytea :int2 :int4 :int8))
-           (member target '(:bytea :int2 :int4 :int8)))
-      (let ((scalar-types '(:bool :int2 :int4 :int8 :float4 :float8 :numeric
-                            :text :varchar :name :bit :oid :oid8)))
-        (and (member source scalar-types)
-             (member target scalar-types)
-             ;; Like C float4out/float8out, this conversion observes extra_float_digits.
-             (not (and (member source '(:float4 :float8))
-                       (member target '(:text :varchar :name))))))))
-
 (defun validate-index-expression (expression context note-column &key replay-sql-p)
   "Verify supported immutable nodes and report referenced table attribute numbers."
   (flet ((visit (node walk)
@@ -71,11 +52,11 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
                                    (funcall walk argument)))
                       (return-from visit (values nil t))))))
                (:cast
-                (unless (immutable-index-cast-p (expr-type (second node)) (expr-type node))
+                (unless (immutable-sql-cast-p (expr-type (second node)) (expr-type node))
                   (ereport "42P17" "cast in ~a must be immutable" context)))
                (:nullif
                 (let ((comparison-type (getf (cdddr node) :comparison-left-type)))
-                  (unless (and (immutable-index-cast-p (expr-type node) comparison-type)
+                  (unless (and (immutable-sql-cast-p (expr-type node) comparison-type)
                                (eq :immutable (btree-comparison-volatility
                                                comparison-type (expr-type (third node)))))
                     (ereport "42P17" "operator in ~a must be immutable" context))))

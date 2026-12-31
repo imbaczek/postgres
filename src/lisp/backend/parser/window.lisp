@@ -1,8 +1,6 @@
 ;;;; window.lisp -- syntax and query-owned window expressions.
 (in-package #:pg)
 
-(declaim (special *select-set-functions-allowed-p*))
-
 (defvar *select-window-functions* nil)
 
 (defvar *select-window-specifications* nil)
@@ -138,7 +136,7 @@
          (:cast
           (let ((source (second expression)))
             (and (or (not immutable-p)
-                     (immutable-index-cast-p (expr-type source) (expr-type expression)))
+                     (immutable-sql-cast-p (expr-type source) (expr-type expression)))
                  (window-constant-expression-p source immutable-p))))
          (otherwise nil))))
 

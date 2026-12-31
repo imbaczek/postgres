@@ -324,6 +324,25 @@ INCLUDE-WINDOW-DECLARATIONS-P also visits expressions in unused named windows."
     (query prepared depth))
   (values))
 
+(defun row-count-references-local-row-p (expression)
+  "Recognize references to the query whose row count is being set."
+  (some-local-plan-expression
+   (lambda (node walk)
+     (case (first node)
+       ((:col :whole-row :tableoid) t)
+       (:outer-ref (values nil t))
+       (:subplan
+        (let ((descriptor (second node)))
+          (or (funcall walk (sql-subplan-test descriptor))
+              (block local-reference
+                (visit-prepared-query-expressions
+                 (lambda (part depth)
+                   (when (and (eq (first part) :outer-ref) (= (second part) depth))
+                     (return-from local-reference t)))
+                 (sql-subplan-prepared descriptor) 1)
+                nil))))))
+   expression))
+
 (defun prepared-query-outer-depths (prepared)
   ;; Follow referenced producers only: these depths select runtime frame and
   ;; cache ownership, unlike the broader walk used for lateral legality.

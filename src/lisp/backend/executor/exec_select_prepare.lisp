@@ -170,25 +170,6 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
                           (catalog-transaction-merged-name-map transaction :routine accepted)
                           accepted)))))))))
 
-(defun row-count-references-local-row-p (expression)
-  "Recognize references to the query whose row count is being set."
-  (some-local-plan-expression
-   (lambda (node walk)
-     (case (first node)
-       ((:col :whole-row :tableoid) t)
-       (:outer-ref (values nil t))
-       (:subplan
-        (let ((descriptor (second node)))
-          (or (funcall walk (sql-subplan-test descriptor))
-              (block local-reference
-                (visit-prepared-query-expressions
-                 (lambda (part depth)
-                   (when (and (eq (first part) :outer-ref) (= (second part) depth))
-                     (return-from local-reference t)))
-                 (sql-subplan-prepared descriptor) 1)
-                nil))))))
-   expression))
-
 (defun prepare-select-row-count (limit clause &optional scope with-ties-p)
   "Keep literal counts available to the planner and assign other counts to bigint."
   (unless (consp limit) (return-from prepare-select-row-count limit))

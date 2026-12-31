@@ -1,77 +1,6 @@
-;;;; analyze-builtin-calls.lisp -- Scalar builtin execution, overload resolution, and call analysis.
+;;;; Type-check builtin arguments and implement native call policies.
 
 (in-package #:pg)
-
-(defun scalar-builtin-iterator (builtin)
-  (when builtin
-    (let ((evaluator (scalar-builtin-evaluator builtin)))
-      (when (and (consp evaluator) (eq (car evaluator) :iterator))
-        (second evaluator)))))
-
-(defun scalar-builtin-for-evaluation (candidates arity first-argument)
-  "Resolve by arity, then by the first analyzed input for same-arity overloads."
-  (let ((first-type (expr-type first-argument))
-        (match nil)
-        (implicit-match nil)
-        (ambiguous-p nil))
-    (dolist (candidate candidates (if ambiguous-p implicit-match match))
-      (let ((types (scalar-builtin-argument-types candidate)))
-        (when (if (member :variadic-any types) (>= arity (length types)) (= arity (length types)))
-          (when (eq first-type (first types)) (return candidate))
-          ;; Stored unary text calls can still carry their original varchar or name input.
-          (when (and (= arity 1) (member first-type '(:varchar :name))
-                     (eq (first types) :text) (scalar-builtin-implicit-arguments-p candidate))
-            (setf implicit-match candidate))
-          (when match (setf ambiguous-p t))
-          (setf match candidate))))))
-
-(defun scalar-builtin-match-p (builtin arguments)
-  (let ((types (scalar-builtin-argument-types builtin))
-        (policy (scalar-builtin-implicit-arguments-p builtin)))
-    (and (= (length arguments) (length types))
-         (or (not (eq policy :array-comparison))
-             (some #'in-unknown-constant-p arguments)
-             (eq (expr-type (first arguments)) (expr-type (second arguments))))
-         (loop for argument in arguments for type in types for position from 0
-               always (cond ((eq policy :admin) (admin-arg-coercible-p argument type))
-                            ((and (eq policy :sequence) (zerop position))
-                             (if (in-unknown-constant-p argument)
-                                 (eq type :regclass)
-                                 (or (eq (expr-type argument) type)
-                                     (and (eq type :regclass)
-                                          (eq (first argument) :const)
-                                          (get-properties (cddr argument)
-                                                          '(:view-sequence-oid :view-nonsequence-oid
-                                                            :view-missing-regclass-oid))))))
-                            ((eq policy :identity) (or (eq type :any) (eq (expr-type argument) type)))
-                            ((in-unknown-constant-p argument) t)
-                            ((member type '(:any :anyelement :anycompatible)) t)
-                            ((eq type :anynonarray)
-                             (let ((input-type (expr-type argument)))
-                               (not (or (member input-type '(:int2vector :oidvector))
-                                        (sql-array-element-type input-type)))))
-                            ((member type '(:anyarray :anycompatiblearray))
-                             (or (eq (expr-type argument) :int2vector)
-                                 (and (eq (expr-type argument) :oidvector)
-                                      (or (member policy '(:array-shape :array-comparison :array-search))
-                                          (eq (scalar-builtin-result-type builtin) :anyelement)))
-                                 (sql-array-element-type (expr-type argument))))
-                            (policy (sql-implicit-coercion-p (expr-type argument) type))
-                            (t (eq (expr-type argument) type)))))))
-
-(declaim (inline resolve-callable-candidate))
-
-(defun select-ranked-callable (name candidates arguments &optional argument-names procedure-p missing-hint)
-  "Return the unique winning candidate or report the corresponding lookup error."
-  (cond ((null candidates)
-         (ereport "42883" "~:[function~;procedure~] ~a(~a) does not exist"
-                  procedure-p name (call-signature arguments argument-names)
-                  :hint missing-hint))
-        ((rest candidates)
-         (ereport "42725" "~:[function~;procedure~] ~a(~a) is not unique"
-                  procedure-p name (call-signature arguments argument-names)
-                  :hint (when procedure-p "You might need to add explicit type casts.")))
-        (t (first candidates))))
 
 (defun resolve-scalar-builtin (name candidates arguments)
   "Resolve viable native signatures using the shared callable ranking."
@@ -96,20 +25,6 @@
      (coerce-numeric-expression-to-oid argument))
     (t (coerce-common-expression argument type))))
 
-(defun catalog-vector-as-array (input)
-  "Adapt catalog vectors to array expressions while retaining their zero lower bound."
-  (case (expr-type input)
-    (:int2vector (list :cast input :type :int2-array :typmod -1))
-    (:oidvector (list :cast input :type :oid-array :typmod -1))
-    (otherwise input)))
-
-(defun array-comparison-input-type (arguments)
-  "Resolve the shared concrete type of two anyarray inputs."
-  (let ((known (find-if-not #'in-unknown-constant-p arguments)))
-    (unless known
-      (ereport "42804" "could not determine polymorphic type because input has type unknown"))
-    (expr-type known)))
-
 (defun coerce-array-comparison-inputs (arguments)
   "Coerce unknowns to the concrete argument type, retaining catalog vector bounds."
   (if *defer-function-constant-coercion-p*
@@ -131,28 +46,6 @@
       (when (getf (cdddr call) :indeterminate-collation-p)
         (check-indeterminate-array-ordering left right (or operator "<")))
       (if operator (sql-compare operator left right) (signum (compare-3way left right))))))
-
-(defun array-search-input-types (name arguments)
-  "Resolve a compatible array and its scalar operands in call order."
-  (destructuring-bind (array needle &optional third) arguments
-    (let* ((replacement-p (string= name "array_replace"))
-           (array-type (expr-type array))
-           (element (case array-type
-                      (:int2vector :int2)
-                      (:oidvector :oid)
-                      (otherwise (sql-array-element-type array-type))))
-           (operands (append (when element (list (list :col 0 :type element :typmod -1)))
-                             (list needle)
-                             (when replacement-p (list third))))
-           (type (handler-case (common-expression-type operands name)
-                   (pg-error (condition)
-                     (if (member (pg-error-sqlstate condition) '("42804" "42846") :test #'equal)
-                         (ereport "42883" "function ~a(~a) does not exist" name (call-signature arguments))
-                         (error condition))))))
-      (list* (or (sql-array-type type)
-                 (ereport "42704" "could not find array type for data type ~a"
-                          (sql-format-type-name type -1)))
-             type (when third (list (if replacement-p type :int4)))))))
 
 (defun coerce-array-search-inputs (name arguments)
   (destructuring-bind (array needle &optional last-argument) arguments
@@ -931,79 +824,6 @@ then argument types. Only ambiguity and type failures carry the cast hint."
                               (:bound-default (second (second default))))
                             :required)))))
 
-(defvar *query-parameter-types* nil)
-
-(declaim (ftype function query-parameter-slot))
-
-(defun infer-query-parameter-type (raw type)
-  "Assign TYPE to an unspecified parameter in a typed expression position."
-  (when (and type (eq (first raw) :parameter)
-             (null (query-parameter-slot (second raw) *query-parameter-types*)))
-    (setf (aref *query-parameter-types* (1- (second raw))) type)))
-
-(defun catalog-call-argument-index (raw position signature)
-  (if (eq (first raw) :named-arg)
-      (position (second raw) signature :key #'first :test #'equal)
-      position))
-
-(defun untyped-query-parameter-p (input)
-  (and (eq (first input) :parameter)
-       (null (query-parameter-slot (second input) *query-parameter-types*))))
-
-(defun query-parameter-under-collation (input)
-  "Return the raw parameter operand of a chain of COLLATE clauses."
-  (loop while (eq (first input) :collate)
-        do (setf input (second input)))
-  (when (eq (first input) :parameter) input))
-
-(defun untyped-query-parameter-occurrence-p (input)
-  "Recognize an untyped parameter through any explicit COLLATE wrappers."
-  (untyped-query-parameter-p
-   (if (eq (first input) :collate) (query-parameter-under-collation input) input)))
-
-(defun resolve-deferred-parameter-collation (input)
-  "Resolve nested COLLATE names in the order the parser encounters them."
-  (when (eq (first input) :collate)
-    (resolve-deferred-parameter-collation (second input))
-    (resolve-sql-collation (or (third input) "default") (fourth input))))
-
-(defvar *prepared-coercions* nil
-  "Literal values and parameter collation decisions selected at Parse.")
-
-(defvar *record-prepared-coercions-p* nil)
-
-(defun remember-prepared-coercion (key value)
-  "Save a coercion result for subsequent analyses of the same prepared SQL."
-  (when *record-prepared-coercions-p*
-    (unless *prepared-coercions*
-      (setf *prepared-coercions* (make-hash-table :test #'equal)))
-    (setf (gethash key *prepared-coercions*) value))
-  value)
-
-(defun resolve-deferred-query-parameter (input type table &optional builtin-name)
-  "Assign the selected type to a previously untyped parameter occurrence."
-  (let* ((collate-p (eq (first input) :collate))
-         (parameter (if collate-p (query-parameter-under-collation input) input))
-         (collation (when collate-p (resolve-deferred-parameter-collation input)))
-         (number (second parameter))
-         (inferred (query-parameter-slot number *query-parameter-types*)))
-    (case type
-      (:any (report-unresolved-query-parameter number))
-      ((:anyarray :anyelement)
-       ;; C also has unnest(tsvector) and unnest(anymultirange).
-       (when (equal builtin-name "unnest")
-         (ereport "42725" "function unnest(unknown) is not unique"))
-       (ereport "42804" "could not determine polymorphic type because input has type unknown")))
-    (when (and inferred (not (eq inferred type)))
-      (ereport "42P08" "inconsistent types deduced for parameter $~d" number))
-    (infer-query-parameter-type parameter type)
-    (let ((expression (analyze-expr parameter table)))
-      (when collate-p
-        (if (plusp (sql-type-collation-oid type))
-            (annotate-expression-collation expression collation t)
-            (remember-prepared-coercion input type)))
-      expression)))
-
 (defun analyze-catalog-call-inputs (arguments table &key signature defer-untyped-p before-named-validation)
   "Analyze catalog arguments in caller order and validate named argument syntax.
 When deferring untyped parameters, also return their raw forms by input position.
@@ -1139,12 +959,6 @@ BEFORE-NAMED-VALIDATION lets aggregate FILTER follow its operands and precede lo
            preferred)
        args *defer-function-constant-coercion-p*))))
 
-(defun check-trunc-overload-ambiguity (name arguments)
-  ;; C also considers macaddr and macaddr8 when the unary argument is unknown.
-  (when (and (string= name "trunc") (null (rest arguments))
-             (in-unknown-constant-p (first arguments)))
-    (ereport "42725" "function ~a(~a) is not unique" name (call-signature arguments))))
-
 (defun analyze-basic-numeric-function (name args &optional (candidates (gethash name *scalar-builtin-descriptors*)))
   "Choose the preferred numeric domain before checking the catalog signature."
   (let* ((argument (first args))
@@ -1185,30 +999,6 @@ BEFORE-NAMED-VALIDATION lets aggregate FILTER follow its operands and precede lo
 (defun analyze-power-function (name args &optional (candidates (gethash name *scalar-builtin-descriptors*)))
   "Resolve power operands using the preferred domain and the registry signature."
   (analyze-numeric-overload name candidates args (preferred-numeric-input-type args)))
-
-(defun width-bucket-threshold-type (arguments)
-  "Choose the compatible scalar type for an operand and array of thresholds."
-  (destructuring-bind (operand array) arguments
-    (let ((element (if (eq (expr-type array) :int2vector) :int2
-                       (sql-array-element-type (expr-type array)))))
-      (unless (and (or element (in-unknown-constant-p array))
-                   (or (null element) (in-unknown-constant-p operand)
-                       (eq (sql-type-category element) (sql-type-category (expr-type operand)))))
-        (ereport "42883" "function width_bucket(~a) does not exist" (call-signature arguments)))
-      ;; anycompatible considers the scalar before the array element.
-      (handler-case
-          (common-expression-type
-           (if element (list operand (list :col 0 :type element :typmod -1)) (list operand))
-           "width_bucket")
-        (pg-error (error)
-          (if (member (pg-error-sqlstate error) '("42804" "42846") :test #'string=)
-              (ereport "42883" "function width_bucket(~a) does not exist" (call-signature arguments))
-              (error error)))))))
-
-(defun width-bucket-threshold-array-type (type)
-  (or (sql-array-type type)
-      (ereport "42704" "could not find array type for data type ~a"
-               (typed-arg-name (list :col 0 :type type)))))
 
 (defun analyze-width-bucket (args candidates)
   "Resolve compatible thresholds or select the catalog's preferred range signature."
@@ -1354,18 +1144,6 @@ so a nested argument error keeps its own diagnostics."
              :hint (when misplaced-order-p
                      "Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the aggregate."))))
 
-(defvar *view-literal-bindings* nil
-  "Map view syntax nodes to constants resolved at definition time.")
-
-(defvar *view-routine-bindings* nil
-  "Map raw call sites to their selected identity during CREATE VIEW.")
-
-(defvar *view-routine-array-tails* nil
-  "Canonical array arguments retained when saving a bound call.")
-
-(defvar *rendering-bound-view-p* nil
-  "Preserve qualification needed to recreate the view's native calls.")
-
 (defun record-view-regclass-literal (syntax name sequence relation &optional numeric-oid)
   (when syntax
     (when (and (typep relation 'pg-index) (not (pg-index-logical-visible-p relation)))
@@ -1422,13 +1200,6 @@ only when a non-NULL call executes; explicit text arguments arrive here then."
       (when (and require-sequence-p (not sequence))
         (ereport "42809" "\"~a\" is not a sequence" name))
       (values name sequence relation))))
-
-(defun sql-array-argument-element-type (type)
-  "Return the element type of arrays and the catalog's array-shaped vector types."
-  (case type
-    (:int2vector :int2)
-    (:oidvector :oid)
-    (otherwise (sql-array-element-type type))))
 
 (defun analyze-variadic-any-call (name candidates args variadic)
   "Resolve a variadic-any native call while retaining the caller's argument types."
@@ -1520,9 +1291,3 @@ only when a non-NULL call executes; explicit text arguments arrive here then."
   "Join non-NULL values using their PostgreSQL text output and the supplied separator."
   (join-sql-concat-values (first values) (rest values) (rest (third call))
                           (getf (cdddr call) :variadic)))
-
-(defun scalar-builtin-variadic-analyzer (builtin)
-  "Find the input-packing policy for a registered variadic evaluator."
-  (let ((evaluator (scalar-builtin-evaluator builtin)))
-    (when (and (consp evaluator) (member (first evaluator) '(:call :iterator)))
-      (third evaluator))))

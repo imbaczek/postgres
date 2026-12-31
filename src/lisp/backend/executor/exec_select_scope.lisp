@@ -2,46 +2,6 @@
 
 (in-package #:pg)
 
-(defun select-relation-columns (relation &optional (table (select-relation-table relation)))
-  (when (and (select-relation-origins relation)
-             (/= (length (select-relation-origins relation))
-                 (length (pg-class-columns table))))
-    (error "Derived column origins do not match projected columns"))
-  (loop with descriptor = (sql-system-relation-definition (pg-class-oid table))
-        with bootstrap-p = (and descriptor
-                                (char= (sql-system-relation-descriptor-kind descriptor) #\r))
-        for column across (pg-class-columns table)
-        for origin in (or (select-relation-origins relation)
-                          (make-list (select-relation-width relation)))
-        for slot = (pg-column-attnum column)
-        for table-oid = (if origin (getf origin :table-oid)
-                            (pg-class-oid table))
-        for attnum = (if origin (getf origin :attnum) slot)
-        for expr = (list :col (+ (select-relation-offset relation) slot)
-                         :type (pg-column-type column) :typmod (pg-column-typmod column)
-                         :notnull (pg-column-notnull column)
-                         :table-oid table-oid :attnum attnum)
-        unless (pg-column-dropped-p column)
-          do (let ((input (getf origin :expr))
-                   (type (pg-column-type column)))
-               (when (eq type :record)
-                 (let ((oid (expression-named-row-type-oid input)))
-                   (when oid (setf (getf (cddr expr) :row-type-oid) oid))))
-               (when (or input bootstrap-p (pg-column-collation-oid column))
-                 (let ((oid (or (pg-column-collation-oid column)
-                                (getf origin :collation-oid)
-                                (if input (expr-collation input)
-                                    (sql-system-field-collation-oid type)))))
-                   ;; A projected column has implicit strength even when its
-                   ;; defining expression selected the collation explicitly.
-                   (unless (= oid (sql-type-collation-oid type))
-                     (nconc expr (list :collation-oid oid :explicit-collation-p nil))))))
-          and
-            collect (make-select-column
-                     :name (pg-column-name column) :expr expr
-                     :type (pg-column-type column) :typmod (pg-column-typmod column)
-                     :table-oid table-oid :attnum attnum)))
-
 (defun select-relation-initial-scope (relation)
   "Construct the first FROM namespace from one relation's columns and width."
   (make-select-scope :relations (list relation)
