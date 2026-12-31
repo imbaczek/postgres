@@ -1,4 +1,4 @@
-;;;; xact-xid.lisp -- Full XID arithmetic, wraparound, and allocation.
+;;;; Full XID arithmetic, wraparound and the allocation horizon.
 
 (in-package #:pg)
 
@@ -288,13 +288,6 @@ holding a portal snapshot must be allowed to run so it can release its pin."
         (complete-xid-wraparound))))
   (wait-for-xid-wraparound backend))
 
-(defun begin-statement-snapshot (backend curcid registration)
-  (flet ((capture () (make-snapshot curcid :register registration)))
-    (declare (dynamic-extent #'capture))
-    (let ((snapshot (wait-for-xid-wraparound backend #'capture)))
-      (wal-test-pause-once :after-statement-snapshot)
-      snapshot)))
-
 (defun xid-check-allocation-under-lock (oldest-relfrozenxid)
   ;; A waiter may have passed its first health check before another writer failed.
   (when *wal-ready* (wal-check-healthy))
@@ -365,22 +358,3 @@ counter under the XID lock and interrupt mask, so cleanup can find it."
       (when owner (setf (backend-xid owner) xid
                         (gethash xid *active-xid-backends*) owner)))
     xid))
-
-(defun assign-xid (&optional owner)
-  "Allocate an XID, optionally publishing it to OWNER before releasing the XID lock.
-A savepoint owner uses its parent's active registration. Without an owner, the caller remains responsible for releasing the active XID."
-  (prevent-recovery-write "transaction ID assignment")
-  (when *wal-ready* (wal-check-healthy))
-  (let ((oldest (catalog-oldest-relfrozenxid)))
-    (sb-thread:with-mutex (*xid-lock*)
-      (xid-check-allocation-owner owner)
-      (xid-check-allocation-under-lock oldest)
-      (when (< *next-xid* *xid-batch-end*)
-        (return-from assign-xid (xid-allocate-under-lock owner)))
-      (unless *wal-ready*
-        ;; Standalone storage use retains the pre-WAL file durability contract.
-        (let ((*xid-batch-end* (xid-reservation-end *next-xid*))) (save-next-xid))
-        (setf *xid-batch-end* (xid-reservation-end *next-xid*))
-        (return-from assign-xid (xid-allocate-under-lock owner))))
-    ;; Never acquire WAL while holding XID; checkpoints take WAL then XID.
-    (xid-assign-with-wal-reservation oldest owner)))

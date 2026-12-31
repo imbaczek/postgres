@@ -17,43 +17,6 @@
 
 ;;; ---- per-backend transaction state ----
 
-(defun get-current-top-xid ()
-  "Return the backend's XID, allocating and publishing one to it if needed."
-  (when (backend-role-changes *backend*)
-    (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
-  (or (backend-xid *backend*) (assign-xid *backend*)))
-
-(defun get-current-xid ()
-  "Assign any writable savepoint ancestors and return the heap owner."
-  (let ((xid (get-current-top-xid)) (stack (backend-savepoints *backend*)))
-    (when (and stack (not (backend-savepoint-outcome-xid (first stack))))
-      (assign-savepoint-xids stack xid))
-    xid))
-
-(defun ensure-recovery-reader-identity (backend)
-  "Register BACKEND's virtual reader ID, allocating one if needed.
-
-A cached ID is enrolled again with the same value.  It belongs to the
-transaction until cleanup and is not a durable XID."
-  (sb-sys:without-interrupts
-    (with-relation-registry ()
-      (when (backend-xid backend)
-        (error "recovery reader has a real transaction ID"))
-      (let ((xid (or (backend-virtual-reader-xid backend)
-                     (- (incf *recovery-reader-xid-counter*)))))
-        (unless (and (integerp xid) (minusp xid))
-          (error "invalid recovery reader identity"))
-        (setf (gethash xid *recovery-reader-xids*) backend
-              (backend-virtual-reader-xid backend) xid)
-        xid))))
-
-(defun get-current-reader-xid ()
-  "Return an assigned real XID or a negative virtual reader ID on primary or recovery.
-This does not force durable XID allocation.  Relation registration retains an
-existing virtual owner after a write assigns a real XID."
-  (or (backend-xid *backend*)
-      (ensure-recovery-reader-identity *backend*)))
-
 (defun refresh-statement-snapshot ()
   "Take a fresh snapshot after DDL has waited for prior table writers."
   (let ((snapshot (make-snapshot (backend-command-id *backend*))))

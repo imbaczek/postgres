@@ -97,5 +97,3 @@ reconsider deferred disable after release, without holding the XID lock."
             (sb-thread:with-mutex (*xid-lock*)
               (remhash token *logical-capture-arming*))
             (wal-request-logical-disable-after-arm)))))))
-
-(declaim (ftype function running-xacts-check-state))

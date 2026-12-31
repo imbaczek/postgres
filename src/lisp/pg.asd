@@ -170,13 +170,17 @@
                      (:file "xact")
                      (:file "xact-lock-state")
                      (:file "xact-xid")
+                     (:file "xid-reservation")
+                     (:file "running-xacts")
+                     (:file "xact-snapshot")
+                     (:file "xact-identity")
                      (:file "xact-relation-locks")
+                     (:file "xact-maintenance")
                      (:file "xact-logical-capture")
                      (:file "xact-snapshot-export")
                      (:file "subxact")
                      (:file "xact-lifecycle")
-                     (:file "xid-reservation")
-                     (:file "running-xacts")))
+                     (:file "xact-slot")))
        (:module "heap"
         :serial t
         :components ((:file "visibilitymap")
@@ -294,6 +298,7 @@
      (:module "commands"
       :serial t
       :components ((:file "vacuum")
+                   (:file "vacuum-full")
                    (:file "analyze")))
      (:module "sql-runtime"
       :pathname "utils/adt"
@@ -557,6 +562,9 @@
                    (:file "portal-select")
                    (:file "portal-cursor")))
      (:file "executor/exec_statement")
+     (:file "postmaster/maintenance-survey")
+     (:file "postmaster/autovacuum")
+     (:file "postmaster/maintenance-scheduler")
      (:file "commands/partition-maintenance")
      (:file "partitioning/partmaint-auto")
      ;; Recovery uses executor temporary storage and supplies the startup

@@ -13,6 +13,8 @@
 (defvar *logical-binary-required-xids* (make-hash-table :test #'eql)
   "Database OIDs of active XIDs requiring binary bytea; protected by *XID-LOCK*.")
 
+(defvar *logical-capture-arming* (make-hash-table :test #'eq))
+
 (defun logical-require-binary-bytea-for-xid (xid database-oid)
   (unless (and (integerp database-oid) (<= 1 database-oid #xffffffff))
     (error "invalid database OID for binary transport"))
@@ -24,8 +26,6 @@
         (error "binary transport transaction database changed"))
       (setf (gethash xid *logical-binary-required-xids*) database-oid)))
   (values))
-
-(declaim (special *logical-capture-arming*))
 
 (defun wal-validate-logical-binary-capability-under-lock (xid)
   "Reject incompatible live slots before beginning XID's WAL publication."
@@ -46,8 +46,6 @@
            (wal-invalid-input "active replication slot cannot receive binary-only bytea")))
        *wal-replication-slots*)))
   (values))
-
-(defvar *logical-capture-arming* (make-hash-table :test #'eq))
 
 (defvar *logical-capture-live-slots* nil
   "Live slot count, or NIL until authoritatively refreshed under WAL lock.")
@@ -116,6 +114,21 @@ OWNER may be an XID or backend; a token without an owner identifies itself."
   identity
   xid
   exclusive-p)
+
+(defvar *referenced-key-grants* (make-hash-table :test #'equalp)
+  "Referenced index OID and canonical B-tree key to XID grants under the relation mutex.")
+
+(defvar *referenced-keys-by-xid* (make-hash-table :test #'eql)
+  "Reverse ownership for release after CLOG publication, under the relation mutex.")
+
+(defun referenced-key-wait-owner-xid (dependency)
+  "Resolve this edge only while the exact grant still conflicts."
+  (let* ((xid (referenced-key-wait-xid dependency))
+         (grant (assoc xid (gethash (referenced-key-wait-identity dependency) *referenced-key-grants*)
+                       :test #'=)))
+    (when (and grant (or (referenced-key-wait-exclusive-p dependency)
+                         (eq (cdr grant) :exclusive)))
+      xid)))
 
 (defun relation-wait-owner (dependency)
   "Resolve a dependency only while the corresponding resource is still held."
