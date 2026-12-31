@@ -546,18 +546,3 @@ Only this node can discard source rows and their metadata during sorting.")
   (or (getf join :lateral-dependent)
       (and (eq (first right) :index-scan)
            (physical-index-scan-parameter right))))
-
-(defun reset-query-plan-instrumentation (metadata-map)
-  (maphash (lambda (node metadata)
-             (declare (ignore node))
-             (setf (plan-node-metadata-actual-row-count metadata) 0
-                   (plan-node-metadata-filtered-row-count metadata) 0
-                   (plan-node-metadata-resources metadata) nil
-                   (plan-node-metadata-sort-methods metadata) nil
-                   (plan-node-metadata-bitmap-stats metadata) nil
-                   (plan-node-metadata-index-only-stats metadata) nil
-                   (plan-node-metadata-actual-loops metadata) 0
-                   (plan-node-metadata-actual-startup-time-ticks metadata) 0
-                   (plan-node-metadata-actual-total-time-ticks metadata) 0))
-           metadata-map)
-  (values))

@@ -1900,7 +1900,7 @@
               (relations (list (list :table table)))
               (scan '(:seq-scan 0 7301))
               (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
-              (*cte-active-plan* (%make-query-plan :physical scan))
+              (*active-query-plan* (%make-query-plan :physical scan))
               (*query-plan-instrumentation-p* t)
               (ticks 0)
               (*statement-observation-clock* (lambda () (incf ticks)))
@@ -1920,7 +1920,7 @@
                        (metadata (make-plan-node-metadata))
                        (*query-work-memory-bytes* 1)
                        (*query-temp-file-limit-bytes* 65536))
-                  (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                  (setf (gethash scan (query-plan-metadata *active-query-plan*)) metadata)
                   (let* ((input (make-sorted-aggregate-input scan relations groups descriptors))
                          (iterator (make-sorted-aggregate-iterator input groups descriptors)))
                     (unwind-protect
@@ -1936,7 +1936,7 @@
                                       (:kind :count-expr :type :int8 :input (:col 2 :type :int4))))
                        (metadata (make-plan-node-metadata))
                        (*statement-resource-usage* (make-statement-resource-usage)))
-                  (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                  (setf (gethash scan (query-plan-metadata *active-query-plan*)) metadata)
                   ;; TIMING ON must still measure every pull, including EOF.
                   (let ((before ticks)
                         (iterator (make-scalar-heap-reduction scan relations descriptors)))
@@ -1952,7 +1952,7 @@
                            (rove:ok (equalp *statement-resource-usage* (plan-node-metadata-resources metadata))))
                       (close-sql-iterator iterator)))
                   (setf metadata (make-plan-node-metadata)
-                        (gethash scan (query-plan-metadata *cte-active-plan*)) metadata
+                        (gethash scan (query-plan-metadata *active-query-plan*)) metadata
                         *statement-resource-usage* (make-statement-resource-usage))
                   (let ((*query-plan-instrumentation-p* :rows))
                     (let ((filtered (list :filter '(:binop ">" (:col 2 :type :int4) (:const 0 :type :int4)) scan)))
@@ -1980,7 +1980,7 @@
                                       (:kind :min :type :int4 :input (:col 2 :type :int4))))
                        (metadata (make-plan-node-metadata))
                        (before ticks))
-                  (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                  (setf (gethash scan (query-plan-metadata *active-query-plan*)) metadata)
                   (let ((iterator (make-scalar-heap-reduction scan relations descriptors)))
                     (unwind-protect
                          (progn
@@ -2005,7 +2005,7 @@
                                (rove:ok (eq row (sql-iterator-next input)))
                                (rove:ok (eq +null+ (aref row 1))))
                           (close-sql-iterator input))))
-                    (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                    (setf (gethash scan (query-plan-metadata *active-query-plan*)) metadata)
                     (let ((iterator (make-sorted-aggregate-iterator
                                      (make-sorted-aggregate-input scan relations nil descriptors)
                                      nil descriptors)))

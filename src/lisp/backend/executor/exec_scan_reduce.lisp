@@ -288,8 +288,7 @@ accepts COUNT(*) markers."
                            (or (jsonb-column-literal (second child))
                                (btree-index-p (select-scan-path-index (physical-scan-path scan relation))))))
          ;; Instrumented filters need the row count before rejection.
-         (metadata (and *query-plan-instrumentation-p* (not filtered)
-                        *cte-active-plan* (gethash scan (query-plan-metadata *cte-active-plan*)))))
+         (metadata (unless filtered (active-node-metadata scan))))
     (when (and descriptors (eq (first scan) :index-only-scan))
       (return-from make-scalar-heap-reduction
         (make-scalar-index-only-reduction scan (when filtered (second child)) relations descriptors)))

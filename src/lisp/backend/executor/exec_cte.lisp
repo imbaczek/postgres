@@ -7,6 +7,43 @@
 
 (defvar +recursive-cte-cache-key+ (gensym "RECURSIVE-CTE-CACHE-"))
 
+(defvar *cte-execution-context* nil)
+(defvar *cte-open-states* nil)
+
+(defvar *recursive-cte-generation-caches* nil)
+
+(defun prepared-query-worktable-cache (prepared)
+  ;; Select the nearest active generation actually referenced by this query.
+  ;; The visited set is needed because prepared CTE graphs can be cyclic.
+  (unless *recursive-cte-generation-caches* (return-from prepared-query-worktable-cache nil))
+  (let ((seen (make-hash-table :test #'eq)) (found nil))
+    (labels ((visit-subplan (node walk)
+               (when (subquery-expression-p node)
+                 (let ((descriptor (second node)))
+                   (funcall walk (sql-subplan-test descriptor))
+                   (query (sql-subplan-prepared descriptor)))
+                 (values nil t)))
+             (expression (form)
+               (some-local-plan-expression #'visit-subplan form))
+             (query (state)
+               (unless (gethash state seen)
+                 (setf (gethash state seen) t)
+                 (if (getf state :set-operation)
+                     (progn (query (getf state :left)) (query (getf state :right)))
+                     (progn
+                       (visit-prepared-query-local-expressions #'expression state)
+                       (dolist (relation (getf state :source-relations (getf state :relations)))
+                         (cond
+                           ((getf relation :cte-worktable)
+                            (when (assoc (getf relation :cte) *recursive-cte-worktables* :test #'eq)
+                              (pushnew (getf relation :cte) found :test #'eq)))
+                           ((getf relation :cte) (query (sql-cte-prepared (getf relation :cte))))
+                           ((getf relation :subquery-prepared) (query (getf relation :subquery-prepared))))))))))
+      (declare (dynamic-extent #'visit-subplan #'expression))
+      (query prepared))
+    (loop for binding in *recursive-cte-generation-caches*
+          when (member (car binding) found :test #'eq) return (cdr binding))))
+
 (defun recursive-cte-parameter-cache (owner generation)
   ;; The ordinary parameter owner holds a private map of generation subcaches.
   ;; Register the owner in the generation too, so either lifetime can clean up.
@@ -173,12 +210,6 @@
                (close-recursive-cte-seen seen))))
          (setf working nil intermediate nil seen nil outer-worktables nil))))))
 
-(defun query-cte-relations (prepared)
-  (mapcan (lambda (definition)
-            (when (sql-cte-plan definition)
-              (copy-list (getf (query-plan-prepared (sql-cte-plan definition)) :relations))))
-          (getf prepared :ctes)))
-
 (defun open-cte-execution-states ()
   "Snapshot the registered producers before closing any of them."
   (when (hash-table-p *cte-open-states*)
@@ -251,38 +282,6 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
            (generation (prepared-query-worktable-cache (sql-cte-prepared definition))))
       (if (and owner generation) (recursive-cte-parameter-cache owner generation) owner))))
 
-(defun plan-cte-reference-filters (prepared)
-  ;; Per-reference plans push only safe filters across supported simple shapes;
-  ;; they do not flatten the CTE into a joint optimizer search.
-  (let ((safe-joins (every (lambda (join) (member (getf join :type) '(:inner :cross)))
-                           (getf prepared :joins))))
-    (dolist (relation (getf prepared :relations))
-      (let* ((definition (getf relation :cte))
-             (body (and definition (sql-cte-prepared definition))))
-        (when (and definition (not (getf relation :cte-worktable))
-                   (not (sql-cte-shared-p definition)))
-          (when (and safe-joins
-                     (not (getf body :set-operation)) (not (getf body :aggregate-p))
-                     (not (getf body :windows)) (not (getf body :window-keys))
-                     (not (getf body :set-functions))
-                     (not (getf body :distinct)) (null (getf body :limit)))
-            (let ((quals (remove-if-not (lambda (form) (cte-reference-filter-p form relation))
-                                        (where-conjuncts (getf prepared :where)))))
-              (when quals
-                (setf (getf relation :cte-filter)
-                      (substitute-query-output-columns
-                       (reduce (lambda (left right) (list :and left right :type :bool :typmod -1))
-                               (rest quals) :initial-value (first quals))
-                       relation (getf body :targets))))))
-          (let* ((tree (copy-tree (cte-reference-producer-tree
-                                   (query-plan-physical (sql-cte-plan definition))
-                                   (getf relation :cte-filter))))
-                 (plan (%make-query-plan :physical tree :logical tree :prepared body)))
-            (dolist (node (collect-query-plan-nodes tree))
-              (setf (gethash node (query-plan-metadata plan)) (make-plan-node-metadata)))
-            (setf (getf relation :cte-reference-plan) plan))))))
-  prepared)
-
 (defun make-cte-producer-state (definition frames context cache &optional reference-plan)
   (when (eq *cte-open-states* :deferred)
     (setf *cte-open-states* (make-hash-table :test #'eq)))
@@ -303,7 +302,7 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
                  (*cte-execution-context* context)
                  (*recursive-cte-worktables* worktables)
                  (*recursive-cte-generation-caches* generation-caches)
-                 (*cte-active-plan* plan))
+                 (*active-query-plan* plan))
              (make-physical-plan-iterator (query-plan-physical plan) relations)))
          (producer
            (make-sql-iterator
@@ -314,7 +313,7 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
                     (*cte-execution-context* context)
                     (*recursive-cte-worktables* worktables)
                     (*recursive-cte-generation-caches* generation-caches)
-                    (*cte-active-plan* plan))
+                    (*active-query-plan* plan))
                 (multiple-value-bind (row present origins) (sql-iterator-next input)
                   (values (when present (car row)) present origins))))
             (lambda ()
@@ -366,16 +365,3 @@ Nested pulls share that binding. NIL outside a cache scope disables caching."
             (dolist (state (open-cte-execution-states))
               (handler-case (close-cte-execution-state state)
                 (error () nil) (sb-ext:timeout () nil))))))))
-
-(defun query-plan-cte-definitions (plan)
-  (let ((result nil))
-    (dolist (node (collect-query-plan-nodes (query-plan-physical plan)) (nreverse result))
-      (when (eq (first node) :with-ctes)
-        (dolist (definition (second node))
-          (when (sql-cte-plan definition) (pushnew definition result :test #'eq)))))))
-
-(defun query-plan-cte-reference-plans (plan)
-  (remove-duplicates
-   (loop for relation in (getf (query-plan-prepared plan) :relations)
-         when (getf relation :cte-reference-plan) collect (getf relation :cte-reference-plan))
-   :test #'eq))

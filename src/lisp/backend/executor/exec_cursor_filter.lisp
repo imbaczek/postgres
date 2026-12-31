@@ -56,8 +56,7 @@ The ordinary comparison evaluates both sides, including checked arithmetic."
   (let* ((qual (second node))
          (child (third node))
          (residual (index-scan-residual-filter qual child relations))
-         (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
-                        (gethash node (query-plan-metadata *cte-active-plan*)))))
+         (metadata (active-node-metadata node)))
     ;; Pass the full predicate to each leaf so it can select the same
     ;; page reader as a direct query. EXPLAIN keeps its original nodes.
     (when (and (eq (first child) :append) (fourth child)

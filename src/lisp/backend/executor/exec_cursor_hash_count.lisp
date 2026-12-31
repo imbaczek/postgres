@@ -16,16 +16,14 @@
         table))))
 
 (defun execute-fixed-hash-count (node build-node probe-node build probe snapshot count-join)
-  (let* ((observer (make-plan-node-cardinality-observer node))
-         (metadata (when observer (gethash node (query-plan-metadata *cte-active-plan*))))
-         (stats (when metadata
-                  (or (plan-node-metadata-hash-join-stats metadata)
-                      (setf (plan-node-metadata-hash-join-stats metadata) (make-hash-join-stats))))))
+  (let* ((metadata (active-node-metadata node))
+         (observer (make-plan-node-cardinality-observer metadata))
+         (stats (ensure-hash-join-stats metadata)))
     (flet ((run ()
              (let ((count (funcall count-join
                                    build probe snapshot :stats stats
-                                   :observe-build (make-plan-node-cardinality-observer build-node)
-                                   :observe-probe (make-plan-node-cardinality-observer probe-node))))
+                                   :observe-build (make-plan-node-cardinality-observer (active-node-metadata build-node))
+                                   :observe-probe (make-plan-node-cardinality-observer (active-node-metadata probe-node)))))
                (values count count))))
       (declare (dynamic-extent #'run))
       (if observer (funcall observer #'run) (run)))))

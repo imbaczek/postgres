@@ -354,8 +354,7 @@ the projected vector and evaluated keys survive the next scan pull."
 (defun make-physical-sort-iterator (node relations sorted-item-consumer distinct-node)
   "Select the input and projection strategy before building the blocking sort."
   (let ((child (physical-buffered-node-child node))
-        (metadata (when (and *query-plan-instrumentation-p* *cte-active-plan*)
-                    (gethash node (query-plan-metadata *cte-active-plan*)))))
+        (metadata (active-node-metadata node)))
     (when (eq (fourth node) :merge-input)
       (let ((relation (physical-scan-relation child relations)))
         (when (and (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)

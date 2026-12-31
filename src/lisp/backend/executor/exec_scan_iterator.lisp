@@ -305,9 +305,8 @@ Projection and slice demands use parent attribute numbers."
 
 (defun index-only-instrumentation (node)
   "Accumulate work across loops of this physical scan only."
-  (when (and *query-plan-instrumentation-p* *cte-active-plan*
-             (eq (first node) :index-only-scan))
-    (let ((metadata (gethash node (query-plan-metadata *cte-active-plan*))))
+  (when (eq (first node) :index-only-scan)
+    (let ((metadata (active-node-metadata node)))
       (when metadata
         (or (plan-node-metadata-index-only-stats metadata)
             (setf (plan-node-metadata-index-only-stats metadata) (make-index-only-stats)))))))
@@ -358,8 +357,7 @@ the same TOAST provenance, partition slot mapping and presence as IndexScan."
                            (= (length (car scratch)) (length columns)) (car scratch)))
          (wire (unless (getf relation :partition-slots) (wire-text-slots-for-scan node)))
          (reader (index-scan-row-reader columns destination nil capture-p wire))
-         (metadata-map (and *query-plan-instrumentation-p* *cte-active-plan*
-                            (query-plan-metadata *cte-active-plan*)))
+         (metadata-map (active-plan-metadata))
          (metadata (and metadata-map (gethash node metadata-map)))
          (stats (when metadata
                   (or (plan-node-metadata-bitmap-stats metadata)

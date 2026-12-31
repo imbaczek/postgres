@@ -72,6 +72,66 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
       (ereport "42P10" "argument of ~a must not contain variables" clause))
     count))
 
+(defun apply-cte-column-aliases (targets aliases)
+  (when (> (length aliases) (length targets))
+    (ereport "42P10" "WITH query has fewer columns than its column alias list"))
+  (loop for alias in aliases for target in targets do (setf (getf target :name) alias))
+  targets)
+
+(defun freeze-recursive-cte-targets (targets aliases)
+  ;; Worktable columns are fixed from the non-recursive arm.  In particular,
+  ;; unknown literals become text before the recursive arm is analyzed.
+  (let ((frozen (mapcar #'copy-list targets)))
+    (dolist (target frozen)
+      (when (in-unknown-constant-p (getf target :expr))
+        (setf (getf target :expr)
+              (append (coerce-common-expression (getf target :expr) :text) (list :explicit-cast t))
+              (getf target :type) :text (getf target :typmod) -1))
+      (setf (getf target :table-oid) 0 (getf target :attnum) 0))
+    (apply-cte-column-aliases frozen aliases)))
+
+(defun validate-recursive-term-aggregates (prepared)
+  ;; C rejects aggregates at a query level with a direct self-reference RTE.
+  (visit-prepared-query-expressions
+   (constantly nil)
+   prepared 0
+   (lambda (state depth)
+     (declare (ignore depth))
+     (when (and (plusp (getf state :aggregate-count 0))
+                (some (lambda (relation) (getf relation :cte-worktable))
+                      (getf state :source-relations (getf state :relations))))
+       (ereport "42P19" "aggregate functions are not allowed in a recursive query's recursive term"))))
+  prepared)
+
+(defun prepare-with-definitions (definitions &optional recursive-p)
+  ;; Nonrecursive WITH publishes bindings sequentially; RECURSIVE first orders
+  ;; forward references, and publishes a seed-shaped worktable for each self use.
+  (let ((names nil) (result nil))
+    (dolist (raw definitions)
+      (when (member (getf raw :name) names :test #'equal)
+        (ereport "42712" "WITH query name \"~a\" specified more than once" (getf raw :name)))
+      (push (getf raw :name) names))
+    (dolist (raw (if recursive-p (order-recursive-with-definitions definitions) definitions)
+                 (nreverse result))
+      (let* ((self-p (and recursive-p (getf raw :recursive-p)))
+             (definition (make-sql-cte :name (getf raw :name) :aliases (getf raw :aliases)
+                                       :materialized (getf raw :materialized) :query (getf raw :query)
+                                       :owner-level *select-cte-level*)))
+        (when self-p
+          (validate-recursive-cte raw)
+          (push (cons (sql-cte-name definition) definition) *select-cte-environment*))
+        (let* ((*cte-definition-analysis-p* t)
+               (*select-recursive-definition* (and self-p definition))
+               (prepared (prepare-select-internal (sql-cte-query definition) (make-select-scope))))
+          (when (sql-cte-aliases definition)
+            (setf (getf prepared :cte-body-output-names)
+                  (mapcar (lambda (target) (getf target :name)) (getf prepared :targets))))
+          (apply-cte-column-aliases (getf prepared :targets) (sql-cte-aliases definition))
+          (setf (sql-cte-prepared definition) prepared))
+        (unless self-p
+          (push (cons (sql-cte-name definition) definition) *select-cte-environment*))
+        (push definition result)))))
+
 (defun prepare-union-select (ast)
   "Prepare both arms under the caller's catalog view."
   (let* ((*select-cte-level* (1- *select-cte-level*))
@@ -175,16 +235,10 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
       (let ((rewritten (rewrite-aggregate-columns clause group-keys scope)))
         (if (having-pushdown-safe-p clause)
             (progn
-              (let ((input-clause (copy-tree clause)))
-                (setf where (if where
-                                (list :and where input-clause :type :bool :typmod -1)
-                                input-clause)))
+              (setf where (and-qual where (copy-tree clause)))
               (unless group-keys (push rewritten remaining)))
             (push rewritten remaining))))
-    (values where
-            (when remaining
-              (reduce (lambda (left right) (list :and left right :type :bool :typmod -1))
-                      (nreverse remaining))))))
+    (values where (conjoin-quals (nreverse remaining)))))
 
 (defun lateral-references-join-left-p (source prefix-count prefix-width)
   "Recognize references to the immediate join left side, excluding previous comma items."

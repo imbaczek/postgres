@@ -114,9 +114,7 @@
                                      "=" t)))
                       (list :binop "=" (first operands) (second operands) :type :bool :typmod -1)))
                   pairs)))
-    (reduce (lambda (left right)
-              (list :and left right :type :bool :typmod -1))
-            equalities)))
+    (conjoin-quals equalities)))
 
 (defun using-output-column (name pair join-type)
   (let* ((left (getf pair :left))

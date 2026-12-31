@@ -13,36 +13,30 @@
 
 (defun push-view-reference-filters (prepared)
   "Give eligible view children access to the caller's scan comparisons."
-  (when (and (getf prepared :where)
-             (every (lambda (join) (member (getf join :type) '(:inner :cross)))
-                    (getf prepared :joins))
-             (not (cte-expression-volatile-p (getf prepared :where))))
-    (dolist (relation (getf prepared :relations))
-      (let ((child (getf relation :subquery-prepared)))
-        (when (and child (getf child :stored-view-expansion-p)
-                   (not (or (getf child :set-operation) (getf child :aggregate-p)
-                            (getf child :has-having) (getf child :windows)
-                            (getf child :window-keys) (getf child :set-functions)
-                            (getf child :distinct) (getf child :limit) (getf child :offset)
-                            (getf child :joins) (getf child :order)))
-                   (every (lambda (target) (eq (first (getf target :expr)) :col))
-                          (getf child :targets))
-                   (not (cte-expression-volatile-p (getf child :where))))
-          (let ((all-pushed-p t))
-            (dolist (qual (where-conjuncts (getf prepared :where)))
-              (if (view-pushdown-comparison-p qual relation)
-                  (let ((translated (substitute-query-output-columns
-                                     qual relation (getf child :targets)))
-                        (existing (getf child :where)))
-                    (setf (getf child :where)
-                          (if existing
-                              (list :and existing translated :type :bool :typmod -1)
-                              translated)))
-                  (setf all-pushed-p nil)))
-            ;; Inner and cross joins cannot reintroduce rows rejected by the child.
-            (when all-pushed-p
-              (setf (getf prepared :where) nil)
-              (return))))))))
+  (let ((where (getf prepared :where))
+        (conjuncts nil))
+    (when (and where (inner-joins-only-p (getf prepared :joins)))
+      (dolist (relation (getf prepared :relations))
+        (let ((child (getf relation :subquery-prepared)))
+          (when (and child (getf child :stored-view-expansion-p)
+                     (reference-filter-target-p child)
+                     (not (getf child :joins)) (not (getf child :order))
+                     (every (lambda (target) (eq (first (getf target :expr)) :col))
+                            (getf child :targets))
+                     (not (cte-expression-volatile-p (getf child :where))))
+            (unless conjuncts
+              (when (cte-expression-volatile-p where) (return))
+              (setf conjuncts (where-conjuncts where)))
+            (let ((all-pushed-p t))
+              (dolist (qual conjuncts)
+                (if (view-pushdown-comparison-p qual relation)
+                    (let ((translated (substitute-query-output-columns qual relation (getf child :targets))))
+                      (setf (getf child :where) (and-qual (getf child :where) translated)))
+                    (setf all-pushed-p nil)))
+              ;; Inner and cross joins cannot reintroduce rows rejected by the child.
+              (when all-pushed-p
+                (setf (getf prepared :where) nil)
+                (return)))))))))
 
 (defvar *inline-from-sql-set-routines-p* t)
 
@@ -265,6 +259,74 @@ of evaluation. Preserve the original tree if a negator is unavailable."
                   (unless negator (return-from normalize-join-negations qual))
                   (list* :binop negator (cddr term)))))))
     (walk qual nil)))
+
+(defun simplify-exists-prepared-query (prepared)
+  ;; Drop output work only when it cannot alter whether EXISTS returns a row.
+  ;; HAVING can reject even the implicit global group, so preserve its plan.
+  (when (and (not (getf prepared :set-operation))
+             (not (getf prepared :ctes))
+             (not (getf prepared :has-having))
+             (zerop (getf prepared :aggregate-count 0))
+             (not (getf prepared :set-functions))
+             (not (getf prepared :windows))
+             (not (getf prepared :offset))
+             (or (null (getf prepared :limit))
+                 (and (integerp (getf prepared :limit))
+                      (<= 1 (getf prepared :limit) +int8-max+))))
+    (setf (getf prepared :targets) nil
+          (getf prepared :order) nil
+          (getf prepared :distinct) nil
+          (getf prepared :distinct-on-indices) nil
+          (getf prepared :explicit-order-count) nil
+          (getf prepared :group-keys) nil
+          (getf prepared :aggregate-p) nil
+          (getf prepared :limit) nil
+          (getf prepared :with-ties-p) nil))
+  prepared)
+
+(defun plan-expression-subqueries (prepared)
+  "Plan subqueries in this query's own expressions. SELECT arms plan their own."
+  (let ((descriptors nil))
+    (labels ((visit (form walk)
+               (case (first form)
+                 (:outer-ref (values nil t))
+                 (:subplan
+                  (let ((descriptor (second form)))
+                    (funcall walk (sql-subplan-test descriptor))
+                    (pushnew descriptor descriptors :test #'eq))
+                  (values nil t))))
+             (expression (form)
+               (some-local-plan-expression #'visit form)))
+      (declare (dynamic-extent #'visit #'expression))
+      (visit-prepared-query-local-expressions #'expression prepared))
+    (setf (getf prepared :sublinks) (nreverse descriptors)))
+  (dolist (descriptor (getf prepared :sublinks))
+    (let ((child (sql-subplan-prepared descriptor)))
+      (when (eq (sql-subplan-kind descriptor) :exists)
+        (simplify-exists-prepared-query child))
+      (setf (sql-subplan-plan descriptor) (plan-prepared-select child)
+            (sql-subplan-depths descriptor) (prepared-query-outer-depths child))))
+  prepared)
+
+(defun plan-query-ctes (prepared)
+  ;; Recursive and volatile producers are shared even with NOT MATERIALIZED;
+  ;; otherwise policy and reference count determine whether readers share one.
+  (dolist (definition (getf prepared :ctes))
+    (setf (sql-cte-shared-p definition)
+          (or (getf (sql-cte-prepared definition) :recursive-cte)
+              (eq (sql-cte-materialized definition) :always)
+              (cte-query-volatile-p (sql-cte-prepared definition))
+              (and (not (eq (sql-cte-materialized definition) :never))
+                   (> (sql-cte-references definition) 1))))
+    (when (and (plusp (sql-cte-references definition)) (null (sql-cte-plan definition)))
+      (setf (getf (sql-cte-prepared definition) :skip-unused-window-validation)
+            (not (sql-cte-shared-p definition)))
+      (let ((*cte-pull-planning-p* t)
+            (*cte-retain-window-junk-p* (sql-cte-shared-p definition)))
+        (setf (sql-cte-plan definition) (plan-prepared-select (sql-cte-prepared definition)))))
+    (setf (sql-cte-dependencies definition)
+          (prepared-query-outer-depths (sql-cte-prepared definition))))
+  prepared)
 
 (defun plan-prepared-select (prepared &key outer-relations physical-only-p
                              &aux (*trigram-planning-context* (or *trigram-planning-context* prepared))

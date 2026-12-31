@@ -49,11 +49,24 @@
   kind prepared plan test depths grouped-contexts)
 
 (defun where-conjuncts (where)
-  "Return WHERE's top-level AND terms in source order."
-  (if (and where (eq (first where) :and))
-      (append (where-conjuncts (second where))
-              (where-conjuncts (third where)))
-      (if where (list where) nil)))
+  "Collect the top-level AND terms in order, copying only the result spine.
+SQL parses long conjunctions left-to-right. Recur on the left in tail position."
+  (labels ((prepend (node tail)
+             (declare (type list node tail))
+             (cond ((null node) tail)
+                   ((eq (first node) :and)
+                    (prepend (second node) (prepend (third node) tail)))
+                   (t (cons node tail)))))
+    (prepend where nil)))
+
+(defun and-qual (left right)
+  "Extend an optional predicate with an analyzed Boolean condition."
+  (if left (list :and left right :type :bool :typmod -1) right))
+
+(defun conjoin-quals (clauses &optional initial)
+  "Build a left-associated qualification without changing the order of tests."
+  (dolist (clause clauses initial)
+    (setf initial (and-qual initial clause))))
 
 (defun local-expression-operand-shape (tag)
   "Identify the executable operand layout for an analyzed expression tag."
@@ -600,6 +613,11 @@ local and outer-reference rewrites."
         ((and (vectorp form) (not (stringp form)))
          (list :vector (map 'list #'subquery-semantic-key form)))
         (t form)))
+
+(defun cte-definition-semantic-key (definition &optional (levels 1))
+  (list (sql-cte-name definition) (sql-cte-aliases definition)
+        (sql-cte-materialized definition)
+        (semantic-key-child-query (sql-cte-prepared definition) levels)))
 
 (defun reference-cte-semantic-key (definition levelsup)
   "Serialize a CTE definition at its declaration level."

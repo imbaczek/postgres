@@ -5,9 +5,7 @@
 (defun reorderable-inner-query-p (relations joins)
   (and (> (length relations) 1)
        (every (lambda (relation) (not (getf relation :virtual-p))) relations)
-       (every (lambda (join)
-                (member (getf join :type) '(:inner :cross)))
-              joins)))
+       (inner-joins-only-p joins)))
 
 (defun relation-path-candidates (prepared relation-index joined-indices)
   (let* ((relations (getf prepared :relations))
@@ -501,10 +499,7 @@ arithmetic that would otherwise run while building the hash table."
   (let ((quals (remove '(:bool t) (mapcar (lambda (join) (getf join :qual))
                                           (getf prepared :joins))
                        :test #'equal)))
-    (when quals
-      (reduce (lambda (left right)
-                (list :and left right :type :bool :typmod -1))
-              (rest quals) :initial-value (first quals)))))
+    (conjoin-quals quals)))
 
 (defun prepared-sorted-aggregate-p (prepared)
   "Choose sorted aggregation for non-count transitions or record group keys.
@@ -552,9 +547,6 @@ of C's is_simple_subquery, rather than claiming a complete equivalent."
                ((:const :bool :parameter) t)
                (:cast (constant-p (second form)))
                (otherwise nil)))
-           (nonnullable-p (query)
-             (every (lambda (join) (member (getf join :type) '(:inner :cross)))
-                    (getf query :joins)))
            (pullable-p (query)
              ;; Match the relevant fences in C is_simple_subquery.
              (and query
@@ -571,7 +563,7 @@ of C's is_simple_subquery, rather than claiming a complete equivalent."
                      (when (and cte (not (sql-cte-shared-p cte)))
                        (sql-cte-prepared cte))))))
            (record-constant-p (form query)
-             (when (nonnullable-p query)
+             (when (inner-joins-only-p (getf query :joins))
                (let ((sources (or (getf query :source-relations)
                                   (getf query :relations))))
                  (case (first form)
@@ -720,9 +712,7 @@ as well. A physical ordered limit can use the bounded top-N node."
       (let* ((conjuncts (where-conjuncts where))
              (residual (partial-index-residual-conjuncts (first paths) conjuncts)))
         (unless (eq residual conjuncts)
-          (setf where (when residual
-                        (reduce (lambda (left right) (list :and left right :type :bool :typmod -1))
-                                residual))))))
+          (setf where (conjoin-quals residual)))))
     (when where
       (when (and (literal-operator-expression-p where) (not (true-p (eval-expr where #()))))
         (setf input '(:result)))

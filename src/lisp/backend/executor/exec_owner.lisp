@@ -136,7 +136,7 @@ dynamic value. An explicit initializer gives each owner private state."
   (*subquery-outer-frames* nil) (*subquery-output-value* nil)
   (*subquery-instrumentation-depth* 0) (*cte-execution-context* nil)
   (*cte-open-states* :deferred)
-  (*cte-active-plan* nil) (*sql-open-iterators* (make-sql-iterator-registry))
+  (*active-query-plan* nil) (*sql-open-iterators* (make-sql-iterator-registry))
   (*query-executor-tables* nil) (*recursive-cte-worktables* nil)
   (*recursive-cte-generation-caches* nil) (*lateral-outer-environment* nil)
   *datum-origin-capture* (*query-row-origins* nil) *query-row-presence* *select-toast-demand*

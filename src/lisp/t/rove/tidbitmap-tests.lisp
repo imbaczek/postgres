@@ -375,8 +375,8 @@
                do (loop for bytes in '(65536 192 64 0)
                         for *query-work-memory-bytes* = bytes
                         for *query-plan-instrumentation-p* = :rows
-                        for *cte-active-plan* = (%make-query-plan :physical filter)
-                        for meta = (query-plan-metadata *cte-active-plan*)
+                        for *active-query-plan* = (%make-query-plan :physical filter)
+                        for meta = (query-plan-metadata *active-query-plan*)
                         do (map-query-plan-nodes
                             (lambda (part) (setf (gethash part meta) (make-plan-node-metadata))) filter)
                         do (let* ((iterator (make-physical-plan-iterator filter (list relation)))

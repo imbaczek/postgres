@@ -108,6 +108,44 @@ CTE definitions and expression subplans belong to their own plan domains."
     (map-query-plan-nodes (lambda (node) (push node nodes)) tree)
     (nreverse nodes)))
 
+(defvar *active-query-plan* nil)
+
+(defun inner-joins-only-p (joins)
+  (every (lambda (join) (member (getf join :type) '(:inner :cross))) joins))
+
+(defun query-plan-cte-definitions (plan)
+  (let ((result nil))
+    (dolist (node (collect-query-plan-nodes (query-plan-physical plan)) (nreverse result))
+      (when (eq (first node) :with-ctes)
+        (dolist (definition (second node))
+          (when (sql-cte-plan definition) (pushnew definition result :test #'eq)))))))
+
+(defun query-plan-cte-reference-plans (plan)
+  (remove-duplicates
+   (loop for relation in (getf (query-plan-prepared plan) :relations)
+         when (getf relation :cte-reference-plan) collect (getf relation :cte-reference-plan))
+   :test #'eq))
+
+(defun expression-subquery-relations (prepared)
+  (mapcan (lambda (descriptor)
+            (copy-list (getf (query-plan-prepared (sql-subplan-plan descriptor)) :relations)))
+          (getf prepared :sublinks)))
+
+(defun query-plan-expression-subplans (plan)
+  "Collect descriptors in physical execution expressions in discovery order."
+  (let ((descriptors nil))
+    (some-local-plan-expression
+     (lambda (form walk)
+       (declare (ignore walk))
+       (when (subquery-expression-p form)
+         (let ((descriptor (second form)))
+           (if (and (sql-subplan-p descriptor)
+                    (not (member descriptor descriptors :test #'eq)))
+               (progn (push descriptor descriptors) nil)
+               (values nil t)))))
+     (query-plan-physical plan))
+    (nreverse descriptors)))
+
 (defun rebase-select-plan-tree (tree offset)
   "Copy nested SELECT IR, rebasing relation handles but keeping local Var slots."
   (let ((copy (copy-tree tree)))

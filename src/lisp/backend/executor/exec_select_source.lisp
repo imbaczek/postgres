@@ -79,7 +79,7 @@ count the ordinality column before checking for too many aliases."
     (list :name (sql-cte-name definition) :alias alias :table table :offset offset
           :width (length (pg-class-columns table)) :columns (pg-class-columns table) :virtual-p t :origins targets
           :cte definition :cte-worktable (not (null (member definition *select-recursive-worktables* :test #'eq)))
-          :cte-filter nil :cte-reference-plan nil :cte-levelsup (- *select-cte-level* (sql-cte-owner-level definition)))))
+          :cte-reference-plan nil :cte-levelsup (- *select-cte-level* (sql-cte-owner-level definition)))))
 
 (defun prepare-derived-select-source (query alias offset preceding-scope &optional view)
   "Prepare a subquery once. Stored views already own their tuple descriptor."

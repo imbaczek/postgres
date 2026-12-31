@@ -48,7 +48,7 @@ use the ordinary iterator because they may retain input rows."
     (let* ((*select-toast-demand* demand)
            (*select-toast-slice-plan* slice-plan)
            (*toast-slice-current* nil)
-           (*cte-active-plan* plan)
+           (*active-query-plan* plan)
            (*select-terminal-sort-node* (and projected-only-p (query-plan-physical plan)))
            (node (query-plan-physical plan))
            (*terminal-routine-wire-demand* (when terminal-wire-p
@@ -88,7 +88,7 @@ use the ordinary iterator because they may retain input rows."
                 (let ((*select-toast-demand* demand)
                       (*select-toast-slice-plan* slice-plan)
                       (*toast-slice-current* nil)
-                      (*cte-active-plan* plan))
+                      (*active-query-plan* plan))
                   (multiple-value-bind (row present origins toast-context presence)
                       (funcall next)
                     (declare (ignore toast-context))

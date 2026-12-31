@@ -67,8 +67,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
          (build-left-p (getf join :build-left-p))
          (probe-width (when (member (getf join :type) '(:left :full)) (getf join :right-width)))
          (build-width (when (member (getf join :type) '(:right :full)) (getf join :left-width)))
-         (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
-                        (gethash node (query-plan-metadata *cte-active-plan*))))
+         (metadata (active-node-metadata node))
          (relations (hash-input-relations relations))
          (probe-key nil)
          (probe-node (third node))
@@ -106,9 +105,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
                                       (make-array (+ (getf join :left-width) (getf join :right-width)))))
                     :estimated-build-bytes (getf join :estimated-build-bytes)
                     :estimated-build-rows (getf join :estimated-build-rows)
-                    :stats (when metadata
-                             (or (plan-node-metadata-hash-join-stats metadata)
-                                 (setf (plan-node-metadata-hash-join-stats metadata) (make-hash-join-stats))))
+                    :stats (ensure-hash-join-stats metadata)
                     :residual (or pair-test (when qual
                                               (lambda (row)
                                                 (let ((matched (if test (funcall test row)
@@ -336,8 +333,7 @@ The ordered scan may stop as soon as the preserved input runs out."
 (defun make-physical-join-iterator (node relations &optional count-only-p reuse-row-p borrow-text-p)
   ;; Capture fresh outer parameters on a miss (cf. ExecReScanIndexScan).
   (let* ((join (second node))
-         (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
-                        (gethash node (query-plan-metadata *cte-active-plan*))))
+         (metadata (active-node-metadata node))
          (prefix (when (getf join :qual-prefix-width) *from-item-prefix*)))
     (if (physical-join-rescans-inner-p (second node) (fourth node))
         (multiple-value-bind (offset index-kind scan key) (join-probe-binding join (fourth node) relations)

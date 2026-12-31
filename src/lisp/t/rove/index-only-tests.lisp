@@ -770,14 +770,14 @@ so a missing group or misplaced terminator reverses the comparison."
   (let* ((relation (list :table table :path path :columns (pg-class-columns table) :offset 0 :width 2))
          (relations (list relation))
          (node (select-scan-plan-form 0 relation path t))
-         (*cte-active-plan* (%make-query-plan :physical node))
+         (*active-query-plan* (%make-query-plan :physical node))
          (*sql-open-iterators* (make-sql-iterator-registry))
          (*iterator-index-scan-domain-p* t)
          (*query-plan-instrumentation-p* :rows)
          (metadata (make-plan-node-metadata)))
-    (setf (gethash node (query-plan-metadata *cte-active-plan*)) metadata)
+    (setf (gethash node (query-plan-metadata *active-query-plan*)) metadata)
     (call-with-select-index-lease-domain
-     (query-plan-index-relfilenodes *cte-active-plan* relations)
+     (query-plan-index-relfilenodes *active-query-plan* relations)
      (lambda ()
        (let ((iterator (make-select-scan-iterator node relations)))
          (unwind-protect

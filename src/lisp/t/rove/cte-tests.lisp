@@ -196,6 +196,32 @@
 (rove:deftest cte-replay-generated-interleaving
     (unit-check-property 'cte-replay-readers-share-prefix))
 
+(cl-spec:defproperty conjunctions-preserve-source-order
+    ((width (range integer 0 128)) (split (range integer 0 128)))
+  (:about and-qual conjoin-quals where-conjuncts)
+  (:trials (:normal 130))
+  (let* ((terms (loop for index below width
+                      collect (list :or (list :bool (oddp index)) (list :col index))))
+         (cut (min split width))
+         (left (conjoin-quals (subseq terms 0 cut)))
+         (right (reduce (lambda (term rest) (if rest (and-qual term rest) term))
+                        (nthcdr cut terms) :from-end t :initial-value nil))
+         (tree (if right (and-qual left right) left))
+         (before (copy-tree tree))
+         (result (where-conjuncts tree)))
+    (and (= width (length result))
+         (every #'eq terms result)
+         (equal (conjoin-quals result '(:bool t))
+                (reduce (lambda (a b) (list :and a b :type :bool :typmod -1))
+                        terms :initial-value '(:bool t)))
+         (progn (when result (setf (first result) :changed)) (equal before tree)))))
+
+(rove:deftest query-filters-keep-their-original-terms
+    (unit-check-property 'conjunctions-preserve-source-order)
+  (let ((terms (loop for i below 4096 collect (list :col i))))
+    (rove:ok (equal terms (where-conjuncts (conjoin-quals terms)))))
+  (rove:ok (equal '((:bool t)) (where-conjuncts '(:and nil (:and (:bool t) nil))))))
+
 (rove:deftest cte-basic-query-results
     (dolist (case '(("WITH q AS (SELECT 7 AS x) SELECT x FROM q" ((7)))
                     ("WITH q(x) AS (SELECT 7) SELECT a.x,b.x FROM q a CROSS JOIN q b" ((7 7)))
@@ -203,6 +229,18 @@
                     ("WITH q AS (SELECT 1 AS x) SELECT (WITH q AS (SELECT 2 AS x) SELECT x FROM q),x FROM q" ((2 1)))
                     ("WITH q AS MATERIALIZED (SELECT 10/(2-d.x) AS x FROM (SELECT 1 AS x UNION ALL SELECT 2) d) SELECT x FROM q LIMIT 1" ((10)))))
       (rove:ok (equal (subquery-test-rows (first case)) (second case)) (first case))))
+
+(rove:deftest cte-pushdown-respects-offset-without-limit
+    (dolist (offset '(0 1 4))
+      (let* ((sql (format nil "WITH s AS NOT MATERIALIZED
+                                  (SELECT i AS n FROM generate_series(1,4) g(i) ORDER BY i OFFSET ~d)
+                               SELECT n FROM s WHERE n > 1 ORDER BY n" offset))
+             (plan (plan-select-query (first (parse-statements sql))))
+             (reference (first (query-plan-cte-reference-plans plan))))
+        (rove:ok (eq :limit (first (query-plan-physical reference))))
+        (rove:ok (not (find :filter (collect-query-plan-nodes (query-plan-physical reference)) :key #'first)))
+        (rove:ok (equal (if (= offset 4) nil '((2) (3) (4)))
+                        (subquery-test-rows sql)) sql))))
 
 (rove:deftest cte-cursors-cover-existing-select-operators
     (dolist (sql '("SELECT d.x FROM (SELECT 3 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) d ORDER BY d.x LIMIT 2"

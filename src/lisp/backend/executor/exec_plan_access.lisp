@@ -16,6 +16,14 @@
     (check-physical-scan-relation node
                                   (and (integerp index) (<= 0 index) (nth index registered-relations)))))
 
+(defun subquery-registered-relations (plan)
+  (mapcar
+   (lambda (relation)
+     (or (find (getf relation :registration-id) *subquery-registered-relations*
+               :key (lambda (candidate) (getf candidate :registration-id)) :test #'eq)
+         (error "Subquery relation was not registered by its statement")))
+   (getf (query-plan-prepared plan) :relations)))
+
 (defun physical-index-scan-parameter (node)
   (seventh node))
 
