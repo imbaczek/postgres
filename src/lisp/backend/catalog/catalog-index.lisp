@@ -120,7 +120,7 @@ the policy for new values. External values have already been detoasted
 and checked by the heap reader before index encoding."
   (or (heap-compressed-varlena-p physical)
       (and (heap-external-varlena-p physical)
-           (< (logand (heap-external-varlena-external-info physical) #x3fffffff)
+           (< (heap-external-varlena-stored-size physical)
               (- (heap-external-varlena-raw-size physical) 4)))))
 
 (defun index-compression-payload (column value &key key inherited)

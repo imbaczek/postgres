@@ -1981,7 +1981,7 @@
              (loop for xmax in '(41 43 42) for id from 1
                    for value = (make-array 3000 :element-type '(unsigned-byte 8) :initial-element id)
                    for pointer = (toast-store-value-unlocked old-toast value id 41 id)
-                   do (toast-delete-value-unlocked old-toast pointer xmax id)
+                   do (toast-delete-values-unlocked old-toast (list pointer) xmax id)
                       (heap-page-add-tuple page (form-heap-tuple (vector pointer) columns 41 xmax id 0 0) 0 nil))))
          (wal-buffer-write 7310 0 page)
          (wal-commit-maintenance)

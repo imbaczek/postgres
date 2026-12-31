@@ -255,8 +255,7 @@ may omit attributes needed for cleanup, including dropped columns."
                         append (let* ((limit (+ offset (nth-value 2 (page-get-lp page offnum))))
                                       (row (deform-heap-tuple page toast-columns :metadata :none
                                                                                  :start offset :limit limit)))
-                                 (loop for value across row
-                                       when (heap-external-varlena-p value) collect value))))))
+                                 (toast-pointers-for-deletion row))))))
         (values (publish-heap-claims relfilenode block page items xid cid nil moving-p) pointers)))))
 
 (defun heapam-set-ctid (relfilenode block offnum ctid-block ctid-offnum)

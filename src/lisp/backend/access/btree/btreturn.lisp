@@ -133,23 +133,6 @@ validating the magnitude and the exact division of any group padding."
                            start)))))))
         (otherwise (bad))))))
 
-(defun btree-validate-fixed-image-key (page start limit value type)
-  "Validate a normalized fixed key against the row image without allocating
-an encoded key, then return the next byte. Float signs and interval fields
-retain their image values."
-  (when (eq value +null+)
-    (unless (and (< start limit) (zerop (aref page start)))
-      (ereport "XX001" "index key does not match return tuple"))
-    (return-from btree-validate-fixed-image-key (1+ start)))
-  (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
-    (let ((end (+ start 1 width)))
-      (unless (and (<= end limit) (= (aref page start) tag)
-                   (loop for pos from (1+ start) below end
-                         for shift from (* 8 (1- width)) downto 0 by 8
-                         always (= (aref page pos) (ldb (byte 8 shift) bits))))
-        (ereport "XX001" "index key does not match return tuple"))
-      end)))
-
 (defun btree-return-key-values (page start limit fields row &optional image)
   "Scatter key components into heap slots. Pair numeric keys with the
 scale at their own position in the typed image, even when two index
@@ -162,7 +145,8 @@ positions name the same column. Other normalized keys have full images."
                   (multiple-value-bind (value next) (btree-return-numeric page start limit (svref image pos))
                     (setf (svref row slot) value start next)))
                  ((member type '(:float4 :float8 :interval))
-                  (setf start (btree-validate-fixed-image-key page start limit (svref row slot) type)))
+                  (setf start (or (match-fixed-index-key-component page start limit (svref row slot) type)
+                                  (ereport "XX001" "index key does not match return tuple"))))
                  (t
                   (let* ((encoded (encode-index-key (list (svref row slot)) (list type)))
                          (size (length encoded)))

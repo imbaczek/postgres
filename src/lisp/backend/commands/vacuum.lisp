@@ -406,9 +406,7 @@ external compressed values after discarding any dropped columns."
             (with-write-lock
               (let ((physical (encode)))
                 (unless (zerop xmax)
-                  (loop for value across physical
-                        when (heap-external-varlena-p value)
-                          do (toast-delete-value-unlocked toast value xmax cid)))
+                  (toast-delete-values-unlocked toast (toast-pointers-for-deletion physical) xmax cid))
                 physical)))
           (encode)))))
 

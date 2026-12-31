@@ -179,6 +179,23 @@ the parent, while following a one skips the parent and the zero subtree."
         do (setf (aref key offset) (ldb (byte 8 shift) bits)))
   key)
 
+(declaim (inline match-fixed-index-key-component))
+
+(defun match-fixed-index-key-component (key start limit value type)
+  "Return the next byte when KEY encodes VALUE at START, or NIL on mismatch.
+Compare normalized bits in place so TOAST and index-only scans can check
+an existing key without allocating an encoded copy."
+  (when (eq value +null+)
+    (return-from match-fixed-index-key-component
+      (and (< start limit) (zerop (aref key start)) (1+ start))))
+  (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
+    (let ((end (+ start 1 width)))
+      (and (<= end limit) (= (aref key start) tag)
+           (loop for pos from (1+ start) below end
+                 for shift from (* 8 (1- width)) downto 0 by 8
+                 always (= (aref key pos) (ldb (byte 8 shift) bits)))
+           end))))
+
 (defun encode-single-index-component (value type &optional scratch)
   "Encode common standalone keys directly, returning NIL for the general path."
   (unless (eq value +null+)

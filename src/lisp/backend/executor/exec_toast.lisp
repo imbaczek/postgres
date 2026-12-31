@@ -149,55 +149,37 @@ row can carry a physical datum across a concurrent-update recheck."
                        (aref source (1- slot))))))
         result))))
 
-(defun delete-toast-pointers (table pointers xid cid)
-  "Delete external values from versions already claimed by this transaction.
-Detach scan leases before acquiring the TOAST index lock."
-  (when pointers
-    (let* ((toast (pg-class-toast table))
-           (nodes (toast-storage-nodes toast))
-           (index (second nodes)))
-      (unless toast
-        (ereport "XX001" "external value has no owning TOAST relation"))
-      (detach-select-index-scans)
-      (with-btree-relation-locks ((list index))
-        (with-catalog-read-lock
-          (ensure-current-table table)
-          (unless (toast-storage-current-p table toast nodes)
-            (ereport "40001" "TOAST relation changed during deletion")))
-        ;; The locked group changes heap chunks only.
-        (let ((workspace (when (cdr pointers)
-                           (make-btree-prefix-scan-workspace index))))
-          (dolist (pointer pointers)
-            (toast-delete-value-unlocked toast pointer xid cid workspace)))))))
+(defun call-with-toast-delete-lease (table function)
+  "Detach scan leases before acquiring the TOAST index writer lock,
+then recheck the heap and index identities captured before admission."
+  (let* ((toast (pg-class-toast table))
+         (nodes (toast-storage-nodes toast)))
+    (unless toast (ereport "XX001" "external value has no owning TOAST relation"))
+    (detach-select-index-scans)
+    (with-btree-relation-locks ((list (second nodes)))
+      (with-catalog-read-lock
+        (ensure-current-table table)
+        (unless (toast-storage-current-p table toast nodes)
+          (ereport "40001" "TOAST relation changed during deletion")))
+      (funcall function toast))))
 
-(defconstant +toast-delete-batch-chunks+ 64
-  "Estimated chunk budget per TOAST lock acquisition during batched DELETE.")
+(defun delete-toast-pointers (table pointers xid cid)
+  "Keep one writer lease for a claimed parent tuple."
+  (when pointers
+    (call-with-toast-delete-lease
+     table (lambda (toast) (toast-delete-values-unlocked toast pointers xid cid)))))
 
 (defun delete-batched-toast-pointers (table pointers xid cid)
-  "Share a TOAST index lock over a bounded chunk budget.
-Raw size bounds stored size. Give a value above the budget its own lock
-acquisition, as scalar deletion does."
-  (let ((pending nil)
-        (chunks 0))
-    (flet ((flush ()
-             (when pending
-               (check-for-interrupts)
-               (delete-toast-pointers table (nreverse pending) xid cid)
-               (setf pending nil chunks 0))))
-      (dolist (pointer pointers)
-        (let ((estimated-chunks (ceiling (heap-external-varlena-raw-size pointer) +toast-oid-chunk-size+)))
-          (when (> (+ estimated-chunks chunks) +toast-delete-batch-chunks+)
-            (flush))
-          (push pointer pending)
-          (incf chunks estimated-chunks)))
-      (flush))))
+  "Yield the TOAST index between bounded groups from a page of claimed parents."
+  (map-toast-delete-batches
+   pointers
+   (lambda (batch)
+     (check-for-interrupts)
+     (call-with-toast-delete-lease
+      table (lambda (toast) (toast-delete-batch-unlocked toast batch xid cid))))))
 
 (defun delete-tuple-toast-values (table tuple xid cid &optional reuse)
   "Mark the physical external attributes of a claimed parent tuple deleted.
 TUPLE must still contain its physical pointers, since materialization replaces
 them with SQL values. The transaction must abort on partial failure."
-  (let ((pointers (loop for pointer across (htup-values tuple) for i from 0
-                        when (and (heap-external-varlena-p pointer)
-                                  (not (and reuse (aref reuse i))))
-                          collect pointer)))
-    (delete-toast-pointers table pointers xid cid)))
+  (delete-toast-pointers table (toast-pointers-for-deletion (htup-values tuple) reuse) xid cid))

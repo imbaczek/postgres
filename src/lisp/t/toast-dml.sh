@@ -892,6 +892,22 @@ if run -c "insert into toast_json values (2, '{invalid}')" >/dev/null 2>&1; then
     exit 1
 fi
 binary_hex=$(awk 'BEGIN { for (i=0;i<1500;i++) printf "00ff" }')
+# Adjacent values share TOAST pages. Roll back the grouped header edits,
+# then delete one neighbor for real and let VACUUM reclaim its chunks.
+run -c 'create table toast_undo (id int, v bytea)' \
+    -c 'alter table toast_undo alter column v set storage external' \
+    -c "insert into toast_undo values (1, '\x01$binary_hex'), (2, '\x02$binary_hex'),
+                                    (3, '\x03$binary_hex'), (4, '\x04$binary_hex')"
+[ "$(run -c 'begin' -c 'savepoint undo_chunks' -c 'delete from toast_undo where id < 4' \
+        -c 'select id from toast_undo' -c 'rollback to undo_chunks' \
+        -c 'delete from toast_undo where id = 2 returning id' -c 'commit')" = '4
+2' ]
+run -c 'vacuum toast_undo'
+[ "$(run -c "select id, substr(v,1,1), substr(v,2,3000) = '\x$binary_hex'::bytea
+              from toast_undo order by id")" = '1|\x01|t
+3|\x03|t
+4|\x04|t' ]
+run -c 'drop table toast_undo'
 bytea_escape=$(printf '%s' '\000\\\177\200\377 A')
 [ "$(run -c "set bytea_output = escape; select '\\x005c7f80ff2041'::bytea")" = "$bytea_escape" ]
 [ "$(run -c "set bytea_output = escape; select '\\x005c7f80ff2041'::bytea::text")" = "$bytea_escape" ]

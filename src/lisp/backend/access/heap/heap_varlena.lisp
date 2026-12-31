@@ -61,6 +61,12 @@ the next write to SLOT. The caller handles TOAST and compression."
              (text-scratch (heap-encode-text-with-scratch value text-scratch slot))
              (t (string->bytes value)))))))
 
+(declaim (inline heap-external-varlena-stored-size))
+
+(defun heap-external-varlena-stored-size (pointer)
+  "Read the external byte count without the compression method bits."
+  (logand (heap-external-varlena-external-info pointer) #x3fffffff))
+
 (defun heap-encode-external-varlena (pointer)
   "Return a fresh little-endian physical descriptor, validating field widths.
 The external header and tag precede unaligned fields; no TOAST semantic
@@ -118,56 +124,11 @@ NIL and the same end without allocating the descriptor."
   "The byte count of a varlena datum for callers that need only its size."
   (size 0 :type fixnum :read-only t))
 
-(defun toast-assemble-chunks (chunks size chunk-size &key (offset 0) (length (- size offset))
-                                                       validate-only)
-  "Validate the selected TOAST chunks and return a fresh copy of the requested slice.
-CHUNKS contains ordered (sequence . octet-vector) pairs covering the slice.
-VALIDATE-ONLY performs the same bounds, sequence, octet and length checks,
-returns NIL, and does not allocate the result vector. In this mode, a chunk
-may provide the validated byte length of an inline datum instead of its data."
-  (unless (and (typep size '(integer 0 1073741823))
-               (typep chunk-size '(integer 1 *))
-               (typep offset '(integer 0 *))
-               (typep length '(integer 0 *))
-               (<= (+ offset length) size))
-    (error "Invalid TOAST slice bounds"))
-  (unless (and (listp chunks)
-               (or (null chunks)
-                   (handler-case (list-length chunks) (type-error () nil))))
-    (ereport "XX001" "invalid TOAST chunk list"))
-  (let* ((total (ceiling size chunk-size))
-         (first (floor offset chunk-size))
-         (last (if (zerop length) (1- first) (floor (1- (+ offset length)) chunk-size)))
-         (expected first))
-    (dolist (chunk chunks)
-      (unless (consp chunk)
-        (ereport "XX001" "invalid TOAST chunk"))
-      (let* ((sequence (car chunk))
-             (data (cdr chunk))
-             (expected-size (if (= expected (1- total))
-                                (- size (* expected chunk-size))
-                                chunk-size)))
-        (unless (and (eql sequence expected) (<= expected last)
-                     (if (and validate-only (heap-inline-octet-count-p data))
-                         (= (heap-inline-octet-count-size data) expected-size)
-                         (and (vectorp data)
-                              (= (length data) expected-size)
-                              (or (typep data '(vector (unsigned-byte 8)))
-                                  (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)))))
-          (ereport "XX001" "invalid TOAST chunk ~a" sequence))
-        (incf expected)))
-    (unless (= expected (1+ last))
-      (ereport "XX001" "missing TOAST chunk ~a" expected))
-    (unless validate-only
-      (let ((result (make-array length :element-type '(unsigned-byte 8))))
-        (dolist (chunk chunks)
-          (let* ((chunk-start (* (car chunk) chunk-size))
-                 (copy-start (max offset chunk-start))
-                 (copy-end (min (+ offset length) (+ chunk-start (length (cdr chunk))))))
-            (replace result (cdr chunk) :start1 (- copy-start offset)
-                                        :start2 (- copy-start chunk-start)
-                                        :end2 (- copy-end chunk-start))))
-        result))))
+(defun toast-pointers-for-deletion (values &optional reuse)
+  "Collect physical pointers in column order, skipping values kept by an update."
+  (loop for pointer across values for i from 0
+        when (and (heap-external-varlena-p pointer) (not (and reuse (aref reuse i))))
+          collect pointer))
 
 #+sbcl
 (declaim (sb-ext:maybe-inline heap-inline-varlena-range))

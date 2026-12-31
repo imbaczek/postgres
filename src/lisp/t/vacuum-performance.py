@@ -187,7 +187,8 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             )
         _, _, ready_rss_kib = SUPPORT["resources"](pid)
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
-                          capture_allocations=measure_allocations, capture_gc=measure_gc, capture_io=measure_io,
+                           capture_allocations=measure_allocations, capture_gc=measure_gc, capture_io=measure_io,
+                           capture_wal=measure_wal,
                           cluster_pid=cluster_pid, ready_rss_kib=ready_rss_kib)
         if measure_setup:
             measure("setup_insert", partial(populate, case=case, rows=rows))
@@ -203,9 +204,9 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             connection.query("CHECKPOINT")
 
         def measure_first_vacuum(phase, sql):
-            measure(phase, sql, capture_wal=measure_wal)
+            measure(phase, sql)
             if measure_checkpoint:
-                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+                measure("checkpoint_after", "CHECKPOINT")
 
         if freeze:
             catalog = (
@@ -218,7 +219,7 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             assert after > before, (case, before, after)
             assert pages > 0 and all_frozen == pages, (case, pages, all_frozen)
             if repeat_freeze:
-                measure("vacuum_freeze_repeat", "VACUUM (FREEZE) public.vacuum_probe", capture_wal=measure_wal)
+                measure("vacuum_freeze_repeat", "VACUUM (FREEZE) public.vacuum_probe")
                 repeated, repeat_pages, repeat_frozen = map(int, connection.query(catalog)[0])
                 assert repeated >= after, (case, after, repeated)
                 assert (repeat_pages, repeat_frozen) == (pages, all_frozen), (
@@ -343,7 +344,7 @@ def main():
     mode.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
     mode.add_argument("--full", action="store_true", help="measure VACUUM (FULL) and verify a new heap filenode")
     parser.add_argument("--measure-wal", action="store_true",
-                        help="report WAL insert-position advance for each vacuum phase")
+                        help="report WAL insert-position advance for every measured phase, including setup")
     probes = parser.add_mutually_exclusive_group()
     probes.add_argument("--measure-gc", action="store_true",
                         help="report Lisp GC CPU alongside total CPU and allocation")

@@ -505,16 +505,33 @@
              "a horizon exactly at the minimum-age target is inclusive")))
 
 (cl-spec:defproperty unit-toast-chunks-roundtrip
-    ((payload unit-octet-vector)
-     (chunk-size (range integer 1 24)))
-  (:about toast-assemble-chunks)
+    ((size (range integer 1 8000))
+     (start (range integer 0 8000))
+     (amount (range integer 0 8000))
+     (seed (range integer 0 65535)))
+  (:about toast-chunk-valid-p toast-copy-slice-chunk toast-check-chunk-key)
   (:trials (:normal 200))
-  (let ((chunks
-          (loop for start from 0 below (length payload) by chunk-size
-                for sequence from 0
-                collect (cons sequence (subseq payload start (min (length payload)
-                                                                  (+ start chunk-size)))))))
-    (equalp payload (toast-assemble-chunks chunks (length payload) chunk-size))))
+  (let* ((payload (make-array size :element-type '(unsigned-byte 8)))
+         (begin (mod start (1+ size)))
+         (end (min size (+ begin amount)))
+         (result (make-array (- end begin) :element-type '(unsigned-byte 8)))
+         (width +toast-oid-chunk-size+)
+         (id (1+ seed)))
+    (dotimes (i size)
+      (setf (aref payload i) (logand #xff (logxor seed i (ash i -8)))))
+    (and (loop for offset from 0 below size by width
+               for sequence from 0
+               for stop = (min size (+ offset width))
+               for data = (subseq payload offset stop)
+               for key = (encode-index-key (list id sequence) '(:oid :int4))
+               always (and (= sequence (toast-check-chunk-key (vector id sequence data) key id))
+                           (toast-chunk-valid-p sequence data sequence size)
+                           (toast-chunk-valid-p sequence (make-heap-inline-octet-count (length data))
+                                                sequence size t)
+                           (not (toast-chunk-valid-p sequence data (1+ sequence) size))
+                           (or (<= stop begin) (>= offset end)
+                               (toast-copy-slice-chunk result begin end data sequence))))
+         (equalp result (subseq payload begin end)))))
 
 (rove:deftest generated-unit-toast-chunks
     (unit-check-property 'unit-toast-chunks-roundtrip))

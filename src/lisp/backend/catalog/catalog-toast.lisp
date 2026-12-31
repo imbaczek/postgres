@@ -141,10 +141,11 @@ out of the I/O path and advance the hint only if it is still current."
 (defun toast-pointer-storage-size (toast pointer)
   "Validate POINTER ownership and size fields and return stored and raw sizes."
   (let* ((info (heap-external-varlena-external-info pointer))
-         (size (logand info #x3fffffff))
+         (size (heap-external-varlena-stored-size pointer))
          (method (ash info -30))
          (raw (heap-external-varlena-raw-size pointer)))
     (unless (and (= (heap-external-varlena-id-width pointer) 4)
+                 (typep (heap-external-varlena-value-id pointer) '(integer 1 4294967295))
                  (= (heap-external-varlena-relation-id pointer) (pg-toast-oid toast))
                  (typep raw '(integer 5 1073741823))
                  (<= 1 size (- raw 4))
@@ -349,38 +350,47 @@ must abort after errors."
             (toast-store-value-unlocked toast (aref payloads index) nil xid cid)))
     physical))
 
+(defun toast-check-chunk-key (values key id)
+  "Check the complete index key against its heap row and return the sequence."
+  (let* ((sequence (aref values 1))
+         (limit (length key))
+         (next (and (eql (aref values 0) id)
+                    (match-fixed-index-key-component key 0 limit id :oid))))
+    (unless (and next (typep sequence '(signed-byte 32))
+                 (eql limit (match-fixed-index-key-component key next limit sequence :int4)))
+      (ereport "XX001" "TOAST index points to the wrong chunk"))
+    sequence))
+
+(defun toast-chunk-valid-p (sequence data expected size &optional length-only)
+  "Check the sequence and exact stored length, including a full last chunk.
+Only deletion may substitute a checked inline byte count for the payload."
+  (let ((remaining (- size (* expected +toast-oid-chunk-size+))))
+    (and (eql expected sequence) (plusp remaining)
+         (let ((needed (min remaining +toast-oid-chunk-size+)))
+           (if (and length-only (heap-inline-octet-count-p data))
+               (= (heap-inline-octet-count-size data) needed)
+               (and (vectorp data) (= (length data) needed)
+                    (or (typep data '(vector (unsigned-byte 8)))
+                        (every (lambda (octet) (typep octet '(unsigned-byte 8))) data))))))))
+
 (defun toast-map-value-chunks-unlocked (toast pointer size function)
   "Validate and visit every visible indexed chunk under the caller's index lease."
-  (let* ((id (heap-external-varlena-value-id pointer))
-         (index-node (pg-toast-index-relfilenode toast))
-         (heap-node (pg-toast-relfilenode toast))
-         (expected 0)
-         (total (ceiling size +toast-oid-chunk-size+)))
+  (let ((id (heap-external-varlena-value-id pointer))
+        (heap-node (pg-toast-relfilenode toast))
+        (expected 0))
     (btree-map-prefix-entries-unlocked
-     index-node (encode-index-key (list id) '(:oid))
+     (pg-toast-index-relfilenode toast) (encode-single-index-component id :oid)
      (lambda (entry)
-       (let ((tuple (heapam-get-tuple heap-node (second entry) (third entry)
-                                      *toast-chunk-columns* t)))
+       (let ((tuple (heapam-get-tuple heap-node (second entry) (third entry) *toast-chunk-columns* t)))
          (when tuple
            (let* ((values (htup-values tuple))
-                  (chunk-id (aref values 0))
-                  (sequence (aref values 1))
-                  (data (aref values 2))
-                  (expected-size (if (= expected (1- total))
-                                     (- size (* expected +toast-oid-chunk-size+))
-                                     +toast-oid-chunk-size+)))
-             (unless (and (= chunk-id id)
-                          (equalp (first entry) (toast-chunk-key chunk-id sequence)))
-               (ereport "XX001" "TOAST index points to the wrong chunk"))
-             (unless (and (eql sequence expected) (< expected total)
-                          (vectorp data)
-                          (or (typep data '(vector (unsigned-byte 8)))
-                              (every (lambda (octet) (typep octet '(unsigned-byte 8))) data))
-                          (= (length data) expected-size))
+                  (sequence (toast-check-chunk-key values (first entry) id))
+                  (data (aref values 2)))
+             (unless (toast-chunk-valid-p sequence data expected size)
                (ereport "XX001" "invalid TOAST chunk ~a" sequence))
              (funcall function data expected)
              (incf expected))))))
-    (unless (= expected total)
+    (unless (= expected (ceiling size +toast-oid-chunk-size+))
       (ereport "XX001" "missing TOAST chunk ~a" expected)))
   (values))
 
@@ -506,6 +516,33 @@ Like PostgreSQL toast_raw_datum_size, this does not inspect TOAST chunks."
          (write-char character output)))
      :index-reader index-reader)))
 
+(defun toast-read-slice-chunk (heap-node index-node id sequence size)
+  "Fetch exactly one visible chunk of an uncompressed slice.
+Use a point lookup so corruption outside the requested slice stays untouched."
+  (let ((row nil))
+    (dolist (tid (btree-search-unlocked index-node (toast-chunk-key id sequence)))
+      (let ((tuple (heapam-get-tuple heap-node (car tid) (cdr tid) *toast-chunk-columns* t)))
+        (when tuple
+          (when row (ereport "XX001" "missing or duplicate TOAST chunk"))
+          (setf row (htup-values tuple)))))
+    (unless row (ereport "XX001" "missing or duplicate TOAST chunk"))
+    (let ((bytes (aref row 2)))
+      (unless (and (eql (aref row 0) id) (typep bytes '(vector (unsigned-byte 8)))
+                   (toast-chunk-valid-p (aref row 1) bytes sequence size))
+        (ereport "XX001" "invalid TOAST chunk"))
+      bytes)))
+
+(defun toast-copy-slice-chunk (result begin end bytes sequence)
+  "Copy the intersection of one validated chunk with [BEGIN, END)."
+  (declare (type (simple-array (unsigned-byte 8) (*)) result)
+           (type (vector (unsigned-byte 8)) bytes)
+           (type (integer 0 1073741823) begin end sequence))
+  (let* ((start (* sequence +toast-oid-chunk-size+))
+         (from (max begin start)))
+    (replace result bytes :start1 (- from begin)
+                          :start2 (- from start)
+                          :end2 (min (length bytes) (- end start)))))
+
 (defun toast-fetch-value-slice (toast pointer snapshot start length
                                 &key (index-reader #'call-with-btree-relation-read-lock))
   "Fetch up to LENGTH bytes from START, clamped to the logical value.
@@ -523,8 +560,6 @@ Empty slices return without checking chunk contents, for either storage form."
            (begin (min start raw-size))
            (end (min raw-size (+ begin length)))
            (result nil))
-      (unless (typep id '(integer 1 4294967295))
-        (ereport "XX001" "invalid TOAST pointer"))
       (when (= begin end)
         (return-from toast-fetch-value-slice (make-array 0 :element-type '(unsigned-byte 8))))
       (when compressed-p
@@ -537,80 +572,104 @@ Empty slices return without checking chunk contents, for either storage form."
                (lambda ()
                  (loop for sequence from (floor begin +toast-oid-chunk-size+)
                          to (floor (1- end) +toast-oid-chunk-size+)
-                       for key = (toast-chunk-key id sequence)
-                       for tids = (btree-search-unlocked index-node key)
-                       do (let* ((tuples (loop for tid in tids
-                                               for tuple = (heapam-get-tuple heap-node (car tid) (cdr tid)
-                                                                             *toast-chunk-columns* t)
-                                               when tuple collect tuple))
-                                 (tuple (first tuples)))
-                            (unless (= (length tuples) 1)
-                              (ereport "XX001" "missing or duplicate TOAST chunk"))
-                            (let* ((values (htup-values tuple))
-                                   (bytes (aref values 2))
-                                   (chunk-start (* sequence +toast-oid-chunk-size+))
-                                   (expected (min +toast-oid-chunk-size+ (- size chunk-start))))
-                              (unless (and (eql (aref values 0) id)
-                                           (eql (aref values 1) sequence)
-                                           (typep bytes '(vector (unsigned-byte 8)))
-                                           (= (length bytes) expected))
-                                (ereport "XX001" "invalid TOAST chunk"))
-                              (let ((from (max begin chunk-start))
-                                    (to (min end (+ chunk-start expected))))
-                                (replace result bytes :start1 (- from begin)
-                                                      :start2 (- from chunk-start)
-                                                      :end2 (- to chunk-start))))))))
+                       for bytes = (toast-read-slice-chunk heap-node index-node id sequence size)
+                       do (toast-copy-slice-chunk result begin end bytes sequence))))
       result)))
 
-(defun toast-delete-value-unlocked (toast pointer xid cid &optional prefix-workspace)
-  "Mark the chunks referenced by POINTER deleted by XID and CID.
-The caller must own the parent tuple and hold the TOAST index writer lock
-throughout this call. Readers keep the parent's snapshot active while
-fetching an external value. The snapshot protects it even after deletion.
-
-Validate the complete chunk sequence before marking any tuple.  An existing
-aborted XMAX is replaced. This XID's own XMAX is left unchanged, making a
-repeat deletion idempotent.  Any other nonzero XMAX signals a conflict.  If an
-error occurs after marking begins, the caller must abort the transaction so a
-partial deletion cannot commit."
+(defun toast-plan-chunk-deletion (toast pointer xid prefix-workspace)
+  "Validate every chunk before returning new claims in index order.
+Read the complete prefix before borrowing a heap page. Preserve the priority
+of index, ownership and deletion conflicts over a malformed chunk sequence.
+Only a previous aborted deletion may be overwritten."
   (let* ((size (toast-pointer-storage-size toast pointer))
          (id (heap-external-varlena-value-id pointer))
          (index-node (pg-toast-index-relfilenode toast))
-         (heap-node (pg-toast-relfilenode toast))
-         (chunks nil)
+         (expected 0)
+         (invalid nil)
          (tids nil))
     (unless (buf-has-at-least-nblocks-p index-node 2)
       (ereport "XX001" "TOAST index is missing"))
-    (call-with-buf-read-page-cache
-     heap-node
-     (lambda (read-page)
-       (dolist (entry (btree-prefix-entries-unlocked
-                       index-node (encode-index-key (list id) '(:oid)) prefix-workspace))
-         (let* ((block (second entry))
-                (offnum (third entry))
-                (page (funcall read-page block))
-                (tuple (when page
-                         (heapam-deform-page-item page block offnum *toast-chunk-columns* t '(2)))))
-           (when tuple
-             (let* ((values (htup-values tuple))
-                    (chunk-id (aref values 0))
-                    (sequence (aref values 1))
-                    (old-xmax (htup-xmax tuple)))
-               (unless (and (= chunk-id id)
-                            (equalp (first entry) (toast-chunk-key chunk-id sequence)))
-                 (ereport "XX001" "TOAST index points to the wrong chunk"))
-               (unless (or (zerop old-xmax) (= old-xmax xid) (xid-aborted-p old-xmax))
-                 (error "TOAST chunk is already being deleted"))
-               (push (cons sequence (aref values 2)) chunks)
-               (unless (= old-xmax xid) (push (cons block offnum) tids))))))
-       (toast-assemble-chunks (nreverse chunks) size +toast-oid-chunk-size+ :validate-only t)))
-    (let ((deleted
-            (loop while tids
-                  for block = (caar tids)
-                  for offsets = (loop while (and tids (= block (caar tids)))
-                                      collect (cdr (pop tids)))
-                  unless (heapam-set-page-xmax heap-node block offsets xid cid)
-                    do (ereport "XX001" "TOAST chunk disappeared during deletion")
-                  sum (length offsets))))
-      (note-maintenance-changes heap-node 0 0 deleted))
-    (values)))
+    (let ((entries (btree-prefix-entries-unlocked
+                    index-node (encode-single-index-component id :oid) prefix-workspace)))
+      (call-with-buf-read-page-cache
+       (pg-toast-relfilenode toast)
+       (lambda (read-page)
+         (loop for (key block offnum) in entries
+               for page = (funcall read-page block)
+               for tuple = (when page
+                             (heapam-deform-page-item page block offnum *toast-chunk-columns* t '(2)))
+               when tuple
+                 do (let* ((values (htup-values tuple))
+                           (sequence (toast-check-chunk-key values key id))
+                           (old-xmax (htup-xmax tuple)))
+                      (unless (or (zerop old-xmax) (= old-xmax xid) (xid-aborted-p old-xmax))
+                        (error "TOAST chunk is already being deleted"))
+                      (unless (or invalid (toast-chunk-valid-p sequence (aref values 2) expected size t))
+                        (setf invalid sequence))
+                      (incf expected)
+                      (unless (= old-xmax xid)
+                        (push (btree-tid-key block offnum) tids)))))))
+    (when invalid (ereport "XX001" "invalid TOAST chunk ~a" invalid))
+    (unless (= expected (ceiling size +toast-oid-chunk-size+))
+      (ereport "XX001" "missing TOAST chunk ~a" expected))
+    (nreverse tids)))
+
+(defconstant +toast-delete-batch-chunks+ 64
+  "Maximum number of chunks to sort across values under a TOAST index lease.")
+
+(defun map-toast-delete-batches (pointers function)
+  "Keep a single large value intact. Bound other groups by stored chunks
+even for highly compressed data. Each descriptor and the full sequence
+are checked under the writer lease before the group can publish."
+  (when pointers
+    (if (null (cdr pointers))
+        (funcall function pointers)
+        (let ((pending nil) (chunks 0))
+          (flet ((flush ()
+                   (when pending
+                     (funcall function (nreverse pending))
+                     (setf pending nil chunks 0))))
+            (dolist (pointer pointers)
+              (let ((estimate (max 1 (ceiling (heap-external-varlena-stored-size pointer)
+                                              +toast-oid-chunk-size+))))
+                (when (> (+ estimate chunks) +toast-delete-batch-chunks+) (flush))
+                (push pointer pending)
+                (incf chunks estimate)))
+            (flush)))))
+  (values))
+
+(defun toast-publish-chunk-deletions (heap tids xid cid)
+  "Claim each distinct TID once, rereading its heap page under the page lock.
+Sort the bounded batch by physical location so a shared page needs only
+one edit. A larger list belongs to one validated value with distinct TIDs.
+Keep that case linear in the value size by sorting just the page runs."
+  (let* ((bounded (<= (length tids) +toast-delete-batch-chunks+))
+         (pending (if bounded (sort tids #'<) tids))
+         (deleted 0))
+    (loop while pending
+          for block = (packed-tid-block (car pending))
+          for offsets = (loop while (and pending (= block (packed-tid-block (car pending))))
+                              for tid = (pop pending)
+                              unless (eql (car pending) tid) collect (packed-tid-offset tid))
+          do (unless bounded (setf offsets (sort offsets #'<)))
+             (unless (heapam-set-page-xmax heap block offsets xid cid)
+               (ereport "XX001" "TOAST chunk disappeared during deletion"))
+             (incf deleted (length offsets)))
+    (note-maintenance-changes heap 0 0 deleted))
+  (values))
+
+(defun toast-delete-batch-unlocked (toast batch xid cid)
+  "Validate a whole group under the caller's TOAST index writer lease.
+The workspace is valid because publication changes only the heap."
+  (let* ((workspace (and (cdr batch)
+                         (make-btree-prefix-scan-workspace (pg-toast-index-relfilenode toast))))
+         (tids (loop for pointer in batch
+                     nconc (toast-plan-chunk-deletion toast pointer xid workspace))))
+    (toast-publish-chunk-deletions (pg-toast-relfilenode toast) tids xid cid)))
+
+(defun toast-delete-values-unlocked (toast pointers xid cid)
+  "Delete one tuple's values under a continuous writer lease, also used
+when copying deleted tuples during a rewrite. A failure after publication
+requires transaction abort or savepoint rollback."
+  (map-toast-delete-batches pointers
+                            (lambda (batch) (toast-delete-batch-unlocked toast batch xid cid))))

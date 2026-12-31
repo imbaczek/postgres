@@ -853,7 +853,7 @@
                                               (pg::call-with-btree-relation-read-lock node thunk)))))
                  (ok (= leases 1)))
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
-                 (pg::with-write-lock (pg::toast-delete-value-unlocked toast pointer 44 0)))
+                 (pg::with-write-lock (pg::toast-delete-values-unlocked toast (list pointer) 44 0)))
                (ok (equalp (subseq bytes 1900 2100)
                            (pg::toast-fetch-value-slice toast pointer snapshot 1900 200)))
                (let ((missing (pg::copy-heap-external-varlena pointer)))
@@ -1370,6 +1370,41 @@
           (when pg::*clog-stream* (close pg::*clog-stream*))
           (pg::smgr-close-all)))))
 
+(defun check-toast-deletion-group (toast pointer &optional other)
+  "Exercise either a multi-page value over the batch limit or two small values.
+An oversized final chunk must leave all earlier headers unchanged.
+A repeated pointer, pending or already published, must count only once."
+  (let* ((pg::*backend* (pg::make-backend :xid 43))
+         (batch (if other (list pointer other) (list pointer)))
+         (bad (pg::copy-heap-external-varlena (or other pointer)))
+         (entries
+           (loop for value in batch
+                 for id = (pg::heap-external-varlena-value-id value)
+                 append (pg::btree-prefix-entries-unlocked
+                         (pg::pg-toast-index-relfilenode toast)
+                         (pg::encode-index-key (list id) '(:oid))))))
+    (flet ((headers ()
+             (loop for (nil block offnum) in entries
+                   collect (pg::htup-xmax (pg::heapam-get-tuple
+                                           (pg::pg-toast-relfilenode toast) block offnum
+                                           pg::*toast-chunk-columns* t)))))
+      (ok (if other
+              (<= (length entries) pg::+toast-delete-batch-chunks+)
+              (> (length entries) pg::+toast-delete-batch-chunks+)))
+      (decf (pg::heap-external-varlena-raw-size bad))
+      (decf (pg::heap-external-varlena-external-info bad))
+      (ok (equal "XX001" (recovery-state-of
+                          (lambda ()
+                            (pg::toast-delete-values-unlocked
+                             toast (if other (list pointer bad) (list bad)) 43 1)))))
+      (ok (every #'zerop (headers)))
+      (ok (null (pg::backend-maintenance-changes pg::*backend*)))
+      (pg::toast-delete-values-unlocked toast (cons pointer batch) 43 1)
+      (pg::toast-delete-values-unlocked toast batch 43 1)
+      (ok (every (lambda (xmax) (= xmax 43)) (headers)))
+      (ok (= (length entries)
+             (loop for change in (pg::backend-maintenance-changes pg::*backend*) sum (fourth change)))))))
+
 (deftest toast-stores-and-fetches-binary-chunks
     (with-physical-store-directory (root)
       (let* ((pg::*pgdata* root)
@@ -1445,6 +1480,7 @@
                  (ok (equalp large (pg::toast-fetch-value toast large-pointer snapshot)))
                  (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                    (pg::with-write-lock
+                     (check-toast-deletion-group toast large-pointer)
                      (multiple-value-bind (block offset)
                          (pg::heapam-insert (pg::pg-toast-relfilenode toast) pg::*toast-chunk-columns*
                                             (vector 999000 200 (subseq large 0 pg::+toast-oid-chunk-size+)) 42 0)
@@ -1472,7 +1508,7 @@
                    (ok (equalp bytes (pg::toast-fetch-value toast compressed-pointer snapshot)))
                    (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                      (pg::with-write-lock
-                       (pg::toast-delete-value-unlocked toast compressed-pointer 44 0)))
+                       (pg::toast-delete-values-unlocked toast (list compressed-pointer) 44 0)))
                    (ok (equalp bytes (pg::toast-fetch-value toast compressed-pointer snapshot)))))
                (pg::clog-set 42 pg::+clog-committed+)
                (pg::with-write-lock
@@ -1536,20 +1572,13 @@
                  (ok (equal text-value (aref (pg::htup-values tuple) 0))))
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
-                   (pg::toast-delete-value-unlocked toast pointer 43 1)
-                   (pg::toast-delete-value-unlocked toast pointer 43 1)
-                   (dolist (entry (pg::btree-prefix-entries-unlocked
-                                   (pg::pg-toast-index-relfilenode toast)
-                                   (pg::encode-index-key (list #xffffffff) '(:oid))))
-                     (let ((tuple (pg::heapam-get-tuple
-                                   (pg::pg-toast-relfilenode toast) (second entry) (third entry)
-                                   pg::*toast-chunk-columns* t)))
-                       (ok (= 43 (pg::htup-xmax tuple)))))))
+                   (check-toast-deletion-group toast pointer
+                                               (pg::toast-store-value-unlocked toast bytes 890 42 0))))
                (ok (equalp bytes (pg::toast-fetch-value toast pointer snapshot)))
                (pg::clog-set 43 pg::+clog-aborted+)
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
-                   (pg::toast-delete-value-unlocked toast pointer 44 2)))
+                   (pg::toast-delete-values-unlocked toast (list pointer) 44 2)))
                (ok (equalp bytes (pg::toast-fetch-value toast pointer snapshot)))
                (ok (intake-fails-p
                     (lambda ()
