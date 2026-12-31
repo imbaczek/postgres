@@ -104,6 +104,7 @@
                    (:file "wal-control-codec")
                    (:file "wal-control")
                    (:file "wal-output")
+                   (:file "wal-logical-changes")
                    (:file "wal-batch-pages")
                    (:file "wal-page-encoding")
                    (:file "wal-page-spool")
@@ -249,10 +250,21 @@
                    (:file "brin")))
      (:module "replication"
       :serial t
-      :components ((:file "logical" :pathname "logical-stream")
+      :components ((:file "logical-event")
+                   (:file "schema-contracts")
+                   (:file "logical-value")
+                   (:file "logical-ddl")
+                   (:file "logical-change")
+                   (:file "logical-chunks")
                    (:file "logical-fragments")
                    (:file "logical-spool")
-                   (:file "schema-contracts")
+                   (:file "logical-assembly")
+                   (:file "logical-capture")
+                   (:file "logical-redo")
+                   (:file "logical-reader")
+                   (:file "logical-reader-batch")
+                   (:file "logical-slot-scan")
+                   (:file "logical-stream")
                    (:file "client-core")
                    (:file "physical")
                    (:file "physical-store.hot")
@@ -882,7 +894,8 @@
   :description "Shared storage and writer fixtures for logical slot tests"
   :depends-on ("pg")
   :serial t
-  :components ((:file "t/support/logical-slot-fixtures")))
+  :components ((:file "t/support/logical-slot-fixtures")
+               (:file "t/support/logical-wal-fixtures")))
 
 (asdf:defsystem "pg/wal-page-fixtures"
   :description "Materialized page images for WAL comparison and recovery tests"

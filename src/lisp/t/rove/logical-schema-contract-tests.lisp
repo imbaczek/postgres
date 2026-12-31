@@ -164,7 +164,7 @@
                             "publication captures current shape instead of an outer stale image")
                    (setf (pg-column-notnull (aref (pg-class-columns table) 0)) t)
                    (let* ((ddl (logical-catalog-event-for-ast ast))
-                          (bytes (logical-encode-catalog-ddl (database-oid database) ddl))
+                          (bytes (funcall (pending-catalog-event-encode ddl)))
                           (change (logical-decode-catalog-event bytes))
                           (envelope (logical-read-data-string
                                      (logical-change-event-payload change))))
@@ -232,7 +232,7 @@
                (let ((*logical-source-schema-precondition* before))
                  (logical-catalog-event-for-ast
                   '(:type :alter-table :name "contract_rows" :actions ()))))
-             (event-bytes (logical-encode-catalog-ddl (database-oid db) ddl))
+             (event-bytes (funcall (pending-catalog-event-encode ddl)))
              (event (logical-decode-catalog-event event-bytes))
              (envelope
                (logical-validate-ddl-event-envelope
@@ -452,7 +452,7 @@
               (calls 0) (writes 0) (last-start nil) (events nil))
          (flet ((publish ()
                   (wal-commit-catalog #(1 2 3) (lambda (image) (declare (ignore image)) (incf writes))
-                                      :logical-event event)))
+                                      :logical-event (defer-logical-catalog-ddl event))))
            (unwind-protect
                 (progn
                   (setf (symbol-function 'logical-encode-catalog-ddl)

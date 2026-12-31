@@ -173,18 +173,18 @@
 
 (rove:deftest test-logical-spool-wal-plan-boundaries
     (let* ((*logical-capture-memory-bytes* (* 64 1024 1024))
-           (legacy-limit (- +wal-segment-size+ +wal-header-size+
-                            +logical-change-chunk-header-size+ 4))
+           (chunk-limit (- +wal-segment-size+ +wal-header-size+
+                           +logical-change-chunk-header-size+ 4))
            (small (make-array 1 :element-type '(unsigned-byte 8) :initial-element 1))
-           (exact (make-array legacy-limit :element-type '(unsigned-byte 8) :initial-element 2))
-           (larger (make-array (1+ legacy-limit) :element-type '(unsigned-byte 8) :initial-element 3)))
+           (exact (make-array chunk-limit :element-type '(unsigned-byte 8) :initial-element 2))
+           (larger (make-array (1+ chunk-limit) :element-type '(unsigned-byte 8) :initial-element 3)))
       (let ((spool (make-logical-spool)))
         (unwind-protect
              (progn
                (logical-spool-append spool exact)
                (let ((plan (logical-preflight-spool spool)))
-                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :legacy))
-                 (rove:ok (= (logical-spool-wal-plan-count plan) 1))))
+                 (rove:ok (eq (logical-wal-plan-mode plan) :chunk))
+                 (rove:ok (= (logical-wal-plan-count plan) 1))))
           (close-logical-spool spool)))
       (let ((spool (make-logical-spool)))
         (unwind-protect
@@ -193,8 +193,16 @@
                (logical-spool-append spool larger)
                (logical-spool-append spool small)
                (let ((plan (logical-preflight-spool spool)))
-                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :fragment))
-                 (rove:ok (= (logical-spool-wal-plan-count plan) 4))))
+                 (rove:ok (eq (logical-wal-plan-mode plan) :fragment))
+                 (rove:ok (= (logical-wal-plan-count plan) 4))
+                 (let ((lengths nil))
+                   (map-logical-wal-records plan
+                                            (lambda (record end)
+                                              (push (- end +logical-fragment-data-start+) lengths)
+                                              (let ((count (wal-u32 record (+ +wal-header-size+ 8))))
+                                                (rove:ok (= count 4)))))
+                   (let ((piece (- +wal-segment-size+ +logical-fragment-data-start+)))
+                     (rove:ok (equal (nreverse lengths) (list 1 piece (- (length larger) piece) 1)))))))
           (close-logical-spool spool)))
       (let ((spool (make-logical-spool)))
         (unwind-protect
@@ -202,8 +210,16 @@
                (logical-spool-append spool small)
                (logical-spool-append spool exact)
                (let ((plan (logical-preflight-spool spool)))
-                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :legacy))
-                 (rove:ok (= (logical-spool-wal-plan-count plan) 2))))
+                 (rove:ok (eq (logical-wal-plan-mode plan) :chunk))
+                 (rove:ok (= (logical-wal-plan-count plan) 2))
+                 (let ((lengths nil))
+                   (map-logical-wal-records plan
+                                            (lambda (record end)
+                                              (push end lengths)
+                                              (let ((events (wal-u32 record (+ +wal-header-size+ 8))))
+                                                (rove:ok (= events 1)))))
+                   (rove:ok (equal (nreverse lengths)
+                                   (list (+ +logical-chunk-data-start+ 5) +wal-segment-size+))))))
           (close-logical-spool spool)))))
 
 (rove:deftest test-logical-encoder-stream-matches-vector
@@ -813,16 +829,67 @@
         (rove:ok (null (uiop:directory-files directory)))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
-(rove:deftest test-logical-fragment-payload-from-bounded-buffer
-    (let* ((event (make-array 32 :element-type '(unsigned-byte 8)
-                                 :initial-contents (loop for i below 32 collect i)))
-           (fragment (make-logical-fragment :event event :start 3 :end 19))
-           (whole (logical-encode-fragment 1 3 fragment))
-           (bounded (logical-encode-fragment-bytes 1 3 32 3 (subseq event 3 19))))
-      (rove:ok (equalp whole bounded))
-      (multiple-value-bind (index count total offset bytes) (logical-decode-fragment bounded)
-        (rove:ok (equal (list index count total offset) '(1 3 32 3)))
-        (rove:ok (equalp bytes (subseq event 3 19))))))
+(cl-spec:defproperty logical-wal-records-match-materialized-events
+    ((size (range integer 1 257)) (seed (range integer 0 255)) (flags (range integer 0 3)))
+  (:about logical-preflight-spool map-logical-wal-records)
+  (:trials (:normal 64))
+  (let* ((*query-temp-directory* (uiop:temporary-directory))
+         (*logical-capture-memory-bytes* (if (logbitp 0 flags) 0 +wal-segment-size+))
+         (fragments (logbitp 1 flags))
+         (events (loop for n in (list 3 size 1 (+ 65535 size) 5)
+                       for k from seed
+                       collect (make-array n :element-type '(unsigned-byte 8)
+                                             :initial-element (logand k 255))))
+         (expected (if fragments
+                       (loop for fragment in (logical-plan-event-fragments
+                                              events +wal-segment-size+ +max-logical-event-bytes+)
+                             for index from 0
+                             collect (logical-encode-fragment index (length events) fragment))
+                       (list (logical-encode-chunk 0 1 events))))
+         (spool (make-logical-spool))
+         (first-buffer nil))
+    (unwind-protect
+         (progn
+           (dolist (event events) (logical-spool-append spool event))
+           (map-logical-wal-records
+            (logical-preflight-spool spool :force-fragments fragments)
+            (lambda (record end)
+              (let ((reference (pop expected)))
+                (unless first-buffer (setf first-buffer record))
+                (assert (and reference (eq record first-buffer)
+                             (= (length reference) (- end +wal-header-size+))
+                             (null (mismatch record reference :start1 +wal-header-size+ :end1 end))))
+                ;; WAL overwrites the reserved header. Poison the rest too, to
+                ;; catch unwritten fields when a shorter record reuses it.
+                (fill record #xa5))))
+           (null expected))
+      (close-logical-spool spool))))
+
+(rove:deftest logical-wal-record-framing-and-second-pass-checksum
+    (unit-check-property 'logical-wal-records-match-materialized-events)
+  (dolist (fragments '(nil t))
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (*logical-capture-memory-bytes* 0)
+           (spool (make-logical-spool))
+           (published 0))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 65537 :element-type '(unsigned-byte 8)
+                                                           :initial-element 7))
+             (let* ((plan (logical-preflight-spool spool :force-fragments fragments))
+                    (stream (logical-spool-stream spool)))
+               (rove:ok (file-position stream (1- (file-length stream))))
+               (write-byte 8 stream)
+               (finish-output stream)
+               (rove:ok (rove:signals
+                         (map-logical-wal-records plan
+                                                  (lambda (record end)
+                                                    (declare (ignore record end))
+                                                    (incf published)))
+                         'simple-error))
+               (rove:ok (zerop published))
+               (rove:ok (logical-spool-failed-p spool))))
+        (close-logical-spool spool)))))
 
 (rove:deftest test-logical-change-stream-backed-cursor
     (let* ((directory (merge-pathnames

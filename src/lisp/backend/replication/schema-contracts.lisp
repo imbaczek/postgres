@@ -291,35 +291,6 @@ preserve catalog state after a durable save."
       (ereport "08P01" "invalid or unsupported replicated DDL event"))
     envelope))
 
-(defun logical-write-sized-catalog-field (buffer writer)
-  "Backfill the byte count after WRITER appends a length-prefixed field."
-  (let ((offset (length buffer)))
-    (logical-write-u32 buffer 0)
-    (funcall writer buffer)
-    (let ((size (- (length buffer) offset 4)))
-      (unless (typep size '(unsigned-byte 32))
-        (error "logical WAL 32-bit value is out of range: ~a" size))
-      (wal-set-u32 buffer offset size))))
-
-(defun logical-encode-catalog-ddl (database-oid envelope)
-  "Print catalog DDL into its WAL frame without retaining an intermediate string."
-  (let ((buffer (make-array 0 :element-type '(unsigned-byte 8)
-                              :adjustable t :fill-pointer 0))
-        (change (make-logical-change :kind :ddl :database-oid database-oid)))
-    (logical-write-u32 buffer database-oid)
-    (logical-write-sized-catalog-field
-     buffer
-     (lambda (buffer)
-       (logical-encode-change
-        change buffer
-        (lambda (buffer)
-          (logical-write-sized-catalog-field
-           buffer
-           (lambda (buffer)
-             (with-utf8-output (out buffer)
-               (write-catalog-readable-data envelope out))))))))
-    buffer))
-
 (defun logical-storage-ddl-replay-ast (ast)
   "Keep resolved public targets in the base-name format used by replay."
   (let ((replay (copy-list ast)))
@@ -331,7 +302,7 @@ preserve catalog state after a durable save."
        (setf (getf replay :names) (mapcar #'sql-relation-base-name (getf replay :names)))))
     replay))
 
-(defun logical-catalog-event-for-ast (ast)
+(defun logical-catalog-ddl-envelope (ast)
   "Return a DDL envelope for later encoding during WAL publication."
   ;; PostgreSQL's pgoutput Relation messages describe row shape; PostgreSQL does
   ;; not stream DDL. This extension carries strict before/after catalog shapes

@@ -400,7 +400,13 @@
   ;; transaction's commit record closes the WAL batch.
   (wal-append-batch-start)
   (when changes
-    (wal-append-logical-changes xid (mapcar #'logical-encode-change changes)))
+    (let ((spool (make-logical-spool)))
+      (unwind-protect
+           (progn
+             (dolist (change changes)
+               (logical-spool-append spool (logical-encode-change change)))
+             (wal-append-logical-changes xid (logical-preflight-spool spool)))
+        (close-logical-spool spool))))
   (when commit-p
     (wal-append-record +wal-record-commit+ xid (wal-encode-commit-timestamp 0))))
 

@@ -35,7 +35,9 @@
   (wal-pressure-projection-result pages contributors))
 
 (rove:deftest wal-pressure-projection-matches-chunk-and-segment-boundaries
-    (dolist (case '((0 0) (1 0) (15 2) (16 2) (17 2) (64 2) (65 2) (512 2) (513 2) (500 4096)))
+    ;; The last pair forces the byte limit before the 16-page limit.
+    (dolist (case '((0 0) (1 0) (15 2) (16 2) (17 2) (64 2) (65 2) (512 2) (513 2) (500 4096)
+                    (14 140000) (15 140000)))
       (rove:ok (apply #'wal-pressure-projection-result case)))
   (unit-check-property 'projected-page-spool-has-independent-format-cost))
 

@@ -14,12 +14,12 @@
   (when *ddl-publication-test-state*
     (error "DDL publication hooks are already installed"))
   (let* ((symbols '(build-index-entries condition-wait-with-timeout
-                    logical-catalog-event-for-ast execute-in-transaction))
+                    logical-catalog-ddl-envelope execute-in-transaction))
          (originals (mapcar (lambda (name) (cons name (symbol-function name)))
                             symbols))
          (entries (cdr (assoc 'build-index-entries originals)))
          (wait (cdr (assoc 'condition-wait-with-timeout originals)))
-         (event (cdr (assoc 'logical-catalog-event-for-ast originals)))
+         (event (cdr (assoc 'logical-catalog-ddl-envelope originals)))
          (execute (cdr (assoc 'execute-in-transaction originals)))
          (expected
            (when subscriber-p
@@ -47,7 +47,7 @@
                                          (or (backend-application-name *backend*) "")))
                        (setf (getf *ddl-publication-test-state* :waiting) t))
                      (funcall wait queue mutex deadline)))
-             (setf (symbol-function 'logical-catalog-event-for-ast)
+             (setf (symbol-function 'logical-catalog-ddl-envelope)
                    (lambda (ast)
                      (let ((envelope (funcall event ast)))
                        (when envelope

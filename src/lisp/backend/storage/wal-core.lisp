@@ -448,8 +448,7 @@ object to recognize a transaction end that needs no cache update.")
   (sb-thread:make-mutex :name "pg WAL test pause"))
 
 (declaim (special *xid-lock* *active-xids*))
-(declaim (ftype function wal-append-logical-changes
-                wal-recovery-accept-logical-change-chunk
+(declaim (ftype function wal-recovery-accept-logical-change-chunk
                 wal-recovery-finish-logical-change-batch
                 wal-recovery-reset-logical-change-batch
                 clog-get clog-set clog-reset clog-fsync clog-file-extent))

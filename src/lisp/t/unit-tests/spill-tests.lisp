@@ -544,7 +544,8 @@
                                           (declare (ignore path))
                                           (error "forced spill deletion failure")))
                                   (unwind-protect
-                                       (delete-query-temp-file pathname)
+                                       (check (not (delete-query-temp-file pathname))
+                                              "failed unlink reports that deletion remains pending")
                                     (setf (symbol-function 'unlink-query-temp-file)
                                           original-unlink))
                                   (check (member pathname (query-temp-owned-pathnames) :test #'equal)

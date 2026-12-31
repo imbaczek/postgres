@@ -125,14 +125,19 @@ when it would apply pending pages, splits or deletions."
         (wal-require-no-pending-storage)
         nil)))
 
+(defstruct (pending-catalog-event (:constructor make-pending-catalog-event (database-oid encode)))
+  "The WAL lock protects interest in DATABASE-OID. ENCODE must run outside it."
+  (database-oid nil :read-only t)
+  (encode nil :read-only t))
+
 (defun wal-publish-catalog (catalog-bytes write-function relation-deletes logical-event
                             on-record-appended on-durable xid)
   "Return the terminal LSN, or NIL before any effects if DDL needs encoding.
 Keep the no-interest decision under the same WAL lock as publication."
   (let ((commit-lsn nil))
     (with-wal-publication-fence (begin-publication)
-      (when (consp logical-event)
-        (when (wal-logical-catalog-event-needed-under-lock-p (getf logical-event :database-oid))
+      (when (pending-catalog-event-p logical-event)
+        (when (wal-logical-catalog-event-needed-under-lock-p (pending-catalog-event-database-oid logical-event))
           (return-from wal-publish-catalog nil))
         (setf logical-event nil))
       (wal-catalog-preflight-under-lock)
@@ -225,10 +230,9 @@ local apply. ON-RECORD-APPENDED runs after that record is appended; ON-DURABLE
 receives its end LSN after the flush and before local page, catalog and drop
 application. An incomplete publication fail-stops, retaining the first error.
 Without WAL, write the catalog, call ON-DURABLE with NIL, and return no values.
-LOGICAL-EVENT may be a DDL envelope or encoded bytes. Check interest under
-the WAL lock before making changes. If a reader needs the envelope, encode
+LOGICAL-EVENT may be a pending event or encoded bytes. Check interest under
+the WAL lock before making changes. If a reader needs the event, encode
 it outside the lock and recheck interest under the lock before publishing."
-  (declare (notinline logical-encode-catalog-ddl))
   (unless *wal-ready*
     (sb-thread:with-mutex (*wal-lock*) (wal-require-no-pending-storage))
     (funcall write-function catalog-bytes)
@@ -240,4 +244,4 @@ it outside the lock and recheck interest under the lock before publishing."
            (wal-publish-catalog catalog-bytes write-function relation-deletes event
                                 on-record-appended on-durable xid)))
     (or (publish logical-event)
-        (publish (logical-encode-catalog-ddl (getf logical-event :database-oid) logical-event)))))
+        (publish (funcall (pending-catalog-event-encode logical-event))))))
