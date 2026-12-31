@@ -17,14 +17,6 @@ unchanged for standard-conforming strings."
             (%logical-sql-quote-base-into text (make-string size :element-type 'base-char))
             (%logical-sql-quote-into text (make-string size :element-type 'character))))))
 
-(defun logical-utf8-size-bounded (value)
-  "Count UTF-8 bytes in bounded chunks without encoding the entire string.
-Invalid scalars fall back to the encoder and retain its error behavior."
-  (loop for start from 0 below (length value) by 4096
-        for end = (min (length value) (+ start 4096))
-        sum (or (and (stringp value) (%string-span-utf8-size value start end))
-                (length (string->bytes (subseq value start end))))))
-
 (defclass logical-field-quote-stream (sb-gray:fundamental-character-output-stream)
   ((output :initarg :output :reader logical-field-quote-output)))
 

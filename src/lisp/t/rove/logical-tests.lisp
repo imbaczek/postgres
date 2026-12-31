@@ -253,12 +253,12 @@
 (cl-spec:defproperty utf8-size-counters-match-encoder
     ((shape (member :simple :fill-pointer :displaced))
      (size (range integer 0 8195)) (offset (range integer 0 12)))
-  (:about logical-utf8-size-bounded pgoutput-string-utf8-size)
+  (:about bounded-utf8-size interruptible-utf8-size)
   (:trials (:normal 200))
   (let* ((text (unit-utf8-size-string shape size offset))
          (expected (length (sb-ext:string-to-octets text :external-format :utf-8))))
-    (and (= expected (logical-utf8-size-bounded text))
-         (= expected (pgoutput-string-utf8-size text)))))
+    (and (= expected (bounded-utf8-size text))
+         (= expected (interruptible-utf8-size text)))))
 
 (rove:deftest utf8-size-counters-generated-contract
     (unit-check-property 'utf8-size-counters-match-encoder :seed 7515 :profile :normal))
@@ -267,7 +267,7 @@
     (dolist (position '(0 4095 4096 8192))
       (let ((text (make-string 8193 :initial-element #\a :element-type 'character)))
         (setf (char text position) (code-char #xd800))
-        (dolist (function (list #'logical-utf8-size-bounded #'pgoutput-string-utf8-size))
+        (dolist (function (list #'bounded-utf8-size #'interruptible-utf8-size))
           (rove:ok
            (equal (handler-case (funcall function text)
                     (error (condition) (type-of condition)))
@@ -278,26 +278,26 @@
     (dolist (size '(0 1 4095 4096 4097 8192 8193))
       (dolist (element-type '(base-char character))
         (let ((text (make-string size :element-type element-type :initial-element #\a)))
-          (rove:ok (= size (logical-utf8-size-bounded text)))
-          (rove:ok (= size (pgoutput-string-utf8-size text))))))
+          (rove:ok (= size (bounded-utf8-size text)))
+          (rove:ok (= size (interruptible-utf8-size text))))))
   (let ((text (make-array 4097 :element-type 'character :initial-element #\λ
                                :fill-pointer 4096 :adjustable t)))
     (setf (aref text 4096) (code-char #xd800))
-    (rove:ok (= 8192 (logical-utf8-size-bounded text)))
-    (rove:ok (= 8192 (pgoutput-string-utf8-size text))))
+    (rove:ok (= 8192 (bounded-utf8-size text)))
+    (rove:ok (= 8192 (interruptible-utf8-size text))))
   (dolist (input (list nil "" #() #(1) '(#\a)))
     (flet ((outcome (function)
              (handler-case (funcall function input)
                (error (condition) (type-of condition)))))
       (rove:ok
-       (equal (outcome #'logical-utf8-size-bounded)
+       (equal (outcome #'bounded-utf8-size)
               (outcome (lambda (value)
                          (loop for start from 0 below (length value) by 4096
                                sum (length (string->bytes
                                             (subseq value start (min (length value)
                                                                      (+ start 4096))))))))))
       (rove:ok
-       (equal (outcome #'pgoutput-string-utf8-size)
+       (equal (outcome #'interruptible-utf8-size)
               (outcome (lambda (value)
                          (loop for start from 0 below (length value) by 4096
                                sum (length (sb-ext:string-to-octets

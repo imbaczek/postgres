@@ -50,7 +50,7 @@
    #:current-unix-microseconds
    #:ereport #:heap-varlena-array-element-type #:flush-utf8-output #:logical-spool-seal #:utf8-output-characters
    #:utf8-output-stream #:utf8-output-size #:make-sql-array #:make-sql-interval #:make-sql-timetz
-   #:make-wal-owned-spool #:smgr-clean-room-p #:parse-wal-lsn #:pgoutput-string-utf8-size #:physical-fpw-check-fact
+   #:make-wal-owned-spool #:smgr-clean-room-p #:parse-wal-lsn #:interruptible-utf8-size #:physical-fpw-check-fact
    #:physical-fpw-fact-from-state #:physical-fpw-fact-next #:physical-logical-check-fact
    #:physical-logical-fact-from-state #:physical-logical-fact-next #:physical-logical-merge-checkpoint-interval
    #:physical-manifest-checkpoint-start #:physical-policy-check-record-owner #:physical-policy-witness-equal-p
@@ -258,7 +258,7 @@
                 #:backend-transaction-start-unix #:backend-transaction-start-unix-microseconds #:current-unix-microseconds
                 #:check-for-interrupts #:ereport #:heap-varlena-array-element-type #:flush-utf8-output #:utf8-output-characters
                 #:utf8-output-stream #:utf8-output-size #:make-sql-array #:make-sql-interval
-                #:make-sql-timetz #:parse-wal-lsn #:pgoutput-string-utf8-size #:session-extra-setting-value
+                #:make-sql-timetz #:parse-wal-lsn #:interruptible-utf8-size #:session-extra-setting-value
                 #:sql-array-dimensions #:sql-array-type #:sql-array-element-type #:sql-array-element-type-id #:sql-array-elements
                 #:sql-array-input #:sql-array-jsonb-count-limit #:sql-array-jsonb-count-stream
                 #:sql-array-lower-bounds #:sql-array-output #:sql-array-p #:sql-array-space-p #:sql-bit-input

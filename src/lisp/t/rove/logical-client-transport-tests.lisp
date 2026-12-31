@@ -742,30 +742,28 @@
         (when (backend-logical-spool *backend*) (close-logical-spool (backend-logical-spool *backend*))))))
 
 (rove:deftest test-client-streamed-query-failure-closes-connection
-    (let* ((path (merge-pathnames (format nil "pg-query-fail-~d-~d" (sb-posix:getpid) (random 1000000))
-                                  (uiop:temporary-directory)))
-           (original (symbol-function 'string->bytes))
-           (calls 0)
-           (stream nil))
-      (unwind-protect
-           (progn
-             (setf stream (open path :direction :output :element-type '(unsigned-byte 8)
-                                     :if-exists :supersede :if-does-not-exist :create))
-             (let ((client (make-pg-client :stream stream)))
-               (rove:ok (handler-case (progn (pg-client-send-query client (string (code-char 0))) nil)
-                          (error () t)))
-               (rove:ok (and (open-stream-p stream) (zerop (file-position stream))))
-               (setf (symbol-function 'string->bytes)
-                     (lambda (value)
-                       (incf calls)
-                       (if (= calls 2) (error "injected query write failure")
-                           (funcall original value))))
-               (rove:ok (handler-case (progn (pg-client-send-query client "abc") nil)
-                          (error () t)))
-               (rove:ok (not (open-stream-p stream)))))
-        (setf (symbol-function 'string->bytes) original)
-        (when (and stream (open-stream-p stream)) (close stream :abort t))
-        (when (probe-file path) (delete-file path)))))
+    (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+      (let ((client (make-pg-client :stream stream)) (pass 0))
+        (rove:ok (rove:signals (pg-client-send-query client (string (code-char 0))) 'simple-error))
+        (rove:ok (and (open-stream-p stream) (zerop (file-position stream))))
+        (flet ((writer (out)
+                 (write-string "SELECT 1" out)
+                 (when (= 2 (incf pass)) (throw 'stopped (file-position stream)))))
+          (rove:ok (eql 5 (catch 'stopped
+                            (pg-client-send-query-plan client (make-pg-client-query-plan :writer #'writer))))))
+        (rove:ok (not (open-stream-p stream))))))
+
+(rove:deftest client-block-writer-validates-after-each-sink-call
+    (let ((text (make-string 8192 :initial-element #\x))
+          (calls 0))
+      (flet ((receive (bytes)
+               (incf calls)
+               (rove:ok (= (length bytes) 4096))
+               (setf (char text 5000) (code-char 0))))
+        (rove:ok (handler-case (progn (pg-client-bound-field-write
+                                       (lambda (out) (write-string text out)) #'receive) nil)
+                   (simple-error (condition) (search "null byte" (princ-to-string condition)))))
+        (rove:ok (= 1 calls)))))
 
 (rove:deftest test-logical-copy-frame-counts-sql-escaping
     (let* ((columns (list (make-pg-client-column :name "prefix" :type-oid 25)

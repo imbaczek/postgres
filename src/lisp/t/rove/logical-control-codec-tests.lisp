@@ -669,7 +669,7 @@
            (payload (make-array (+ 25 (length row)) :element-type '(unsigned-byte 8)
                                                     :initial-element 0))
            (runtime (make-logical-subscription-runtime :transaction-open-p t)))
-      (rove:ok (= (logical-utf8-size-bounded value) (length (string->bytes value))))
+      (rove:ok (= (bounded-utf8-size value) (length (string->bytes value))))
       (replace payload row :start1 25)
       (let ((view (make-array (length row) :element-type '(unsigned-byte 8)
                                            :displaced-to payload :displaced-index-offset 25)))

@@ -119,6 +119,16 @@
     (ignore-errors (sb-bsd-sockets:socket-close (pg-client-socket client))))
   (values))
 
+(defmacro with-pg-client-io ((stream client) &body body)
+  "Close the client if a wire exchange exits before the frame is complete.
+Preflight writers before entering this scope. Run consumers after leaving it."
+  (let ((source (gensym "CLIENT-")) (done (gensym "COMPLETE-")))
+    `(let* ((,source ,client) (,stream (pg-client-stream ,source)) (,done nil))
+       (unwind-protect
+            (multiple-value-prog1 (progn ,@body) (setf ,done t))
+         (unless ,done
+           (sb-sys:without-interrupts (pg-client-close ,source)))))))
+
 (defmacro with-pg-clients (bindings &body body)
   "Bind PG client connections and close each non-NIL client in reverse order.
 Each binding is (VAR &optional INIT-FORM)."

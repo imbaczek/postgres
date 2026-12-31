@@ -14,7 +14,7 @@
                      ((logical-binary-bytea-p value)
                       (let ((data (logical-binary-bytea-data value)))
                         (if (logical-wire-binary-field-p data) (logical-wire-binary-field-size data) (length data))))
-                     (t (logical-utf8-size-bounded value))))))
+                     (t (bounded-utf8-size value))))))
 
 (defun logical-copy-chunk-limit (test-limit failpoint action)
   (if (null test-limit)

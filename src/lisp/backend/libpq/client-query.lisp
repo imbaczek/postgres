@@ -29,6 +29,27 @@
         (error "RowDescription has trailing bytes"))
       (nreverse columns))))
 
+(defun pg-client-read-frame-header (cursor)
+  "Set the cursor's remaining budget to the declared payload length."
+  (let ((type (read-byte (logical-wire-cursor-stream cursor) nil nil)))
+    (unless type (error "PostgreSQL connection ended during a message"))
+    (let ((length (logical-wire-uint cursor 4)))
+      (unless (<= 4 length +max-query-message-size+)
+        (error "invalid PostgreSQL message length"))
+      (setf (logical-wire-cursor-remaining cursor) (- length 4)))
+    (code-char type)))
+
+(defmacro with-pg-client-input-frame ((type cursor client) &body body)
+  "Decode exactly one backend message. CURSOR is borrowed until BODY returns."
+  (let ((stream (gensym "STREAM-")))
+    `(with-pg-client-io (,stream ,client)
+       (let* ((,cursor (make-logical-wire-cursor :stream ,stream :remaining 4))
+              (,type (pg-client-read-frame-header ,cursor)))
+         (declare (dynamic-extent ,cursor))
+         (multiple-value-prog1 (progn ,@body)
+           (unless (zerop (logical-wire-cursor-remaining ,cursor))
+             (error "PostgreSQL frame has trailing bytes")))))))
+
 (defun pg-client-decode-data-row (cursor columns owner)
   "Decode a buffered or streamed DataRow. Only OWNER may retain spilled values."
   (let ((count (logical-wire-uint cursor 2)))
@@ -44,37 +65,23 @@
                            ((= (pg-client-column-format column) 1)
                             (logical-wire-received-binary-bytea cursor size owner))
                            (t (logical-wire-received-field cursor size owner)))))
-      (unless (zerop (logical-wire-cursor-remaining cursor))
-        (error "DataRow has trailing bytes"))
       row)))
 
 (defun pg-client-read-data-row (payload columns)
   (let ((cursor (make-logical-wire-cursor :bytes payload :remaining (length payload))))
     (declare (dynamic-extent cursor))
-    (pg-client-decode-data-row cursor columns nil)))
+    (prog1 (pg-client-decode-data-row cursor columns nil)
+      (unless (zerop (logical-wire-cursor-remaining cursor))
+        (error "DataRow has trailing bytes")))))
 
 (defun pg-client-streamed-query-frame (client columns &optional field-owner)
   "Read a complete query frame, decoding DataRow fields without a frame copy."
-  (let ((stream (pg-client-stream client)) (complete nil))
-    (unwind-protect
-         (let* ((type (read-byte stream nil nil))
-                (cursor (make-logical-wire-cursor :stream stream :remaining 4)))
-           (declare (dynamic-extent cursor))
-           (unless type (error "PostgreSQL connection ended during a message"))
-           (let ((length (logical-wire-uint cursor 4)))
-             (unless (<= 4 length +max-query-message-size+)
-               (error "invalid PostgreSQL message length"))
-             (setf (logical-wire-cursor-remaining cursor) (- length 4)))
-           (let* ((decoded-p (= type (char-code #\D)))
-                  (payload
-                    (if decoded-p
-                        (progn
-                          (unless columns (error "DataRow arrived without RowDescription"))
-                          (pg-client-decode-data-row cursor columns field-owner))
-                        (logical-wire-octets cursor (logical-wire-cursor-remaining cursor)))))
-             (setf complete t)
-             (values (code-char type) payload decoded-p)))
-      (unless complete (pg-client-close client)))))
+  (with-pg-client-input-frame (type cursor client)
+    (if (char= type #\D)
+        (progn
+          (unless columns (error "DataRow arrived without RowDescription"))
+          (values type (pg-client-decode-data-row cursor columns field-owner) t))
+        (values type (logical-wire-octets cursor (logical-wire-cursor-remaining cursor)) nil))))
 
 (defun pg-client-query (client query &key on-row on-row-with-owner field-budget)
   "Send one simple query and return ROWS, COLUMNS, and the completion tag.

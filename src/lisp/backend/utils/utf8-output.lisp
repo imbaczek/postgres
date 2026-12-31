@@ -16,11 +16,13 @@
 
 (defun emit-utf8-span (stream string start end)
   "Count a bounded UTF-8 block after the sink accepts it."
-  (let ((octets (sb-ext:string-to-octets string :start start :end end :external-format :utf-8))
-        (buffer (utf8-output-buffer stream)))
-    (when buffer
-      (emit-output-octets buffer octets))
-    (incf (utf8-output-size stream) (length octets))))
+  (let ((buffer (utf8-output-buffer stream)))
+    (incf (utf8-output-size stream)
+          (if buffer
+              (let ((octets (sb-ext:string-to-octets string :start start :end end :external-format :utf-8)))
+                (emit-output-octets buffer octets)
+                (length octets))
+              (utf8-span-size string start end)))))
 
 (defun flush-utf8-output (stream)
   (let ((characters (utf8-output-characters stream)))
@@ -35,19 +37,22 @@
       (flush-utf8-output stream)))
   character)
 
-(defmethod sb-gray:stream-write-string ((stream utf8-output-stream) string
-                                        &optional (start 0) end)
-  ;; Subclasses can validate characters or check limits in STREAM-WRITE-CHAR.
-  (unless (eq (class-of stream) (load-time-value (find-class 'utf8-output-stream)))
-    (return-from sb-gray:stream-write-string (call-next-method)))
+(defun write-utf8-blocks (stream string start end &key reject-nul-p direct-limit)
+  "Batch full blocks directly and retain partial blocks for the next write.
+Check each span after any callbacks that may have changed the remaining input.
+DIRECT-LIMIT may exceed the character scratch size for a sink that accepts
+larger blocks. Both bounds are at most 4096 characters."
   (let* ((end (or end (length string)))
          (characters (utf8-output-characters stream))
          (capacity (array-total-size characters)))
     (loop while (< start end)
           do (let* ((used (fill-pointer characters))
-                    (count (min (- capacity used) (- end start)))
+                    (direct (and (zerop used) (>= (- end start) capacity)))
+                    (count (min (if direct (or direct-limit capacity) (- capacity used)) (- end start)))
                     (next (+ start count)))
-               (if (and (zerop used) (= count capacity))
+               (when (and reject-nul-p (position (code-char 0) string :start start :end next))
+                 (error "SQL query contains a null byte"))
+               (if direct
                    (emit-utf8-span stream string start next)
                    (let ((filled (+ used count)))
                      (setf (fill-pointer characters) filled)
@@ -56,6 +61,13 @@
                        (flush-utf8-output stream))))
                (setf start next))))
   string)
+
+(defmethod sb-gray:stream-write-string ((stream utf8-output-stream) string
+                                        &optional (start 0) end)
+  ;; Subclasses can validate characters or check limits in STREAM-WRITE-CHAR.
+  (if (eq (class-of stream) (load-time-value (find-class 'utf8-output-stream)))
+      (write-utf8-blocks stream string start end)
+      (call-next-method)))
 
 (defmacro with-utf8-output ((out sink &key (class ''utf8-output-stream) capacity) &body body)
   "Emit UTF-8 blocks to SINK or just count them when SINK is NIL.

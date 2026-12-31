@@ -57,7 +57,6 @@
      (:file "utils/lwlock")
      (:file "utils/query-observation")
      (:file "utils/query-owner-registry")
-     (:file "utils/utf8-output")
      (:file "storage/bufpin")
      (:file "access/btree/btlease")
      (:module "libpq"
@@ -68,6 +67,7 @@
                    (:file "scram")
                    (:file "scram-wire")
                    (:file "hba")))
+     (:file "utils/utf8-output")
      (:module "storage"
       :serial t
       :components ((:file "bufpage.hot")

@@ -43,7 +43,7 @@
          (sql (with-output-to-string (stream) (funcall writer stream)))
          (count (logical-bind-state-count state))
          (bytes (logical-bind-state-bytes state))
-         (parse-size (+ 8 (* 4 count) (logical-utf8-size-bounded sql)))
+         (parse-size (+ 8 (* 4 count) (bounded-utf8-size sql)))
          (bind-size (+ 12 (* (if *logical-admission-binary-bytea* 6 4) count) bytes)))
     (declare (dynamic-extent state))
     (unless (and (<= count #xffff) (<= parse-size +max-query-message-size+)

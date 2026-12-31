@@ -10,17 +10,28 @@
 (defun string->bytes (string)
   (sb-ext:string-to-octets string :external-format :utf-8))
 
+(declaim (inline utf8-span-size))
+
+(defun utf8-span-size (string start end)
+  "Count at most 4096 characters. Let the encoder diagnose invalid input."
+  (or (and (stringp string) (%string-span-utf8-size string start end))
+      (length (sb-ext:string-to-octets string :start start :end end :external-format :utf-8))))
+
+(defun bounded-utf8-size (string &optional interruptible-p)
+  "Count a streamed text field with an optional cancellation point per block."
+  (loop with length = (length string)
+        for start from 0 below length by 4096
+        when interruptible-p do (check-for-interrupts)
+          sum (utf8-span-size string start (min length (+ start 4096)))))
+
+(defun interruptible-utf8-size (string)
+  (bounded-utf8-size string t))
+
 (defun sql-text-octet-length (text)
-  "Count UTF-8 bytes, using the encoder to report invalid input."
-  (or (when (stringp text)
-        (let ((end (length text)))
-          (if (<= end 4096)
-              (%string-span-utf8-size text 0 end)
-              (loop for start from 0 below end by 4096
-                    for span = (%string-span-utf8-size text start (min end (+ start 4096)))
-                    unless span return nil
-                      sum span))))
-      (length (string->bytes text))))
+  "Count a SQL string, keeping the common short value on the direct path."
+  (if (<= (length text) 4096)
+      (utf8-span-size text 0 (length text))
+      (bounded-utf8-size text)))
 
 (defun %decode-utf8-span (bytes start end &optional reuse)
   "Decode a bounded UTF-8 span into an owned string.

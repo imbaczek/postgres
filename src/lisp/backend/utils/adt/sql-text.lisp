@@ -107,7 +107,7 @@
                                             (member (char-code character) '(9 10 11 12 13 32 34 92)))
                                     (setf quote-p t))
                                   (when (member (char-code character) '(34 92)) (incf escapes)))
-                         (reserve (+ (pgoutput-string-utf8-size text) escapes (if quote-p 2 0)))
+                         (reserve (+ (interruptible-utf8-size text) escapes (if quote-p 2 0)))
                          (when quote-p (write-char (code-char 34) stream))
                          (loop for character across text for index from 0
                                do (when (zerop (mod index 4096)) (check-for-interrupts))

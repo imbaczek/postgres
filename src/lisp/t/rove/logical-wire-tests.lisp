@@ -78,6 +78,27 @@
         (setf (symbol-function 'logical-pgoutput-apply-operation) original)
         (when (probe-file path) (delete-file path)))))
 
+(rove:deftest client-completed-frame-survives-apply-error
+    (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+      (let ((client (make-pg-client :stream stream))
+            (payload (make-payload))
+            (runtime (make-logical-subscription-runtime
+                      :options (make-logical-subscription-options) :current-lsn 4)))
+        (payload-push-byte payload (char-code #\w))
+        (dotimes (i 3) (payload-push-u64 payload 0))
+        (payload-push-byte payload (char-code #\B))
+        (payload-push-u64 payload 3)
+        (payload-push-u64 payload 0)
+        (payload-push-u32 payload 1)
+        (write-message stream #\d payload)
+        (write-message stream #\Z #(73))
+        (file-position stream 0)
+        (rove:ok (handler-case (progn (logical-read-stream-operation runtime client) nil)
+                   (simple-error (condition) (search "must advance" (princ-to-string condition)))))
+        (rove:ok (open-stream-p stream))
+        (rove:ok (equalp (list #\Z #(73) nil)
+                         (multiple-value-list (pg-client-streamed-query-frame client nil)))))))
+
 (rove:deftest test-logical-wire-error-response-preserves-sqlstate
     (let* ((path (merge-pathnames (format nil "pg-wire-error-~d-~d" (sb-posix:getpid) (random 1000000))
                                   (uiop:temporary-directory)))

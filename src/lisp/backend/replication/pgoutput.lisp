@@ -95,16 +95,6 @@ private protocol uses the end of the record and a zero timestamp."
   (unless (typep value '(unsigned-byte 32)) (error "pgoutput u32 is out of range"))
   (loop for shift in '(24 16 8 0) do (funcall sink (ldb (byte 8 shift) value))))
 
-(defun pgoutput-string-utf8-size (string)
-  "Count UTF-8 bytes in bounded chunks, checking interrupts per chunk.
-Invalid scalars fall back to the encoder and retain its error behavior."
-  (loop for start from 0 below (length string) by 4096
-        for end = (min (length string) (+ start 4096))
-        do (check-for-interrupts)
-        sum (or (and (stringp string) (%string-span-utf8-size string start end))
-                (length (sb-ext:string-to-octets string :external-format :utf-8
-                                                        :start start :end end)))))
-
 (defun pgoutput-emit-string (sink string)
   (loop for start from 0 below (length string) by 4096
         for end = (min (length string) (+ start 4096))
@@ -156,7 +146,7 @@ Invalid scalars fall back to the encoder and retain its error behavior."
     (otherwise
      (let ((text (pgoutput-value-text value type)))
        (unless (stringp text) (error "invalid pgoutput text value"))
-       (pgoutput-emit-u32 sink (pgoutput-string-utf8-size text))
+       (pgoutput-emit-u32 sink (interruptible-utf8-size text))
        (pgoutput-emit-string sink text))))
   (values))
 

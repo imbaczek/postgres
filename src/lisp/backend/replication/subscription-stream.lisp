@@ -2,47 +2,37 @@
 
 (in-package #:pg)
 
+(defun logical-read-copy-data (runtime cursor)
+  (let ((kind (code-char (logical-wire-byte cursor))))
+    (case kind
+      (#\w
+       ;; WAL start, end and send timestamp precede the encoded operation.
+       (logical-wire-uint cursor 8)
+       (logical-wire-uint cursor 8)
+       (logical-wire-uint cursor 8)
+       (logical-wire-operation runtime cursor))
+      (#\k
+       (let ((wal-end (logical-wire-uint cursor 8)))
+         (logical-wire-uint cursor 8)
+         (logical-wire-byte cursor)
+         (list #\k wal-end)))
+      (otherwise (error "unexpected replication CopyData message ~s" kind)))))
+
 (defun logical-read-stream-operation (runtime source)
-  "Read one complete replication frame before applying its decoded operation."
-  (let ((stream (pg-client-stream source)) (complete nil)
-                                           (*logical-wire-field-owner* (make-logical-wire-field-owner)))
+  "Apply only a complete frame. Keep the field owner live through apply."
+  (let ((*logical-wire-field-owner* (make-logical-wire-field-owner)))
     (unwind-protect
-         (let* ((type (read-byte stream nil nil))
-                (header (make-logical-wire-cursor :stream stream :remaining 4))
-                (length (logical-wire-uint header 4)))
-           (unless (<= 4 length +max-query-message-size+)
-             (error "invalid replication frame length"))
-           (when (eql type (char-code #\E))
-             (let ((cursor (make-logical-wire-cursor :stream stream :remaining (- length 4))))
-               (error (pg-client-error-from-payload
-                       (logical-wire-octets cursor (logical-wire-cursor-remaining cursor))))))
-           (unless (and type (= type (char-code #\d)))
-             (error "unexpected CopyBoth frontend response ~s" (and type (code-char type))))
-           (let* ((cursor (make-logical-wire-cursor :stream stream :remaining (- length 4)))
-                  (kind (code-char (logical-wire-byte cursor)))
-                  (operation
-                    (case kind
-                      (#\w
-                       (logical-wire-uint cursor 8)
-                       (logical-wire-uint cursor 8)
-                       (logical-wire-uint cursor 8)
-                       (logical-wire-operation runtime cursor))
-                      (#\k
-                       (let ((wal-end (logical-wire-uint cursor 8)))
-                         (logical-wire-uint cursor 8)
-                         (logical-wire-byte cursor)
-                         (list #\k wal-end)))
-                      (otherwise (error "unexpected replication CopyData message ~s" kind)))))
-             (unless (zerop (logical-wire-cursor-remaining cursor))
-               (error "replication frame has trailing bytes"))
-             (setf complete t)
-             (if (char= (first operation) #\k)
-                 (logical-progress-keepalive runtime (second operation))
-                 (logical-pgoutput-apply-operation runtime operation))))
-      (sb-sys:without-interrupts
-        (unwind-protect
-             (close-logical-wire-field-owner *logical-wire-field-owner*)
-          (unless complete (pg-client-close source)))))))
+         (let ((operation
+                 (with-pg-client-input-frame (type cursor source)
+                   (case type
+                     (#\E (error (pg-client-error-from-payload
+                                  (logical-wire-octets cursor (logical-wire-cursor-remaining cursor)))))
+                     (#\d (logical-read-copy-data runtime cursor))
+                     (otherwise (error "unexpected CopyBoth frontend response ~s" type))))))
+           (if (char= (first operation) #\k)
+               (logical-progress-keepalive runtime (second operation))
+               (logical-pgoutput-apply-operation runtime operation)))
+      (close-logical-wire-field-owner *logical-wire-field-owner*))))
 
 (defun logical-read-native-slot-plugin (options)
   "Select START capabilities from the publisher's durable slot identity."
