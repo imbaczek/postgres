@@ -167,6 +167,35 @@ A folded EXPT would also measure SBCL's loading of a 435412-bit literal."
   (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input "0000000000000000000_.0")))
   (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input "+NaN"))))
 
+(cl-spec:defproperty binary-numeric-canonical-digits
+    ((n (range integer -1000000000 1000000000))
+     (exponent (range integer 0 280)) (scale (range integer 0 300)))
+  (:about extended-binary-numeric-output)
+  (:trials (:normal 256))
+  (let* ((coefficient (* n (expt 10 exponent)))
+         (bytes (extended-binary-numeric-output (make-sql-decimal coefficient scale)))
+         (count (bytes-to-u16 bytes 0))
+         (raw (bytes-to-u16 bytes 2))
+         (weight (if (< raw 32768) raw (- raw 65536)))
+         (digits (loop for i from 8 below (length bytes) by 2 collect (bytes-to-u16 bytes i))))
+    (and (= count (length digits))
+         (= (bytes-to-u16 bytes 4) (if (minusp n) #x4000 0))
+         (= (bytes-to-u16 bytes 6) scale)
+         (if (zerop n)
+             (and (zerop count) (zerop weight))
+             (and digits (plusp (first digits)) (plusp (car (last digits)))))
+         (every (lambda (digit) (< digit 10000)) digits)
+         (= (/ (abs coefficient) (expt 10 scale))
+            (loop for digit in digits for power downfrom weight sum (* digit (expt 10000 power)))))))
+
+(rove:deftest binary-numeric-output-layout
+    (unit-check-property 'binary-numeric-canonical-digits)
+  (loop for value in (list :numeric-nan :numeric-positive-infinity :numeric-negative-infinity
+                           (make-sql-decimal 0 16383) (make-sql-decimal -1 16383))
+        for bytes in '(#(0 0 0 0 192 0 0 0) #(0 0 0 0 208 0 0 32) #(0 0 0 0 240 0 0 32)
+                       #(0 0 0 0 0 0 63 255) #(0 1 240 0 64 0 63 255 0 10))
+        do (rove:ok (equalp bytes (extended-binary-numeric-output value)))))
+
 (rove:deftest binary-numeric-truncation-and-storage-integrity
     ;; The wire format can have more digits than its scale permits. A tuple cannot.
     (let* ((value (sql-numeric-input "-123456789012345678901234.567891"))

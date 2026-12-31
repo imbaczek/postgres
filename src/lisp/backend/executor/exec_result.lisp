@@ -325,9 +325,8 @@ Use the complete ASCII spelling for other formats. Leave short buffers untouched
   "Fill the reserved DataRow header after all fields fit. Return the exclusive end."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum start position width))
-  (setf (aref buffer start) (char-code #\D)
-        (aref buffer (+ start 5)) (ldb (byte 8 8) width)
-        (aref buffer (+ start 6)) (ldb (byte 8 0) width))
+  (setf (aref buffer start) (char-code #\D))
+  (store-wire-u16 buffer (+ start 5) (ldb (byte 16 0) width))
   (store-wire-u32 buffer (1+ start) (- position start 1))
   position)
 

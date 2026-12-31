@@ -21,10 +21,11 @@
 
 (defun extended-binary-numeric-input (bytes parameter-number)
   "Read numeric_recv's base-10000 representation, truncating to display scale."
+  (declare (inline bytes-to-u16))
   (labels ((u16 (offset)
              (when (< (length bytes) (+ offset 2))
                (ereport "08P01" "insufficient data left in message"))
-             (+ (ash (aref bytes offset) 8) (aref bytes (1+ offset))))
+             (bytes-to-u16 bytes offset))
            (group-at (i)
              (let ((digit (u16 (+ 8 (* i 2)))))
                (when (>= digit 10000)

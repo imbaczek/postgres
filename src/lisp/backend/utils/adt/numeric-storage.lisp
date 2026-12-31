@@ -1,44 +1,64 @@
 ;;;; PostgreSQL packed finite Numeric representation (numeric.c:make_result).
 (in-package #:pg)
 
-(defun write-packed-numeric-digits (bytes end magnitude groups)
-  "Fill GROUPS base-10000 digits ending at END, including interior zeroes.
-Split large coefficients in half to avoid dividing an entire bignum
-once per digit. Four groups fit in a positive 64-bit Lisp fixnum."
-  (if (<= groups 4)
-      (let ((value magnitude))
-        (declare (type (integer 0 9999999999999999) value))
-        (loop for offset downfrom (- end 2) by 2 repeat groups
-              do (multiple-value-bind (quotient digit) (truncate value 10000)
-                   (page-set-u16 bytes offset digit)
-                   (setf value quotient))))
-      (let ((low (floor groups 2)))
-        (multiple-value-bind (high-part low-part)
-            (truncate magnitude (sql-numeric-power-of-ten (* 4 low)))
-          (write-packed-numeric-digits bytes (- end (* 2 low)) high-part (- groups low))
-          (write-packed-numeric-digits bytes end low-part low)))))
+(declaim (inline numeric-encoding-groups write-numeric-digits))
+
+(defun numeric-encoding-groups (value &optional limit)
+  "Return the aligned magnitude, base-10000 group count, weight, scale and sign.
+An optional byte budget rules out very large inputs before digit counting.
+The caller accounts for its own header before checking the final weight."
+  (unless (or (integerp value) (sql-decimal-p value))
+    (error "Packed numeric requires a finite value"))
+  (let ((scale (sql-numeric-scale value))
+        (coefficient (sql-numeric-coefficient value)))
+    (unless (typep scale '(integer 0 16383))
+      (error "Invalid packed numeric scale"))
+    ;; Each base-10000 group fits in 14 bits.
+    (when (and limit (> (integer-length coefficient) (* 7 limit)))
+      (return-from numeric-encoding-groups nil))
+    (let* ((magnitude (* (abs coefficient) (sql-numeric-power-of-ten (mod (- scale) 4))))
+           (groups (if (zerop magnitude) 0 (ceiling (sql-numeric-digit-count magnitude) 4)))
+           (weight (if (zerop groups) 0 (- groups (ceiling scale 4) 1))))
+      (values magnitude groups weight scale (minusp coefficient)))))
+
+(defun write-numeric-digits (bytes start end magnitude groups store)
+  "Emit GROUPS base-10000 digits with STORE and return the end after trimming
+low zero groups. Both byte orders encode zero identically. Split large
+coefficients in half to avoid dividing an entire bignum once per digit."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type (and fixnum unsigned-byte) start end groups)
+           (type unsigned-byte magnitude)
+           (type function store)
+           (dynamic-extent store))
+  (labels ((write-part (position number count)
+             (declare (type (and fixnum unsigned-byte) position count))
+             (if (<= count 4)
+                 ;; Four base-10000 digits fit in a positive 64-bit Lisp fixnum.
+                 (let ((value number))
+                   (declare (type (integer 0 9999999999999999) value))
+                   (loop for offset downfrom (- position 2) by 2 repeat count
+                         do (multiple-value-bind (quotient digit) (truncate value 10000)
+                              (funcall store bytes offset digit)
+                              (setf value quotient))))
+                 (let ((low (floor count 2)))
+                   (multiple-value-bind (high-part low-part)
+                       (truncate number (sql-numeric-power-of-ten (* 4 low)))
+                     (write-part (- position (* 2 low)) high-part (- count low))
+                     (write-part position low-part low))))))
+    (write-part end magnitude groups))
+  (loop while (and (> end start) (zerop (page-u16 bytes (- end 2))))
+        do (decf end 2))
+  end)
 
 (defun sql-numeric-to-packed-octets (value &key (varlena-header-p t) limit)
   "Encode finite Numeric as little-endian base-10000 digits.
-Heap tuple formation supplies its own varlena header. JSONB and binary
-output use the complete datum. Keep the display scale when stripping
-low zero groups, as in numeric.c's make_result_safe. For speculative
-writes LIMIT bounds the workspace before zero groups are stripped. A
-NIL result requests ordinary encoding on the scalar path."
-  (unless (or (integerp value) (sql-decimal-p value))
-    (error "Packed numeric requires a finite value"))
-  (let* ((scale (sql-numeric-scale value))
-         (coefficient (sql-numeric-coefficient value)))
-    (unless (typep scale '(integer 0 16383))
-      (error "Invalid packed numeric scale"))
-    ;; Each base-10000 group fits in 14 bits. Avoid even the decimal
-    ;; digit-count step for obviously oversized coefficients.
-    (when (and limit (> (integer-length coefficient) (* 7 limit)))
-      (return-from sql-numeric-to-packed-octets nil))
-    (let* ((magnitude (* (abs coefficient) (sql-numeric-power-of-ten (mod (- scale) 4))))
-           (groups (if (zerop magnitude) 0 (ceiling (sql-numeric-digit-count magnitude) 4)))
-           (weight (if (zerop groups) 0 (- groups (ceiling scale 4) 1)))
-           (short (and (<= scale 63) (<= -64 weight 63)))
+Heap tuple formation supplies its own varlena header. JSONB uses the complete datum.
+Keep the display scale when stripping low zero groups, as in numeric.c's
+make_result_safe. For speculative writes LIMIT bounds the workspace before
+zero groups are stripped. A NIL result requests the scalar path."
+  (multiple-value-bind (magnitude groups weight scale negative) (numeric-encoding-groups value limit)
+    (unless magnitude (return-from sql-numeric-to-packed-octets nil))
+    (let* ((short (and (<= scale 63) (<= -64 weight 63)))
            (start (if varlena-header-p 4 0))
            (digits-start (+ start (if short 2 4)))
            (size (+ digits-start (* 2 groups))))
@@ -48,15 +68,12 @@ NIL result requests ordinary encoding on the scalar path."
       (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
         (if short
             (page-set-u16 bytes start
-                          (logior #x8000 (if (minusp coefficient) #x2000 0)
+                          (logior #x8000 (if negative #x2000 0)
                                   (ash scale 7) (logand weight #x7f)))
             (progn
-              (page-set-u16 bytes start (logior (if (minusp coefficient) #x4000 0) scale))
+              (page-set-u16 bytes start (logior (if negative #x4000 0) scale))
               (page-set-u16 bytes (+ start 2) (logand weight #xffff))))
-        (write-packed-numeric-digits bytes size magnitude groups)
-        (let ((end size))
-          (loop while (and (> end digits-start) (zerop (page-u16 bytes (- end 2))))
-                do (decf end 2))
+        (let ((end (write-numeric-digits bytes digits-start size magnitude groups #'page-set-u16)))
           (when varlena-header-p (page-set-u32 bytes 0 (ash end 2)))
           (if (= end size) bytes (subseq bytes 0 end)))))))
 

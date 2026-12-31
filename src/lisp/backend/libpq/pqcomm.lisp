@@ -8,6 +8,8 @@
 
 ;;; ---- byte helpers (network/big-endian, per the PostgreSQL wire protocol) ----
 
+(declaim (sb-ext:maybe-inline bytes-to-u16))
+
 (defun bytes-to-u16 (b off)
   (logior (ash (aref b off) 8)
           (aref b (1+ off))))
@@ -20,10 +22,19 @@
           (ash (aref b (+ off 2)) 8)
           (aref b (+ off 3))))
 
+(declaim (inline store-wire-u16))
+
+(defun store-wire-u16 (buffer position value)
+  "Store VALUE in network byte order in two bytes starting at POSITION."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum position)
+           (type (unsigned-byte 16) value))
+  (setf (aref buffer position) (ldb (byte 8 8) value)
+        (aref buffer (1+ position)) (ldb (byte 8 0) value)))
+
 (defun u16-to-bytes (v)
   (let ((b (make-array 2 :element-type '(unsigned-byte 8))))
-    (setf (aref b 0) (logand (ash v -8) #xFF)
-          (aref b 1) (logand v #xFF))
+    (store-wire-u16 b 0 (ldb (byte 16 0) v))
     b))
 
 (declaim (inline store-wire-u32))

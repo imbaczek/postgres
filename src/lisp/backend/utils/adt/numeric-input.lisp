@@ -12,7 +12,7 @@
 (defun combine-numeric-digits (count width next)
   "Read COUNT digits of WIDTH decimal places in input order.
 PARSE-INTEGER and a running multiply-add both copy an ever larger bignum
-per digit. Combine wide ranges in halves, as write-packed-numeric-digits
+per digit. Combine wide ranges in halves, as write-numeric-digits
 does for output. NEXT validates each digit in its native representation."
   (declare (type (and fixnum unsigned-byte) count)
            (type (member 1 4) width)
