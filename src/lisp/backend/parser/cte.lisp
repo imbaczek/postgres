@@ -236,29 +236,6 @@
           (push (cons (sql-cte-name definition) definition) *select-cte-environment*))
         (push definition result)))))
 
-(defun cte-source-definition (source)
-  (when (stringp source)
-    (cdr (assoc source *select-cte-environment* :test #'equal))))
-
-(defun make-cte-relation-spec (definition alias offset)
-  (unless (member definition *select-recursive-worktables* :test #'eq)
-    (incf (sql-cte-references definition)))
-  (let* ((targets (getf (sql-cte-prepared definition) :targets))
-         (name (or alias (sql-cte-name definition)))
-         (table (make-pg-class
-                 :oid 0 :name name
-                 :columns (coerce
-                           (loop for target in targets for slot from 1
-                                 collect (make-pg-column :name (getf target :name)
-                                                         :type (getf target :type)
-                                                         :typmod (getf target :typmod)
-                                                         :attnum slot))
-                           'vector))))
-    (list :name (sql-cte-name definition) :alias alias :table table :offset offset
-          :width (length targets) :columns (pg-class-columns table) :virtual-p t :origins targets
-          :cte definition :cte-worktable (not (null (member definition *select-recursive-worktables* :test #'eq)))
-          :cte-filter nil :cte-reference-plan nil :cte-levelsup (- *select-cte-level* (sql-cte-owner-level definition)))))
-
 (defun cte-volatile-call-p (form)
   (and (member (first form) '(:func :set-func :single-record))
        (analyzed-function-volatile-p form)))

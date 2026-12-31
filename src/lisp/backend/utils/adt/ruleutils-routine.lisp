@@ -2,6 +2,64 @@
 
 (in-package #:pg)
 
+(defun render-stored-sql-routine-body (routine)
+  "Render bound SQL statements using currently visible catalog names."
+  (let* ((body (pg-routine-sql-body routine))
+         (syntax (pg-sql-routine-body-syntax body))
+         (*sql-routine-parse-context* routine)
+         (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
+         (*view-definition-outer-scopes* nil)
+         (*view-source-bindings* nil)
+         (*view-routine-bindings* nil)
+         (*rendering-bound-view-p* t)
+         (*persistent-expression-context* :sql-routine-body)
+         (*select-cte-environment* nil)
+         (*select-outer-scope* nil))
+    (labels ((render-scalar (target)
+               (let ((*catalog-routine-parameter-names* (pg-routine-argument-names routine)))
+                 (catalog-canonical-expression-sql
+                  (getf target :expr) nil nil nil nil nil :ordinary-view)))
+             (render-statement (statement)
+               (when (scalar-routine-dml-executor statement)
+                 (return-from render-statement (render-stored-sql-routine-dml routine statement)))
+               (let* ((return-p (eq (getf statement :type) :return))
+                      (query (if return-p (getf statement :query) statement))
+                      (prepared (prepare-select-internal query))
+                      (targets (getf prepared :targets)))
+                 (cond
+                   (return-p
+                    (let ((*catalog-routine-parameter-names* (pg-routine-argument-names routine)))
+                      (format nil "RETURN ~a"
+                              (if (or (getf prepared :aggregate-p) (getf prepared :windows))
+                                  (render-view-select-body prepared nil nil (getf (first targets) :expr))
+                                  (render-scalar (first targets))))))
+                   ((and (null (getf prepared :relations))
+                         (not (getf prepared :aggregate-p))
+                         (null (getf prepared :windows))
+                         (= (length targets) 1)
+                         (loop for (key value) on query by #'cddr
+                               always (or (null value) (member key '(:type :targets))))
+                         (not (getf (first (getf query :targets)) :alias))
+                         (not (getf prepared :set-functions)))
+                    (let* ((target (first targets))
+                           (raw (getf (first (getf query :targets)) :expr))
+                           (name (when (eq (first raw) :parameter)
+                                   (getf (cddr raw) :routine-argument-name))))
+                      (format nil "SELECT ~a~@[ AS ~a~]" (render-scalar target)
+                              (when name (catalog-display-identifier name)))))
+                   (t (or (render-view-query-body prepared
+                                                  (mapcar (lambda (target) (getf target :name)) targets))
+                          (ereport "0A000" "cannot deparse stored SQL routine ~a"
+                                   (pg-routine-name routine))))))))
+      (ecase (first syntax)
+        (:return (render-statement (first (second syntax))))
+        (:atomic
+         (with-output-to-string (stream)
+           (write-line "BEGIN ATOMIC" stream)
+           (dolist (statement (second syntax))
+             (format stream " ~a;~%" (render-statement statement)))
+           (write-string "END" stream)))))))
+
 (defun sql-routine-default-display (raw type)
   "Render an argument default in catalog SQL without executing its expression."
   (let* ((input (analyze-routine-argument-default raw))

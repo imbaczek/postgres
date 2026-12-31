@@ -1,6 +1,44 @@
 ;;;; subquery-tests.lisp -- query boundaries and expression subplans.
 (in-package #:pg)
 
+(cl-spec:defproperty derived-source-positional-aliases
+    ((width (range integer 1 32)) (count (range integer 0 34)) (ordinality boolean))
+  (:about derived-source-targets make-query-target-table)
+  (:trials (:normal 160))
+  (let* ((names (loop for i below width collect (format nil "c~d" i)))
+         (targets (loop for name in names collect (list :name name :type :int4 :typmod -1)))
+         (aliases (loop for i below count collect (format nil "a~d" i)))
+         (all (if ordinality (append names (list "ordinality")) names)))
+    (flet ((rename-targets () (derived-source-targets targets aliases "s" ordinality)))
+      (and (if (> count (length all))
+               (signals-sqlstate-p "42P10" (rename-targets))
+               (let* ((source (rename-targets))
+                      (columns (pg-class-columns (make-query-target-table source "s"))))
+                 (and (= (length columns) (length all))
+                      (loop for column across columns for slot from 1
+                            for name in (append aliases (nthcdr count all))
+                            always (and (equal name (pg-column-name column))
+                                        (eql slot (pg-column-attnum column))
+                                        (eq (if (> slot width) :int8 :int4) (pg-column-type column)))))))
+           (equal names (mapcar (lambda (target) (getf target :name)) targets))))))
+
+(rove:deftest derived-source-names-and-view-origins
+    (unit-check-property 'derived-source-positional-aliases)
+  (let* ((query (first (parse-statements "SELECT 12 AS original")))
+         (column (make-pg-column :attnum 1 :name "exposed" :type :int4 :typmod -1))
+         (view (make-pg-class :oid 301 :name "v" :columns (vector column)
+                              :view-definition (make-pg-view-definition :query query)))
+         (source (with-catalog-read-lock (prepare-view-select-source view "v" "alias" 4)))
+         (origin (first (getf source :origins))))
+    (rove:ok (eq (getf source :table) view))
+    (rove:ok (eq (getf source :columns) (pg-class-columns view)))
+    (rove:ok (equal (getf source :alias) "alias"))
+    (rove:ok (= (getf source :offset) 4))
+    (rove:ok (equal "original" (getf (first (getf (getf source :subquery-prepared) :targets)) :name)))
+    (rove:ok (and (eql (getf origin :table-oid) 301) (eql (getf origin :attnum) 1)))
+    (let ((*expanding-view-oids* '(301)))
+      (rove:ok (signals-sqlstate-p "42P17" (prepare-view-select-source view "v" nil 0))))))
+
 (rove:deftest scope-rewrites-keep-literals-and-call-metadata-opaque
     (let* ((reference (list :outer-ref 2 '(:col 0 :type :int4) :type :int4 :typmod -1))
            (payload (list reference))
