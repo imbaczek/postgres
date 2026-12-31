@@ -1,0 +1,110 @@
+;;;; Durable physical slot fields and their checksummed representation.
+
+(in-package #:pg)
+
+(defun physical-slot-horizons-valid-p (horizons)
+  "Check optional normal FullTransactionIds without conflating data and catalog."
+  (or (null horizons)
+      (and (typep horizons '(cons t (cons t null)))
+           (some #'identity horizons)
+           (every (lambda (xid)
+                    (or (null xid)
+                        (and (typep xid '(unsigned-byte 64)) (<= 3 (ldb (byte 32 0) xid)))))
+                  horizons))))
+
+(defun physical-slot-state-valid-p (slot)
+  "Check physical kind and durable field shape, including the paired nullable
+restart LSN and timeline. Logical provenance, child owner, confirmed timeline
+and cause must be NIL. A null restart or lost slot does not retain WAL."
+  (let ((restart (wal-replication-slot-restart-lsn slot))
+        (timeline (wal-replication-slot-restart-timeline slot)))
+    (and (eq :physical (wal-replication-slot-kind slot))
+         (wal-valid-replication-slot-name-p (wal-replication-slot-name slot))
+         (typep (wal-replication-slot-system-id slot) '(unsigned-byte 64))
+         (null (wal-replication-slot-database-oid slot))
+         (null (wal-replication-slot-plugin slot))
+         (null (wal-replication-slot-consistent-lsn slot))
+         (null (wal-replication-slot-logical-provenance slot))
+         (null (wal-replication-slot-child-owner slot))
+         (null (wal-replication-slot-confirmed-timeline slot))
+         (null (wal-replication-slot-invalidation-cause slot))
+         (null (wal-replication-slot-confirmed-flush-lsn slot))
+         (zerop (hash-table-count (wal-replication-slot-pending-xids slot)))
+         (or (and (null restart) (null timeline))
+             (and (typep restart '(integer 1 18446744073709551615))
+                  (typep timeline '(integer 1 4294967295))))
+         (member (wal-replication-slot-wal-status slot) '(:reserved :lost))
+         (member (wal-replication-slot-temporary-p slot) '(nil t))
+         (physical-slot-horizons-valid-p (physical-slot-horizons slot))
+         (typep (wal-replication-slot-inactive-since slot) '(signed-byte 64)))))
+
+(defun physical-slot-image-p (bytes)
+  (let ((magic (string->bytes "PGPHYSICALSLOT1 ")))
+    (and (>= (length bytes) (length magic))
+         (loop for index below (length magic) always (= (aref bytes index) (aref magic index))))))
+
+(defun physical-slot-encode (slot)
+  "Encode checked durable slot fields with a checksum. Active and temporary
+owners and pending process state are not persisted."
+  (unless (physical-slot-state-valid-p slot) (error "invalid physical replication slot state"))
+  (let* ((base-prefix (format nil "PGPHYSICALSLOT1 ~a ~d ~a ~a ~a ~d ~d"
+                              (wal-replication-slot-name slot) (wal-replication-slot-system-id slot)
+                              (or (wal-replication-slot-restart-timeline slot) "-")
+                              (or (wal-replication-slot-restart-lsn slot) "-")
+                              (string-downcase (symbol-name (wal-replication-slot-wal-status slot)))
+                              (if (wal-replication-slot-temporary-p slot) 1 0)
+                              (wal-replication-slot-inactive-since slot)))
+         (horizons (physical-slot-horizons slot))
+         (prefix (if horizons
+                     (format nil "~a ~:[-~;~:*~d~] ~:[-~;~:*~d~]" base-prefix
+                             (first horizons) (second horizons))
+                     base-prefix))
+         (crc (wal-crc32 (string->bytes prefix))))
+    (string->bytes (format nil "~a ~8,'0X~%" prefix crc))))
+
+(defun physical-slot-number (text &key nullable signed)
+  (when (and nullable (equal text "-")) (return-from physical-slot-number nil))
+  (unless (and (stringp text) (<= 1 (length text) 20)
+               (let ((start (if (and signed (char= (char text 0) #\-)) 1 0)))
+                 (and (< start (length text))
+                      (every (lambda (char) (find char "0123456789")) (subseq text start)))))
+    (error "invalid physical replication slot integer"))
+  (let ((value (parse-integer text)))
+    (unless (typep value (if signed '(signed-byte 64) '(unsigned-byte 64)))
+      (error "physical replication slot integer is out of range"))
+    value))
+
+(defun physical-slot-decode (bytes name)
+  "Decode a bounded, checksummed image and check its name and physical fields.
+The returned slot has fresh process-local ownership and transaction state."
+  (unless (and (typep bytes '(vector (unsigned-byte 8))) (<= 1 (length bytes) 2048)
+               (= 10 (aref bytes (1- (length bytes))))
+               (every (lambda (byte) (or (= byte 10) (<= 32 byte 126))) bytes))
+    (error "invalid physical replication slot image"))
+  (let* ((text (bytes->string (subseq bytes 0 (1- (length bytes)))))
+         (fields (wal-split-fields text))
+         (prefix-end (position #\Space text :from-end t))
+         (crc (car (last fields))))
+    (unless (and (member (length fields) '(9 11)) (equal (first fields) "PGPHYSICALSLOT1")
+                 (equal name (second fields)) (wal-valid-replication-slot-name-p name)
+                 (member (sixth fields) '("reserved" "lost") :test #'equal)
+                 (member (seventh fields) '("0" "1") :test #'equal)
+                 (= 8 (length crc))
+                 (every (lambda (char) (find char "0123456789ABCDEFabcdef")) crc)
+                 (= (parse-integer crc :radix 16)
+                    (wal-crc32 (string->bytes (subseq text 0 prefix-end)))))
+      (error "physical replication slot name, schema or checksum differs"))
+    (let ((slot (make-wal-replication-slot
+                 :name name :kind :physical :system-id (physical-slot-number (third fields))
+                 :restart-timeline (physical-slot-number (fourth fields) :nullable t)
+                 :restart-lsn (physical-slot-number (fifth fields) :nullable t)
+                 :consistent-lsn nil :confirmed-flush-lsn nil :plugin nil
+                 :wal-status (if (equal (sixth fields) "reserved") :reserved :lost)
+                 :temporary-p (equal (seventh fields) "1")
+                 :inactive-since (physical-slot-number (eighth fields) :signed t))))
+      (when (= 11 (length fields))
+        (setf (physical-slot-horizons slot)
+              (list (physical-slot-number (ninth fields) :nullable t)
+                    (physical-slot-number (tenth fields) :nullable t))))
+      (unless (physical-slot-state-valid-p slot) (error "invalid decoded physical replication slot state"))
+      slot)))

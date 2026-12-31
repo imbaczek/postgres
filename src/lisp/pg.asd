@@ -568,6 +568,13 @@
       :serial t
       :components ((:file "physical-prefix")
                    (:file "physical-follow-pin")
+                   (:file "physical-retained-extent")
+                   (:file "physical-retained-overlap")
+                   (:file "physical-retained-inventory")
+                   (:file "physical-slot-state")
+                   (:file "physical-slot-lifetime")
+                   (:file "logical-sender-state")
+                   (:file "logical-retention")
                    (:file "physical-backup-lease-codec")
                    (:file "physical-backup-lease-allocation-codec")
                    (:file "physical-backup-lease-store")
@@ -586,9 +593,6 @@
                    (:file "physical-backup-lease-allocation-pin-graph")
                    (:file "physical-backup-lease-allocation-recovery")
                    (:file "physical-backup-lease-allocation-startup")
-                   (:file "physical-retained-extent")
-                   (:file "physical-retained-overlap")
-                   (:file "physical-retained-inventory")
                    (:file "logical-slot-continuation-fence")
                    (:file "physical-retained-roots")
                    (:file "physical-store-retained")
@@ -639,7 +643,7 @@
                    (:file "physical-promotion-retained")
                    (:file "logical-wal-archive")
                    (:file "physical-origin-proof")
-                   (:file "physical-slot-lifetime")
+                   (:file "physical-slot-recovery")
                    (:file "physical-slots")
                    (:file "physical-promotion-primary")))
      (:module "slot-startup-runtime"
@@ -939,7 +943,6 @@
                    (:file "pg-replication-rows")
                    (:file "pg-procedure-rows")))
      (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))
-     (:file "replication/logical-retention")
      (:file "replication/logical-shutdown")))))
 
 (asdf:defsystem "pg/observe"

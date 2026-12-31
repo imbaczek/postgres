@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(declaim (ftype (function (t t) (values)) wal-sender-stream-logical-leaving))
-
 ;;; Standard slot recycling stops active owners before saving loss and removing WAL.
 ;;; Consumer cleanup also retires logical snapshot exports and importers.
 

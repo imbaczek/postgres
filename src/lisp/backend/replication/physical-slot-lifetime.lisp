@@ -147,8 +147,6 @@
         (physical-slot-lifetime-retire-name context capability))))
   t)
 
-(declaim (ftype function physical-slot-state-valid-p))
-
 (defun physical-slot-lifetime-root ()
   (let* ((path (namestring (uiop:ensure-directory-pathname *pgdata*)))
          (facts (physical-image-file-facts -100 path)))
@@ -328,7 +326,12 @@
               (wal-replication-slot-state-uncertain-p slot) t)
         (error condition)))))
 
-(declaim (ftype function physical-slot-check-live-admission))
+(defun physical-slot-check-live-admission ()
+  "Require admitted work or owned, fully drained quiescence for recovery access."
+  (unless (or (plusp *live-operation-depth*)
+              (and (eq *live-operation-quiescence-owner-thread* sb-thread:*current-thread*)
+                   (not *live-operation-drain-open*)))
+    (error "physical slot recovery operation requires admission or owned quiescence")))
 
 (defun physical-slot-registered-creator-p (backend)
   (and backend
@@ -417,6 +420,15 @@
     (physical-slot-lifetime-call-under-lock
      (wal-replication-slot-temporary-lifetime slot) :owner slot backend))
   t)
+
+(defun physical-slot-owned-by-backend-p (slot backend)
+  "Test whether BACKEND is the temporary physical slot's creator."
+  (when (wal-replication-slot-p slot)
+    (physical-slot-check-name-under-lock (wal-replication-slot-name slot)))
+  (and backend (wal-physical-slot-p slot)
+       (wal-replication-slot-temporary-p slot)
+       (eq backend (wal-replication-slot-temporary-owner slot))
+       (physical-slot-check-temporary-owner-under-lock slot backend)))
 
 (defun physical-slot-temporary-drop-under-lock (slot operation)
   (when (or (wal-replication-slot-temporary-lifetime slot)
