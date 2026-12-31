@@ -433,6 +433,103 @@
         (close-logical-spool spool)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest spool-sealing-retains-savepoint-order
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (*logical-capture-memory-bytes* 65536)
+           (spool (make-logical-spool)))
+      (unwind-protect
+           (flet ((add (n)
+                    (logical-spool-append spool (make-array 1 :element-type '(unsigned-byte 8)
+                                                              :initial-element n)))
+                  (events ()
+                    (mapcar (lambda (event) (aref event 0)) (logical-spool-events-in-order spool))))
+             (add 1)
+             (add 2)
+             (let ((open (capture-logical-spool-checkpoint spool)))
+               (add 3)
+               (logical-spool-seal spool)
+               (let ((sealed (capture-logical-spool-checkpoint spool)))
+                 (logical-spool-seal spool)
+                 (rove:ok (equal (events) '(1 2 3)))
+                 (setf spool (restore-logical-spool-checkpoint spool open))
+                 (rove:ok (equal (events) '(1 2)))
+                 (setf spool (restore-logical-spool-checkpoint spool sealed))
+                 (rove:ok (equal (events) '(1 2 3)))
+                 (call-with-logical-spool-owner spool (lambda () (logical-spool-ensure-file spool)))
+                 (rove:ok (equal (events) '(1 2 3))))))
+        (close-logical-spool spool))))
+
+(rove:deftest spilled-wal-event-withholds-last-fragment-on-late-corruption
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (*logical-capture-memory-bytes* 0)
+           (spool (make-logical-spool))
+           (pieces 0))
+      (unwind-protect
+           (progn
+             ;; The last byte must still be unread at the first fragment boundary.
+             (logical-spool-append spool (make-array (+ +wal-segment-size+ 65537)
+                                                     :element-type '(unsigned-byte 8) :initial-element 7))
+             (let* ((plan (logical-preflight-spool spool))
+                    (stream (logical-spool-stream spool)))
+               (flet ((emit (buffer end)
+                        (declare (ignore buffer))
+                        (incf pieces)
+                        (when (= pieces 1)
+                          (assert (= end +wal-segment-size+))
+                          (let ((resume (file-position stream)))
+                            (assert (< resume (1- (file-length stream))))
+                            (assert (file-position stream (1- (file-length stream))))
+                            (write-byte 8 stream)
+                            (finish-output stream)
+                            (assert (file-position stream resume))))))
+                 (rove:ok (handler-case (progn (map-logical-wal-records plan #'emit) nil)
+                            (error (condition) (search "checksum mismatch" (princ-to-string condition))))))
+               (rove:ok (= pieces 1))
+               (rove:ok (logical-spool-failed-p spool))))
+        (close-logical-spool spool))))
+
+(rove:deftest spool-guard-distinguishes-rejection-and-partial-visits
+    (dolist (mode '(:count :extent :exit :encode))
+      (let* ((*logical-capture-memory-bytes* 65536)
+             (spool (make-logical-spool))
+             (seen 0))
+        (unwind-protect
+             (progn
+               (rove:ok (rove:signals (logical-spool-append spool #()) 'simple-error))
+               (rove:ok (not (logical-spool-failed-p spool)))
+               (logical-spool-append spool (make-array 3 :element-type '(unsigned-byte 8)
+                                                         :initial-element 7))
+               (case mode
+                 (:encode
+                  (rove:ok
+                   (eq :exited
+                       (catch 'stop
+                         (logical-spool-append-change
+                          spool (logical-test-change :insert 7 701 :new-values #(1 2 "x"))
+                          +max-logical-event-bytes+
+                          :after-measure (lambda (n) (declare (ignore n)) (throw 'stop :exited))))))
+                  (rove:ok (= (logical-spool-count spool) 1)))
+                 (t
+                  (logical-spool-seal spool)
+                  (case mode
+                    (:count (incf (logical-spool-count spool)))
+                    (:extent (incf (logical-spool-bytes spool))))
+                  (flet ((visit ()
+                           (logical-spool-map-event-blocks
+                            spool (lambda (length) (declare (ignore length)) (incf seen))
+                            (lambda (bytes start end)
+                              (declare (ignore bytes start end))
+                              (throw 'stop :exited))
+                            (lambda () (error "unreachable event end")))))
+                    (if (eq mode :exit)
+                        (rove:ok (eq :exited (catch 'stop (visit))))
+                        (rove:ok (rove:signals (catch 'stop (visit)) 'simple-error))))
+                  (rove:ok (= seen (if (eq mode :exit) 1 0)))))
+               (rove:ok (logical-spool-failed-p spool))
+               (rove:ok (not (logical-spool-visiting-p spool)))
+               (rove:ok (rove:signals (logical-spool-seal spool) 'simple-error)))
+          (close-logical-spool spool)))))
+
 (rove:deftest test-logical-spool-bounded-block-reader
     (let* ((directory (merge-pathnames
                        (format nil "pg-logical-blocks-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -947,12 +1044,12 @@
              (logical-spool-seal spool)
              (file-position (logical-spool-stream spool) 0)
              (dolist (event events)
-               (let* ((size (logical-spool-read-u32 (logical-spool-stream spool)))
-                      (checksum (logical-spool-read-u32 (logical-spool-stream spool)))
-                      (cursor (make-logical-cursor :stream (logical-spool-stream spool) :size size))
-                      (decoded (logical-decode-change-from-cursor cursor)))
-                 (rove:ok (= checksum (wal-crc32 event)))
-                 (rove:ok (equalp (logical-encode-change decoded) event))))
+               (multiple-value-bind (size checksum)
+                   (logical-spool-read-header (logical-spool-stream spool) +max-logical-event-bytes+)
+                 (let* ((cursor (make-logical-cursor :stream (logical-spool-stream spool) :size size))
+                        (decoded (logical-decode-change-from-cursor cursor)))
+                   (rove:ok (= checksum (wal-crc32 event)))
+                   (rove:ok (equalp (logical-encode-change decoded) event)))))
              (let ((stream (logical-spool-stream spool)))
                (rove:ok (handler-case
                             (progn (logical-read-u8 (make-logical-cursor :stream stream :size 1)) nil)

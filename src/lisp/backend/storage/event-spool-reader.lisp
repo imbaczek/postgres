@@ -4,30 +4,24 @@
 
 ;; Capture checksums and counts for the sealed in-memory frames before replay.
 
-(defun logical-spool-reader-memory (spool maximum)
+(defun logical-spool-reader-memory (spool maximum &key snapshot)
+  "Check resident metadata before the first callback. A resumable reader also
+needs per-event checksums to detect a changed frame between pulls."
+  (declare (type (integer 1 4294967295) maximum))
   (let ((frames nil) (total 0) (remaining (logical-spool-events spool)))
+    (declare (type (integer 0 *) total))
     (dotimes (index (logical-spool-count spool))
       (unless (consp remaining) (error "invalid logical spool memory event count"))
       (let ((event (pop remaining)))
         (unless (and (typep event '(vector (unsigned-byte 8))) (<= 1 (length event) maximum))
           (error "invalid bounded logical spool event"))
         (incf total (length event))
-        (push (vector event (wal-crc32 event)) frames)))
+        (when snapshot (push (vector event (wal-crc32 event)) frames))))
     (unless (and (null remaining) (= total (logical-spool-bytes spool)))
       (error "invalid logical spool memory contents"))
-    frames))
+    (if snapshot (nreverse frames) (logical-spool-events spool))))
 
 ;; Bound each allocation by both the frame limit and the remaining spool bytes.
-
-(defun logical-spool-reader-file-frame (stream maximum remaining)
-  (let ((size (logical-spool-read-u32 stream))
-        (checksum (logical-spool-read-u32 stream)))
-    (unless (<= 1 size (min maximum remaining))
-      (error "logical spool frame exceeds its bounded reader"))
-    (let ((frame (make-array size :element-type '(unsigned-byte 8))))
-      (unless (= size (read-sequence frame stream)) (error "truncated logical spool event"))
-      (unless (= checksum (wal-crc32 frame)) (error "logical spool checksum mismatch"))
-      frame)))
 
 ;; NEXT belongs to this thread and callback only.  Reading through EOF checks
 ;; the final count and extent.  A failed read or incomplete callback poisons
@@ -75,7 +69,7 @@
                                                  (error "invalid logical spool trailing contents"))
                                                nil)
                                              (if stream
-                                                 (logical-spool-reader-file-frame stream maximum (- bytes total))
+                                                 (logical-spool-read-frame stream (min maximum (- bytes total)))
                                                  (let* ((row (pop frames)) (event (and row (svref row 0))))
                                                    (unless (and row (= (svref row 1) (wal-crc32 event)))
                                                      (error "logical spool memory checksum mismatch"))
@@ -97,7 +91,7 @@
                       (when stream
                         (unless (file-position stream 0) (error "cannot seek logical spool")))
                       (check)
-                      (unless stream (setf frames (logical-spool-reader-memory spool maximum)))
+                      (unless stream (setf frames (logical-spool-reader-memory spool maximum :snapshot t)))
                       (multiple-value-prog1 (funcall function #'next) (check)))
                   (setf complete t))
              (setf active nil)
@@ -109,58 +103,74 @@
     (logical-spool-map-events spool (lambda (event) (push event events)))
     (nreverse events)))
 
-(defun %logical-spool-map-event-blocks (spool start-function block-function end-function
-                                        &key (block-size 65536))
-  "Validate events and visit bounded byte ranges without constructing an event vector.
-BLOCK-FUNCTION must consume its byte range before returning; file buffers are reused."
-  (when (or (logical-spool-failed-p spool) (not (logical-spool-sealed-p spool))
-            (logical-spool-closed-p spool) (not (and (integerp block-size) (plusp block-size))))
-    (error "logical spool is not readable"))
-  (let ((complete nil) (stream (logical-spool-stream spool)))
-    (unwind-protect
-         (progn
-           (if (null stream)
-               (dolist (event (reverse (logical-spool-events spool)))
-                 (funcall start-function (length event))
-                 (loop for start from 0 below (length event) by block-size
-                       for end = (min (length event) (+ start block-size))
-                       do (funcall block-function event start end))
-                 (funcall end-function))
-               (let ((buffer (make-array block-size :element-type '(unsigned-byte 8)))
-                     (total 0))
-                 (unless (file-position stream 0) (error "cannot seek logical spool"))
-                 (dotimes (index (logical-spool-count spool))
-                   (let* ((length (logical-spool-read-u32 stream))
-                          (expected (logical-spool-read-u32 stream))
-                          (crc #xffffffff))
-                     (unless (and (plusp length) (<= (+ total length) (logical-spool-bytes spool)))
-                       (error "invalid logical spool event length"))
-                     (funcall start-function length)
-                     (loop for remaining = length then (- remaining n)
-                           while (plusp remaining)
-                           for n = (min remaining block-size)
-                           do (unless (= (read-sequence buffer stream :end n) n)
-                                (error "truncated logical spool event"))
-                              (loop for i below n for byte = (aref buffer i)
-                                    do (setf crc (logxor (ash crc -8)
-                                                         (aref *wal-crc32-table*
-                                                               (logand (logxor crc byte) #xff)))))
-                              (funcall block-function buffer 0 n))
-                     (unless (= (logxor crc #xffffffff) expected)
-                       (error "logical spool checksum mismatch"))
-                     (incf total length)
-                     (funcall end-function)))
-                 (unless (and (= total (logical-spool-bytes spool)) (null (read-byte stream nil nil)))
-                   (error "invalid logical spool contents"))))
-           (setf complete t))
-      (unless complete (setf (logical-spool-failed-p spool) t))))
-  (values))
+(defun logical-spool-read-payload (stream buffer size expected block-function)
+  "Validate one file frame with bounded scratch. Block visits precede the
+checksum decision, so only the end callback may publish the complete frame."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type (integer 1 4294967295) size)
+           (type (unsigned-byte 32) expected))
+  (let ((checksum 0))
+    (declare (type (unsigned-byte 32) checksum))
+    (loop for left = size then (- left n)
+          while (plusp left)
+          for n = (min left (length buffer))
+          do (unless (= (read-sequence buffer stream :end n) n)
+               (error "truncated logical spool event"))
+             (setf checksum (wal-crc32 buffer 0 n (logxor checksum #xffffffff)))
+             (when block-function (funcall block-function buffer 0 n)))
+    (unless (= checksum expected) (error "logical spool checksum mismatch"))))
 
-(defun logical-spool-map-event-blocks (spool start-function block-function end-function
-                                       &key (block-size 65536))
+(defun logical-spool-map-file-frames (spool stream block-size begin block-function finish)
+  "Visit sealed file frames, including a final check for trailing bytes.
+FINISH receives the validated length and checksum at the end of the frame."
+  (let ((buffer (make-array block-size :element-type '(unsigned-byte 8)))
+        (total 0))
+    (unless (file-position stream 0) (error "cannot seek logical spool"))
+    (dotimes (index (logical-spool-count spool))
+      (multiple-value-bind (size checksum)
+          (logical-spool-read-header stream (- (logical-spool-bytes spool) total))
+        (funcall begin size)
+        (logical-spool-read-payload stream buffer size checksum block-function)
+        (incf total size)
+        (funcall finish size checksum)))
+    (unless (and (= total (logical-spool-bytes spool)) (null (read-byte stream nil nil)))
+      (error "invalid logical spool contents"))))
+
+(defun call-with-logical-spool-frames (spool memory file)
+  "Visit one sealed storage source. An incomplete visit invalidates the spool."
   (call-with-logical-spool-visit
    spool
    (lambda ()
      (logical-spool-require-single-storage spool)
-     (%logical-spool-map-event-blocks spool start-function block-function end-function
-                                      :block-size block-size))))
+     (when (or (logical-spool-failed-p spool) (not (logical-spool-sealed-p spool))
+               (logical-spool-closed-p spool))
+       (error "logical spool is not readable"))
+     (with-spool-failure-guard (spool)
+       (let ((stream (logical-spool-stream spool)))
+         (if stream
+             (funcall file stream)
+             (funcall memory (logical-spool-reader-memory spool #xffffffff)))))))
+  (values))
+
+(defun logical-spool-map-event-blocks (spool start-function block-function end-function
+                                       &key (block-size 65536))
+  "Visit each event as borrowed blocks. END-FUNCTION follows validation.
+A file block is overwritten on the next read."
+  (unless (and (integerp block-size) (plusp block-size))
+    (error "invalid logical spool block size"))
+  (flet ((memory (events)
+           (dolist (event events)
+             (declare (type (vector (unsigned-byte 8)) event))
+             (let ((size (length event)))
+               (funcall start-function size)
+               (loop for start from 0 below size by block-size
+                     do (funcall block-function event start (min size (+ start block-size))))
+               (funcall end-function))))
+         (file (stream)
+           (logical-spool-map-file-frames
+            spool stream block-size start-function block-function
+            (lambda (size checksum)
+              (declare (ignore size checksum))
+              (funcall end-function)))))
+    (declare (dynamic-extent #'memory #'file))
+    (call-with-logical-spool-frames spool #'memory #'file)))
