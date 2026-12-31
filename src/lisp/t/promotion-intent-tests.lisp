@@ -193,7 +193,7 @@
          (progn
            (sb-sys:without-interrupts
              (setf process
-                   (sb-ext:run-program (namestring sb-ext:*runtime-pathname*) arguments
+                   (sb-ext:run-program (physical-child-runtime) arguments
                                        :wait nil :output log :error :output :if-output-exists :error)))
            (loop with deadline = (+ (get-internal-real-time) (* 180 internal-time-units-per-second))
                  while (member (sb-ext:process-status process) '(:running :stopped))

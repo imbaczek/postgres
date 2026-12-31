@@ -33,6 +33,7 @@ class CampaignContracts(unittest.TestCase):
     def test_manifest_publication_refuses_dangling_destination_link(self):
         source = self.root / 'source.log'
         source.write_bytes(b'qualified manifest')
+        source.chmod(0o600)
         outside = self.root / 'outside.log'
         destination = self.root / 'manifest.log'
         destination.symlink_to(outside)
@@ -124,6 +125,18 @@ class CampaignContracts(unittest.TestCase):
         args = campaign.parse_args(['run', '/campaign', 'unit', 'first', '--parallel', 'second'])
         self.assertTrue(args.parallel)
         self.assertEqual(['first', 'second'], args.heads)
+
+    def test_child_preload_is_a_physical_mode_and_never_a_head(self):
+        run = ['run', '/campaign', 'physical']
+        self.assertFalse(campaign.parse_args(run).preload_children)
+        args = campaign.parse_args(run + ['first', '--preload-children', 'second', '--reuse-strict-compile'])
+        self.assertTrue(args.preload_children)
+        self.assertTrue(args.reuse_strict_compile)
+        self.assertEqual(['first', 'second'], args.heads)
+        for invalid in (['run', '/campaign', 'unit', '--preload-children'],
+                        run + ['--', '--preload-children']):
+            with self.subTest(invalid=invalid), mock.patch('sys.stderr'), self.assertRaises(SystemExit):
+                campaign.parse_args(invalid)
 
     def test_job_root_is_claimed_once_even_without_a_cache(self):
         # A failed or cache-free attempt still consumes its private job directory.
@@ -237,7 +250,9 @@ with mock.patch.object(c, 'job_root', side_effect=[root, root / 'job']), \
     def test_create_rejects_workspace_inside_source_before_freezing(self):
         job = self.root / 'run.test'
         job.mkdir(mode=0o700)
-        with mock.patch.dict(os.environ, PG_LISP_TEST_RUN_DIR=str(job)):
+        # A nested fixture on tmpfs cannot itself be an independent RAM run.
+        # Exercise the containment check after workspace validation.
+        with mock.patch.object(campaign, 'job_root', return_value=job):
             with self.assertRaisesRegex(ValueError, 'outside the campaign source'):
                 campaign.create(self.root)
         self.assertFalse((job / 'source').exists())

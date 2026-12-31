@@ -298,7 +298,8 @@ def campaign_wrapper(root, executable, inherited, workspace_lock):
             '\nflock -s ' + str(workspace_fd) + '\nexec ' + shlex.quote(executable) + ' "$@"\n')
 
 
-def run(campaign, target, heads, cold, workspace, parallel=False, reuse_strict_compile=False):
+def run(campaign, target, heads, cold, workspace, parallel=False, reuse_strict_compile=False,
+        preload_children=False):
     if cold and reuse_strict_compile:
         raise ValueError('Cold runs cannot reuse strict compilation')
     root = job_root(campaign)
@@ -357,7 +358,10 @@ def run(campaign, target, heads, cold, workspace, parallel=False, reuse_strict_c
                 env[key] = str(reference)
         command = [str(wrapper), '--noinform', '--disable-debugger', '--no-sysinit', '--no-userinit',
                    '--non-interactive', '--load', str(source / 't/run-system-tests.lisp'),
-                   '--end-toplevel-options', target, '--strict', *heads]
+                   '--end-toplevel-options', target, '--strict']
+        if preload_children:
+            command.append('--preload-children')
+        command.extend(heads)
         started = time.monotonic()
         cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
         result = wait_child(command, env, job / 'logs/test.log', lease, run_lock, workspace)
@@ -378,12 +382,13 @@ def run(campaign, target, heads, cold, workspace, parallel=False, reuse_strict_c
                 if not reuse_strict_compile:
                     published_strict = COMPILE_CACHE.publish(root, job, job / 'logs/strict-compile.json', checkpoint_fd)
         record = dict(format=1, campaign=str(root), source=data['image'], target=target,
-                       requested_heads=heads, strict=True, cold=cold, parallel=parallel, exit_code=result,
+                      requested_heads=heads, strict=True, cold=cold, parallel=parallel,
+                      preload_children=preload_children, exit_code=result,
                       wall_seconds=time.monotonic() - started, copy_seconds=copy_seconds,
                       cpu_seconds=after.ru_utime + after.ru_stime - cpu.ru_utime - cpu.ru_stime,
-                        peak_rss_kib=after.ru_maxrss, published_fasls=published,
-                        strict_compile='reused' if reuse_strict_compile else 'fresh',
-                        published_strict_fasls=published_strict,
+                      peak_rss_kib=after.ru_maxrss, published_fasls=published,
+                      strict_compile='reused' if reuse_strict_compile else 'fresh',
+                      published_strict_fasls=published_strict,
                       log=str(job / 'logs/test.log'))
         write_json(job / 'logs/campaign-result.json', record)
         print('TEST-CAMPAIGN-RESULT ' + json.dumps(record), flush=True)
@@ -414,6 +419,8 @@ def parse_args(arguments=None):
                             help='Overlap independent jobs on a qualified campaign; never publish cache additions')
     run_parser.add_argument('--reuse-strict-compile', action='store_true',
                             help='Require an intact fresh serial compiler qualification from this exact campaign')
+    run_parser.add_argument('--preload-children', action='store_true',
+                            help='Start ordinary physical crash children from a private strict PG image')
     run_parser.add_argument('heads', nargs='*')
     actions.add_parser('close').add_argument('campaign')
     args, extra = parser.parse_known_args(arguments)
@@ -421,6 +428,11 @@ def parse_args(arguments=None):
         if args.action != 'run' or any(value.startswith('-') for value in extra):
             parser.error('unrecognized arguments: ' + ' '.join(extra))
         args.heads.extend(extra)
+    if args.action == 'run':
+        if args.preload_children and args.target != 'physical':
+            parser.error('--preload-children requires physical tests')
+        if '--preload-children' in args.heads:
+            parser.error('--preload-children must be supplied as an option')
     return args
 
 
@@ -432,7 +444,7 @@ def main():
             create(args.source)
         elif args.action == 'run':
             return run(args.campaign, args.target, args.heads, args.cold, workspace,
-                       args.parallel, args.reuse_strict_compile)
+                       args.parallel, args.reuse_strict_compile, args.preload_children)
         else:
             close(args.campaign)
     return 0

@@ -226,7 +226,7 @@
            (sb-sys:without-interrupts
              (setf process
                    (sb-ext:run-program
-                    (namestring sb-ext:*runtime-pathname*)
+                    (physical-child-runtime)
                     (reseed-main-native-arguments root socket port cache nil)
                     :wait nil :output log :error :output :if-output-exists :error)))
            (format t "~%CLEANUP-WIRE-NATIVE-OWNED ~d ~s ~d ~s~%"

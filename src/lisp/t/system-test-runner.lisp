@@ -177,7 +177,12 @@
                        (t (error "Expected unit or physical, got ~s" target))))
          (suite (if (string= target "unit") :pg :pg-physical-tests))
          (strict (member "--strict" (rest arguments) :test #'string=))
-         (names (remove "--strict" (rest arguments) :test #'string=))
+         (preload (when (member "--preload-children" (rest arguments) :test #'string=)
+                    (unless (and strict (eq suite :pg-physical-tests))
+                      (error "Child preloading requires physical --strict"))
+                    t))
+         (names (remove "--preload-children" (remove "--strict" (rest arguments) :test #'string=)
+                        :test #'string=))
          (reused (uiop:getenv "PG_LISP_TEST_REUSED_PLAIN_CACHE"))
          (work (when strict
                  (uiop:ensure-directory-pathname
@@ -253,18 +258,12 @@
                (format t "~&TEST-STRICT-COMPILE-REUSED~%"))
              (pg-test-apply-seed (uiop:getenv "PG_LISP_TEST_SEED"))
              (multiple-value-prog1
-                 (pg-test-phase
-                  :execution
-                  (lambda ()
-                    (let ((cache-symbol
-                            (when (eq suite :pg-physical-tests)
-                              (find-symbol "*PHYSICAL-TEST-PLAIN-CACHE*" :pg-physical-tests))))
-                      (when (and strict (eq suite :pg-physical-tests) (null cache-symbol))
-                        (error "Physical child cache binding is unavailable"))
-                      ;; Owned plain children use the strict compiler cache,
-                      ;; separate from any Quicklisp-initialized parent FASLs.
-                      (progv (when cache-symbol (list cache-symbol)) (when cache-symbol (list cache))
-                        (pg-test-execute-heads heads)))))
+                 (flet ((execute ()
+                          (pg-test-phase :execution (lambda () (pg-test-execute-heads heads)))))
+                   (if (eq suite :pg-physical-tests)
+                       (uiop:symbol-call suite :call-with-physical-test-children
+                                         cache (and preload work) #'pg-test-phase #'execute)
+                       (execute)))
                (format t "~&TEST-TOTAL wall=~,6f~%"
                        (/ (- (get-internal-real-time) start) internal-time-units-per-second)))))
       (pg-test-close-compiler compiler))))

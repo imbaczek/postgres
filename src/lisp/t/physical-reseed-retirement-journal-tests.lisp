@@ -97,7 +97,7 @@
            (sb-sys:without-interrupts
              (setf process
                    (sb-ext:run-program
-                    (namestring sb-ext:*runtime-pathname*)
+                    (physical-child-runtime)
                     (if argument-builder
                         (funcall argument-builder root point cache marker)
                         (case operation

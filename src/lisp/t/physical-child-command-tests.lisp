@@ -91,3 +91,20 @@
                      private '(values) :before-load '((declaim (notinline sb-posix:close)))))))
         (ok (equal (physical-child-output-translations private)
                    (translations (physical-suite-child-arguments private '(values))))))))
+
+(deftest physical-child-image-stays-with-its-own-plain-cache
+    (let* ((*physical-test-plain-cache* #p"/verified/")
+           (image #p"/run/owned.core")
+           (*physical-test-child-image* (cons *physical-test-plain-cache* image))
+           (cache #p"/private/")
+           (argv (physical-pg-child-arguments cache '(values))))
+      (ok (equal (subseq argv 0 2) (list "--core" (namestring image))))
+      (ok (member (namestring image)
+                  (physical-test-script-command "t/physical-store-crash-child.lisp" "probe")
+                  :test #'equal))
+      (ok (not (member "--core" (physical-suite-child-arguments cache '(values)) :test #'equal)))
+      (ok (not (member "--core" (physical-pg-child-arguments
+                                 cache '(values) :before-load '((declaim (notinline sb-posix:close))))
+                       :test #'equal)))
+      (dolist (*physical-test-plain-cache* (list nil cache))
+        (ok (not (member "--core" (physical-pg-child-arguments cache '(values)) :test #'equal))))))

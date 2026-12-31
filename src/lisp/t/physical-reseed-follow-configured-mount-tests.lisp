@@ -278,7 +278,7 @@
                    (sb-ext:run-program
                     "unshare"
                     (append '("--user" "--map-root-user" "--mount")
-                            (list (namestring sb-ext:*runtime-pathname*)) arguments)
+                            (list (physical-child-runtime)) arguments)
                     :search t :wait nil :output log :error :output
                     :if-output-exists :error)))
            (format t "~%CONFIGURED-MOUNT-OWNED-CHILD ~d ~a~%"

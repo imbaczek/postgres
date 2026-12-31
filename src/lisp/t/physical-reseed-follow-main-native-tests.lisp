@@ -46,7 +46,7 @@
            (sb-sys:without-interrupts
              (setf client
                    (sb-ext:run-program
-                    (namestring sb-ext:*runtime-pathname*)
+                    (physical-child-runtime)
                     (list "--noinform" "--no-sysinit" "--no-userinit" "--script"
                           (namestring (asdf:system-relative-pathname "pg" "t/control-client.lisp"))
                           "unix" (namestring socket))
@@ -324,7 +324,7 @@
            (sb-sys:without-interrupts
              (setf process
                    (sb-ext:run-program
-                    (namestring sb-ext:*runtime-pathname*)
+                    (physical-child-runtime)
                     (reseed-main-native-arguments root socket port cache hot-standby)
                     :wait nil :output log :error :output :if-output-exists :error)))
            (format t "~%RESEED-MAIN-NATIVE-OWNED ~d ~s ~d ~s~%"
@@ -402,7 +402,7 @@
              (sb-sys:without-interrupts
                (setf process
                      (sb-ext:run-program
-                      (namestring sb-ext:*runtime-pathname*)
+                      (physical-child-runtime)
                       (reseed-main-native-arguments root socket (reseed-main-native-port) cache t)
                       :wait nil :output log :error :output :if-output-exists :error)))
              (format t "~%RESEED-MAIN-STALE-OWNED ~d ~s ~s~%"

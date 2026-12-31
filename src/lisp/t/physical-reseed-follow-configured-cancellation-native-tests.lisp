@@ -293,7 +293,7 @@
          (progn
            (sb-sys:without-interrupts
              (setf process (sb-ext:run-program
-                            (namestring sb-ext:*runtime-pathname*) arguments
+                            (physical-child-runtime) arguments
                             :wait nil :output log :error :output :if-output-exists :error)))
            (format t "~%CONFIGURED-CANCELLATION-RECOVERY-OWNED ~d ~s~%" (sb-ext:process-pid process) cut)
            (finish-output)

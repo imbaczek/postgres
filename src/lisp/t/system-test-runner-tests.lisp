@@ -82,6 +82,17 @@
     (assert (handler-case (progn (pg-test-apply-seed "-1") nil) (error () t))))
   (format t "~&RUNNER-SEED-PASS~%"))
 
+(defun check-pg-runner-preload-guards ()
+  (dolist (arguments '(("physical" "--preload-children")
+                       ("unit" "--strict" "--preload-children")))
+    (assert (handler-case
+                (progn (run-pg-system-tests arguments *pg-runner-test-source*) nil)
+              (error (condition)
+                (search "requires physical --strict" (princ-to-string condition))))))
+  (format t "~&RUNNER-PRELOAD-GUARDS-PASS~%"))
+
+(check-pg-runner-preload-guards)
+
 (check-pg-runner-seeds)
 
 (dolist (mode '(:interrupt :bad-exit :missing-marker :success :head-failure))

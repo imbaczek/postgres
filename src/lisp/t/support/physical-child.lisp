@@ -53,21 +53,32 @@ The pretty printer can lose sharing within the generated SETF forms."
            '(asdf:load-system "pg-physical-tests")
            form))))
 
+(defvar *physical-test-child-image* nil
+  "Pair of this run's verified plain cache and its optional PG-only SBCL image.")
+
+(defun physical-child-image-options (cache)
+  "Use the image only with the exact cache binding that supplied its FASLs.
+Some fixtures deliberately bind a different cache to exercise loader failures."
+  (when (and cache (eq cache (car *physical-test-child-image*)))
+    (list "--core" (namestring (cdr *physical-test-child-image*)))))
+
 (defun physical-pg-child-arguments (cache form &key before-load (test-package t))
   "Ordinary PG can use the runner's strict cache. A pre-load compiler policy
 must use its own scratch directory. The test package stub holds symbols in
 mock forms without loading Rove or the physical test suite."
   (let* ((strict (and (null before-load) *physical-test-plain-cache*))
          (translations (physical-child-output-translations (or strict cache))))
-    (physical-child-eval-arguments
-     (append
-      (list '(require :asdf)
-            `(asdf:initialize-output-translations ',translations)
-            `(defvar cl-user::*physical-child-verified-cache* ,(not (null strict))))
-      before-load
-      (list `(load ,(asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp")))
-      (when test-package (list '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))))
-      (list form)))))
+    (append
+     (physical-child-image-options strict)
+     (physical-child-eval-arguments
+      (append
+       (list '(require :asdf)
+             `(asdf:initialize-output-translations ',translations)
+             `(defvar cl-user::*physical-child-verified-cache* ,(not (null strict))))
+       before-load
+       (list `(load ,(asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp")))
+       (when test-package (list '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))))
+       (list form))))))
 
 (defun physical-test-child-command (command &optional scratch)
   ;; Pass environment entries as literal arguments and retain a fresh child.
@@ -93,11 +104,22 @@ mock forms without loading Rove or the physical test suite."
                      (namestring (merge-pathnames "child-cache.XXXXXX" ,root))))))
        ,@body)))
 
+(defun physical-child-runtime ()
+  "In a campaign each process must reacquire shared job and source leases.
+The wrapper execs the exact SBCL recorded in the verified campaign."
+  (or (and (uiop:getenv "PG_LISP_TEST_CAMPAIGN")
+           (uiop:getenv "PG_LISP_TEST_CAMPAIGN_SBCL"))
+      (namestring sb-ext:*runtime-pathname*)))
+
 (defun physical-test-script-command (script &rest arguments)
   "Pass the checked cache only to standalone scripts loading ordinary PG."
   (physical-test-child-command
-   (list* (or (uiop:getenv "SBCL") "sbcl") "--noinform" "--no-sysinit" "--no-userinit"
-          "--script" (namestring (asdf:system-relative-pathname "pg" script)) arguments)))
+   (append (list (if *physical-test-plain-cache*
+                     (physical-child-runtime)
+                     (or (uiop:getenv "SBCL") "sbcl")))
+           (physical-child-image-options *physical-test-plain-cache*)
+           (list* "--noinform" "--no-sysinit" "--no-userinit"
+                  "--script" (namestring (asdf:system-relative-pathname "pg" script)) arguments))))
 
 (defun physical-test-run-child (cache log code)
   "Run one fault or verification form in an isolated PG process.
@@ -110,10 +132,11 @@ UIOP:RUN-PROGRAM alone would conflate a SIGKILL with an ordinary exit code."
       (error "child verification cache requires an owned private directory")))
   (let* ((command
            (physical-test-child-command
-            (list (namestring sb-ext:*runtime-pathname*)
-                  "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
-                  "--load" (namestring (asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp"))
-                  "--eval" code)
+            (append (list (physical-child-runtime))
+                    (physical-child-image-options *physical-test-plain-cache*)
+                    (list "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
+                          "--load" (namestring (asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp"))
+                          "--eval" code))
             cache))
          (process nil))
     (unwind-protect
@@ -131,3 +154,38 @@ UIOP:RUN-PROGRAM alone would conflate a SIGKILL with an ordinary exit code."
           (sb-ext:process-kill process sb-posix:sigkill)
           (sb-ext:process-wait process))
         (sb-ext:process-close process)))))
+
+(defun prepare-physical-child-image (work path)
+  "Save an untouched PG in a separate no-init process after strict qualification.
+The performance server builder also loads Swank and installs server GC hooks.
+These children must see the same plain runtime as ordinary crash fixtures."
+  (let* ((log (merge-pathnames "physical-child-image.log" work))
+         (source (truename (asdf:system-source-directory "pg")))
+         (form
+           `(progn
+              (assert (and (equal (truename (asdf:system-source-directory "pg")) ,source)
+                           (null (find-package :pg-physical-tests))
+                           (null (find-package :rove)) (null (find-package :swank))
+                           (null pg::*backend*) (null pg::*physical-receive-store*)
+                           (null pg::*clog-stream*)))
+              (sb-ext:save-lisp-and-die ,path))))
+    (unless (and (equal '(:exited 0)
+                        (physical-test-run-child work log (physical-child-print-form form)))
+                 (probe-file path))
+      (error "Physical child image failed. See ~s~%~a" log (uiop:read-file-string log)))
+    (format t "~&TEST-CHILD-IMAGE-LOG ~s~%" (namestring log))))
+
+(defun call-with-physical-test-children (cache image-directory phase execute)
+  "Bind the strict compiler cache and optional private image for one selection.
+Each fixture still launches a fresh process. Never publish an image for reuse."
+  (let ((*physical-test-plain-cache* cache)
+        (*physical-test-child-image* nil))
+    (unless image-directory (return-from call-with-physical-test-children (funcall execute)))
+    (unless cache (error "Physical child preloading needs a verified strict cache"))
+    (let ((path (merge-pathnames "physical-child.core" image-directory)))
+      (unwind-protect
+           (progn
+             (funcall phase :child-image (lambda () (prepare-physical-child-image image-directory path)))
+             (let ((*physical-test-child-image* (cons cache path)))
+               (funcall execute)))
+        (uiop:delete-file-if-exists path)))))
