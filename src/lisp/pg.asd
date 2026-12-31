@@ -229,7 +229,12 @@
       :serial t
       :components ((:file "exec_arena")
                    (:file "exec_spill_buffer")
+                   (:file "exec_temp_namespace")
                    (:file "exec_spill")
+                   (:file "exec_spill_values")
+                   (:file "exec_work_mem")
+                   (:file "exec_spill_frames")
+                   (:file "exec_spool")
                    (:file "../replication/logical-spool")
                    (:file "exec_order")
                    (:file "exec_tidbitmap")
@@ -263,6 +268,7 @@
                    (:file "exec_plan_select")
                    (:file "exec_plan_access")
                    (:file "exec_iterator")
+                   (:file "exec_replay")
                    (:file "exec_sort")
                    (:file "exec_projection")
                    ;; Node factories recurse through the plan and COUNT dispatchers in exec_cursor.

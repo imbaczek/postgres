@@ -1,6 +1,30 @@
 ;;;; spill-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest subquery-and-replay-origins-own-their-octets
+    (let* ((*datum-origin-capture* t)
+           (payload (string->bytes "compressed"))
+           (descriptor (string->bytes "external"))
+           (origin (make-datum-origin :external-p t :descriptor descriptor
+                                      :compressed (make-heap-compressed-varlena :payload payload)))
+           (*query-row-origins* (vector nil origin (make-datum-origin)))
+           (frame (make-subquery-parameter-frame #()))
+           (resident (gethash +subquery-frame-origins-key+ (cdr frame)))
+           (replay (datum-origins-from-spill (datum-origins-for-spill *query-row-origins*))))
+      (rove:ok (equalp resident *query-row-origins*))
+      (rove:ok (equalp replay *query-row-origins*))
+      (setf (aref payload 0) 0 (aref descriptor 0) 0
+            (aref *query-row-origins* 1) nil)
+      (dolist (result (list resident replay))
+        (let ((saved (aref result 1)))
+          (rove:ok (datum-origin-external-p saved))
+          (rove:ok (equalp (string->bytes "external") (datum-origin-descriptor saved)))
+          (rove:ok (equalp (string->bytes "compressed")
+                           (heap-compressed-varlena-payload (datum-origin-compressed saved))))))
+      (let ((*query-row-origins* nil))
+        (rove:ok (null (gethash +subquery-frame-origins-key+
+                                (cdr (make-subquery-parameter-frame #()))))))))
+
 (cl-spec:defproperty ordered-projection-stable-prefix
     ((size (range integer 16 41)) (pivot (range integer 1 40)))
   (:about collect-ordered-projections)

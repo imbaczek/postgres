@@ -51,7 +51,8 @@
           (if capture-p (copy-seq *query-row-presence*) #()))
     (when (and capture-p *datum-origin-capture*)
       (setf (gethash +subquery-frame-origins-key+ (cdr frame))
-            (datum-origins-from-spill (datum-origins-for-spill *query-row-origins*))))
+            (when *query-row-origins*
+              (map 'vector #'copy-owned-datum-origin *query-row-origins*))))
     frame))
 
 (defun eval-outer-reference (expression &optional with-origin)

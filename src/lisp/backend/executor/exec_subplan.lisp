@@ -112,10 +112,6 @@
 
 (defstruct scalar-subquery-cache-value value origin)
 
-(defun copy-owned-datum-origin (origin)
-  (when origin
-    (aref (datum-origins-from-spill (datum-origins-for-spill (vector origin))) 0)))
-
 (defvar *multi-assignment-row-results* nil)
 
 (defun eval-sublink-result (expression environment)

@@ -296,6 +296,21 @@ at 1/32 page. Smaller writes can still use every recorded gap."
 ;; PAYLOAD is the PostgreSQL tcinfo word followed by a PGLZ stream.
 (defstruct heap-compressed-varlena payload)
 
+(defun make-owned-datum-origin (external-p payload descriptor)
+  "Detach both octet sequences. COPY-DATUM-ORIGIN only copies the structure,
+leaving the compressed payload and the TOAST descriptor shared."
+  (make-datum-origin :external-p external-p
+                     :compressed (and payload (make-heap-compressed-varlena :payload (copy-seq payload)))
+                     :descriptor (and descriptor (copy-seq descriptor))))
+
+(defun copy-owned-datum-origin (origin)
+  "Keep a scalar subquery result independent of the current heap row."
+  (when origin
+    (let ((compressed (datum-origin-compressed origin)))
+      (make-owned-datum-origin (datum-origin-external-p origin)
+                               (and compressed (heap-compressed-varlena-payload compressed))
+                               (datum-origin-descriptor origin)))))
+
 (defun heap-tuple-header-size (values)
   "Reserve a null bitmap only when the tuple actually contains SQL NULL."
   (maxalign (+ +size-of-heap-tuple-header+

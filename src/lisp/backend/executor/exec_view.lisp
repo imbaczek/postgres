@@ -906,6 +906,16 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
   (format nil "~a.~a" (catalog-display-identifier (pretty-view-source-name (nth index relations)))
           attribute))
 
+(defun pretty-view-select-expressions-supported-p (prepared columns grouped-p set-arm-p where)
+  "Check every projected expression, including hidden sort keys, before
+writing any SQL. A partial rendering cannot fall back to the stored query."
+  (and (pretty-view-order-supported-p (getf prepared :order) prepared columns grouped-p)
+       (or (null where) (pretty-view-filter-p where columns))
+       (getf prepared :targets)
+       (every (lambda (target)
+                (pretty-view-target-p (getf target :expr) columns grouped-p set-arm-p))
+              (getf prepared :targets))))
+
 (defun render-pretty-view-select (prepared output-names wrap-column display-mode &optional nested-p set-arm-p)
   "Render supported queries over base relations using PostgreSQL's view layout."
   (let* ((relations (getf prepared :relations))
@@ -941,12 +951,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                    (and indices (not (getf prepared :aggregate-p))))
                (or grouped-p (not (getf prepared :aggregate-p)))
                (notany (lambda (descriptor) (getf descriptor :direct-args)) (getf prepared :aggregates))
-               (pretty-view-order-supported-p complete-order prepared columns grouped-p)
-               (or (null where) (pretty-view-filter-p where columns))
-               (getf prepared :targets)
-               (every (lambda (target)
-                        (pretty-view-target-p (getf target :expr) columns grouped-p set-arm-p))
-                      (getf prepared :targets)))
+               (pretty-view-select-expressions-supported-p prepared columns grouped-p set-arm-p where))
       (labels ((render-input (expression)
                  (catalog-canonical-expression-sql
                   (window-input-expression expression) table

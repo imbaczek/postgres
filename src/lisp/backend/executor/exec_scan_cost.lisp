@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(defconstant +query-sort-merge-fan-in+ 32)
-
 (defun explain-heap-row-width (table)
   (/ (* 8192 (table-page-estimate table)) (max 1 (table-row-estimate table))))
 

@@ -68,15 +68,6 @@
                (consp keys) (null (rest keys)) (eq (caar keys) :col))
       (explain-column-groups (explain-sort-input-table child relations) (second (first keys)) rows))))
 
-(defparameter +hash-aggregate-entry-overhead-bytes+ 128)
-
-(defun hash-aggregate-entry-size (key values origins)
-  "Compute the work-memory charge used by the hash aggregate."
-  (+ +hash-aggregate-entry-overhead-bytes+
-     (query-spill-record-size (list key values (datum-origins-for-spill origins)))))
-
-(defparameter +hash-aggregate-partition-count+ 16)
-
 (defun explain-hash-overflow-cost (rows groups capacity table)
   "Estimate the initial overflow file and subsequent partition passes.
 Like cost_agg in costsize.c, estimate recursion from batches and fan-out.
