@@ -384,7 +384,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                  (4 (when (> (+ position 4) end) (error "Truncated sort spill integer"))
                   (let ((value (page-u32 buffer position)))
                     (incf position 4)
-                    (if (logbitp 31 value) (- value #x100000000) value)))
+                    (signed-word-value value 32)))
                  (5 (let* ((size (take-size))
                            (last (+ position size)))
                       (when (> last end) (error "Truncated sort spill string"))

@@ -215,8 +215,7 @@
         finally (return result)))
 
 (defun sql-tzif-signed (bytes position width)
-  (let ((number (sql-tzif-unsigned bytes position width)))
-    (if (logbitp (1- (* width 8)) number) (- number (ash 1 (* width 8))) number)))
+  (signed-word-value (sql-tzif-unsigned bytes position width) (* width 8)))
 
 (defun sql-tzif-header (bytes position)
   (unless (and (<= (+ position 44) (length bytes))

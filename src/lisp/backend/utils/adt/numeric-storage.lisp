@@ -94,8 +94,8 @@ zero groups are stripped. A NIL result requests the scalar path."
              (scale (if short (ldb (byte 6 7) header) (logand header #x3fff)))
              (encoded-weight (if short (logand header #x7f) (page-u16 bytes (+ start 2))))
              (weight (if short
-                         (if (logbitp 6 encoded-weight) (- encoded-weight 128) encoded-weight)
-                         (if (logbitp 15 encoded-weight) (- encoded-weight 65536) encoded-weight)))
+                         (signed-word-value encoded-weight 7)
+                         (signed-word-value encoded-weight 16)))
              (count (/ (- end digits-start) 2))
              (accumulator
                (combine-numeric-digits

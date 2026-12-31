@@ -166,7 +166,7 @@ individual validation by the decoder."
         (dotimes (i ndim)
           (let* ((dimension (page-u32 bytes (+ base 12 (* i 4))))
                  (raw-bound (page-u32 bytes (+ base 12 (* ndim 4) (* i 4))))
-                 (lower (if (logbitp 31 raw-bound) (- raw-bound #x100000000) raw-bound)))
+                 (lower (signed-word-value raw-bound 32)))
             (unless (and (or (<= 1 dimension #x7fffffff)
                              (and (eq element-type :int2) (= ndim 1) (zerop dimension) (zerop lower)))
                          (<= (+ lower dimension -1) #x7fffffff))

@@ -130,7 +130,7 @@ SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields
                                                                           (prog1 (cons position size) (incf position size)))))))
                                        (results (loop repeat (u16) collect (u16))))
                (finish :bind portal statement formats values results)))
-        (#\E (let ((portal (cstring)) (limit (let ((value (u32))) (if (logbitp 31 value) (- value #x100000000) value))))
+        (#\E (let ((portal (cstring)) (limit (signed-word-value (u32) 32)))
                (finish :execute portal limit)))
         ((#\C #\D) (need 1) (let ((kind (code-char (aref payload position))))
                               (incf position)

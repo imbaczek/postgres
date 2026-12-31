@@ -74,8 +74,7 @@
   (page-u64 bytes offset))
 
 (defun wal-i64 (bytes offset)
-  (let ((raw (wal-u64 bytes offset)))
-    (if (logbitp 63 raw) (- raw #x10000000000000000) raw)))
+  (signed-word-value (wal-u64 bytes offset) 64))
 
 (defun wal-set-u16 (bytes offset value)
   (page-set-u16 bytes offset value))

@@ -28,15 +28,13 @@
 
 (defun heap-read-int4 (bytes offset)
   (return-x86-page-word heap-read-int4 bytes offset 4 sb-sys:signed-sap-ref-32)
-  (let ((value (page-u32 bytes offset)))
-    (if (logbitp 31 value) (- value #x100000000) value)))
+  (signed-word-value (page-u32 bytes offset) 32))
 
 (declaim (inline heap-read-int8))
 
 (defun heap-read-int8 (bytes offset)
   (return-x86-page-word heap-read-int8 bytes offset 8 sb-sys:signed-sap-ref-64)
-  (let ((bits (page-u64 bytes offset)))
-    (if (logbitp 63 bits) (- bits #x10000000000000000) bits)))
+  (signed-word-value (page-u64 bytes offset) 64))
 
 (declaim (inline heap-read-bool heap-read-int2 heap-read-float4 heap-read-float8
                  heap-read-timetz heap-read-interval))
@@ -45,8 +43,7 @@
   (not (zerop (aref bytes offset))))
 
 (defun heap-read-int2 (bytes offset)
-  (let ((value (page-u16 bytes offset)))
-    (if (logbitp 15 value) (- value #x10000) value)))
+  (signed-word-value (page-u16 bytes offset) 16))
 
 (defun heap-read-float4 (bytes offset)
   (return-x86-page-word heap-read-float4 bytes offset 4 sb-sys:sap-ref-single)

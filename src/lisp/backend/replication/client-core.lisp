@@ -596,8 +596,7 @@ Each binding is (VAR &optional INIT-FORM)."
       (multiple-value-bind (name next) (pg-client-cstring payload position)
         (setf position (+ next 6)) ; table OID and attribute number
         (let ((type-oid (bytes-to-u32 payload position))
-              (typmod (logical-u32-signed
-                       (bytes-to-u32 payload (+ position 6))))
+              (typmod (signed-word-value (bytes-to-u32 payload (+ position 6)) 32))
               (format (bytes-to-u16 payload (+ position 10))))
           (unless (or (= format 0) (and (= format 1) (= type-oid 17)))
             (error "unsupported RowDescription format"))

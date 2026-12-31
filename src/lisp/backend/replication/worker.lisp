@@ -1522,7 +1522,7 @@ Invalid scalars fall back to the encoder and retain its error behavior."
         (unless (member flags '(0 1)) (error "unsupported pgoutput Relation column flags"))
         (let* ((column-name (logical-wire-cstring cursor))
                (type-oid (logical-wire-uint cursor 4))
-               (typmod (logical-u32-signed (logical-wire-uint cursor 4)))
+               (typmod (signed-word-value (logical-wire-uint cursor 4) 32))
                (column (make-pgoutput-column :name column-name :key-p (= flags 1)
                                              :type-oid type-oid :typmod typmod)))
           (push column columns)
@@ -1560,12 +1560,12 @@ Invalid scalars fall back to the encoder and retain its error behavior."
        (let* ((lsn (logical-wire-uint cursor 8)) (time (logical-wire-uint cursor 8))
                                                  (xid (logical-wire-uint cursor 4)))
          (when (zerop lsn) (error "invalid pgoutput Begin final LSN"))
-         (list kind xid lsn (if (logbitp 63 time) (- time #x10000000000000000) time))))
+         (list kind xid lsn (signed-word-value time 64))))
       (#\C
        (unless (zerop (logical-wire-byte cursor)) (error "invalid pgoutput Commit flags"))
        (let* ((commit (logical-wire-uint cursor 8)) (end (logical-wire-uint cursor 8))
                                                     (time (logical-wire-uint cursor 8)))
-         (list kind end commit (if (logbitp 63 time) (- time #x10000000000000000) time))))
+         (list kind end commit (signed-word-value time 64))))
       (#\R (list kind (logical-wire-relation
                        cursor (eq (logical-subscription-options-mode
                                    (logical-subscription-runtime-options runtime)) :standard))))

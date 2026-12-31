@@ -32,7 +32,7 @@
                  (ereport "22P03" "invalid digit in external \"numeric\" value"))
                digit)))
     (let* ((count (u16 0)) (encoded-weight (u16 2))
-                           (weight (if (logbitp 15 encoded-weight) (- encoded-weight 65536) encoded-weight))
+                           (weight (signed-word-value encoded-weight 16))
                            (sign (u16 4))
                            (scale (progn
                                     (unless (member sign '(#x0000 #x4000 #xc000 #xd000 #xf000))
@@ -60,10 +60,7 @@
              (let ((end (+ offset (sql-integer-byte-width integer-type))))
                (when (> end size)
                  (ereport "08P01" "insufficient data left in message"))
-               (prog1 (sql-bytea-to-integer (if (and (zerop offset) (= end size))
-                                                bytes
-                                                (subseq bytes offset end))
-                                            integer-type)
+               (prog1 (read-wire-integer bytes offset integer-type)
                  (setf offset end)))))
       (let* ((value (read-field (if (eq type :date) :int4 :int8)))
              (result
@@ -124,7 +121,7 @@
                (ereport "08P01" "insufficient data left in message"))
              (let ((word (bytes-to-u32 bytes offset)))
                (incf offset 4)
-               (if (and signed-p (logbitp 31 word)) (- word #x100000000) word))))
+               (if signed-p (signed-word-value word 32) word))))
       (let ((rank (read-word t)))
         (when (minusp rank)
           (ereport "22P03" "invalid number of dimensions: ~d" rank))
@@ -255,15 +252,16 @@ with compact storage for ASCII input."
       (return-from extended-binary-input
         (extended-binary-array-input bytes element parameter-number))))
   (case type
-    ((:int2 :int4 :int8 :float4 :float8 :pg-lsn :oid8 :xid8)
-     (let* ((integer-type (case type (:float4 :int4) ((:float8 :pg-lsn :oid8 :xid8) :int8) (otherwise type)))
-            (width (sql-integer-byte-width integer-type)))
-       (check-extended-binary-exact-length bytes width parameter-number)
-       (let ((value (sql-bytea-to-integer bytes integer-type)))
-         (case type
-           ((:float4 :float8) (sql-float-from-bits (ldb (byte (* 8 width) 0) value) type))
-           ((:pg-lsn :oid8 :xid8) (ldb (byte 64 0) value))
-           (otherwise value)))))
+    ((:int2 :int4 :int8)
+     (check-extended-binary-exact-length bytes (sql-integer-byte-width type) parameter-number)
+     (read-wire-integer bytes 0 type))
+    (:float4
+     (check-extended-binary-exact-length bytes 4 parameter-number)
+     (sql-float-from-bits (bytes-to-u32 bytes 0) type))
+    ((:float8 :pg-lsn :oid8 :xid8)
+     (check-extended-binary-exact-length bytes 8 parameter-number)
+     (let ((bits (bytes-to-u64 bytes 0)))
+       (if (eq type :float8) (sql-float-from-bits bits type) bits)))
     ((:oid :xid :regclass :regtype :regnamespace :regcollation :regproc :regprocedure :regoperator)
      (check-extended-binary-exact-length bytes 4 parameter-number)
      (bytes-to-u32 bytes 0))

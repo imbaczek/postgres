@@ -72,7 +72,7 @@
       ;; C checks int64 sign extension after subtracting in the IPv6 width.
       (when (= (length left-address) 16)
         (let ((bits (ldb (byte 128 0) difference)))
-          (setf difference (if (logbitp 127 bits) (- bits (ash 1 128)) bits))))
+          (setf difference (signed-word-value bits 128))))
       (unless (typep difference '(signed-byte 64))
         (ereport "22003" "result is out of range"))
       difference)))
@@ -382,7 +382,7 @@ this models that platform-specific behavior rather than a portable C layout."
     (labels ((signed-word (start count)
                (let ((word (loop for i below count
                                  sum (ash (aref bytes (+ offset start i)) (* i 8)))))
-                 (if (logbitp (1- (* count 8)) word) (- word (ash 1 (* count 8))) word))))
+                 (signed-word-value word (* count 8)))))
       (make-sql-timetz (signed-word 0 8) (signed-word 8 4)))))
 
 (defun sql-width-bucket-array (value array)

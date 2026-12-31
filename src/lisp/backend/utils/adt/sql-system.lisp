@@ -149,8 +149,7 @@
   "Return the backend's top-level transaction ID, assigning it at execution.
 Reject recovery before assignment. The deprecated SQL int8 result interprets
 the full 64-bit ID as a signed value."
-  (let ((xid (sql-current-xact-id)))
-    (if (logbitp 63 xid) (- xid (ash 1 64)) xid)))
+  (signed-word-value (sql-current-xact-id) 64))
 
 (defun sql-version ()
   (format nil "PostgreSQL ~a (pg-lisp 0.1)" *server-version*))

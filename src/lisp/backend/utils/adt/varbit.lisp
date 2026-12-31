@@ -137,4 +137,4 @@
   (when (> (length bits) width)
     (ereport "22003" "~a out of range" (if (= width 32) "integer" "bigint")))
   (let ((value (if (zerop (length bits)) 0 (parse-integer bits :radix 2))))
-    (if (logbitp (1- width) value) (- value (ash 1 width)) value)))
+    (signed-word-value value width)))

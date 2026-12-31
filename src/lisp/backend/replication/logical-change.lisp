@@ -210,8 +210,7 @@
                                   :name (logical-read-string-u32 cursor)
                                   :type (logical-type-from-code
                                          (logical-read-u8 cursor))
-                                  :typmod (logical-u32-signed
-                                           (logical-read-u32 cursor))
+                                  :typmod (signed-word-value (logical-read-u32 cursor) 32)
                                   :notnull (case (logical-read-u8 cursor)
                                              (0 nil)
                                              (1 t)

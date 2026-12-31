@@ -271,8 +271,7 @@ Retain arbitrary-precision arithmetic for 19-digit bigint inputs."
 
 (defun sql-wrap-signed-int64 (number)
   "Interpret the low 64 bits as the signed result of temporal arithmetic in C."
-  (let ((value (ldb (byte 64 0) number)))
-    (if (logbitp 63 value) (- value (ash 1 64)) value)))
+  (signed-word-value (ldb (byte 64 0) number) 64))
 
 (defun sql-timetz-compare-wrapping (left right)
   "Compare physical or range-bound fields using C's wrapping int64 UTC key.

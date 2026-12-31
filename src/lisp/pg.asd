@@ -135,6 +135,7 @@
      (:file "utils/adt/pglz")
      (:file "utils/adt/json.hot")
      (:file "utils/adt/json")
+     (:file "utils/adt/int")
      (:file "utils/adt/numeric")
      (:file "utils/adt/numeric-input")
      (:file "utils/adt/numeric-storage")

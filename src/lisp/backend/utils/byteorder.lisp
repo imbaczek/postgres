@@ -48,13 +48,28 @@ The caller must provide enough space in BUFFER."
     (store-wire-u32 bytes 0 (ldb (byte 32 0) v))
     bytes))
 
+(defmacro with-wire-octets ((data source) &body body)
+  "Specialize one field decoder for ordinary octet buffers.
+The fallback also accepts displaced, adjustable and general vectors. Dispatch
+once outside the byte reads so the compiler can keep wide words unboxed."
+  (let ((bytes (gensym "BYTES-"))
+        (decode (gensym "DECODE-")))
+    `(let ((,bytes ,source))
+       (flet ((,decode (,data) ,@body))
+         (declare (inline ,decode))
+         (etypecase ,bytes
+           ((simple-array (unsigned-byte 8) (*)) (,decode ,bytes))
+           (vector (,decode ,bytes)))))))
+
 (declaim (inline bytes-to-u64 store-wire-u64 signed-word-value))
 
 (defun bytes-to-u64 (bytes offset)
   "Read an eight-byte network field. The protocol caller checks its framing."
-  (declare (inline bytes-to-u32))
-  (logior (ash (bytes-to-u32 bytes offset) 32)
-          (bytes-to-u32 bytes (+ offset 4))))
+  (declare (type fixnum offset))
+  (with-wire-octets (data bytes)
+    (declare (inline bytes-to-u32))
+    (logior (ash (bytes-to-u32 data offset) 32)
+            (bytes-to-u32 data (+ offset 4)))))
 
 (defun store-wire-u64 (buffer position value)
   "Write eight network-order bytes into a reserved field."

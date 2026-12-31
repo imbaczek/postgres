@@ -617,29 +617,6 @@ are supported."
         (fill-sql-bytea-hex-span bytes 0 (length bytes) result 2)
         result)))
 
-(defun sql-integer-byte-width (type)
-  (ecase type (:int2 2) (:int4 4) (:int8 8)))
-
-(defun sql-integer-to-bytea (value type &optional destination (start 0))
-  "Encode a SQL integer in network byte order, optionally into DESTINATION at START."
-  (let* ((size (sql-integer-byte-width type))
-         (out (or destination (make-array size :element-type '(unsigned-byte 8)))))
-    (declare (type (simple-array (unsigned-byte 8) (*)) out)
-             (type fixnum start size))
-    (dotimes (i size out)
-      (setf (aref out (+ start i)) (ldb (byte 8 (* 8 (- size i 1))) value)))))
-
-(defun sql-bytea-to-integer (value type)
-  "Decode up to the target width in big-endian order, matching bytea_intN. Short inputs are zero-extended; only a full-width high bit makes the result negative. Longer inputs signal an out-of-range error."
-  (let* ((size (sql-integer-byte-width type))
-         (bits (* size 8)))
-    (when (> (length value) size)
-      (ereport "22003" "~a out of range"
-               (ecase type (:int2 "smallint") (:int4 "integer") (:int8 "bigint"))))
-    (let ((number (loop for byte across value for n = byte then (+ (ash n 8) byte)
-                        finally (return (or n 0)))))
-      (if (logbitp (1- bits) number) (- number (ash 1 bits)) number))))
-
 (defun sql-cast-array-elements (value source element-type typmod)
   "Preserve catalog vectors' zero lower bound, including empty binary relabels.
 Element-wise conversion of an empty array instead produces zero dimensions."

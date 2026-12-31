@@ -197,12 +197,6 @@ Discard the cursor after a read error; the stream may have advanced."
   (sb-ext:octets-to-string (logical-read-octets cursor (logical-read-u32 cursor))
                            :external-format :utf-8))
 
-(defun logical-u32-signed (value)
-  (if (logbitp 31 value) (- value #x100000000) value))
-
-(defun logical-u64-signed (value)
-  (if (logbitp 63 value) (- value #x10000000000000000) value))
-
 (defun classify-logical-transaction-change (change &optional schema-contract-p)
   "Report staged DDL, accepting only operations that may share an XID."
   (case (logical-change-kind change)

@@ -24,6 +24,54 @@
 (defun extbin-i64 (n)
   (sql-integer-to-bytea n :int8))
 
+(cl-spec:defproperty integer-field-network-order
+    ((high (range integer 0 #xffffffff)) (low (range integer 0 #xffffffff)))
+  (:about extended-binary-input sql-integer-to-bytea sql-bytea-to-integer)
+  (:trials (:normal 128))
+  (loop with value = (+ (* high #x100000000) low)
+        for type in '(:int2 :int4 :int8)
+        for size in '(2 4 8)
+        for modulus = (expt 256 size)
+        for unsigned = (mod value modulus)
+        for signed = (if (< unsigned (/ modulus 2)) unsigned (- unsigned modulus))
+        for expected = (loop for i downfrom (1- size) to 0
+                             collect (mod (floor value (expt 256 i)) 256))
+        for out = (make-array (+ size 2) :element-type '(unsigned-byte 8) :initial-element 67)
+        for bytes = (sql-integer-to-bytea signed type)
+        always
+        (and (equalp (sql-integer-to-bytea unsigned type out 1)
+                     (concatenate 'vector '(67) expected '(67)))
+             (equalp bytes (coerce expected 'vector))
+             (= signed (extended-binary-input bytes type 1)
+                (sql-bytea-to-integer bytes type))
+             (loop for i from 1 to size
+                   always (= (mod unsigned (expt 256 (- size i)))
+                             (sql-bytea-to-integer (subseq bytes i) type))))))
+
+(rove:deftest binary-integers-and-bytea-casts
+    (unit-check-property 'integer-field-network-order
+                         :seed 33821 :profile :normal :expected-trials 128)
+  (loop for type in '(:int2 :int4 :int8)
+        for size in '(2 4 8)
+        for short = (make-array (1- size) :element-type '(unsigned-byte 8) :initial-element 255)
+        for long = (make-array (1+ size) :element-type '(unsigned-byte 8) :initial-element 0)
+        do (rove:ok (= (1- (expt 256 (1- size))) (sql-bytea-to-integer short type)))
+           (rove:ok (signals-sqlstate-p "08P01" (extended-binary-input short type 1)))
+           (rove:ok (signals-sqlstate-p "22P03" (extended-binary-input long type 1)))
+           (rove:ok (signals-sqlstate-p "22003" (sql-bytea-to-integer long type))))
+  (let* ((backing (make-array 10 :element-type '(unsigned-byte 8)
+                                 :initial-contents '(11 128 0 0 0 0 0 0 0 33)))
+         (displaced (make-array 9 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 8
+                                  :displaced-to backing :displaced-index-offset 1)))
+    (dolist (bytes (list displaced #(128 0 0 0 0 0 0 0)))
+      (rove:ok (= +int8-min+ (extended-binary-input bytes :int8 1)))
+      (rove:ok (= (ash 1 63) (bytes-to-u64 bytes 0))))
+    (rove:ok (= +int8-min+ (read-wire-integer backing 1 :int8))))
+  (let ((bits (make-array 8 :element-type '(unsigned-byte 8) :initial-element 255)))
+    (rove:ok (= -1 (extended-binary-input bits :int8 1)))
+    (dolist (type '(:pg-lsn :oid8 :xid8))
+      (rove:ok (= #xffffffffffffffff (extended-binary-input bits type 1))))))
+
 (rove:deftest extended-binary-numeric-codec-coverage
     ;; Special values round-trip cleanly.
     (dolist (special '(:numeric-nan :numeric-positive-infinity :numeric-negative-infinity))

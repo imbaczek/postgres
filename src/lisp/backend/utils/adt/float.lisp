@@ -8,9 +8,9 @@
 
 (defun sql-float-from-bits (bits type)
   (if (eq type :float4)
-      (sb-kernel:make-single-float (if (logbitp 31 bits) (- bits #x100000000) bits))
+      (sb-kernel:make-single-float (signed-word-value bits 32))
       (let* ((high (ldb (byte 32 32) bits))
-             (signed-high (if (logbitp 31 high) (- high #x100000000) high)))
+             (signed-high (signed-word-value high 32)))
         (sb-kernel:make-double-float signed-high (ldb (byte 32 0) bits)))))
 
 (defun sql-float-index-bits (value type)
