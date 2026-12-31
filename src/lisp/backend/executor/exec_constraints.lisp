@@ -192,17 +192,6 @@ those arguments therefore occur before any row execution or sequence effects."
     (catalog-expression-sequence-names expression :validate-p t :static-only-p t)
     (analyze-subquery-assignment expression column)))
 
-(defun table-constraint-name-used-p (table name &optional (database (current-database)))
-  (or (find name (pg-class-columns table)
-            :test #'equal
-            :key (lambda (column)
-                   (and (not (pg-column-dropped-p column))
-                        (getf (pg-column-not-null-constraint column) :name))))
-      (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'string=)
-      (find name (pg-class-checks table) :key (lambda (check) (getf check :name)) :test #'string=)
-      (find name (remove-if-not #'pg-index-constraint-p (table-indexes table database))
-            :key #'pg-index-name :test #'string=)))
-
 (defun check-constraint-default-name (table expression)
   (let* ((columns (catalog-check-expression-attnums expression))
          (base (if (= 1 (length columns))

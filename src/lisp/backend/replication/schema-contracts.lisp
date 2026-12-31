@@ -302,6 +302,12 @@ preserve catalog state after a durable save."
        (setf (getf replay :names) (mapcar #'sql-relation-base-name (getf replay :names)))))
     replay))
 
+(defun catalog-index-replay-ast (cooked-sql)
+  "Build an effective CREATE INDEX from the canonical catalog definition."
+  (let ((ast (first (parse-statements cooked-sql))))
+    (remf ast :if-not-exists)
+    ast))
+
 (defun logical-catalog-ddl-envelope (ast)
   "Return a DDL envelope for later encoding during WAL publication."
   ;; PostgreSQL's pgoutput Relation messages describe row shape; PostgreSQL does

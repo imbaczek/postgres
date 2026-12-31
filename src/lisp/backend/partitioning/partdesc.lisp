@@ -69,16 +69,6 @@ The name is only a lookup key. Never accept a newly created namesake."
                           (pg-class-partition-bound table) (pg-class-view-definition table))))
       (ereport "XX001" "invalid partitioned table ~s" (pg-class-name table)))))
 
-(defconstant +partition-min-timestamp+ -211813488000000000
-  "First finite timestamp allowed by MIN_TIMESTAMP in datatype/timestamp.h.")
-
-(defun partition-maintenance-finite-datum-p (type datum)
-  "Recognize a maintenance grid value. SQL timestamp infinities cannot anchor a grid."
-  (and (typep datum '(signed-byte 64))
-       (or (eq type :int8)
-           (and (<= +partition-min-timestamp+ datum)
-                (< datum 9223371331200000000)))))
-
 (defun validate-partition-maintenance-policy (parent policy)
   "Reject a decoded or staged policy that cannot belong to this RANGE parent."
   (let ((descriptor (pg-class-partitioning parent)))

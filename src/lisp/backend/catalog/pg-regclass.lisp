@@ -45,9 +45,6 @@
             (when observe-definition-p
               (regclass-definition-version relation)))))
 
-(defun sql-visible-sequence-by-oid (oid database)
-  (catalog-sequence-by-oid oid (catalog-visible-sequences database)))
-
 (defun sql-public-relation-by-oid (oid database)
   (or (find-table-by-oid oid)
       (find-index-by-oid oid)

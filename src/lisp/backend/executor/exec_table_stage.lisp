@@ -102,13 +102,6 @@
       (values replacement
               (and required-p (eq +null+ (pg-column-missing-value column)) attnum)))))
 
-(defun stored-expression-references-attnum-p (expression attnum)
-  "Find a cooked column reference for this table's physical attribute number."
-  (and (consp expression)
-       (or (and (eq (first expression) :col) (eql (second expression) attnum))
-           (stored-expression-references-attnum-p (car expression) attnum)
-           (stored-expression-references-attnum-p (cdr expression) attnum))))
-
 (defmacro with-copied-column-descriptor ((replacement column) table original &body body)
   "Run BODY with one detached column installed in its original physical slot."
   (let ((columns (gensym "COLUMNS-")))
@@ -755,12 +748,6 @@ also edits its parent, even for an autocommit DROP of one table."
       (unless (cdr target)
         (send-notice stream (format nil "table ~s does not exist, skipping" (car target))))))
   (send-command-complete stream "DROP TABLE"))
-
-(defun catalog-index-replay-ast (cooked-sql)
-  "Build an effective CREATE INDEX from the canonical catalog definition."
-  (let ((ast (first (parse-statements cooked-sql))))
-    (remf ast :if-not-exists)
-    ast))
 
 (defun exec-stage-create-index (stream ast)
   "Build the index in private storage with retained relation admission."

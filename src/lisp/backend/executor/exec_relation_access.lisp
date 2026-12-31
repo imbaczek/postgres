@@ -102,10 +102,6 @@ that finish before the first heap row. Ignore non-index paths."
       ((:bitmap-and :bitmap-or)
        (dolist (input (select-scan-path-key path)) (map-selected-index-paths function input))))))
 
-(defun toast-storage-nodes (toast)
-  "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
-  (when toast (list (pg-toast-relfilenode toast) (pg-toast-index-relfilenode toast))))
-
 (defun select-relation-needs-gate-p (spec)
   "A storage-free parent needs reader admission even when all leaves
 were pruned. Other virtual sources retain their existing ownership."
@@ -143,16 +139,6 @@ reader registration."
                                          :registered-toast-nodes toast-nodes))))
                 nodes)))
           relations))
-
-(defun toast-storage-current-p (table captured-toast nodes)
-  "Compare the captured TOAST identity and both files without building a fresh list."
-  (let ((toast (pg-class-toast table)))
-    (and (eq toast captured-toast)
-         (if toast
-             (and (eql (pg-toast-relfilenode toast) (first nodes))
-                  (eql (pg-toast-index-relfilenode toast) (second nodes))
-                  (null (cddr nodes)))
-             (null nodes)))))
 
 (defun revalidate-select-relation (spec captured-toast toast-nodes)
   "Revalidate a physical reader under the catalog write lock.

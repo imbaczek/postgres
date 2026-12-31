@@ -328,5 +328,3 @@ the original private cluster identity when loading or migrating catalogs."
 (defvar *logical-event-apply-lock*
   (sb-thread:make-mutex :name "logical event apply mutex"))
 (declaim (ftype function logical-sequence-state-event))
-
-;;; ---- serialization ----

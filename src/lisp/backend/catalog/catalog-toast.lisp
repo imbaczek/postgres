@@ -2,6 +2,20 @@
 
 (in-package #:pg)
 
+(defun toast-storage-nodes (toast)
+  "Capture the heap and index in the order expected by TOAST-STORAGE-CURRENT-P."
+  (when toast (list (pg-toast-relfilenode toast) (pg-toast-index-relfilenode toast))))
+
+(defun toast-storage-current-p (table captured-toast nodes)
+  "Compare the captured TOAST identity and both files without building a fresh list."
+  (let ((toast (pg-class-toast table)))
+    (and (eq toast captured-toast)
+         (if toast
+             (and (eql (pg-toast-relfilenode toast) (first nodes))
+                  (eql (pg-toast-index-relfilenode toast) (second nodes))
+                  (null (cddr nodes)))
+             (null nodes)))))
+
 (defun toast-table-needed-p (columns)
   "Estimate whether COLUMNS need TOAST storage, as heapam_relation_needs_toast_table does.
 A toastable column is required; an unknown maximum size or an aligned maximum
@@ -34,38 +48,6 @@ heap tuple exceeding the four-tuples-per-page threshold then warrants TOAST."
                                          (ceiling (length columns) 8)))
                             (maxalign data-length))))
       (and has-toastable (or unknown (> tuple-length threshold))))))
-
-(defun create-table-toast-storage (table &optional private-p)
-  "Create eligible TABLE's owned TOAST heap and index before publishing them.
-Until both are initialized and the index is fsynced, this function owns their
-cleanup. Once attached, TABLE owns both nodes and catalog save makes that
-ownership durable; table rollback or drop handles their eventual removal."
-  (when (toast-table-needed-p (pg-class-columns table))
-    (let* ((oids (if private-p
-                     (with-write-catalog-locks (list (allocate-oid) (allocate-oid)))
-                     (list (allocate-oid) (allocate-oid))))
-           (heap-oid (first oids))
-           (index-oid (second oids))
-           (toast (make-pg-toast :oid heap-oid :relfilenode heap-oid
-                                 :index-oid index-oid :index-relfilenode index-oid
-                                 :relfrozenxid (oldest-xmin)))
-           (completed nil))
-      (when private-p
-        (catalog-transaction-create-storage heap-oid :heap)
-        (catalog-transaction-create-storage index-oid :btree)
-        (return-from create-table-toast-storage (setf (pg-class-toast table) toast)))
-      (unwind-protect
-           (progn
-             (smgr-create heap-oid)
-             (btree-init index-oid)
-             (wal-commit-maintenance)
-             (smgr-fsync index-oid)
-             (setf (pg-class-toast table) toast
-                   completed t))
-        (unless completed
-          (ignore-errors (wal-discard-relation-pages (list heap-oid index-oid)))
-          (ignore-errors (smgr-forget heap-oid :delete t))
-          (ignore-errors (smgr-forget index-oid :delete t)))))))
 
 (defconstant +toast-oid-chunk-size+
   (- (let* ((space (floor (- +blcksz+ (maxalign (+ +size-of-page-header+

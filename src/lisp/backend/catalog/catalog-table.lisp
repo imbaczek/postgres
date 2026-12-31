@@ -2,6 +2,71 @@
 
 (in-package #:pg)
 
+(defun catalog-transaction-create-storage (relfilenode kind &key rewrite-from)
+  "Create a newly reserved node in the owning backend's private fork store."
+  (let* ((transaction (backend-catalog-transaction *backend*))
+         (nodes (catalog-transaction-provisional-nodes transaction))
+         (completed nil))
+    (when (or (gethash relfilenode nodes)
+              (current-relation-replacement relfilenode :main)
+              (probe-file (relation-file-path relfilenode)))
+      (error "provisional storage already exists for relation ~d" relfilenode))
+    (unwind-protect
+         (progn
+           (transaction-replace-relation relfilenode)
+           (etypecase kind
+             ((eql :heap) nil)
+             ((eql :btree) (btree-init relfilenode))
+             (pg-index (initialize-index-storage kind)))
+           (sb-sys:without-interrupts
+             (when (eq kind :heap)
+               (note-maintenance-storage-reset relfilenode :rewrite-from rewrite-from))
+             (setf (gethash relfilenode nodes) t
+                   completed t)))
+      (unless completed
+        (discard-transaction-replacements *backend* relfilenode)
+        (setf (backend-dirty-relations *backend*)
+              (delete relfilenode (backend-dirty-relations *backend*) :test #'eql)))))
+  (values))
+
+(defun create-table-toast-storage (table &optional private-p)
+  "Create eligible TABLE's owned TOAST heap and index before publishing them.
+Until both are initialized and the index is fsynced, this function owns their
+cleanup. Once attached, TABLE owns both nodes and catalog save makes that
+ownership durable; table rollback or drop handles their eventual removal."
+  (when (toast-table-needed-p (pg-class-columns table))
+    (let* ((oids (if private-p
+                     (with-write-catalog-locks (list (allocate-oid) (allocate-oid)))
+                     (list (allocate-oid) (allocate-oid))))
+           (heap-oid (first oids))
+           (index-oid (second oids))
+           (toast (make-pg-toast :oid heap-oid :relfilenode heap-oid
+                                 :index-oid index-oid :index-relfilenode index-oid
+                                 :relfrozenxid (oldest-xmin)))
+           (completed nil))
+      (when private-p
+        (catalog-transaction-create-storage heap-oid :heap)
+        (catalog-transaction-create-storage index-oid :btree)
+        (return-from create-table-toast-storage (setf (pg-class-toast table) toast)))
+      (unwind-protect
+           (progn
+             (smgr-create heap-oid)
+             (btree-init index-oid)
+             (wal-commit-maintenance)
+             (smgr-fsync index-oid)
+             (setf (pg-class-toast table) toast
+                   completed t))
+        (unless completed
+          (ignore-errors (wal-discard-relation-pages (list heap-oid index-oid)))
+          (ignore-errors (smgr-forget heap-oid :delete t))
+          (ignore-errors (smgr-forget index-oid :delete t)))))))
+
+(defun assign-foreign-key-trigger-oids (constraint)
+  "Allocate identities for a new constraint's four referential hooks under the catalog lock."
+  (setf (pg-foreign-key-trigger-oids constraint)
+        (loop repeat 4 collect (allocate-oid)))
+  constraint)
+
 (defun catalog-not-null-constraint-name (table-name column-name suffix)
   "Fit the generated constraint name in NAMEDATALEN-1 UTF-8 bytes."
   (let* ((label (if (zerop suffix) "not_null" (format nil "not_null~d" suffix)))

@@ -210,20 +210,25 @@
      (:module "catalog"
       :serial t
       :components ((:file "catalog")
+                   (:file "../partitioning/partbounds")
                    (:file "catalog-codec")
+                   (:file "dependency")
+                   (:file "../access/reloptions")
                    (:file "catalog-storage")
+                   (:file "catalog-overlay")
+                   (:file "catalog-lookup")
                    (:file "catalog-sequence-publication")
                    (:file "../access/btree/btreturn")
+                   (:file "catalog-toast")
                    (:file "catalog-index")
                    (:file "../access/indexam")
-                   (:file "../access/reloptions")
                    (:file "../utils/adt/ruleutils-names")
-                   (:file "catalog-toast")
                    (:file "catalog-table")
-                   (:file "dependency")
                    (:file "transaction")
                    (:file "pg-system-relations")
                    (:file "pg-roles")
+                   (:file "../libpq/auth-bootstrap")
+                   (:file "catalog-role")
                    (:file "pg-acl")
                    (:file "namespace")
                    (:file "pg-database-rows")
@@ -239,8 +244,10 @@
      (:file "utils/adt/sql-compare")
      (:module "partitioning"
       :serial t
-      :components ((:file "partbounds")
+      :components ((:file "partgrid")
                    (:file "partdesc")
+                   (:file "../catalog/catalog-load")
+                   (:file "../catalog/catalog-maintenance")
                    (:file "../replication/subscription-owner")
                    (:file "partmaint")
                    (:file "partprune")))
@@ -361,6 +368,8 @@
      (:file "utils/adt/ruleutils-expr")
      (:file "utils/adt/ruleutils-ddl")
      (:file "catalog/catalog-replication-schema")
+     (:file "catalog/catalog-validate")
+     (:file "catalog/catalog-commit")
      (:file "utils/query-identity")
      (:module "executor"
       :serial t
@@ -539,6 +548,7 @@
                    (:file "portal-select")
                    (:file "portal-cursor")))
      (:file "executor/exec_statement")
+     (:file "commands/partition-maintenance")
      (:file "partitioning/partmaint-auto")
      ;; Recovery uses executor temporary storage and supplies the startup
      ;; and physical replay entry points below.

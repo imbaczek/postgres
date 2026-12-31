@@ -2,6 +2,15 @@
 
 (in-package #:pg)
 
+(defun sequence-value-range-p (value)
+  (and (integerp value) (<= +int8-min+ value +int8-max+)))
+
+(defun sequence-default-limits (increment)
+  "Return direction-sensitive int8 bounds as sequence.c:init_params() does."
+  (if (minusp increment)
+      (values +int8-min+ -1)
+      (values 1 +int8-max+)))
+
 (defun lookup-executed-sequence (name expected-oid)
   "Check the admitted sequence identity before a primitive reads or changes it."
   (let ((sequence (lookup-sequence name)))
@@ -129,10 +138,6 @@
                    (and table (not (pg-class-view-definition table))
                         (or (null oid) (= oid (pg-class-oid table))))))
                (pg-publication-tables publication)))))
-
-(defun catalog-sequence-by-oid (oid sequences)
-  (loop for sequence being the hash-values of sequences
-        when (= oid (pg-sequence-oid sequence)) return sequence))
 
 (defun catalog-expression-sequence-names (expression &key validate-p static-only-p)
   "Collect stored sequence dependencies, optionally excluding late-bound text."

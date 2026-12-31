@@ -1,0 +1,75 @@
+;;;; Restore and validate the catalog after loading the index and partition rules.
+
+(in-package #:pg)
+
+(defun database-from-sexp (s)
+  (let ((db (make-database :name (getf s :name) :oid (getf s :oid))))
+    (catalog-load-hash-table (database-tables db) (getf s :tables)
+                             #'class-from-sexp #'pg-class-name)
+    (catalog-load-hash-table (database-indexes db) (getf s :indexes)
+                             #'index-from-sexp #'pg-index-name)
+    (catalog-load-hash-table
+     (database-sequences db) (getf s :sequences)
+     (lambda (ss)
+       (let ((sequence (sequence-from-sexp ss)))
+         ;; Catalogs written before sequence limits were stored only increment
+         ;; and start. Match sequence.c:init_params()' direction-sensitive
+         ;; int8 defaults when such a catalog is loaded.
+         (unless (pg-sequence-min-value sequence)
+           (setf (pg-sequence-min-value sequence)
+                 (if (minusp (pg-sequence-increment sequence))
+                     +int8-min+ 1)))
+         (unless (pg-sequence-max-value sequence)
+           (setf (pg-sequence-max-value sequence)
+                 (if (minusp (pg-sequence-increment sequence))
+                     -1 +int8-max+)))
+         sequence))
+     #'pg-sequence-name)
+    (catalog-load-hash-table (database-publications db) (getf s :publications)
+                             #'publication-from-sexp #'pg-publication-name)
+    (catalog-load-hash-table (database-routines db) (getf s :routines)
+                             #'routine-from-sexp #'pg-routine-signature)
+    (validate-restored-index-methods db)
+    (validate-partition-catalog db :restoring t)
+    (index-database-routines db)
+    (dolist (entry (getf s :language-acls))
+      (setf (gethash (car entry) (database-language-acls db))
+            (catalog-acl-from-sexp (cdr entry))))
+    (dolist (entry (getf s :native-routine-namespaces))
+      (setf (gethash (car entry) (database-native-routine-namespaces db)) (cdr entry)))
+    (dolist (entry (getf s :applied-logical-event-ids))
+      (if (consp entry)
+          (setf (gethash (car entry) (database-applied-logical-event-ids db))
+                (cdr entry))
+          ;; Accept the short-lived exact-ID list format written during the
+          ;; initial logical-event implementation.
+          (setf (gethash entry (database-applied-logical-event-ids db)) 0)))
+    db))
+
+(defun catalog-from-sexp (s)
+  (let ((identity (getf s :cluster-identity)))
+    (unless (and (stringp identity) (plusp (length identity)))
+      (error "invalid or missing cluster identity in catalog"))
+    (let ((cat (make-catalog :cluster-identity identity
+                             :next-oid (getf s :next-oid)
+                             :roles (catalog-decode-roles (getf s :roles)))))
+      (dolist (ds (getf s :databases))
+        (let ((db (database-from-sexp ds)))
+          (setf (gethash (database-name db) (catalog-databases cat)) db)))
+      cat)))
+
+(defun load-catalog ()
+  (with-physical-image-input (s (catalog-path) :direction :input)
+    (with-standard-io-syntax
+      (let ((*read-eval* nil))
+        (catalog-from-sexp (read s))))))
+
+(defun catalog-init (&key initialize)
+  (setf *catalog* (if initialize (make-catalog) (load-catalog)))
+  (check-primary-catalog-identity *catalog* *wal-control-metadata*)
+  (unless (gethash "postgres" (catalog-databases *catalog*))
+    (let ((db (make-database :name "postgres" :oid (allocate-oid))))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) db)
+      (save-catalog)))
+  (catalog-refresh-oldest-relfrozenxid)
+  (values))
