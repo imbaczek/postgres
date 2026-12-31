@@ -1262,6 +1262,33 @@ def verify_lisp_toast_dispatch(server, connection):
         connection.query(f"DROP TABLE {name}")
 
 
+def reload_vacuum_thresholds(server, connection):
+    """Time the full SIGHUP recompile separately from background VACUUM."""
+    (server.data / "postgresql.auto.conf").write_text("\n".join(RELOAD_SETTINGS) + "\n")
+    log = server.root / "server.log"
+    marker = b"pg-lisp: reload complete"
+    completed = log.read_bytes().count(marker)
+    previous = connection.socket.gettimeout()
+    started = time.monotonic()
+    server.process.send_signal(signal.SIGHUP)
+    try:
+        # Configuration and code have separate workers. SHOW can see the new
+        # value before the code worker even starts draining admission.
+        while True:
+            remaining = 120 - (time.monotonic() - started)
+            reloaded = log.read_bytes().count(marker) > completed
+            assert remaining > 0, ("threshold reload timed out", reloaded)
+            if reloaded:
+                connection.socket.settimeout(remaining)
+                if connection.query("SHOW autovacuum_vacuum_threshold") == [["2"]]:
+                    break
+            time.sleep(0.25)
+    finally:
+        connection.socket.settimeout(previous)
+    assert_reloaded_thresholds(connection)
+    print(f"autovacuum-freeze: threshold reload elapsed_seconds={time.monotonic() - started:.3f}", flush=True)
+
+
 def verify_threshold_reload(fixture):
     server = fixture["OwnedLisp"]()
     try:
@@ -1272,28 +1299,23 @@ def verify_threshold_reload(fixture):
                 assert read_dead_counter(server, table_form(name)) == 3
             for name in INSERT_RELOAD_ROWS:
                 assert read_change_counters(server, table_form(name))[:2] == (3, 0)
-            (server.data / "postgresql.auto.conf").write_text(
-                "\n".join(RELOAD_SETTINGS) + "\n"
-            )
-            server.process.send_signal(signal.SIGHUP)
-            connection.socket.settimeout(60)
-            deadline = time.monotonic() + 60
-            while connection.query("SHOW autovacuum_vacuum_threshold") != [["2"]]:
-                assert time.monotonic() < deadline, "threshold reload did not become visible"
-                time.sleep(0.25)
-            assert_reloaded_thresholds(connection)
+            reload_vacuum_thresholds(server, connection)
             freeze_setting = autovacuum_freeze_setting_query()
             assert connection.query(freeze_setting) == [["200000000", "t"]]
-            for name, _, row_count in RELOAD_TABLES:
-                while read_dead_counter(server, table_form(name)):
-                    assert time.monotonic() < deadline, f"worker did not vacuum {name} after reload"
-                    time.sleep(0.25)
-                assert connection.query(f"SELECT count(*) FROM {name}") == [[str(row_count)]]
-            for name, rows in INSERT_RELOAD_ROWS.items():
-                while read_change_counters(server, table_form(name))[0]:
-                    assert time.monotonic() < deadline, f"worker did not vacuum {name} after reload"
+            # One ordinary job per scheduler turn. Share one worker deadline
+            # across all five tables, including any busy-job retry.
+            started = time.monotonic()
+            expected = {name: rows for name, _, rows in RELOAD_TABLES}
+            expected.update(INSERT_RELOAD_ROWS)
+            for name, rows in expected.items():
+                table = table_form(name)
+                while (counters := read_change_counters(server, table))[:2] != (0, 0):
+                    assert time.monotonic() - started < 15, (
+                        f"worker did not vacuum {name} after reload", counters,
+                        server.control("(pg::autovacuum-status)"))
                     time.sleep(0.25)
                 assert connection.query(f"SELECT count(*) FROM {name}") == [[str(rows)]]
+            print(f"autovacuum-freeze: threshold vacuums elapsed_seconds={time.monotonic() - started:.3f}", flush=True)
         server.stop()
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
