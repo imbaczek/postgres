@@ -856,19 +856,6 @@ Publish dirty recovery control before installing state and allowing redo."
              manifest (getf manifest :phase) (getf manifest :end)
              (getf manifest :observed-next-xid))))))
 
-(defun note-primary-startup-replay ()
-  "Report the last applied terminal, excluding complete records in an unfinished batch."
-  (setf *last-replay-lsn* nil)
-  ;; WAL-RECOVER has already validated and applied terminal batches. A second
-  ;; read-only pass records their boundary without mistaking durable receipt
-  ;; of an incomplete batch for applied recovery progress.
-  (wal-scan
-   (lambda (record)
-     (when (and (> (wal-record-end record) *wal-checkpoint-lsn*)
-                (wal-terminal-record-type-p (wal-record-type record)))
-       (setf *last-replay-lsn* (wal-record-end record)))))
-  (values))
-
 (declaim (ftype function physical-recovery-attach-selected-store physical-recovery-check-required-pair))
 
 (declaim (ftype function physical-recovery-publish-selected-history))

@@ -267,17 +267,15 @@ Return bytes, position, carrier and original position."
   "Return a fresh copy of a complete live record using the shared length check."
   (let* ((offset (mod position +wal-segment-size+))
          (header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+    (declare (dynamic-extent header))
     (unless (and (<= (+ offset +wal-header-size+) size)
                  (<= (+ position +wal-header-size+) end)
                  (file-position stream offset)
                  (= (read-sequence header stream) +wal-header-size+))
       (error "incomplete logical WAL header"))
-    (let* ((length (logical-wal-check-record-length header 0 position size end))
-           (bytes (make-array length :element-type '(unsigned-byte 8))))
-      (replace bytes header)
-      (unless (= (read-sequence bytes stream :start +wal-header-size+) length)
-        (error "short logical WAL record read"))
-      bytes)))
+    (let ((length (logical-wal-check-record-length header 0 position size end)))
+      (or (wal-read-record-after-header stream header length)
+          (error "short logical WAL record read")))))
 
 (defun logical-wal-cursor-copy-next (cursor &optional continuation)
   "Copy the next record under WAL exclusion using the last-byte carrier.

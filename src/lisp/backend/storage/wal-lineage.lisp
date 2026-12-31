@@ -46,36 +46,36 @@
           (unless stream (sb-posix:close fd))))))
   (error 'wal-lineage-segment-unavailable :segment segment :namespace namespace))
 
-(defun wal-lineage-read-record (source segment offset size)
-  "Decode one record from a bounded file or copied segment prefix without repair.
-SIZE bounds both the header and record; a vector must contain that prefix. The
-returned record uses SEGMENT and OFFSET for its logical WAL location. The second
-value is the original encoded record bytes."
-  (let ((header (make-array +wal-header-size+ :element-type '(unsigned-byte 8)))
-        (lsn (+ (* segment +wal-segment-size+) offset))
+(defun wal-lineage-next-record (source segment offset size header &key seek)
+  "Read one record from a bounded segment prefix without tail repair.
+SOURCE is a vector or an open stream positioned at OFFSET unless
+SEEK is true. HEADER is private scratch. Both returned values own their bytes."
+  (let ((lsn (+ (* segment +wal-segment-size+) offset))
         (memory (typep source '(vector (unsigned-byte 8)))))
     (unless (and (<= 0 offset size +wal-segment-size+)
                  (or (not memory) (<= size (length source)))
                  (<= (+ offset +wal-header-size+) size))
       (error "incomplete lineage WAL header at ~d" lsn))
-    (if memory
-        (replace header source :start2 offset :end2 (+ offset +wal-header-size+))
-        (progn
-          (file-position source offset)
-          (unless (= (read-sequence header source) +wal-header-size+)
-            (error "short lineage WAL header at ~d" lsn))))
-    (let ((length (wal-u32 header 8)))
+    (when (and seek (not memory) (not (file-position source offset)))
+      (error "cannot seek lineage WAL"))
+    (unless (or memory (= (read-sequence header source) +wal-header-size+))
+      (error "short lineage WAL header at ~d" lsn))
+    (let ((length (if memory (wal-u32 source (+ offset 8)) (wal-u32 header 8))))
       (unless (and (<= +wal-header-size+ length +wal-segment-size+)
                    (<= (+ offset length) size))
         (error "invalid or incomplete lineage WAL length at ~d" lsn))
-      (let ((bytes (make-array length :element-type '(unsigned-byte 8))))
-        (replace bytes header)
-        (if memory
-            (replace bytes source :start1 +wal-header-size+
-                                  :start2 (+ offset +wal-header-size+) :end2 (+ offset length))
-            (unless (= (read-sequence bytes source :start +wal-header-size+) length)
-              (error "short lineage WAL record at ~d" lsn)))
+      (let ((bytes (if memory
+                       (subseq source offset (+ offset length))
+                       (or (wal-read-record-after-header source header length)
+                           (error "short lineage WAL record at ~d" lsn)))))
         (values (wal-decode-record bytes lsn) bytes)))))
+
+(defun wal-lineage-read-record (source segment offset size)
+  "Read one record at a random OFFSET from a stream or copied prefix.
+Return the decoded record and a fresh copy of the encoded bytes."
+  (let ((header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+    (declare (dynamic-extent header))
+    (wal-lineage-next-record source segment offset size header :seek t)))
 
 (defun wal-lineage-check-gap (previous-end record history)
   "Native rotation skips capacity only when the following record cannot fit."
@@ -92,11 +92,15 @@ value is the original encoded record bytes."
 
 (defun wal-lineage-scan-segment (function stream segment size offset end history file-timeline gap &optional include-raw)
   "Visit complete records in one immutable segment; return cursor and stop flag."
-  (let ((cursor (+ (* segment +wal-segment-size+) offset)))
+  (let ((cursor (+ (* segment +wal-segment-size+) offset))
+        (header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+    (declare (dynamic-extent header))
     (when (> offset size) (error "lineage WAL start is past segment EOF"))
+    (when (and (streamp stream) (not (file-position stream offset)))
+      (error "cannot seek lineage WAL"))
     (loop while (and (< offset size) (< cursor end))
           do (multiple-value-bind (record raw)
-                 (wal-lineage-read-record stream segment offset size)
+                 (wal-lineage-next-record stream segment offset size header)
                (let* ((owner (timeline-at-point cursor history))
                       (entry (find owner history :key #'timeline-history-entry-timeline)))
                  (wal-lineage-check-gap gap record history)
@@ -198,11 +202,12 @@ owning timelines. Return T on success or signal an error on a failed check."
                           (wal-lineage-open-segment segment right-history right-timeline right-namespace)))
                       (unless (equal (pop right-files) (list right-timeline segment))
                         (error "shared lineage WAL selects different segments at ~d" lsn))
+                      (unless (file-position right-stream offset)
+                        (error "cannot seek shared lineage WAL at ~d" lsn))
                       (setf right-segment segment
                             right-size (wal-lineage-effective-size right-size segment right-timeline right-history)))
                     (unless (and (= owner (timeline-at-point lsn right-history))
-                                 (<= (+ offset (length raw)) right-size)
-                                 (file-position right-stream offset))
+                                 (<= (+ offset (length raw)) right-size))
                       (error "shared lineage WAL differs at ~d" lsn))
                     (let ((bytes (make-array (length raw) :element-type '(unsigned-byte 8))))
                       (unless (and (= (read-sequence bytes right-stream) (length raw))

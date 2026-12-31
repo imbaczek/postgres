@@ -692,7 +692,8 @@ FPW evidence to a new token only after a validated CLOG reset terminal closes it
 batch; reject other storage rotations. Publish FPW and logical status only after
 the full scan and CLOG sync succeed. The caller must exclude storage lifecycle
 changes throughout. Return the greatest CLOG reset boundary replayed after
-the checkpoint, or NIL when no reset was replayed."
+the checkpoint and the last applied terminal LSN. Each is NIL if absent.
+A durable but unfinished batch never contributes to either position."
   (wal-verify-checkpoint-clog-extent)
   (let* ((incarnation *wal-storage-incarnation*)
          (fpw-state (wal-fpw-state-from-checkpoint *wal-checkpoint-snapshot* incarnation))
@@ -703,6 +704,7 @@ the checkpoint, or NIL when no reset was replayed."
                       (getf *wal-checkpoint-snapshot* :outcome-max-time)))
          (resource-record nil)
          (reset-boundary nil)
+         (last-terminal nil)
          (anchor-limit nil)
          (anchor-incarnation nil)
          (*wal-recovery-page-anchor-reader* nil))
@@ -745,7 +747,8 @@ the checkpoint, or NIL when no reset was replayed."
                    (setf reset-boundary (max boundary (or reset-boundary 0)))))
                (setf fpw-state (wal-fpw-state-next
                                 fpw-state record *wal-insert-timeline* incarnation)
-                     logical-status next-logical-status)))))))
+                     logical-status next-logical-status
+                     last-terminal (wal-record-end record))))))))
     (when resource-record
       (with-wal-critical (wal-recover-resource-parameters resource-record)))
     (clog-fsync)
@@ -753,4 +756,4 @@ the checkpoint, or NIL when no reset was replayed."
       (wal-fpw-install-recovered-state fpw-state incarnation)
       (wal-install-recovered-logical-policy logical-status incarnation)
       (setf *wal-outcome-max-time* maximum))
-    reset-boundary))
+    (values reset-boundary last-terminal)))

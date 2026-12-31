@@ -145,8 +145,7 @@
                  (wal-mark-primary-startup)
                  (wal-init)
                  (xact-init)
-                 (wal-recover)
-                 (note-primary-startup-replay)
+                 (replay-primary-wal)
                  (check-primary-storage-startup-context gate ownership)
                  (physical-promotion-restore-primary-retained)
                  (format t "~&NATIVE-PROOF post-replay timeline=~d durable=~d~%"

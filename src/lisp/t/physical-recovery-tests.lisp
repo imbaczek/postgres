@@ -2329,18 +2329,3 @@ A repeated pointer, pending or already published, must count only once."
         (pg::reset-backend-transaction pg::*backend*)
         (when worker
           (sb-thread:join-thread worker :timeout 5 :default :timed-out)))))
-
-(deftest primary-replay-progress-excludes-incomplete-batch
-    (with-physical-store-directory (root)
-      (let* ((pg::*pgdata* root) (pg::*wal-checkpoint-lsn* 0)
-                                 (pg::*wal-durable-lsn* 104) (pg::*last-replay-lsn* nil)
-                                 (start (sample-physical-record))
-                                 (commit (pg::wal-encode-record pg::+wal-record-commit+ 3 32
-                                                                (pg::wal-encode-commit-timestamp 1)))
-                                 (tail (sample-physical-record 72)))
-        (pg::wal-ensure-directory-durable (pg::wal-directory))
-        (pg::wal-atomic-write-bytes (pg::wal-segment-path 0)
-                                    (concatenate '(vector (unsigned-byte 8)) start commit tail))
-        (pg::note-primary-startup-replay)
-        (ok (= 72 pg::*last-replay-lsn*))
-        (ok (= 104 pg::*wal-durable-lsn*)))))

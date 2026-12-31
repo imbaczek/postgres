@@ -16,51 +16,57 @@
   (wal-truncate-tail (wal-segment-path segment) offset)
   (values))
 
-(defun wal-read-scan-record (stream segment last-segment offset size)
-  "Read and decode the record at OFFSET, truncating only an unflushed tail."
+(defun wal-read-record-after-header (stream header length)
+  "Return a fresh encoded record or NIL on a short body read.
+STREAM follows HEADER. The caller has checked LENGTH against the segment
+and its own horizon and retains responsibility for validating the record."
+  (declare (type (simple-array (unsigned-byte 8) (#.+wal-header-size+)) header)
+           (type (integer #.+wal-header-size+ #.+wal-segment-size+) length))
+  (let ((bytes (make-array length :element-type '(unsigned-byte 8))))
+    (replace bytes header)
+    (when (= (read-sequence bytes stream :start +wal-header-size+) length)
+      bytes)))
+
+(defun wal-read-scan-record (stream header segment last-segment offset size)
+  "Read from STREAM positioned at OFFSET. Repair only an unflushed tail."
   (let* ((record-lsn (+ (* segment +wal-segment-size+) offset))
          (remaining (- size offset)))
     (when (< remaining +wal-header-size+)
       (wal-truncate-unflushed-tail segment last-segment offset record-lsn
                                    "incomplete WAL header")
       (return-from wal-read-scan-record (values nil nil)))
-    (file-position stream offset)
-    (let ((header (make-array +wal-header-size+
-                              :element-type '(unsigned-byte 8))))
-      (unless (= (read-sequence header stream) +wal-header-size+)
-        (error "could not read WAL record header"))
-      ;; Recognized timeline-transition bytes must not enter ordinary tail repair,
-      ;; even if an interrupted write left their body incomplete or malformed.
-      (when (and (equalp (subseq header 0 4) #(80 71 87 76))
-                 (>= (wal-u16 header 4) 7))
-        (wal-require-ordinary-record-type (wal-u16 header 6)))
-      (let ((record-length (wal-u32 header 8)))
-        (unless (and (>= record-length +wal-header-size+)
-                     (<= record-length +wal-segment-size+)
-                     (<= (+ offset record-length) +wal-segment-size+))
-          (wal-truncate-unflushed-tail segment last-segment offset record-lsn
-                                       "invalid WAL record length")
-          (return-from wal-read-scan-record (values nil nil)))
-        (when (> record-length remaining)
-          (wal-truncate-unflushed-tail segment last-segment offset record-lsn
-                                       "incomplete durable WAL record")
-          (return-from wal-read-scan-record (values nil nil)))
-        (let ((bytes (make-array record-length
-                                 :element-type '(unsigned-byte 8))))
-          (file-position stream offset)
-          (unless (= (read-sequence bytes stream) record-length)
-            (error "could not read WAL record at LSN ~a" record-lsn))
-          (values
-           (handler-case
-               (wal-decode-record bytes record-lsn)
-             (error (condition)
-               (if (and (eql segment last-segment)
-                        (>= record-lsn *wal-durable-lsn*))
-                   (progn
-                     (wal-truncate-tail (wal-segment-path segment) offset)
-                     nil)
-                   (error condition))))
-           record-length))))))
+    (unless (= (read-sequence header stream) +wal-header-size+)
+      (error "could not read WAL record header"))
+    ;; Recognized timeline-transition bytes must not enter ordinary tail repair,
+    ;; even if an interrupted write left their body incomplete or malformed.
+    (when (and (wal-record-magic-p header)
+               (>= (wal-u16 header 4) 7))
+      (wal-require-ordinary-record-type (wal-u16 header 6)))
+    (let ((record-length (wal-u32 header 8)))
+      (unless (and (>= record-length +wal-header-size+)
+                   (<= record-length +wal-segment-size+)
+                   (<= (+ offset record-length) +wal-segment-size+))
+        (wal-truncate-unflushed-tail segment last-segment offset record-lsn
+                                     "invalid WAL record length")
+        (return-from wal-read-scan-record (values nil nil)))
+      (when (> record-length remaining)
+        (wal-truncate-unflushed-tail segment last-segment offset record-lsn
+                                     "incomplete durable WAL record")
+        (return-from wal-read-scan-record (values nil nil)))
+      (let ((bytes (wal-read-record-after-header stream header record-length)))
+        (unless bytes
+          (error "could not read WAL record at LSN ~a" record-lsn))
+        (values
+         (handler-case
+             (wal-decode-record bytes record-lsn)
+           (error (condition)
+             (if (and (eql segment last-segment)
+                      (>= record-lsn *wal-durable-lsn*))
+                 (progn
+                   (wal-truncate-tail (wal-segment-path segment) offset)
+                   nil)
+                 (error condition))))
+         record-length)))))
 
 (defun wal-scan-checkpoint-record (record record-lsn scan-from-lsn checkpoint-record-start)
   "Validate the published checkpoint against its independent durable control copy."
@@ -83,13 +89,17 @@
                             :direction :input
                             :element-type '(unsigned-byte 8))
       (let ((size (file-length stream))
-            (offset scan-start-offset))
+            (offset scan-start-offset)
+            (header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+        (declare (dynamic-extent header))
+        (unless (or (zerop offset) (file-position stream offset))
+          (error "cannot seek WAL segment ~d to offset ~d" segment offset))
         (loop while (and (< offset size) (not stop-p)
                          (or (null scan-end-lsn)
                              (< (+ (* segment +wal-segment-size+) offset)
                                 scan-end-lsn)))
               do (multiple-value-bind (record record-length)
-                     (wal-read-scan-record stream segment last-segment offset size)
+                     (wal-read-scan-record stream header segment last-segment offset size)
                    (unless record (return))
                    (wal-require-ordinary-record-type (wal-record-type record))
                    ;; Records stay within a segment; rotate only when this

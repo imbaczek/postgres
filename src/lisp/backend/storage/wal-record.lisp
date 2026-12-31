@@ -220,14 +220,19 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
                  +wal-record-page-inserts+)
            t)))
 
+(declaim (inline wal-record-magic-p))
+(defun wal-record-magic-p (bytes)
+  "Recognize the native magic in a buffer with at least four octets."
+  (and (= (aref bytes 0) (char-code #\P))
+       (= (aref bytes 1) (char-code #\G))
+       (= (aref bytes 2) (char-code #\W))
+       (= (aref bytes 3) (char-code #\L))))
+
 (defun wal-record-header-valid-p (bytes version expected-lsn)
   "Check native WAL header fields shared by complete and streaming readers.
 The caller supplies a complete header. Record length and checksum checks are
 specific to the reader's input boundary."
-  (and (= (aref bytes 0) (char-code #\P))
-       (= (aref bytes 1) (char-code #\G))
-       (= (aref bytes 2) (char-code #\W))
-       (= (aref bytes 3) (char-code #\L))
+  (and (wal-record-magic-p bytes)
        (= version +wal-version+)
        (= (wal-u64 bytes 12) expected-lsn)
        (wal-valid-type-p (wal-u16 bytes 6))))

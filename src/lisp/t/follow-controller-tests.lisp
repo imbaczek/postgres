@@ -63,6 +63,37 @@
              (ok (equal '(t nil) cleanup)))
         (when thread (sb-thread:join-thread thread :timeout 2 :default :cleanup-timeout)))))
 
+(deftest configuration-publication-generation-wait-respects-outer-mask
+    ;; As in FAIL-RELOAD-SERVICE, defer cancellation through the peer wakeup.
+    (let ((mutex pg::*physical-follow-generation-lock*)
+          (thread nil) (waiting nil) (trace nil) (delivery nil) (joined nil))
+      (unwind-protect
+           (progn
+             (sb-thread:with-mutex (mutex)
+               (setf thread
+                     (sb-thread:make-thread
+                      (lambda ()
+                        (catch 'cancel-masked-publication
+                          (sb-sys:without-interrupts
+                            (pg::call-with-physical-follow-generation-publication
+                             (lambda () (push :published trace))
+                             (lambda () (push :released trace)))
+                            (push :woke-peer trace))))
+                      :name "masked generation waiter"))
+               (loop repeat 1000
+                     when (eq mutex (sb-thread::thread-waiting-for thread))
+                       do (setf waiting t) (return)
+                     do (sleep 0.001))
+               (sb-thread:interrupt-thread
+                thread (lambda ()
+                         (setf delivery (list trace (sb-thread:holding-mutex-p mutex)))
+                         (throw 'cancel-masked-publication :cancelled))))
+             (setf joined (sb-thread:join-thread thread :timeout 2 :default :pending))
+             (ok waiting)
+             (ok (eq joined :cancelled))
+             (ok (equal delivery '((:woke-peer :released :published) nil))))
+        (when thread (sb-thread:join-thread thread :timeout 2 :default :cleanup-timeout)))))
+
 (deftest configuration-publication-follow-wait-defers-interruption-through-wake
     (let ((thread nil) (waiting nil) (body-ran nil) (after-ran nil)
                        (delivery nil) (pending nil) (joined nil))

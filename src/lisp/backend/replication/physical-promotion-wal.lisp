@@ -28,7 +28,7 @@ An absent legacy intent retains the historical level 2 bytes."
 (defun physical-promotion-valid-tail-frame-p (bytes)
   "Recognize even unsupported CRC-valid native frames before considering repair."
   (when (and (>= (length bytes) +wal-header-size+)
-             (equalp (subseq bytes 0 4) #(80 71 87 76)))
+             (wal-record-magic-p bytes))
     (let ((size (wal-u32 bytes 8)))
       (when (<= +wal-header-size+ size (length bytes))
         (let* ((copy (subseq bytes 0 size)) (crc (wal-u32 copy 28)))

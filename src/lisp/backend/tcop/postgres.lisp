@@ -1078,6 +1078,15 @@ CL's RENAME-FILE merges a relative target with the source's directory."
            (directory-entry-names (pgdata-path "base/") :follow-symlinks t)
            (wal-segment-entry-names))))
 
+(defun replay-primary-wal ()
+  "Publish replay progress only after redo and archive reconciliation.
+Return the reset boundary needed to validate retained standby feedback."
+  (multiple-value-bind (reset-boundary terminal) (wal-recover)
+    (when (startup-primary-wal-archive-enabled-p)
+      (with-wal-critical (wal-archive-try-reconcile-ready-under-lock)))
+    (setf *last-replay-lsn* terminal)
+    reset-boundary))
+
 (defun initialize-primary-storage (&key imported-startup)
   "Initialize a cold or promoted primary from its durable WAL/control checkpoint.
 Hold the drained admission gate and borrow the real postmaster ownership."
@@ -1107,10 +1116,7 @@ Hold the drained admission gate and borrow the real postmaster ownership."
           (xact-init :initialize initialize)
           (let* ((*smgr-redo-existing-main-forks*
                    (and catalog (catalog-physical-relfilenode-set catalog)))
-                 (reset-boundary (wal-recover)))
-            (when (startup-primary-wal-archive-enabled-p)
-              (with-wal-critical (wal-archive-try-reconcile-ready-under-lock)))
-            (note-primary-startup-replay)
+                 (reset-boundary (replay-primary-wal)))
             ;; Replay can change the state checked above. Check again before
             ;; restoring slots, which can also remove temporary slot files.
             (check-primary-storage-startup-context gate-owner ownership)

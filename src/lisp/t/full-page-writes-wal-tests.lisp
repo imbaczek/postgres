@@ -23,6 +23,37 @@
   (pg::wal-init)
   (pg::xact-init))
 
+(deftest primary-replay-progress-excludes-incomplete-batch
+    (call-with-fpw-wal-fixture
+     (lambda ()
+       (let ((pg::*last-replay-lsn* :stale))
+         (pg::wal-checkpoint-core)
+         (fpw-reopen-wal)
+         (pg::replay-primary-wal)
+         (ok (null pg::*last-replay-lsn*))
+         (pg::wal-report-full-page-writes t)
+         (pg::with-wal-critical
+           (pg::wal-append-batch-start)
+           (pg::wal-append-record pg::+wal-record-commit+ 3 (pg::wal-encode-commit-timestamp 1)))
+         (let ((committed pg::*wal-end-lsn*)
+               (scans 0)
+               (tag (gensym "REPLAY-SCAN-")))
+           (pg::with-wal-critical
+             (pg::wal-append-batch-start)
+             (pg::wal-flush))
+           (fpw-reopen-wal)
+           (unwind-protect
+                (progn
+                  (sb-int:encapsulate 'pg::wal-scan tag
+                                      (lambda (original &rest args)
+                                        (incf scans)
+                                        (apply original args)))
+                  (ok (null (pg::replay-primary-wal))))
+             (sb-int:unencapsulate 'pg::wal-scan tag))
+           (ok (= 1 scans))
+           (ok (= committed pg::*last-replay-lsn*))
+           (ok (= (+ committed pg::+wal-header-size+) pg::*wal-durable-lsn*)))))))
+
 (deftest primary-fpw-recovery-folds-every-change-and-replaces-incarnation
     (call-with-fpw-wal-fixture
      (lambda ()
@@ -96,12 +127,14 @@
      (lambda ()
        (pg::wal-report-full-page-writes nil)
        (fpw-reopen-wal)
-       (let ((original (symbol-function 'pg::clog-fsync)) (attempts 0))
+       (let ((original (symbol-function 'pg::clog-fsync)) (attempts 0)
+                                                          (pg::*last-replay-lsn* :prior))
          (unwind-protect
               (progn
                 (setf (symbol-function 'pg::clog-fsync)
                       (lambda () (incf attempts) (error "injected recovery sync failure")))
-                (ok (intake-fails-p #'pg::wal-recover))
+                (ok (intake-fails-p #'pg::replay-primary-wal))
+                (ok (eq :prior pg::*last-replay-lsn*))
                 (ok (= 1 attempts))
                 (ok (eq :unrecovered pg::*wal-fpw-state*)))
            (setf (symbol-function 'pg::clog-fsync) original)))
