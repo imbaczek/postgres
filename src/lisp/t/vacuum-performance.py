@@ -4,6 +4,8 @@ Use a manual VACUUM to time the engine shared with autovacuum without measuring
 the scheduler's polling interval. Forced-freeze mode measures aggressive
 freezing and checks that the relation's freeze horizon advances.
 FULL mode checks that the heap was replaced and verifies its surviving rows.
+The fixed EXTENDED cases read the source TOAST chunks on both engines before
+timing DELETE. Include that warm-up when comparing RSS high-water marks.
 Each case starts with fresh server processes.
 Both disposable servers run with ordinary autovacuum disabled so background
 heap or TOAST jobs cannot change the measured input or WAL interval.
@@ -53,6 +55,10 @@ TOAST_CASES = {
                           "abcdefghijklmnopABCDEFGHIJKLMN0123456789", k=2783))) * 3),
     "extended_bytea": ("bytea", "EXTENDED", r"\x" + ("2a" * 300 + random.Random(37831).randbytes(2421).hex()) * 3),
     "extended_bytea_random": ("bytea", "EXTENDED", None),
+}
+COMPRESSED_CASES = {
+    name for name, (_, storage, value) in TOAST_CASES.items()
+    if storage == "EXTENDED" and value is not None
 }
 
 
@@ -170,7 +176,7 @@ def populate(connection, case, rows, *, single_row=False):
 
 
 def verify_compressed_chunks(connection, server, parent, node, rows, raw_size):
-    """Check every survivor after FULL, when only live chunks remain in the new heap."""
+    """Check every value in a freshly populated or rewritten TOAST heap."""
     if server is None:
         chunks = connection.query(
             f"SELECT count(*), sum(octet_length(chunk_data)) FROM pg_toast.pg_toast_{parent} GROUP BY chunk_id"
@@ -178,24 +184,27 @@ def verify_compressed_chunks(connection, server, parent, node, rows, raw_size):
         assert len(chunks) == rows and all(int(n) > 1 and int(size) < raw_size for n, size in chunks)
         return
     # Native pg_class exposes the TOAST filenode but the SQL namespace
-    # doesn't expose the chunk relation. Inspect its new pages off the clock.
+    # doesn't expose the chunk relation. Inspect its pages off the clock.
     output = server.control(f"""
-      (let ((sizes (make-hash-table)))
+      (let ((chunks (make-hash-table)))
         (dotimes (block (pg::buf-nblocks {node}))
           (pg::with-buf-read-page (page {node} block)
             (pg::do-live-page-items (page slot offset size)
-              (let ((fields (pg::deform-heap-tuple page pg::*toast-chunk-columns*
-                                                   :start offset :limit (+ offset size))))
-                (incf (gethash (aref fields 0) sizes 0) (length (aref fields 2)))))))
-        (format t "~%VALUES=~d MULTI=~d~%" (hash-table-count sizes)
-                (loop for size being the hash-values of sizes
-                      count (< pg::+toast-oid-chunk-size+ size {raw_size}))))
+              (let* ((fields (pg::deform-heap-tuple page pg::*toast-chunk-columns*
+                                                    :start offset :limit (+ offset size)))
+                     (id (aref fields 0))
+                     (entry (or (gethash id chunks) (setf (gethash id chunks) (cons 0 0)))))
+                (incf (car entry))
+                (incf (cdr entry) (length (aref fields 2)))))))
+        (format t "~%VALUES=~d MULTI=~d~%" (hash-table-count chunks)
+                (loop for (count . bytes) being the hash-values of chunks
+                      count (and (> count 1) (< pg::+toast-oid-chunk-size+ bytes {raw_size})))))
     """)
     assert f"VALUES={rows} MULTI={rows}" in output.splitlines(), output
 
 
-def verify_toast(connection, server, case, survivors, freeze, full):
-    kind, storage, fixed = TOAST_CASES[case]
+def verify_toast(connection, server, case, live_rows, *, fresh_heap, freeze=False):
+    kind, _, fixed = TOAST_CASES[case]
     toast = connection.query(
         "SELECT pg_relation_size(t.oid), t.relpages, t.relallfrozen, p.oid, t.relfilenode "
         "FROM pg_catalog.pg_class p "
@@ -206,12 +215,12 @@ def verify_toast(connection, server, case, survivors, freeze, full):
     assert size > 0, (case, toast)
     if freeze:
         assert pages > 0 and frozen == pages, (case, toast)
-    if full and storage == "EXTENDED" and fixed is not None:
+    if fresh_heap and case in COMPRESSED_CASES:
         raw_size = len(fixed) if kind == "text" else (len(fixed) - 2) // 2
-        verify_compressed_chunks(connection, server, parent, node, len(survivors), raw_size)
-    probe_rows = sorted({survivors[0], survivors[-1]})
+        verify_compressed_chunks(connection, server, parent, node, len(live_rows), raw_size)
+    probe_rows = sorted({live_rows[0], live_rows[-1]})
     assert connection.query(
-        f"SELECT payload FROM vacuum_probe WHERE id IN ({survivors[0]}, {survivors[-1]}) ORDER BY id"
+        f"SELECT payload FROM vacuum_probe WHERE id IN ({live_rows[0]}, {live_rows[-1]}) ORDER BY id"
     ) == [[fixed if fixed is not None else random_bytea_payload(row)] for row in probe_rows]
 
 
@@ -247,6 +256,9 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             measure("setup_insert", partial(populate, case=case, rows=rows))
         else:
             populate(connection, case, rows)
+        if case in COMPRESSED_CASES:
+            # FULL can compress an uncompressed source while rewriting it.
+            verify_toast(connection, server, case, range(1, rows + 1), fresh_heap=True)
         if server and case in SEGMENTED_CASES:
             verify_index_leaf_entries(server, connection, "vacuum_payload", rows, rows)
         if server and gc_before_delete:
@@ -333,7 +345,7 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
                     "SELECT id FROM vacuum_probe WHERE payload = " + segmented_payload_literal(case, number)
                 ) == expected
         if case in TOAST_CASES:
-            verify_toast(connection, server, case, survivors, freeze, full)
+            verify_toast(connection, server, case, survivors, fresh_heap=full, freeze=freeze)
 
 
 def benchmark_c(binaries, **workload):
