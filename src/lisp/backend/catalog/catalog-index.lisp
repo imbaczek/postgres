@@ -7,6 +7,17 @@
         when (and (not (pg-column-dropped-p col)) (string= (pg-column-name col) name))
           return col))
 
+(defun resolve-column-or-error (table name)
+  (let ((col (find-column table name)))
+    (unless col
+      (ereport "42703" "column \"~a\" does not exist" name))
+    col))
+
+(defun resolve-attnums (table names)
+  (mapcar (lambda (n)
+            (pg-column-attnum (resolve-column-or-error table n)))
+          names))
+
 (defun find-index-by-oid (oid &optional db)
   (let ((transaction (and (null db) (backend-catalog-transaction *backend*))))
     (if transaction

@@ -3906,12 +3906,6 @@ Ordinary indexes have no predicate and need no table lookup."
   (or (lookup-sql-user-relation name partitioned-p)
       (missing-sql-relation name)))
 
-(defun resolve-column-or-error (table name)
-  (let ((col (find-column table name)))
-    (unless col
-      (ereport "42703" "column \"~a\" does not exist" name))
-    col))
-
 (defun current-schema-name ()
   (or (first (explicit-sql-search-path)) +null+))
 

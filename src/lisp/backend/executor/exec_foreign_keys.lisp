@@ -2,11 +2,6 @@
 
 (in-package #:pg)
 
-(defun resolve-attnums (table names)
-  (mapcar (lambda (n)
-            (pg-column-attnum (resolve-column-or-error table n)))
-          names))
-
 (defun resolve-foreign-key-target (table names &optional (indexes (table-indexes table)))
   "Return the referenced attnums in SQL order and the supporting unique index.
 An omitted column list uses the primary key's order."

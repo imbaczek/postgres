@@ -129,7 +129,16 @@
        (:file "vacuum/vacuum-redo")
        (:module "btree"
         :serial t
-        :components ((:file "btree")
+        :components ((:file "btlease")
+                     (:file "btree")
+                     (:file "btkey")
+                     (:file "btsearch")
+                     (:file "btprefix")
+                     (:file "btscan")
+                     (:file "btequal")
+                     (:file "btinsert")
+                     (:file "btbatch")
+                     (:file "btbuild")
                      (:file "btvacuum")))
        (:module "vacuum"
         :serial t
@@ -301,6 +310,9 @@
                    (:file "exec_sequence_publication")
                    (:file "exec_session_commands")
                    (:file "exec_foreign_keys")
+                   (:file "exec_index_build_scan")
+                   (:file "exec_index_build_sort")
+                   (:file "exec_index_build")
                    (:file "exec_table_index")
                    (:file "exec_brin")
                    (:file "exec_concurrent_index")

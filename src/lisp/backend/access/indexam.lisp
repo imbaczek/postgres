@@ -234,6 +234,9 @@ Only mark the relation dirty after installing the batch."
          (unless (zerop (buf-nblocks ,node)) (error "expected empty index relation"))
          ,@body))))
 
+(defun fsync-index (idx)
+  (smgr-fsync (pg-index-relfilenode idx)))
+
 (defun initialize-index-storage (index)
   (if (btree-index-p index)
       (btree-init (pg-index-relfilenode index))
