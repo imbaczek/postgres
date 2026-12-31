@@ -738,14 +738,13 @@ The slot is dropped on every exit; a verified origin remains after cancellation.
     (unless stat
       (if (eq missing-ok t) (return-from sql-rewind-stat-file +null+)
           (ereport "58P01" "rewind source file does not exist")))
-    (flet ((timestamp (seconds) (* (- seconds 946684800) 1000000)))
-      (make-sql-record :fields +rewind-stat-file-result-fields+
-                       :values (vector (sb-posix:stat-size stat)
-                                       (timestamp (sb-posix:stat-atime stat))
-                                       (timestamp (sb-posix:stat-mtime stat))
-                                       (timestamp (sb-posix:stat-ctime stat))
-                                       +null+
-                                       (not (null (sb-posix:s-isdir (sb-posix:stat-mode stat)))))))))
+    (make-sql-record :fields +rewind-stat-file-result-fields+
+                     :values (vector (sb-posix:stat-size stat)
+                                     (unix-seconds-to-postgres-timestamp (sb-posix:stat-atime stat))
+                                     (unix-seconds-to-postgres-timestamp (sb-posix:stat-mtime stat))
+                                     (unix-seconds-to-postgres-timestamp (sb-posix:stat-ctime stat))
+                                     +null+
+                                     (not (null (sb-posix:s-isdir (sb-posix:stat-mode stat))))))))
 
 (defun make-rewind-directory-result-iterator (name missing-ok include-dot-dirs)
   (require-rewind-function-grant :ls-dir)

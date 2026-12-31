@@ -457,7 +457,7 @@ timeline select the filename."
                +null+ +null+
                (value snapshot :oldest-commit-ts-xid) (value snapshot :newest-commit-ts-xid)
                +null+
-               (if time (* (- time 946684800) 1000000) +null+))))))
+               (if time (unix-seconds-to-postgres-timestamp time) +null+))))))
 
 (defun native-control-checkpoint-result ()
   "Read the selected durable control state before producing its SQL record."

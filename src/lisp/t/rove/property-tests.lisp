@@ -95,6 +95,21 @@
 (rove:deftest generated-unit-sql-format
     (unit-check-property 'unit-sql-format-width))
 
+(cl-spec:defproperty unix-and-postgres-timestamps-share-a-utc-second
+    ((second (range integer -5000000000 5000000000))
+     (fraction (range integer 0 999999)))
+  (:about unix-seconds-to-postgres-timestamp postgres-timestamp-to-unix-seconds)
+  (:trials (:normal 200))
+  (let* ((origin (- (encode-universal-time 0 0 0 1 1 2000 0)
+                    (encode-universal-time 0 0 0 1 1 1970 0)))
+         (timestamp (* (- second origin) 1000000)))
+    (and (= timestamp (unix-seconds-to-postgres-timestamp second))
+         (= second (postgres-timestamp-to-unix-seconds (+ timestamp fraction)))
+         (= (1- second) (postgres-timestamp-to-unix-seconds (1- timestamp))))))
+
+(rove:deftest generated-unix-and-postgres-timestamps
+    (unit-check-property 'unix-and-postgres-timestamps-share-a-utc-second))
+
 (cl-spec:defgenerator unit-short-text ()
   ;; At most 120 UTF8 bytes, inside the tuple codec's 126-byte short-varlena limit.
   (let ((alphabet #(#\a #\ą #\€ #\😀)))

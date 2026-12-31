@@ -119,9 +119,9 @@ cancellation and shutdown even when the gate is open."
   "Publish transaction state atomically with reload admission."
   (sb-thread:with-mutex (*live-operation-lock*)
     (when (and (eq state :in-progress) (eq (backend-state backend) :idle))
-      (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
+      (multiple-value-bind (microseconds seconds) (current-unix-microseconds)
         (setf (backend-transaction-start-unix backend) seconds
-              (backend-transaction-start-unix-microseconds backend) (+ (* seconds 1000000) microseconds))))
+              (backend-transaction-start-unix-microseconds backend) microseconds)))
     (when (eq state :idle)
       (setf (backend-transaction-start-unix backend) nil
             (backend-transaction-start-unix-microseconds backend) nil))
@@ -242,10 +242,6 @@ After a WAL failure, leave pending interrupts alone so they cannot replace it."
       (setf (backend-cancel-pending backend) nil)
       (ereport "57014" "canceling statement due to user request"))))
 
-(defun backend-activity-now ()
-  (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
-    (+ (* seconds 1000000) microseconds)))
-
 (defun publish-backend-activity-query (backend text &key queryid immutable-p)
   "Publish activity and return the bounded text for read-only reuse.
 Copy caller storage unless IMMUTABLE-P guarantees it cannot change. Always
@@ -257,14 +253,14 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
       (sb-thread:with-mutex (*live-operation-lock*)
         (setf (backend-activity-query backend) published
               (backend-activity-queryid backend) queryid
-              (backend-activity-query-start backend) (backend-activity-now)))
+              (backend-activity-query-start backend) (current-unix-microseconds)))
       published)))
 
 (defun finish-backend-activity-startup (backend)
   "Publish the transition to idle before the first ReadyForQuery."
   (sb-thread:with-mutex (*live-operation-lock*)
     (setf (backend-activity-starting-p backend) nil
-          (backend-activity-state-change backend) (backend-activity-now)))
+          (backend-activity-state-change backend) (current-unix-microseconds)))
   (values))
 
 (defun backend-active-query-generation (backend)
@@ -278,7 +274,7 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
   ;; arriving after this transition will be observed by admission waiters.
   (incf (backend-query-generation backend))
   (setf (backend-cancel-pending backend) nil
-        (backend-activity-state-change backend) (backend-activity-now)
+        (backend-activity-state-change backend) (current-unix-microseconds)
         (backend-executing backend) t)
   (values))
 
@@ -294,7 +290,7 @@ refresh the timestamp and query ID, even when Bind and Execute share text."
   (when backend
     (flet ((finish ()
              (setf (backend-executing backend) nil
-                   (backend-activity-state-change backend) (backend-activity-now)
+                   (backend-activity-state-change backend) (current-unix-microseconds)
                    (backend-cancel-pending backend) nil)))
       ;; Closure adopts a local credit before waiting. Once adopted the
       ;; global path must wake waiters, including a concurrent shutdown.

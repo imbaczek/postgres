@@ -144,8 +144,9 @@
 
 (defun row-replay-test-has-contributor (xid)
   (sb-thread:with-mutex (*wal-lock*)
-    (assert (some (lambda (image) (member xid (wal-page-image-xids image)))
-                  (wal-page-images))))
+    (assert (and (>= xid 3)
+                 (loop for key being the hash-keys of *wal-page-cache*
+                         thereis (member xid (gethash key *wal-page-cache-xids*))))))
   t)
 
 (defun row-replay-test-index-split ()

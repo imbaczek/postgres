@@ -166,7 +166,7 @@
         (cond ((not monotonic-p) +null+)
               ((minusp timestamp) :numeric-negative-infinity)
               (t :numeric-positive-infinity))))
-    (let ((unix-microseconds (+ timestamp 946684800000000)))
+    (let ((unix-microseconds (+ timestamp +postgres-epoch-unix-microseconds+)))
       (when (eq unit :epoch)
         (return-from sql-extract-timestamp-field
           (if (< unix-microseconds +int8-max+)

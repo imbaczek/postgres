@@ -114,13 +114,6 @@ wal_level_insufficient cause requires PGSLOT6, or PGSLOT7 with a child owner."
       (physical-slot-temporary-drop-under-lock slot :finish-drop)))
   (values))
 
-(defun wal-split-fields (line)
-  (loop with start = 0
-        for end = (position #\Space line :start start)
-        collect (subseq line start end)
-        while end
-        do (setf start (1+ end))))
-
 (defun wal-decode-replication-slot-image (bytes expected-name)
   "Decode a slot image without applying the local WAL frontier.
 Preserve full 64-bit LSNs. This grants no import or runtime authority; callers

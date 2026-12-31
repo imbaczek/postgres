@@ -41,7 +41,7 @@
 (defun partition-auto-policy-clock (policy timestamp)
   "Interpret bigint keys as whole Unix seconds; temporal keys use UTC microseconds."
   (if (eq (partition-maintenance-policy-key-type policy) :int8)
-      (+ 946684800 (floor timestamp 1000000))
+      (postgres-timestamp-to-unix-seconds timestamp)
       timestamp))
 
 (defun partition-auto-grid-cell (policy clock)

@@ -8,6 +8,9 @@
     (wal-append-record type xid storage base limit nil prefix)))
 
 (defun wal-append-catalog-chunks (payload count)
+  "Append slices of a serialized catalog. The caller still materializes the
+complete payload. Streaming serialization into a temporary file would bound
+writer memory, as recovery already does for incomplete batches."
   (loop for index from 0 below count
         for start = (* index +wal-catalog-chunk-size+)
         for end = (min (length payload) (+ start +wal-catalog-chunk-size+))

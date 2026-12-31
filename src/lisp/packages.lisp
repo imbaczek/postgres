@@ -47,6 +47,7 @@
    #:call-with-wal-temp-cleanup-domain #:canonical-next-full-xid #:check-for-interrupts
    #:clog-check-publication-handoff-under-wal-lock #:clog-check-queued-commits-under-wal-lock
    #:clog-complete-reserved-commit-under-wal-lock #:clog-release-unattempted-publication-under-wal-lock
+   #:current-unix-microseconds
    #:ereport #:heap-varlena-array-element-type #:flush-utf8-output #:logical-spool-seal #:utf8-output-characters
    #:utf8-output-stream #:utf8-output-size #:make-sql-array #:make-sql-interval #:make-sql-timetz
    #:make-wal-owned-spool #:smgr-clean-room-p #:parse-wal-lsn #:pgoutput-string-utf8-size #:physical-fpw-check-fact
@@ -254,7 +255,7 @@
   (:import-from #:pg
                 #:*backend* #:*sql-array-output-max-bytes* #:+int4-max+ #:+int4-min+ #:+int8-max+ #:+int8-min+
                 #:+max-varlena-array-elements+ #:+null+ #:+sql-microseconds-per-day+ #:authentication-peer-text
-                #:backend-transaction-start-unix #:backend-transaction-start-unix-microseconds
+                #:backend-transaction-start-unix #:backend-transaction-start-unix-microseconds #:current-unix-microseconds
                 #:check-for-interrupts #:ereport #:heap-varlena-array-element-type #:flush-utf8-output #:utf8-output-characters
                 #:utf8-output-stream #:utf8-output-size #:make-sql-array #:make-sql-interval
                 #:make-sql-timetz #:parse-wal-lsn #:pgoutput-string-utf8-size #:session-extra-setting-value

@@ -618,12 +618,13 @@
   "Shift PostgreSQL-epoch microseconds to local wall-clock microseconds."
   (if (member timestamp '(#x7fffffffffffffff -9223372036854775808))
       timestamp
-      (+ timestamp (* 1000000 (sql-timezone-offset-at zone (+ 946684800 (floor timestamp 1000000)))))))
+      (+ timestamp (* 1000000 (sql-timezone-offset-at zone (postgres-timestamp-to-unix-seconds timestamp))))))
 
 (defun sql-timezone-local-to-instant (zone timestamp)
   "Resolve local PostgreSQL-epoch microseconds to an instant."
   (if (member timestamp '(#x7fffffffffffffff -9223372036854775808))
       timestamp
       (multiple-value-bind (seconds fraction) (floor timestamp 1000000)
-        (+ (* 1000000 (- (sql-timezone-resolve-local zone (+ seconds 946684800)) 946684800))
+        (+ (unix-seconds-to-postgres-timestamp
+            (sql-timezone-resolve-local zone (+ seconds +postgres-epoch-unix-seconds+)))
            fraction))))

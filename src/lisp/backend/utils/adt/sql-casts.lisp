@@ -506,8 +506,7 @@ are supported."
 (defun sql-session-unix-microseconds ()
   "Return the current transaction's start instant, or wall time outside a transaction."
   (or (and *backend* (backend-transaction-start-unix-microseconds *backend*))
-      (multiple-value-bind (seconds micros) (sb-ext:get-time-of-day)
-        (+ (* seconds 1000000) micros))))
+      (values (current-unix-microseconds))))
 
 (defun sql-session-local-microseconds ()
   (sql-current-local-microseconds (sql-session-timezone) (sql-session-unix-microseconds)))

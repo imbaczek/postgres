@@ -11,7 +11,7 @@
 An absent legacy intent retains the historical level 2 bytes."
   (let* ((fork (getf state :applied))
          (start (wal-record-start-after fork +wal-end-of-recovery-record-size+))
-         (time (* 1000000 (- (getf state :state-time) 946684800)))
+         (time (unix-seconds-to-postgres-timestamp (getf state :state-time)))
          (intent-p (not (null (get-properties state '(:promotion-logical-decoding-enabled)))))
          (level-p (not (null (get-properties state '(:promotion-wal-level)))))
          (level (getf state :promotion-wal-level)))

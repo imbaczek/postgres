@@ -853,7 +853,7 @@ finish outer connection accounting after unregistering."
                (setf stream (socket->stream sock))
                (let ((*backend* (make-backend :stream stream
                                               :socket sock
-                                              :activity-backend-start (backend-activity-now)
+                                              :activity-backend-start (current-unix-microseconds)
                                               :activity-starting-p t
                                               :database "postgres"
                                               :thread sb-thread:*current-thread*

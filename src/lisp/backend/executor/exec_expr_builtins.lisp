@@ -86,7 +86,7 @@
            (displacement
              (if (sql-interval-p zone)
                  (sql-timezone-interval-displacement zone (if wall-p 1 -1))
-                 (let* ((second (+ 946684800 (floor value 1000000)))
+                 (let* ((second (postgres-timestamp-to-unix-seconds value))
                         (offset (sql-timezone-named-offset zone second (not wall-p))))
                    (if wall-p offset (- offset)))))
            (result (- value (* displacement 1000000))))

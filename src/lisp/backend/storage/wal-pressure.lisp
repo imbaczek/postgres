@@ -141,35 +141,3 @@ SCRATCH is private zeroed storage for two cells per pressure key."
               (+ (wal-pressure-ticket-spool-bytes incoming)
                  (* 8 (wal-pressure-ticket-spool-records incoming))))))
     cost))
-
-(defun wal-preflight-publication-pressure (keys resets)
-  "Project the incoming publication and settle predecessors if it exceeds a limit.
-Return the revised ticket and whether this publication must complete synchronously
-before asynchronous acceptance."
-  (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (flet ((project ()
-           (let ((ticket (wal-project-publication-pressure keys resets)))
-             (values ticket (wal-incoming-pressure-exceeded-p ticket t)))))
-    (multiple-value-bind (ticket exceeded-p) (project)
-      (if (and exceeded-p *wal-pending-page-publication*)
-          (progn (wal-settle-page-publications-under-lock) (project))
-          (values ticket exceeded-p)))))
-
-(defun wal-publication-pressure-requires-flush-p (owner projection forced-p)
-  "Recheck the prepared owner's actual cost before publication.
-Force synchronous completion if the actual ticket exceeds its projection,
-a limit is exceeded, or preflight already required it."
-  (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (unless (and (eq :stack (wal-page-publication-state owner))
-               (wal-page-publication-prepared-p owner))
-    (wal-invalid-input "pressure recheck requires an unpublished prepared owner"))
-  (let ((actual (wal-page-publication-pressure-ticket owner)))
-    (unless (and (wal-pressure-ticket-p actual) (wal-pressure-ticket-p projection))
-      (wal-invalid-input "missing WAL publication pressure ticket"))
-    (or forced-p
-        ;; Matching tickets still require the live cleanup-domain check.
-        (and (not (equalp actual projection))
-             (let ((projected (wal-pressure-ticket-footprint projection)))
-               (loop for (key value) on (wal-pressure-ticket-footprint actual) by #'cddr
-                       thereis (> value (getf projected key 0)))))
-        (wal-incoming-pressure-exceeded-p actual))))

@@ -27,10 +27,8 @@
 
 (defun sql-current-local-microseconds (zone unix-microseconds)
   "Return the transaction instant on the local PostgreSQL timeline."
-  (let* ((unix (or unix-microseconds
-                   (multiple-value-bind (seconds micros) (sb-ext:get-time-of-day)
-                     (+ (* seconds 1000000) micros))))
-         (instant (- unix 946684800000000)))
+  (let* ((unix (or unix-microseconds (current-unix-microseconds)))
+         (instant (- unix +postgres-epoch-unix-microseconds+)))
     (if zone (sql-timezone-instant-to-local zone instant) instant)))
 
 (defun sql-ascii-decimal-field (text start end)
@@ -332,8 +330,7 @@ Zone-west breaks ties after comparing time plus zone-west in microseconds."
          (unix-microseconds (if (functionp unix-microseconds) (funcall unix-microseconds) unix-microseconds))
          (input (string-trim (mapcar #'code-char '(9 10 11 12 13 32)) text))
          (reference (or unix-microseconds (and unix-now (* unix-now 1000000))
-                        (multiple-value-bind (seconds micros) (sb-ext:get-time-of-day)
-                          (+ (* seconds 1000000) micros))))
+                        (current-unix-microseconds)))
          (now (floor reference 1000000))
          (current-local (sql-current-local-microseconds session-zone reference))
          (name-separator (position #\Space input :from-end t))
@@ -927,12 +924,10 @@ SESSION-ZONE and UNIX-MICROSECONDS can be providers for the session defaults."
          (upper (string-upcase input)))
     (cond ((string= upper "INFINITY") (return-from sql-timestamp-input #x7fffffffffffffff))
           ((string= upper "-INFINITY") (return-from sql-timestamp-input (- #x8000000000000000)))
-          ((string= upper "EPOCH") (return-from sql-timestamp-input -946684800000000))
+          ((string= upper "EPOCH") (return-from sql-timestamp-input (- +postgres-epoch-unix-microseconds+)))
           ((member upper '("NOW" "TODAY" "TOMORROW" "YESTERDAY") :test #'string=)
-           (let* ((unix (or unix-microseconds
-                            (multiple-value-bind (seconds micros) (sb-ext:get-time-of-day)
-                              (+ (* seconds 1000000) micros))))
-                  (instant (- unix 946684800000000))
+           (let* ((unix (or unix-microseconds (current-unix-microseconds)))
+                  (instant (- unix +postgres-epoch-unix-microseconds+))
                   (local (sql-current-local-microseconds session-zone unix))
                   (result
                     (if (string= upper "NOW")
@@ -986,7 +981,7 @@ SESSION-ZONE and UNIX-MICROSECONDS can be providers for the session defaults."
         (ereport "22007" "invalid input syntax for type timestamp: ~s" text))
       (when zone (setf offset (sql-timezone-offset-east zone)))
       (let* ((local (+ (* date +sql-microseconds-per-day+) (sql-time-input clock -1)))
-             (local-second (+ (floor local 1000000) 946684800))
+             (local-second (postgres-timestamp-to-unix-seconds local))
              (abbreviation-offset (and zone-name
                                        (sql-decode-timezone-abbreviation
                                         zone-name session-zone local-second)))
@@ -1010,7 +1005,7 @@ SESSION-ZONE and UNIX-MICROSECONDS can be providers for the session defaults."
   "Format a PostgreSQL-epoch timestamp in the requested DateStyle."
   (cond ((= value #x7fffffffffffffff) "infinity")
         ((= value (- #x8000000000000000)) "-infinity")
-        (t (let* ((unix-second (+ 946684800 (floor value 1000000)))
+        (t (let* ((unix-second (postgres-timestamp-to-unix-seconds value))
                   (offset (if (and with-zone session-zone)
                               (sql-timezone-offset-at session-zone unix-second) 0))
                   (abbreviation (and with-zone session-zone (not (eq style :iso))

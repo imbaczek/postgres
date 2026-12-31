@@ -72,7 +72,7 @@ EOR time converts snapshot Unix seconds to PostgreSQL microseconds."
       (unless (and (= cursor (getf plan :end) (getf snapshot :end))
                    (= (getf plan :child) (getf snapshot :timeline) (getf eor :timeline))
                    (= (getf snapshot :prev-timeline) (getf eor :prev-timeline))
-                   (= (* 1000000 (- (getf snapshot :time) 946684800)) (getf eor :end-time)))
+                   (= (unix-seconds-to-postgres-timestamp (getf snapshot :time)) (getf eor :end-time)))
         (error "import evidence child checkpoint or EOR differs"))
       (dolist (record records)
         (cond
