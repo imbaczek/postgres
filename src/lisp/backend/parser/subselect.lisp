@@ -27,6 +27,12 @@
 
 (defvar *subquery-instrumentation-depth* 0)
 
+(defun immediate-outer-column (expression)
+  "Return a plain column from the immediately enclosing parameter frame."
+  (when (and (eq (first expression) :outer-ref) (eql (second expression) 1)
+             (eq (first (third expression)) :col))
+    (third expression)))
+
 (defun subquery-default-name (expression)
   (cond ((eq (first expression) :cast) (subquery-default-name (second expression)))
         ((subquery-expression-p expression)

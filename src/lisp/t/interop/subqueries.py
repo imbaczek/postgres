@@ -56,9 +56,44 @@ SETUP = (
     "CREATE SEQUENCE subq_seq",
     "CREATE TABLE subq_published (id int)",
     "CREATE PUBLICATION subq_pub FOR TABLE subq_published",
+    "CREATE TABLE bound_parent (id int)",
+    "INSERT INTO bound_parent VALUES (1), (2), (NULL), (2147483647)",
+    "CREATE TABLE bound_child (id int, payload varchar(32))",
+)
+
+OVERFLOW_PROBE = (
+    "SELECT (SELECT payload FROM bound_child c WHERE c.id=p.id+1) "
+    "FROM bound_parent p WHERE p.id=2147483647"
 )
 
 CASES = (
+    # Empty and invisible rows never reach checked arithmetic. The first
+    # visible row does, even when its comparison operand is NULL.
+    OVERFLOW_PROBE,
+    "INSERT INTO bound_child VALUES (1,'gone')",
+    "DELETE FROM bound_child",
+    OVERFLOW_PROBE,
+    "INSERT INTO bound_child VALUES (NULL,'nil')",
+    OVERFLOW_PROBE,
+    "INSERT INTO bound_child VALUES (2,'two'), (3,'three'), (4,'four')",
+    "SELECT p.id,(SELECT payload FROM bound_child c WHERE c.id=p.id+1) "
+    "FROM bound_parent p WHERE p.id<100 OR p.id IS NULL ORDER BY p.id",
+    "SELECT p.id,(SELECT count(*) FROM bound_child c WHERE (p.id+1)::bigint<=c.id) "
+    "FROM bound_parent p WHERE p.id<100 ORDER BY p.id",
+    "SELECT p.id,(SELECT (SELECT payload FROM bound_child c WHERE c.id=p.id+1)) "
+    "FROM bound_parent p WHERE p.id<100 ORDER BY p.id",
+    "SELECT (SELECT payload FROM bound_child c WHERE c.id=p.id+1 LIMIT 0) "
+    "FROM bound_parent p WHERE p.id=2147483647",
+    "SELECT p.id,(SELECT count(*) FROM bound_child c WHERE c.id=p.id+c.id) "
+    "FROM bound_parent p WHERE p.id<100 ORDER BY p.id",
+    # Eight survivors pause early rejection. Mismatches and noncanonical
+    # NULL tuples must still be filtered as the reader falls back and resumes.
+    "INSERT INTO bound_child SELECT 2,'keep' FROM generate_series(1,8)",
+    "INSERT INTO bound_child SELECT 3,'other' FROM generate_series(1,32)",
+    "INSERT INTO bound_child VALUES (NULL,'nil'), (2,'keep')",
+    "INSERT INTO bound_child SELECT 3,'other' FROM generate_series(1,48)",
+    "SELECT p.id,(SELECT sum(length(payload)) FROM bound_child c WHERE c.id=p.id+1) "
+    "FROM bound_parent p WHERE p.id<100 OR p.id IS NULL ORDER BY p.id",
     "SELECT d.x, (SELECT d.x IN (3,4)) FROM (SELECT 2 AS pad, 3 AS x) d GROUP BY d.x",
     "SELECT (pg_get_publication_tables('subq_pub')).relid = ANY (SELECT 1::oid)",
     "SELECT (pg_get_publication_tables('subq_pub')).relid <> ALL (SELECT 1::oid)",

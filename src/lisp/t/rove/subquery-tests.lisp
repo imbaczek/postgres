@@ -886,6 +886,48 @@
       (rove:ok (eq (getf data :status) :passed) (format nil "~s" data)))
   (unit-check-property 'subquery-quantified-fold-truth))
 
+(cl-spec:defproperty outer-integer-scan-tests-match-evaluation
+    ((a (range integer -30000 30000)) (b (range integer -30000 30000))
+                                      (i (range integer 0 5)) (j (range integer 0 2)) (reversed boolean))
+  (:about make-scalar-column-comparison-filter)
+  (:trials (:normal 150))
+  (let* ((type (aref #(:int2 :int4 :int8) j))
+         (column (list :col 1 :type type))
+         (outer (list :outer-ref 1 column :type type))
+         (bound (list :binop "+" outer (list :const 7 :type type) :type type))
+         (operator (aref #("=" "<>" "<" "<=" ">" ">=") i))
+         (term (list :binop operator (if reversed bound column) (if reversed column bound) :type :bool)))
+    (loop for value in (list a b +null+)
+          always (let ((*subquery-outer-frames* (list (make-subquery-parameter-frame (vector value)))))
+                   (multiple-value-bind (test slot accept) (make-scalar-column-comparison-filter term t)
+                     (and test (eql slot 0) accept
+                          (loop for item in (list a (+ a 7) b (+ b 7) +null+)
+                                for row = (vector item)
+                                for expected = (true-p (eval-expr term row))
+                                always (and (eql expected (funcall test row))
+                                            (eql expected (funcall accept item))))))))))
+
+(rove:deftest outer-integer-scan-bounds-are-lazy-and-frame-local
+    (unit-check-property 'outer-integer-scan-tests-match-evaluation)
+  (let* ((column '(:col 1 :type :int4))
+         (outer (list :outer-ref 1 column :type :int4))
+         (bound (list :binop "+" outer '(:const 1 :type :int4) :type :int4))
+         (term (list :binop "=" column bound :type :bool))
+         (*subquery-outer-frames* (list (make-subquery-parameter-frame #(2147483647)))))
+    ;; Opening the scan must succeed. Both operands run for a visible NULL.
+    (multiple-value-bind (test slot accept) (make-scalar-column-comparison-filter term t)
+      (rove:ok (and test (eql slot 0) accept))
+      ;; Fetching can resume outside the binding that opened the scan.
+      (let ((*subquery-outer-frames* (list (make-subquery-parameter-frame #(41)))))
+        (rove:ok (signals-sqlstate-p "22003" (funcall test (vector +null+))))
+        (rove:ok (signals-sqlstate-p "22003" (funcall accept 42)))))
+    (rove:ok (null (make-scalar-column-comparison-filter term)))
+    (dolist (operand (list column (list :outer-ref 2 column :type :int4)
+                           (list :func "volatile" nil :type :int4)))
+      (let ((mixed (list :binop "+" outer operand :type :int4)))
+        (rove:ok (null (make-scalar-column-comparison-filter
+                        (list :binop "=" column mixed :type :bool) t)))))))
+
 (rove:deftest subquery-value-and-cache-ownership
     (let* ((record (make-sql-record :fields '((:name "x" :type :text)) :values #("kept")))
            (copy (copy-query-datum record)))

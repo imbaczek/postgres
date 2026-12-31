@@ -95,12 +95,6 @@ whose other operand belongs to the already-built outer relation is considered."
        (and (< offset attnum) (<= attnum (+ offset width)))))
    relations))
 
-(defun immediate-outer-column (expression)
-  "Return a plain column from the immediately enclosing parameter frame."
-  (when (and (eq (first expression) :outer-ref) (eql (second expression) 1)
-             (eq (first (third expression)) :col))
-    (third expression)))
-
 (defun lateral-index-loop-count (range relations)
   "Estimate rescans from the referenced base relation as in indxpath.c get_loop_count.
 Only a single outer equality has an unambiguous source and probe count here."

@@ -2,7 +2,7 @@
 
 (in-package #:pg)
 
-(defun make-prefiltered-scan (node relations qual slot comparison &optional bindings reuse-row-p)
+(defun make-prefiltered-scan (node relations qual slot comparison &optional bindings reuse-row-p bound-test)
   "Reject mismatches before projection or TOAST materialization.
 The ordinary filter checks survivors and tuples with a noncanonical layout."
   (when (and (or (eq (first node) :seq-scan)
@@ -12,6 +12,12 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
     (multiple-value-bind (index accept row-test)
         (cond (bindings nil)
               ((text-span-comparison-p comparison) (values slot nil))
+              ;; Reuse the row filter's binding so page rejection cannot
+              ;; evaluate a checked bound earlier or repeat its evaluation.
+              ((and bound-test slot (eq (first qual) :binop)
+                    (member (expr-type (third qual)) '(:int2 :int4 :int8))
+                    (member (expr-type (fourth qual)) '(:int2 :int4 :int8)))
+               (values slot bound-test))
               (t (bind-leading-integer-comparison qual)))
       (when (or bindings index)
         (let* ((relation (physical-scan-relation node relations))
@@ -98,7 +104,7 @@ The ordinary comparison evaluates both sides, including checked arithmetic."
                                          (member (second qual) '("=" "<>" "<" "<=" ">" ">=") :test #'equal))
                                 (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
           (multiple-value-bind (scan row-test)
-              (make-prefiltered-scan child relations qual slot span-compare bindings reuse-row-p)
+              (make-prefiltered-scan child relations qual slot span-compare bindings reuse-row-p accept-value)
             (when (and scan row-test (not fast-filter)) (setf fast-filter row-test))
             (make-mapping-sql-iterator
              (or scan (funcall make-input child relations))

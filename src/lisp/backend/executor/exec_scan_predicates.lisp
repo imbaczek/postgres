@@ -144,6 +144,43 @@ integer words directly, splitting int8 so neither half needs a bignum."
           (values (lambda (row) (accept (aref row slot))) slot #'accept
                   (when heap-filter-p (make-array-span-test array overlap-p))))))))
 
+(defun bound-outer-scan-column-p (expression)
+  "Recognize a plain reference into the frame owned by this subquery scan."
+  (let ((column (immediate-outer-column expression)))
+    (and column (vectorp (caar *subquery-outer-frames*))
+         (<= 1 (second column) (length (caar *subquery-outer-frames*))))))
+
+(defun scan-invariant-integer-p (expression)
+  "Admit only checked integer operations on literals and the enclosing row.
+A simple scalar expression can read this scan's own columns. A scan bound
+must be independent of those columns, calls and mutable session state."
+  (and (member (expr-type expression) '(:int2 :int4 :int8))
+       (case (first expression)
+         (:const t)
+         (:outer-ref (bound-outer-scan-column-p expression))
+         (:cast (scan-invariant-integer-p (second expression)))
+         (:unary (scan-invariant-integer-p (third expression)))
+         (:binop (and (scalar-arithmetic-type expression)
+                      (scan-invariant-integer-p (third expression))
+                      (scan-invariant-integer-p (fourth expression)))))))
+
+(defun bind-integer-scan-test (operator constant deferred)
+  "Evaluate a checked bound only on the first visible row, even when its
+column is NULL. An empty scan must never evaluate deferred arithmetic."
+  (flet ((match (value bound)
+           (and (not (eq value +null+)) (not (eq bound +null+))
+                (funcall operator value bound))))
+    (declare (inline match))
+    (if deferred
+        ;; A checked integer and SQL NULL are both non-NIL.
+        (let ((frames *subquery-outer-frames*) (bound nil))
+          (lambda (value)
+            (match value
+              (or bound
+                  (let ((*subquery-outer-frames* frames))
+                    (setf bound (eval-expr deferred #())))))))
+        (lambda (value) (match value constant)))))
+
 (defun make-scalar-column-comparison-filter (expression &optional heap-filter-p)
   "Resolve slots and operators for comparisons against columns, literals and bound values."
   (when (eq (first expression) :binop)
@@ -157,12 +194,11 @@ integer words directly, splitting int8 so neither half needs a bignum."
            (reversed-p (eq (first right) :col))
            (column (if reversed-p right left))
            (literal (if reversed-p left right))
-           ;; Each subquery invocation owns a parameter frame for the
-           ;; lifetime of this scan, including lazily opened LIMIT inputs.
-           (outer-column (and heap-filter-p (immediate-outer-column literal)))
-           (outer (and outer-column (vectorp (caar *subquery-outer-frames*))
-                       (<= 1 (second outer-column) (length (caar *subquery-outer-frames*)))
+           (outer (and heap-filter-p (bound-outer-scan-column-p literal)
                        (member (expr-type literal) '(:int2 :int4 :int8 :uuid :varchar :text))))
+           (deferred (and heap-filter-p *subquery-outer-frames*
+                          (member (first literal) '(:binop :unary :cast))
+                          (scan-invariant-integer-p literal) literal))
            (parameter (and (bound-scan-parameter-p literal)
                            (signed-scan-datum-type-p (expr-type column))
                            (signed-scan-datum-type-p (expr-type literal))))
@@ -175,21 +211,20 @@ integer words directly, splitting int8 so neither half needs a bignum."
                    ((string= operator "<=") (complement (if reversed-p #'minusp #'plusp)))
                    ((string= operator ">=") (complement (if reversed-p #'plusp #'minusp))))))
       (when (and compare accept (eq (first column) :col)
-                 (or parameter outer (eq (first literal) :const))
+                 (or parameter outer deferred (eq (first literal) :const))
                  (or (eq (expr-type column) (expr-type literal))
                      (and (member (expr-type column) '(:int2 :int4 :int8))
                           (member (expr-type literal) '(:int2 :int4 :int8)))))
         (let* ((slot (1- (second column)))
-               (constant (cond (outer (eval-outer-reference literal))
+               (constant (cond (deferred nil)
+                               (outer (eval-outer-reference literal))
                                (parameter (query-parameter-slot (second literal) *query-parameter-values*))
                                (t (second literal))))
                (integer-operator (when (signed-scan-datum-type-p (expr-type column))
                                    (signed-integer-filter-operator operator reversed-p)))
                (accept-value
                  (if integer-operator
-                     (lambda (value)
-                       (and (not (eq value +null+)) (not (eq constant +null+))
-                            (funcall integer-operator value constant)))
+                     (bind-integer-scan-test integer-operator constant deferred)
                      (lambda (value)
                        (and (not (eq value +null+)) (not (eq constant +null+))
                             (funcall accept (funcall compare value constant)))))))
