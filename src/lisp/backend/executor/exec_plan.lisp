@@ -2,58 +2,6 @@
 
 (in-package #:pg)
 
-(defstruct hash-join-stats
-  "Cumulative work across node loops and the largest charged build block."
-  (candidates 0)
-  (spill-batches 0)
-  (build-blocks 0)
-  (peak-build-bytes 0)
-  key-probes)
-
-(defstruct plan-node-metadata
-  estimated-rows
-  estimated-cost
-  estimated-startup-cost
-  (actual-row-count 0)
-  (filtered-row-count 0)
-  resources
-  sort-methods
-  hash-join-stats
-  bitmap-stats
-  index-only-stats
-  (actual-loops 0)
-  (actual-startup-time-ticks 0)
-  (actual-total-time-ticks 0)
-  selection-rule)
-
-(defun plan-node-metadata-actual-rows (metadata)
-  "Compute the row average from all loops, including loops with no output."
-  (let ((loops (plan-node-metadata-actual-loops metadata)))
-    (when (plusp loops)
-      (/ (plan-node-metadata-actual-row-count metadata) loops))))
-
-(defstruct (query-plan (:constructor %make-query-plan))
-  logical
-  physical
-  alternatives
-  prepared
-  (metadata (make-hash-table :test #'eq)))
-
-(defvar *query-plan-instrumentation-p* nil
-  "NIL disables node statistics, :ROWS collects counts, and T also collects timing.")
-
-(defvar *explain-estimates-p* nil
-  "Capture planner estimates for EXPLAIN with costs enabled.")
-
-(defun internal-time-ticks->milliseconds (ticks)
-  (* 1000.0d0 (/ ticks internal-time-units-per-second)))
-
-(defun query-plan-sexp (plan)
-  "Return the inspectable logical/physical plan artifact."
-  (list :logical (query-plan-logical plan)
-        :physical (query-plan-physical plan)
-        :alternatives (query-plan-alternatives plan)))
-
 (defun reorderable-inner-query-p (relations joins)
   (and (> (length relations) 1)
        (every (lambda (relation) (not (getf relation :virtual-p))) relations)
@@ -309,20 +257,6 @@ MERGE consumes only slot numbers. SELECT can also bind integer expressions."
                         (coerce (nreverse types) 'vector))
                   filter))))))
 
-(defconstant +hash-join-entry-overhead-bytes+ 112)
-
-(defun estimate-hash-build-bytes (table rows)
-  "Estimate retained SQL row bytes without fetching or detoasting tuples."
-  (let* ((statistics (pg-class-statistics table))
-         (width (or (and statistics (pg-table-statistics-average-tuple-bytes statistics))
-                    (ceiling (* +blcksz+ (table-page-estimate table)) (max 1 rows))))
-         (toast (pg-class-toast table)))
-    ;; Charge the hash entry, record and row-vector overhead, and one relation's
-    ;; origin and presence. Heap and TOAST bytes approximate decoded values,
-    ;; which can be larger for compressed or boxed data.
-    (+ (* rows (+ width +hash-join-entry-overhead-bytes+ 64 64 16))
-       (if toast (* +blcksz+ (buf-nblocks (pg-toast-relfilenode toast))) 0))))
-
 (defun hash-join-streaming-limit (prepared)
   "Return an early row demand when no upper operator consumes all join rows."
   (let ((limit (getf prepared :limit)))
@@ -332,16 +266,6 @@ MERGE consumes only slot numbers. SELECT can also bind integer expressions."
                         (getf prepared :has-having) (getf prepared :windows)
                         (getf prepared :set-functions))))
       limit)))
-
-(defun hash-join-estimated-spill-pages (build-bytes left-bytes right-bytes preserve-probe-p)
-  "Estimate sequential spill work when the retained build exceeds work_mem."
-  (when (> build-bytes
-           (hash-join-initial-build-memory (effective-query-work-memory-bytes) preserve-probe-p))
-    (ceiling (+ left-bytes right-bytes) +blcksz+)))
-
-(defconstant +hash-join-input-cpu-cost+ 0.02d0)
-
-(defconstant +join-pair-cpu-cost+ 0.01d0)
 
 (defun prefer-streaming-nested-loop-p (prepared join left right relations spill-pages left-rows right-rows)
   "Compare a lazy nested loop's first requested rows with spill startup.
@@ -417,13 +341,6 @@ additional keys a NULL could skip evaluation of the selected expression."
         (multiple-value-bind (filter index) (local-hash-equality right left types)
           (when filter (return-from factor-hash-equality (values (keep-key index) nil filter)))))))
   keys)
-
-(defun implied-equality-rows (rows)
-  "Use PostgreSQL's default equality selectivity for a same-input expression."
-  (max 1 (round (* rows 0.005d0))))
-
-(defun implied-equality-filter-p (node)
-  (and (eq (first node) :filter) (eq (fourth node) :implied-equality)))
 
 (defun allow-computed-hash-keys-p (prepared join)
   "Keep bounded startup and the nested loop's single-comparison COUNT shortcut.
@@ -705,38 +622,71 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                    keys)
         keys)))
 
-(defun join-input-slot-bounds (join)
-  "Return the right input's half-open slot interval and combined row width."
-  (let* ((left (getf join :left-width))
-         (right (getf join :right-width))
-         (start (if (getf join :reordered) (getf join :right-offset) left)))
-    (values start (+ start right) (+ left right))))
+(defun window-stage-order (stage)
+  "Partition columns precede the peer keys and use default ascending order."
+  (nconc (mapcar #'list (getf stage :partition)) (getf stage :order)))
 
-(defun join-column-offsets (join a b)
-  "Return outer and inner slots and whether A is the inner column."
-  (multiple-value-bind (start end width) (join-input-slot-bounds join)
-    (let ((a (1- (second a))) (b (1- (second b))))
-      (when (and (<= 0 a) (< a width) (<= 0 b) (< b width))
-        (cond
-          ((and (not (<= start a (1- end))) (<= start b (1- end)))
-           (cons a (- b start)))
-          ((and (not (<= start b (1- end))) (<= start a (1- end)))
-           (values (cons b (- a start)) t)))))))
+(defun window-stage-order-prefix-length (stage order &optional targets)
+  "Count matching keys in a prefix of the order guaranteed by STAGE, including NULL placement.
+Both window and final keys refer to shared projected slots. Final aliases
+and ordinals need TARGETS. Array sorts can require additional checks."
+  (if (getf stage :sort-required)
+      (loop with available = (window-stage-order stage)
+            for entry in order
+            for expected = (pop available)
+            for key = (planner-order-expression entry targets)
+            while (and expected (eq (cdr entry) (cdr expected))
+                       (eq (first key) :col)
+                       (not (sql-array-element-type (expr-type key)))
+                       (analyzed-expression-identical-p key (car expected)))
+            count t)
+      0))
 
-(defun equality-join-key-offsets (join qual compatible-types-p)
-  "Return the two input offsets for a bare column equality with compatible types."
-  (declare (dynamic-extent compatible-types-p))
-  (multiple-value-bind (a b equality-p) (equality-column-references qual)
-    (when (and equality-p (not (getf join :qual-prefix-width))
-               (funcall compatible-types-p (expr-type a) (expr-type b)))
-      (values (join-column-offsets join a b)))))
+(defun window-stage-satisfies-order-p (stage order &optional targets)
+  "Check a prefix of the order guaranteed by STAGE, including NULL placement.
+Both window and final keys refer to shared projected slots. Final aliases
+and ordinals need TARGETS. Array sorts can require additional checks."
+  (and (getf stage :sort-required)
+       (= (length order) (window-stage-order-prefix-length stage order targets))))
 
-(defun integer-join-key-offsets (join qual)
-  "Recognize signed integer equality for executor paths that require integer keys."
-  (equality-join-key-offsets join qual
-                             (lambda (left right)
-                               (and (member left '(:int2 :int4 :int8))
-                                    (member right '(:int2 :int4 :int8))))))
+(defun window-satisfies-order-p (projection order)
+  "Match final ORDER BY against the last WindowAgg stage."
+  (and (eq (first projection) :project) (eq (first (third projection)) :window)
+       (window-stage-satisfies-order-p (second (third projection)) order (second projection))))
+
+(defun finish-select-plan-tree (input prepared physical-p &optional ordered-input-p)
+  "Add final ordering and limit nodes to INPUT.
+For sorted DISTINCT, omit ORDER BY keys pruned as constant from the final sort
+as well. A physical ordered limit can use the bounded top-N node."
+  (let* ((with-ties-p (getf prepared :with-ties-p))
+         (distinct-on (getf prepared :distinct-on-indices))
+         (order (when (or distinct-on with-ties-p (not ordered-input-p)) (getf prepared :order))))
+    (when (and (not distinct-on) (not with-ties-p) (getf prepared :distinct)
+               (eq (select-distinct-plan-kind prepared t) :sorted-distinct))
+      (let ((keys (select-distinct-keys prepared)))
+        (setf order (remove-if-not
+                     (lambda (entry) (find (second (car entry)) keys :key #'second))
+                     order))))
+    (when (and order physical-p (not distinct-on) (not with-ties-p)
+               (window-satisfies-order-p input order))
+      (setf ordered-input-p t order nil))
+    (when order
+      (setf input (list :sort order input))
+      (when distinct-on
+        (setf input (list (if (getf prepared :distinct-on-hash-p) :hash-distinct-on :distinct-on)
+                          distinct-on input (getf prepared :explicit-order-count)))))
+    (let ((limit (getf prepared :limit))
+          (offset (getf prepared :offset)))
+      (when (or limit offset)
+        (setf input
+              (cond (with-ties-p (list :limit limit input nil offset :with-ties))
+                    (offset (list :limit limit input (when ordered-input-p (getf prepared :order)) offset))
+                    ((and physical-p order (not distinct-on) (integerp limit)
+                          (not (postponable-sort-project-set input (third input))))
+                     (list :top-n order limit (third input)))
+                    (t (list* :limit limit input
+                              (when ordered-input-p (list (getf prepared :order)))))))))
+    input))
 
 (defun build-select-plan-tree (prepared physical-p paths)
   (let* ((input (select-plan-input-form prepared physical-p paths))
@@ -839,66 +789,6 @@ sorting and adjacent equality. The remaining key order controls sort priority."
           (let ((range (and (first paths) (select-scan-path-range (first paths)))))
             (and range (select-index-range-ordered-p range)))))))
 
-(defun query-plan-node-shape (node)
-  "Return NODE's child layout and whether slot two is a relation handle."
-  (when (consp node)
-    (case (first node)
-      ((:scan :seq-scan :index-scan :index-only-scan :cte-scan :worktable-scan)
-       (values :leaf t))
-      ((:subquery-scan :bitmap-heap-scan) (values :fourth t))
-      (:bitmap-index-scan :leaf)
-      ((:bitmap-and :bitmap-or) :bitmap-inputs)
-      (:result :leaf)
-      ((:with-ctes :window-input :window :filter :project :sort :limit
-         :distinct :hash-distinct :sorted-distinct :distinct-on :hash-distinct-on :project-set :set-op)
-       :third)
-      ((:top-n :aggregate :hash-aggregate :sorted-aggregate) :fourth)
-      ((:join :nested-loop-join :hash-join :merge-join :recursive-union) :pair)
-      (:append :append))))
-
-(defun query-plan-relation-node-p (node)
-  "Whether NODE carries a relation handle in slot two."
-  (nth-value 1 (query-plan-node-shape node)))
-
-(defun map-query-plan-children (function node &optional (shape (query-plan-node-shape node)))
-  "Visit immediate plan children in execution tree order.
-CTE definitions and expression subplans belong to their own plan domains."
-  (flet ((visit (child)
-           (when child (funcall function child))))
-    (case shape
-      (:third (visit (third node)))
-      (:fourth (visit (fourth node)))
-      (:pair (visit (third node)) (visit (fourth node)))
-      (:bitmap-inputs (dolist (child (rest node)) (visit child)))
-      (:append (dolist (arm (second node)) (visit (second arm)))))))
-
-(defun map-query-plan-nodes (function tree)
-  "Visit local plan nodes in preorder, leaving metadata opaque."
-  (declare (dynamic-extent function))
-  (labels ((visit (node)
-             (let ((shape (query-plan-node-shape node)))
-               (when shape
-                 (funcall function node)
-                 (map-query-plan-children #'visit node shape)))))
-    (declare (dynamic-extent #'visit))
-    (visit tree)))
-
-(defun collect-query-plan-nodes (tree)
-  "Collect the local plan nodes in preorder, leaving metadata opaque."
-  (let ((nodes nil))
-    (map-query-plan-nodes (lambda (node) (push node nodes)) tree)
-    (nreverse nodes)))
-
-(defun rebase-select-plan-tree (tree offset)
-  "Copy nested SELECT IR, rebasing relation handles but keeping local Var slots."
-  (let ((copy (copy-tree tree)))
-    (map-query-plan-nodes
-     (lambda (node)
-       (when (query-plan-relation-node-p node)
-         (incf (second node) offset)))
-     copy)
-    copy))
-
 (defun flatten-select-subplans (prepared)
   "Splice child trees into a single registration and index-lease domain."
   (let ((relations (expand-partition-scans prepared)))
@@ -913,7 +803,3 @@ CTE definitions and expression subplans belong to their own plan domains."
             (setf relations
                   (append relations (getf (query-plan-prepared child) :relations)))))))
     (append relations (expression-subquery-relations prepared))))
-
-(defun plan-select-query (ast)
-  "Prepare nested SELECTs together, then choose paths without holding the catalog mutex."
-  (plan-prepared-select (prepare-select ast)))

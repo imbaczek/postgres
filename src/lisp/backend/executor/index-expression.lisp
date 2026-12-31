@@ -25,18 +25,6 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
              (not (and (member source '(:float4 :float8))
                        (member target '(:text :varchar :name))))))))
 
-(defun immutable-index-routine-call-p (routine arguments &key prove-omissions-p)
-  "Recognize immutable calls and optionally prove unused slots during index analysis."
-  (when routine
-    (let ((declared-immutable-p (eq (pg-routine-volatility routine) :immutable)))
-      (if (and declared-immutable-p (not prove-omissions-p))
-          (values t 0)
-          (multiple-value-bind (admitted-p omitted)
-              (portal-inline-sql-routine-p routine arguments)
-            (if admitted-p
-                (values t omitted)
-                (values declared-immutable-p 0)))))))
-
 (defun validate-index-expression (expression context note-column &key replay-sql-p)
   "Verify supported immutable nodes and report referenced table attribute numbers."
   (flet ((visit (node walk)

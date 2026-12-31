@@ -32,31 +32,6 @@ original expression objects because slice lookup uses EQ."
             (values (simple-select-toast-demand projection relations)
                     (when (eq (first aggregate) :sorted-aggregate) projection))))))))
 
-(defun bound-scan-parameter-p (expr)
-  "An already bound parameter needs no columns from the scanned heap row.
-Outer references and other runtime key expressions still require full fetch."
-  (and (consp expr) (eq (first expr) :parameter)
-       (integerp (second expr)) (vectorp *query-parameter-values*)
-       (<= 1 (second expr) (length *query-parameter-values*))))
-
-(defun walk-toast-demand-expression (expression demand-column mode)
-  "Record known column dependencies, returning NIL if the expression needs full fetch."
-  (labels ((walk (node)
-             (and (consp node)
-                  (case (first node)
-                    ((:const :bool) t)
-                    (:parameter (or (member mode '(:update :wire))
-                                    (and (eq mode :select) (bound-scan-parameter-p node))))
-                    (:col (funcall demand-column (second node)))
-                    (:assignment (and (eq mode :update) (walk (second node))))
-                    ((:cast :not :is-null :is-bool :unary :and :or :concat :binop)
-                     (every (lambda (position) (walk (nth position node)))
-                            (local-expression-operand-shape (first node))))
-                    (:func (and (eq mode :select) (listp (third node)) (every #'walk (third node))))
-                    (otherwise nil)))))
-    (declare (dynamic-extent #'walk))
-    (walk expression)))
-
 (defun simple-select-toast-demand (node relations)
   "Find demanded source columns for a simple projection, filters and ordering.
 Unrecognized plans and expression forms require full materialization."
@@ -239,11 +214,6 @@ exact native binding because only that evaluator accepts their private value."
             (pushnew slot counts)
             (pushnew slot decode))))
     (set-difference counts decode)))
-
-(defun physical-plan-node-children (node)
-  (let ((children nil))
-    (map-query-plan-children (lambda (child) (push child children)) node)
-    (nreverse children)))
 
 (defun reconcile-query-plan-access-paths (plan registered-relations)
   "Keep the physical tree in sync with admitted access paths and ordering guarantees."

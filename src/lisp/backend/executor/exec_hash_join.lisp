@@ -2,21 +2,6 @@
 
 (in-package #:pg)
 
-(defun hash-join-key-type-p (type)
-  "Whether SQL equality on TYPE has a corresponding value hash."
-  (member type '(:int2 :int4 :int8 :oid :float4 :float8 :interval
-                 :date :time :timestamp :timestamptz :text :varchar :numeric :inet :uuid)))
-
-(defun common-hash-join-key-type (left right)
-  "Select a hash and equality implementation without converting the input values.
-Signed integers of every width use Lisp integers, and TEXT and VARCHAR both
-use strings. Equal values within each family therefore share an SXHASH."
-  (cond ((eq left right) (and (hash-join-key-type-p left) left))
-        ((and (member left '(:int2 :int4 :int8))
-              (member right '(:int2 :int4 :int8))) :int8)
-        ((and (member left '(:text :varchar))
-              (member right '(:text :varchar))) :text)))
-
 (defun combine-join-hash (hash value-hash)
   (logand #x3fffffff (logxor (* hash 33) value-hash)))
 
@@ -88,14 +73,6 @@ planner-visible identity calls still need ordinary expression evaluation."
 (defstruct hash-join-row
   values origins presence matched-p)
 
-(defconstant +hash-join-batch-count+ 8)
-
-(defconstant +hash-join-max-partition-bits+ 18
-  "Bound depth-first repartitioning by the number of selected hash bits.")
-
-(defun hash-join-row-charge (row origins presence)
-  (+ +hash-join-entry-overhead-bytes+ (query-spill-record-size row) (* 8 (+ (length origins) (length presence)))))
-
 (defun retain-hash-join-row (row origins presence &optional owned-p)
   (make-hash-join-row :values (if owned-p row (copy-seq row))
                       :origins (if owned-p origins (copy-seq origins))
@@ -131,52 +108,6 @@ planner-visible identity calls still need ordinary expression evaluation."
                     (logior (hash-join-partition-varying-bits partition) (logxor first-hash hash)))
               (setf (hash-join-partition-first-hash partition) hash)))))
     (append-query-replay-row (hash-join-partition-store partition) row origins presence)))
-
-(defconstant +hash-join-spill-filter-bits+ 8192)
-
-(defconstant +hash-join-spill-filter-bytes+
-  (+ (/ +hash-join-spill-filter-bits+ 8) 32)
-  "Reserve the bit vector payload and space for its header and alignment.")
-
-(defconstant +hash-join-writer-charge+ (+ +hash-spill-stream-charge+ 96)
-  "Include the cached quota writer owned by each partition output.")
-
-(defconstant +hash-join-max-initial-batches+ 32
-  "Bound simultaneously open writers on the first partition pass.")
-
-(defconstant +hash-join-writer-reserve+ (* +hash-join-batch-count+ +hash-join-writer-charge+))
-
-(defun hash-join-charge-buffers-p (memory-limit)
-  ;; Tiny internal test budgets still exercise the requested row cap.
-  (>= memory-limit (* 2 +hash-join-writer-reserve+)))
-
-(defun hash-join-spill-filter-p (memory-limit preserve-probe-p)
-  (and (not preserve-probe-p) (>= memory-limit 16384)))
-
-(defun hash-join-initial-build-memory (memory-limit preserve-probe-p)
-  "Reserve space for writers that can coexist with the initial table."
-  (- memory-limit
-     (if (hash-join-spill-filter-p memory-limit preserve-probe-p) +hash-join-spill-filter-bytes+ 0)
-     (if (hash-join-charge-buffers-p memory-limit) +hash-join-writer-reserve+ 0)))
-
-(defun hash-join-replay-build-memory (memory-limit match-map-limit)
-  (- memory-limit (or match-map-limit 0)
-     (if (hash-join-charge-buffers-p memory-limit)
-         (* (if match-map-limit 3 2) +hash-spill-stream-charge+)
-         0)))
-
-(defun hash-join-initial-batch-count (memory-limit estimated-build-bytes replay-limit filter-p)
-  "Size the first spill pass from the build estimate and its replay capacity."
-  (let ((max-writers (min +hash-join-max-initial-batches+
-                          (floor (- memory-limit (if filter-p +hash-join-spill-filter-bytes+ 0))
-                                 (* 2 +hash-join-writer-charge+)))))
-    ;; Reserve at most half the space left after the spill filter for
-    ;; writers. Small internal budgets retain the default fanout.
-    (if (and estimated-build-bytes (> max-writers +hash-join-batch-count+))
-        (let ((batches (ceiling estimated-build-bytes replay-limit)))
-          (min (ash 1 (1- (integer-length max-writers)))
-               (ash 1 (integer-length (1- (max +hash-join-batch-count+ batches))))))
-        +hash-join-batch-count+)))
 
 (defun hash-join-spill-filter-index (hash)
   (logand (1- +hash-join-spill-filter-bits+) (logxor hash (ash hash -13) (ash hash -26))))
@@ -283,19 +214,6 @@ planner-visible identity calls still need ordinary expression evaluation."
   (charge 0 :type fixnum)
   (scalar (vector nil) :type simple-vector)
   (entry (make-hash-join-row)))
-
-(defconstant +compact-null-hash+ #xffffffff
-  "Mark a preserved NULL key outside the 30-bit domain of HASH-JOIN-ROW-HASH.")
-
-(defun compact-hash-layout (limit estimated-rows)
-  "Estimate capacity from a two-field vector (32 bytes), a pointer, two
-32-bit words and a rounded-up match bit. Charge heads and actual row sizes
-against LIMIT separately. Reserve 512 bytes for headers and scan metadata."
-  (let* ((capacity (min (ash 1 (integer-length (1- estimated-rows)))
-                        (1- +compact-null-hash+) (floor (- limit 512) (+ 32 8 4 4 1))))
-         (size (1+ capacity))
-         (buckets (ash 1 (1- (integer-length capacity)))))
-    (values size buckets (+ 512 (* 4 buckets) (* 16 size) (ceiling size 8)))))
 
 (defun bounded-hash-build (limit estimated-rows)
   (multiple-value-bind (size buckets charge) (compact-hash-layout limit estimated-rows)
