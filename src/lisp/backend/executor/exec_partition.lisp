@@ -312,37 +312,6 @@ leases on demand so unrelated destinations never enlarge a scan's domain."
                                        (partition-target-toast-nodes target))
         (ereport "0A000" "partition TOAST storage changed during query planning")))))
 
-(defun bind-dml-portal-relations (prepared xid)
-  "Retain the scan set, including an empty one, for Execute. Resolve
-destination-only leaves again there. A savepoint may have discarded
-storage created after Bind."
-  (multiple-value-bind (table node reader relations domain routing)
-      (register-dml-subquery-relations prepared xid)
-    (declare (ignore node reader domain))
-    (cond
-      ((or routing (some #'partition-scan-spec-p relations))
-       (let ((sources (map 'vector #'partition-target-table
-                           (when routing (partition-routing-sources routing)))))
-         (push table *query-executor-tables*)
-         (loop for source across sources do (push source *query-executor-tables*))
-         (dolist (spec relations)
-           (when (select-relation-needs-gate-p spec)
-             (push (getf spec :table) *query-executor-tables*)))
-         (list* :bound-dml-sources sources prepared)))
-      (t prepared))))
-
-(defun checked-insert-target (table values &optional compressed)
-  "Route after coercion and defaults. Convert to physical order before
-checking the destination's constraints, including any local restrictions."
-  (let* ((target (when (pg-class-partitioning table) (route-partition-row *partition-routing* values)))
-         (destination (if target (partition-target-table target) table))
-         (columns (pg-class-columns destination))
-         (slots (and target (partition-target-slots target)))
-         (physical (partition-child-row slots (length columns) values)))
-    (check-not-null physical columns)
-    (check-table-constraints destination physical)
-    (values destination target physical (partition-child-row slots (length columns) compressed nil))))
-
 (defun note-partition-changes (routing)
   (dolist (target (partition-routing-targets routing))
     (note-maintenance-changes (pg-class-relfilenode (partition-target-table target))

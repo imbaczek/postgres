@@ -737,37 +737,40 @@ def verify_before_claim_rechecks_latest_version(server):
         Connection(server.port)
     ) as updater:
         updater.query("CREATE TABLE claim_recheck (id integer PRIMARY KEY, value integer)")
+        # A plain DELETE RETURNING can claim a whole page. Require real
+        # parent-key preparation and pause it before it takes its key lock.
+        updater.query("CREATE TABLE claim_child (pid integer REFERENCES claim_recheck(id))")
         updater.query("INSERT INTO claim_recheck VALUES (1,10)")
         deleter.query("SET application_name = 'test-before-claim'")
         server.control("""
             (defparameter *test-claim-rows* nil)
             (defparameter *test-claim-ready* (sb-thread:make-semaphore))
             (defparameter *test-claim-resume* (sb-thread:make-semaphore))
-            (setf (fdefinition 'heapam-delete-tid)
-                  (let ((original (fdefinition 'heapam-delete-tid)))
-                    (lambda (node columns block off xid cid
-                             &optional (matches (constantly t)) on-delete outside-p candidate before-claim)
-                      (funcall original node columns block off xid cid matches on-delete outside-p candidate
-                               (if (equal (backend-application-name *backend*) "test-before-claim")
-                                   (lambda (tuple)
-                                     (assert (not (sb-thread:holding-mutex-p *write-lock*)))
-                                     (push (aref (htup-values tuple) 1) *test-claim-rows*)
-                                     (when (null (cdr *test-claim-rows*))
-                                       (sb-thread:signal-semaphore *test-claim-ready*)
-                                       (assert (sb-thread:wait-on-semaphore *test-claim-resume* :timeout 10))))
-                                   before-claim)))))
+            (defparameter *test-prepare-key* #'lock-foreign-key-parent-change)
+            (setf (fdefinition 'lock-foreign-key-parent-change)
+                  (lambda (parent references tuple &optional new-values)
+                    (when (equal (backend-application-name *backend*) "test-before-claim")
+                      (assert (not (sb-thread:holding-mutex-p *write-lock*)))
+                      (push (aref (htup-values tuple) 1) *test-claim-rows*)
+                      (when (null (cdr *test-claim-rows*))
+                        (sb-thread:signal-semaphore *test-claim-ready*)
+                        (assert (sb-thread:wait-on-semaphore *test-claim-resume* :timeout 10))))
+                    (funcall *test-prepare-key* parent references tuple new-values)))
         """)
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            deletion = worker.submit(deleter.query, "DELETE FROM claim_recheck WHERE id=1 RETURNING value")
-            try:
-                assert "\nT\n" in server.control(
-                    "(not (null (sb-thread:wait-on-semaphore *test-claim-ready* :timeout 5)))"
-                )
-                updater.query("UPDATE claim_recheck SET value=20 WHERE id=1")
-            finally:
-                server.control("(sb-thread:signal-semaphore *test-claim-resume*)")
-            assert deletion.result(timeout=10) == [["20"]]
-        assert "\n(20 10)\n" in server.control("*test-claim-rows*")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                deletion = worker.submit(deleter.query, "DELETE FROM claim_recheck WHERE id=1 RETURNING value")
+                try:
+                    assert "\nT\n" in server.control(
+                        "(not (null (sb-thread:wait-on-semaphore *test-claim-ready* :timeout 5)))"
+                    )
+                    updater.query("UPDATE claim_recheck SET value=20 WHERE id=1")
+                finally:
+                    server.control("(sb-thread:signal-semaphore *test-claim-resume*)")
+                assert deletion.result(timeout=10) == [["20"]]
+            assert "\n(20 10)\n" in server.control("*test-claim-rows*")
+        finally:
+            server.control("(setf (fdefinition 'lock-foreign-key-parent-change) *test-prepare-key*)")
 
 
 def verify_recovered_constraint(server):

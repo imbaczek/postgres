@@ -382,6 +382,11 @@ Use the OID so a rename keeps the event and a same-name replacement does not."
            (return-from foreign-key-child-visible-p t))))))
   nil)
 
+;; Referential actions reenter the same executor that checks their parent
+;; changes, as ri_PerformCheck does through SPI. Keep this recursion explicit.
+(declaim (ftype (function (t t &optional t t) *) exec-delete-subqueries)
+         (ftype (function (t t &optional t) *) exec-update-subqueries))
+
 (defun apply-foreign-key-action (parent child constraint action old new &optional additional-old)
   "Run the referential action through ordinary DML in the same transaction."
   (let* ((parent-columns (pg-class-columns parent))

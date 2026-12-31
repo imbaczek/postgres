@@ -1,28 +1,6 @@
 ;;;; exec_on_conflict.lisp -- unique-index arbitration and conflict updates.
 (in-package #:pg)
 
-(defun parse-on-conflict (p)
-  (when (match-kw p "on")
-    (expect-kw p "conflict")
-    (let ((columns nil) (constraint nil) (predicate nil))
-      (cond ((match-kw p "on")
-             (expect-kw p "constraint")
-             (setf constraint (pident p)))
-            ((punct-p p #\()
-             (setf columns (with-parens (p) (parse-expr-list p)))
-             (when (match-kw p "where") (setf predicate (parse-expr p)))))
-      (expect-kw p "do")
-      (cond ((match-kw p "nothing")
-             (list :action :nothing :columns columns :constraint constraint :predicate predicate))
-            ((match-kw p "update")
-             (unless (or columns constraint)
-               (ereport "42601" "ON CONFLICT DO UPDATE requires inference specification or constraint name"))
-             (expect-kw p "set")
-             (let ((sets (parse-dml-set-clauses p)))
-               (list :action :update :columns columns :constraint constraint :predicate predicate
-                     :sets sets :where (when (match-kw p "where") (parse-expr p)))))
-            (t (syntax-error p "expected NOTHING or UPDATE"))))))
-
 (defun on-conflict-expression-scope (table alias)
   ;; DO UPDATE retains these exact target and excluded identities for execution;
   ;; an inference scope must not supply identities for this expression scope.
@@ -254,12 +232,12 @@ one of them as an arbiter."
                                   (make-array (length logical) :initial-element nil))
                               (or datum-origins (make-array (length logical) :initial-element nil))))
                (where (getf (getf conflict :where-target) :expr))
-               (accepted (call-with-dml-expression-evaluation
-                          (lambda () (or (null where) (true-p (eval-expr where environment)))))))
+               (accepted (with-dml-expression-evaluation
+                           (or (null where) (true-p (eval-expr where environment))))))
           (unless accepted (return (values :nothing nil nil)))
           (multiple-value-bind (new computed-compressed descriptors)
-              (call-with-dml-expression-evaluation
-               (lambda () (on-conflict-update-values table conflict old environment)))
+              (with-dml-expression-evaluation
+                (on-conflict-update-values table conflict old environment))
             (let ((key-changes (when parent-references
                                  (lock-foreign-key-parent-change table parent-references tuple new)))
                   (rel (pg-class-relfilenode table))

@@ -867,6 +867,42 @@ so a missing group or misplaced terminator reverses the comparison."
                 (rove:ok (null (covering-select-index-lease-group domain)))))))))
      2))
 
+(rove:deftest dml-expressions-release-both-index-lease-generations
+    (call-with-bitmap-heap
+     (lambda (table path)
+       (declare (ignore table))
+       (let* ((node (pg-index-relfilenode (select-scan-path-index path)))
+              (domain (make-select-index-lease-domain :nodes (list node)))
+              (*select-index-lease-domain* domain))
+         (dolist (exit '(:normal :throw))
+           (call-with-select-index-lease-group
+            domain
+            (lambda ()
+              (let* ((group (covering-select-index-lease-group domain))
+                     (outer (cdar (select-index-lease-group-leases group)))
+                     (inner (make-btree-read-lease :lock-state (btree-read-lease-lock-state outer)
+                                                   :thread sb-thread:*current-thread*))
+                     (*btree-read-leases* *btree-read-leases*)
+                     (*select-index-lease-groups* *select-index-lease-groups*))
+                (unwind-protect
+                     (let ((result
+                             (multiple-value-list
+                              (catch 'stop
+                                (with-dml-expression-evaluation
+                                  (rove:ok (not (btree-read-lease-active-p outer)))
+                                  (acquire-btree-read-lease inner)
+                                  (push inner *btree-read-leases*)
+                                  (push (make-select-index-lease-group
+                                         :domain domain :leases (list (cons node inner)))
+                                        *select-index-lease-groups*)
+                                  (rove:ok (btree-read-lease-active-p inner))
+                                  (when (eq exit :throw) (throw 'stop (values :throw 7)))
+                                  (values :normal 9))))))
+                       (rove:ok (equal result (if (eq exit :throw) '(:throw 7) '(:normal 9))))
+                       (rove:ok (not (btree-read-lease-active-p inner))))
+                  (release-btree-read-lease inner))))))))
+     2))
+
 (rove:deftest synchronous-index-null-key-skips-domain-and-node
     (let ((calls 0)
           (nodes 0)

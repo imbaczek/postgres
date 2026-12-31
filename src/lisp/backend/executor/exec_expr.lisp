@@ -2,6 +2,63 @@
 
 (in-package #:pg)
 
+(defun constrain-varchar-array-assignment (array typmod)
+  "Apply varchar assignment length to every non-NULL element, preserving array bounds."
+  (let ((elements (sql-array-elements array))
+        (adjusted nil))
+    (loop for item across elements for index from 1
+          when (zerop (logand index 4095)) do (check-for-interrupts)
+            unless (eq item +null+)
+              do (let ((value (sql-varchar-assignment-value item typmod)))
+                   (unless (eq item value)
+                     (unless adjusted (setf adjusted (copy-seq elements)))
+                     (setf (aref adjusted (1- index)) value))))
+    (if adjusted
+        (let ((copy (copy-sql-array array)))
+          (setf (sql-array-elements copy) adjusted)
+          copy)
+        array)))
+
+(defun check-bit-assignment-width (value type typmod)
+  "Check the destination width without applying an explicit cast's padding or truncation."
+  (unless (eq value +null+)
+    (ecase type
+      (:bit
+       (unless (= (length value) typmod)
+         (ereport "22026" "bit string length ~d does not match type bit(~d)"
+                  (length value) typmod)))
+      (:varbit
+       (when (> (length value) typmod)
+         (ereport "22001" "bit string too long for type bit varying(~d)" typmod))))))
+
+(defun coerce-dml-assignment-value (input source target typmod &optional interval-literal-p)
+  "Apply the destination's assignment rules to an input datum."
+  (let ((value (pg.sql-runtime:sql-cast-value input source target
+                                              (if (member target '(:varchar :varchar-array :bit :bit-array :varbit :varbit-array)) -1 typmod)
+                                              interval-literal-p)))
+    (cond ((eq value +null+) +null+)
+          ((eq target :varchar) (sql-varchar-assignment-value value typmod))
+          ((and (member target '(:bit :varbit)) (plusp typmod))
+           (check-bit-assignment-width value target typmod)
+           value)
+          ((and (member target '(:bit-array :varbit-array)) (plusp typmod))
+           (let ((element-type (sql-array-element-type target)))
+             (loop for item across (sql-array-elements value)
+                   for index from 0
+                   when (zerop (logand index 4095)) do (check-for-interrupts)
+                     do (check-bit-assignment-width item element-type typmod)))
+           value)
+          ((and (eq target :varchar-array) (>= typmod 4))
+           (constrain-varchar-array-assignment value typmod))
+          (t value))))
+
+(defun coerce-subquery-assignment-value (expression input-value)
+  (coerce-dml-assignment-value input-value (expr-type (second expression))
+                               (expr-type expression) (expr-typmod expression)))
+
+(defun eval-subquery-assignment (expression environment)
+  (coerce-subquery-assignment-value expression (eval-expr (second expression) environment)))
+
 (defun eval-in-expression (expr env)
   "Evaluate C-style array groups followed by short-circuit row comparisons."
   (let ((array-items (getf (nthcdr 4 expr) :array-items))

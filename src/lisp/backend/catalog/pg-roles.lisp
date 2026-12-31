@@ -4,6 +4,9 @@
 
 (defconstant +pg-read-all-stats-role-oid+ 3375)
 
+(defun authentication-committed-role (user)
+  (and *catalog* (gethash user (catalog-roles *catalog*))))
+
 (defun sql-visible-roles ()
   (let ((roles (and *catalog* (catalog-roles *catalog*)))
         (changes (and *backend* (backend-role-changes *backend*))))

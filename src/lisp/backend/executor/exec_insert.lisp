@@ -379,6 +379,3 @@ the locks held here have been released."
                                (groups (btree-insert-checked-groups node groups keys entries scratch))
                                (t (btree-insert-batch-unlocked node route keys position index-count entries scratch))))
                 (values tids groupable)))))))))
-
-(defun exec-insert (stream ast)
-  (call-with-observed-dml ast (lambda () (exec-insert-subqueries stream ast))))

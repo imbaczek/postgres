@@ -2,6 +2,12 @@
 
 (in-package #:pg)
 
+(defvar *simple-dml-cache* nil
+  "One literal mutation template per frontend loop, or NIL outside a connection.")
+
+(defvar *simple-query-statement* nil
+  "The parsed statement being dispatched, excluding nested DML by identity.")
+
 (defun plain-count-projection-p (ast prepared)
   "COUNT(*) has no input expression to retain. Check the original spelling
 and the native aggregate so a routine or a folded argument cannot qualify."

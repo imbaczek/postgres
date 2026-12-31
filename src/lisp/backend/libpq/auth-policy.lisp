@@ -404,9 +404,6 @@ rule signals a fatal error."
                    (sb-sys:with-local-interrupts (read-bootstrap-scram-stream stream)))
               (if stream (close stream) (when fd (sb-posix:close fd)))))))))
 
-(defun authentication-committed-role (user)
-  (and *catalog* (gethash user (catalog-roles *catalog*))))
-
 (defun role-can-rewind-native-p (role)
   "Check the grants the native rewind client uses.
 Other file overloads have separate grants and are unnecessary for admission."
@@ -425,8 +422,8 @@ Other file overloads have separate grants and are unnecessary for admission."
            (or (eql oid +bootstrap-role-oid+)
                (sql-role-membership-p oid +bootstrap-role-oid+ :usage memberships)
                (loop for acl being the hash-values of acls
-                     thereis (language-acl-grant-option-p
-                              (sql-array-elements acl) oid memberships)))))))
+                       thereis (language-acl-grant-option-p
+                                (sql-array-elements acl) oid memberships)))))))
 
 (defun authentication-check-role-admission (user replication &optional database)
   "Enforce persisted LOGIN and REPLICATION attributes before admitting a connection."
