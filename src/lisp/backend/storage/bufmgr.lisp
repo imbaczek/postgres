@@ -5,8 +5,6 @@
 
 (in-package #:pg)
 
-(defvar *backend* nil)
-
 (defstruct relation-replacement
   ;; PAGES owns private dirty references until abort or commit cleanup; the
   ;; original remains visible to other backends until publication.
@@ -14,7 +12,6 @@
   (pages (make-hash-table :test #'eql)))
 
 (defun current-relation-replacement (relfilenode fork)
-  (declare (notinline backend-relation-replacements))
   (let ((replacements (and *backend* (backend-relation-replacements *backend*))))
     (and replacements (gethash (list relfilenode fork) replacements))))
 
@@ -67,7 +64,6 @@ lock because the next write can retire it."
 
 (defun transaction-replace-relation (relfilenode)
   "Start an empty private relation while retaining the original pages for abort."
-  (declare (notinline backend-relation-replacements (setf backend-relation-replacements)))
   (call-with-replacement-page-lock
    (lambda ()
      (let ((replacements
@@ -86,7 +82,6 @@ lock because the next write can retire it."
 
 (defun backend-main-fork-replacement-nodes (backend)
   "Return main forks with private replacements owned by the committing backend."
-  (declare (notinline backend-relation-replacements))
   (let ((replacements (and backend (backend-relation-replacements backend))))
     (when replacements
       (loop for (node fork) being the hash-keys of replacements
@@ -94,7 +89,6 @@ lock because the next write can retire it."
 
 (defun transaction-has-relation-replacements-p (backend)
   "Check private reset work from the owning backend or under the WAL lock."
-  (declare (notinline backend-relation-replacements))
   (let ((replacements (and backend (backend-relation-replacements backend))))
     (and replacements (plusp (hash-table-count replacements)))))
 
@@ -104,7 +98,6 @@ The descriptors remain valid across the durable commit callback, which may
 release the private replacements. Discarding cached pages costs work in the
 staged cache, but does not scan the old physical relation."
   (declare (special *wal-control-metadata*))
-  (declare (notinline backend-relation-replacements))
   (let ((replacements (and backend (backend-relation-replacements backend)))
         (resets nil)
         (scratch nil))
@@ -143,7 +136,6 @@ staged cache, but does not scan the old physical relation."
 
 (defun discard-transaction-replacements (backend &optional relfilenode)
   "Release private references for BACKEND, or only those for RELFILENODE."
-  (declare (notinline backend-relation-replacements (setf backend-relation-replacements)))
   (let ((replacements (backend-relation-replacements backend)))
     (when replacements
       (call-with-replacement-page-lock

@@ -44,14 +44,25 @@
                  (pg::make-wal-page-image :relfilenode node :fork fork :block block
                                           :page (pg::make-page) :xids '(100))))
           (ok (intake-fails-p (lambda () (pg::physical-row-replay-preflight-images (list (image 900 0))))))
+          (ok (intake-fails-p
+               (lambda () (pg::physical-row-replay-preflight-images (list (image 900 0 :visibility))))))
           (ok (not (probe-file (pg::relation-file-path 900))))
           (with-open-file (out (pg::relation-file-path 900)
                                :direction :output :element-type '(unsigned-byte 8))
             (write-sequence (pg::make-page) out))
           (ok (not (intake-fails-p
                     (lambda () (pg::physical-row-replay-preflight-images
-                                (list (image 900 0) (image 900 1) (image 900 2)))))))
-          (dolist (images (list (list (image 901 0)) (list (image 900 2))
+                                (list (image 900 0 :visibility) (image 900 0) (image 900 1)
+                                      (image 900 1 :visibility) (image 900 2)))))))
+          ;; Neither a stray regular file nor the inventory's padding can authorize a write.
+          (dolist (node '(0 902))
+            (with-open-file (out (pg::relation-file-path node)
+                                 :direction :output :element-type '(unsigned-byte 8))
+              (write-sequence (pg::make-page) out)))
+          (dolist (images (list (list (image 900 0) (image 902 0))
+                                (list (image 0 0))
+                                (list (image 900 0 :visibility) (image 900 0 :visibility))
+                                (list (image 901 0)) (list (image 900 2))
                                 (list (image 900 0) (image 900 0))
                                 (list (image 900 1 :visibility))))
             (ok (intake-fails-p (lambda () (pg::physical-row-replay-preflight-images images)))))

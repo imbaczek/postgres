@@ -139,9 +139,11 @@ does not excuse a missing file or a different fork."
 (defun physical-recovery-check-live-files ()
   "Verify every mandatory file after redo. Backup inventory additionally
 probes for optional visibility maps and sorts the file names for export."
-  (dolist (node (catalog-physical-relfilenodes))
-    (unless (probe-file (relation-file-path node))
-      (error "replayed catalog references missing durable file base/~d" node)))
+  (map-catalog-relfilenodes
+   (lambda (node)
+     (unless (probe-file (relation-file-path node))
+       (error "replayed catalog references missing durable file base/~d" node)))
+   *catalog*)
   (dolist (name (physical-bootstrap-cluster-inventory
                  (physical-manifest-checkpoint-start *physical-recovery-state*)))
     (unless (probe-file (merge-pathnames name *pgdata*))
@@ -420,9 +422,7 @@ Check resource limits after the durable terminal and its fact are published."
       (error "replayed catalog lost the source cluster identity"))
     (when (wal-catalog-terminal-type-p (wal-record-type record))
       (physical-replay-create-heap-forks catalog)
-      (let ((*catalog* catalog))
-        (dolist (node (catalog-physical-relfilenodes))
-          (setf (gethash node *physical-replay-seen-relfilenodes*) t))))
+      (catalog-physical-relfilenode-set catalog *physical-replay-seen-relfilenodes*))
     (unless *physical-replay-restarting-p*
       (let ((*catalog* catalog)) (physical-recovery-check-live-files)))
     (apply #'physical-replay-publish-progress record next-xid reservation source-xids

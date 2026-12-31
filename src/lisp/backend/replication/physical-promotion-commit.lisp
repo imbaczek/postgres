@@ -394,11 +394,8 @@ The base manifest records intent, while a child control reports qualification on
 after the selected image has been synced and scanned under a held image scope."
   (when (eql 1 (getf state :checksum-intent))
     (flet ((scan ()
-             (let ((end (getf plan :end)))
-               (dolist (relfilenode (remove-duplicates (catalog-physical-relfilenodes)))
-                 (native-control-verified-checksum-fork relfilenode :main end)
-                 (native-control-verified-checksum-fork relfilenode :visibility end))
-               (physical-image-check-children *physical-image-context*))))
+             (physical-verify-catalog-checksums (getf plan :end))
+             (physical-image-check-children *physical-image-context*)))
       (if context
           (progn
             (unless (eq context *physical-image-context*)

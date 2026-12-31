@@ -535,7 +535,10 @@
 (deftest checksum-fork-scan-rejects-corrupted-page
     (with-physical-store-directory (root)
       (let* ((pg::*pgdata* root)
+             (pg::*catalog* (pg::make-catalog))
+             (db (pg::make-database :name "postgres"))
              (node 123)
+             (vm (pg::relation-file-path node :visibility))
              (page (pg::page-init (pg::make-page)))
              (path (pg::relation-file-path node)))
         (dolist (name '("base/" "global/" "pg_wal/"))
@@ -543,6 +546,12 @@
             (ensure-directories-exist (merge-pathnames "dummy" directory))
             (sb-posix:chmod (namestring directory) #o700)))
         (sb-posix:chmod (namestring root) #o700)
+        (setf (gethash "postgres" (pg::catalog-databases pg::*catalog*)) db
+              (gethash "items" (pg::database-tables db))
+              (pg::make-pg-class :name "items" :relfilenode node))
+        (pg::wal-stamp-page page 100 node 0 :visibility)
+        (pg::wal-atomic-write-bytes vm page)
+        (sb-posix:chmod (namestring vm) #o600)
         (pg::wal-stamp-page page 99 node 0)
         (pg::wal-atomic-write-bytes path page)
         (sb-posix:chmod (namestring path) #o600)
@@ -552,6 +561,9 @@
                 fd (lambda (selected)
                      (let ((pg::*pgdata* selected))
                        (ok (= 1 (pg::native-control-verified-checksum-fork node :main 100)))
+                       (ok (= 2 (pg::physical-verify-catalog-checksums 100)))
+                       ;; Only the visibility fork is beyond this end position.
+                       (ok (signals (pg::physical-verify-catalog-checksums 99)))
                        (setf (aref page 100) (logxor (aref page 100) 1))
                        (pg::wal-atomic-write-bytes path page)
                        (sb-posix:chmod (namestring path) #o600)

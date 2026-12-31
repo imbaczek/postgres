@@ -102,11 +102,7 @@ HELD-XID retains logical ownership in a failed block after resource cleanup."
          (unless (and cache (wal-logical-info-cache-held-xid cache)) cache) info nil))))
 
 (declaim (special *backend-registry* *backend-registry-lock* *shutdown-abandoned-backends*
-                  *backend* *active-xids* *preserve-failed-logical-info-backend*)
-         (ftype function backend-p backend-xid backend-logical-info-cache
-                (setf backend-xid) (setf backend-logical-info-cache))
-         (notinline backend-p backend-xid backend-logical-info-cache
-                    (setf backend-xid) (setf backend-logical-info-cache)))
+                  *active-xids* *preserve-failed-logical-info-backend*))
 
 (defun wal-logical-info-current-storage-p (info)
   (and (wal-logical-info-valid-p info)

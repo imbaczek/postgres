@@ -153,23 +153,46 @@ character stream and UTF-8 encoder on each DDL and statistics publication."
                        (pgdata-path "global/") bytes :mode #o600
                        :rename-function (or *catalog-rename-function* #'sb-posix:rename)))
 
-(defun catalog-physical-relfilenodes ()
-  "Return catalog-referenced physical nodes, including owned TOAST heap and index.
-The legacy WAL inventory supplies table and ordinary index nodes; this adds the
-TOAST nodes owned by each table.  The result may contain duplicates."
-  (let ((nodes (wal-relation-filennodes)))
-    (maphash
-     (lambda (name database)
-       (declare (ignore name))
-       (maphash
-        (lambda (name table)
-          (declare (ignore name))
-          (let ((toast (pg-class-toast table)))
-            (when toast
-              (push (pg-toast-relfilenode toast) nodes)
-              (push (pg-toast-index-relfilenode toast) nodes))))
-        (database-tables database)))
-     (catalog-databases *catalog*))
+(declaim (inline map-catalog-relfilenodes))
+
+(defun map-catalog-relfilenodes (function catalog)
+  "Visit heap, index and table-owned TOAST files of a stable catalog snapshot.
+Logical parents and views have no storage. Visits may include duplicates."
+  (loop for database being the hash-values of (catalog-databases catalog)
+        do (loop for table being the hash-values of (database-tables database)
+                 for node = (pg-class-relfilenode table)
+                 for toast = (pg-class-toast table)
+                 when node do (funcall function node)
+                   when toast do (funcall function (pg-toast-relfilenode toast))
+                                 (funcall function (pg-toast-index-relfilenode toast)))
+           (loop for index being the hash-values of (database-indexes database)
+                 for node = (pg-index-relfilenode index)
+                 when node do (funcall function node)))
+  (values))
+
+(defun catalog-relfilenode-capacity (catalog)
+  "A table can own a main file and a TOAST heap and index."
+  (loop for db being the hash-values of (catalog-databases catalog)
+        sum (+ (* 3 (hash-table-count (database-tables db)))
+               (hash-table-count (database-indexes db)))))
+
+(defun catalog-physical-relfilenode-set (catalog &optional target)
+  "Index the physical nodes of CATALOG, extending TARGET during recovery."
+  (let ((result (or target (make-hash-table :test #'eql :size (catalog-relfilenode-capacity catalog)))))
+    (map-catalog-relfilenodes (lambda (node) (setf (gethash node result) t)) catalog)
+    result))
+
+(defun catalog-relfilenode-search-vector (catalog)
+  "Pack positive file numbers for short-lived membership checks during redo.
+Zero padding allows a single allocation even with logical parents. Building
+a hash table for every row batch costs more than probing a packed vector."
+  (let ((nodes (make-array (catalog-relfilenode-capacity catalog)
+                           :element-type '(unsigned-byte 32) :initial-element 0))
+        (index 0))
+    (map-catalog-relfilenodes (lambda (node)
+                                (setf (aref nodes index) node)
+                                (incf index))
+                              catalog)
     nodes))
 
 (defun catalog-remove-orphan-relations ()
@@ -177,14 +200,14 @@ TOAST nodes owned by each table.  The result may contain duplicates."
 Use the complete catalog inventory, including table-owned TOAST nodes.  Forget
 each unknown node through storage manager deletion, and sync base/ if any were
 removed.  Other names and fork types are not selected by this scan."
-  (let ((known (catalog-physical-relfilenodes))
+  (let ((known (catalog-physical-relfilenode-set *catalog*))
         (base (merge-pathnames "base/" *pgdata*))
         (removed nil))
     (dolist (path (directory (merge-pathnames "*" base)))
       (let ((relfilenode (ignore-errors
                           (and (member (pathname-type path) '(nil "vm") :test #'equal)
                                (parse-integer (pathname-name path))))))
-        (when (and relfilenode (not (member relfilenode known :test #'eql)))
+        (when (and relfilenode (not (gethash relfilenode known)))
           (smgr-forget relfilenode :delete t)
           (setf removed t))))
     (when removed (fsync-directory base)))

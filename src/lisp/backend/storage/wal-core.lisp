@@ -577,10 +577,7 @@ This identity is separate from the source used for remote acknowledgments."
 (defvar *wal-test-pause-lock*
   (sb-thread:make-mutex :name "pg WAL test pause"))
 
-;; BACKEND is defined later in the ASDF component order; its accessor cannot be
-;; inlined safely into this earlier storage component.
-(declaim (special *backend* *xid-lock* *active-xids*)
-         (notinline backend-xid))
+(declaim (special *xid-lock* *active-xids*))
 (declaim (ftype function wal-test-pause wal-test-pause-once
                 wal-checkpoint
                 wal-drop-replication-slot
@@ -594,9 +591,6 @@ This identity is separate from the source used for remote acknowledgments."
                 wal-recovery-finish-logical-change-batch
                 wal-recovery-reset-logical-change-batch
                 clog-get clog-set clog-reset clog-fsync clog-file-extent))
-(declaim (notinline pg-class-relfilenode pg-index-relfilenode
-                    database-tables database-indexes catalog-databases))
-
 (defun wal-directory ()
   (pgdata-resolve-path "pg_wal/" *pgdata*))
 
@@ -2889,39 +2883,6 @@ the checkpoint or scanned WAL contains a policy witness."
                (unless *wal-test-pause-fired*
                  (setf *wal-test-pause-fired* t))))
     (wal-test-pause point))
-  (values))
-
-(defun wal-relation-filennodes ()
-  (let ((relfilenodes '()))
-    (maphash (lambda (database-name database)
-               (declare (ignore database-name))
-               (maphash (lambda (table-name table)
-                          (declare (ignore table-name))
-                          (let ((relfilenode (pg-class-relfilenode table)))
-                            (when relfilenode
-                              (push relfilenode relfilenodes))))
-                        (database-tables database))
-               (maphash (lambda (index-name index)
-                          (declare (ignore index-name))
-                          (when (pg-index-relfilenode index)
-                            (push (pg-index-relfilenode index) relfilenodes)))
-                        (database-indexes database)))
-             (catalog-databases (symbol-value '*catalog*)))
-    relfilenodes))
-
-(defun wal-remove-orphan-relations ()
-  (let ((known (wal-relation-filennodes))
-        (base (merge-pathnames "base/" *pgdata*))
-        (removed nil))
-    (dolist (path (directory (merge-pathnames "*" base)))
-      (let ((relfilenode (ignore-errors
-                          (and (member (pathname-type path) '(nil "vm")
-                                       :test #'equal)
-                               (parse-integer (pathname-name path))))))
-        (when (and relfilenode (not (member relfilenode known :test #'eql)))
-          (smgr-forget relfilenode :delete t)
-          (setf removed t))))
-    (when removed (fsync-directory base)))
   (values))
 
 (declaim (ftype function startup-checkpoint-commit-ts-facts))

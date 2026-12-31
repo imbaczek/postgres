@@ -1106,11 +1106,7 @@ Hold the drained admission gate and borrow the real postmaster ownership."
           (wal-init)
           (xact-init :initialize initialize)
           (let* ((*smgr-redo-existing-main-forks*
-                   (when catalog
-                     (let ((*catalog* catalog)
-                           (forks (make-hash-table :test #'eql)))
-                       (dolist (node (catalog-physical-relfilenodes) forks)
-                         (setf (gethash node forks) t)))))
+                   (and catalog (catalog-physical-relfilenode-set catalog)))
                  (reset-boundary (wal-recover)))
             (when (startup-primary-wal-archive-enabled-p)
               (with-wal-critical (wal-archive-try-reconcile-ready-under-lock)))

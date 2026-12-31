@@ -50,6 +50,7 @@
     :serial t
     :components
     ((:file "utils/recovery")
+     (:file "utils/backend-state")
      (:file "utils/lwlock")
      (:file "utils/query-observation")
      (:file "utils/utf8-output")
@@ -452,6 +453,7 @@
                    (:file "metadata-literal.hot")
                    (:file "metadata-literal-envelope"
                     :depends-on ("metadata-literal.hot"))
+                   (:file "physical-checksums")
                    (:file "physical-bootstrap.hot")
                    (:file "physical-bootstrap"
                     :depends-on ("metadata-literal-envelope"

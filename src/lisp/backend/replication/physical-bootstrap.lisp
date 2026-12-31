@@ -408,7 +408,7 @@ Validate the selected lineage before constructing the inventory."
           #'string<)))
 
 (defun physical-bootstrap-relation-inventory ()
-  (loop for relfilenode in (remove-duplicates (catalog-physical-relfilenodes))
+  (loop for relfilenode being the hash-keys of (catalog-physical-relfilenode-set *catalog*)
         collect (format nil "base/~d" relfilenode)
         when (probe-file (relation-file-path relfilenode :visibility))
           collect (format nil "base/~d.vm" relfilenode)))

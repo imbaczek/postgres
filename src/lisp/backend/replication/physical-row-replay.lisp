@@ -89,30 +89,36 @@ A violation is an error; the outer replay path fences recovery."
           0
           (error condition)))))
 
+(defun physical-row-replay-check-image (image nodes sizes seen)
+  "Require a known relation, a contiguous fork and a unique page in the batch.
+Main sizes use the positive node number as key. A visibility key is a list,
+so even a VM-first visit can cache the required main file check."
+  (declare (type (simple-array (unsigned-byte 32) (*)) nodes))
+  (let* ((node (wal-page-image-relfilenode image))
+         (fork (wal-page-image-fork image))
+         (block (wal-page-image-block image))
+         (key (if (eq fork :main) node (list node fork)))
+         (page (cons key block)))
+    (unless (and (typep node '(integer 1 4294967295)) (member fork '(:main :visibility))
+                 (typep block '(unsigned-byte 32)) (not (gethash page seen)))
+      (error "unknown or duplicate row replay page"))
+    (setf (gethash page seen) t)
+    (unless (gethash node sizes)
+      (unless (find node nodes :test #'eql) (error "unknown row replay relation"))
+      (setf (gethash node sizes) (physical-row-replay-file-blocks node :main)))
+    (let ((size (or (gethash key sizes) (physical-row-replay-file-blocks node fork))))
+      (when (> block size) (error "row replay page skips a relation block"))
+      (setf (gethash key sizes) (max size (1+ block))))))
+
 (defun physical-row-replay-preflight-with-map (map-images)
   "Check a whole ordered batch using state shared across all record visits."
-  (let ((nodes (catalog-physical-relfilenodes))
+  (let ((nodes (catalog-relfilenode-search-vector *catalog*))
         (sizes (make-hash-table :test #'equal))
         (seen (make-hash-table :test #'equal)))
-    (funcall
-     map-images
-     (lambda (images)
-       (dolist (image images)
-         (let* ((node (wal-page-image-relfilenode image))
-                (fork (wal-page-image-fork image))
-                (block (wal-page-image-block image))
-                (key (list node fork))
-                (page-key (list node fork block)))
-           (unless (and (member node nodes :test #'eql) (member fork '(:main :visibility))
-                        (typep block '(unsigned-byte 32)) (not (gethash page-key seen)))
-             (error "unknown or duplicate row replay page"))
-           (setf (gethash page-key seen) t)
-           (unless (gethash (list node :main) sizes)
-             (setf (gethash (list node :main) sizes) (physical-row-replay-file-blocks node :main)))
-           (multiple-value-bind (size present) (gethash key sizes)
-             (unless present (setf size (physical-row-replay-file-blocks node fork)))
-             (when (> block size) (error "row replay page skips a relation block"))
-             (setf (gethash key sizes) (max size (1+ block)))))))))
+    (funcall map-images
+             (lambda (images)
+               (dolist (image images)
+                 (physical-row-replay-check-image image nodes sizes seen)))))
   (values))
 
 (defun physical-row-replay-preflight-images (images)

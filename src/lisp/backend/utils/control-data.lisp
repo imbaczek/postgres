@@ -346,28 +346,6 @@ the base files are still checked against the manifest read from disk."
              (sleep 0.01))
     (error "native control files changed throughout inspection")))
 
-(defun native-control-verified-checksum-fork (relfilenode fork end)
-  "Read every page of a relation fork and verify its location-bound checksum.
-Require complete pages with nonzero LSNs at or before END.
-An absent visibility fork is empty."
-  (let ((path (relation-file-path relfilenode fork)))
-    (call-with-physical-image-input
-     path
-     (lambda (stream)
-       (unless stream (return-from native-control-verified-checksum-fork 0))
-       (multiple-value-bind (blocks extra) (floor (physical-image-stream-length stream) +blcksz+)
-         (unless (and (zerop extra) (<= 0 blocks (ash 1 32)))
-           (error "invalid relation fork length"))
-         (let ((page (make-array +blcksz+ :element-type '(unsigned-byte 8))))
-           (dotimes (block blocks)
-             (unless (and (= (read-sequence page stream) +blcksz+)
-                          (<= 1 (page-u64 page +pd-lsn-off+) end)
-                          (wal-verify-page page relfilenode block fork))
-               (error "native data page lacks a verified checksum"))))
-         blocks))
-     :element-type '(unsigned-byte 8)
-     :if-does-not-exist (if (eq fork :visibility) nil :error))))
-
 (defun call-with-native-control-checksum-image (directory function)
   "Scan catalog relation pages in a clean stopped primary under directory ownership.
 Use a checked descriptor scope and recheck ownership, children, and control before
@@ -391,9 +369,7 @@ calling FUNCTION with the captured state and verified page count."
                                 owner #'physical-adoption-check-owner :directory path))
                         (*catalog* (getf state :catalog))
                         (end (getf state :end))
-                        (pages (loop for relfilenode in (remove-duplicates (catalog-physical-relfilenodes))
-                                     sum (+ (native-control-verified-checksum-fork relfilenode :main end)
-                                            (native-control-verified-checksum-fork relfilenode :visibility end)))))
+                        (pages (physical-verify-catalog-checksums end)))
                    (physical-adoption-check-owner owner)
                    (physical-image-check-children *physical-image-context*)
                    (unless (equalp (getf state :capture) (native-control-capture))

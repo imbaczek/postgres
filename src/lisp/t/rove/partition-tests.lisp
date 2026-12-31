@@ -208,7 +208,7 @@
 
 (cl-spec:defproperty partition-history-matches-physical-inventory
     ((heap (range integer 100 4294967200)) (mode (range integer 0 3)))
-  (:about physical-history-catalog-relfilenodes)
+  (:about physical-history-catalog-relfilenodes catalog-physical-relfilenode-set)
   (:trials (:normal 256))
   (let* ((*catalog* (make-catalog :cluster-identity "range-proof"))
          (database (partition-test-database))
@@ -224,9 +224,21 @@
       (setf (gethash "plain" (database-tables database))
             (make-pg-class :oid 50 :name "plain" :relfilenode (+ heap 4) :columns #())))
     (let ((nodes (physical-history-catalog-relfilenodes (catalog-image-bytes) "range-proof"))
-          (expected (catalog-physical-relfilenodes)))
-      (and (= (hash-table-count nodes) (length expected))
-           (every (lambda (node) (gethash node nodes)) expected)))))
+          (expected (catalog-physical-relfilenode-set *catalog*))
+          (packed (catalog-relfilenode-search-vector *catalog*))
+          (prior (make-hash-table :test #'eql)))
+      ;; Redo must remember previous files even after the incoming catalog drops them.
+      (setf (gethash (1- heap) prior) t)
+      (let ((catalog *catalog*) (*catalog* (make-catalog)))
+        (and (= (hash-table-count expected) (hash-table-count nodes) (count-if #'plusp packed))
+             (eq prior (catalog-physical-relfilenode-set catalog prior))
+             (= (1+ (hash-table-count expected)) (hash-table-count prior))
+             (gethash (1- heap) prior)
+             (loop for node being the hash-keys of nodes
+                   always (and (gethash node expected) (gethash node prior) (find node packed))))))))
+
+(rove:deftest range-replay-preserves-prior-physical-nodes
+    (unit-check-property 'partition-history-matches-physical-inventory))
 
 (rove:deftest range-history-rejects-ambiguous-fork-ownership
     (let* ((*catalog* (make-catalog :cluster-identity "range-proof"))

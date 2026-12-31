@@ -3392,8 +3392,8 @@
                                                        :index-oid 102 :index-relfilenode 103))))
       (setf (gethash "db" (catalog-databases *catalog*)) db
             (gethash "parent" (database-tables db)) table)
-      (let ((nodes (catalog-physical-relfilenodes)))
-        (rove:ok (and (member 51 nodes) (member 101 nodes) (member 103 nodes))
+      (let ((nodes (catalog-physical-relfilenode-set *catalog*)))
+        (rove:ok (and (gethash 51 nodes) (gethash 101 nodes) (gethash 103 nodes))
                  "inventory retains parent, TOAST heap, and TOAST index"))))
 
 (rove:deftest test-toast-catalog-type-metadata
