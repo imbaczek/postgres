@@ -888,7 +888,7 @@
 
 (rove:deftest subquery-value-and-cache-ownership
     (let* ((record (make-sql-record :fields '((:name "x" :type :text)) :values #("kept")))
-           (copy (copy-subquery-value record)))
+           (copy (copy-query-datum record)))
       (rove:ok (equalp (sql-record-fields copy) (sql-record-fields record)))
       (rove:ok (equalp (sql-record-values copy) #("kept")))
       (rove:ok (not (eq (sql-record-values copy) (sql-record-values record)))))

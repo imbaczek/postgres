@@ -11,7 +11,7 @@ Copy the previous projected values before the input advances again."
      (lambda (row)
        (let ((values (car row)))
          (unless (and previous (grouping-rows-equal-p keys previous values))
-           (setf previous (copy-query-sort-value values))
+           (setf previous (copy-query-datum values))
            (values (cons values values) t *query-row-origins*)))))))
 
 (defun make-hash-aggregate-sort-fallback-iterator (path keys count)
@@ -154,7 +154,7 @@ also closes the active child and input, then removes its remaining files."
        (lambda ()
          (unless pending (advance))
          (when pending
-           (let ((representative (copy-query-sort-value pending))
+           (let ((representative (copy-query-datum pending))
                  (group-origins (and origins (copy-seq origins)))
                  (counts (make-array 2 :initial-element 0)))
              (loop do (incf (aref counts (aref pending width)))

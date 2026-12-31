@@ -55,8 +55,8 @@ Stored routines still resolve their descriptor for every invocation."
   "Bind the checked scalar evaluator for a typed integer expression over a row."
   (when (and (member (first expression) '(:binop :cast :unary :col :const))
              (member (expr-type expression) '(:int2 :int4 :int8))
-             (simple-routine-expression-p expression t t))
-    (make-simple-routine-expression-evaluator expression :row)))
+             (simple-scalar-expression-p expression t t))
+    (bind-simple-scalar-expression expression :row)))
 
 (defun make-ungrouped-sum-iterator (input expression type &optional scan-polls-p)
   "Pull, evaluate and step one unordered SUM without an intermediate row.

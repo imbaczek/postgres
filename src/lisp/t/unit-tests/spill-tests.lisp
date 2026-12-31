@@ -637,7 +637,7 @@
                                                   (copy-seq "elm") (copy-seq "fir"))
                                 :dimensions (list 2 2)
                                 :lower-bounds (list -1 3)))
-         (copy (copy-query-sort-value array))
+         (copy (copy-query-datum array))
          (empty (make-sql-array :element-type-id :text :elements #()
                                 :dimensions nil :lower-bounds nil))
          (encoded (with-output-to-string (stream)

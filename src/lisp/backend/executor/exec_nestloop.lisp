@@ -39,7 +39,7 @@
 
 (defun bind-range-join-operand (expression start end width)
   (multiple-value-bind (local side) (local-join-operand expression start end width)
-    (when local (values (make-simple-routine-expression-evaluator local :row) side))))
+    (when local (values (bind-simple-scalar-expression local :row) side))))
 
 (defun make-integer-range-counter (store rows inner outer operator reversed-p)
   "Index non-NULL inner values for COUNT without retaining joined rows.

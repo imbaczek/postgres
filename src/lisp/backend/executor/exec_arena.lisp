@@ -51,12 +51,12 @@ This does not bound scans, expression evaluation, merge I/O, or other operators.
   "Keep an error's diagnostic data valid after destroying its sort arena."
   (if (typep condition 'pg-error)
       (make-condition 'pg-error
-                      :sqlstate (copy-query-sort-value (pg-error-sqlstate condition))
-                      :severity (copy-query-sort-value (pg-error-severity condition))
-                      :message (copy-query-sort-value (pg-error-message condition))
-                      :detail (copy-query-sort-value (pg-error-detail condition))
-                      :position (copy-query-sort-value (pg-error-position condition))
-                      :hint (copy-query-sort-value (pg-error-hint condition)))
+                      :sqlstate (copy-query-datum (pg-error-sqlstate condition))
+                      :severity (copy-query-datum (pg-error-severity condition))
+                      :message (copy-query-datum (pg-error-message condition))
+                      :detail (copy-query-datum (pg-error-detail condition))
+                      :position (copy-query-datum (pg-error-position condition))
+                      :hint (copy-query-datum (pg-error-hint condition)))
       (make-condition 'pg-error :sqlstate "XX000"
                                 :message (princ-to-string condition))))
 
@@ -115,41 +115,3 @@ budget failure unwinds and releases storage before allocating the SQL error."
   (when arena
     (sb-sys:without-interrupts
       (funcall (query-sort-arena-function "REWIND-ARENA") arena))))
-
-(defun copy-query-sort-value (value)
-  "Copy compound row data into the current allocation region.
-Packed sequences can be copied without visiting their immutable elements.
-Immutable scalar values are borrowed from the ordinary heap. This function
-is used only for heap-produced SQL rows and copies of those same rows;
-expression evaluation must never run in the arena. Arenas remain visible to
-SBCL's GC so borrowed heap scalars remain live and their pointers are updated."
-  (cond
-    ((sql-oidvector-p value)
-     (make-sql-oidvector (copy-query-sort-value (sql-array-elements value))))
-    ((sql-array-p value)
-     (make-sql-array :element-type-id (copy-query-sort-value (sql-array-element-type-id value))
-                     :elements (copy-query-sort-value (sql-array-elements value))
-                     :dimensions (copy-query-sort-value (sql-array-dimensions value))
-                     :lower-bounds (copy-query-sort-value (sql-array-lower-bounds value))))
-    ((sql-record-p value)
-     (make-sql-record :fields (copy-query-sort-value (sql-record-fields value))
-                      :values (copy-query-sort-value (sql-record-values value))))
-    ((consp value)
-     ;; Iterate over list spines: a run can contain many thousands of items.
-     (let* ((head (cons (copy-query-sort-value (car value)) nil))
-            (tail head))
-       (loop for rest = (cdr value) then (cdr rest)
-             while (consp rest)
-             do (setf (cdr tail) (cons (copy-query-sort-value (car rest)) nil)
-                      tail (cdr tail))
-             finally (setf (cdr tail) (copy-query-sort-value rest)))
-       head))
-    ((stringp value) (copy-seq value))
-    ((vectorp value)
-     (if (or (bit-vector-p value) (typep value '(vector (unsigned-byte 8))))
-         (copy-seq value)
-         (let ((copy (make-array (length value)
-                                 :element-type (array-element-type value))))
-           (dotimes (index (length value) copy)
-             (setf (aref copy index) (copy-query-sort-value (aref value index)))))))
-    (t value)))

@@ -36,7 +36,7 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
   "Bind computed keys once per iterator. Do not mutate a shared plan."
   (if (every #'integerp keys) keys
       (map 'vector (lambda (key)
-                     (if (integerp key) key (make-simple-routine-expression-evaluator key :row))) keys)))
+                     (if (integerp key) key (bind-simple-scalar-expression key :row))) keys)))
 
 (defun bind-hash-count-comparison (qual width right-width)
   "Read two integer columns directly from logical hash join inputs.
@@ -45,7 +45,7 @@ BIND-INTEGER-ROW-COMPARISON requires a combined row, which COUNT(*) never reads.
              (eq (first (third qual)) :col) (eq (first (fourth qual)) :col)
              (integer-row-comparison-p qual))
     (let ((a (second (third qual))) (b (second (fourth qual)))
-                                    (predicate (integer-routine-comparison-predicate (second qual))))
+                                    (predicate (integer-comparison-predicate (second qual))))
       (when (and predicate (integerp a) (integerp b))
         (let ((reverse-p (> a b)))
           (when reverse-p (rotatef a b))

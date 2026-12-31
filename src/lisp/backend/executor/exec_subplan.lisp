@@ -88,10 +88,6 @@
          (error "Subquery relation was not registered by its statement")))
    (getf (query-plan-prepared plan) :relations)))
 
-(defun copy-subquery-value (value)
-  "Keep the complete SQL value, including composite field metadata."
-  (copy-query-sort-value value))
-
 ;; Scalar, EXISTS and ARRAY results can be cached at the frame owning their
 ;; dependencies.  A depth-one dependency has no reusable owner cache here;
 ;; worktable-dependent results are additionally scoped to its generation.
@@ -164,12 +160,12 @@
                    (when found (ereport "21000" "more than one row returned by a subquery used as an expression"))
                    (setf found t
                          result (if (eq kind :scalar)
-                                    (copy-subquery-value (aref (car row) 0))
-                                    (map 'simple-vector #'copy-subquery-value (car row)))
+                                    (copy-query-datum (aref (car row) 0))
+                                    (map 'simple-vector #'copy-query-datum (car row)))
                          origin (and *datum-origin-capture* *query-row-origins*
                                      (copy-owned-datum-origin (aref *query-row-origins* 0))))
                    nil)
-                  (:array (vector-push-extend (copy-subquery-value (aref (car row) 0)) array) nil)
+                  (:array (vector-push-extend (copy-query-datum (aref (car row) 0)) array) nil)
                   ((:any :all)
                    (let* ((*subquery-outer-frames* caller-frames)
                           (*query-row-presence* caller-presence)

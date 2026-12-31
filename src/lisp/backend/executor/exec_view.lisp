@@ -766,7 +766,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
         (or (pretty-view-projection-p input columns)
             (and set-arm-p (eq (first input) :binop)
                  (member (expr-type input) '(:int2 :int4 :int8))
-                 (simple-routine-expression-p input t t))
+                 (simple-scalar-expression-p input t t))
             (and (eq (first expression) :col)
                  (or (getf (cddr expression) :window-output)
                      (getf (cddr expression) :set-function-expression)))))))

@@ -26,12 +26,12 @@
 (defun window-output-item (item)
   "Keep the immutable key and give projection a private writable row."
   (let ((row (cdr item)))
-    (cons (car item) (if (scalar-replay-row-p row) (copy-seq row) (copy-query-sort-value row)))))
+    (cons (car item) (if (scalar-replay-row-p row) (copy-seq row) (copy-query-datum row)))))
 
 (defun window-lookup-item (item)
   "A lookup can expose values to expressions, but never writes an output slot.
 Scalar payloads survive a spill unchanged. Detach mutable values first."
-  (if (scalar-replay-row-p (cdr item)) item (cons (car item) (copy-query-sort-value (cdr item)))))
+  (if (scalar-replay-row-p (cdr item)) item (cons (car item) (copy-query-datum (cdr item)))))
 
 (defun make-window-partition-reader (store &key bookmark-p (mode :keys))
   "Borrow partition keys for comparisons and give projection its own row.
@@ -72,7 +72,7 @@ replay, BOOKMARK-P :BORROW permits reusing the last captured position."
                      (unless (vectorp (car item))
                        (setf item (expand-window-scalar-key item (unless (eq mode :output) scalar-item))
                              scalar-item item))
-                     (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry))))
+                     (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-datum (cdr entry))))
                             (:lookup (values (window-lookup-item item) t nil nil (cdr entry)))
                             (:keys (values item t))))))))))
       (push reader (query-replay-store-readers store))
@@ -122,7 +122,7 @@ also accepts any direct column or constant because it only tests for NULL."
         (:count (constantly t))
         (:count-expr
          (if (member (first input) '(:col :const))
-             (make-simple-routine-expression-evaluator input :row)
+             (bind-simple-scalar-expression input :row)
              (bind-integer-aggregate-expression input t)))
         ((:sum :avg :min :max)
          (when (member (expr-type input) '(:int2 :int4 :int8))
@@ -1123,7 +1123,7 @@ so the ordinary compact window sort and peer comparisons can use them."
                (and pending (window-key-prefix-equal-p key (car pending) prefix)))
              (next-group ()
                (let* ((first pending) (key (car first)) (first-origins origins)
-                                      (first-presence (copy-query-sort-value presence)))
+                                      (first-presence (copy-query-datum presence)))
                  (advance)
                  (unless (same-group-p key)
                    (return-from next-group (values first t first-origins nil first-presence)))
@@ -1134,7 +1134,7 @@ so the ordinary compact window sort and peer comparisons can use them."
                            (cond (first (values (shiftf first nil) t first-origins nil first-presence))
                                  ((same-group-p key)
                                   (multiple-value-prog1
-                                      (values pending t origins nil (copy-query-sort-value presence))
+                                      (values pending t origins nil (copy-query-datum presence))
                                     (advance))))))
                         order :window-p t))
                  (values nil nil)))
@@ -1232,8 +1232,8 @@ aggregate slots. Keep the general reader for spill and origin decoding."
 The padded vector is private, but mutable slots and presence can still
 belong to the stage input and must be detached for the consumer."
   (let ((row (cdr (query-sort-item-row item))))
-    (values (if (scalar-replay-row-p row) row (copy-query-sort-value row))
-            t nil nil (copy-query-sort-value (query-sort-item-with-metadata-presence item)))))
+    (values (if (scalar-replay-row-p row) row (copy-query-datum row))
+            t nil nil (copy-query-datum (query-sort-item-with-metadata-presence item)))))
 
 (defun window-singleton-row (row presence)
   "Keep a private scalar row until lookahead finds another peer.
@@ -1243,7 +1243,7 @@ allowance. Presence can change on the next pull."
     (let ((item (cons row presence)))
       (when (<= (+ +replay-index-entry-bytes+ (compact-query-row-charge item nil))
                 (effective-query-work-memory-bytes))
-        (setf (cdr item) (copy-query-sort-value presence))
+        (setf (cdr item) (copy-query-datum presence))
         item))))
 
 (defun compact-window-singletons-p (index prefix)
@@ -1727,7 +1727,7 @@ effects or fail on rows the frame lookup would never visit."
              (let ((value (aref row source)))
                (unless (and ignore-nulls (eq value +null+))
                  (when (or (null remaining) (zerop (decf remaining)))
-                   (setf (svref results index) (copy-query-sort-value value)))))))
+                   (setf (svref results index) (copy-query-datum value)))))))
          charge)))))
 
 (defun bind-terminal-window-values (functions indices)
@@ -1788,11 +1788,11 @@ again, so detach that output before handing it to the caller."
                     (keep (not (and skip (eq value +null+))))
                     (result (cond ((= count back)
                                    (if keep (svref history next)
-                                       (copy-query-sort-value (svref history next))))
+                                       (copy-query-datum (svref history next))))
                                   (fallback (funcall fallback row nil *query-row-presence*))
                                   (t +null+))))
                (when keep
-                 (setf (svref history next) (copy-query-sort-value value))
+                 (setf (svref history next) (copy-query-datum value))
                  (when (< count back) (incf count))
                  (when (= (incf next) back) (setf next 0)))
                (setf (aref row target) result)))

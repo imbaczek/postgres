@@ -4265,7 +4265,7 @@ introduce alignment padding after the two-byte prefix."
            (span (make-array 4 :element-type '(unsigned-byte 8)
                                :displaced-to bytes :displaced-index-offset 1 :fill-pointer 3))
            (bits (copy-seq #*0101))
-           (copy (copy-query-sort-value (vector span bits))))
+           (copy (copy-query-datum (vector span bits))))
       (setf (aref bytes 1) 7 (aref bits 1) 0)
       (rove:ok (typep (aref copy 0) '(vector (unsigned-byte 8))))
       (rove:ok (equalp (aref copy 0) #(1 2 3)))
@@ -4274,7 +4274,7 @@ introduce alignment padding after the two-byte prefix."
 (rove:deftest test-oidvector-query-replay-ordering
     (let* ((original (make-sql-oidvector #(90)))
            (longer (make-sql-oidvector #(1 2)))
-           (copied (copy-query-sort-value original))
+           (copied (copy-query-datum original))
            (encoded (with-output-to-string (stream) (query-spill-write-value stream original)))
            (decoded (let ((*read-eval* nil))
                       (query-spill-decode (read-from-string encoded)))))

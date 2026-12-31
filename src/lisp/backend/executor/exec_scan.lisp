@@ -189,38 +189,6 @@ when a partition or join changes the column order."
      (or right-origins (make-array (length right) :initial-element nil))
      offset)))
 
-(defun bind-row-boolean-operation (operator left right)
-  "Compose two row predicates, preserving SQL UNKNOWN and evaluation order.
-A missing evaluator on either side declines the entire optimization."
-  (when (and left right)
-    (ecase operator
-      (:and (lambda (row)
-              (let ((value (funcall left row)))
-                (when value (sql-3val-and value (funcall right row))))))
-      (:or (lambda (row)
-             (let ((value (funcall left row)))
-               (if (eq value t) t (sql-3val-or value (funcall right row)))))))))
-
-(defun integer-row-comparison-p (expression)
-  "Recognize integer comparison trees safe to evaluate on a borrowed join row."
-  (case (and (consp expression) (first expression))
-    ((:and :or) (and (integer-row-comparison-p (second expression))
-                     (integer-row-comparison-p (third expression))))
-    (:binop (and (eq (expr-type expression) :bool)
-                 (simple-routine-expression-p expression t :native-integer-calls)))))
-
-(defun bind-integer-row-comparison (expression)
-  "Bind the checked comparisons once. Preserve SQL UNKNOWN until the final test."
-  (when (integer-row-comparison-p expression)
-    (labels ((bind-term (term)
-               (if (eq (first term) :binop)
-                   (make-simple-routine-expression-evaluator term :row)
-                   (bind-row-boolean-operation (first term)
-                                               (bind-term (second term))
-                                               (bind-term (third term))))))
-      (let ((evaluate (bind-term expression)))
-        (when evaluate (lambda (row) (true-p (funcall evaluate row))))))))
-
 (defun unconditional-join-qual-p (qual)
   (and (consp qual) (eq (first qual) :bool) (eq (second qual) t)))
 

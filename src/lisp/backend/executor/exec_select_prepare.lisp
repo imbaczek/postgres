@@ -309,62 +309,6 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
     (setf (getf prepared :sublinks) (nreverse *select-sublinks*))
     prepared))
 
-(defun having-immutable-function-p (name)
-  "Determine whether every signature can be folded in a constant gate."
-  (eq (scalar-builtin-family-volatility name) :immutable))
-
-(defun immutable-literal-expression-p (expression)
-  "Recognize literal-only expressions with immutable operators and functions."
-  (and (consp expression)
-       (case (first expression)
-         ((:const :bool :scalar-array-const) t)
-         ((:binop :any :all :unary :cast :not :is-null :is-bool :is-json :join-relabel
-           :and :or :concat :array-length :join-coalesce)
-          (every (lambda (position) (immutable-literal-expression-p (nth position expression)))
-                 (local-expression-operand-shape (first expression))))
-         ((:array :coalesce)
-          (every #'immutable-literal-expression-p (second expression)))
-         (:case
-             (not (some-analyzed-case-operand
-                   (lambda (operand) (not (immutable-literal-expression-p operand)))
-                   expression)))
-         ((:array-subscript :array-slice) nil)
-         (:in
-          (not (some-analyzed-in-operand
-                (lambda (operand) (not (immutable-literal-expression-p operand)))
-                expression)))
-         (:func
-          (and (not (getf (cdddr expression) :routine-oid))
-               (having-immutable-function-p (second expression))
-               (every #'immutable-literal-expression-p (third expression))))
-         (otherwise nil))))
-
-(defun having-gate-skeleton (expression)
-  ;; Retain only the immutable expression structure needed for gate folding.
-  ;; Opaque leaves own no Vars, scopes or subplan descriptors. Function argument
-  ;; skeletons retain constant errors without ever invoking a nonimmutable call.
-  (when (immutable-literal-expression-p expression)
-    (return-from having-gate-skeleton (copy-tree expression)))
-  (case (first expression)
-    ((:and :or :concat :array-length :join-coalesce :binop :any :all
-      :unary :not :is-null :is-bool :is-json :cast :join-relabel :case)
-     (map-local-expression-operands #'having-gate-skeleton expression))
-    ((:array :coalesce)
-     (let ((copy (copy-list expression)))
-       (setf (second copy) (mapcar #'having-gate-skeleton (second expression)))
-       copy))
-    ((:array-slice :array-subscript)
-     (map-analyzed-array-access-operands #'having-gate-skeleton expression))
-    (:in (map-analyzed-in-operands #'having-gate-skeleton expression))
-    (:func
-     (if (and (not (getf (cdddr expression) :routine-oid))
-              (having-immutable-function-p (second expression)))
-         (let ((copy (copy-list expression)))
-           (setf (third copy) (mapcar #'having-gate-skeleton (third expression)))
-           copy)
-         (list :having-opaque (mapcar #'having-gate-skeleton (third expression)))))
-    (otherwise '(:having-opaque))))
-
 (defun having-pushdown-safe-p (expression)
   ;; planner.c keeps aggregate, volatile and subplan clauses above grouping.
   (not (some-local-plan-expression

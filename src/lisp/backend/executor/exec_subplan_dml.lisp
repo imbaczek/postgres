@@ -461,7 +461,7 @@ alias hidden by another name, leaving existing joined sources intact."
                    *dml-returning-spool*
                    (if projector
                        (funcall projector (car row) targets)
-                       (copy-query-sort-value (car row)))))))
+                       (copy-query-datum (car row)))))))
           (send-select-row stream row targets)))))
 
 (defvar *dml-statement-observation* nil

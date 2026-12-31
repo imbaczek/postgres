@@ -218,7 +218,7 @@ tuples use the ordinary decoder through the same last required column."
 (defun make-bitmap-count-iterator (table path snapshot reader fallback)
   "Apply the full scalar predicate to each visible candidate. As with
 the heap reduction, return one count to the plain COUNT(*) consumer."
-  (let ((environment (copy-query-sort-value *lateral-outer-environment*)))
+  (let ((environment (copy-query-datum *lateral-outer-environment*)))
     (make-sql-iterator
      (lambda ()
        (when reader

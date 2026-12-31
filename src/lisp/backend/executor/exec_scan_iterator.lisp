@@ -334,7 +334,7 @@ Only a complete PROJECT-VISIBLE can bypass row decoding for a residual filter."
                                                                             :ephemeral-slot ephemeral-slot)))))
     (make-select-index-scan-iterator
      table path *current-snapshot* relation relations
-     (copy-query-sort-value *lateral-outer-environment*)
+     (copy-query-datum *lateral-outer-environment*)
      *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
      :index-only-stats (index-only-instrumentation node) :return-layout return-layout
      :restart-pair (and (eq (first node) :index-scan)
@@ -349,7 +349,7 @@ the same TOAST provenance, partition slot mapping and presence as IndexScan."
          (path (physical-scan-path node relation))
          (columns (pg-class-columns table))
          (snapshot *current-snapshot*)
-         (environment (copy-query-sort-value *lateral-outer-environment*))
+         (environment (copy-query-datum *lateral-outer-environment*))
          (capture-p *datum-origin-capture*)
          (demand (unless (getf relation :partition-slots) *select-toast-demand*))
          (presence (vector (ensure-select-source-identity relation)))

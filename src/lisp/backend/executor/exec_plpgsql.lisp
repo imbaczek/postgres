@@ -100,8 +100,8 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                   (analyze-plpgsql-integer-expression syntax boolean-p)
                 (when typed
                   (list typed names (map 'vector #'plpgsql-variable-type bindings)
-                        (when (simple-routine-expression-p typed t)
-                          (make-simple-routine-expression-evaluator typed :vector))
+                        (when (simple-scalar-expression-p typed t)
+                          (bind-simple-scalar-expression typed :vector))
                         (expr-type typed))))))))
 
 (defvar *select-plpgsql-template-cache* nil
@@ -293,8 +293,8 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                                  (:int8 (typep value '(signed-byte 64))))))
                       value
                       (if (eq target :record)
-                          (plpgsql-assign-record (copy-subquery-value value) (plpgsql-variable-row-type-oid variable))
-                          (plpgsql-cast-value (copy-subquery-value value) source target
+                          (plpgsql-assign-record (copy-query-datum value) (plpgsql-variable-row-type-oid variable))
+                          (plpgsql-cast-value (copy-query-datum value) source target
                                               (plpgsql-variable-typmod variable)))))
          (slot (plpgsql-variable-argument-slot variable)))
     (setf (plpgsql-variable-value variable) coerced)
@@ -424,7 +424,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
        (lambda (result)
          (incf count)
          (cond (row (unless drain-p :stop))
-               (t (setf row (copy-subquery-value (car result)))
+               (t (setf row (copy-query-datum (car result)))
                   (unless (or strict-p drain-p) :stop)))))
       ;; SPI publishes the count before STRICT can transfer to an exception handler.
       ;; Scalar expression subqueries must leave the preceding statement's count alone.
@@ -636,9 +636,6 @@ shared raw template when available."
 (defvar *nonatomic-plpgsql-p* nil
   "Whether the current procedural invocation can start a new transaction.")
 
-(defvar *plpgsql-transaction-segment* 0
-  "Detect a transaction boundary when unwinding a nested statement snapshot.")
-
 (defvar *procedural-wire-portal* nil
   "The current wire portal when an extended CALL or DO can end a transaction.")
 
@@ -673,22 +670,6 @@ shared raw template when available."
          :implicit-query-block-p (not (null *procedural-wire-portal*))
          :isolation-level (if chain-p isolation :read-committed)
          :read-only (or (recovery-in-progress-p) (and chain-p read-only)))))))
-
-(defun call-with-fresh-routine-snapshot (function)
-  "Advance the command ID, run FUNCTION and restore the caller's snapshot."
-  (declare (dynamic-extent function))
-  (let ((saved-snapshot (backend-snapshot *backend*))
-        (segment *plpgsql-transaction-segment*)
-        (*fresh-routine-statement-p* t)
-        (*statement-snapshot-override* nil))
-    (unwind-protect
-         (with-statement-snapshot
-             (snapshot (lambda (registration) (statement-start registration t)))
-           (funcall function))
-      (if (= segment *plpgsql-transaction-segment*)
-          (setf (backend-snapshot *backend*) saved-snapshot)
-          ;; The inner snapshot binding has unwound to a retired horizon.
-          (setf *current-snapshot* nil)))))
 
 (defun call-with-plpgsql-statement-snapshot (function)
   (declare (dynamic-extent function))
@@ -766,8 +747,8 @@ shared raw template when available."
          (funcall *plpgsql-result-receiver* row t))
         ((eq (pg-routine-result-type *plpgsql-routine*) :record)
          (funcall *plpgsql-result-receiver*
-                  (make-sql-record :fields fields :values (copy-subquery-value row))))
-        (t (funcall *plpgsql-result-receiver* (copy-subquery-value (aref row 0))))))
+                  (make-sql-record :fields fields :values (copy-query-datum row))))
+        (t (funcall *plpgsql-result-receiver* (copy-query-datum (aref row 0))))))
 
 (defun plain-plpgsql-return-query-targets (query)
   "Return the raw targets of a SELECT with no sources or result modifiers."
@@ -894,12 +875,12 @@ A native setting lookup reads live session state without opening a query."
       (when (and targets
                  (every (lambda (target)
                           (let ((expr (getf target :expr)))
-                            (or (simple-routine-expression-p expr t)
+                            (or (simple-scalar-expression-p expr t)
                                 (and allow-bytea-literal-p (eq (first expr) :const)
                                      (eq (expr-type expr) :bytea))
                                 (and (native-plpgsql-setting-call-p expr)
                                      (every (lambda (argument)
-                                              (simple-routine-expression-p argument t))
+                                              (simple-scalar-expression-p argument t))
                                             (third expr))))))
                         targets))
         (let ((node (build-select-plan-tree prepared t nil)))
@@ -1405,7 +1386,7 @@ may specialize the syntax instead of using a loop-local projection."
       (mapcar (lambda (field) (list :type (second field) :typmod (third field)))
               (sql-record-fields value))
       fields "returned record type does not match expected record type")
-     (make-sql-record :fields fields :values (copy-subquery-value (sql-record-values value))))
+     (make-sql-record :fields fields :values (copy-query-datum (sql-record-values value))))
     (t (ereport "42804" "cannot return non-composite value from function returning composite type"))))
 
 (defun execute-plpgsql-return-next (ast)
@@ -1423,7 +1404,7 @@ may specialize the syntax instead of using a loop-local projection."
         (funcall *plpgsql-result-receiver*
                  (if *plpgsql-expected-record-fields*
                      (normalize-plpgsql-record-result value *plpgsql-expected-record-fields*)
-                     (copy-subquery-value
+                     (copy-query-datum
                       (plpgsql-cast-value value source (pg-routine-result-type *plpgsql-routine*) -1)))))))
 
 (defun reject-plpgsql-procedure-return-value (routine)
@@ -1449,9 +1430,9 @@ may specialize the syntax instead of using a loop-local projection."
            (throw *plpgsql-return-tag*
              (if (eq target :record)
                  (if (or (eq value +null+) (sql-record-p value))
-                     (copy-subquery-value value)
+                     (copy-query-datum value)
                      (ereport "42804" "cannot return non-composite value from function returning composite type"))
-                 (plpgsql-cast-value (copy-subquery-value value) source target -1))))))
+                 (plpgsql-cast-value (copy-query-datum value) source target -1))))))
       (expression (ereport "42804" "RETURN cannot have a parameter in a DO block"))
       (t (throw *plpgsql-return-tag* nil)))))
 
@@ -1949,9 +1930,9 @@ may specialize the syntax instead of using a loop-local projection."
                 (make-sql-record :fields (pg-routine-result-fields routine)
                                  :values (map 'vector
                                               (lambda (variable)
-                                                (copy-subquery-value (plpgsql-variable-value variable)))
+                                                (copy-query-datum (plpgsql-variable-value variable)))
                                               *plpgsql-result-variables*))
-                (copy-subquery-value (plpgsql-variable-value (first *plpgsql-result-variables*))))
+                (copy-query-datum (plpgsql-variable-value (first *plpgsql-result-variables*))))
             result)))))
 
 (defun execute-inline-plpgsql (stream ast &optional atomic-p)

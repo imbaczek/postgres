@@ -14,7 +14,7 @@
                            always (sql-grouping-value-equal-p old (query-sort-item-key item entry index))))
           (setf previous
                 (loop for (index . entry) in keys
-                      collect (copy-query-sort-value (query-sort-item-key item entry index))))
+                      collect (copy-query-datum (query-sort-item-key item entry index))))
           t)))))
 
 (defun make-unordered-distinct-on-reader (hash-input)

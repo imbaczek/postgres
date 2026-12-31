@@ -145,7 +145,7 @@ pack BMP keys and keep supplementary characters at full width."
         (make-join-memo-entry
          :key (cond (pack (map '(simple-array (unsigned-byte 16) (*)) #'char-code key))
                     ((sql-uuid-p key) (sql-uuid-from-octets (sql-uuid-bytes key)))
-                    (t (copy-query-sort-value key)))
+                    (t (copy-query-datum key)))
          :bytes (+ +join-memo-entry-overhead+ bytes))))))
 
 (defun join-memo-text-sample (entry allowance)
@@ -226,7 +226,7 @@ the column or omit the key entirely."
                (setf slot i)
                (incf bytes (+ +query-spill-cons-overhead+ 8)))
               ((join-memo-scalar-p value) (incf bytes (query-spill-value-size value)))
-              ;; COPY-QUERY-SORT-VALUE borrows UUID objects. Only the
+              ;; COPY-QUERY-DATUM borrows UUID objects. Only the
               ;; omitted column can safely refer to a reusable UUID.
               (t (return nil)))))))
 
@@ -236,8 +236,8 @@ the column or omit the key entirely."
       (let ((copy (make-array (length row) :initial-element nil)))
         (dotimes (i (length row) (cons slot copy))
           (unless (= i slot)
-            (setf (svref copy i) (copy-query-sort-value (svref row i))))))
-      (copy-query-sort-value row)))
+            (setf (svref copy i) (copy-query-datum (svref row i))))))
+      (copy-query-datum row)))
 
 (defun copy-join-memo-key (stored)
   "Restore an owned string or UUID from the cache. A previous writable result
@@ -260,7 +260,7 @@ may already have exposed the outer key to mutation."
 (defun replay-join-memo-row (row key entry borrow-p)
   "Fill the omitted column in a private vector. Writable results must also
 own the reconstructed key and all other mutable fields."
-  (let ((result (if borrow-p (copy-seq (cdr row)) (copy-query-sort-value (cdr row)))))
+  (let ((result (if borrow-p (copy-seq (cdr row)) (copy-query-datum (cdr row)))))
     (setf (svref result (car row)) (if borrow-p key (copy-join-memo-key (join-memo-entry-key entry))))
     result))
 
@@ -395,7 +395,7 @@ replay spool we need keyed lookups and never spill speculative results."
                                           (replay-join-memo-row row (aref current-left memo-offset)
                                                                 cached borrow-p))
                                          (borrow-p row)
-                                         (t (copy-query-sort-value row)))
+                                         (t (copy-query-datum row)))
                                    t nil nil (join-memo-entry-presence cached)))))
                      (sql-iterator-next right))
                (declare (ignore toast))

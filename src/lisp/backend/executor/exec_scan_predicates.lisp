@@ -87,17 +87,6 @@ Check the first byte before loading words, which skip shared UUID prefixes."
   (when (stringp constant)
     (make-text-span-comparison (make-octet-span-comparison (string->bytes constant) accept t))))
 
-(defun signed-integer-filter-operator (operator reversed-p)
-  "Return the predicate and, for an ordering comparison, its column-first operator.
-All three SQL widths use Lisp integers. EQL also compares bignums by value."
-  (flet ((order (name) (values (symbol-function name) name)))
-    (cond ((string= operator "=") #'eql)
-          ((string= operator "<>") (lambda (a b) (not (eql a b))))
-          ((string= operator "<") (order (if reversed-p '> '<)))
-          ((string= operator ">") (order (if reversed-p '< '>)))
-          ((string= operator "<=") (order (if reversed-p '>= '<=)))
-          ((string= operator ">=") (order (if reversed-p '<= '>=))))))
-
 (defun array-span-member-p (probe type page data end)
   "Search a validated span of packed non-NULL array elements.
 SQL-ARRAY-READ-FIXED-ELEMENT boxes large int8s and copies UUIDs. Compare

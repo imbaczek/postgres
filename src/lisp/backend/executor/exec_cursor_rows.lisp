@@ -183,7 +183,7 @@ A terminal consumer can request just the projected values."
              (setf done-p t boundary nil)
              (return-from pull nil))
            (when (and remaining (plusp remaining) (zerop (decf remaining)))
-             (setf boundary (map 'simple-vector #'copy-query-sort-value (funcall current-keys))))
+             (setf boundary (map 'simple-vector #'copy-query-datum (funcall current-keys))))
            (values row present-p origins projection presence))))
      (lambda ()
        (setf done-p t boundary nil)

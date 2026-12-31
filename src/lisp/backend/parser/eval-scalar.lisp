@@ -658,17 +658,6 @@ can reach the evaluator without a catalog signature and need input lookup."
         (scalar-builtin-for-call name arguments first-argument)
         (find-scalar-builtin-signature name signature))))
 
-(defun current-index-inline-mask (routine call binding)
-  "Keep omitted arguments unevaluated after a routine catalog change."
-  (when routine
-    (let ((original-mask (cdr binding)))
-      (if (= (car binding) (pg-routine-generation routine))
-          original-mask
-          (multiple-value-bind (admitted-p mask)
-              (portal-inline-sql-routine-p routine (third call))
-            (when (and admitted-p (= (logand mask original-mask) original-mask))
-              mask))))))
-
 (defun eval-index-inline-routine (call environment binding)
   "Skip unused index arguments while retaining the exact runtime routine identity."
   (let* ((routine (lookup-stored-routine-for-call call))

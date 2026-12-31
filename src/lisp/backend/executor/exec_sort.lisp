@@ -1027,7 +1027,7 @@ for a full run and fall back without evaluating input expressions again."
 (defun copy-sort-run-into-arena (items arena)
   ;; Batch allocations to avoid switching arenas for each item.
   (if arena
-      (call-in-query-sort-arena arena (lambda () (copy-query-sort-value items)))
+      (call-in-query-sort-arena arena (lambda () (copy-query-datum items)))
       items))
 
 (defun flush-query-sort-run (buffer arena)
@@ -1131,7 +1131,7 @@ that would need another pass must first write the remaining rows."
          (setf (query-sort-run-buffer-items buffer) nil
                (query-sort-run-buffer-spill-buffer buffer) nil)
          (setf items (sort-query-items (nreverse items) order))
-         (when arena (setf items (copy-query-sort-value items)))
+         (when arena (setf items (copy-query-datum items)))
          (values (make-sql-iterator (lambda () (when items (values (pop items) t))))
                  (if top-n-p :top-n-heap :in-memory)
                  (unless top-n-p items)))))))

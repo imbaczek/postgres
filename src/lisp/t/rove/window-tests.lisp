@@ -2255,8 +2255,8 @@
     (unit-check-property 'window-native-arguments-respect-filter)
   (let* ((query (first (parse-statements "SELECT sum(mod(abs(i),2)) OVER () FROM generate_series(1,2) s(i)")))
          (input (getf (first (getf (prepare-select query) :windows)) :input)))
-    (rove:ok (simple-routine-expression-p input t :native-integer-calls))
-    (rove:ok (= 1 (funcall (make-simple-routine-expression-evaluator input :row) #(-3)))))
+    (rove:ok (simple-scalar-expression-p input t :native-integer-calls))
+    (rove:ok (= 1 (funcall (bind-simple-scalar-expression input :row) #(-3)))))
   ;; NULL in the first position must not hide an error in the second.
   (rove:ok (signals-sqlstate-p "22012" (subquery-test-rows
                                         "SELECT sum(mod(NULL::integer, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)"))))

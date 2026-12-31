@@ -82,7 +82,7 @@
                       targets
                       (lambda ()
                         (dolist (row rows)
-                          (query-row-spool-append *dml-returning-spool* (copy-query-sort-value row)))
+                          (query-row-spool-append *dml-returning-spool* (copy-query-datum row)))
                         (finish-dml-command
                          output targets
                          (format nil "~a ~d"

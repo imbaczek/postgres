@@ -38,7 +38,7 @@ with a second argument of T. Only in-memory retention requires copying it."
                           (cond
                             ((and (null spool) (not first-row-p)
                                   (<= (compact-query-row-charge row wire-text-slots) memory-limit))
-                             (setf first-row (if borrowed-row-p (copy-subquery-value row) row)
+                             (setf first-row (if borrowed-row-p (copy-query-datum row) row)
                                    first-row-p t))
                             (t
                              (unless spool
@@ -48,7 +48,7 @@ with a second argument of T. Only in-memory retention requires copying it."
                                  (query-row-spool-append spool first-row #'spill)
                                  (setf first-row nil first-row-p nil)))
                              (query-row-spool-append spool row #'spill nil
-                                                     (when borrowed-row-p #'copy-subquery-value))))))))
+                                                     (when borrowed-row-p #'copy-query-datum))))))))
            (unless spool
              (return-from materialize-routine-set
                (make-sql-iterator
@@ -471,7 +471,7 @@ session zone at evaluation time, including on a resumed portal."
   "Prebind simple projections without evaluating unused CASE arms.
 A general expression anywhere in the target list keeps normal evaluation."
   (case (first expr)
-    ((:const :col :parameter) (make-simple-routine-expression-evaluator expr :row))
+    ((:const :col :parameter) (bind-simple-scalar-expression expr :row))
     (:func (bind-jsonb-constructor expr))
     (:concat
      (when (and (eq (expr-type expr) :text)
@@ -482,15 +482,15 @@ A general expression anywhere in the target list keeps normal evaluation."
                                        (member (expr-type (second item)) '(:int2 :int4 :int8))
                                        (arithmetic-projection-expression-p (second item))))))
                        (list (second expr) (third expr))))
-       (make-simple-routine-expression-evaluator expr :row)))
+       (bind-simple-scalar-expression expr :row)))
     (:case
         (let ((otherwise (and (third expr) (bind-scalar-target (third expr))))
               (clauses nil))
           (when otherwise
             (loop for (test value) in (second expr)
-                  for evaluate = (and (simple-routine-expression-p test t :row) (bind-scalar-target value))
+                  for evaluate = (and (simple-scalar-expression-p test t :row) (bind-scalar-target value))
                   unless evaluate do (return-from bind-scalar-target nil)
-                    do (push (cons (make-simple-routine-expression-evaluator test :row) evaluate) clauses))
+                    do (push (cons (bind-simple-scalar-expression test :row) evaluate) clauses))
             (setf clauses (nreverse clauses))
             (lambda (row)
               (loop for (test . evaluate) in clauses
@@ -498,7 +498,7 @@ A general expression anywhere in the target list keeps normal evaluation."
                       finally (return (funcall otherwise row)))))))
     (t
      (if (arithmetic-projection-expression-p expr)
-         (make-simple-routine-expression-evaluator expr :row)
+         (bind-simple-scalar-expression expr :row)
          (bind-temporal-projection expr)))))
 
 (defun bind-scalar-projection (targets)

@@ -138,7 +138,7 @@ presence remain borrowed and follow the ordinary copying rules."
          (copy-p (not (or (query-row-spool-output-stream spool)
                           (query-row-spool-hash-spill-p spool)))))
     (flet ((retained (value)
-             (if copy-p (copy-query-sort-value value) value)))
+             (if copy-p (copy-query-datum value) value)))
       (declare (inline retained))
       (let* ((payload (if owned-row-p row (retained row)))
              (item (cond ((replay-presence-pair-p store) (cons payload (retained presence)))
@@ -232,14 +232,14 @@ value to transfer the complete payload. Metadata remains borrowed."
        (values (cond ((or owned-p borrow-memory-p (eq row-mode :read-only)
                           (and row-mode (scalar-replay-row-p row))) row)
                      (copy-resident-row (funcall copy-resident-row row))
-                     (t (copy-query-sort-value row)))
+                     (t (copy-query-datum row)))
                t
                (when (and origins-p (not values-only-p))
                  (datum-origins-from-spill (second value)))
                nil
                (when (and presence-p (not values-only-p))
                  (let ((presence (if (replay-presence-pair-p store) (cdr value) (third value))))
-                   (if (or owned-p row-mode) presence (copy-query-sort-value presence)))))))))
+                   (if (or owned-p row-mode) presence (copy-query-datum presence)))))))))
 
 (defun check-query-replay-reader-options (store bookmark-p borrow-memory-p values-only-p)
   (let* ((spool (query-replay-store-spool store))

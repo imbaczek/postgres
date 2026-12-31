@@ -423,7 +423,7 @@ so arena-backed objects cannot outlive that call."
                (if seal-p
                    (replace elements input :start1 offset)
                    (loop for element across input for i from offset
-                         do (setf (aref elements i) (copy-query-sort-value element))))
+                         do (setf (aref elements i) (copy-query-datum element))))
                (incf offset (length input))))
         (if seal-p
             (progn (query-row-spool-seal spool) (map-query-row-spool spool #'append-input))
@@ -669,7 +669,7 @@ For supported strict ordered transitions the aggregate has one input."
              (when (> frequency mode-frequency)
                (setf mode last mode-frequency frequency)))))
        ;; The sort can own arena-backed values that expire when the iterator closes.
-       (copy-query-sort-value mode)))))
+       (copy-query-datum mode)))))
 
 (defun percentile-rank (fraction count continuous-p)
   "Return the one-based lower rank and interpolation weight for a non-NULL fraction."
@@ -713,7 +713,7 @@ For supported strict ordered transitions the aggregate has one input."
                                        (read-ordered-percentile-value ordered buffer))
              (let ((lower (read-ordered-percentile-value ordered buffer)))
                (if (zerop proportion)
-                   (copy-query-sort-value lower)
+                   (copy-query-datum lower)
                    (interpolate-ordered-percentile
                     lower (read-ordered-percentile-value ordered buffer) proportion)))))))))
 
@@ -746,7 +746,7 @@ For supported strict ordered transitions the aggregate has one input."
                                (incf row))
                       (setf (aref results index)
                             (if exact-p
-                                (copy-query-sort-value (if (= row rank) current previous))
+                                (copy-query-datum (if (= row rank) current previous))
                                 (interpolate-ordered-percentile previous current proportion))))))))
       (make-sql-array :element-type-id element-type :elements results
                       :dimensions (sql-array-dimensions fractions)
@@ -879,7 +879,7 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
                                                          (setf (aref result index) value))))
                           (map-query-row-spool-prefix
                            state (lambda (value index)
-                                   (setf (aref result index) (copy-query-sort-value value)))))
+                                   (setf (aref result index) (copy-query-datum value)))))
                       (make-sql-array :element-type-id (sql-array-element-type (getf descriptor :type))
                                       :elements result :dimensions (list (length result))
                                       :lower-bounds (list 1)))))
@@ -915,8 +915,8 @@ Decline the entire expression if a child needs the general evaluator."
   (when (member (expr-type expression) '(:int2 :int4 :int8 :bool))
     (flet ((bind-child (child) (bind-integer-aggregate-expression child window-input-p)))
       (cond
-        ((simple-routine-expression-p expression t (if window-input-p :native-integer-calls t))
-         (make-simple-routine-expression-evaluator expression :row))
+        ((simple-scalar-expression-p expression t (if window-input-p :native-integer-calls t))
+         (bind-simple-scalar-expression expression :row))
         ((eq (first expression) :case)
          (let ((otherwise (bind-child (third expression)))
                (branches (loop for (condition then) in (second expression)
@@ -994,7 +994,7 @@ Return a reader that checks FILTER before projecting a fresh row for the sort."
                  (mapcar (lambda (expression)
                            (case (first expression)
                              ((:col :const)
-                              (make-simple-routine-expression-evaluator expression :row))
+                              (bind-simple-scalar-expression expression :row))
                              (otherwise
                               (lambda (row) (eval-expr expression row)))))
                          arguments))

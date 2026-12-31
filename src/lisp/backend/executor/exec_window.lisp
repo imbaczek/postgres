@@ -156,7 +156,7 @@ Merge with an existing stage only when its keys and retained offset expressions 
                         (if *datum-origin-capture*
                             (eval-expr-with-origin expression environment *query-row-origins*)
                             (values (eval-expr expression environment) nil))
-                      (setf (aref values i) (copy-query-sort-value value))
+                      (setf (aref values i) (copy-query-datum value))
                       (when origins (setf (aref origins i) origin))))
     (values values origins)))
 
@@ -169,7 +169,7 @@ Aggregate values can still be shared across peers and need their own copy."
       (setf (aref result (getf function :slot))
             (case (getf function :kind)
               (:row-number position) (:rank rank) (:dense-rank dense)
-              (otherwise (prog1 (copy-query-sort-value (aref results aggregate-index))
+              (otherwise (prog1 (copy-query-datum (aref results aggregate-index))
                            (incf aggregate-index))))))))
 
 (defun window-pad-origins (origins width)
@@ -220,7 +220,7 @@ ordinary evaluation and a private copy if retained by the transition."
                       (read-value (cond ((null input) (constantly +null+))
                                         ((and (member (expr-type input) '(:int2 :int4 :int8))
                                               (bind-expression input)))
-                                        (t (lambda (row) (copy-query-sort-value (eval-expr input row)))))))
+                                        (t (lambda (row) (copy-query-datum (eval-expr input row)))))))
                  (if filter
                      (let ((test (or (bind-expression filter) (lambda (row) (aggregate-filter-passes-p filter row)))))
                        (lambda (row)
@@ -317,7 +317,7 @@ still denotes a single peer group for RANK and DENSE_RANK."
       (setf (window-transition-position transition) 0
             (window-transition-rank transition) 1
             (window-transition-dense transition) 1
-            (window-transition-partition-key transition) (copy-query-sort-value partition-key)))
+            (window-transition-partition-key transition) (copy-query-datum partition-key)))
     (let ((position (incf (window-transition-position transition))))
       (when (and peer-key (> position 1))
         (destructuring-bind (rank dense)
@@ -326,7 +326,7 @@ still denotes a single peer group for RANK and DENSE_RANK."
           (setf (window-transition-rank transition) rank
                 (window-transition-dense transition) dense))))
     (when peer-key
-      (setf (window-transition-peer-key transition) (copy-query-sort-value peer-key)))
+      (setf (window-transition-peer-key transition) (copy-query-datum peer-key)))
     (when aggregates (step-window-aggregates transition aggregates environment))
     (values (window-transition-position transition)
             (window-transition-rank transition) (window-transition-dense transition))))

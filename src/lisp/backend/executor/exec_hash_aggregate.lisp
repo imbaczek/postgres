@@ -126,7 +126,7 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
         (spill-count 0))
     (labels ((make-state (values origins environment)
                (let ((state (if retain-row-p
-                                (cons (copy-query-sort-value environment) nil)
+                                (cons (copy-query-datum environment) nil)
                                 (cons (coerce values 'vector)
                                       (make-array count :initial-element 0)))))
                  (push state group-order)
@@ -162,7 +162,7 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
                               (query-spill-write-record spill-stream (hash-aggregate-spill-record environment))
                               (incf spill-count))
                             (let ((new-state (make-state values origins environment)))
-                              (setf (gethash (if retain-row-p (copy-query-sort-value key) key) groups)
+                              (setf (gethash (if retain-row-p (copy-query-datum key) key) groups)
                                     new-state)
                               (incf memory-used entry-size)
                               (increment-hash-aggregate-counts (cdr new-state) count environment count-slot))))))))))

@@ -44,7 +44,7 @@
   ;; COPY-P detaches the environment; otherwise the frame borrows it.
   ;; Presence is always detached, or known empty when CAPTURE-P is false.
   (let ((frame (cons (if copy-p
-                         (map 'vector #'copy-subquery-value environment)
+                         (map 'vector #'copy-query-datum environment)
                          environment)
                      (make-hash-table :test #'eq))))
     (setf (gethash +subquery-frame-presence-key+ (cdr frame))

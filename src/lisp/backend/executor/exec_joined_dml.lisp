@@ -286,7 +286,7 @@ INTEGER-ONLY-P requires the batch integer qualification proof for EXPRESSION."
   (case (first expression)
     (:binop (or (prepared-row-comparison expression)
                 (prepared-temporal-row-comparison expression)
-                (when integer-only-p (make-simple-routine-expression-evaluator expression :row))))
+                (when integer-only-p (bind-simple-scalar-expression expression :row))))
     ((:bool :const)
      (when integer-only-p
        (let ((value (second expression)))
