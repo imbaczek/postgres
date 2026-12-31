@@ -76,6 +76,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Promotion validation](STORAGE-BACKENDS.md#p32--promotion-validation) · [Indexed writes and remaining costs](BENCHMARKING-writes.md#p32-indexed-insert-publication)
 
+## P33 — Backend modules and execution
+
+[Module guide](MODULES.md) · [Paired measurements and remaining costs](BENCHMARKING-refactor.md)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

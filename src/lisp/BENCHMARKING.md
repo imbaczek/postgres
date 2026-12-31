@@ -2,6 +2,12 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P33 backend refactor
+
+The [paired results](BENCHMARKING-refactor.md) compare P32 and P33 on
+the same SQL, startup and recovery workloads. The [module guide](MODULES.md)
+shows which code each workload exercises.
+
 ## P32 promotion and commit WAL
 
 * [Promotion validation](STORAGE-BACKENDS.md#p32--promotion-validation)

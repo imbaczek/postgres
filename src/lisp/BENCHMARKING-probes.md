@@ -110,7 +110,7 @@ every switch to a particular lock.
 
 [PostgreSQL](../backend/replication/logical/logicalctl.c#L290)
 applies pending logical decoding updates at transaction end.
-[Backend cleanup](backend/access/transam/xact-lifecycle.lisp#L199)
+[Backend cleanup](backend/access/transam/xact-lifecycle.lisp#L159)
 now skips the XID mutex only on the owning thread when it has no
 real or retained XID, no pending change and a valid cache matching
 the current reporting generation, bit and storage identity. The
@@ -287,7 +287,7 @@ index joins with 64 kB work memory. Both use a nested loop with
 800 outer rows and 546 matches. Over 6,000 executions per case,
 leaf lower bounds and plain branch searches together accounted for
 6.2% and 6.9% of CPU samples respectively. The executor already
-[reuses the leased root and predicts interior leaf positions](backend/access/btree/btree.lisp#L1651).
+[reuses the leased root and predicts interior leaf positions](backend/access/btree/btequal.lisp#L184).
 
 On CPU 9 alternate the original and trial functions in ten ABBA
 blocks per case and batch size. Each trial starts a fresh server.
@@ -452,7 +452,7 @@ These counts measure contention frequency.
 The [C lookup](../backend/access/transam/transam.c)
 remembers the last terminal transaction status across calls.
 
-[Prepared probes](backend/executor/exec_cursor.lisp) can reuse the
+[Prepared probes](backend/executor/exec_cursor_probe.lisp) can reuse the
 [bounded visibility cache](backend/access/transam/clog.lisp) after
 finding a TID under a current shared B-tree lease. The branch token
 must still be valid and the CLOG stream must match. Only committed
@@ -1358,7 +1358,7 @@ against `e38255571ed` with both server startup orders and reversed type
 order. Like PostgreSQL's [_bt_getroot](../backend/access/nbtree/nbtpage.c),
 reuse routing information only while it can be validated. A shared
 index lease excludes structural writers during traversal. Between
-leases the [session cache](backend/access/btree/btree.lisp) checks
+leases the [session cache](backend/access/btree/btequal.lisp) checks
 the storage generation and a token revoked before staging any WAL
 page. It copies at most one root and 32 internal pages (264 KiB)
 for one index per session. Leaves still use ordinary page reads.
@@ -3429,7 +3429,7 @@ once for hashing and boxed it again when filling the scan row.
 PostgreSQL retains the outer tuple slot and hash in
 [ExecHashJoinImpl](../backend/executor/nodeHashjoin.c). On a resident
 integer bucket hit pg-lisp now fills the scan row around the decoded
-key. The [page reader](backend/executor/exec_cursor.lisp) can accept
+key. The [page reader](backend/executor/exec_index_iterator.lisp) can accept
 that complete row directly. The join still rechecks equality and any
 residual condition. UUID hashes read raw octets and still require
 ordinary decoding on a hit.

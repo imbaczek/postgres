@@ -47,6 +47,11 @@
   now checks each retained extent once per handoff. [Indexed INSERTs](BENCHMARKING-writes.md#p32-indexed-insert-publication)
   can log bounded changes against a completed full image and recover after
   losing the home pages.
+- **P33, backend modules.** Separated planning, execution, storage and
+  recovery by [resource ownership](MODULES.md). Shared cursor, projection
+  and cleanup code and isolated allocation-free sort kernels.
+  [Paired measurements](BENCHMARKING-refactor.md) cover builds, SQL,
+  memory use and recovery.
 - **Storage, replication and HA.** Completed the recorded WAL publication,
   acknowledgment and shutdown work, retained-root ownership checks, and
   reseed preparation and handoff milestones. See the [HA roadmap](PHYSICAL-HA.md)

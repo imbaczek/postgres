@@ -33,7 +33,7 @@ and [index insertion](../backend/access/nbtree/nbtinsert.c#L1384) separately.
 With full page writes enabled, its [ordinary image decision](../backend/access/transam/xloginsert.c#L682)
 compares the page LSN to the redo pointer. The native engine must also
 be able to reconstruct the result after losing a home page. It already
-[proves completed full images](backend/storage/wal-recovery.lisp#L410)
+[proves completed full images](backend/storage/wal-recovery.lisp#L409)
 for sparse DELETE and VACUUM.
 
 ### What changed
@@ -244,7 +244,7 @@ and its absence on the disconnected standby.
 
 In the [three-server logical test](t/logical-replication.sh), a killed
 subscriber's slot still showed `active = true` with 147,758 bytes retained.
-The [sender](backend/replication/protocol.lisp#L937) can be between keepalives
+The [sender](backend/replication/logical-sender.lisp#L139) can be between keepalives
 when the client exits. The test now waits for publisher-side release before
 creating the backlog. It still requires a positive retained range, unchanged
 subscriber progress, and identical rows after reconnect.
@@ -1449,7 +1449,7 @@ restart. Evidence is in `../pg-ha-artifacts/pg-writer-fence.Q4LcCx`.
 On `7a339349ec3`, 79 of 261 mixed transaction CPU samples included WAL
 commit. Allocation profiles identified both the contiguous record copy
 and an 8 KiB apply workspace. Like [C WAL insertion](../backend/access/transam/xlog.c),
-the [primary writer](backend/storage/wal-core.lisp) can assemble one
+the [primary writer](backend/storage/wal-output.lisp) can assemble one
 contiguous record. It reserves 32 bytes before the payload, fills the
 header and checksum in place, then reuses that space for spool metadata.
 The publication pressure estimate includes that reservation. Scalar apply
@@ -1494,7 +1494,7 @@ diagnostics leave Suite v1 unchanged.
 ## P01 inline character counts
 
 Following PostgreSQL's [text_length](../backend/utils/adt/varlena.c),
-the [heap reader](backend/access/heap/heapam.lisp) can count UTF-8
+the [heap reader](backend/access/heap/heap_varlena.lisp) can count UTF-8
 characters directly in plain or decompressed bytes. The
 [planner](backend/executor/exec_plan_access.lisp) requires exclusive
 use of the column by native character counts. A filter that reads the
@@ -1527,7 +1527,7 @@ Control peaks reached 164,568 KiB on Lisp and 29,808 KiB on C.
 
 ## P01 compact payload decoding
 
-The [heap reader](backend/access/heap/heapam.lisp) uses the existing
+The [heap reader](backend/access/heap/heap_varlena.lisp) uses the existing
 [compact decoder](backend/libpq/pqcomm.lisp) for decompressed and
 detoasted text, varchar and JSON. ASCII values occupy base strings.
 Larger multibyte spans now use the same exact-size allocation as short
@@ -1912,7 +1912,7 @@ expect private mutable bytes. After checking transaction replacements,
 WAL and deferred writes, [SMGR](backend/storage/smgr.lisp) can now
 detach a clean vector while holding the storage lock. A registered
 reader prevents the transfer. The writer then reads a separate copy
-from disk. The [WAL reader](backend/storage/wal-core.lisp) returns
+from disk. The [WAL reader](backend/storage/wal-page-apply.lisp) returns
 unused scratch to the transaction pool.
 
 [Publication](backend/storage/wal-page-publication.lisp) still waits
@@ -2738,7 +2738,7 @@ used two fresh servers per arm in opposite orders.
 Like [mdwritev](../backend/storage/smgr/md.c), the transaction
 [publication path](backend/storage/wal-page-publication.lisp)
 writes contiguous blocks with a bounded vector. The
-[WAL reader](backend/storage/wal-core.lisp) stops the run before a
+[WAL reader](backend/storage/wal-page-apply.lisp) stops the run before a
 different relation, fork, nonadjacent block, gap or compressed image.
 It allocates restoration scratch on demand. A selected split fault
 point still observes one scalar write at a time through the selected
@@ -3015,7 +3015,7 @@ Each slot recorded the relation and block, full image address and
 tuple boundary, last published page LSN and upper boundary, a
 diagnostic suffix checksum and the pending input LSN. A collision
 loses reuse. Capture the old page LSN at plain insertion because
-[dirty staging](backend/storage/wal-core.lisp) clears it. An early
+[dirty staging](backend/storage/wal-dirty-pages.lisp) clears it. An early
 probe saw three changed suffixes after a plain insert in a batch.
 Clear the pending evidence on any other main-fork write, including
 splits and rebuilds. Require a matching previous LSN, decreasing
@@ -3085,11 +3085,11 @@ the verification reads.
 
 ## Preserving the leaf insertion history
 
-[Plain inserts and rightmost runs](backend/access/btree/btree.lisp)
+[Plain inserts and rightmost runs](backend/access/btree/btinsert.lisp)
 can add items without changing the existing tuple area. PostgreSQL's
 [leaf redo](../backend/access/nbtree/nbtxlog.c) likewise distinguishes
 plain inserts from posting-list changes. Capture the old page LSN
-under the WAL batch lock before [dirty staging](backend/storage/wal-core.lisp)
+under the WAL batch lock before [dirty staging](backend/storage/wal-dirty-pages.lisp)
 clears it. On further plain inserts, inherit it from the exact private
 or shared dirty reference. A rewrite, split or pending publication
 boundary clears the hint. A queued dirty page lacks the stamp already
@@ -3319,7 +3319,7 @@ tmpfs took 274.5 s over 315.0 s, including a 25.5 s warmup and about
 ## Packed B-tree page searches
 
 The int8 profile attributed 5.8% of hit samples and 1.6% of miss
-samples directly to [binary search](backend/access/btree/btree.lisp).
+samples directly to [binary search](backend/access/btree/btsearch.lisp).
 These are small samples (484 and 364 respectively) at pipeline depth
 32. As in PostgreSQL's [_bt_binsrch](../backend/access/nbtree/nbtsearch.c),
 the comparator is on every step of the search. Tell SBCL once that

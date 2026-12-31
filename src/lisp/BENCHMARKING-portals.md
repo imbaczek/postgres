@@ -347,7 +347,7 @@ include repeated connections and three additional holdouts.
 
 PostgreSQL's [_bt_returnitem](../backend/access/nbtree/nbtsearch.c)
 copies the next heap TID from the current page position into the scan
-descriptor. The [Lisp cursor](backend/access/btree/btree.lisp) now consumes
+descriptor. The [Lisp cursor](backend/access/btree/btequal.lisp) now consumes
 the list of decoded TIDs directly. It shares the unread suffix with clones
 and returns a fresh pair so callers cannot change another cursor's results.
 A single child needs only a pending block and level. A vector of candidate
@@ -1012,7 +1012,7 @@ from 24.36 to 21.80 µs. Process read calls per hit fell from 2.54 to
 limit remains 512 pages.
 
 Like [_bt_binsrch](../backend/access/nbtree/nbtsearch.c), the
-[Lisp binary search](backend/access/btree/btree.lisp) reads the line
+[Lisp binary search](backend/access/btree/btsearch.lisp) reads the line
 pointer count once from the page it holds. It inlines the comparator
 and slot accessors in this loop. Each comparison still checks whether
 the slot is live and validates the key and item boundaries. A non-live
@@ -1292,7 +1292,7 @@ made three.
 
 As in [ExecScanExtended](../include/executor/execScan.h), a scan can
 filter and project on the way to its consumer. The
-[Lisp mapper](backend/executor/exec_cursor.lisp) takes exclusive ownership
+[Lisp mapper](backend/executor/exec_cursor_rows.lisp) takes exclusive ownership
 of its input and replaces only the pull function. Its original close
 and release callbacks remain registered. The caller checks interrupts
 on entry and the mapper checks again before pulling after a rejected
@@ -1500,7 +1500,7 @@ profiles and per-sample results.
 
 ## Index equality rechecks and mixed integer widths
 
-The [heap reader](backend/executor/exec_cursor.lisp) already retains its
+The [heap reader](backend/executor/exec_index_iterator.lisp) already retains its
 last page. In the [four-candidate int4 workload](#prepared-index-scans-with-integer-filters),
 3,000 lookups constructed 3,031 heap visibility readers and acquired
 9,048 pages including index pages. These counts stayed fixed across the
@@ -1512,7 +1512,7 @@ It does so after checking the admitted path and this execution's key.
 It follows only AND branches and leaves the original tree intact for
 suspended portals, fallback plans and specialized filter selection.
 
-A separate [planner change](backend/executor/exec_scan_paths.lisp)
+A separate [planner change](backend/executor/exec_index_paths.lisp)
 allows all six mixed integer widths for parameterized equality, matching
 the [integer_ops family](../include/catalog/pg_amop.dat). The
 [key encoder's caller](backend/executor/exec_index_scan.lisp) rules out

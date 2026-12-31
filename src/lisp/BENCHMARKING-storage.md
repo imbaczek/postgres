@@ -165,7 +165,7 @@ to check all 868 observations against the logs.
 At `64ca12c7fb3`, constructing readers accounted for 42% and 41% of
 allocation samples in the ordered varchar bounded sort and join. Like
 [heap_prepare_pagescan](../backend/access/heap/heapam.c), the
-[sequential scan](backend/executor/exec_cursor.lisp) can keep its scan
+[sequential scan](backend/executor/exec_scan_iterator.lisp) can keep its scan
 state and refresh the current page. Each move resets visibility proofs,
 line positions, the predicate and wire projection. The scan-wide terminal
 transaction cache survives. The reader releases its reference to the
@@ -382,7 +382,7 @@ partially filled page could be published, read back and published
 again. PostgreSQL's [ATRewriteTable](../backend/commands/tablecmds.c)
 keeps bulk insertion state across rows.
 
-The [heap writer](backend/access/heap/heapam.lisp) now owns a
+The [heap writer](backend/access/heap/heap_insert.lisp) now owns a
 replacement page until the next tuple needs another page. Each tuple
 is copied before the caller reuses its buffer. On overflow, search
 the free space map if an earlier page might fit this row. Only the
@@ -1513,7 +1513,7 @@ read packed heap values directly and require no spill.
 
 ### Scalar reductions over array predicates
 
-The [executor](backend/executor/exec_cursor.lisp) can now use the same
+The [executor](backend/executor/exec_scan_predicates.lisp) can now use the same
 packed containment and overlap predicates for row scans, COUNT(*) and
 plain aggregates sharing one integer input. The scalar scan checks
 visibility, tests the array and reads the integer directly from the
@@ -1809,7 +1809,7 @@ rollback, concurrent child updates, and crash recovery.
 
 [PostgreSQL's bounded sorter](../backend/utils/sort/tuplesort.c)
 discards candidates that cannot beat the worst retained tuple. A
-[fixed-width scan](backend/executor/exec_cursor.lisp) can make that
+[fixed-width scan](backend/executor/exec_scan_reader.lisp) can make that
 decision before decoding the rest of a canonical tuple. For a single
 signed integer key, later equal keys lose the stable arrival-order tie.
 NULLs and noncanonical layouts still reach the collector. Spill clears

@@ -6,8 +6,12 @@
 
 The tables below describe `62fc2f9ec22`, including automatic maintenance
 and the catalog and visibility changes since the original proposal.
-They are an audit of the starting point. Changes to each boundary belong
-in the [milestone record](TODO-concurrency.md).
+The table labels retain the file names at the time of the audit. Links
+lead into the current tree. Some rows now span several modules. For
+example, the former scalar evaluator's catalog checks live in
+[SQL system functions](backend/utils/adt/sql-system.lisp) and its routine
+cache in [call execution](backend/executor/exec_expr_calls.lisp).
+Changes to each boundary belong in the [milestone record](TODO-concurrency.md).
 
 | Resource | What ownership guarantees | Acquisition and handoff |
 |---|---|---|
@@ -88,9 +92,9 @@ macros binding ownership for their users.
 | [executor/exec_toast](backend/executor/exec_toast.lisp) | Retire external heap values under the TOAST index writer. | **W** `delete-toast-pointers` |
 | [executor/exec_vacuum](backend/executor/exec_vacuum.lisp) | Revalidate the ANALYZE target after manual VACUUM. | **WW** `analyze-relation-after-vacuum` |
 | [parser/analyze-builtin-calls](backend/parser/analyze-builtin-calls.lisp) | Sequence target validation under a possibly nested read. | **I** `check-sequence-function-relation` |
-| [parser/analyze-builtins](backend/parser/analyze-builtins.lisp) | Catalog description rows. | **W** `sql-description-rows` |
+| [parser/analyze-builtins](backend/catalog/pg-description.lisp) | Catalog description rows. | **W** `sql-description-rows` |
 | [parser/analyze-expressions](backend/parser/analyze-expressions.lisp) | Routine and regproc lookup, visibility and function deparsing. | **I** `sql-stored-routine-by-oid`, `sql-regproc-input`, `sql-regproc-output`<br>**W** `sql-native-function-deparsed-body`, `sql-function-is-visible` |
-| [parser/eval-scalar](backend/parser/eval-scalar.lisp) | Logical schema and replica identity, sequence and routine lookup. | **W** `sql-logical-replica-identity-columns`, `sql-logical-publication-definition`, `sql-logical-table-definition`, `sql-logical-sequence-state`, `sql-logical-replication-bootstrap`<br>**I** `sql-currval`, `sequence-call-target`, `fill-select-stored-routine-cache` |
+| [parser/eval-scalar](backend/utils/adt/sql-system.lisp) | Logical schema and replica identity, sequence and routine lookup. | **W** `sql-logical-replica-identity-columns`, `sql-logical-publication-definition`, `sql-logical-table-definition`, `sql-logical-sequence-state`, `sql-logical-replication-bootstrap`<br>**I** `sql-currval`, `sequence-call-target`, `fill-select-stored-routine-cache` |
 | [replication/logical-retention](backend/replication/logical-retention.lisp) | Finish slot recycling after any waits. | **W** `wal-finish-slot-recycling-work` |
 | [replication/physical-backup-lease-allocation-authority](backend/replication/physical-backup-lease-allocation-authority.lisp) | Lease allocation and WAL retention authority. | **W** `physical-backup-lease-allocation-publish` |
 | [replication/physical-backup-lease-allocation-operations](backend/replication/physical-backup-lease-allocation-operations.lisp) | Follow handoff reservation and cancellation. | **W** `physical-backup-lease-follow-prepare`, `physical-backup-lease-follow-cancel` |
@@ -170,7 +174,7 @@ position or origin. A file can appear in both tables.
 | [commands/vacuum](backend/commands/vacuum.lisp) | **B** `vacuum-full-copy-tuple` |
 | [executor/exec_catalog_stage](backend/executor/exec_catalog_stage.lisp) | **M** `admit-staged-catalog-change` |
 | [executor/exec_constraints](backend/executor/exec_constraints.lisp) | **M** `check-stored-routine-expression-publication` |
-| [parser/eval-scalar](backend/parser/eval-scalar.lisp) | **M** `sql-current-wal-lsn` |
+| [parser/eval-scalar](backend/utils/adt/sql-system.lisp) | **M** `sql-current-wal-lsn` |
 | [postmaster/postmaster](backend/postmaster/postmaster.lisp) | **M** `unregister-backend`, `prepare-postmaster-shutdown` |
 | [postmaster/walwriter](backend/postmaster/walwriter.lisp) | **M** `require-primary-wal-writer-retired`, `settle-stopped-primary-wal-writer`, `primary-wal-writer-step`, `finish-primary-wal-writer`, `start-primary-wal-writer`, `stop-primary-wal-writer`<br>**F** `primary-wal-writer-background-step` |
 | [replication/logical-retention](backend/replication/logical-retention.lisp) | **M** `wal-request-recycling-owner-termination`, `wal-finish-pending-slot-recycling`, `wal-lost-replication-slots`, `wal-drop-replication-slot`, `wal-release-replication-slot-owner`, `call-with-logical-replication-slot`, `register-exported-logical-snapshot`, `request-lost-slot-owner-termination`, `slot-cleanup-current-backend-p`<br>**K** `wal-finish-slot-recycling-work`, `wal-remove-checkpointed-segments` |
@@ -226,7 +230,7 @@ position or origin. A file can appear in both tables.
 | [replication/physical-backup-lease-startup](backend/replication/physical-backup-lease-startup.lisp) | **F** `physical-backup-lease-finish-closing`, `physical-backup-lease-handoff`, `physical-backup-lease-reconcile-startup` |
 | [replication/physical-backup-lease-store](backend/replication/physical-backup-lease-store.lisp) | **F** `physical-backup-lease-publish` |
 | [replication/physical-backup-lease-wire](backend/replication/physical-backup-lease-wire.lisp) | **KKK** `physical-backup-lease-wire-preflight`<br>**M** `physical-backup-lease-follow-prepare-snapshot` |
-| [replication/physical-bootstrap](backend/replication/physical-bootstrap.lisp) | **M** `physical-bootstrap-check-export-slot`, `sql-read-logical-slot-state` |
+| [replication/physical-bootstrap](backend/replication/physical-backup-copy.lisp) | **M** `physical-bootstrap-check-export-slot`, `sql-read-logical-slot-state` |
 | [replication/physical-export-origin](backend/replication/physical-export-origin.lisp) | **K** `physical-export-origin-load`, `physical-export-origin-reserve`, `physical-export-origin-note-image`<br>**M** `physical-export-origin-release-reservation`, `physical-export-origin-list`<br>**F** `physical-export-origin-initialize`, `physical-export-origin-forget` |
 | [replication/physical-follow-anchor](backend/replication/physical-follow-anchor.lisp) | **K** `physical-source-follow-reserve`, `physical-source-follow-ready`, `physical-source-follow-release-checked`, `physical-source-bootstrap-release`<br>**M** `physical-follow-pin-proof-digest`, `physical-source-follow-no-eor-anchor`, `physical-source-follow-descendant-anchor`, `physical-source-follow-existing-anchor`<br>**MM** `physical-follow-pin-check-suffix` |
 | [replication/physical-origin-proof](backend/replication/physical-origin-proof.lisp) | **M** `call-with-physical-origin-proof-claim`, `physical-origin-proof-recheck`, `physical-origin-proof-run`, `physical-rewind-origin-capture`, `physical-rewind-origin-discovery-row` |
@@ -238,7 +242,7 @@ position or origin. A file can appear in both tables.
 | [replication/physical-source](backend/replication/physical-source.lisp) | **F** `physical-source-pin-create`, `physical-source-confirm-receipt`<br>**K** `physical-source-pin-bind-manifest`, `physical-source-pin-release` |
 | [replication/physical-stream](backend/replication/physical-stream.lisp) | **M** `start-native-physical-backup`, `physical-follow-prepare-row`, `physical-source-acquire-sender`, `physical-source-release-sender`, `physical-source-sender-floor`, `physical-source-read-next`, `physical-source-prove-range`<br>**F** `physical-source-confirm-feedback`, `physical-source-confirm-xmin` |
 | [replication/protocol](backend/replication/protocol.lisp) | **M** `identify-replication-system`, `validate-stream-status`, `start-logical-replication` |
-| [replication/standard](backend/replication/standard.lisp) | **M** `standard-stream-check` |
+| [replication/standard](backend/replication/standard-feedback.lisp) | **M** `standard-stream-check` |
 | [replication/walsender-shutdown](backend/replication/walsender-shutdown.lisp) | **M** `wal-sender-check-shutdown-released` |
 | [storage/bufmgr](backend/storage/bufmgr.lisp) | **P** `call-with-replacement-page-lock`, `buf-acquire-read-page`, `buf-cached-index-meta` |
 | [storage/wal-archive](backend/storage/wal-archive.lisp) | **MM** `wal-archive-attempt`, `wal-archive-clean-retired-status`<br>**M** `wal-archive-refresh-primary-scan`, `wal-archive-next-primary-item` |
@@ -606,6 +610,27 @@ registration or find the mutex busy. Keep the pending flag and the
 bounded interrupt poll. A missed notification can still cost about
 100 ms. Cancellation never grants a lock or removes a dependency on
 behalf of another thread.
+
+## Shutdown during reload
+
+A backend can reach EOF while a reload has closed admission. Once the
+[connection handler](backend/tcop/connection.lisp) starts teardown,
+[administrative termination](backend/utils/backend-wait.lisp) can wake
+it without unwinding its cleanup. Ordinary termination still waits for
+admission. Fast shutdown wakes the entire gate, including connections
+that have yet to register. Check for shutdown before admission and after
+each wake. Leave the gate mutex before handing an open transaction to
+[the main thread](backend/postmaster/postmaster.lisp). It retires those
+transactions after clients drain and before the shutdown checkpoint.
+A frozen physical sender keeps its designated shutdown lane.
+
+[C defers interrupts during process exit](../backend/storage/ipc/ipc.c#L166)
+and [checks for blocked client writes](../backend/tcop/postgres.c#L561).
+The Lisp server gives a selected error one second to reach the socket,
+including the final flush. Repeated termination requests cannot replace
+that response. An ordinary final flush remains interruptible. Close the
+stream without retrying an interrupted write, unregister the backend,
+then release the connection slot.
 
 ## B-tree lease admission
 

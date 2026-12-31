@@ -1242,7 +1242,7 @@ Synchronous publication limits throughput in the measured
 write-heavy workloads. The C
 [flush path](../backend/access/transam/xlog.c#L2934) can cover
 records other backends already inserted. The Lisp
-[publication lock](backend/storage/wal-transaction-publication.lisp#L124)
+[publication lock](backend/storage/wal-transaction-publication.lisp#L130)
 covers admission to publication, flush, CLOG, callbacks, home writes
 and completion. A flush cannot include the commit record of a
 writer still waiting to enter that section. Sharing more flushes
@@ -1491,7 +1491,7 @@ build. The queue wrote 3,119 more heap images and 4,198 more index
 images. Together the images account for 99.9% of the extra 60,274,008
 WAL bytes. Summed across runs, both builds touched the same number
 of distinct pages and split 209 times. Pages appeared in more commits.
-[WAL publication](backend/storage/wal-core.lisp) can collect other
+[WAL publication](backend/storage/wal-transaction-publication.lisp) can collect other
 writers' dirty pages. Commits with no dirty images left to encode
 fell from 1,335 to 16. In all 48 runs including the four-client
 control, every committed XID appeared in the contributor tags before

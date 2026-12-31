@@ -6,7 +6,9 @@ deliberately small SQL subset. It mirrors PostgreSQL's directory shape and
 function names (`tcop`, `libpq`, `access/heap`, `access/nbtree`, `access/transam`,
 `storage`, `catalog`, `parser`, `executor`) but implements only the MVP paths.
 
-It is an educational port, not a production database. See "Known gaps" below.
+This is an educational port. Avoid production use. See "Known gaps" below.
+The [backend guide](MODULES.md) follows SELECT, index construction and
+VACUUM through the source and explains where each resource is owned.
 
 ## Requirements
 
@@ -363,6 +365,9 @@ binds an AF_UNIX socket and `chmod`s the node to `0700`. Its parent directory
 must already be owned by the server user and have mode `0700`. Either or both
 may be given. A clean shutdown removes the Unix socket. After an unclean exit,
 remove the stale socket path manually before restarting.
+On Linux keep the full socket pathname below 108 bytes. For tests that
+create nested nodes, use a short private `TMPDIR`. A longer name can be
+truncated at bind time and cause `chmod` to fail on the requested path.
 
 Then connect with any line-oriented client. Over TCP:
 

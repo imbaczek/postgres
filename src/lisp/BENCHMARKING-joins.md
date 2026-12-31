@@ -700,7 +700,7 @@ On `84dbd4ce25b`, binary expression evaluation accounted for 207 of
 41 in decimal division. The sort comparator accounted for three and
 numeric text encoding for 19. [C expression setup](../backend/executor/execExpr.c)
 selects a strict two-argument step for eligible functions.
-The [Lisp evaluator](backend/parser/eval-expression.lisp) now uses the
+The [Lisp evaluator](backend/executor/exec_expr.lisp) now uses the
 analyzed operand and result types to reach numeric and floating-point
 arithmetic before testing unrelated operators. Both arguments still run
 before the NULL check. Operand checks keep overloaded subtraction on
@@ -918,7 +918,7 @@ Runs overlapped other work on separate cores. See supplemental archive
 
 The 4 MiB allocation profile attributed 1,096 of 8,290 sampled
 regions to vector copies from `window-output-item`. A terminal
-[sort](backend/executor/exec_cursor.lisp) can consume an input row
+[sort](backend/executor/exec_cursor_sort.lisp) can consume an input row
 before the next pull, as in [ExecSort](../backend/executor/nodeSort.c).
 For bare LEAD and LAG targets the [window reader](backend/executor/exec_cursor_window.lisp)
 now hands it a fresh target vector and a borrowed input row.
@@ -1296,7 +1296,7 @@ These supplemental queries leave Suite v1 unchanged.
 
 ## P02 and P06 stacked window ordering
 
-After frame normalization, [adjacent window stages](backend/executor/exec_window.lisp)
+After frame normalization, [adjacent window stages](backend/executor/exec_window_group.lisp)
 can use the same order when the later partition and peer keys match
 a prefix of the earlier ones. Check the projected slots, direction
 and NULL placement. Keep separate frame transitions and output slots.
@@ -2128,7 +2128,7 @@ scripts, raw records and test logs.
 
 ## Counting duplicate and unequal integer keys
 
-The [range counter](backend/executor/exec_cursor.lisp) can now count
+The [range counter](backend/executor/exec_nestloop.lisp) can now count
 computed integer equality and `<>` after one complete inner replay.
 It sorts non-NULL int8 keys once. Two binary searches locate the first
 and last boundaries of the equal group. For `<>`, subtract the size
@@ -3224,7 +3224,7 @@ KiB Lisp and 28,252 KiB C. These diagnostics leave Suite v1 unchanged.
 
 ## Counting integer ranges in nested loops
 
-For an eligible inner join feeding COUNT(*), the [iterator](backend/executor/exec_cursor.lisp)
+For an eligible inner join feeding COUNT(*), the [iterator](backend/executor/exec_nestloop.lisp)
 checks the first outer row against every inner row in the usual
 [nested-loop order](../backend/executor/nodeNestloop.c). For a single
 integer inequality with independent operands, later outer rows can
@@ -5427,7 +5427,7 @@ took about 14 ms at 4 MB.
 [ExecNestLoop](../backend/executor/nodeNestloop.c) rescans its inner
 plan for each outer row. [ExecReScanMaterial](../backend/executor/nodeMaterial.c)
 can rewind the same [tuplestore](../backend/utils/sort/tuplestore.c)
-when parameters have not changed. The [Lisp nested loop](backend/executor/exec_cursor.lisp)
+when parameters have not changed. The [Lisp nested loop](backend/executor/exec_cursor_join.lisp)
 now requests compact records for its unparameterized inner input.
 Once sealed, the [reader](backend/executor/exec_iterator.lisp) can
 reuse the open file and 4 KiB scratch buffer. Rewinding discards
@@ -5515,7 +5515,7 @@ to about 14 ms in a second experiment.
 The [replay writer](backend/executor/exec_iterator.lisp) first tries
 the row that triggered spilling. If the ordinary buffer cannot hold
 it, a second attempt can use up to one quarter of the spool budget.
-The [codec](backend/executor/exec_spill.lisp) reserves the leading
+The [codec](backend/executor/exec_spill_values.lisp) reserves the leading
 byte `ff` for fallback records, so the largest two-byte frame length
 is `feff` (65,279 bytes including the header). The
 [bounded decoder](backend/libpq/pqcomm.lisp) accepts compact UTF-8
@@ -6211,7 +6211,7 @@ merge sort even though it needed no partition seeks.
 
 ## Recent indexed spill frames
 
-The [spool writer](backend/executor/exec_spill.lisp) now uses its 4 KiB
+The [spool writer](backend/executor/exec_spool.lisp) now uses its 4 KiB
 scratch buffer to retain the latest compact frames. Two-byte offsets grow
 from the opposite end. The writer still writes and charges every record
 and publishes the cached position only after the index write succeeds.

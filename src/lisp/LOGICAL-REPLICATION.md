@@ -51,22 +51,27 @@ its private copy-complete handshake and validates terminal batch positions.
 Standard mode follows C snapshot ownership and feedback semantics independently.
 Both persist a new restart horizon before publishing it in memory.
 
-The implemented path captures row changes at the executor boundary because
-this backend writes page after-images rather than PostgreSQL heap WAL records.
-`backend/replication/logical.lisp` stores those changes with their transaction,
-validates commit batches, and reads them in commit order under an owned slot.
+The executor [captures row changes](backend/replication/logical-capture-row.lisp)
+while the logical values are available. Native physical WAL can contain
+both page images and compact edits. The [logical reader](backend/replication/logical-reader.lisp)
+uses the transaction's logical events and [validated batches](backend/replication/logical-reader-batch.lisp)
+to read changes in commit order under an owned slot.
 While a live logical slot exists or a captured snapshot is being handed off to
 its slot, catalog DDL is stored in its catalog commit record and
 nontransactional sequence state is stored in a standalone catalog event.
 Earlier catalog state comes from the slot's exported snapshot.
-`backend/replication/protocol.lisp`
-handles database-scoped replication startup, slot commands, CopyBoth, pgoutput
-row messages, v2 `Message` events, keepalives, and standby status.
-`backend/replication/worker.lisp` imports the exported snapshot, bootstraps
-supported table/index/sequence definitions, copies allowlisted table rows,
-applies committed row changes and supported DDL/sequence events, and persists
-target markers with the corresponding durable catalog update.
-`backend/replication/client-core.lisp` is the small wire frontend used by the worker.
+
+The [command dispatcher](backend/replication/protocol.lisp) handles
+database-scoped replication commands. The [native sender](backend/replication/logical-sender.lisp)
+coordinates CopyBoth, [pgoutput](backend/replication/pgoutput.lisp) row
+messages, v2 `Message` events, keepalives and standby status.
+The [subscription worker](backend/replication/worker.lisp) uses a small
+[wire client](backend/libpq/client-core.lisp) to import the
+[exported snapshot](backend/replication/subscription-snapshot.lisp),
+bootstrap supported table, index and sequence definitions and copy
+allowlisted rows. [Transaction apply](backend/replication/subscription-transaction.lisp)
+persists target progress with the corresponding row, DDL and sequence changes.
+
 Run `t/logical-replication.sh` to boot one source and two independent replicas
 and exercise this path.
 

@@ -125,7 +125,7 @@ SELECT sum(calls), sum(rows), sum(execution_errors), sum(execution_cancellations
 FROM pg_catalog.pg_lisp_stat_statement_shards;
 ```
 
-The two new [catalog views](backend/catalog/namespace.lisp) use the
+The two new [catalog views](backend/catalog/pg-stat-rows.lisp) use the
 `pg_stat_activity` privilege check for superusers and inherited
 `pg_read_all_stats`. They return no rows when statement tracking is disabled
 at startup. Enable it with `-c pg_stat_statements.enabled=on`. The existing
@@ -489,7 +489,7 @@ The largest difference here was the cost of publishing the same few pages
 repeatedly. Grouping changes transaction semantics. [Compact INSERT records](backend/storage/wal-insert-publication.lisp)
 now reduce that cost while keeping all 256 autocommit boundaries.
 
-The three byte counts answer different questions. [Storage events](backend/storage/wal-core.lisp)
+The three byte counts answer different questions. [Storage events](backend/storage/wal-output.lisp)
 charge record lengths. The commit wrapper charges the part recorded within
 its dynamic extent. The LSN also includes segment padding. In one batch it
 advanced 11,901 bytes beyond the sum of recorded bytes.

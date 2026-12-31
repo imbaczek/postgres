@@ -118,10 +118,10 @@ and 0.019 ms postmaster. The OS reported the other thread as `sbcl`.
 
 On the same engine, match live SBCL thread names to OS thread IDs and
 measure worker CPU with the thread clock. Like [C PostgreSQL](../backend/postmaster/autovacuum.c#L3273),
-[pg-lisp](backend/commands/vacuum.lisp#L708) can vacuum on insert count
+[pg-lisp](backend/postmaster/autovacuum.lisp#L78) can vacuum on insert count
 alone. The first pass ran during the million-row load. Between 244,000
 and 739,000 inserts remained after that pass, with zero dead tuples.
-The [scheduler](backend/commands/vacuum.lisp#L957) revisited the table
+The [scheduler](backend/postmaster/maintenance-scheduler.lisp#L145) revisited the table
 5.000–5.012 seconds later, during the bounded queries when timings aligned.
 
 For diagnosis only, vary the delay before loading and start the final
@@ -303,12 +303,12 @@ outputs and a hidden leading key. The scripts and measurements are in
 ## P02 shared visibility readers
 
 Move the [ANALYZE loop](BENCHMARKING-storage.md#analyze-visibility-loop)
-inline declarations to [heap-page-item-visibility](backend/access/heap/heapam.lisp).
+inline declarations to [heap-page-item-visibility](backend/access/heap/heap_visibility.lisp).
 Scalar reductions, fixed-key batches and cursors can now inline the same
 checked XID and infomask loads. Like PostgreSQL's [page_collect_tuples](../backend/access/heap/heapam.c#L595),
 this gives the compiler visibility into the tuple loop. Keep the existing
 snapshot checks, status caches, bounds checks and portable fallbacks.
-The offset is the 15-bit field from [the line pointer](backend/storage/bufpage.lisp#L195).
+The offset is the 15-bit field from [the line pointer](backend/storage/bufpage.lisp#L213).
 Its type alone cannot prove that a page contains the requested bytes.
 The all-visible DELETE shortcut uses a separate reader and is unchanged.
 
@@ -596,7 +596,7 @@ sequential scan. Reversing the sort order saved about 20 ms on each.
 Sampling attributed 45% of index CPU to the scan iterator including
 15% in fixed-row decoding. Sorting alone did not explain the gap.
 
-The [index iterator](backend/executor/exec_cursor.lisp) can now feed
+The [index iterator](backend/executor/exec_index_iterator.lisp) can now feed
 one integer column directly to a bounded sort after checking visibility.
 It removes exact index equalities with the ordinary filter's proof.
 If the remaining comparisons all use the projected column, one read
@@ -1170,7 +1170,7 @@ Lisp and 17,344 KiB C, with absolute peaks of 172,052 and 31,600 KiB.
 ## P02 timing inside scalar scans
 
 At `b68571df6cf`, timed ungrouped integer aggregates used a general
-iterator for each visible tuple. The [page reducer](backend/executor/exec_cursor.lisp)
+iterator for each visible tuple. The [page reducer](backend/executor/exec_scan_reduce.lisp)
 now follows [ExecProcNodeInstr](../backend/executor/instrument.c).
 It stops the scan clock for each aggregate transition and restarts it
 for the next pull. Startup includes the first pull, even on an empty
@@ -1345,7 +1345,7 @@ These medians include timer overhead and two instrumentation SELECTs.
 Sharing the transaction status cache across SELECT and UPDATE saved
 lookups but changed CPU by +0.28% in 90 repeat pairs. Discarded.
 
-The [point probe](backend/executor/exec_cursor.lisp) now checks the
+The [point probe](backend/executor/exec_cursor_probe.lisp) now checks the
 heap visibility of each match under the same snapshot, as in
 [IndexNext](../backend/executor/nodeIndexscan.c). Only a second physical
 entry enters the version walk. The first visible row stays private until
@@ -1698,7 +1698,7 @@ PostgreSQL [logs unused offsets during the second pass](../backend/access/heap/v
 Two repetitions per case compared each source page to the unstamped
 reuse proposal. Across 3,390 proposals only 124,000 bytes changed,
 all before the end of the line pointers. In a separate pass, applying
-the [existing unused-slot actions](backend/storage/wal-page-image.lisp#L624)
+the [existing unused-slot actions](backend/storage/wal-page-image.lisp#L699)
 without compaction reproduced all 3,390 proposals byte for byte.
 Sort offsets first. The initial probe failed on single int4 because
 inline offsets have unspecified order and replay requires increasing
@@ -1744,7 +1744,7 @@ took 16.3–19.1% for integers and 38.5–42.7% for varchar.
 ### Sharing page visibility during writer scans
 
 Like PostgreSQL's [page-at-a-time scan](../backend/access/heap/heapam.c#L595),
-the [generic heap scan](backend/access/heap/heapam.lisp) can keep
+the [generic heap scan](backend/access/heap/heap_scan.lisp) can keep
 visibility state for one page and snapshot. It now shares the existing
 fixed-width reader's check. A writer can reuse visibility for another
 transaction's insert with the same xmin, no deleter, no invalid xmin
@@ -1810,7 +1810,7 @@ DELETE profiles, drivers, patches and raw comparisons are in
 
 [PostgreSQL's DELETE executor](../backend/executor/nodeModifyTable.c#L1531)
 can identify a target by its physical location. For a single-table
-DELETE eligible for batching, [the Lisp scan](backend/access/heap/heapam.lisp)
+DELETE eligible for batching, [the Lisp scan](backend/access/heap/heap_scan.lisp)
 now passes a block and line-pointer number when the fixed prefix test
 decides the entire predicate. It checks visibility before qualifying
 each tuple. The retained snapshot prevents slot reuse. The writer
@@ -2053,7 +2053,7 @@ above for performance comparisons.
 
 [C heap DELETE](../backend/access/heap/heapam.c#L3138) registers a
 tuple deletion with its buffer. The Lisp transaction path stages
-[page images](backend/storage/wal-core.lisp). On bulk heap varchar,
+[page images](backend/storage/wal-page-append.lisp). On bulk heap varchar,
 page application alone used 0.889× C CPU. Encoding and record append
 used 0.527× and 0.667× respectively. A design that addresses only
 WAL volume leaves substantial costs on both sides of the append.
@@ -2083,7 +2083,7 @@ in that order. Suite v1 is unchanged.
 
 [PostgreSQL's heap scan](../backend/access/heap/heapam.c#L742)
 can skip tuple visibility checks on all-visible pages outside recovery.
-The [Lisp DELETE scan](backend/access/heap/heapam.lisp) uses the separate
+The [Lisp DELETE scan](backend/access/heap/heap_scan.lisp) uses the separate
 visibility map. It pins the heap version and reads its bit under one
 WAL lock. Predicate evaluation and callbacks run after releasing the
 lock. Restrict the shortcut to qualified TID scans under the active
@@ -2262,7 +2262,7 @@ offsets and bitmaps in both builds. Preserve index deletion before slot
 reuse. The trial is archived in `../pg-ha-artifacts/pg-leaf-cleanup.Zsmu6h`.
 
 Five instrumented cleanups per case measured exclusive process CPU in
-[leaf survivor copying](backend/access/btree/btree.lisp). The first
+[leaf survivor copying](backend/access/btree/btvacuum.lisp). The first
 percentage is the median share of the entire parent VACUUM. The last
 column uses separate builds without instrumentation and measures the
 whole VACUUM, paired by sample on fresh data.
@@ -3111,7 +3111,7 @@ layouts at `16840202b57`. As in PostgreSQL's
 [lazy VACUUM](../backend/access/heap/vacuumlazy.c), index entries
 must disappear before the heap can reuse their slots. pg-lisp first
 logs pruned pages with dead pointers. When the storage owner accepts
-a [validated resident record](backend/storage/smgr.lisp#L562), reads
+a [validated resident record](backend/storage/smgr.lisp#L558), reads
 can use those immutable bytes until replacement or writeback.
 
 All 5,085 initial heap images in the 21 indexed cleanups took that
@@ -3264,7 +3264,7 @@ survivors without deleters and only requested dead slots. Emit
 ordered slot releases using the existing vacuum action format.
 Keep the source recheck under the write lock and the dirty reference
 and address checks at publication. The primary still
-[stages full local images](backend/storage/wal-transaction-publication.lisp#L203).
+[stages full local images](backend/storage/wal-transaction-publication.lisp#L289).
 
 Use the bulk and holdout groups on CPUs 9 and 16, one server each.
 Alternate parent, trial, trial, parent four times per layout. Check
@@ -3320,7 +3320,7 @@ In 96 timed VACUUMs following timed DELETE, WAL insert positions advanced
 C background writes and later checkpoints and do not measure disk traffic.
 
 In separate Lisp processes, trace three post-delete VACUUMs per layout.
-The [first pass](backend/access/vacuum/vacuumlazy.lisp#L339) accepted
+The [first pass](backend/access/vacuum/vacuumlazy.lisp#L343) accepted
 all 8,430 attempts to pack visible survivors. On the indexed second pass,
 independently copy each source and mark just the requested dead offsets
 unused. Compare against the normal proposal byte for byte after the final
@@ -3330,7 +3330,7 @@ padding. Only 186,000 bytes changed across 93,000 line pointers.
 
 PostgreSQL's [lazy_vacuum_heap_page](../backend/access/heap/vacuumlazy.c#L2776)
 checks visibility before releasing slots. pg-lisp also requires
-[durable index cleanup](backend/access/vacuum/vacuumlazy.lisp#L668).
+[durable index cleanup](backend/access/vacuum/vacuumlazy.lisp#L663).
 The comparison only covers the sampled pages. Concurrent updates and
 unfrozen survivors can invalidate the shortcut. A future design would
 need evidence tied to the exact pruned image and reuse of its local data
@@ -3370,12 +3370,12 @@ Like [heap_delete](../backend/access/heap/heapam.c#L2776), the writer
 must recheck the tuple it claims. Measure the separate cost of checking
 the page layout and checksum when the writer takes a clean buffer.
 Across five runs of each of nine layouts, all 14,095 calls to
-[validate-heap-page-claims](backend/access/heap/heapam.lisp#L1471)
+[validate-heap-page-claims](backend/access/heap/heap_update.lisp#L140)
 verified the exact stamped vector detached from the clean cache for
 that relation and block. This establishes buffer identity during the
 claim only. It does not establish that the earlier scan saw that version.
 
-Time 64 extra calls to [buf-verify-page](backend/storage/bufmgr.lisp#L168)
+Time 64 extra calls to [buf-verify-page](backend/storage/bufmgr.lisp#L8)
 on each such vector before the normal check. Divide process CPU by 64
 and take the median per DELETE. For scale, compare with separate
 uninstrumented median CPU from `898d75a69c5` in the preceding diagnostic.
@@ -3406,7 +3406,7 @@ At `9196fa58d8f`, trace three post-delete VACUUMs per layout in the
 [four cleanup groups](#p03-vacuum-cleanup-reference). Repopulate before
 each sequence, check counts after each phase and verify final frozen
 coverage. Count acquisitions using the heap source and comparison handles
-and check the result of [buf-clean-source-current-p](backend/storage/bufmgr.lisp#L361).
+and check the result of [buf-clean-source-current-p](backend/storage/bufmgr.lisp#L258).
 The maintenance and publication locks allow validation of a scratch
 read using storage identity, page generation and WAL visibility.
 
@@ -4029,7 +4029,7 @@ Suite v1 is unchanged.
 
 ## P01 allocation during WAL admission
 
-The [temporary quota](backend/executor/exec_spill.lisp) used to create
+The [temporary quota](backend/storage/temp-owner.lisp) used to create
 two tables even when a transaction's entire WAL spool stayed in memory.
 Allocate them before opening the first file. Fileless pressure accounting
 and stream lookup can inspect the empty state directly. Keep separate
@@ -4640,7 +4640,7 @@ images used 1.30 ms within admission. Saving the durable position used
 4.45 ms within flush. Timers include instrumentation and overlap.
 
 All 30 crash probes passed, including 12 standalone COMMIT probes.
-Three additional crashes tested [WAL sync before control replacement](backend/storage/wal-core.lisp),
+Three additional crashes tested [WAL sync before control replacement](backend/storage/wal-output.lisp),
 one per message mode. No final reply arrived before SIGKILL. The
 CRC-checked durable position remained at 5,419,749 while the segment
 ended at 5,444,601. After restart the durable position covered that
@@ -4802,7 +4802,7 @@ at most eight increasing source pages, stopping at a page boundary once
 half full. Dense scans can still flush within a page. DELETE remains
 page-local. As in [heap_update](../backend/access/heap/heapam.c), a
 successor TID belongs to exactly one old tuple. Under the writer lock,
-[heap publication](backend/access/heap/heapam.lisp) validates all source
+[heap publication](backend/access/heap/heap_update.lisp) validates all source
 pages before inserting anything. A conflict at this point replays the
 group in scan order. Insertion can compact a source page, so reload any
 source that received successors before linking the old versions.
@@ -4838,7 +4838,7 @@ are in `../pg-ha-artifacts/pg-keymove.6CZzGe`.
 
 ## P02 counting scan rows during scalar reduction
 
-The [scalar reducer](backend/executor/exec_cursor.lisp) can now account
+The [scalar reducer](backend/executor/exec_scan_reduce.lisp) can now account
 for an unfiltered sequential scan in EXPLAIN ANALYZE with TIMING OFF.
 Like [nodeAgg.c](../backend/executor/nodeAgg.c), it applies transitions
 to visible inputs in order. It counts the scan loop on the first pull,
@@ -5089,7 +5089,7 @@ leaf rebuilds consumed 1.07 ms. Empty-range checks across 44 batches
 consumed another 0.24 ms before the individual uniqueness probes.
 
 Like PostgreSQL's [_bt_dedup_pass](../backend/access/nbtree/nbtdedup.c),
-[leaf rebuilds](backend/access/btree/btree.lisp) group equal keys into
+[leaf rebuilds](backend/access/btree/btvacuum.lisp) group equal keys into
 postings on a fresh page. The writer now uses the page compactor's
 item copier, reserving room for both the aligned tuple and its line
 pointer. It sets the two header boundaries once after packing the page.
@@ -5136,7 +5136,7 @@ snapshots, concurrent updates and command completion passed. See
 The five repeated lookup misses on `419d4034437` all charged GC to
 lookup after loading 10,000 rows and building a dense expression index.
 Following PostgreSQL's [_bt_leafbuild](../backend/access/nbtree/nbtsort.c),
-[private builds](backend/executor/exec_table_index.lisp) can now sort
+[private builds](backend/executor/exec_index_build_sort.lisp) can now sort
 and pack detached nonunique indexes with native unary integer keys and
 exact integer filters. They can repeat these operations in heap order if
 the sort cannot fit or spill. SQL routines, residual predicates and
@@ -5187,7 +5187,7 @@ supplemental comparisons leave Suite v1 unchanged.
 On `5a0fae9bc13` seven instrumented bulk UPDATE batches on CPU 6
 spent 0.35 ms preparing successor rows and 2.86 ms publishing heap and
 index entries out of 4.73 ms total. A second trace put 1.86 ms in index
-insertion. [B-tree insertion](backend/access/btree/btree.lisp) can make
+insertion. [B-tree insertion](backend/access/btree/btinsert.lisp) can make
 space by combining equal keys into postings, like PostgreSQL's
 [_bt_dedup_pass](../backend/access/nbtree/nbtdedup.c). When the leaf
 stays at the same block, subsequent keys can still use the leaves
@@ -5919,7 +5919,7 @@ index has changed. An unchanged index key alone
 cannot justify skipping index maintenance. The indexed root must still
 reach the version visible to each snapshot.
 
-Lisp [heapam-insert](backend/access/heap/heapam.lisp) takes a page from
+Lisp [heapam-insert](backend/access/heap/heap_insert.lisp) takes a page from
 the free space map or extends the heap. It leaves reclamation to VACUUM.
 [Replacement](backend/executor/exec_subplan_dml.lisp) goes through
 [unique insertion](backend/executor/exec_insert.lisp) before linking the
@@ -6165,7 +6165,7 @@ A separate CPU profile on CPU 9 over 32 batches put 187/760 samples
 inside transaction commit, including 164 in backend WAL commit and 49 in
 control publication. [C synchronous commit](../backend/access/transam/xact.c)
 flushes the commit record before marking the transaction committed.
-[Lisp](backend/storage/wal-core.lisp) also publishes the durable end
+[Lisp](backend/storage/wal-output.lisp) also publishes the durable end
 through [atomic control replacement](backend/storage/wal-control.lisp).
 Control publication accounted for 6.4% of sampled CPU. Skipping it
 would break the recovery contract. Evaluate the full
@@ -6251,7 +6251,7 @@ adjacent paired ratios. The control client ran outside CPU timing.
 | Bulk UPDATE | 5.20 → 6.24 | +18.8% | +17.5% | −78.8% |
 
 CPU regressed in all eight pairs. Keep transaction compression off.
-The [primary writer](backend/storage/wal-core.lisp) currently stages
+The [primary writer](backend/storage/wal-page-append.lisp) currently stages
 the compressed record for local validation and application too. A
 future compact WAL design should retain stamped full images for local
 publication and account separately for replay and base retention.
@@ -6395,7 +6395,7 @@ includes all 228 records and the independent ratio check.
 
 ## P04 unary integer predicates
 
-The [scan executor](backend/executor/exec_cursor.lisp) can reject a
+The [scan executor](backend/executor/exec_scan_scalar.lisp) can reject a
 visible tuple before decoding the full row when the leftmost predicate
 compares a unary integer call with a constant. It resolves a strict,
 immutable native descriptor once and calls its evaluator on the column
@@ -6432,8 +6432,8 @@ reversed operands, NULLs, overflow, short-circuiting and deleted rows.
 
 ## P04 batched index construction
 
-The [build scan](backend/executor/exec_table_index.lisp) now uses the
-[B-tree batch writer](backend/access/btree/btree.lisp) for up to 256
+The [build scan](backend/executor/exec_index_build_scan.lisp) now uses the
+[B-tree batch writer](backend/access/btree/btbatch.lisp) for up to 256
 physical keys at a time. Estimated entry bytes are limited to eight
 pages or work_mem, whichever is smaller. Like PostgreSQL's
 [bulk loader](../backend/access/nbtree/nbtsort.c), it can append
@@ -6527,7 +6527,7 @@ Probes using both partial indexes matched C before and after restart.
 
 ## P04 concurrent index scans
 
-The [concurrent builder](backend/executor/exec_table_index.lisp) stops
+The [concurrent builder](backend/executor/exec_index_build.lisp) stops
 decoding after the last column used by the index key or its predicate.
 Like PostgreSQL's [validation scan](../backend/access/heap/heapam_handler.c),
 it checks for possible missing entries before evaluating expressions.
@@ -6565,7 +6565,7 @@ The local archive is `../pg-ha-artifacts/pg-index-postings.uVOcIW`.
 
 ## P04 duplicate posting builds
 
-The [B-tree builder](backend/access/btree/btree.lisp) groups equal keys
+The [B-tree builder](backend/access/btree/btbuild.lisp) groups equal keys
 into posting lists as in PostgreSQL's [sorted build](../backend/access/nbtree/nbtsort.c).
 Lisp sorts only within a bounded nonunique batch when both samples
 show repeats and the remaining memory budget permits it. Packing must
@@ -6607,7 +6607,7 @@ Suite v1 unchanged. The local archive is
 
 PostgreSQL's [heap build scan](../backend/access/heap/heapam_handler.c)
 checks tuple retention and the partial predicate before forming index
-values. The [Lisp builder](backend/executor/exec_table_index.lisp) can now
+values. The [Lisp builder](backend/executor/exec_index_build_scan.lisp) can now
 read a plain field or apply a strict immutable native integer function
 directly to a fixed-width field. A partial index can use this reader for
 a single integer column comparison against a constant. The reader accepts
@@ -6698,7 +6698,7 @@ parsing. This diagnostic leaves the frozen Suite v1 score unchanged.
 
 ## P04 integer expression index plans
 
-The [planner](backend/executor/exec_scan_paths.lisp) can match expression
+The [planner](backend/executor/exec_index_paths.lisp) can match expression
 keys to equalities across signed integer widths. PostgreSQL's
 [index clause matcher](../backend/optimizer/path/indxpath.c) tests operator
 family membership and [integer_ops](../include/catalog/pg_amop.dat)
@@ -6995,7 +6995,7 @@ unchanged. The local archive is `../pg-ha-artifacts/pg-insert-analysis.HGkOld`.
 
 ## P04 posting prefixes at leaf boundaries
 
-The [B-tree builder](backend/access/btree/btree.lisp) groups equal keys
+The [B-tree builder](backend/access/btree/btbuild.lisp) groups equal keys
 during nonunique builds, as in [C nbtree](../backend/access/nbtree/nbtsort.c).
 In a profile of 360 concurrent create/drop cycles on four interleaved
 keys, batch insertion accounted for 220 of 465 CPU samples. A posting
@@ -7276,7 +7276,7 @@ C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
 
 ## P03 scalar input for bounded sorts
 
-The [sequential scan](backend/executor/exec_cursor.lisp) can now feed
+The [sequential scan](backend/executor/exec_scan_iterator.lisp) can now feed
 one projected integer directly from visible heap tuples to the
 [bounded sorter](backend/executor/exec_sort.lisp). The sorter consumes
 its input before returning the first row, so the scan can walk whole
@@ -7322,7 +7322,7 @@ Lisp and 60,812 KiB C. The local archive is
 ## P03 index residual prefilter
 
 [PostgreSQL's IndexNext](../backend/executor/nodeIndexscan.c) fetches
-visible tuples for the executor to qualify. The [Lisp index iterator](backend/executor/exec_cursor.lisp)
+visible tuples for the executor to qualify. The [Lisp index iterator](backend/executor/exec_index_iterator.lisp)
 now applies the heap scanner's integer rejection test after visibility
 and before decoding the row. It uses simple integer comparisons left
 after removing exact index equalities. Survivors, NULL-bearing rows
@@ -7364,7 +7364,7 @@ This supplemental run leaves Suite v1 unchanged.
 ## P03 reusable top-N projection slots
 
 [PostgreSQL's bounded heap](../backend/utils/sort/tuplesort.c) discards
-losing candidates. The [Lisp iterator](backend/executor/exec_cursor.lisp)
+losing candidates. The [Lisp iterator](backend/executor/exec_scan_iterator.lisp)
 now projects selected columns into a reusable vector. An accepted row
 keeps that vector and returns the evicted one for the next projection.
 Index scans and prefiltered heap scans can also lend the source vector
@@ -8120,7 +8120,7 @@ C spent 166 ms building that index, Lisp 9,787 ms.
 Build time is separate from the query scores.
 
 Like [C nbtree](../backend/access/nbtree/nbtsort.c), the
-[builder](backend/access/btree/btree.lisp) can order incoming keys
+[builder](backend/access/btree/btbuild.lisp) can order incoming keys
 before filling leaves. Lisp uses the existing bounded batch of up to
 256 rows. For unordered nonunique keys, a stable sort preserves heap
 TID order on ties. The writer routes the batch one level at a time,
@@ -8197,7 +8197,7 @@ composite build. Batch insertion consumed 5.67 s, including 5.22 s
 in the writer after sorting and routing. Heap scanning and key
 preparation outside those batches allocated about 450 MB.
 
-The [index builder](backend/executor/exec_table_index.lisp) can read
+The [index builder](backend/executor/exec_index_build_scan.lisp) can read
 the required fields directly from a canonical fixed-width heap row.
 It binds field readers and destination offsets in index order and
 writes the existing B-tree component encoding into one retained vector.
@@ -8312,7 +8312,7 @@ system calls, including scratch traffic on the RAM filesystem.
 
 An unconditional 4,096-row batch cut the tenant build from 3.37 to
 0.66 s of CPU but pushed the composite build from 3.07 to 7.28 s
-as splits invalidated routes. The [inserter](backend/executor/exec_table_index.lisp)
+as splits invalidated routes. The [inserter](backend/executor/exec_index_build.lisp)
 now expands the next batch only if packing halved the item count.
 The cap is 4,096 rows or one row per 256 bytes of work memory,
 whichever is smaller. At 64 KiB the ordinary 256-row batch remains.
@@ -8380,7 +8380,7 @@ WAL and installs the root before catalog publication.
 
 Plain distinct keys can use the resident writer. Larger nonunique
 builds with fixed encoded width up to 24 bytes can use a single
-merge pass. The [builder](backend/executor/exec_table_index.lisp)
+merge pass. The [builder](backend/executor/exec_index_build_sort.lisp)
 sorts bounded runs, writes checksummed keys and TIDs through the
 query temp owner and uses the [merge iterator](backend/executor/exec_sort.lisp)
 to feed leaves in key and physical TID order. A finite temp quota
@@ -8446,7 +8446,7 @@ The local archive is `../pg-ha-artifacts/pg-build-merge.yfLL5u`.
 ## P03 bottom-up posting lists
 
 Like [C's bulk deduplication](../backend/access/nbtree/nbtsort.c),
-the [private builder](backend/executor/exec_table_index.lisp) can
+the [private builder](backend/executor/exec_index_build_sort.lisp) can
 now emit one key with many physical TIDs. The heap scan visits
 blocks and offsets in order. Both sorting paths preserve this order
 for equal keys. Each run covers a disjoint stretch of the heap, so
@@ -8513,7 +8513,7 @@ logical replication passed. The local archive is
 The tenant equality scan over a million rows formerly allocated a
 list cell per matching heap TID. Half the table belongs to tenant
 zero. Like [PostgreSQL's page reader](../backend/access/nbtree/nbtreadpage.c),
-the [cursor](backend/access/btree/btree.lisp) saves matching positions
+the [cursor](backend/access/btree/btequal.lisp) saves matching positions
 before releasing the leaf. It keeps a single match as an integer and
 copies duplicate runs as six-byte TIDs into reusable storage bounded
 by one page. Detached scans copy only the unread suffix. A cold scan
@@ -8629,7 +8629,7 @@ and 48 EXPLAIN pairs.
 
 ## P03 early integer rejection
 
-The [scan executor](backend/executor/exec_cursor.lisp) can now reject a
+The [scan executor](backend/executor/exec_scan_scalar.lisp) can now reject a
 visible tuple when its first integer comparison is false. Like
 [ExecScanExtended](../include/executor/execScan.h), it tests the filter
 before projection. It also avoids decoding unrelated fields on rejected
@@ -8711,7 +8711,7 @@ trials. The full logical interop suite failed the same 11 tests on
 
 ## P02 instrumented aggregate scans
 
-The [executor](backend/executor/exec_cursor.lisp) can project one borrowed
+The [executor](backend/executor/exec_cursor_aggregate.lisp) can project one borrowed
 integer column for several immediate, ungrouped aggregates. COUNT(*) also
 works alongside these aggregates. With a fixed-width prefix and no NULLs,
 the scan reads that field directly. Other layouts keep ordinary decoding.
@@ -8745,7 +8745,7 @@ inputs, NULLs, filters, empty tables and large text values.
 
 ## P02 shared integer transitions
 
-The [aggregate iterator](backend/executor/exec_cursor.lisp) can feed one
+The [aggregate iterator](backend/executor/exec_cursor_aggregate.lisp) can feed one
 integer column to all plain transitions in descriptor order. It shares
 the transition loop with the heap reducer. As in PostgreSQL's
 [ExecBuildAggTrans](../backend/executor/execExpr.c), argument and
@@ -8863,7 +8863,7 @@ Archive `pg-projected-count.hDKehV` compares with `c5b559e13a4`.
 The [count-only reader](#p02-count-only-hash-joins) already skipped
 payload decoding. It still built row buckets and returned one marker per
 match when either input had other columns. For a single integer equality
-between sequential scans, the [executor](backend/executor/exec_cursor.lisp)
+between sequential scans, the [executor](backend/executor/exec_cursor_hash_count.lisp)
 can feed projected keys into the resident frequency table and add a
 bucket's multiplicity directly. NULLs count toward the scan cardinality
 and never enter a batch. Noncanonical tuples use the scalar scan's

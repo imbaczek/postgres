@@ -10,7 +10,7 @@ could not finish the million-row load. Run
 from this directory. This requests a checkpoint on both engines
 after every 50,000 rows except at the end, 19 times in all.
 [PostgreSQL](../backend/access/transam/xlog.c) and
-[pg-lisp](backend/storage/wal-core.lisp) can then recycle WAL
+[pg-lisp](backend/storage/wal-recycling.lisp) can then recycle WAL
 before the next group. Leave the interval at zero for the original
 setup. Keep the two fixtures separate. Loading affects peak RSS
 but falls outside the timed read batches.
@@ -126,7 +126,7 @@ the commands, raw measurements, boundary checks and report script.
 ### Second chance for published pages
 
 At `19694c1ad44`, repeat the three million-row fixtures above. While
-the cache is full, [the sweep](backend/storage/smgr.lisp#L376) can
+the cache is full, [the sweep](backend/storage/smgr.lisp#L390) can
 spend the repeat-hit bit on a published page to pass it over once.
 Only a locked hit at capacity can set the bit again. Prefer an
 unmarked or private page since a private victim can donate its vector.
@@ -216,7 +216,7 @@ running image's previous limit.
 
 [Heap initscan](../backend/access/heap/heapam.c) considers a bulk-read
 strategy above a quarter of shared buffers. With 2,048 slots the
-[sequential scan](backend/executor/exec_cursor.lisp) uses that threshold
+[sequential scan](backend/executor/exec_scan_iterator.lisp) uses that threshold
 of 512 blocks for private scratch on misses. It can still borrow hits.
 WAL publication checks total clean occupancy against the same 512-page
 limit, both before transfer and under the lock for each admission.
@@ -598,7 +598,7 @@ The profiler samples allocation-region replenishments.
 copy it publishes. Bind and Execute share this immutable text, still
 publishing the time and query identifier under the activity mutex
 on each call. The existing limit is 1,024 Lisp characters. The
-[activity view](backend/catalog/namespace.lisp) continues to copy the
+[activity view](backend/catalog/pg-stat-rows.lisp) continues to copy the
 captured text for each visible SQL result. Ordinary caller-owned query
 strings are still copied on publication.
 
@@ -707,7 +707,7 @@ samples before and 846 / 738 after. These short profiles identify
 where to look. Use the paired times below to judge the change.
 
 Like [PostgreSQL's _bt_binsrch](../backend/access/nbtree/nbtsearch.c),
-the [page search](backend/access/btree/btree.lisp) positions a leaf
+the [page search](backend/access/btree/btsearch.lisp) positions a leaf
 scan at its bound and descends through the preceding internal slot.
 Keep the match at the bound and the preceding value offset as the
 interval shrinks. A leaf miss no longer needs another key comparison.
@@ -1047,7 +1047,7 @@ source changes. See the adjacent `test-timings.jsonl` for timings.
 A plain ungrouped `count(*)` on a sequential scan needs visibility
 and no attributes. PostgreSQL's [sequential scan](../backend/executor/nodeSeqscan.c)
 can pass a tuple slot directly to the [aggregate](../backend/executor/nodeAgg.c).
-The [Lisp executor](backend/executor/exec_cursor.lisp) used to decode
+The [Lisp executor](backend/executor/exec_cursor_aggregate.lisp) used to decode
 a vector for every row. It now reuses the filtered count reader and
 passes the aggregate a positive count for each page with visible
 tuples. It still checks line pointers, interrupts and visibility
@@ -1156,7 +1156,7 @@ PostgreSQL [modifies the target B-tree buffer](../backend/access/nbtree/nbtinser
 and [registers buffers for WAL](../backend/access/transam/xloginsert.c).
 The Lisp [publication queue](backend/storage/wal-page-publication.lisp)
 owns staged page versions and record payloads until durable apply.
-The [WAL code](backend/storage/wal-core.lisp) can now reuse up to
+The [WAL code](backend/storage/wal-dirty-pages.lisp) can now reuse up to
 4 MiB each of retired page vectors and closed transaction spool
 payloads under the primary WAL lock. Borrowed pages and pages
 admitted to the clean cache stay out of the pool. Owned reads can
@@ -1509,7 +1509,7 @@ private WAL batch roughly doubled allocation for the integer cases.
 Neither trial consistently improved CPU.
 
 PostgreSQL [hashes the buffer tag](../backend/storage/buffer/buf_table.c)
-for lookup. The Lisp [WAL maps](backend/storage/wal-core.lisp) use
+for lookup. The Lisp [WAL maps](backend/storage/wal-dirty-pages.lisp) use
 a page key containing the relation, fork and block. Transaction
 publication now sizes the two fresh maps from the preceding dirty
 set with room for an extra record after 16 pages. The initial size
@@ -1590,7 +1590,7 @@ timings are in `pg-ha-artifacts/pg-pages.MtYDNU` and the adjacent
 ## Terminal projection on indexed reads
 
 PostgreSQL [deforms a prefix of a tuple](../backend/executor/execTuples.c)
-on demand. The [index iterator](backend/executor/exec_cursor.lisp)
+on demand. The [index iterator](backend/executor/exec_index_iterator.lisp)
 now waits for a TID before allocating a page handle and building a
 canonical row reader. A terminal single-column projection can pass
 the last required column to the generic heap decoder and skip earlier

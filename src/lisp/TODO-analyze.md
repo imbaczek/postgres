@@ -2,7 +2,7 @@
 
 ## P15 — Automatic ANALYZE
 
-The primary's [maintenance worker](backend/commands/vacuum.lisp) refreshes
+The primary's [maintenance worker](backend/postmaster/autovacuum.lisp) refreshes
 planner statistics through the same [ANALYZE executor](backend/executor/exec_analyze.lisp)
 as a manual request. See the [SQL example and supported columns](README.md#automatic-analyze).
 

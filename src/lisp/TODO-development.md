@@ -56,7 +56,7 @@ why existing code could not meet the need when a new implementation is required.
 | B15 | [Owned CLOG completion](backend/access/transam/clog.lisp) | In `0dbafd57add`, legacy fixture calls moved to owned completion. Strict CLOG tests, live commit receipts, and asynchronous commit verified tag checks, failure cleanup, and restart. |
 | B16 | [Physical SELECT plans](backend/executor/exec_plan.lisp) | In `05af2a42ac8c`, the uncalled collectors and streaming wrappers were removed. The former test-only caller executes a live plan. Live joins retain the scan and result-row helpers. |
 | B17 | [Extended statements and portals](backend/tcop/extended-query.lisp) | In `0ebd131b2eb`, metadata moved to its statement or portal. Cold restart crosses the layout boundary. Live portal lifecycle and C protocol comparisons verified cleanup, suspension, and result-type checks. |
-| B18 | [WAL initialization](backend/storage/wal-core.lisp) | Fresh and existing serving clusters require qualified filenames. In `96d4aa5d8ba`, filename encoding, lineage scanning, and logical reading accept only that namespace. The startup guard still recognizes retired filenames for refusal. A physical base copy preserves the source control and copies qualified WAL entries. |
+| B18 | [WAL initialization](backend/storage/wal-startup.lisp) | Fresh and existing serving clusters require qualified filenames. In `96d4aa5d8ba`, filename encoding, lineage scanning, and logical reading accept only that namespace. The startup guard still recognizes retired filenames for refusal. A physical base copy preserves the source control and copies qualified WAL entries. |
 
 
 See the [format cutover notes](COMPLETED.md#native-format-cutovers-and-implementation-notes)

@@ -103,7 +103,7 @@ masked query, the full query after granting `pg_read_all_stats`, and a
 masked query again after revocation. This is a useful
 [monitoring privilege](https://www.postgresql.org/docs/current/predefined-roles.html)
 with much broader reach than a five-dispatch question.
-The existing [Lisp activity checks](backend/catalog/namespace.lisp)
+The existing [Lisp activity checks](backend/catalog/pg-stat-rows.lisp)
 and [SQL admission](backend/libpq/auth-policy.lisp) are unchanged.
 
 An agent allowed to evaluate arbitrary Lisp in the server shares the heap,
