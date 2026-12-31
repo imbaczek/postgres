@@ -26,6 +26,7 @@
 
 (defun single-heap-attribute-cursor (page start limit infomask)
   "Return the data cursor of a non-NULL attribute in a singleton tuple."
+  (declare (inline page-u16))
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length page))
     (ereport "XX001" "invalid heap tuple bounds"))
   (let ((cursor (heap-tuple-data-offset page start limit 1 infomask)))
@@ -36,6 +37,7 @@
 
 (defun single-fixed-heap-tuple-offset (bytes start limit infomask width alignment)
   "Return the offset of a non-NULL fixed-width attribute in a single-column tuple."
+  (declare (inline align-up))
   (let ((cursor (single-heap-attribute-cursor bytes start limit infomask)))
     (when cursor
       (let ((offset (+ start (align-up (- cursor start) alignment))))

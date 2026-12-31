@@ -641,8 +641,7 @@ scope. Only return the private destination after verifying the full page."
           destination)))))
 
 (defun wal-heap-tuple-bounds-p (page offset size)
-  (and (>= size +size-of-heap-tuple-header+)
-       (<= (page-upper page) offset (+ offset size) +blcksz+)))
+  (page-item-in-bounds-p (page-upper page) offset size +size-of-heap-tuple-header+))
 
 (defconstant +wal-vacuum-leaf-delete+ 2
   "A vector of one-based leaf offsets. A heap action instead uses the high four bits for an operation.")
@@ -697,8 +696,7 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
   (unless (and (typep source '(simple-array (unsigned-byte 8) (#.+blcksz+)))
                (typep destination '(simple-array (unsigned-byte 8) (#.+blcksz+)))
                (not (or (eq source destination) (eq payload destination)))
-               (<= +size-of-page-header+ (page-lower source) (page-upper source) +blcksz+)
-               (zerop (mod (- (page-lower source) +size-of-page-header+) +size-of-item-id+)))
+               (slotted-page-limits source nil))
     (error "invalid vacuum WAL page or action bounds"))
   (replace destination source)
   (wal-map-vacuum-actions
@@ -728,21 +726,14 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
                    (eq compaction-page source) (eq compaction-page destination)
                    (eq compaction-page payload)))
       (error "invalid vacuum WAL compaction workspace"))
-    (let ((required (page-lower destination)))
-      (do-live-page-items (destination slot offset size)
-        (unless (wal-heap-tuple-bounds-p destination offset size)
-          (error "invalid vacuum WAL compaction tuple bounds"))
-        (incf required (maxalign size)))
-      (unless (<= required +blcksz+)
-        (error "vacuum WAL compaction exceeds page size")))
-    (page-compact destination compaction-page))
+    (page-compact destination compaction-page +size-of-heap-tuple-header+))
   destination)
 
 (defun wal-encode-vacuum-page-actions (source result scratch &optional action-buffer compaction-page)
   "Return the action buffer, compaction flag, and used length for an exact edit.
 ACTION-BUFFER is private storage whose used prefix is overwritten on every call."
   (unless (and (not (or (eq scratch result) (eq scratch source) (eq compaction-page result)))
-               (<= +size-of-page-header+ (page-lower source) (page-upper source) +blcksz+)
+               (slotted-page-limits source nil) (slotted-page-limits result nil)
                (= (page-lower source) (page-lower result)))
     (return-from wal-encode-vacuum-page-actions nil))
   (let* ((slots (page-lp-count source))

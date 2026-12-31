@@ -1716,6 +1716,31 @@ introduce alignment padding after the two-byte prefix."
           (and (= start offset) (= size width)))
         (signals-sqlstate-p "XX001" (with-live-heap-item (page slot start size) t)))))
 
+(rove:deftest page-writers-validate-geometry-before-using-free-space
+    (let ((item (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7)))
+      (dolist (field (list +pd-lower-off+ +pd-upper-off+ +pd-special-off+))
+        (let ((page (page-init)))
+          (assert (= 1 (page-add-item page item)))
+          ;; No insert would need compaction on this nearly empty page.
+          (page-set-u16 page field (case field
+                                     (#.+pd-lower-off+ (1+ (page-lower page)))
+                                     (#.+pd-upper-off+ (1+ +blcksz+))
+                                     (t (- +blcksz+ +maxalign+))))
+          (let ((before (copy-seq page)))
+            (rove:ok (signals-sqlstate-p "XX001" (page-add-item page item :allow-reuse t)))
+            (rove:ok (signals-sqlstate-p "XX001" (append-formed-heap-tuples page 0 (list item))))
+            (rove:ok (signals-sqlstate-p "XX001" (page-index-tuple-overwrite page 1 item)))
+            (rove:ok (signals-sqlstate-p "XX001" (heap-page-insert-capacity page)))
+            (rove:ok (equalp before page)))))))
+
+(rove:deftest page-walk-rejects-overlong-directory-before-first-slot
+    (let ((page (page-init)) (visited 0))
+      (setf (page-lower page) (+ +blcksz+ +size-of-item-id+))
+      (dolist (image (list page (coerce page 'simple-vector)))
+        (rove:ok (signals-sqlstate-p "XX001"
+                                     (do-page-items (image slot off flags len) (incf visited))))
+        (rove:ok (zerop visited)))))
+
 (rove:deftest heap-readers-check-normal-slots-before-visibility
     (unit-check-property 'live-heap-item-extent)
   (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)))

@@ -135,25 +135,12 @@ leaving the compressed payload and the TOAST descriptor shared."
   (maxalign (+ +size-of-heap-tuple-header+
                (if (find +null+ values :test #'eq) (ceiling (length values) 8) 0))))
 
-(declaim (inline heap-tuple-area-start check-heap-item-bounds))
-
-(defun heap-tuple-area-start (page)
-  "Check the header before fetching any line pointer. Also return the slot count."
-  (declare (inline page-lower page-upper page-u16))
-  (unless (= (length page) +blcksz+)
-    (ereport "XX001" "invalid heap page size"))
-  (let ((lower (page-lower page))
-        (upper (page-upper page)))
-    (unless (slotted-page-bounds-p lower upper (page-u16 page +pd-special-off+))
-      (ereport "XX001" "invalid heap page bounds"))
-    (values (the (unsigned-byte 16) upper) (line-pointer-count-for-lower lower))))
+(declaim (inline check-heap-item-bounds))
 
 (defun check-heap-item-bounds (upper offset length)
   "Require a complete tuple header and an extent within the verified tuple area."
   (declare (type fixnum upper))
-  (unless (and (>= length +size-of-heap-tuple-header+)
-               (<= upper offset)
-               (<= (+ offset length) +blcksz+))
+  (unless (page-item-in-bounds-p upper offset length +size-of-heap-tuple-header+)
     (ereport "XX001" "invalid heap tuple bounds")))
 
 (defmacro with-live-heap-item ((page offnum offset length &optional bounds) &body body)
@@ -163,16 +150,31 @@ BOUNDS (upper count) may be cached only while PAGE remains unchanged."
     `(let ((,image ,page))
        (declare (inline page-get-lp page-u32))
        (multiple-value-bind (,start ,slots)
-           ,(if bounds `(values ,@bounds) `(heap-tuple-area-start ,image))
+           ,(if bounds `(values ,@bounds) `(slotted-page-limits ,image))
          (with-live-page-item (,image ,offnum ,offset ,length ,slots)
            (check-heap-item-bounds ,start ,offset ,length)
            ,@body)))))
 
+(defmacro do-heap-page-items ((page slot offset flags length &key (pin-page-p t) initialize-copy) &body body)
+  "Validate each normal tuple before BODY. Pass NIL for FLAGS to skip other slots.
+A private proposal can change slot flags or tuple headers during this walk.
+INITIALIZE-COPY (destination lower) reserves the same slot numbers on a
+separate page and binds LOWER to the end of its directory for packing."
+  (let ((image (gensym "PAGE-")) (upper (gensym "UPPER-")) (count (gensym "COUNT-"))
+                                 (state (or flags (gensym "FLAGS-"))))
+    `(let ((,image ,page))
+       (declare (inline page-get-lp page-u32))
+       (multiple-value-bind (,upper ,count) (slotted-page-limits ,image)
+         (let (,@(when initialize-copy
+                   (destructuring-bind (destination lower) initialize-copy
+                     `((,lower (initialize-compacted-page-header ,image (fill ,destination 0) ,count))))))
+           (do-page-items (,image ,slot ,offset ,state ,length ,pin-page-p ,count)
+             (when (= ,state +lp-normal+)
+               (check-heap-item-bounds ,upper ,offset ,length)
+               ,@(unless flags body))
+             ,@(when flags `((locally ,@body)))))))))
+
 (defmacro do-live-heap-items ((page offnum offset length &optional pin-page-p) &body body)
-  "Scan normal slots of an immutable page, validating each extent before BODY."
-  (let ((image (gensym "PAGE-")) (upper (gensym "UPPER-")))
-    `(let* ((,image ,page) (,upper (heap-tuple-area-start ,image)))
-       (declare (inline page-get-lp page-u32 page-lp-count page-lower page-u16))
-       (do-live-page-items (,image ,offnum ,offset ,length ,pin-page-p)
-         (check-heap-item-bounds ,upper ,offset ,length)
-         ,@body))))
+  "Scan just the normal slots of an immutable page."
+  `(do-heap-page-items (,page ,offnum ,offset nil ,length :pin-page-p ,pin-page-p)
+     ,@body))

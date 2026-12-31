@@ -90,10 +90,10 @@ requested relations and an ownership callback, published atomically with gates."
            (incf dead (heap-page-dead-tuple-estimate page cutoff))))))
     dead))
 
-(defun vacuum-make-page-estimate (node old-live old-pages pages frozen visible scanned live scanned-new)
+(defun vacuum-make-page-estimate (node old-live old-pages pages frozen visible scanned live)
   "Build the same catalog fields from the final scan counts for heap and TOAST."
   (list node (if (plusp pages) (/ (- pages frozen) pages) 1) frozen visible pages
-        (vacuum-estimate-reltuples pages scanned scanned-new live old-live old-pages)))
+        (vacuum-estimate-reltuples pages scanned live old-live old-pages)))
 
 (defun vacuum-heap-with-counter-feedback
     (node indexes oldest-xmin cutoff after-page-function after-batch-function
@@ -109,7 +109,7 @@ requested relations and an ownership callback, published atomically with gates."
           (recovered-dead 0)
           (completed-p nil))
       (unwind-protect
-           (multiple-value-bind (retained reclaimed pages frozen-pages visible-pages scanned live scanned-new)
+           (multiple-value-bind (retained reclaimed pages frozen-pages visible-pages scanned live)
                (heap-vacuum-relation-locked
                 node indexes oldest-xmin cutoff
                 :survey-range-function
@@ -140,7 +140,7 @@ requested relations and an ownership callback, published atomically with gates."
                        (min (maintenance-counters-inserted initial)
                             (maintenance-counters-inserted entry)))
                  (setf completed-p t)))
-             (values pages frozen-pages visible-pages scanned live scanned-new))
+             (values pages frozen-pages visible-pages scanned live))
         (when (and (not completed-p) (integerp survey-next))
           (sb-thread:with-mutex (*maintenance-counters-lock*)
             (sb-sys:without-interrupts
@@ -206,13 +206,13 @@ any changed summaries before releasing it."
             (new-xid (max old-relfrozenxid freeze-cutoff))
             (estimate-published-p nil))
        (multiple-value-bind (old-live old-pages) (pg-class-reltuples table)
-         (labels ((save-estimate (pages frozen visible scanned live scanned-new &optional visibility-only)
+         (labels ((save-estimate (pages frozen visible scanned live &optional visibility-only)
                     (vacuum-save-heap-estimate
                      table verify-function new-xid
-                     (vacuum-make-page-estimate node old-live old-pages pages frozen visible scanned live scanned-new)
+                     (vacuum-make-page-estimate node old-live old-pages pages frozen visible scanned live)
                      :visibility-only visibility-only))
-                  (try-publish-visibility (pages frozen visible scanned live scanned-new)
-                    (setf estimate-published-p (save-estimate pages frozen visible scanned live scanned-new t)))
+                  (try-publish-visibility (pages frozen visible scanned live)
+                    (setf estimate-published-p (save-estimate pages frozen visible scanned live t)))
                   (scan ()
                     (vacuum-heap-with-counter-feedback
                      node tid-indexes oldest-xmin freeze-cutoff
@@ -220,30 +220,30 @@ any changed summaries before releasing it."
                      :prior-density-p (and old-live old-pages (plusp old-pages))
                      :try-publish-visibility (when (and ordinary-autovacuum-p (= old-relfrozenxid new-xid))
                                                #'try-publish-visibility))))
-           (multiple-value-bind (pages frozen visible scanned live scanned-new)
+           (multiple-value-bind (pages frozen visible scanned live)
                (if tid-indexes
                    (call-with-wal-deferred-heap-pages node #'scan)
                    (scan))
              (vacuum-cleanup-indexes table indexes pages oldest-xmin freeze-cutoff)
              (unless estimate-published-p
-               (save-estimate pages frozen visible scanned live scanned-new)))))
+               (save-estimate pages frozen visible scanned live)))))
        (when fsync-function
          (funcall fsync-function node))
        (pg-class-relfrozenxid table)))
    :skip-busy-p skip-busy-p))
 
-(defun vacuum-estimate-reltuples (pages scanned scanned-new live old-live old-pages)
-  "Estimate skipped pages from prior density as in vacuum.c's vac_estimate_reltuples."
-  (let* ((sampled (- scanned scanned-new))
-         (sampleable (- pages scanned-new))
-         (small-sample-p (or (<= sampled 1) (< (* sampled 50) sampleable))))
+(defun vacuum-estimate-reltuples (pages scanned live old-live old-pages)
+  "Estimate skipped pages from prior density as in vac_estimate_reltuples.
+Native heap pages are initialized before publication, so every scanned
+page counts toward the sample. A zero pd_upper is invalid here."
+  (let ((small-sample-p (or (<= scanned 1) (< (* scanned 50) pages))))
     (cond ((>= scanned pages) live)
           ((and old-live old-pages (plusp old-pages))
            (if (and (= old-pages pages) small-sample-p)
                old-live
-               (floor (+ live (* (/ old-live old-pages) (- sampleable sampled)) 1/2))))
+               (floor (+ live (* (/ old-live old-pages) (- pages scanned)) 1/2))))
           ((not small-sample-p)
-           (floor (+ (* (/ live sampled) sampleable) 1/2))))))
+           (floor (+ (* (/ live scanned) pages) 1/2))))))
 
 (defun vacuum-toast-relation
     (table verify-function
@@ -283,7 +283,7 @@ to the TOAST pass independently of the main relation."
                                        (catalog-relation-freeze-age table t autovacuum-age)
                                        (installed-autovacuum-freeze-max-age)))))
             (multiple-value-bind (old-live old-pages) (pg-class-reltuples toast)
-              (multiple-value-bind (pages frozen visible scanned live scanned-new)
+              (multiple-value-bind (pages frozen visible scanned live)
                   (call-with-wal-deferred-heap-pages
                    heap-node
                    (lambda ()
@@ -297,7 +297,7 @@ to the TOAST pass independently of the main relation."
                          (new-xid (max old-xid cutoff))
                          (new-estimate
                            (vacuum-make-page-estimate heap-node old-live old-pages
-                                                      pages frozen visible scanned live scanned-new)))
+                                                      pages frozen visible scanned live)))
                     (unless (and (eql previous-xid new-xid)
                                  (equal previous-estimate new-estimate))
                       (let ((*maintenance-field-owner* table))
@@ -418,38 +418,32 @@ under their exclusive build gates. ATTACH can replace both as we wait."
                 when value do (setf (aref values i) value))
           (toast-plan-tuple values columns :external-p nil)))))
 
-(defun vacuum-full-copy-tuple (source-table source-relfilenode target-table
-                               target-relfilenode block offnum oldest-xmin
-                               freeze-cutoff)
-  (let ((tuple (heapam-get-tuple
-                source-relfilenode block offnum
-                (pg-class-columns source-table))))
-    (when (and tuple
-               (not (tuple-prunable-p (htup-xmin tuple)
-                                      (htup-xmax tuple) oldest-xmin)))
-      (let* ((xmin (htup-xmin tuple))
-             (xmax (htup-xmax tuple))
-             (copy-xmin
-               (vacuum-normalized-xmin (xid32-of xmin) xmin freeze-cutoff))
-             (copy-xmax
-               (vacuum-normalized-xmax (xid32-of xmax) xmax)))
-        (multiple-value-bind (target-block target-offnum)
-            (heapam-insert target-relfilenode
-                           (pg-class-columns source-table)
-                           (vacuum-full-rewrite-values source-table target-table tuple copy-xmin copy-xmax)
-                           copy-xmin (htup-cid tuple))
-          (unless (zerop copy-xmax)
-            (let ((page (buf-read target-relfilenode target-block)))
-              (multiple-value-bind (offset flags len)
-                  (page-get-lp page target-offnum)
-                (declare (ignore flags len))
-                (page-set-u32 page (+ offset +heap-tuple-xmax-off+)
-                              (xid32-of copy-xmax)))
-              (with-wal-page-batch
-                (buf-write target-relfilenode target-block page :main :take-ownership)
-                (visibilitymap-clear target-relfilenode target-block))
-              (mark-dirty target-relfilenode)))
-          t)))))
+(defun vacuum-full-copy-tuple (source-table target-table target-relfilenode tuple oldest-xmin freeze-cutoff)
+  (when (and tuple
+             (not (tuple-prunable-p (htup-xmin tuple)
+                                    (htup-xmax tuple) oldest-xmin)))
+    (let* ((xmin (htup-xmin tuple))
+           (xmax (htup-xmax tuple))
+           (copy-xmin
+             (vacuum-normalized-xmin (xid32-of xmin) xmin freeze-cutoff))
+           (copy-xmax
+             (vacuum-normalized-xmax (xid32-of xmax) xmax)))
+      (multiple-value-bind (target-block target-offnum)
+          (heapam-insert target-relfilenode
+                         (pg-class-columns source-table)
+                         (vacuum-full-rewrite-values source-table target-table tuple copy-xmin copy-xmax)
+                         copy-xmin (htup-cid tuple))
+        (unless (zerop copy-xmax)
+          (let ((page (buf-read target-relfilenode target-block)))
+            (unless (with-live-heap-item (page target-offnum offset len)
+                      (page-set-u32 page (+ offset +heap-tuple-xmax-off+) (xid32-of copy-xmax))
+                      t)
+              (ereport "XX001" "missing target tuple during VACUUM FULL"))
+            (with-wal-page-batch
+              (buf-write target-relfilenode target-block page :main :take-ownership)
+              (visibilitymap-clear target-relfilenode target-block))
+            (mark-dirty target-relfilenode)))
+        t))))
 
 (defun vacuum-full-copy-heap (table target-table target-relfilenode oldest-xmin
                               freeze-cutoff)
@@ -461,15 +455,12 @@ under their exclusive build gates. ATTACH can replace both as we wait."
       (check-for-interrupts)
       (with-buf-read-page (page source-relfilenode block)
         (when page
-          (loop for offnum from 1 to (page-lp-count page)
-                do (multiple-value-bind (off flags len)
-                       (page-get-lp page offnum)
-                     (declare (ignore off len))
-                     (when (and (= flags +lp-normal+)
-                                (vacuum-full-copy-tuple
-                                 table source-relfilenode target-table target-relfilenode
-                                 block offnum oldest-xmin freeze-cutoff))
-                       (incf copied)))))))
+          (do-live-heap-items (page offnum off len)
+            (when (vacuum-full-copy-tuple
+                   table target-table target-relfilenode
+                   (deform-live-heap-item page block offnum off len (pg-class-columns table))
+                   oldest-xmin freeze-cutoff)
+              (incf copied))))))
     ;; FULL starts with an empty visibility map and counts every copied version.
     (setf (pg-class-vacuum-page-estimate target-table)
           (list target-relfilenode 1 0 0 (buf-nblocks target-relfilenode) copied))))

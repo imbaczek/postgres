@@ -41,6 +41,8 @@
               do (incf next))
         next)))
 
+(declaim (sb-ext:maybe-inline full-xid-from-32))
+
 (defun full-xid-from-32 (xid &optional (reference *next-xid*))
   "Reconstruct the current-cycle FullTransactionId for a stored XID.
 

@@ -29,8 +29,10 @@
 
 (defun heap-page-insert-capacity (page &optional (reuse-start-slot 1))
   "Return free bytes plus one line pointer if an LP_UNUSED slot remains."
-  (+ (page-free-space page)
-     (if (page-first-unused-slot page reuse-start-slot) +size-of-item-id+ 0)))
+  (multiple-value-bind (upper slots lower) (slotted-page-limits page)
+    (declare (ignore slots))
+    (+ (- upper lower)
+       (if (page-first-unused-slot page reuse-start-slot lower) +size-of-item-id+ 0))))
 
 (defun heap-fsm-forget (relfilenode)
   (sb-thread:with-mutex (*heap-fsm-lock*)

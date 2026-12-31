@@ -354,13 +354,11 @@ build visits only retained versions. Setting ALL_VISIBLE requires a
 separate check of every slot, including any pending LP_DEAD cleanup.
 Leave mixed inserters and uncertain headers to VACUUM."
   (declare (inline heap-page-xid-fields page-u16) (optimize (speed 3)))
-  (let ((upper (heap-tuple-area-start page))
-        (inserter nil)
+  (let ((inserter nil)
         (reference *next-xid*))
-    (do-page-items (page slot offset flags len)
+    (do-heap-page-items (page slot offset flags len)
       (unless (= flags +lp-unused+)
         (unless (= flags +lp-normal+) (return-from index-build-visible-page-p nil))
-        (check-heap-item-bounds upper offset len)
         (when (logtest (logior +heap-xmin-invalid+ +heap-xmax-committed+
                                +heap-xmax-locked-only+ +heap-xmax-is-multi+)
                        (page-u16 page (+ offset +heap-tuple-infomask-off+)))

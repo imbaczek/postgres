@@ -265,41 +265,50 @@ All arguments are lexical variables; CHANGED-P is set on an update."
                ,xmax ,normalized-xmax
                ,changed-p t)))))
 
-(declaim (inline check-vacuum-tuple-header vacuum-tuple-xids))
+(declaim (inline vacuum-tuple-xids))
 
-(defun check-vacuum-tuple-header (length)
-  (when (< length +size-of-heap-tuple-header+)
-    (ereport "XX001" "heap tuple header is truncated")))
+(declaim (inline frozen-insert-without-deleter-p))
 
-(defun vacuum-tuple-xids (page offset length)
-  "Validate the tuple header before reading the raw and epoch-expanded XIDs."
-  (check-vacuum-tuple-header length)
-  (let ((raw-xmin (page-u32 page (+ offset +heap-tuple-xmin-off+)))
-        (raw-xmax (page-u32 page (+ offset +heap-tuple-xmax-off+)))
-        (reference *next-xid*))
-    ;; Both raw values already identify their full XIDs before the first wrap.
+(defun frozen-insert-without-deleter-p (raw-xmin raw-xmax)
+  "Recognize a normalized survivor from its on-page XIDs in any epoch."
+  (and (= raw-xmin +frozen-xid+) (zerop raw-xmax)))
+
+(declaim (inline vacuum-expand-xids))
+
+(defun vacuum-expand-xids (raw-xmin raw-xmax)
+  "Expand both XIDs against one epoch, skipping reconstruction before wrap."
+  (let ((reference *next-xid*))
     (if (typep reference '(unsigned-byte 32))
-        (values raw-xmin raw-xmin raw-xmax raw-xmax)
-        (values raw-xmin (full-xid-from-32 raw-xmin reference)
-                raw-xmax (full-xid-from-32 raw-xmax reference)))))
+        (values raw-xmin raw-xmax)
+        (values (full-xid-from-32 raw-xmin reference)
+                (full-xid-from-32 raw-xmax reference)))))
+
+(defun vacuum-tuple-xids (page offset)
+  "Read raw and epoch-expanded XIDs from an already bounded normal tuple."
+  (declare (inline heap-page-xid-fields))
+  (multiple-value-bind (raw-xmin raw-xmax)
+      (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
+    (multiple-value-bind (xmin xmax) (vacuum-expand-xids raw-xmin raw-xmax)
+      (values raw-xmin xmin raw-xmax xmax))))
 
 (defun heap-page-dead-tuple-estimate (page accounting-xmin)
   "Count dead versions on a borrowed heap page that may contain invisible tuples."
-  (when (null page) (return-from heap-page-dead-tuple-estimate 0))
-  (loop for slot from 1 to (page-lp-count page)
-        count (multiple-value-bind (offset flags length) (page-get-lp page slot)
-                (case flags
-                  (#.+lp-dead+ t)
-                  (#.+lp-normal+
-                   (check-vacuum-tuple-header length)
-                   (let ((xmin (full-xid-from-32
-                                (page-u32 page (+ offset +heap-tuple-xmin-off+)))))
-                     ;; Live abort counters include inserts made after recovery.
-                     (and (< xmin accounting-xmin)
-                          (tuple-prunable-p
-                           xmin
-                           (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmax-off+)))
-                           accounting-xmin))))))))
+  (let ((count 0))
+    (declare (type fixnum count) (inline heap-page-xid-fields full-xid-from-32))
+    (when page
+      (do-heap-page-items (page slot offset flags length)
+        (case flags
+          (#.+lp-dead+ (incf count))
+          (#.+lp-normal+
+           (multiple-value-bind (raw-xmin raw-xmax)
+               (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
+             ;; Rows inserted since recovery already use the live abort counters.
+             (let* ((reference *next-xid*)
+                    (xmin (full-xid-from-32 raw-xmin reference)))
+               (when (and (< xmin accounting-xmin)
+                          (tuple-prunable-p xmin (full-xid-from-32 raw-xmax reference) accounting-xmin))
+                 (incf count))))))))
+    count))
 
 (defun vacuum-tuple-visibility-status (raw-xmin xmin raw-xmax xmax oldest-xmin)
   "Return the visibility bits justified by a normalized, surviving tuple."
@@ -324,12 +333,10 @@ OldestXmin and any remaining deleter aborted. No CLOG recheck is needed.
 Compact redo actions cannot describe these additional changes."
   (declare (inline page-u32 page-set-u32) (optimize (speed 3)))
   (when (and (= status +vm-all-visible-bit+) (null *vacuum-redo-actions*))
-    (do-page-items (page slot off flags len)
-      (declare (ignore len))
-      (when (= flags +lp-normal+)
-        (when (>= (page-u32 page (+ off +heap-tuple-xmin-off+)) +first-normal-xid+)
-          (page-set-u32 page (+ off +heap-tuple-xmin-off+) +frozen-xid+))
-        (page-set-u32 page (+ off +heap-tuple-xmax-off+) +invalid-xid+)))
+    (do-live-heap-items (page slot off len t)
+      (when (>= (page-u32 page (+ off +heap-tuple-xmin-off+)) +first-normal-xid+)
+        (page-set-u32 page (+ off +heap-tuple-xmin-off+) +frozen-xid+))
+      (page-set-u32 page (+ off +heap-tuple-xmax-off+) +invalid-xid+))
     (setf status (logior status +vm-all-frozen-bit+)))
   status)
 
@@ -352,14 +359,12 @@ as it moves, without first copying the source or making a second pass."
                          (actions *vacuum-packed-actions*) (used 0))
     (declare (type fixnum upper live removed used)
              (type (or null (simple-array (unsigned-byte 8) (*))) actions))
-    (fill page 0)
-    (initialize-compacted-page-header source page (page-lp-count source))
-    (do-page-items (source slot off flags len)
+    (do-heap-page-items (source slot off flags len :initialize-copy (page lower))
       (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
       ;; As in PAGE-COMPACT, the cleared line pointer already encodes LP_UNUSED.
       (unless (= flags +lp-unused+)
         (unless (= flags +lp-normal+) (return-from vacuum-pack-visible-survivors nil))
-        (multiple-value-bind (raw-xmin xmin raw-xmax xmax) (vacuum-tuple-xids source off len)
+        (multiple-value-bind (raw-xmin xmin raw-xmax xmax) (vacuum-tuple-xids source off)
           (cond
             ((zerop raw-xmax)
              (unless (or (= raw-xmin +frozen-xid+) (eql xmin xmin-cache)
@@ -369,8 +374,9 @@ as it moves, without first copying the source or making a second pass."
              (when (and actions (/= raw-xmin +frozen-xid+))
                (setf used (wal-set-vacuum-action actions used slot +wal-vacuum-freeze-xmin+)))
              (incf live)
-             (setf upper (copy-normal-page-item source page slot off len upper))
-             (page-set-u32 page (+ upper +heap-tuple-xmin-off+) +frozen-xid+))
+             (setf upper (compact-checked-page-item source page slot off len upper lower))
+             (unless (= raw-xmin +frozen-xid+)
+               (page-set-u32 page (+ upper +heap-tuple-xmin-off+) +frozen-xid+)))
             ((or (eql xmax xmax-cache)
                  (and (< xmax oldest-xmin) (xid-committed-p xmax) (setf xmax-cache xmax)))
              (when actions
@@ -398,7 +404,7 @@ as it moves, without first copying the source or making a second pass."
         (freezable-xmin nil)
         (visible-xmin nil)
         (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)))
-    (do-page-items (page offnum off flags len)
+    (do-heap-page-items (page offnum off flags len)
       (case flags
         (#.+lp-dead+
          (if unindexed-fsm
@@ -408,8 +414,11 @@ as it moves, without first copying the source or making a second pass."
                (incf dead-count))))
         (#.+lp-normal+
          (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
-             (vacuum-tuple-xids page off len)
+             (vacuum-tuple-xids page off)
            (cond
+             ;; A frozen insert with no deleter contributes both VM bits.
+             ((frozen-insert-without-deleter-p raw-xmin raw-xmax)
+              (when count-live-p (incf live)))
              ;; Reuse only a completed freeze from this page and cutoff.
              ;; A surviving tuple with no deleter then contributes both VM bits.
              ((and (zerop raw-xmax) (eql xmin freezable-xmin))
@@ -473,7 +482,7 @@ as it moves, without first copying the source or making a second pass."
 (defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
                               old-status &optional count-live-p survey-range-function vm-known-clear-p try-pack-p)
   "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
-The first value is the block's packed offsets and the eighth is their count.
+The first value is the block's packed offsets and the seventh is their count.
 
 Pages with dead index references stay non-visible until the slots are reaped. If a concurrent writer changes
 the page, discard the proposal and rescan. Survey the borrowed source only on the first attempt."
@@ -511,38 +520,38 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                     (setf free-space (heap-page-insert-capacity page)))
                   (return-from scan
                     (values dead-offsets modified retained-dead reclaimed vm-status live
-                            (and count-live-p (zerop (page-upper source-page)))
                             dead-count write-page-p)))))))
       ;; FSM updates are advisory and stay outside WAL/page locks.
       (when free-space (heap-fsm-record-page unindexed-fsm block free-space)))))
 
 (declaim (inline vacuum-freeze-surviving-tuple))
 
-(defun vacuum-freeze-surviving-tuple (page offset length oldest-xmin freeze-cutoff status changed)
-  "Normalize one surviving tuple and update the page's cumulative visibility."
-  (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
-      (vacuum-tuple-xids page offset length)
-    ;; The prune pass normally froze these survivors already. Such a tuple
-    ;; contributes both visibility bits and requires no further normalization.
-    (unless (and (= xmin +frozen-xid+) (zerop raw-xmax))
-      (vacuum-normalize-tuple-xids page offset raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
-      (when (plusp status)
-        (setf status (logand status
-                             (vacuum-tuple-visibility-status raw-xmin xmin raw-xmax xmax oldest-xmin)))))
+(defun vacuum-freeze-surviving-tuple (page offset oldest-xmin freeze-cutoff status changed
+                                      &optional (source page) (start offset))
+  "Normalize a survivor and update the page's cumulative visibility.
+When packing, read XIDs from SOURCE instead of reloading just-copied bytes."
+  (declare (inline heap-page-xid-fields))
+  (multiple-value-bind (raw-xmin raw-xmax)
+      (heap-page-xid-fields source (+ start +heap-tuple-xmin-off+))
+    ;; Already frozen tuples contribute both bits even after an XID wrap.
+    (unless (frozen-insert-without-deleter-p raw-xmin raw-xmax)
+      (multiple-value-bind (xmin xmax) (vacuum-expand-xids raw-xmin raw-xmax)
+        (vacuum-normalize-tuple-xids page offset raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
+        (when (plusp status)
+          (setf status (logand status
+                               (vacuum-tuple-visibility-status raw-xmin xmin raw-xmax xmax oldest-xmin))))))
     (values status changed)))
 
 (defun vacuum-freeze-page-visibility (page oldest-xmin freeze-cutoff)
   "Normalize surviving tuples and return the page's visibility bits and change flag."
   (let ((status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
         (tuple-changed nil))
-    (loop for offnum from 1 to (page-lp-count page)
-          do (multiple-value-bind (off flags len) (page-get-lp page offnum)
-               (case flags
-                 (#.+lp-dead+ (setf status 0))
-                 (#.+lp-normal+
-                  (multiple-value-setq (status tuple-changed)
-                    (vacuum-freeze-surviving-tuple
-                     page off len oldest-xmin freeze-cutoff status tuple-changed))))))
+    (do-heap-page-items (page offnum off flags len)
+      (case flags
+        (#.+lp-dead+ (setf status 0))
+        (#.+lp-normal+
+         (multiple-value-setq (status tuple-changed)
+           (vacuum-freeze-surviving-tuple page off oldest-xmin freeze-cutoff status tuple-changed)))))
     (values status tuple-changed)))
 
 (declaim (inline vacuum-prepare-reaped-page))
@@ -570,7 +579,7 @@ Publication must still confirm that the predecessor and the proposal are current
 
 (defun vacuum-source-has-reapable-tid-p (source offsets)
   "Check that at least one requested offset still points to an LP_DEAD slot."
-  (let ((slots (page-lp-count source)))
+  (let ((slots (nth-value 1 (slotted-page-limits source))))
     (map-btree-vacuum-block-offsets
      (lambda (offnum)
        (when (and (<= 1 offnum slots)
@@ -589,15 +598,13 @@ OFFSETS is this block's entry, so the walk avoids a store lookup for each dead s
         (normalized nil)
         (bits-p (simple-bit-vector-p offsets)))
     (declare (type fixnum upper status))
-    (fill page 0)
-    (initialize-compacted-page-header source page (page-lp-count source))
-    (do-page-items (source slot off flags len)
+    (do-heap-page-items (source slot off flags len :initialize-copy (page lower))
       (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
       (cond
         ((= flags +lp-normal+)
-         (setf upper (copy-normal-page-item source page slot off len upper))
+         (setf upper (compact-checked-page-item source page slot off len upper lower))
          (multiple-value-setq (status normalized)
-           (vacuum-freeze-surviving-tuple page upper len oldest-xmin freeze-cutoff status normalized)))
+           (vacuum-freeze-surviving-tuple page upper oldest-xmin freeze-cutoff status normalized source off)))
         ((= flags +lp-dead+)
          (unless (if bits-p
                      (and (< slot (length offsets)) (= (sbit offsets slot) 1))
@@ -624,7 +631,7 @@ OFFSETS is this block's entry, so the walk avoids a store lookup for each dead s
            (action-bytes (when (and *vacuum-redo-actions*
                                     (typep offsets 'simple-bit-vector))
                            0))
-           (slots (page-lp-count page)))
+           (slots (nth-value 1 (slotted-page-limits page))))
        (map-btree-vacuum-block-offsets
         (lambda (offnum)
           (when (and (<= 1 offnum slots)
@@ -812,7 +819,7 @@ estimate the skipped tuples from a previous measurement."
       (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)
       +vm-all-frozen-bit+))
 
-(defun vacuum-publish-visibility-batch (publish pages frozen visible scanned live new-pages)
+(defun vacuum-publish-visibility-batch (publish pages frozen visible scanned live)
   "Try the final visibility-only batch before reporting the scan complete.
 A successful publication ends the batch of map images with the catalog record.
 On a preflight error, flush accepted edits before propagating the failure.
@@ -821,7 +828,7 @@ The catalog fence fail-stops after insertion begins and must never be retried."
   (let ((returned nil))
     (unwind-protect
          (multiple-value-prog1
-             (funcall publish pages frozen visible scanned live new-pages)
+             (funcall publish pages frozen visible scanned live)
            (setf returned t))
       (unless (or returned *wal-poisoned*)
         (vacuum-commit-maintenance)))))
@@ -857,14 +864,13 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
             (all-frozen-pages 0)
             (all-visible-pages 0)
             (scanned-pages 0)
-            (scanned-new-pages 0)
             (live-tuples 0))
        (flet ((finish-batch (scanned)
                 (when (and batch-dirty
                            (not (and try-publish-visibility (= scanned nblocks)
                                      (vacuum-publish-visibility-batch
                                       try-publish-visibility nblocks all-frozen-pages all-visible-pages
-                                      scanned-pages live-tuples scanned-new-pages))))
+                                      scanned-pages live-tuples))))
                   (multiple-value-bind (frozen visible)
                       (heap-vacuum-finish-batch relfilenode indexes pending-blocks
                                                 pending-store fsm oldest-xmin freeze-cutoff
@@ -901,14 +907,13 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                               (funcall survey-range-function block end status nil))
                             (when (= end nblocks) (check-vacuum-stop)))
                           (multiple-value-bind
-                                (offsets changed retained reclaimed-now new-status live new-page-p dead-count heap-write-p)
+                                (offsets changed retained reclaimed-now new-status live dead-count heap-write-p)
                               (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
                                                      accounting-xmin unindexed-fsm status count-live-p
                                                      survey-range-function vm-known-clear-p (= block next-pack-block))
                             (when (or heap-write-p offsets) (setf try-publish-visibility nil))
                             (when count-live-p
                               (incf scanned-pages)
-                              (when new-page-p (incf scanned-new-pages))
                               (incf live-tuples live))
                             (incf retained-dead retained)
                             ;; Predict pruning only on the next consecutive page.
@@ -938,7 +943,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                           batch-dirty nil)))
          (finish-batch nblocks)
          (values retained-dead reclaimed nblocks all-frozen-pages all-visible-pages
-                 scanned-pages live-tuples scanned-new-pages))))))
+                 scanned-pages live-tuples))))))
 
 (defun heap-vacuum-relation
     (relfilenode index-relfilenodes oldest-xmin freeze-cutoff

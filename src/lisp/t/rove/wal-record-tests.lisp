@@ -668,6 +668,29 @@ The second lookup uses an exact reread from the first record's batch."
              (rove:ok (not (gethash (list (physical-rewind-page-name 201 :main) (* 2 +blcksz+))
                                     candidates)))))))))
 
+(rove:deftest vacuum-wal-rejects-invalid-page-geometry
+    (let* ((source (page-init)) (target (make-page))
+                                (item (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                                (actions (make-array 2 :element-type '(unsigned-byte 8))))
+      (assert (page-add-item source item))
+      (assert (page-add-item source item))
+      (wal-set-vacuum-action actions 0 1 +wal-vacuum-mark-unused+)
+      (let ((result (copy-seq source)))
+        (page-mark-unused result 1)
+        (rove:ok (wal-encode-vacuum-page-actions source result target))
+        ;; Both images have the same damaged header, so a replay-and-compare
+        ;; check by itself would accept this action.
+        (dolist (page (list source result))
+          (page-set-u16 page +pd-special-off+ (- +blcksz+ +maxalign+)))
+        (rove:ok (null (wal-encode-vacuum-page-actions source result target)))
+        (let ((before (copy-seq target)))
+          (rove:ok (rove:signals (wal-apply-vacuum-page-actions source target actions 0 2 nil) 'error))
+          (rove:ok (equalp target before))))
+      (page-set-u16 source +pd-special-off+ +blcksz+)
+      ;; Compaction must validate survivors even when no action names them.
+      (page-set-lp source 2 (page-get-lp source 2) +lp-normal+ (1- +size-of-heap-tuple-header+))
+      (rove:ok (signals-sqlstate-p "XX001" (wal-apply-vacuum-page-actions source target actions 0 2 t)))))
+
 (rove:deftest wal-vacuum-slot-actions-reconstruct-both-indexed-transitions
     (let* ((source (page-init (make-page)))
            (destination (make-page))

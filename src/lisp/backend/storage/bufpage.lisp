@@ -181,6 +181,27 @@ both spans in bytes. Word equality is independent of byte order."
 (defun line-pointer-count-for-lower (lower)
   (floor (- lower +size-of-page-header+) +size-of-item-id+))
 
+(declaim (inline slotted-page-limits page-item-in-bounds-p))
+
+(defun slotted-page-limits (page &optional (errorp t))
+  "Return the upper boundary, slot count and lower boundary of a checked page.
+With ERRORP false, return NIL for an unusable image during WAL selection."
+  (declare (inline page-lower page-upper page-u16))
+  (when (= (length page) +blcksz+)
+    (let ((lower (page-lower page))
+          (upper (page-upper page)))
+      (when (slotted-page-bounds-p lower upper (page-u16 page +pd-special-off+))
+        (return-from slotted-page-limits
+          (values (the (unsigned-byte 16) upper)
+                  (the (unsigned-byte 16) (line-pointer-count-for-lower lower))
+                  (the (unsigned-byte 16) lower))))))
+  (when errorp (ereport "XX001" "invalid slotted page bounds"))
+  nil)
+
+(defun page-item-in-bounds-p (upper offset length &optional (minimum 0))
+  "Test one item against the verified tuple area and minimum format size."
+  (and (>= length minimum) (<= upper offset) (<= (+ offset length) +blcksz+)))
+
 (defun page-lp-count (page)
   (line-pointer-count-for-lower (page-lower page)))
 
@@ -219,9 +240,10 @@ Supply LINE-POINTER-COUNT when iterating over an immutable page version."
            (when (= ,flags +lp-normal+)
              ,@body))))))
 
-(defmacro do-page-items ((page offnum off flags len &optional (pin-page-p t)) &body body)
+(defmacro do-page-items ((page offnum off flags len &optional (pin-page-p t) line-pointer-count) &body body)
   "Visit each line pointer with the page and its slot count evaluated once.
-On x86-64, a bounded simple page can stay pinned for the whole walk."
+An optional count must come from the same directory. On x86-64, a
+bounded simple page can stay pinned for the whole walk."
   (let ((source (gensym "PAGE-"))
         (count (gensym "COUNT-"))
         #+x86-64 (position (gensym "POSITION-"))
@@ -233,12 +255,12 @@ On x86-64, a bounded simple page can stay pinned for the whole walk."
       (let ((portable `(loop for ,offnum from 1 to ,count
                              do ,(visit `(page-get-lp ,source ,offnum)))))
         `(let* ((,source ,page)
-                (,count (page-lp-count ,source)))
+                (,count ,(or line-pointer-count `(page-lp-count ,source))))
+           (when (> ,count (floor (- (length ,source) +size-of-page-header+) +size-of-item-id+))
+             (ereport "XX001" "line pointer directory exceeds page size"))
            ,(if pin-page-p
                 #+x86-64
-                `(if (and (typep ,source '(simple-array (unsigned-byte 8) (*)))
-                          (<= 0 ,count
-                              (floor (- (length ,source) +size-of-page-header+) +size-of-item-id+)))
+                `(if (typep ,source '(simple-array (unsigned-byte 8) (*)))
                      (sb-sys:with-pinned-objects (,source)
                        (let ((,sap (sb-sys:vector-sap ,source)))
                          (loop for ,offnum fixnum from 1 to ,count
@@ -272,7 +294,9 @@ A non-NIL PIN-PAGE-P at expansion time enables the bounded page walk."
   "Copy the header into a cleared compaction destination and reserve its line pointers."
   (declare (type fixnum slots))
   (replace destination source :end2 +size-of-page-header+)
-  (setf (page-lower destination) (+ +size-of-page-header+ (* +size-of-item-id+ slots))))
+  (let ((lower (+ +size-of-page-header+ (* +size-of-item-id+ slots))))
+    (setf (page-lower destination) lower)
+    lower))
 
 (defun copy-normal-page-item (source destination slot offset length upper &optional lower)
   "Copy a normal item and return the new upper boundary, setting SLOT.
@@ -288,23 +312,32 @@ When LOWER is supplied, return NIL before writing an overlapping item."
   (page-set-lp destination slot upper +lp-normal+ length)
   upper)
 
-(defun page-compact (page &optional scratch)
+(declaim (inline compact-checked-page-item))
+
+(defun compact-checked-page-item (source destination slot offset length upper lower)
+  "Pack a validated source item without overwriting the destination directory.
+Even individually bounded line pointers can overfill the page if they alias."
+  (or (copy-normal-page-item source destination slot offset length upper lower)
+      (ereport "XX001" "compacted items exceed page capacity")))
+
+(defun page-compact (page &optional scratch (minimum-size 0))
   "Move live tuple data to the top of the page, preserving line pointers.
+Check MINIMUM-SIZE on each normal source item before moving its bytes.
 SCRATCH, when supplied, is a separate private page reused for compaction."
+  (declare (type (integer 0 #.+blcksz+) minimum-size))
   (flet ((compact (page new)
-           (let ((n (page-lp-count page))
-                 (upper +blcksz+))
-             (declare (type fixnum n upper) (inline maxalign page-u32 page-set-u32 page-set-lp))
-             (initialize-compacted-page-header page new n)
-             (loop for i fixnum from 1 to n
-                   do (multiple-value-bind (off flags len) (page-get-lp page i)
-                        (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
-                        (cond
-                          ((= flags +lp-normal+)
-                           (setf upper (copy-normal-page-item page new i off len upper)))
-                          ;; The cleared destination already encodes LP_UNUSED.
-                          ((/= flags +lp-unused+)
-                           (page-set-lp new i 0 flags 0)))))
+           (let ((upper +blcksz+))
+             (declare (type fixnum upper) (inline page-get-lp maxalign page-u32 page-set-u32 page-set-lp))
+             (multiple-value-bind (source-upper n) (slotted-page-limits page)
+               (let ((lower (initialize-compacted-page-header page new n)))
+                 (do-page-items (page i off flags len t n)
+                   (cond
+                     ((= flags +lp-normal+)
+                      (unless (page-item-in-bounds-p source-upper off len minimum-size)
+                        (ereport "XX001" "invalid page item bounds"))
+                      (setf upper (compact-checked-page-item page new i off len upper lower)))
+                     ;; The cleared destination already encodes LP_UNUSED.
+                     ((/= flags +lp-unused+) (page-set-lp new i 0 flags 0))))))
              (setf (page-upper new) upper)
              (locally (declare (notinline replace)) (replace page new))
              page)))
@@ -315,12 +348,13 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
           (locally (declare (optimize (speed 3))) (compact page new))
           (compact page new)))))
 
-(defun page-first-unused-slot (page &optional (start-slot 1))
+(defun page-first-unused-slot (page &optional (start-slot 1) (lower (nth-value 2 (slotted-page-limits page))))
   "Return the first reusable line pointer at or after the 1-based START-SLOT.
-Return NIL when no slot remains, including when START-SLOT is past the end."
+Return NIL when no slot remains, including when START-SLOT is past the end.
+A supplied LOWER must come from this page's verified directory."
+  (declare (type fixnum lower))
   (check-type start-slot (integer 1 #.most-positive-fixnum))
-  (let* ((lower (the fixnum (page-lower page)))
-         (slot-count (line-pointer-count-for-lower lower))
+  (let* ((slot-count (line-pointer-count-for-lower lower))
          (start (if (<= start-slot slot-count)
                     (+ +size-of-page-header+ (* (1- start-slot) +size-of-item-id+))
                     (return-from page-first-unused-slot nil)))
@@ -356,46 +390,45 @@ The second value indicates slot reuse. The third gives the new item's byte offse
   (when (or start-p end-p)
     (unless (and (integerp start) (integerp end) (<= 0 start end (length data)))
       (error "invalid page item span [~s, ~s)" start end)))
-  (let* ((len (- end start))
-         (aligned (maxalign len))
-         (lower (page-lower page))
-         (upper (page-upper page))
-         (next-slot (1+ (line-pointer-count-for-lower lower)))
-         (slot nil)
-         (reused-p nil))
-    (cond
-      (offset-number
-       (unless (<= 1 offset-number next-slot)
-         (return-from page-add-item nil)))
-      (allow-reuse
-       (setf slot (page-first-unused-slot page reuse-start-slot)
-             reused-p (not (null slot)))))
-    ;; Compaction rebuilds both boundaries while preserving slot numbers.
-    (let ((required (+ (if slot 0 +size-of-item-id+) aligned)))
-      (when (> required (- upper lower))
-        (page-compact page
-                      (when compaction-scratch-cell
-                        (or (car compaction-scratch-cell)
-                            (setf (car compaction-scratch-cell) (make-page)))))
-        (setf lower (page-lower page) upper (page-upper page))
-        (when (> required (- upper lower)) (return-from page-add-item nil))))
-    (unless slot
-      (setf slot (or offset-number next-slot))
-      (when offset-number
-        (let ((pointer-start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+))))
-          (when (< pointer-start lower)
-            (replace page page :start1 (+ pointer-start +size-of-item-id+)
-                               :start2 pointer-start :end2 lower))))
-      (setf (page-lower page) (+ lower +size-of-item-id+)))
-    (let ((newoff (- upper aligned)))
-      (setf (page-upper page) newoff)
-      (if (and (typep page '(simple-array (unsigned-byte 8) (*)))
-               (typep data '(simple-array (unsigned-byte 8) (*))))
-          (locally (declare (optimize (speed 3)))
+  (multiple-value-bind (upper slots lower) (slotted-page-limits page)
+    (let* ((len (- end start))
+           (aligned (maxalign len))
+           (next-slot (1+ slots))
+           (slot nil)
+           (reused-p nil))
+      (cond
+        (offset-number
+         (unless (<= 1 offset-number next-slot)
+           (return-from page-add-item nil)))
+        (allow-reuse
+         (setf slot (page-first-unused-slot page reuse-start-slot lower)
+               reused-p (not (null slot)))))
+      ;; Compaction rebuilds both boundaries while preserving slot numbers.
+      (let ((required (+ (if slot 0 +size-of-item-id+) aligned)))
+        (when (> required (- upper lower))
+          (page-compact page
+                        (when compaction-scratch-cell
+                          (or (car compaction-scratch-cell)
+                              (setf (car compaction-scratch-cell) (make-page)))))
+          (setf lower (page-lower page) upper (page-upper page))
+          (when (> required (- upper lower)) (return-from page-add-item nil))))
+      (unless slot
+        (setf slot (or offset-number next-slot))
+        (when offset-number
+          (let ((pointer-start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+))))
+            (when (< pointer-start lower)
+              (replace page page :start1 (+ pointer-start +size-of-item-id+)
+                                 :start2 pointer-start :end2 lower))))
+        (setf (page-lower page) (+ lower +size-of-item-id+)))
+      (let ((newoff (- upper aligned)))
+        (setf (page-upper page) newoff)
+        (if (and (typep page '(simple-array (unsigned-byte 8) (*)))
+                 (typep data '(simple-array (unsigned-byte 8) (*))))
+            (locally (declare (optimize (speed 3)))
+              (replace page data :start1 newoff :start2 start :end2 end))
             (replace page data :start1 newoff :start2 start :end2 end))
-          (replace page data :start1 newoff :start2 start :end2 end))
-      (page-set-lp page slot newoff +lp-normal+ len)
-      (values slot reused-p newoff))))
+        (page-set-lp page slot newoff +lp-normal+ len)
+        (values slot reused-p newoff)))))
 
 (defun page-index-tuple-overwrite (page slot item)
   "Replace one normal item on a private, compact index page. Unlike
@@ -405,32 +438,27 @@ item and adjust offsets by the aligned size delta. Return NIL without
 modifying PAGE if the larger item would not fit."
   (declare (type (simple-array (unsigned-byte 8) (*)) page item)
            (inline page-set-lp page-set-u32 maxalign))
-  (let* ((lower (page-lower page))
-         (upper (page-upper page))
-         (special (page-u16 page +pd-special-off+))
-         (size (length item)))
-    (unless (and (<= +size-of-page-header+ lower upper special +blcksz+)
-                 (= special (maxalign special))
-                 (<= 1 slot (line-pointer-count-for-lower lower)))
-      (ereport "XX001" "invalid index page or slot on replacement"))
-    (multiple-value-bind (start flags old-size) (page-get-lp page slot)
-      (unless (and (= flags +lp-normal+) (plusp old-size)
-                   (<= upper start (+ start old-size) special) (= start (maxalign start)))
-        (ereport "XX001" "invalid index item on replacement"))
-      (let* ((delta (- (maxalign old-size) (maxalign size)))
-             (position (+ start delta)))
-        (when (< (+ upper delta) lower) (return-from page-index-tuple-overwrite nil))
-        (unless (zerop delta)
-          (replace page page :start1 (+ upper delta) :start2 upper :end2 start)
-          (setf (page-upper page) (+ upper delta))
-          (do-page-items (page i offset state length)
-            (when (< offset start)
-              (unless (and (= state +lp-normal+) (<= upper offset (+ offset length) start))
-                (ereport "XX001" "invalid relocated index item"))
-              (page-set-lp page i (+ offset delta) state length))))
-        (replace page item :start1 position)
-        (page-set-lp page slot position flags size)
-        page))))
+  (multiple-value-bind (upper slots lower) (slotted-page-limits page)
+    (unless (<= 1 slot slots)
+      (ereport "XX001" "invalid index slot on replacement"))
+    (let ((size (length item)))
+      (multiple-value-bind (start flags old-size) (page-get-lp page slot)
+        (unless (and (= flags +lp-normal+) (page-item-in-bounds-p upper start old-size 1) (= start (maxalign start)))
+          (ereport "XX001" "invalid index item on replacement"))
+        (let* ((delta (- (maxalign old-size) (maxalign size)))
+               (position (+ start delta)))
+          (when (< (+ upper delta) lower) (return-from page-index-tuple-overwrite nil))
+          (unless (zerop delta)
+            (replace page page :start1 (+ upper delta) :start2 upper :end2 start)
+            (setf (page-upper page) (+ upper delta))
+            (do-page-items (page i offset state length)
+              (when (< offset start)
+                (unless (and (= state +lp-normal+) (<= upper offset (+ offset length) start))
+                  (ereport "XX001" "invalid relocated index item"))
+                (page-set-lp page i (+ offset delta) state length))))
+          (replace page item :start1 position)
+          (page-set-lp page slot position flags size)
+          page)))))
 
 (defun page-item-data (page offnum)
   "Return a copy of the tuple bytes at 1-based OFFNUM, or NIL if not live."

@@ -131,23 +131,24 @@ Return the chosen block and the callback's non-NIL result."
 Unlike PAGE-ADD-ITEM, this writes the page boundaries once per batch.
 Return the unconsumed list and the range of new slots, end exclusive.
 The caller handles any fragmentation through ordinary page insertion."
-  (declare (inline maxalign page-set-u32 page-set-lp write-heap-successor))
-  (let* ((lower (page-lower page))
-         (upper (page-upper page))
-         (first (1+ (line-pointer-count-for-lower lower)))
-         (slot first))
-    (declare (type fixnum lower upper first slot))
-    (loop while tuples
-          for tuple = (first tuples)
-          for length = (length tuple)
-          while (<= (+ +size-of-item-id+ (maxalign length)) (- upper lower))
-          do (setf upper (copy-normal-page-item tuple page slot 0 length upper))
-             (write-heap-successor page upper block slot)
-             (pop tuples)
-             (incf lower +size-of-item-id+)
-             (incf slot))
-    (setf (page-lower page) lower (page-upper page) upper)
-    (values tuples first slot)))
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (optimize (speed 3))
+           (inline maxalign page-set-u32 page-set-lp write-heap-successor))
+  (multiple-value-bind (upper slots lower) (slotted-page-limits page)
+    (let* ((first (1+ slots))
+           (slot first))
+      (declare (type fixnum lower upper first slot))
+      (loop while tuples
+            for tuple of-type (simple-array (unsigned-byte 8) (*)) = (first tuples)
+            for length = (length tuple)
+            while (<= (+ +size-of-item-id+ (maxalign length)) (- upper lower))
+            do (setf upper (copy-normal-page-item tuple page slot 0 length upper))
+               (write-heap-successor page upper block slot)
+               (pop tuples)
+               (incf lower +size-of-item-id+)
+               (incf slot))
+      (setf (page-lower page) lower (page-upper page) upper)
+      (values tuples first slot))))
 
 (defun call-with-heap-rewrite-writer (node xid function)
   "Pass FUNCTION a tuple sink for an empty, exclusively owned replacement heap.
@@ -185,9 +186,9 @@ Copy the supplied tuple before returning so the caller can reuse its bytes."
                  (if earlier
                      ;; All existing pages belong to this writer. No slot has been deleted.
                      (progn
-                       (setf block earlier page (buf-read node block)
-                             lower (page-lower page) upper (page-upper page)
-                             prior-slots (page-lp-count page) slot prior-slots)
+                       (setf block earlier page (buf-read node block))
+                       (multiple-value-setq (upper prior-slots lower) (slotted-page-limits page))
+                       (setf slot prior-slots)
                        (when (< (- upper lower) needed)
                          (error "Stale space estimate for replacement heap ~d block ~d" node block)))
                      (progn

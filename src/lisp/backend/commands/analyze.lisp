@@ -255,7 +255,7 @@ leaves while retaining just one origin per sampled tuple."
                            (analyze-sample-index-page page page-keys (pg-class-columns table) snapshot my-xid)))
                        (when page
                          (let ((state (make-heap-page-visibility)))
-                           (declare (dynamic-extent state))
+                           (declare (dynamic-extent state) (type (simple-array (unsigned-byte 8) (*)) page))
                            (do-live-heap-items (page offnum off len t)
                              (when (heap-page-item-visibility page off snapshot my-xid state)
                                (incf row-count)

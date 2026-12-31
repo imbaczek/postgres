@@ -43,7 +43,7 @@ reading tuples from each replacement page."
 (defun prepare-heap-page-scan (page &optional state)
   "Validate PAGE and discard the previous page's visibility proofs together.
 The scan owns the pin. This state never extends the lifetime of the page."
-  (multiple-value-bind (upper count) (heap-tuple-area-start page)
+  (multiple-value-bind (upper count) (slotted-page-limits page)
     (let ((scan (if state (reset-heap-page-visibility state) (%make-heap-page-scan))))
       (setf (heap-page-scan-upper scan) upper
             (heap-page-scan-count scan) count)

@@ -81,7 +81,7 @@
 ;;; Data directory, set at startup.
 (defvar *pgdata* nil)
 
-(declaim (sb-ext:maybe-inline maxalign))
+(declaim (sb-ext:maybe-inline maxalign align-up))
 
 (defun maxalign (n)
   (logand (+ n (1- +maxalign+)) (lognot (1- +maxalign+))))

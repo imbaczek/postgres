@@ -358,10 +358,13 @@ control <<'EOF' > "$TMP/gate-race-retry.out"
 EOF
 grep -q '(T)' "$TMP/gate-race-retry.out" \
     || fail "FULL did not retry with its newly published index in the gate set"
-plan=$(run -c 'explain select id from full_gate_race where id = 100')
+# Follow the rebuilt TID into the rewritten heap. The key alone also
+# satisfies this projection when index-only scans are available.
+gate_probe='select id from full_gate_race where id = 100'
+plan=$(run -c "set enable_indexonlyscan = off; explain $gate_probe")
 plan_contains_indented_node "$plan" "Index Scan using full_gate_race_idx on full_gate_race" \
     || fail "gate-race index was not available after FULL: $plan"
-[ "$(run -c 'select id from full_gate_race where id = 100')" = 100 ] \
+[ "$(run -c "set enable_indexonlyscan = off; $gate_probe")" = 100 ] \
     || fail "gate-race index returned a stale heap TID after FULL"
 
 # PostgreSQL's original regression removes all rows after a FULL rewrite; keep
