@@ -174,13 +174,6 @@
        (list :func name coerced :type type :typmod (common-expression-typmod coerced))
        coerced))))
 
-(defun scalar-builtin-record-fields (builtin)
-  "Resolve a record field binding at use time so reloads see the current fields."
-  (when builtin
-    (let ((result (scalar-builtin-result-type builtin)))
-      (when (and (consp result) (eq (car result) :record))
-        (symbol-value (cdr result))))))
-
 (defun check-record-set-call-context ()
   (unless *select-set-functions-allowed-p*
     (ereport "0A000" "~a"

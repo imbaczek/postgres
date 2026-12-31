@@ -227,8 +227,17 @@
                    (:file "sql-string" :depends-on ("sql-scalar"))
                    (:file "sql-datetime-functions" :depends-on ("sql-scalar"))
                    (:file "sql-json" :depends-on ("sql-scalar"))))
-     (:module "parser"
+     (:module "native-catalog"
+      :pathname "catalog"
       :depends-on ("sql-runtime")
+      :serial t
+      :components ((:file "pg-proc-builtins")
+                   (:file "pg-proc-support")
+                   (:file "pg-proc-metadata")
+                   (:file "pg-proc")
+                   (:file "pg-description")))
+     (:module "parser"
+      :depends-on ("native-catalog")
       :serial t
       :components ((:file "scan-core")
                    (:file "gram")
@@ -247,7 +256,6 @@
                    (:file "cte")
                    (:file "subselect")
                    (:file "analyze")
-                   (:file "analyze-builtins")
                    (:file "analyze-parameters")
                    (:file "analyze-coerce")
                    (:file "window")
