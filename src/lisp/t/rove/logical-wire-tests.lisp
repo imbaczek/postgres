@@ -470,7 +470,7 @@
                (setf field (logical-wire-field-capture
                             owner (make-logical-wire-cursor :stream stream :remaining (length bytes))
                             (length bytes))))
-             (rove:ok (string= (logical-source-value-literal 25 value :pgoutput)
+             (rove:ok (string= (logical-sql-literal value)
                                (with-output-to-string (out)
                                  (logical-write-value-literal out 25 field))))
              (let ((stream (logical-wire-field-owner-stream owner)))
@@ -568,7 +568,7 @@
                      (incf calls)
                      (setf retained (aref (third operation) 0))
                      (rove:ok (logical-wire-field-p retained))
-                     (rove:ok (string= (logical-source-value-literal 25 value :pgoutput)
+                     (rove:ok (string= (logical-sql-literal value)
                                        (with-output-to-string (out)
                                          (logical-write-value-literal out 25 retained))))))
              (dolist (extra '(nil trailing invalid))

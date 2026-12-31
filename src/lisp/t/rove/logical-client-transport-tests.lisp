@@ -301,22 +301,50 @@
                  (rove:ok (and (open-stream-p stream) (zerop (file-position stream)))))))
         (when (probe-file path) (delete-file path)))))
 
-(rove:deftest test-streamed-row-sql-matches-existing-builders
+(rove:deftest subscriber-sql-uses-every-supported-field-type
+    (dolist (type +logical-replication-types+)
+      (let* ((oid (pgoutput-type-oid type))
+             (integer-p (member type '(:int2 :int4 :int8)))
+             (value (if integer-p "-42" "v'λ"))
+             (row (vector value))
+             (column (make-pgoutput-column :name "v" :type-oid oid))
+             (relation (make-pgoutput-relation :name "t" :columns (list column)))
+             (query (logical-bound-query (lambda (out) (logical-write-insert out relation row)))))
+        (rove:ok (string= (if integer-p "INSERT INTO t (v) VALUES (-42)"
+                              "INSERT INTO t (v) VALUES ('v''λ')")
+                          (with-output-to-string (out) (logical-write-insert out relation row))))
+        (rove:ok (string= "INSERT INTO t (v) VALUES ($1)" (pg-client-bound-query-sql query)))
+        (destructuring-bind ((actual . writer)) (pg-client-bound-query-parameters query)
+          (rove:ok (= actual oid))
+          (rove:ok (string= value (with-output-to-string (out) (funcall writer out)))))))
+  (let ((key (make-pgoutput-column :name "i" :type-oid 23 :key-p t))
+        (other (make-pgoutput-column :name "b" :type-oid 25))
+        (tail (make-pgoutput-column :name "k" :type-oid 25 :key-p t)))
+    (let ((relation (make-pgoutput-relation :name "t" :columns (list key other tail))))
+      (rove:ok (string= "DELETE FROM t WHERE i = 3 AND k IS NULL"
+                        (with-output-to-string (out)
+                          (logical-write-delete out relation #("3" "unused" nil)))))
+      (rove:ok (rove:signals (logical-bound-query
+                              (lambda (out)
+                                (logical-write-update out relation nil #("3" "v" :unchanged-toast))))
+                             'simple-error))
+      (rove:ok (rove:signals (with-output-to-string (out)
+                               (logical-write-copy-insert out "t" (list key) #("3" "4")))
+                             'simple-error)))))
+
+(rove:deftest test-streamed-row-sql-identity-and-quoting
     (let* ((id (make-pgoutput-column :name "id" :type-oid 25 :key-p t))
            (n (make-pgoutput-column :name "n" :type-oid 23))
            (body (make-pgoutput-column :name "body" :type-oid 17))
-           (relation (make-pgoutput-relation :name "t" :columns (list id n body) :key-columns (list id)))
+           (relation (make-pgoutput-relation :name "t" :columns (list id n body)))
            (old (vector "a'\\🙂" "1" nil))
            (new (vector :unchanged-toast "-2" "\\x00ff"))
-           (insert (vector "a'\\🙂" "1" "\\x00ff"))
-           (keys (logical-pgoutput-key-values relation old)))
-      (rove:ok (string= (logical-row-insert-sql relation insert)
+           (insert (vector "a'\\🙂" "1" "\\x00ff")))
+      (rove:ok (string= "INSERT INTO t (id, n, body) VALUES ('a''\\🙂', 1, '\\x00ff')"
                         (with-output-to-string (out) (logical-write-insert out relation insert))))
-      (rove:ok (string= (format nil "UPDATE t SET ~a WHERE ~a"
-                                (logical-update-set-clause relation new)
-                                (logical-row-key-predicate keys (list id)))
+      (rove:ok (string= "UPDATE t SET n = -2, body = '\\x00ff' WHERE id = 'a''\\🙂'"
                         (with-output-to-string (out) (logical-write-update out relation old new))))
-      (rove:ok (string= (format nil "DELETE FROM t WHERE ~a" (logical-row-key-predicate keys (list id)))
+      (rove:ok (string= "DELETE FROM t WHERE id = 'a''\\🙂'"
                         (with-output-to-string (out) (logical-write-delete out relation old))))
       (let ((null-old (vector nil "1" nil))
             (all-unchanged (vector :unchanged-toast :unchanged-toast :unchanged-toast)))
@@ -372,8 +400,7 @@
                                              :type-oid (pgoutput-type-oid (getf column :type))
                                              :key-p (= (getf column :attnum) 1)))
                      columns))
-           (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns
-                                             :key-columns (list (first subscriber-columns))))
+           (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns))
            (old (vector 1 +null+ +null+))
            (new (vector 2 10 +logical-unchanged-toast+))
            (full (vector 2 10 "🙂'test"))
@@ -409,8 +436,7 @@
                                              :type-oid (pgoutput-type-oid (getf column :type))
                                              :key-p (= (getf column :attnum) 1)))
                      columns))
-           (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns
-                                             :key-columns (list (first subscriber-columns))))
+           (relation (make-pgoutput-relation :name "logical_rows" :columns subscriber-columns))
            (proxy (logical-admission-row columns (vector 2 10 "quoted'")))
            (value (vector "2" "10" "quoted'")))
       (rove:ok (= (logical-admission-query-size
@@ -450,8 +476,7 @@
                                              :type-oid (pgoutput-type-oid (getf column :type))
                                              :key-p (= (getf column :attnum) 1)))
                      columns))
-           (relation (make-pgoutput-relation :name "t" :columns subscriber-columns
-                                             :key-columns (list (first subscriber-columns))))
+           (relation (make-pgoutput-relation :name "t" :columns subscriber-columns))
            (client-columns (mapcar (lambda (column)
                                      (make-pg-client-column :name (pgoutput-column-name column)
                                                             :type-oid (pgoutput-column-type-oid column)))
@@ -743,14 +768,22 @@
         (when (probe-file path) (delete-file path)))))
 
 (rove:deftest test-logical-copy-frame-counts-sql-escaping
-    (let* ((column (make-pg-client-column :name "payload" :type-oid 25))
-           (row (vector (make-string (floor +max-query-message-size+ 2) :initial-element #\')))
-           (query (logical-copy-insert-query "t" (list column) row)))
-      (rove:ok (handler-case (progn (logical-copy-check-query-size query) nil)
-                 (error () t))
-               "doubling quotes cannot bypass the actual target-frame limit")))
+    (let* ((columns (list (make-pg-client-column :name "prefix" :type-oid 25)
+                          (make-pg-client-column :name "body" :type-oid 25)))
+           (prefix (make-logical-admission-value :bytes 0 :quotes 0))
+           (row (vector prefix (make-string 8192 :initial-element #\a)))
+           (plan (make-pg-client-query-plan
+                  :writer (lambda (out) (logical-write-copy-insert out "t" columns row))))
+           (limit (- +max-query-message-size+ 5)))
+      ;; Model a large preceding value and send the actual quoted field
+      ;; through the writer. Only doubling the apostrophe overflows the frame.
+      (setf (logical-admission-value-bytes prefix) (- limit (pg-client-query-plan-size plan)))
+      (rove:ok (= limit (pg-client-query-plan-size plan)))
+      (setf (char (aref row 1) 4095) #\')
+      (rove:ok (handler-case (progn (pg-client-query-plan-size plan) nil)
+                 (simple-error (condition) (search "message length" (princ-to-string condition)))))))
 
-(rove:deftest test-streamed-copy-sql-matches-existing-builder
+(rove:deftest test-streamed-copy-sql-text-and-utf8-size
     (let* ((columns (list (make-pg-client-column :name "id" :type-oid 23)
                           (make-pg-client-column :name "body" :type-oid 25)
                           (make-pg-client-column :name "bin" :type-oid 17)
@@ -758,7 +791,7 @@
            (row (vector "-42" "🙂'\\" "\\x00ff" nil))
            (writer (lambda (stream) (logical-write-copy-insert stream "t" columns row)))
            (plan (make-pg-client-query-plan :writer writer))
-           (expected (logical-copy-insert-query "t" columns row)))
+           (expected "INSERT INTO t (id, body, bin, doc) VALUES (-42, '🙂''\\', '\\x00ff', NULL)"))
       (rove:ok (string= expected (with-output-to-string (stream) (funcall writer stream))))
       (rove:ok (= (length (string->bytes expected)) (pg-client-query-plan-size plan)))
       (setf (aref row 0) "bad")

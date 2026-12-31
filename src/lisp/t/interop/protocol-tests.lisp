@@ -1641,40 +1641,44 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
       (ok (= oid 7))
       (ok (equalp values #(nil :unchanged-toast "x"))))
   (ok (handler-case
-          (progn (pg::logical-source-value-literal 25 :unchanged-toast :pgoutput) nil)
+          (progn (with-output-to-string (out)
+                   (pg::logical-write-value-literal out 25 :unchanged-toast))
+                 nil)
         (simple-error () t))))
 
 (deftest unchanged-toast-update-assignments
     (let* ((id (pg::make-pgoutput-column :name "id" :type-oid 23 :key-p t))
            (body (pg::make-pgoutput-column :name "body" :type-oid 25))
            (note (pg::make-pgoutput-column :name "note" :type-oid 25))
-           (relation (pg::make-pgoutput-relation :columns (list id body note) :key-columns (list id))))
-      (ok (equal (pg::logical-update-set-clause relation #("7" :unchanged-toast nil))
-                 "id = 7, note = NULL"))
-      (ok (handler-case
-              (progn (pg::logical-update-set-clause relation #(:unchanged-toast :unchanged-toast :unchanged-toast)) nil)
-            (simple-error () t)))
+           (relation (pg::make-pgoutput-relation :name "t" :columns (list id body note)))
+           (unchanged #(:unchanged-toast :unchanged-toast :unchanged-toast)))
+      (ok (equal (with-output-to-string (out)
+                   (pg::logical-write-update out relation nil #("7" :unchanged-toast nil)))
+                 "UPDATE t SET id = 7, note = NULL WHERE id = 7"))
+      (ok (signals (pg::logical-validate-pgoutput-tuple relation unchanged t) 'simple-error))
       (setf (pg::pgoutput-column-type-oid id) 25)
-      (ok (equal (pg::logical-update-set-clause relation #(:unchanged-toast :unchanged-toast :unchanged-toast))
-                 "id = id"))
-      (ok (handler-case
-              (progn (pg::logical-row-key-predicate #(:unchanged-toast) (list id)) nil)
-            (simple-error () t)))
-      (ok (handler-case
-              (progn (pg::logical-row-insert-sql relation #("7" :unchanged-toast nil)) nil)
-            (simple-error () t)))))
+      (ok (pg::logical-validate-pgoutput-tuple relation unchanged t))
+      (ok (equal (with-output-to-string (out)
+                   (pg::logical-write-update out relation #("7" nil nil) unchanged))
+                 "UPDATE t SET id = id WHERE id = '7'"))
+      (ok (signals (with-output-to-string (out)
+                     (pg::logical-write-update out relation nil unchanged))
+                   'simple-error))
+      (ok (signals (with-output-to-string (out)
+                     (pg::logical-write-insert out relation #("7" :unchanged-toast nil)))
+                   'simple-error))))
 
 (deftest unchanged-toast-old-key-and-malformed-update
     (let* ((id (pg::make-pgoutput-column :name "id" :type-oid 25 :key-p t))
            (body (pg::make-pgoutput-column :name "body" :type-oid 25))
-           (relation (pg::make-pgoutput-relation :columns (list id body) :key-columns (list id)))
+           (relation (pg::make-pgoutput-relation :name "t" :columns (list id body)))
            (payload (octets #(85 0 0 0 7 75 0 2 116 0 0 0 1 55 110 78 0 2 117 117))))
       (destructuring-bind (tag oid old new kind) (decode-test-pgoutput-in-transaction payload)
         (declare (ignore tag oid))
         (ok (char= kind #\K))
-        (ok (equal (pg::logical-row-key-predicate
-                    (pg::logical-pgoutput-key-values relation old) (list id)) "id = '7'"))
-        (ok (equal (pg::logical-update-set-clause relation new) "id = id")))
+        (ok (equal (with-output-to-string (out)
+                     (pg::logical-write-update out relation old new))
+                   "UPDATE t SET id = id WHERE id = '7'")))
       (ok (handler-case
               (progn (decode-test-pgoutput-in-transaction (subseq payload 0 19)) nil)
             (simple-error () t)))))
@@ -1683,8 +1687,7 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
     (let* ((id (pg::make-pgoutput-column :name "id" :type-oid 25 :key-p t))
            (number (pg::make-pgoutput-column :name "n" :type-oid 23))
            (body (pg::make-pgoutput-column :name "body" :type-oid 17))
-           (relation (pg::make-pgoutput-relation :name "t" :columns (list id number body)
-                                                 :key-columns (list id)))
+           (relation (pg::make-pgoutput-relation :name "t" :columns (list id number body)))
            (runtime (pg::make-logical-subscription-runtime
                      :options (pg::make-logical-subscription-options :tables '("t"))
                      :transaction-open-p t))
@@ -1732,8 +1735,7 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
                (ok (null queries))
                ;; Unselected relations can carry unsupported types and remain ignored.
                (let ((excluded (pg::make-pgoutput-relation :name "excluded"
-                                                           :columns (list id number body)
-                                                           :key-columns (list id))))
+                                                           :columns (list id number body))))
                  (setf (pg::pgoutput-column-type-oid body) 999999)
                  (ok (null (dispatch-row #\U excluded bad-fixed)))
                  (ok (null queries))
@@ -1754,11 +1756,9 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
                        (progn (pg::logical-validate-pgoutput-tuple relation #("7" :unchanged-toast "v") t) nil)
                      (error () t)))
                (ok (pg::logical-validate-pgoutput-tuple relation #(:unchanged-toast "1" :unchanged-toast) t))
-               (ok (handler-case
-                       (progn (pg::logical-row-key-predicate
-                               (pg::logical-pgoutput-key-values relation #(:unchanged-toast "1" "v"))
-                               (list id)) nil)
-                     (error () t))))
+               (ok (signals (with-output-to-string (out)
+                              (pg::logical-write-key-predicate out relation #(:unchanged-toast "1" "v")))
+                            'simple-error)))
           (setf (symbol-function 'pg::logical-target-query) original)))))
 
 (deftest invalid-message-flags
@@ -1899,9 +1899,10 @@ Preserve EQUALP's numeric comparison while descending into SQL value wrappers."
 (deftest key-projection
     (let* ((amount (pg::make-pgoutput-column :name "amount" :type-oid 23))
            (id (pg::make-pgoutput-column :name "id" :type-oid 23 :key-p t))
-           (relation (pg::make-pgoutput-relation
-                      :columns (list amount id) :key-columns (list id))))
-      (ok (equalp (pg::logical-pgoutput-key-values relation #(nil "7")) #("7")))))
+           (relation (pg::make-pgoutput-relation :columns (list amount id))))
+      (ok (equal (with-output-to-string (out)
+                   (pg::logical-write-key-predicate out relation #(nil "7")))
+                 "id = 7"))))
 
 (deftest ordinary-transactional-message
     ;; pgoutput_message passes InvalidTransactionId outside streamed blocks.

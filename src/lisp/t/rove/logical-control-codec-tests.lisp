@@ -647,14 +647,20 @@
       (rove:ok (eq :capture-written (gethash 301 *logical-capture-xid-modes*)))))
 
 (rove:deftest test-logical-copy-target-query-frame-boundary
-    (let* ((within (make-string (- +max-query-message-size+ 5) :initial-element #\a))
-           (over (concatenate 'string within "a")))
-      (rove:ok (eq within (logical-copy-check-query-size within)))
-      (rove:ok (handler-case (progn (logical-copy-check-query-size over) nil)
-                 (error () t)))
-      (setf (char within 0) #\ż)
-      (rove:ok (handler-case (progn (logical-copy-check-query-size within) nil)
-                 (error () t)))))
+    ;; Include the four-byte length and the final NUL in the frame limit.
+    (let ((block (make-string 4096 :element-type 'base-char :initial-element #\a))
+          (limit (- +max-query-message-size+ 5)))
+      (flet ((measure (tail)
+               (pg-client-query-plan-size
+                (make-pg-client-query-plan
+                 :writer (lambda (out)
+                           (multiple-value-bind (whole rest) (floor (1- limit) (length block))
+                             (loop repeat whole do (write-string block out))
+                             (write-string block out :end rest))
+                           (write-string tail out))))))
+        (rove:ok (= limit (measure "a")))
+        (rove:ok (rove:signals (measure "aa") 'simple-error))
+        (rove:ok (rove:signals (measure "ż") 'simple-error)))))
 
 (rove:deftest test-logical-bounded-utf8-and-frame-view
     (let* ((value (concatenate 'string (make-string 4095 :initial-element #\a)

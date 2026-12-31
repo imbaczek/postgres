@@ -7,16 +7,16 @@
     (error "source and target schemas differ for table ~a" table))
   (loop for source in source-columns
         for target in target-columns
-        do (unless (and (string= (pg-client-column-name source)
-                                 (pg-client-column-name target))
-                        (= (pg-client-column-type-oid source)
-                           (pg-client-column-type-oid target))
-                        (= (pg-client-column-typmod source)
-                           (pg-client-column-typmod target))
+        do (unless (and (string= (logical-column-name source)
+                                 (logical-column-name target))
+                        (= (logical-column-type-oid source)
+                           (logical-column-type-oid target))
+                        (= (logical-column-typmod source)
+                           (logical-column-typmod target))
                         (logical-type-supported-p
-                         (pg-client-column-type-oid source)))
+                         (logical-column-type-oid source)))
              (error "source and target schemas differ at table ~a column ~a"
-                    table (pg-client-column-name source)))))
+                    table (logical-column-name source)))))
 
 (defun logical-table-schema (client table &optional public-p)
   (multiple-value-bind (rows columns tag)

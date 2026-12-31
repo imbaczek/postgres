@@ -353,14 +353,14 @@ ORDER BY 1,2"
                             "SELECT u.id,u.v FROM (SELECT id,v FROM union_arm_a UNION ALL SELECT id,v FROM union_arm_b) AS u JOIN union_arm_a AS a ON a.id=u.id ORDER BY u.id,u.v"
                             "(SELECT id,v FROM union_arm_a ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id,v FROM union_arm_b ORDER BY id LIMIT 1) ORDER BY id"))
                (ok (equalp (observed-query-wire reference sql) (observed-query-wire client sql)) sql))
+             ;; Explain the same non-covering projection as the first result comparison.
              (let ((plan (format nil "~{~a~%~}"
                                  (mapcar (lambda (row) (aref row 0))
                                          (pg::pg-client-query client
-                                                              "EXPLAIN SELECT id FROM union_arm_a WHERE id=1 UNION ALL SELECT id FROM union_arm_b WHERE id=2")))))
+                                                              "EXPLAIN SELECT id,v FROM union_arm_a WHERE id=1 UNION ALL SELECT id,v FROM union_arm_b WHERE id=2")))))
                (ok (search "Append" plan))
-               (ok (= 2 (loop for start = 0 then (+ position 10)
-                              for position = (search "Index Scan" plan :start2 start)
-                              while position count position)))))
+               (ok (search "Index Scan using union_arm_a_pkey" plan))
+               (ok (search "Index Scan using union_arm_b_pkey" plan))))
         (dolist (connection (list client reference))
           (ignore-errors (pg::pg-client-query connection "DROP TABLE union_arm_b"))
           (ignore-errors (pg::pg-client-query connection "DROP TABLE union_arm_a"))))))
@@ -769,13 +769,15 @@ ORDER BY 1,2"
         (pg::pg-client-close client))))
 
 (deftest captured-c-transactions
-    ;; This is a dispatcher integration test, not native subscriber acceptance.
-    ;; The caller supplies a fresh task-owned target, never an existing database.
+    ;; Replay standard pgoutput against a fresh, isolated target. C records
+    ;; carry distinct commit and end LSNs, with progress at the end LSN.
     (let* ((port (parse-integer
                   (or (uiop:getenv "PG_INTEROP_TARGET_PORT")
                       (error "PG_INTEROP_TARGET_PORT must name an isolated test target"))))
            (options (pg::make-logical-subscription-options
-                     :target-port port :slot-name "fixture_apply" :tables '("fixture_rows")))
+                     :target-port port :slot-name "fixture_apply" :tables '("fixture_rows")
+                     :mode :standard :publication "fixture_pub" :source-identity "fixture"
+                     :actual-slot "pl_00000000000000000000000000000001"))
            (target (pg::logical-startup-target-client options))
            (observer (pg::logical-startup-target-client options))
            (frames (pg-interop-tests::reference-frames))
@@ -792,7 +794,8 @@ ORDER BY 1,2"
                              :current-lsn 0)))
                (pg::logical-target-query
                 target "CREATE TABLE fixture_rows (id integer PRIMARY KEY, amount integer)")
-               (pg::logical-ensure-progress-table target)
+               (pg::logical-standard-ensure-state-table target)
+               (pg::logical-standard-persist-state target options "ready" "0/0")
                ;; Replay six original C transactions through Commit. The following
                ;; private Message fixtures are separately covered by codec tests.
                (loop with truncated-p = nil
@@ -817,12 +820,12 @@ ORDER BY 1,2"
                                        'vector)
                                (nth commits expected)))
                           (ok (string=
-                               (getf (pg::logical-read-progress observer "fixture_apply") :lsn)
+                               (getf (pg::logical-standard-read-state observer options) :lsn)
                                (pg::wal-format-lsn (pg::pg-client-u64 frame 10))))
                           (incf commits)
                           (setf truncated-p nil)))
                (ok (= commits 6))
-               ;; A synthetic multi-relation native T exercises grouped dispatch,
+               ;; A synthetic multi-relation TRUNCATE exercises grouped dispatch,
                ;; followed by rollback to check transactional visibility.
                (pg::logical-target-query
                 target "CREATE TABLE fixture_other (id integer PRIMARY KEY, amount integer)")
@@ -840,7 +843,11 @@ ORDER BY 1,2"
                 runtime
                 (pg::logical-pgoutput-read-operation
                  runtime
-                 (pg::pgoutput-build-begin (pg::make-logical-transaction :xid 999 :commit-lsn 100) :native)))
+                 (pg::pgoutput-build-begin
+                  (pg::make-logical-transaction
+                   :xid 999 :commit-record-lsn (1+ (pg::logical-subscription-runtime-current-lsn runtime))
+                   :commit-timestamp 0)
+                  :standard)))
                (pg::logical-pgoutput-apply-operation
                 runtime
                 (pg::logical-pgoutput-read-operation runtime (pg::pgoutput-build-truncate '(24587 24588))))

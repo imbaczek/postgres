@@ -38,12 +38,14 @@
 
 (defun logical-admission-bound-query-size (writer)
   "Measure the Parse and Bind frames used by the native subscriber."
-  (let* ((*logical-admission-bind-state* (cons 0 0))
+  (let* ((state (make-logical-bind-state :measuring-p t))
+         (*logical-bind-state* state)
          (sql (with-output-to-string (stream) (funcall writer stream)))
-         (count (car *logical-admission-bind-state*))
-         (bytes (cdr *logical-admission-bind-state*))
+         (count (logical-bind-state-count state))
+         (bytes (logical-bind-state-bytes state))
          (parse-size (+ 8 (* 4 count) (logical-utf8-size-bounded sql)))
          (bind-size (+ 12 (* (if *logical-admission-binary-bytea* 6 4) count) bytes)))
+    (declare (dynamic-extent state))
     (unless (and (<= count #xffff) (<= parse-size +max-query-message-size+)
                  (<= bind-size +max-query-message-size+))
       (error 'logical-transport-frame-overflow :format-control "large logical row exceeds subscriber Bind frame limit"))
@@ -69,9 +71,7 @@
                                              :key-p (not (null (member (getf column :attnum) keys)))
                                              :typmod (getf column :typmod)))
                      columns))
-           (relation (make-pgoutput-relation
-                      :name name :columns subscriber-columns
-                      :key-columns (remove-if-not #'pgoutput-column-key-p subscriber-columns)))
+           (relation (make-pgoutput-relation :name name :columns subscriber-columns))
            (old (logical-admission-row columns (logical-change-old-values change)))
            (new (logical-admission-row columns (logical-change-new-values change)))
            (copy-row (logical-admission-row columns full-new)))
@@ -88,14 +88,9 @@
         (let ((data-row-size (+ 6 (* 4 (length copy-row))
                                 (loop for value across copy-row
                                       when (logical-admission-value-p value)
-                                        sum (logical-admission-value-bytes value))))
-              (client-columns
-                (mapcar (lambda (column)
-                          (make-pg-client-column :name (pgoutput-column-name column)
-                                                 :type-oid (pgoutput-column-type-oid column)))
-                        subscriber-columns)))
+                                        sum (logical-admission-value-bytes value)))))
           (when (> data-row-size +max-query-message-size+)
             (error 'logical-transport-frame-overflow :format-control "large logical row exceeds the initial copy frame limit"))
           (logical-admission-bound-query-size
-           (lambda (stream) (logical-write-copy-insert stream name client-columns copy-row)))))))
+           (lambda (stream) (logical-write-copy-insert stream name subscriber-columns copy-row)))))))
   (values))

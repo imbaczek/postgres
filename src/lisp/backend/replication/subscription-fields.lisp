@@ -25,24 +25,6 @@ Invalid scalars fall back to the encoder and retain its error behavior."
         sum (or (and (stringp value) (%string-span-utf8-size value start end))
                 (length (string->bytes (subseq value start end))))))
 
-(defun logical-source-value-literal (type-oid value context)
-  (unless (member context '(:copy :pgoutput))
-    (error "unknown logical value conversion context ~s" context))
-  (when (eq value :unchanged-toast)
-    (error "unchanged TOAST value cannot be used here"))
-  (unless value (return-from logical-source-value-literal "NULL"))
-  (let ((type (sql-type-from-oid type-oid)))
-    (cond
-      ((member type '(:int2 :int4 :int8))
-       (unless (ignore-errors (parse-integer value :junk-allowed nil))
-         (if (eq context :copy)
-             (error "source returned a malformed integer value")
-             (error "pgoutput integer value is malformed")))
-       value)
-      ((member type +logical-replication-types+) (logical-sql-literal value))
-      (t (error "unsupported ~a type OID ~a"
-                (if (eq context :copy) "logical copy" "pgoutput") type-oid)))))
-
 (defclass logical-field-quote-stream (sb-gray:fundamental-character-output-stream)
   ((output :initarg :output :reader logical-field-quote-output)))
 
@@ -137,54 +119,64 @@ Invalid scalars fall back to the encoder and retain its error behavior."
       (logical-bytea-hex-flush out)
       t)))
 
-(defvar *logical-bind-parameters* nil)
+(declaim (inline make-logical-bind-state))
 
-(defvar *logical-admission-bind-state* nil)
+(defstruct logical-bind-state
+  "Collect parameters in reverse order, or measure matching Bind payloads."
+  measuring-p (count 0 :type fixnum) (bytes 0) parameters)
+
+(defvar *logical-bind-state* nil)
 
 (defun logical-bound-query (writer)
-  "Render a small parameterized statement and retain scoped field writers."
-  (let ((*logical-bind-parameters* (make-array 0 :adjustable t :fill-pointer 0)))
+  "Render one statement and return its scoped field writers in Bind order."
+  (let* ((state (make-logical-bind-state))
+         (*logical-bind-state* state))
+    (declare (dynamic-extent state))
     (let ((sql (with-output-to-string (out) (funcall writer out))))
-      (make-pg-client-bound-query :sql sql :parameters (coerce *logical-bind-parameters* 'list)))))
+      (make-pg-client-bound-query :sql sql :parameters (nreverse (logical-bind-state-parameters state))))))
 
 (defvar *logical-admission-binary-bytea* nil
   "Measure bytea as binary for capability-gated admission.")
 
 (defstruct logical-admission-value bytes quotes)
 
+(defun logical-parameter-writer (type value)
+  "Select the Bind representation while the source field owner is live.
+Validate large hex strings before choosing binary. If a borrowed field
+changes between passes, the second conversion must fail closed."
+  (cond ((logical-binary-bytea-p value)
+         (unless (= type 17) (error "binary bytea requires a bound bytea parameter"))
+         (make-pg-client-binary-parameter
+          :writer (lambda (sink) (logical-binary-bytea-visit value sink))))
+        ((and (= type 17)
+              (> (if (logical-wire-field-p value) (logical-wire-field-size value) (length value))
+                 +logical-binary-bytea-min-hex-size+)
+              (logical-write-bytea-hex-binary value nil))
+         (make-pg-client-binary-parameter
+          :writer (lambda (sink)
+                    (unless (logical-write-bytea-hex-binary value sink)
+                      (error "bytea field changed while sending")))))
+        ((logical-wire-field-p value)
+         (lambda (out) (logical-wire-field-visit value out)))
+        (t (lambda (out) (write-string value out)))))
+
+(defun logical-write-parameter (stream type value state)
+  "Number the same placeholders for admission and apply."
+  (declare (type logical-bind-state state))
+  (if (logical-bind-state-measuring-p state)
+      (incf (logical-bind-state-bytes state) (logical-admission-value-bytes value))
+      (push (cons type (logical-parameter-writer type value))
+            (logical-bind-state-parameters state)))
+  (format stream "$~d" (incf (logical-bind-state-count state))))
+
 (defun logical-write-value-literal (stream type value &optional (context :pgoutput))
+  "Write SQL NULL, a parameter reference or a validated literal.
+COPY and pgoutput provide different diagnostics for malformed integers."
   (cond
-    ((and *logical-admission-bind-state* (logical-admission-value-p value))
-     (incf (car *logical-admission-bind-state*))
-     (incf (cdr *logical-admission-bind-state*) (logical-admission-value-bytes value))
-     (format stream "$~d" (car *logical-admission-bind-state*)))
-    ((logical-binary-bytea-p value)
-     (unless (and *logical-bind-parameters* (= type 17))
-       (error "binary bytea requires a bound bytea parameter"))
-     (let ((index (1+ (length *logical-bind-parameters*))))
-       (vector-push-extend
-        (cons type (make-pg-client-binary-parameter
-                    :writer (lambda (sink) (logical-binary-bytea-visit value sink))))
-        *logical-bind-parameters*)
-       (format stream "$~d" index)))
-    ((and *logical-bind-parameters* value (not (eq value :unchanged-toast)))
-     (let ((index (1+ (length *logical-bind-parameters*))))
-       (vector-push-extend
-        (cons type
-              (if (and (= type 17)
-                       (> (if (logical-wire-field-p value) (logical-wire-field-size value) (length value))
-                          +logical-binary-bytea-min-hex-size+)
-                       (logical-write-bytea-hex-binary value nil))
-                  (make-pg-client-binary-parameter
-                   :writer (lambda (sink)
-                             (unless (logical-write-bytea-hex-binary value sink)
-                               (error "bytea field changed while sending"))))
-                  (lambda (out)
-                    (if (logical-wire-field-p value)
-                        (logical-wire-field-visit value out)
-                        (write-string value out)))))
-        *logical-bind-parameters*)
-       (format stream "$~d" index)))
+    ((null value) (write-string "NULL" stream))
+    ((eq value :unchanged-toast) (error "unchanged TOAST value cannot be used here"))
+    (*logical-bind-state* (logical-write-parameter stream type value *logical-bind-state*))
+    ((logical-binary-bytea-p value) (error "binary bytea requires a bound bytea parameter"))
     ((logical-admission-value-p value)
      (unless (and (typep stream 'pg-client-query-output-stream)
                   (null (utf8-output-buffer stream)))
@@ -194,11 +186,14 @@ Invalid scalars fall back to the encoder and retain its error behavior."
            (+ (logical-admission-value-bytes value)
               (if (member type '(20 21 23)) 0
                   (+ 2 (logical-admission-value-quotes value))))))
-    ((and (member type '(20 21 23)) (logical-wire-field-p value))
-     (logical-write-integer-field stream value context))
-    ((or (null value) (eq value :unchanged-toast) (member type '(20 21 23)))
-     (write-string (logical-source-value-literal type value context) stream))
-    ((member type '(17 25 114 199 1001 3802 3807 700 701 1043 1082 1083 1114 1184 1186 1266 1700))
+    ((member type '(20 21 23))
+     (if (logical-wire-field-p value)
+         (logical-write-integer-field stream value context)
+         (progn
+           (unless (ignore-errors (parse-integer value :junk-allowed nil))
+             (logical-field-integer-error context))
+           (write-string value stream))))
+    ((logical-type-supported-p type)
      (write-char #\' stream)
      (if (logical-wire-field-p value)
          (logical-wire-field-visit value
@@ -207,4 +202,5 @@ Invalid scalars fall back to the encoder and retain its error behavior."
            (when (char= character #\') (write-char #\' stream))
            (write-char character stream)))
      (write-char #\' stream))
-    (t (logical-source-value-literal type value context))))
+    (t (error "unsupported ~a type OID ~a"
+              (if (eq context :copy) "logical copy" "pgoutput") type))))

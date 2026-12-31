@@ -10,7 +10,7 @@
 
 (defstruct (pgoutput-column (:include logical-column)) key-p)
 
-(defstruct pgoutput-relation oid namespace name columns key-columns)
+(defstruct pgoutput-relation oid namespace name columns)
 
 (defstruct logical-subscription-runtime
   options target (relations (make-hash-table :test #'eql))

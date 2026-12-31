@@ -40,7 +40,7 @@
          (name (logical-wire-cstring cursor))
          (identity (logical-wire-byte cursor))
          (count nil)
-         (columns nil) (keys nil))
+         (columns nil))
     (when (and standard-p (/= identity (char-code #\d)))
       (error "standard replication requires default replica identity"))
     (setf count (logical-wire-uint cursor 2))
@@ -52,10 +52,9 @@
                (typmod (signed-word-value (logical-wire-uint cursor 4) 32))
                (column (make-pgoutput-column :name column-name :key-p (= flags 1)
                                              :type-oid type-oid :typmod typmod)))
-          (push column columns)
-          (when (= flags 1) (push column keys)))))
+          (push column columns))))
     (make-pgoutput-relation :oid oid :namespace namespace :name name
-                            :columns (nreverse columns) :key-columns (nreverse keys))))
+                            :columns (nreverse columns))))
 
 (defun logical-wire-truncate (cursor)
   (let ((count (logical-wire-uint cursor 4))
