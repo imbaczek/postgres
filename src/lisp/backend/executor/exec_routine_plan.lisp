@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(declaim (ftype (function (t t) *) validate-plpgsql-block))
-
 (defun parse-scalar-sql-routine-statements (source &optional procedure-p)
   "Check admitted SQL body statements and the final result required by functions."
   (let ((statements (parse-statements source)))

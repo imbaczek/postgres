@@ -2,6 +2,11 @@
 
 (in-package #:pg)
 
+(defun commit-ddl-and-flush-responses (responses)
+  "Commit a DDL command before sending its deferred success and notice replies."
+  (commit-transaction)
+  (flush-logical-ddl-deferred-responses responses))
+
 (defun check-statement-transaction-admission (ast stage-ddl-p)
   "Check transaction restrictions before acquiring the statement snapshot."
   (when (and (backend-transaction-read-only-p)

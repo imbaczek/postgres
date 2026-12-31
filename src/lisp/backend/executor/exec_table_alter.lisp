@@ -1,4 +1,4 @@
-;;;; exec_table_alter.lisp -- Table alterations, DO setup, and role changes.
+;;;; Alter table constraints, primary keys and backing indexes.
 
 (in-package #:pg)
 
@@ -325,60 +325,3 @@
                (save-catalog :final-ddl-p t :logical-event
                              (logical-catalog-event-for-ast ast))))))))
     (send-command-complete stream "ALTER TABLE")))
-
-;;; ---- simple-query execution ----
-
-;;; ---- simple-query execution ----
-
-(defun commit-ddl-and-flush-responses (responses)
-  "Commit a DDL command before sending its deferred success and notice replies."
-  (commit-transaction)
-  (flush-logical-ddl-deferred-responses responses))
-
-(defun do-statement-block (ast)
-  "Validate DO options and compile the supported PL/pgSQL source."
-  (let ((source nil) (source-p nil) (language nil) (language-p nil))
-    (dolist (option (getf ast :options))
-      (ecase (car option)
-        (:source
-         (when source-p (ereport "42601" "conflicting or redundant options"))
-         (setf source (cdr option) source-p t))
-        (:language
-         (when language-p (ereport "42601" "conflicting or redundant options"))
-         (setf language (cdr option) language-p t))))
-    (unless source-p (ereport "42601" "no inline code specified"))
-    (unless (or (not language-p) (string= language "plpgsql"))
-      (if (member language '("sql" "c" "internal") :test #'string=)
-          (ereport "0A000" "language ~a does not support inline code execution" language)
-          (ereport "42704" "language ~a does not exist" language)))
-    (check-language-usage :plpgsql)
-    (compile-do-source source)))
-
-(defun role-change-statement-p (ast)
-  "Recognize utilities staged by the cluster-wide role transaction."
-  (member (getf ast :type)
-          '(:create-role :alter-role :grant-role-function :grant-role-membership :revoke-role-membership)))
-
-(defun exec-role-change (stream ast)
-  (when (backend-transaction-read-only-p)
-    (ereport "25006" "cannot change roles in a read-only transaction"))
-  (unless (string= (backend-startup-user *backend*) "postgres")
-    (ereport "42501" "permission denied to change roles"))
-  (when (or (backend-xid *backend*) (backend-final-ddl-committed-p *backend*)
-            (catalog-transaction-has-changes-p (backend-catalog-transaction *backend*)))
-    (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
-  (if (member (getf ast :type) '(:grant-role-membership :revoke-role-membership))
-      (let ((revoke-p (eq (getf ast :type) :revoke-role-membership)))
-        (dolist (unchanged (stage-role-membership-change *backend* ast))
-          (destructuring-bind (member role) unchanged
-            (send-notice stream
-                         (format nil "role \"~a\" has ~a been granted membership in role \"~a\" by role \"postgres\""
-                                 member (if revoke-p "not" "already") role)
-                         (if revoke-p "WARNING" "NOTICE") (if revoke-p "01000" "00000")))))
-      (stage-catalog-role-change *backend* ast))
-  (send-command-complete stream (ecase (getf ast :type)
-                                  (:create-role "CREATE ROLE")
-                                  (:alter-role "ALTER ROLE")
-                                  (:grant-role-function "GRANT")
-                                  (:grant-role-membership "GRANT ROLE")
-                                  (:revoke-role-membership "REVOKE ROLE"))))
