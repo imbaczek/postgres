@@ -95,6 +95,7 @@
      (:file "utils/adt/pglz")
      (:file "utils/adt/json")
      (:file "utils/adt/numeric")
+     (:file "utils/adt/numeric-input")
      (:file "utils/adt/numeric-storage")
      (:file "utils/adt/jsonb")
      (:file "utils/adt/jsonb-storage")
@@ -203,6 +204,7 @@
      (:module "sql-runtime"
       :pathname "utils/adt"
       :components ((:file "sql-casts")
+                   (:file "sql-size" :depends-on ("sql-casts"))
                    (:file "sql-text" :depends-on ("sql-casts"))
                    (:file "regex" :depends-on ("sql-text"))))
      (:module "parser"

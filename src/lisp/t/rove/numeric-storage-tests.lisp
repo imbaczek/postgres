@@ -24,6 +24,12 @@
                (rove:ok (not (funcall (signed-integer-filter-operator "<>" t) maximum magnitude)))
                (rove:ok (funcall (signed-integer-filter-operator "<>" nil) minimum magnitude)))))
 
+(defun numeric-test-integral-limit ()
+  "Build the PostgreSQL boundary independently of the server's digit limit.
+A folded EXPT would also measure SBCL's loading of a 435412-bit literal."
+  (declare (notinline expt))
+  (expt 10 131072))
+
 (rove:deftest numeric-quotient-rounding-and-weight-limits
     (unit-check-property 'numeric-scaled-quotient-matches-rational)
   ;; Division at each chunk boundary, including exact halves, either
@@ -45,7 +51,7 @@
     (let ((power (expt 10 n)))
       (rove:ok (= n (sql-numeric-digit-count (1- power))))
       (rove:ok (= (1+ n) (sql-numeric-digit-count (- power))))))
-  (let ((limit (expt 10 131072)))
+  (let ((limit (numeric-test-integral-limit)))
     (rove:ok (= (1- limit) (sql-numeric-coefficient (sql-numeric-result (1- limit) 0))))
     (rove:ok (= limit (sql-numeric-coefficient (sql-numeric-result limit 1))))
     (rove:ok (signals-sqlstate-p "22003" (sql-numeric-result (- limit) 0)))))
@@ -95,6 +101,29 @@
          (or (zerop coefficient)
              (plusp (page-u16 packed (- (length packed) 2)))))))
 
+(cl-spec:defproperty radix-numeric-roundtrip
+    ((index (range integer 0 2)) (bits (range integer 4 512))
+                                 (tail (range integer 0 65535)) (negative boolean))
+  (:about sql-numeric-input)
+  (:trials (:normal 150))
+  (let* ((value (+ (ash 1 bits) tail))
+         (digits (write-to-string value :base (aref #(2 8 16) index) :radix nil))
+         (text (format nil "~:[+~;-~]0~c_~c_~a" negative (char "bOX" index) (char digits 0) (subseq digits 1))))
+    (equalp (make-sql-decimal (if negative (- value) value) 0)
+            (sql-numeric-input text))))
+
+(rove:deftest radix-numeric-group-and-weight-boundaries
+    (unit-check-property 'radix-numeric-roundtrip)
+  (dolist (text '("0b" "0x__F" "0O7_" "-0b10_2" "+0X+1" "0x1g" "0o8"))
+    (rove:ok (signals-sqlstate-p "22P02" (sql-numeric-input text)) text))
+  (let* ((limit (numeric-test-integral-limit))
+         (maximum (1- limit))
+         (hex (write-to-string maximum :base 16 :radix nil))
+         (overflow (write-to-string limit :base 16 :radix nil)))
+    (rove:ok (= (- maximum)
+                (sql-numeric-coefficient (sql-numeric-input (concatenate 'string "-0x" hex)))))
+    (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input (concatenate 'string "0x" overflow))))))
+
 (cl-spec:defproperty wide-numeric-input-preserves-place
     ((prefix (range integer 1 99999)) (gap (range integer 1 200))
                                       (suffix (range integer 1000 9999)) (exponent (range integer -8 12))
@@ -115,7 +144,7 @@
     (unit-check-property 'wide-numeric-input-preserves-place)
   (let* ((limit (make-string 131072 :initial-element #\9))
          (excess (concatenate 'string limit "1"))
-         (maximum (1- (expt 10 131072))))
+         (maximum (1- (numeric-test-integral-limit))))
     (rove:ok (= maximum
                 (sql-decimal-coefficient (sql-numeric-input (concatenate 'string "0_00" limit)))))
     (rove:ok (signals-sqlstate-p "22003" (sql-numeric-input excess)))

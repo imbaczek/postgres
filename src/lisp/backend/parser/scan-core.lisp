@@ -83,9 +83,6 @@ back to full tokens for larger inputs and platforms with short fixnums."
                (when (char= character delimiter) (incf input)))
       (values result end))))
 
-(defun sql-number-digit-p (character radix)
-  (and character (< (char-code character) 128) (digit-char-p character radix)))
-
 (defun scan-escape-string (sql start)
   "Decode an E-prefixed string, interpreting octal and hex escapes as UTF-8 bytes."
   (let ((i (+ start 2))
