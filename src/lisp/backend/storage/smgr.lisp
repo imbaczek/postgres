@@ -59,7 +59,6 @@ Leave room for transient copies during garbage collection as the cache fills.")
         owner))))
 
 (defun smgr-restore-deferred-page (image page)
-  (declare (ftype function wal-restore-primary-page-span))
   (if (consp image)
       (wal-restore-primary-page-span page (car image) (cdr image))
       (progn (replace page image)
@@ -184,7 +183,6 @@ destination must not change the scan's scratch or sequential position."
   "Copy a whole physical page from WINDOW under the fork mutex.
 The caller still resolves private and WAL-visible pages and validates the copy.
 Sequential-only windows wait for adjacent clean reads before allocating read-ahead space."
-  (declare (ftype function call-with-backend-io-wait))
   (let* ((stream (smgr-fork-stream file))
          (generation (with-smgr-lock *smgr-page-generation*))
          (scratch (smgr-read-window-scratch window))
@@ -215,7 +213,6 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
       (smgr-copy-window-page window block))))
 
 (defun smgr-read-page (file block &optional scratch)
-  (declare (ftype function call-with-backend-io-wait))
   (let ((window *smgr-read-window*))
     (if (and window (eq scratch (smgr-read-window-scratch window))
              (< block (smgr-read-window-block-limit window)))
@@ -289,9 +286,29 @@ source is still current before reporting any page validation error."
   (when (smgr-open-read-fork file)
     (smgr-count-read (smgr-read-page file block scratch))))
 
+(defun wal-check-read-page (page relfilenode block)
+  "Reject an unstamped page read from disk when durable checksum mode is enabled.
+Return PAGE for the remaining read checks."
+  (when (and page (getf *wal-control-metadata* :page-checksum-version)
+             (zerop (page-u64 page +pd-lsn-off+)))
+    (ereport "XX001" "unstamped page in qualified relation ~a block ~a"
+             relfilenode block))
+  page)
+
+(defun wal-check-persisted-page
+    (stream relfilenode block page fork &optional (start 0) (end (length page)) nblocks)
+  "In checksum mode, require a complete stamped page with a valid location checksum.
+Permit overwrite or append without leaving a storage gap."
+  (when (getf *wal-control-metadata* :page-checksum-version)
+    (unless (and (typep block '(unsigned-byte 32))
+                 (<= block (or nblocks (relation-nblocks stream)))
+                 (= (- end start) +blcksz+)
+                 (plusp (page-u64 page (+ start +pd-lsn-off+)))
+                 (wal-verify-page page relfilenode block fork start end))
+      (error "qualified relation write requires a complete, stamped page without a storage gap"))))
+
 (defun smgr-read (relfilenode block &optional (fork :main))
   "Read the physical home page. WAL readers resolve deferred images separately."
-  (declare (ftype function wal-check-read-page))
   (with-smgr-fork (file relfilenode fork)
     (wal-check-read-page (smgr-read-home-page file block) relfilenode block)))
 
@@ -358,7 +375,7 @@ so an entry stays marked immutable for its whole remaining cache lifetime."
   "Detach an unborrowed clean vector for an owned read. Holding the storage
 lock across the borrow check and removal excludes both readers and eviction."
   (declare (ftype function smgr-ensure-clean-domain-locked smgr-remove-clean-page-locked
-                  smgr-clean-hit-locked buf-page-borrowed-p))
+                  smgr-clean-hit-locked))
   (when (plusp (hash-table-count *smgr-clean-pages*))
     (smgr-ensure-clean-domain-locked incarnation)
     (let* ((key (smgr-clean-tag relfilenode fork block))
@@ -374,7 +391,6 @@ lock across the borrow check and removal excludes both readers and eviction."
   "Read home storage after the WAL lookup, resolving any durable deferred overwrite first.
 SCRATCH, if supplied, is private storage. An unborrowed clean vector can
 replace it. A short read returns NIL and leaves SCRATCH unspecified."
-  (declare (ftype function wal-check-read-page))
   ;; A TID-only scan may have just read this page. Its private slab is
   ;; current at the same registry check as a clean scan hit. A deferred
   ;; overwrite could be newer than that slab even on a WAL cache miss.
@@ -514,7 +530,6 @@ because demand reads can fill slots after this check."
 
 (defun smgr-clean-hit-locked (slot relfilenode block)
   "Check and account for a clean page while the slot is protected from eviction."
-  (declare (ftype function wal-check-read-page))
   (let ((page (wal-check-read-page (cdr (aref *smgr-clean-slots* slot))
                                    relfilenode block)))
     (note-storage-event :clean-hits)
@@ -543,7 +558,6 @@ root slot, usable only under this lock after checking WAL visibility."
 (defun smgr-lookup-clean-page-locked (node block fork incarnation verify scratch publish)
   "Check deferred images before the cache. A true second value requires
 a borrow or an owned copy before releasing the registry."
-  (declare (ftype function wal-check-read-page))
   (smgr-ensure-clean-domain-locked incarnation)
   (multiple-value-bind (page image)
       (smgr-deferred-read-page-locked (smgr-deferred-relation-owner node fork)
@@ -606,10 +620,6 @@ slot or install the same key while the registry is released for I/O."
                (when (and (eql relfilenode node) (or (null fork) (eq fork kind)))
                  (smgr-remove-clean-page-locked key slot))))
            *smgr-clean-pages*))
-
-(declaim (ftype function wal-check-persisted-page))
-
-(declaim (ftype function wal-page-gap-zero-p))
 
 (defun smgr-begin-deferred-pages (relfilenode incarnation)
   "Reserve one bounded owner for existing heap blocks while its relation lock is held."
@@ -738,7 +748,6 @@ and version to admit a written page after releasing its I/O mutex."
   (values nil file (smgr-fork-version file)))
 
 (defun smgr-write-page-locked (file block page)
-  (declare (ftype function call-with-backend-io-wait))
   (destructuring-bind (node kind) (smgr-fork-key file)
     (let ((stream (smgr-open-write-fork file)))
       (when (and *smgr-deferred-write-owner*
@@ -758,8 +767,6 @@ and version to admit a written page after releasing its I/O mutex."
 (defun smgr-write-page-run (relfilenode first-block fork bytes count &optional offsets)
   "Persist a contiguous run after checking each page at its final address.
 OFFSETS selects page images from a shared source vector for positional writes."
-  (declare (ftype function call-with-backend-io-wait)
-           (special *wal-control-metadata*))
   (let ((end (* count +blcksz+)))
     (assert (and (typep count '(integer 1 *))
                  (if offsets
@@ -846,8 +853,7 @@ caller must first make the reset durable and arrange the eventual fsync."
         (when open-p
           (close (shiftf (smgr-fork-stream file) nil))
           (smgr-open-fork file)))))
-  (when (and (eq fork :main) (fboundp 'heap-fsm-forget))
-    (funcall 'heap-fsm-forget relfilenode))
+  (when (eq fork :main) (heap-fsm-forget relfilenode))
   (values))
 
 (defun smgr-fsync (relfilenode &optional (fork :main))
@@ -856,8 +862,6 @@ caller must first make the reset durable and arrange the eventual fsync."
     (when (smgr-fork-stream file)
       (fsync-stream (smgr-fork-stream file)))))
 
-(defvar *wal-poisoned*)
-
 (defun smgr-drain-deferred-pages (closing)
   "A drained store owns every fork. A poisoned close must leave a possibly
 partial successor for WAL replay instead of restoring an older image."
@@ -865,7 +869,7 @@ partial successor for WAL replay instead of restoring an older image."
     (when owner
       (let ((file (gethash (list (smgr-deferred-page-owner-node owner) :main) *relation-streams*)))
         (cond ((not closing) (smgr-materialize-deferred-pages-locked file owner))
-              ((and (boundp '*wal-poisoned*) *wal-poisoned*)
+              (*wal-poisoned*
                (with-smgr-lock (setf *smgr-deferred-page-owner* nil)))
               (t (smgr-detach-deferred-pages-locked file owner)))))))
 
@@ -902,12 +906,9 @@ can reuse the mutex only after the old stream has been retired."
               (let ((path (relation-file-path relfilenode fork)))
                 (when (probe-file path)
                   (delete-file path)))))))))
-  ;; Heap FSM state is volatile and owned by heapam, which loads after smgr.
-  ;; Discard it after releasing both forks to preserve lock ordering.
-  (when (fboundp 'heap-fsm-forget)
-    (funcall (symbol-function 'heap-fsm-forget) relfilenode))
-  (when (and delete (fboundp 'btree-forget))
-    (funcall (symbol-function 'btree-forget) relfilenode))
+  ;; Release both forks before taking the free-space or index locks.
+  (heap-fsm-forget relfilenode)
+  (when delete (btree-forget relfilenode))
   (values))
 
 (defun smgr-close-all ()

@@ -27,8 +27,6 @@
           (ereport "58030" "regular expression library does not export pg_lisp_regex_match"))
         (setf *regex-library-loaded-p* t)))))
 
-(declaim (ftype (function () *) check-for-interrupts))
-
 (sb-alien:define-alien-callable regex-cancellation-requested sb-alien:int ()
   ;; Store the condition and return normally so C can release its lock and memory.
   (handler-case

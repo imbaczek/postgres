@@ -46,6 +46,21 @@ a limit is exceeded, or preflight already required it."
       (prog1 (wal-append-record +wal-record-restore-point+ 0 payload)
         (wal-flush)))))
 
+(defun wal-check-transaction-admission-under-lock (xid)
+  "Check both before catalog admission and immediately before queueing.
+Settlement can retire owners between checks. Binary transport requirements
+are protected separately under the XID mutex."
+  (assert (sb-thread:holding-mutex-p *wal-lock*))
+  (wal-check-page-publication-queue-under-lock)
+  (clog-check-queued-commits-under-wal-lock)
+  (wal-validate-logical-binary-capability-under-lock xid))
+
+(defun wal-settle-before-relation-replacement ()
+  "No queued page or CLOG completion may outlive its relation incarnation."
+  (when (transaction-has-relation-replacements-p *backend*)
+    (wal-settle-page-publications-under-lock)
+    (wal-require-no-pending-storage)))
+
 (defun wal-admit-transaction-under-lock (xid logical-changes &key catalog-payload synchronous-p)
   "Prepare and queue a transaction's pages and CLOG completion under WAL lock.
 Reserve against the planned terminal end before attempting insertion. Publish
@@ -57,28 +72,18 @@ Pressure may settle predecessors before this batch starts. The third value
 requires synchronous completion of this owner before any asynchronous acceptance.
 SYNCHRONOUS-P commits the caller to flushing before acceptance.
 This helper does not flush the new owner or provide an acceptance receipt."
-  (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (wal-check-page-publication-queue-under-lock)
-  (clog-check-queued-commits-under-wal-lock)
-  (wal-validate-logical-binary-capability-under-lock xid)
-  (when (and (fboundp 'transaction-has-relation-replacements-p)
-             (funcall 'transaction-has-relation-replacements-p
-                      (when (boundp '*backend*) (symbol-value '*backend*))))
-    (wal-settle-page-publications-under-lock)
-    (wal-require-no-pending-storage))
-  (let* ((resets
-           (when (fboundp 'publish-transaction-replacements-under-wal-lock)
-             (funcall 'publish-transaction-replacements-under-wal-lock
-                      (when (boundp '*backend*) (symbol-value '*backend*)))))
+  (wal-check-transaction-admission-under-lock xid)
+  (wal-settle-before-relation-replacement)
+  (let* ((resets (publish-transaction-replacements-under-wal-lock *backend*))
          (keys (wal-primary-page-keys))
          (split-p *wal-pending-btree-split*)
          (claim-write nil) (inserts nil))
-    (wal-primary-preflight-page-keys keys)
     (multiple-value-bind (projection forced-p)
-        ;; Only retained owners need an admission budget. An existing FIFO
-        ;; can require settlement before insertion even for a synchronous commit.
-        (when (or (not synchronous-p) *wal-pending-page-publication*)
-          (wal-preflight-publication-pressure keys resets))
+        ;; Both paths validate every key before insertion. The projection
+        ;; also checks whether the existing FIFO needs settlement.
+        (if (or (not synchronous-p) *wal-pending-page-publication*)
+            (wal-preflight-publication-pressure keys resets)
+            (wal-primary-preflight-page-keys keys))
       (with-wal-primary-page-spool (spool publication)
         (wal-append-running-xacts-under-lock xid)
         (let ((start (wal-append-batch-start)))
@@ -161,10 +166,8 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
   (unless *wal-ready*
     (sb-thread:with-mutex (*wal-lock*) (wal-require-no-pending-storage))
     (sb-sys:without-interrupts
-      (when (fboundp 'publish-transaction-replacements-under-wal-lock)
-        (with-wal-critical
-          (funcall 'publish-transaction-replacements-under-wal-lock
-                   (when (boundp '*backend*) (symbol-value '*backend*)) t)))
+      (with-wal-critical
+        (publish-transaction-replacements-under-wal-lock *backend* t))
       (funcall after-durable-function nil)
       (let ((receipt (%make-wal-commit-receipt xid source-id nil nil)))
         (when accepted-function (funcall accepted-function receipt))
@@ -173,9 +176,7 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
                          (apply-catalog (when catalog-payload (wal-prepare-catalog-record catalog-payload))))
     (sb-sys:without-interrupts
       (with-wal-publication-fence (begin-publication)
-        (wal-check-page-publication-queue-under-lock)
-        (clog-check-queued-commits-under-wal-lock)
-        (wal-validate-logical-binary-capability-under-lock xid)
+        (wal-check-transaction-admission-under-lock xid)
         (block publish-commit
           (when (and catalog-database-oid
                      (if catalog-logical-ddl
@@ -183,11 +184,7 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
                          (wal-logical-catalog-event-needed-under-lock-p catalog-database-oid)))
             (setf logical-capture-p t)
             (return-from publish-commit))
-          (when (and (fboundp 'transaction-has-relation-replacements-p)
-                     (funcall 'transaction-has-relation-replacements-p
-                              (when (boundp '*backend*) (symbol-value '*backend*))))
-            (wal-settle-page-publications-under-lock)
-            (wal-require-no-pending-storage))
+          (wal-settle-before-relation-replacement)
           (begin-publication)
           (multiple-value-bind (publication end forced-p)
               (wal-admit-transaction-under-lock xid logical-changes :catalog-payload catalog-payload

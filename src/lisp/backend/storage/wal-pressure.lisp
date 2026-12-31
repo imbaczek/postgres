@@ -88,15 +88,7 @@ Summing into COST avoids constructing a plist for every queued owner."
                                      (null (wal-dirty-reference-page reference))))))
 
 (defun wal-project-publication-pressure (keys resets)
-  (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (let ((bytes 0) (records 0))
-    (map-wal-primary-page-key-chunks
-     keys
-     (lambda (chunk image-bytes)
-       (declare (ignore chunk))
-       (incf bytes (+ +wal-primary-page-spool-prefix-size+ 4 image-bytes))
-       (incf records))
-     t)
+  (multiple-value-bind (bytes records) (map-wal-primary-page-key-chunks keys nil t)
     (wal-pressure-ticket-from-maps *wal-page-cache* *wal-page-cache-xids* resets bytes records)))
 
 (defun wal-actual-publication-pressure (owner)

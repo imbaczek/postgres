@@ -385,12 +385,6 @@ queue after local cleanup. An incomplete response suppresses output."
         (suppress-backend-frontend-output backend :abnormal-commit-response))))
   (values))
 
-(defun check-backend-frontend-output ()
-  "End the backend before reading another request when output is suppressed."
-  (when (and *backend* (backend-frontend-output-suppressed-reason *backend*))
-    (ereport-fatal "08006" "connection closed after unconfirmed synchronous commit"))
-  (values))
-
 (defun backend-final-ddl-committed-p (backend)
   "Test whether this backend crossed the durable final DDL catalog boundary."
   (let ((context (backend-wal-obligation backend)))

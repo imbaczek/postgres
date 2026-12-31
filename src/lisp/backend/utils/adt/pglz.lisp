@@ -88,8 +88,6 @@ Use direct indexing for short matches to avoid the bulk-copy setup."
   (pglz-process-stream source raw-size start end nil)
   t)
 
-(declaim (ftype (function () t) check-for-interrupts))
-
 (defun pglz-decompress-slice (raw-size start length compressed-size producer &key octet-consumer)
   "Decode and validate an entire PGLZ stream, retaining only a requested slice.
 PRODUCER calls its argument with each unsigned byte of the compressed stream."

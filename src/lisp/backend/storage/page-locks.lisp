@@ -20,7 +20,6 @@ replacement at the same address."
 This list is bounded by the current writers, independent of the file size.")
 
 (defun page-lock-store-p (lock)
-  (declare (special *wal-storage-incarnation*))
   (and (eq (page-lock-incarnation lock) *wal-storage-incarnation*)
        (eq (page-lock-streams lock) *relation-streams*)))
 
@@ -37,7 +36,6 @@ Newer pins come first. The registry mutex protects both answers."
 
 (defun pin-page-lock (node fork block)
   "Caller masks interrupts until the matching cleanup is installed."
-  (declare (special *wal-storage-incarnation*))
   (with-smgr-lock
     (multiple-value-bind (lock mutex) (find-live-page-lock node fork block)
       (unless lock
@@ -76,7 +74,6 @@ the candidate TIDs from its predecessor."
 still belong to this storage identity. Only UPDATE can add a page while
 holding one. Its newly discovered insertion target may precede the sources.
 Return :BUSY without waiting for such a target if it is already locked."
-  (declare (special *wal-lock*))
   (let* ((outer (first *held-heap-page-locks*))
          (block (page-lock-block lock))
          (mutex (page-lock-mutex lock)))

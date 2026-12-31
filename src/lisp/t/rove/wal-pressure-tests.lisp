@@ -39,6 +39,26 @@
       (rove:ok (apply #'wal-pressure-projection-result case)))
   (unit-check-property 'projected-page-spool-has-independent-format-cost))
 
+(rove:deftest wal-maintenance-receipt-sizing-respects-full-record-limits
+    (let ((*wal-lock* (sb-thread:make-mutex :name "maintenance receipt sizing"))
+          (*wal-page-cache-xids* (make-hash-table :test #'equal)))
+      (sb-thread:with-mutex (*wal-lock*)
+        (dolist (pages '(256 257 512 513 4096 4097))
+          (let* ((keys (loop for i below pages
+                             for key = (list 42 :main i)
+                             do (setf (gethash key *wal-page-cache-xids*)
+                                      (if (evenp i) '(0 1 43) '(0 1)))
+                             collect key))
+                 (records (ceiling pages 512))
+                 (bytes (+ (* records 36) (* pages (+ +blcksz+ 16)) (* 8 (ceiling pages 2)))))
+            (rove:ok (equal (list bytes records)
+                            (multiple-value-list (map-wal-primary-page-key-chunks keys nil))))
+            (let ((*logical-capture-memory-bytes* bytes))
+              (rove:ok (null (wal-maintenance-receipt-source keys))))
+            (let ((*logical-capture-memory-bytes* (1- bytes)))
+              (rove:ok (eq (<= 257 pages 4096)
+                           (wal-primary-receipt-source-p (wal-maintenance-receipt-source keys))))))))))
+
 (cl-spec:defproperty each-wal-pressure-component-independently-limits-admission
     ((value (range integer 0 100)) (limit (range integer 0 100)))
   (:about wal-publication-pressure-exceeded-p)

@@ -216,7 +216,6 @@ Follow a symlink at DIRECTORY itself. Enumeration errors are reported."
 
 (defun wal-sync-output-bytes (stream sync-names)
   "Make WAL bytes/names durable without advancing any control-file claim."
-  (declare (ftype function call-with-backend-io-wait))
   (when stream
     (call-with-backend-io-wait :wal-write (lambda () (finish-output stream))))
   (when (or stream sync-names)

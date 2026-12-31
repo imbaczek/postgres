@@ -49,7 +49,6 @@
                                              owned-prefix-p prefix)
   "OWNED-PREFIX-P grants the encoder the header-sized prefix of PAYLOAD until append returns.
 Alternatively, PREFIX supplies the initial payload bytes before the borrowed slice."
-  (declare (ftype function call-with-backend-io-wait))
   (pg.wal-publication:wal-check-publication-append)
   (wal-require-ordinary-record-type type)
   (wal-check-healthy)

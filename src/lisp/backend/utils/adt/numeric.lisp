@@ -242,9 +242,6 @@ remainder between chunks and round only once, including ties away from zero."
   (check-sql-numeric-weight coefficient scale)
   (make-sql-decimal coefficient scale))
 
-;; Defined later in backend/access/transam/xact.lisp.
-(declaim (ftype (function () t) check-for-interrupts))
-
 (defun sql-numeric-gcd-lcm (left right lcm-p)
   "Compute numeric GCD or LCM at the maximum input display scale."
   (when (or (sql-numeric-special-p left) (sql-numeric-special-p right))

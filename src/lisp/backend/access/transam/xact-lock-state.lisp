@@ -476,21 +476,6 @@ cancellation and the grant handoff both leave no pending reservation."
 (defvar *exported-snapshot-backend* nil)
 (defvar *exported-snapshot-cleanup* nil)
 
-(defun condition-wait-with-timeout (waitqueue mutex &optional deadline)
-  "Wait with bounded interrupt latency, returning with MUTEX held after timeout."
-  (let* ((timeout (backend-wait-timeout))
-         (notified
-           (sb-thread:condition-wait
-            waitqueue mutex :timeout
-            (if deadline
-                (min timeout (max 0.001d0 (/ (- deadline (get-internal-real-time))
-                                             (float internal-time-units-per-second 1d0))))
-                timeout))))
-    ;; SBCL returns NIL on timeout without reacquiring MUTEX.
-    (unless notified
-      (sb-thread:grab-mutex mutex))
-    notified))
-
 (defun acquire-schema-read-lock (on-acquired)
   "Acquire the schema read side and publish ownership before interrupts resume."
   (sb-thread:with-mutex (*schema-lock-mutex*)

@@ -23,8 +23,7 @@ Re-signal CONDITION after requesting shutdown."
   (when (and *wal-fail-stop-cause-cell* (not (car *wal-fail-stop-cause-cell*)))
     (setf (car *wal-fail-stop-cause-cell*) condition))
   (setf *wal-poisoned* t)
-  (when (fboundp 'note-backend-wal-failure)
-    (funcall 'note-backend-wal-failure condition))
+  (note-backend-wal-failure condition)
   (when (fboundp 'request-fast-shutdown)
     (ignore-errors (funcall (symbol-function 'request-fast-shutdown))))
   (error condition))
@@ -40,10 +39,6 @@ FINISH-PRIMARY-WAL-WRITER can request shutdown through WAL-FAIL-STOP."
     (setf *wal-poisoned* t)
     (error condition))
   (wal-fail-stop condition))
-
-(defvar *physical-slot-cold-cleanup-owner* nil
-  "First backend requiring cold slot reconciliation. Set under the WAL mutex
-and observed by admission without taking the WAL mutex.")
 
 (defun wal-check-healthy ()
   (when *wal-poisoned*

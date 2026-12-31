@@ -418,6 +418,13 @@ PROVENANCE :INFER consumes the primary cache's private XID markers instead of wr
                              (incf copied amount))))
               (setf output finish))))))))
 
+(defun wal-restore-primary-page-span (page event span)
+  (destructuring-bind (node block fork offset &optional lower gap compressed-end) span
+    (declare (ignore node block fork))
+    (cond (compressed-end (wal-restore-lz4-page-image page event offset compressed-end))
+          (gap (wal-restore-heap-image-gap page event offset (+ offset (- +blcksz+ gap)) lower gap))
+          (t (replace page event :start2 offset :end2 (+ offset +blcksz+))))))
+
 (defun wal-read-page-image-record (payload lsn start mode &optional scratch page-key (limit (length payload)))
   "Validate a page record and optionally collect owned images or encoded spans.
 LIMIT excludes the unused tail of a borrowed encoder buffer.

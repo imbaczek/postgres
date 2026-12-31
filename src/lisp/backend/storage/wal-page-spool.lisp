@@ -10,9 +10,6 @@
         (declare (ignorable ,owner))
         ,@body))))
 
-(defconstant +wal-primary-page-spool-prefix-size+ +wal-header-size+
-  "Reserve the WAL header first, then reuse its bytes for spool version and end LSN.")
-
 (defun wal-verify-page-receipt (bytes start end crc)
   "Match a complete page record to an address from a verified batch."
   (unless (and (= (- end start) (length bytes))
@@ -56,13 +53,7 @@ repairs or truncates a segment."
   ;; Normal maintenance batches smaller than half a record use the spool
   ;; without a second sizing walk.
   (when (nthcdr 256 keys)
-    (let ((records 0)
-          (bytes 0))
-      (map-wal-primary-page-key-chunks
-       keys (lambda (chunk image-bytes)
-              (declare (ignore chunk))
-              (incf records)
-              (incf bytes (+ +wal-primary-page-spool-prefix-size+ 4 image-bytes))))
+    (multiple-value-bind (bytes records) (map-wal-primary-page-key-chunks keys nil)
       (when (and (<= records +wal-max-primary-page-receipts+)
                  (> bytes *logical-capture-memory-bytes*))
         (make-wal-primary-receipt-source :incarnation *wal-storage-incarnation*

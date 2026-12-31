@@ -2,27 +2,6 @@
 
 (in-package #:pg)
 
-(defun wal-check-read-page (page relfilenode block)
-  "Reject an unstamped page read from disk when durable checksum mode is enabled.
-Return PAGE for the remaining read checks."
-  (when (and page (getf *wal-control-metadata* :page-checksum-version)
-             (zerop (page-u64 page +pd-lsn-off+)))
-    (ereport "XX001" "unstamped page in qualified relation ~a block ~a"
-             relfilenode block))
-  page)
-
-(defun wal-check-persisted-page
-    (stream relfilenode block page fork &optional (start 0) (end (length page)) nblocks)
-  "In checksum mode, require a complete stamped page with a valid location checksum.
-Permit overwrite or append without leaving a storage gap."
-  (when (getf *wal-control-metadata* :page-checksum-version)
-    (unless (and (typep block '(unsigned-byte 32))
-                 (<= block (or nblocks (relation-nblocks stream)))
-                 (= (- end start) +blcksz+)
-                 (plusp (page-u64 page (+ start +pd-lsn-off+)))
-                 (wal-verify-page page relfilenode block fork start end))
-      (error "qualified relation write requires a complete, stamped page without a storage gap"))))
-
 (declaim (inline wal-page-key))
 
 (defun wal-page-key (relfilenode block &optional (fork :main))
@@ -43,15 +22,6 @@ The low 29 bits of the golden ratio multiplier keep the product of a
   "Use the page fields directly to avoid recursive EQUAL hashing on each probe.
 EQUAL still distinguishes colliding keys."
   (make-hash-table :test #'equal :size size :hash-function #'wal-page-key-hash))
-
-(declaim (inline copy-private-page))
-
-(defun copy-private-page (page &optional scratch)
-  "Copy a whole page at the buffer or WAL ownership boundary. Count new
-vectors separately from copies into caller-owned storage."
-  (if scratch
-      (progn (note-storage-event :page-reuse) (replace scratch page))
-      (progn (note-storage-event :page-copies) (copy-seq page))))
 
 (defun wal-prepare-dirty-page (page owned-p)
   "Clear persisted metadata on the vector WAL will own.
@@ -83,8 +53,6 @@ OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
 
 (defvar *wal-dirty-page-recycle-pool* nil
   "Bounded vector of retired page copies reusable by the current maintenance scan.")
-
-(declaim (ftype function buf-page-borrowed-p))
 
 (defstruct wal-transaction-buffers
   "Scratch for the primary WAL lock. Retain at most 8 MiB each of retired

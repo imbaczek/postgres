@@ -28,26 +28,34 @@
   "Keep full transaction records near 128 KiB so successive commits can
 reuse their payloads even when the number of modified pages varies.")
 
+(defconstant +wal-primary-page-spool-prefix-size+ +wal-header-size+
+  "Reserve the WAL header first, then reuse its bytes for spool version and end LSN.")
+
 (defun map-wal-primary-page-key-chunks (keys function &optional transaction-p)
-  "Visit bounded chunks for WAL and pressure sizing in order.
-TRANSACTION-P selects the smaller transaction record limit. The header and
-contributor data count toward the segment limit in both modes. Pressure
-projection must use the same limits as publication.
-The final chunk shares KEYS. FUNCTION must treat the lists as read only."
+  "Return the full-image spool byte and record counts, visiting each chunk
+when FUNCTION is supplied. A sizing pass never copies list spines. The final
+chunk shares KEYS, so callbacks must treat every list as read only.
+TRANSACTION-P selects the smaller transaction record limit. Contributor data
+and the WAL header count toward the segment limit in both modes."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (let ((start keys) (count 0) (bytes 0)
+  (let ((start keys) (count 0) (bytes 0) (total 0) (records 0)
                      (limit (if transaction-p +wal-transaction-images-per-record+ +wal-max-page-images-per-record+)))
-    (loop for tail on keys
-          for size = (wal-primary-page-key-image-size (first tail))
-          do (when (and (plusp count)
-                        (or (>= count limit)
-                            (> (+ +wal-header-size+ 4 bytes size) +wal-segment-size+)))
-               (funcall function (ldiff start tail) bytes)
-               (setf start tail count 0 bytes 0))
-             (incf count)
-             (incf bytes size))
-    (when start (funcall function start bytes)))
-  (values))
+    (declare (type fixnum count bytes limit))
+    (flet ((finish-chunk (tail)
+             (when function (funcall function (if tail (ldiff start tail) start) bytes))
+             (incf total (+ +wal-primary-page-spool-prefix-size+ 4 bytes))
+             (incf records)))
+      (loop for tail on keys
+            for size of-type fixnum = (wal-primary-page-key-image-size (first tail))
+            do (when (and (plusp count)
+                          (or (>= count limit)
+                              (> (+ +wal-header-size+ 4 bytes size) +wal-segment-size+)))
+                 (finish-chunk tail)
+                 (setf start tail count 0 bytes 0))
+               (incf count)
+               (incf bytes size))
+      (when start (finish-chunk nil)))
+    (values total records)))
 
 (defun wal-primary-preflight-page-keys (keys)
   "Reject a too-large individual image before the batch begins."

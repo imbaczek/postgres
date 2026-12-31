@@ -94,13 +94,6 @@ resident event. Only these immutable events survive the end of the spool."
 (defvar *wal-batch-page-writes-p* nil)
 (defconstant +wal-page-write-run-limit+ +port-relation-write-vector-limit+)
 
-(defun wal-restore-primary-page-span (page event span)
-  (destructuring-bind (node block fork offset &optional lower gap compressed-end) span
-    (declare (ignore node block fork))
-    (cond (compressed-end (wal-restore-lz4-page-image page event offset compressed-end))
-          (gap (wal-restore-heap-image-gap page event offset (+ offset (- +blcksz+ gap)) lower gap))
-          (t (replace page event :start2 offset :end2 (+ offset +blcksz+))))))
-
 (defun wal-full-page-span-p (span)
   "True when the validated span needs neither gap filling nor decompression."
   (not (or (sixth span) (seventh span))))
