@@ -163,8 +163,6 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
       (unless (and (plusp digits) (= i length)) (fail))
       (if negative (- value) value))))
 
-(declaim (notinline sql-array-p sql-array-dimensions sql-array-elements))
-
 (defun jsonb-array-insert-at (array index value)
   "Copy ARRAY, inserting VALUE before INDEX."
   (let ((result (make-array (1+ (length array)))))

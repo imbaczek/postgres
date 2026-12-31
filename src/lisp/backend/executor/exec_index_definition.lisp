@@ -189,17 +189,6 @@ Binary relabels and I/O coercions contribute no function name."
                        (pg-column-name (aref columns (1- key)))
                        (index-expression-attribute-name key columns))))))
 
-(defun index-build-routine-bindings (index)
-  "Snapshot the bound routine definitions while reserving an index build."
-  (let ((bindings nil))
-    (map-index-expression-routine-oids
-     (lambda (oid)
-       (let ((routine (sql-stored-routine-by-oid oid)))
-         (unless routine (ereport "40001" "function with OID ~d changed during index build" oid))
-         (pushnew routine bindings)))
-     index)
-    bindings))
-
 (defun make-analyzed-index-object (oid name table ast)
   "Create detached metadata for an analyzed partial or expression index."
   (multiple-value-bind (keys predicate dependencies) (analyze-index-definition ast table)

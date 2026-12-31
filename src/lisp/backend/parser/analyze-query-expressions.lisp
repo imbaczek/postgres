@@ -1021,28 +1021,6 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
             left)
            (equal (subquery-semantic-key left) (subquery-semantic-key right)))))
 
-(defun json-equality-or-order-error (type ordering-p)
-  (ereport "42883" "could not identify an ~a operator for type ~a"
-           (if ordering-p "ordering" "equality")
-           (if (eq type :json-array) "json[]" "json")))
-
-(defun require-sql-equality-operator (type)
-  "Check whether a grouping or duplicate-elimination key supports equality."
-  (case type
-    ((:json :json-array) (json-equality-or-order-error type nil))
-    ((:cstring :cstring-array)
-     (ereport "42883" "could not identify an equality operator for type ~a"
-              (if (eq type :cstring-array) "cstring[]" "cstring")))))
-
-(defun require-sql-ordering-operator (type)
-  "Reject sort keys without a default ordering operator during analysis."
-  (cond ((member type '(:json :json-array))
-         (json-equality-or-order-error type t))
-        ((or (member type '(:cstring :cstring-array))
-             (sql-hash-only-type-p type))
-         (ereport "42883" "could not identify an ordering operator for type ~a"
-                  (sql-type-display-name type)))))
-
 (defun analyze-group-key-expression (raw scope)
   "Analyze a grouping expression, defaulting bare protocol parameters to text."
   (cond ((eq (first raw) :col) raw)

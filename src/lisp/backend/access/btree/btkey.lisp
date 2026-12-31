@@ -40,8 +40,6 @@
       (emit (sql-jsonb-value jsonb) t))
     (coerce out '(simple-array (unsigned-byte 8) (*)))))
 
-(declaim (notinline sql-array-elements sql-array-dimensions sql-array-lower-bounds))
-
 (defconstant +btree-text-key-tag+ 3)
 
 (declaim (inline index-key-buffer))

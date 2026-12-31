@@ -138,10 +138,6 @@ Both encoder and decoder return NIL for NIL input."
                     for value = `(getf ,encoded ,key ,default)
                     append (list constructor-key (if decode `(funcall ,decode ,value) value)))))))))
 
-(declaim (notinline sql-array-p sql-array-element-type-id sql-array-elements sql-array-dimensions sql-array-lower-bounds make-sql-array))
-
-(declaim (notinline sql-oidvector-p))
-
 (defmacro define-positional-catalog-snapshot ((encoder matcher) (object old) &body fields)
   "Keep a positional snapshot and its exact-length matcher in field order.
 Each field gives its encoding and optionally a cheaper check against OLD.

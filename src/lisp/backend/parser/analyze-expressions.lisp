@@ -389,19 +389,6 @@ Within one schema prefer a fixed call over a variadic expansion of the same sign
       (values (remove-if-not #'pg-routine-p visible)
               (remove-if #'pg-routine-p visible)))))
 
-(defun sql-stored-routine-by-oid (oid)
-  "Find a routine in the caller's catalog, including transaction-local changes."
-  (with-write-lock-if-needed
-    (let* ((database (current-database))
-           (transaction (and *backend* (backend-catalog-transaction *backend*)))
-           (index (database-routine-oid-index database)))
-      (cond ((and transaction (eq database (catalog-transaction-database transaction)))
-             (catalog-transaction-find-by-oid transaction :routine oid))
-            (index (gethash oid index))
-            ;; Detached or newly constructed databases may have no derived index yet.
-            (t (loop for routine being the hash-values of (database-routines database)
-                     when (= oid (pg-routine-oid routine)) return routine))))))
-
 (defun sql-routine-argument-declaration (name type)
   (let ((type-name (sql-format-type-name type +null+)))
     (cond ((eq type :variadic-any) (format nil "VARIADIC ~a" type-name))

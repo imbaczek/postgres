@@ -21,10 +21,6 @@
                               (row-major-aref array index)))
            0))))
 
-(declaim (notinline sql-array-p sql-array-elements sql-array-dimensions sql-array-lower-bounds))
-
-(declaim (ftype function compare-3way sql-group-value-payload))
-
 (defun analyze-value-memory-estimate (value)
   (cond
     ((sql-array-p value)

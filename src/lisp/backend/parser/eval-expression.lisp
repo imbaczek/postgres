@@ -132,14 +132,6 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
       (eval-expr-with-origin (third expression) environment origins))
     (otherwise (values (eval-expr expression environment) nil))))
 
-(defun report-indeterminate-comparison-collation (operator)
-  (ereport "42P22" "could not determine which collation to use for ~a"
-           (cond ((member operator '("~~" "!~~") :test #'string=) "LIKE")
-                 ((member operator '("~~*" "!~~*") :test #'string=) "ILIKE")
-                 ((member operator '("~" "!~" "~*" "!~*") :test #'string=) "regular expression")
-                 (t "string comparison"))
-           :hint "Use the COLLATE clause to set the collation explicitly."))
-
 (defun eval-any-expression (expression environment)
   "Match C ScalarArrayOp's ANY/ALL identity, short circuit and NULL semantics."
   (let* ((operator (second expression))

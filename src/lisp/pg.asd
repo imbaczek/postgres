@@ -93,6 +93,7 @@
                    (:file "wal-logical-status")
                    (:file "wal-logical-policy")
                    (:file "bufmgr")))
+     (:file "utils/adt/composite")
      (:file "utils/adt/pglz")
      (:file "utils/adt/json")
      (:file "utils/adt/numeric")
@@ -165,6 +166,7 @@
                    (:file "dependency")
                    (:file "transaction")
                    (:file "namespace")))
+     (:file "utils/adt/sql-compare")
      (:module "partitioning"
       :serial t
       :components ((:file "partbounds")
@@ -243,7 +245,6 @@
                    (:file "exec_scan_keys")
                    (:file "exec_scan_demand")
                    (:file "exec_selectivity")
-                   (:file "exec_group_keys")
                    (:file "exec_join_keys")
                    (:file "exec_qual_cost")
                    (:file "exec_scan_cost")

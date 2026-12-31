@@ -160,6 +160,19 @@ Statistics and freeze horizons can advance without changing the definition."
                     when (and (= oid (funcall oid-of object)) (not (gethash (cons kind name) names)))
                       return object))))))
 
+(defun sql-stored-routine-by-oid (oid)
+  "Find a routine in the caller's catalog, including transaction-local changes."
+  (with-write-lock-if-needed
+    (let* ((database (current-database))
+           (transaction (and *backend* (backend-catalog-transaction *backend*)))
+           (index (database-routine-oid-index database)))
+      (cond ((and transaction (eq database (catalog-transaction-database transaction)))
+             (catalog-transaction-find-by-oid transaction :routine oid))
+            (index (gethash oid index))
+            ;; Detached or newly constructed databases may have no derived index yet.
+            (t (loop for routine being the hash-values of (database-routines database)
+                     when (= oid (pg-routine-oid routine)) return routine))))))
+
 (defun catalog-transaction-new-table-indexes (transaction table predicate)
   "Enumerate staged indexes whose OIDs are not in the committed table object."
   (loop for entry being the hash-values of (catalog-transaction-names transaction)
@@ -282,6 +295,17 @@ An older accepted portal map can outlive the database's current name index."
   (loop for name in (catalog-routine-default-sequence-names routine)
         for sequence = (gethash name (database-sequences database))
         when sequence collect (cons name (pg-sequence-oid sequence))))
+
+(defun index-build-routine-bindings (index)
+  "Snapshot the bound routine definitions while reserving an index build."
+  (let ((bindings nil))
+    (map-index-expression-routine-oids
+     (lambda (oid)
+       (let ((routine (sql-stored-routine-by-oid oid)))
+         (unless routine (ereport "40001" "function with OID ~d changed during index build" oid))
+         (pushnew routine bindings)))
+     index)
+    bindings))
 
 (defun validate-index-build-routine-bindings (bindings lookup)
   "Abort publication if a routine changed since an index was analyzed."

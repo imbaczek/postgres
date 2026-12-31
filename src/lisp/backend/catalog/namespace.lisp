@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(defstruct sql-record fields values)
-
 (defparameter +partition-tree-result-fields+
   '(("relid" :regclass) ("parentrelid" :regclass)
     ("isleaf" :bool) ("level" :int4))
@@ -29,23 +27,6 @@
     ("oldest_commit_ts_xid" :xid) ("newest_commit_ts_xid" :xid)
     ("data_page_checksum_version" :int4) ("checkpoint_time" :timestamptz))
   "Fixed 20-column SQL descriptor for pg_control_checkpoint().")
-
-(defstruct sql-array
-  ;; Elements are flat in row-major order and may contain +null+. Dimensions
-  ;; and lower bounds have equal lengths; their dimension product is the element
-  ;; count. Empty arrays use an empty vector and NIL for both lists.
-  element-type-id
-  elements
-  dimensions
-  lower-bounds)
-
-(defstruct (sql-oidvector (:include sql-array)
-                          (:constructor %make-sql-oidvector)))
-
-(defun make-sql-oidvector (elements)
-  "Construct the one-dimensional, zero-based layout used by oidvector."
-  (%make-sql-oidvector :element-type-id :oid :elements elements
-                       :dimensions (list (length elements)) :lower-bounds '(0)))
 
 (defparameter +publication-table-result-fields+
   '(("pubid" :oid) ("relid" :oid) ("attrs" :int2vector) ("qual" :pg-node-tree)))
