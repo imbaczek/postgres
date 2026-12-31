@@ -234,6 +234,15 @@ Recheck after each wakeup because another snapshot may have registered."
       (check-for-interrupts))
     (values)))
 
+(defun backend-holds-query-snapshot-p (backend)
+  "Allow BACKEND to run while it holds a query snapshot that XID wraparound must drain."
+  (some (lambda (owner)
+          (let ((registration (query-execution-owner-snapshot-registration owner)))
+            (and (eq backend (query-execution-owner-backend owner))
+                 (or (snapshot-registration-active-p registration)
+                     (snapshot-registration-releasing-p registration)))))
+        (query-execution-owners-for-backend backend)))
+
 (defun backend-xid-wrap-resource-free-p (backend)
   "Return true if BACKEND holds no resource that wraparound must drain.
 
@@ -242,8 +251,7 @@ holding a portal snapshot must be allowed to run so it can release its pin."
   (and (null (backend-xid backend))
        (null (backend-virtual-reader-xid backend))
        (null (backend-transaction-snapshot backend))
-       (not (and (fboundp 'extended-backend-holds-snapshot-p)
-                 (funcall 'extended-backend-holds-snapshot-p backend)))))
+       (not (backend-holds-query-snapshot-p backend))))
 
 (defun wait-for-xid-wraparound (backend &optional ready-function)
   (loop

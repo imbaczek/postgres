@@ -23,17 +23,6 @@
         (*select-aggregate-analysis* nil))
     (analyze-expr form scope)))
 
-(defun default-strict-function-p (call)
-  "Use the selected native descriptor's strictness when folding a demanded default."
-  (let ((name (second call))
-        (arguments (third call)))
-    (cond
-      ;; Stored defaults historically fold NULL for these commands.
-      ((member name '("pg_cancel_backend" "pg_terminate_backend") :test #'string=) t)
-      (t
-       (let ((builtin (executable-native-builtin name arguments (first arguments) call)))
-         (and builtin (scalar-builtin-strict-p builtin)))))))
-
 (defun fold-column-default (expression)
   "Copy a demanded default, folding immutable parts before row execution.
 Conditional forms visit only live branches. Strict operators still fold every

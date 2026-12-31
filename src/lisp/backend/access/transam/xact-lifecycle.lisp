@@ -274,19 +274,18 @@ so no interrupt can discard the owner of a virtual ID or its relation locks."
 (defvar *preserve-failed-extended-portals* nil)
 
 (defun prepare-backend-portal-transaction-end (backend &optional commit-p)
-  ;; Retire portals before transaction resources; incomplete cleanup prevents
+  ;; Retire portals before transaction resources. Incomplete cleanup prevents
   ;; commit, while abort can continue with the remaining cleanup paths.
-  (when (and commit-p (fboundp 'prepare-extended-holdable-portals))
-    (handler-case (funcall 'prepare-extended-holdable-portals backend)
+  (when commit-p
+    (handler-case (prepare-extended-holdable-portals backend)
       (error (condition)
         (unless (fatal-error-p condition) (abort-transaction))
         (error condition))))
-  (when (fboundp 'extended-clear-portals-for-backend)
-    (let ((pending (funcall 'extended-clear-portals-for-backend backend
-                            :discard-observations-p (not commit-p)
-                            :retain-pending-hold-p commit-p)))
-      (when (and pending commit-p)
-        (ereport "58030" "query execution cleanup remains incomplete"))))
+  (let ((pending (extended-clear-portals-for-backend
+                  backend :discard-observations-p (not commit-p)
+                  :retain-pending-hold-p commit-p)))
+    (when (and pending commit-p)
+      (ereport "58030" "query execution cleanup remains incomplete")))
   (values))
 
 (defun finish-backend-transaction (backend commit-p)
@@ -298,8 +297,7 @@ On commit, retire the saved settings snapshot; abort leaves it for whole-table u
       ;; Portal resources retire before COMMIT enters WAL or ABORT releases XID locks.
       (session-finish-transaction-settings commit-p)
       (when commit-p
-        (when (fboundp 'publish-extended-held-portals)
-          (funcall 'publish-extended-held-portals backend))
+        (publish-extended-held-portals backend)
         (setf (backend-settings-transaction-start backend) nil))))
   (values))
 

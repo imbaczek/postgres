@@ -1294,12 +1294,12 @@ def run():
             "return backend)) "
             "(assert pg::*portal-test-owner*) "
             "(assert (null (pg::backend-xid pg::*portal-test-owner*))) "
-            "(assert (pg::extended-backend-holds-snapshot-p pg::*portal-test-owner*)) "
+            "(assert (pg::backend-holds-query-snapshot-p pg::*portal-test-owner*)) "
             "(assert (not (pg::backend-xid-wrap-resource-free-p pg::*portal-test-owner*)))")
         try:
             reader.close_portal("wrap_pin")
             server.control(
-                "(assert (not (pg::extended-backend-holds-snapshot-p pg::*portal-test-owner*))) "
+                "(assert (not (pg::backend-holds-query-snapshot-p pg::*portal-test-owner*))) "
                 "(assert (pg::backend-xid-wrap-resource-free-p pg::*portal-test-owner*))")
         finally:
             server.control("(makunbound 'pg::*portal-test-owner*)")

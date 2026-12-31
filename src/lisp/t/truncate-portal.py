@@ -114,6 +114,9 @@ def check_rebound_scan(connection, server):
     connection.query("CREATE UNIQUE INDEX portal_lookup ON portal_truncate(id)")
     connection.query("ANALYZE portal_truncate")
     connection.query("BEGIN")
+    # This probe needs a cached heap-fetching point scan. The unique index
+    # covers id, so an index-only plan would bypass the rescan under test.
+    connection.query("SET LOCAL enable_indexonlyscan = off")
     connection.socket.sendall(
         wire.parse("SELECT id FROM portal_truncate WHERE id = $1", (23,), b"lookup")
         + wire.frame(b"H", b""))

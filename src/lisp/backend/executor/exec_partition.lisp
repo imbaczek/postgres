@@ -316,7 +316,6 @@ leases on demand so unrelated destinations never enlarge a scan's domain."
   "Retain the scan set, including an empty one, for Execute. Resolve
 destination-only leaves again there. A savepoint may have discarded
 storage created after Bind."
-  (declare (special *query-executor-tables*))
   (multiple-value-bind (table node reader relations domain routing)
       (register-dml-subquery-relations prepared xid)
     (declare (ignore node reader domain))

@@ -307,7 +307,7 @@ def resource_cleanup(port, base, root, pid):
         peer.query('COMMIT')
         assert spill_counter(base, socket) > before_hold, 'WITH HOLD did not spill at commit'
         snapshot = control(base, socket,
-                           f'(pg::extended-backend-holds-snapshot-p (pg::lookup-backend {peer.backend_pid}))')
+                           f'(pg::backend-holds-query-snapshot-p (pg::lookup-backend {peer.backend_pid}))')
         assert 'NIL' in snapshot.splitlines(), snapshot
         log = root / 'native.log'
         before_reload = log.read_text(errors='replace').count('reload complete')

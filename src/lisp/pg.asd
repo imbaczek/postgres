@@ -55,6 +55,7 @@
      (:file "utils/timestamp")
      (:file "utils/lwlock")
      (:file "utils/query-observation")
+     (:file "utils/query-owner-registry")
      (:file "utils/utf8-output")
      (:file "storage/bufpin")
      (:file "access/btree/btlease")
@@ -128,6 +129,7 @@
                    (:file "wal-recycling")
                    (:file "bufmgr")))
      (:file "utils/checked-output")
+     (:file "tcop/portal-state")
      (:file "utils/adt/composite")
      (:file "utils/adt/pglz")
      (:file "utils/adt/json.hot")
@@ -375,6 +377,8 @@
                    (:file "exec_expr_calls")
                    (:file "exec_expr")
                    (:file "exec_scan")
+                   (:file "../libpq/binary-format")
+                   (:file "../libpq/binary-input")
                    (:file "exec_result")
                    (:file "exec_partition")
                    (:file "exec_join_cost")
@@ -382,6 +386,7 @@
                    (:file "exec_window_cost")
                    (:file "exec_plan_cost")
                    (:file "exec_plan_select")
+                   (:file "exec_routine_refs")
                    (:file "exec_plan_access")
                    (:file "exec_iterator")
                    (:file "exec_replay")
@@ -429,6 +434,7 @@
                    (:file "exec_insert")
                    (:file "exec_delete")
                    (:file "exec_subplan_dml")
+                   (:file "exec_simple_plan")
                    (:file "exec_joined_dml")
                    (:file "exec_on_conflict")
                    (:file "exec_constraints")
@@ -454,8 +460,16 @@
                    (:file "exec_cascade")
                    (:file "exec_routine_ddl")
                    (:file "exec_table_stage")
-                   (:file "exec_partition_ddl")
-                   (:file "exec_statement")))
+                   (:file "exec_partition_ddl")))
+     (:module "portals"
+      :pathname "tcop"
+      :serial t
+      :components ((:file "portal-owner")
+                   (:file "parameter-scan")
+                   (:file "portal-prepare")
+                   (:file "portal-select")
+                   (:file "portal-cursor")))
+     (:file "executor/exec_statement")
      (:file "partitioning/partmaint-auto")
      ;; Recovery uses executor temporary storage and supplies the startup
      ;; and physical replay entry points below.
@@ -718,8 +732,11 @@
                    (:file "../replication/worker.hot")
                    (:file "../replication/worker")
                    (:file "../replication/standard-subscriber")
-                   (:file "extended-query")
-                   (:file "extended-fetch")))
+                   (:file "extended-frame")
+                   (:file "portal-dml")
+                   (:file "extended-bind")
+                   (:file "extended-fetch")
+                   (:file "extended-query")))
      (:module "logical-slot-runtime"
       :pathname "replication"
       :depends-on ("wire-runtime")

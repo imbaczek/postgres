@@ -191,7 +191,7 @@
 
 (defun render-explain (ast &optional before-plan)
   "Render EXPLAIN, calling BEFORE-PLAN after SELECT analysis and before planning."
-  (declare (dynamic-extent before-plan) (special *query-execution-owner*))
+  (declare (dynamic-extent before-plan))
   (with-partition-plan-retry (check)
     (let* ((analyze-p (getf ast :analyze-p))
            (timing-p (getf ast :timing-p t))

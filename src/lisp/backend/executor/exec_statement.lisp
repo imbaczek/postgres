@@ -219,8 +219,7 @@ without a change; each actual publication captures its own schema precondition."
   (handler-case
       (progn
         (abort-savepoint-attempts backend checkpoint)
-        (when (fboundp 'restore-savepoint-portals)
-          (funcall 'restore-savepoint-portals (backend-savepoint-portal-checkpoint checkpoint)))
+        (restore-savepoint-portals (backend-savepoint-portal-checkpoint checkpoint))
         (undo-heap-to-savepoint (backend-savepoint-heap-checkpoint checkpoint))
         (restore-catalog-savepoint backend (backend-savepoint-catalog-checkpoint checkpoint))
         (setf (backend-role-changes backend)

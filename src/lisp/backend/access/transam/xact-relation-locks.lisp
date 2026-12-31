@@ -718,8 +718,7 @@ heaps have been registered."
         (backend-savepoint-role-changes checkpoint) (copy-tree (backend-role-changes backend))
         (backend-savepoint-session-setting-bindings checkpoint) :deferred
         (backend-savepoint-portal-checkpoint checkpoint)
-        (when (fboundp 'capture-savepoint-portals)
-          (funcall 'capture-savepoint-portals))
+        (capture-savepoint-portals)
         (backend-savepoint-relation-access-checkpoint checkpoint) (capture-savepoint-relation-access backend)
         (backend-savepoint-heap-checkpoint checkpoint) (backend-heap-undo-log backend)
         (backend-savepoint-maintenance-checkpoint checkpoint) (backend-maintenance-changes backend)
