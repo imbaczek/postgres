@@ -388,35 +388,29 @@ under their exclusive build gates. ATTACH can replace both as we wait."
      (funcall function table (second current)))))
 
 (defun vacuum-full-rewrite-values (source-table target-table tuple xmin xmax)
-  "Rewrite TUPLE, retaining eligible compressed physical values without foreign pointers."
+  "Replace foreign pointers while preserving eligible compressed payloads.
+TUPLE belongs to this rewrite. Reuse its detached array for inline and
+external compressed values after discarding any dropped columns."
   (let* ((toast (pg-class-toast target-table))
          (columns (pg-class-columns target-table))
-         (snapshot (statement-protection-snapshot))
-         (reuse (if (htup-physical-compressed tuple)
-                    (copy-seq (htup-physical-compressed tuple))
-                    (make-array (length columns) :initial-element nil))))
-    (loop for value across (htup-values tuple) for column across columns for i from 0
-          when (pg-column-dropped-p column) do (setf (aref reuse i) nil)
-            else when (and (heap-external-varlena-p value)
-                           (not (char= (pg-column-effective-storage column) #\p)))
-                   do (setf (aref reuse i)
-                            (toast-fetch-compressed-value (pg-class-toast source-table) value snapshot
-                                                          :index-reader #'select-toast-index-reader)))
-    (materialize-select-tuple source-table tuple snapshot)
-    (if toast
-        (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
-          (with-write-lock
-            (let ((physical (toast-externalize-tuple-unlocked toast (htup-values tuple)
-                                                              columns xmin (htup-cid tuple) nil reuse)))
-              (unless (zerop xmax)
-                (loop for value across physical
-                      when (heap-external-varlena-p value)
-                        do (toast-delete-value-unlocked toast value xmax (htup-cid tuple))))
-              physical)))
-        (let ((values (copy-seq (htup-values tuple))))
-          (loop for value across reuse for i from 0
-                when value do (setf (aref values i) value))
-          (toast-plan-tuple values columns :external-p nil)))))
+         (reuse (or (htup-physical-compressed tuple)
+                    (make-array (length columns) :initial-element nil)))
+         (values (htup-values tuple))
+         (cid (htup-cid tuple)))
+    (materialize-select-row source-table values (statement-protection-snapshot) reuse
+                            :rewrite-columns columns)
+    (flet ((encode ()
+             (toast-externalize-tuple-unlocked toast values columns xmin cid nil reuse)))
+      (if toast
+          (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
+            (with-write-lock
+              (let ((physical (encode)))
+                (unless (zerop xmax)
+                  (loop for value across physical
+                        when (heap-external-varlena-p value)
+                          do (toast-delete-value-unlocked toast value xmax cid)))
+                physical)))
+          (encode)))))
 
 (defun vacuum-full-copy-heap (table target-table target-relfilenode oldest-xmin freeze-cutoff)
   "Copy retained versions into a detached heap, publishing one page at a time.

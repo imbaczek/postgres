@@ -171,63 +171,92 @@ out of the I/O path and advance the hint only if it is still current."
     (when (and compressed (< (+ 4 (length compressed)) (- (length raw) 2)))
       (make-heap-compressed-varlena :payload compressed))))
 
-(defun toast-decompress-payload (payload raw-size)
-  "Validate tcinfo and return the RAW-SIZE octets in compressed PAYLOAD."
+(defun check-toast-compressed-header (payload raw-size)
   (unless (and (> (length payload) 4)
                (= (page-u32 payload 0) raw-size))
-    (ereport "XX001" "invalid compressed TOAST header"))
+    (ereport "XX001" "invalid compressed TOAST header")))
+
+(defun toast-decompress-payload (payload raw-size)
+  "Validate tcinfo and return the RAW-SIZE octets in compressed PAYLOAD."
+  (check-toast-compressed-header payload raw-size)
   (pglz-decompress payload raw-size :start 4))
 
-(defun toast-store-value-unlocked (toast bytes value-id xid cid &key compress)
-  "Store BYTES as TOAST chunks, optionally using PGLZ, and return a pointer.
-The caller holds TOAST's index writer lock. VALUE-ID is an unused
-nonzero 32-bit ID, or NIL to allocate one. XID and CID identify the
-inserting transaction and command. BYTES contains 1 through 1073741819 octets.
-Chunks are copied. Abort the transaction after any partial write."
-  (check-type bytes (vector (unsigned-byte 8)))
-  (unless (and (<= 1 (length bytes) 1073741819)
-               (or (null value-id) (typep value-id '(integer 1 4294967295))))
-    (error "Invalid TOAST value or ID"))
-  (let* ((automatic-p (null value-id))
-         (value-id (or value-id (toast-allocate-value-id-unlocked toast)))
-         (raw-size (length bytes))
-         (payload (or (and compress (toast-compressed-payload bytes)) bytes))
-         (index-node (pg-toast-index-relfilenode toast))
-         (heap-node (pg-toast-relfilenode toast)))
-    ;; The allocator already checked this ID under the same index lease.
-    (unless automatic-p
-      (unless (buf-has-at-least-nblocks-p index-node 2)
-        (ereport "XX001" "TOAST index is missing"))
-      (when (toast-index-value-id-in-use-p index-node value-id)
-        (error "TOAST value ID is already in use")))
-    ;; Consecutive chunk keys increase under the same index writer lock.
-    (loop with route = (when (> (length payload) +toast-oid-chunk-size+)
-                         (make-btree-insert-route))
-          for start from 0 below (length payload) by +toast-oid-chunk-size+
-          for sequence from 0
-          for end = (min (length payload) (+ start +toast-oid-chunk-size+))
-          do (multiple-value-bind (block offset)
-                 (heapam-insert heap-node *toast-chunk-columns*
-                                (vector value-id sequence (subseq payload start end))
-                                xid cid :maintenance-p t)
-               (btree-insert-unlocked index-node (toast-chunk-key value-id sequence)
-                                      block offset nil nil route)))
-    (note-maintenance-changes heap-node (ceiling (length payload) +toast-oid-chunk-size+) 0 0)
-    (make-heap-external-varlena :raw-size (+ 4 raw-size)
-                                :external-info (length payload) :value-id value-id
-                                :relation-id (pg-toast-oid toast) :id-width 4)))
+(defun toast-insert-chunks-unlocked (heap-node index-node payload value-id xid cid)
+  "Insert consecutive chunk keys under the same index writer lock.
+HEAPAM-INSERT copies the chunk into a tuple before returning. A displaced
+view into PAYLOAD lives only for that call and needs no separate byte copy."
+  (declare (type (vector (unsigned-byte 8)) payload)
+           (type (integer 1 4294967295) value-id)
+           (optimize (speed 3)))
+  (loop with size = (length payload)
+        with multiple-p = (> size +toast-oid-chunk-size+)
+        with route = (when multiple-p (make-btree-insert-route))
+        for start from 0 below size by +toast-oid-chunk-size+
+        for sequence from 0
+        for chunk = (if multiple-p
+                        (make-array (min (- size start) +toast-oid-chunk-size+)
+                                    :element-type '(unsigned-byte 8)
+                                    :displaced-to payload :displaced-index-offset start)
+                        payload)
+        do (multiple-value-bind (block offset)
+               (heapam-insert heap-node *toast-chunk-columns* (vector value-id sequence chunk)
+                              xid cid :maintenance-p t)
+             (btree-insert-unlocked index-node (toast-chunk-key value-id sequence)
+                                    block offset nil nil route))
+        finally (note-maintenance-changes heap-node (ceiling size +toast-oid-chunk-size+) 0 0)))
 
-(defun toast-plan-tuple (values columns &key (external-p t))
+(defun toast-store-value-unlocked (toast datum value-id xid cid)
+  "Store a planned datum under the TOAST index writer lock and return its pointer.
+DATUM is an encoded byte vector or a compressed datum validated at its source.
+As in toast_save_datum, preserve the compressed bytes and read the logical
+length from tcinfo. VALUE-ID is an unused ID, or NIL to allocate one.
+The chunks own their bytes. Abort the transaction after any partial write."
+  (let* ((compressed (heap-compressed-varlena-p datum))
+         (payload (if compressed (heap-compressed-varlena-payload datum) datum))
+         (size (progn (check-type payload (vector (unsigned-byte 8))) (length payload)))
+         (raw-size (if compressed (and (> size 4) (page-u32 payload 0)) size)))
+    (unless (and (typep raw-size '(integer 1 1073741819))
+                 (or (not compressed) (< size raw-size))
+                 (or (null value-id) (typep value-id '(integer 1 4294967295))))
+      (error "Invalid TOAST value or ID"))
+    (let* ((automatic-p (null value-id))
+           (value-id (or value-id (toast-allocate-value-id-unlocked toast)))
+           (index-node (pg-toast-index-relfilenode toast))
+           (heap-node (pg-toast-relfilenode toast)))
+      ;; The allocator already checked this ID under the same index lease.
+      (unless automatic-p
+        (unless (buf-has-at-least-nblocks-p index-node 2)
+          (ereport "XX001" "TOAST index is missing"))
+        (when (toast-index-value-id-in-use-p index-node value-id)
+          (error "TOAST value ID is already in use")))
+      (toast-insert-chunks-unlocked heap-node index-node payload value-id xid cid)
+      (make-heap-external-varlena :raw-size (+ 4 raw-size)
+                                  :external-info size :value-id value-id
+                                  :relation-id (pg-toast-oid toast) :id-width 4))))
+
+(defun toast-planning-values (values reuse compressed-reuse)
+  "Copy the logical row and overlay reusable pointers and compressed datums.
+The planner can now change any slot without altering the SQL row."
+  (let ((physical (copy-seq values)))
+    (when reuse
+      (loop for pointer across reuse for i from 0
+            when pointer do (setf (aref physical i) pointer)))
+    (when compressed-reuse
+      (loop for value across compressed-reuse for i from 0
+            when value do (setf (aref physical i) value)))
+    physical))
+
+(defun toast-plan-tuple (values columns &key (external-p t) reuse compressed-reuse)
   "Plan compression and externalization phases according to column storage.
-Return physical values, selected indexes, and the subset selected compressed.
-Selected values contain placeholder pointers that the caller must replace.
-VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table."
-  (let* ((physical (copy-seq values))
+Return the private physical row, slots chosen for external storage and
+their encoded datums indexed by slot. Replace each placeholder with the
+pointer returned after saving its datum. EXTERNAL-P requires a TOAST table."
+  (let* ((physical (toast-planning-values values reuse compressed-reuse))
          (attempted (make-array (length columns) :initial-element nil))
          (selected nil)
-         (compressed-selected nil)
+         (payloads nil)
          (cached nil)
-         (header (heap-tuple-header-size values))
+         (header (heap-tuple-header-size physical))
          (max-data (- +toast-tuple-target+ header)))
     (labels ((layout ()
                (multiple-value-bind (size offsets encoded mask)
@@ -267,8 +296,13 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
                          (aref cached index) nil))))
              (externalize (index)
                (push index selected)
-               (when (heap-compressed-varlena-p (aref physical index))
-                 (push index compressed-selected))
+               ;; The next layout replaces CACHED entries with pointer bytes.
+               ;; Keep each chosen encoding so the store need not encode it again.
+               (unless payloads
+                 (setf payloads (make-array (length columns) :initial-element nil)))
+               (let ((datum (aref physical index)))
+                 (setf (aref payloads index)
+                       (if (heap-compressed-varlena-p datum) datum (aref cached index))))
                (setf (aref physical index)
                      (make-heap-external-varlena :raw-size 5 :external-info 1
                                                  :value-id 1 :relation-id 1 :id-width 4))))
@@ -285,7 +319,7 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
                ;; The later phases run only for rows above this target.
             finally (when (<= size +toast-tuple-target+)
                       (return-from toast-plan-tuple
-                        (values physical (nreverse selected) compressed-selected))))
+                        (values physical (nreverse selected) payloads))))
       ;; Phase 2: move remaining EXTENDED values to TOAST.
       (when external-p
         (loop while (> (layout) +toast-tuple-target+)
@@ -300,29 +334,20 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
         (loop while (> (layout) +toast-tuple-target-main+)
               for best = (candidate t nil)
               while best do (externalize best)))
-      (values physical (nreverse selected) compressed-selected))))
+      (values physical (nreverse selected) payloads))))
 
 (defun toast-externalize-tuple-unlocked (toast values columns xid cid &optional reuse compressed-reuse)
   "Return a physical tuple while keeping VALUES usable for SQL and replication.
 REUSE holds external pointers from the claimed old tuple for unchanged columns.
 When TOAST is present the caller holds its index writer lease. The caller
 must abort after errors."
-  (let ((planning-values (copy-seq values)))
-    (when reuse
-      (loop for pointer across reuse for i from 0
-            when pointer do (setf (aref planning-values i) pointer)))
-    (when compressed-reuse
-      (loop for value across compressed-reuse for i from 0
-            when value do (setf (aref planning-values i) value)))
-    (multiple-value-bind (physical indexes compressed-indexes)
-        (toast-plan-tuple planning-values columns :external-p (not (null toast)))
-      (when indexes
-        (let ((raw-payloads (nth-value 2 (heap-tuple-layout values columns))))
-          (dolist (index indexes)
-            (setf (aref physical index)
-                  (toast-store-value-unlocked toast (aref raw-payloads index)
-                                              nil xid cid :compress (member index compressed-indexes))))))
-      physical)))
+  (multiple-value-bind (physical indexes payloads)
+      (toast-plan-tuple values columns :external-p (not (null toast))
+                                       :reuse reuse :compressed-reuse compressed-reuse)
+    (dolist (index indexes)
+      (setf (aref physical index)
+            (toast-store-value-unlocked toast (aref payloads index) nil xid cid)))
+    physical))
 
 (defun toast-map-value-chunks-unlocked (toast pointer size function)
   "Validate and visit every visible indexed chunk under the caller's index lease."
@@ -359,99 +384,77 @@ must abort after errors."
       (ereport "XX001" "missing TOAST chunk ~a" expected)))
   (values))
 
-(defun toast-fetch-value (toast pointer snapshot &key (index-reader #'call-with-btree-relation-read-lock))
-  "Return the uncompressed bytes named by POINTER in the owning TOAST storage.
-SNAPSHOT must remain active for the entire call, protecting the parent value's
-lifetime; chunk visibility is parent-driven, not evaluated against SNAPSHOT.
-INDEX-READER calls its zero-argument callback under a read lease on the index.
-The lease covers reading, validation and assembly. Invalid pointers and missing,
-misordered, extra or malformed chunks signal corruption."
+(defun toast-read-sizes (toast pointer snapshot)
+  "Validate a parent snapshot and return the pointer's stored and raw sizes.
+The caller keeps SNAPSHOT registered throughout the read. Chunk visibility
+follows the parent version, even after its deleting transaction commits."
   (unless (and snapshot
                (sb-thread:with-mutex (*snapshot-count-lock*)
                  (gethash snapshot *active-snapshot-set*)))
     (error "TOAST fetch requires an active snapshot"))
-  (let* ((size (toast-pointer-storage-size toast pointer))
-         (index-node (pg-toast-index-relfilenode toast)))
-    (when (< (buf-nblocks index-node) 2)
+  (toast-pointer-storage-size toast pointer))
+
+(defun toast-read-index-node (toast)
+  (let ((node (pg-toast-index-relfilenode toast)))
+    (when (< (buf-nblocks node) 2)
       (ereport "XX001" "TOAST index is missing"))
-    (funcall index-reader index-node
+    node))
+
+(defun toast-decompress-slice-unlocked (toast pointer size raw-size start length &optional consume-byte)
+  "Stream PGLZ from the leased index. Check tcinfo on the first chunk and
+validate the whole stream even when the caller only wants a slice."
+  (pglz-decompress-slice
+   raw-size start length (- size 4)
+   (lambda (consume)
+     (toast-map-value-chunks-unlocked
+      toast pointer size
+      (lambda (data sequence)
+        (when (zerop sequence)
+          (check-toast-compressed-header data raw-size))
+        (loop for i from (if (zerop sequence) 4 0) below (length data)
+              do (funcall consume (aref data i))))))
+   :octet-consumer consume-byte))
+
+(defun toast-fetch-value (toast pointer snapshot &key (index-reader #'call-with-btree-relation-read-lock)
+                                                   retain-compressed-p)
+  "Read all chunks under one index lease while SNAPSHOT protects the parent.
+Return decoded bytes. When requested, also return a detached compressed
+datum from that same read so a rewrite can preserve its physical form."
+  (multiple-value-bind (size raw-size compressed-p) (toast-read-sizes toast pointer snapshot)
+    (funcall index-reader (toast-read-index-node toast)
              (lambda ()
-               (let ((payload (make-array size :element-type '(unsigned-byte 8)))
-                     (raw-size (- (heap-external-varlena-raw-size pointer) 4)))
+               (let ((payload (make-array size :element-type '(unsigned-byte 8))))
                  (toast-map-value-chunks-unlocked
                   toast pointer size
                   (lambda (data sequence)
                     (replace payload data :start1 (* sequence +toast-oid-chunk-size+))))
-                 (if (< size raw-size)
-                     (toast-decompress-payload payload raw-size)
+                 (if compressed-p
+                     (values (toast-decompress-payload payload raw-size)
+                             (when retain-compressed-p (make-heap-compressed-varlena :payload payload)))
                      payload))))))
-
-(defun toast-fetch-compressed-value (toast pointer snapshot &key (index-reader #'call-with-btree-relation-read-lock))
-  "Detach an external compressed value under SNAPSHOT; return NIL for uncompressed values.
-The returned inline wrapper owns a validated PGLZ payload, not a foreign pointer."
-  (unless (and snapshot
-               (sb-thread:with-mutex (*snapshot-count-lock*)
-                 (gethash snapshot *active-snapshot-set*)))
-    (error "TOAST fetch requires an active snapshot"))
-  (multiple-value-bind (size raw-size compressed-p) (toast-pointer-storage-size toast pointer)
-    (when compressed-p
-      (let ((index-node (pg-toast-index-relfilenode toast)))
-        (when (< (buf-nblocks index-node) 2)
-          (ereport "XX001" "TOAST index is missing"))
-        (funcall index-reader index-node
-                 (lambda ()
-                   (let ((payload (make-array size :element-type '(unsigned-byte 8))))
-                     (toast-map-value-chunks-unlocked
-                      toast pointer size
-                      (lambda (data sequence)
-                        (replace payload data :start1 (* sequence +toast-oid-chunk-size+))))
-                     (toast-decompress-payload payload raw-size)
-                     (make-heap-compressed-varlena :payload payload))))))))
 
 (defun toast-map-value-octets (toast pointer snapshot consume-byte consume-chunk
                                &key (index-reader #'call-with-btree-relation-read-lock))
   "Visit validated chunks under the parent snapshot and index lease.
 PGLZ emits individual bytes to CONSUME-BYTE. Uncompressed values can
 pass whole spans to CONSUME-CHUNK without a callback per byte."
-  (unless (and snapshot
-               (sb-thread:with-mutex (*snapshot-count-lock*)
-                 (gethash snapshot *active-snapshot-set*)))
-    (error "TOAST fetch requires an active snapshot"))
-  (multiple-value-bind (size raw-size compressed-p) (toast-pointer-storage-size toast pointer)
-    (let ((index-node (pg-toast-index-relfilenode toast)))
-      (when (< (buf-nblocks index-node) 2)
-        (ereport "XX001" "TOAST index is missing"))
-      (funcall index-reader index-node
-               (lambda ()
-                 (if compressed-p
-                     (pglz-decompress-slice
-                      raw-size 0 0 (- size 4)
-                      (lambda (consume)
-                        (toast-map-value-chunks-unlocked
-                         toast pointer size
-                         (lambda (data sequence)
-                           (when (zerop sequence)
-                             (unless (and (> (length data) 4) (= (page-u32 data 0) raw-size))
-                               (ereport "XX001" "invalid compressed TOAST header")))
-                           (loop for i from (if (zerop sequence) 4 0) below (length data)
-                                 do (funcall consume (aref data i))))))
-                      :octet-consumer consume-byte)
-                     (toast-map-value-chunks-unlocked
-                      toast pointer size
-                      (lambda (data sequence)
-                        (declare (ignore sequence))
-                        (check-for-interrupts)
-                        (funcall consume-chunk data))))))))
+  (multiple-value-bind (size raw-size compressed-p) (toast-read-sizes toast pointer snapshot)
+    (funcall index-reader (toast-read-index-node toast)
+             (lambda ()
+               (if compressed-p
+                   (toast-decompress-slice-unlocked toast pointer size raw-size 0 0 consume-byte)
+                   (toast-map-value-chunks-unlocked
+                    toast pointer size
+                    (lambda (data sequence)
+                      (declare (ignore sequence))
+                      (check-for-interrupts)
+                      (funcall consume-chunk data)))))))
   (values))
 
 (defun toast-raw-value-size (toast pointer snapshot)
   "Return raw octet length from a validated pointer protected by SNAPSHOT.
 Like PostgreSQL toast_raw_datum_size, this does not inspect TOAST chunks."
-  (unless (and snapshot
-               (sb-thread:with-mutex (*snapshot-count-lock*)
-                 (gethash snapshot *active-snapshot-set*)))
-    (error "TOAST fetch requires an active snapshot"))
-  (nth-value 1 (toast-pointer-storage-size toast pointer)))
+  (nth-value 1 (toast-read-sizes toast pointer snapshot)))
 
 (defun toast-map-text-characters (toast pointer snapshot function
                                   &key (index-reader #'call-with-btree-relation-read-lock))
@@ -513,39 +516,22 @@ Corruption in unrequested chunks is not checked for uncompressed partial fetches
 Empty slices return without checking chunk contents, for either storage form."
   (unless (and (integerp start) (>= start 0) (integerp length) (>= length 0))
     (error "TOAST slice offset and length must be nonnegative integers"))
-  (unless (and snapshot
-               (sb-thread:with-mutex (*snapshot-count-lock*)
-                 (gethash snapshot *active-snapshot-set*)))
-    (error "TOAST fetch requires an active snapshot"))
-  (multiple-value-bind (size raw-size compressed-p) (toast-pointer-storage-size toast pointer)
+  (multiple-value-bind (size raw-size compressed-p) (toast-read-sizes toast pointer snapshot)
     (let* ((id (heap-external-varlena-value-id pointer))
-           (index-node (pg-toast-index-relfilenode toast))
            (heap-node (pg-toast-relfilenode toast))
+           (index-node (toast-read-index-node toast))
            (begin (min start raw-size))
            (end (min raw-size (+ begin length)))
            (result nil))
       (unless (typep id '(integer 1 4294967295))
         (ereport "XX001" "invalid TOAST pointer"))
-      (when (< (buf-nblocks index-node) 2)
-        (ereport "XX001" "TOAST index is missing"))
       (when (= begin end)
         (return-from toast-fetch-value-slice (make-array 0 :element-type '(unsigned-byte 8))))
       (when compressed-p
         (return-from toast-fetch-value-slice
           (funcall index-reader index-node
                    (lambda ()
-                     (pglz-decompress-slice
-                      raw-size begin (- end begin) (- size 4)
-                      (lambda (consume)
-                        (toast-map-value-chunks-unlocked
-                         toast pointer size
-                         (lambda (data sequence)
-                           (when (zerop sequence)
-                             (unless (and (> (length data) 4)
-                                          (= (page-u32 data 0) raw-size))
-                               (ereport "XX001" "invalid compressed TOAST header")))
-                           (loop for i from (if (zerop sequence) 4 0) below (length data)
-                                 do (funcall consume (aref data i)))))))))))
+                     (toast-decompress-slice-unlocked toast pointer size raw-size begin (- end begin))))))
       (setf result (make-array (- end begin) :element-type '(unsigned-byte 8)))
       (funcall index-reader index-node
                (lambda ()

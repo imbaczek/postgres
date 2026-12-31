@@ -32,8 +32,10 @@ independently so a row move never leases every possible destination.")
 
 (defun materialize-select-row (table values snapshot physical-compressed
                                &key (index-reader #'select-toast-index-reader)
-                                 demand retain-external-p origins)
-  "Resolve TOAST values and return row values and optional datum origins."
+                                 demand retain-external-p origins rewrite-columns)
+  "Resolve TOAST values and return row values and optional datum origins.
+For a rewrite, PHYSICAL-COMPRESSED is a writable slot array. Retain
+compressed data only where the destination REWRITE-COLUMNS permits it."
   (let ((columns (pg-class-columns table)))
     (when *datum-origin-capture*
       (when physical-compressed
@@ -54,19 +56,23 @@ independently so a row move never leases every possible destination.")
                              (not (member (1+ i) (cdr demand))))
                         (unless retain-external-p (setf (aref values i) +null+))
                         (let* ((toast (pg-class-toast table))
-                               (type (pg-column-type (aref columns i))))
+                               (type (pg-column-type (aref columns i)))
+                               (keep-p (and rewrite-columns
+                                            (not (char= (pg-column-effective-storage (aref rewrite-columns i)) #\p)))))
                           (unless toast
                             (ereport "XX001" "external value has no owning TOAST relation"))
-                          (when *datum-origin-capture*
-                            (let ((compressed (toast-fetch-compressed-value toast value snapshot :index-reader index-reader)))
+                          (multiple-value-bind (bytes compressed)
+                              (toast-fetch-value toast value snapshot
+                                                 :index-reader index-reader
+                                                 :retain-compressed-p (or *datum-origin-capture* keep-p))
+                            (when keep-p (setf (aref physical-compressed i) compressed))
+                            (when *datum-origin-capture*
                               (unless origins
                                 (setf origins (make-array (length values) :initial-element nil)))
                               (setf (aref origins i)
                                     (make-datum-origin :compressed compressed :external-p t
-                                                       :descriptor (heap-encode-external-varlena value)))))
-                          (let ((bytes (toast-fetch-value toast value snapshot :index-reader index-reader)))
-                            (setf (aref values i)
-                                  (heap-decode-varlena-payload bytes type))))))
+                                                       :descriptor (heap-encode-external-varlena value))))
+                            (setf (aref values i) (heap-decode-varlena-payload bytes type))))))
     (values values origins)))
 
 (defun materialize-select-tuple (table tuple snapshot &key (index-reader #'select-toast-index-reader)

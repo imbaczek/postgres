@@ -1,6 +1,65 @@
 ;;;; storage-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest one-toast-read-supplies-the-value-and-its-origin
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*heap-fsms* (make-hash-table :test #'eql))
+              (*backend* (make-backend))
+              (*toast-next-value-id* 1)
+              (column (make-pg-column :attnum 1 :type :bytea :storage #\x))
+              (toast (make-pg-toast :oid 7320 :relfilenode 7320 :index-oid 7321 :index-relfilenode 7321))
+              (table (make-pg-class :relfilenode 7310 :columns (vector column) :toast toast))
+              (source (make-array (* 160 22) :element-type '(unsigned-byte 8) :initial-element 42))
+              (payload (make-array (+ 4 (* 160 16)) :element-type '(unsigned-byte 8)))
+              (reuse (vector (make-heap-compressed-varlena :payload payload)))
+              (snapshot (make-snapshot-struct :xmin 43 :xmax 43 :curcid 0))
+              (registration (make-snapshot-registration))
+              (pointer nil)
+              (leases 0))
+         ;; Each control byte names one literal and seven three-byte matches.
+         ;; A fresh compression makes this inline. Preserve this valid, larger
+         ;; stream across the store and the two-chunk read.
+         (page-set-u32 payload 0 (length source))
+         (loop for i from 4 below (length payload) by 16
+               do (replace payload #(254 42 0 1 0 1 0 1 0 1 0 1 0 1 0 1) :start1 i))
+         (rove:ok (equalp source (toast-decompress-payload payload (length source))))
+         (rove:ok (< (length (toast-compressed-payload source)) +toast-tuple-target+))
+         (smgr-create 7320)
+         (btree-init 7321)
+         (with-btree-relation-locks ('(7321))
+           (with-write-lock
+             (setf pointer (aref (toast-externalize-tuple-unlocked toast (vector source) (vector column) 41 1 nil reuse) 0))))
+         (wal-commit-maintenance)
+         (rove:ok (< +toast-oid-chunk-size+ (heap-external-varlena-external-info pointer) (length source)))
+         (register-active-snapshot snapshot registration)
+         (unwind-protect
+              (flet ((read-index (node fn)
+                       (incf leases)
+                       (select-toast-index-reader node fn)))
+                (let ((*datum-origin-capture* t))
+                  (multiple-value-bind (row origins)
+                      (materialize-select-row table (vector pointer) snapshot nil :index-reader #'read-index)
+                    (rove:ok (= leases 1))
+                    (rove:ok (equalp (aref row 0) source))
+                    (let ((origin (aref origins 0)))
+                      (rove:ok (datum-origin-external-p origin))
+                      (rove:ok (equalp (datum-origin-descriptor origin) (heap-encode-external-varlena pointer)))
+                      (rove:ok (equalp (heap-compressed-varlena-payload (datum-origin-compressed origin))
+                                       payload)))))
+                (loop for storage in '(#\p #\x)
+                      for pass from 2
+                      for reuse = (vector nil)
+                      for target = (vector (make-pg-column :attnum 1 :type :bytea :storage storage))
+                      do (multiple-value-bind (row origins)
+                             (materialize-select-row table (vector pointer) snapshot reuse
+                                                     :index-reader #'read-index :rewrite-columns target)
+                           (rove:ok (= leases pass))
+                           (rove:ok (null origins))
+                           (rove:ok (equalp (aref row 0) source))
+                           (rove:ok (eq (heap-compressed-varlena-p (aref reuse 0)) (char= storage #\x))))))
+           (release-snapshot-registration registration))))))
+
 (rove:deftest heap-fsm-moves-and-reuses-bucket-entries
     (let ((fsm (make-heap-fsm)))
       (dolist (block '(1 2 3))
@@ -2549,8 +2608,9 @@ introduce alignment padding after the two-byte prefix."
                      (make-array 2 :element-type '(unsigned-byte 8)
                                    :initial-contents (list (heap-external-varlena-value-id pointer) 7)))
                    (symbol-function 'toast-fetch-value)
-                   (lambda (toast pointer snapshot &key index-reader)
+                   (lambda (toast pointer snapshot &key index-reader retain-compressed-p)
                      (declare (ignore toast snapshot index-reader))
+                     (rove:ng retain-compressed-p)
                      (push (heap-external-varlena-value-id pointer) full-ids)
                      (incf full-fetches)
                      (make-array 4 :element-type '(unsigned-byte 8)

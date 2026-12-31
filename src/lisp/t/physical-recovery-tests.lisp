@@ -758,7 +758,7 @@
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
                    (setf pointer (pg::toast-store-value-unlocked toast bytes nil 42 0)
-                         compressed (pg::toast-store-value-unlocked toast compressible nil 42 0 :compress t))))
+                         compressed (pg::toast-store-value-unlocked toast (pg::toast-compress-datum compressible) nil 42 0))))
                (ok (intake-fails-p (lambda () (pg::toast-fetch-value-slice toast pointer snapshot 0 1))))
                (pg::register-active-snapshot snapshot registration)
                (dolist (bounds '((0 1) (1990 30) (4990 30) (5000 20) (9999 2) (0 0)))
@@ -804,7 +804,7 @@
                       (long-pointer
                         (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                           (pg::with-write-lock
-                            (pg::toast-store-value-unlocked toast long nil 42 0 :compress t))))
+                            (pg::toast-store-value-unlocked toast (pg::toast-compress-datum long) nil 42 0))))
                       (old (symbol-function 'pg::check-for-interrupts))
                       (polls 0))
                  (unwind-protect
@@ -959,7 +959,7 @@
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
                    (setf plain (pg::toast-store-value-unlocked toast raw nil 42 0)
-                         compressed (pg::toast-store-value-unlocked toast raw nil 42 0 :compress t)
+                         compressed (pg::toast-store-value-unlocked toast (pg::toast-compress-datum raw) nil 42 0)
                          bad (pg::toast-store-value-unlocked
                               toast (concatenate '(vector (unsigned-byte 8)) raw
                                                  (make-array 1 :element-type '(unsigned-byte 8) :initial-element #xff))
@@ -1069,7 +1069,8 @@
                               (let ((pointer
                                       (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                                         (pg::with-write-lock
-                                          (pg::toast-store-value-unlocked toast invalid nil 42 0 :compress compression)))))
+                                          (pg::toast-store-value-unlocked
+                                           toast (if compression (pg::toast-compress-datum invalid) invalid) nil 42 0)))))
                                 (when compression
                                   (ok (nth-value 2 (pg::toast-pointer-storage-size toast pointer))))
                                 (ok (intake-fails-p
@@ -1465,7 +1466,7 @@
                  (let ((compressed-pointer
                          (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                            (pg::with-write-lock
-                             (pg::toast-store-value-unlocked toast bytes nil 42 0 :compress t)))))
+                             (pg::toast-store-value-unlocked toast (pg::toast-compress-datum bytes) nil 42 0)))))
                    (ok (< (pg::heap-external-varlena-external-info compressed-pointer)
                           (length bytes)))
                    (ok (equalp bytes (pg::toast-fetch-value toast compressed-pointer snapshot)))
@@ -1601,9 +1602,13 @@
                                                (list (list :name "v" :type :bytea :typmod -1))))
                     (source-toast (pg::pg-class-toast source))
                     (target-toast (pg::pg-class-toast target))
-                    (pointer (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode source-toast)))
-                               (pg::with-write-lock
-                                 (pg::toast-store-value-unlocked source-toast bytes nil 42 0)))))
+                    (source-index (pg::pg-toast-index-relfilenode source-toast))
+                    (pointer nil)
+                    (compressed nil))
+               (pg::with-btree-relation-locks ((list source-index))
+                 (pg::with-write-lock
+                   (setf pointer (pg::toast-store-value-unlocked source-toast bytes nil 42 0)
+                         compressed (pg::toast-store-value-unlocked source-toast (pg::toast-compress-datum bytes) nil 42 0))))
                (pg::register-active-snapshot snapshot registration)
                (setf (pg::pg-column-storage (aref (pg::pg-class-columns target) 0)) #\e)
                (let* ((tuple (pg::make-htup :values (vector pointer) :cid 0))
@@ -1625,10 +1630,11 @@
                        (ok (= (pg::htup-xmin chunk) 42))
                        (ok (= (pg::htup-xmax chunk) 44))))))
                (setf (pg::pg-column-storage (aref (pg::pg-class-columns target) 0)) #\p)
-               (let ((rewritten (pg::vacuum-full-rewrite-values
-                                 source target (pg::make-htup :values (vector pointer) :cid 0) 42 0)))
-                 (ok (equalp (aref rewritten 0) bytes))
-                 (ok (not (pg::heap-external-varlena-p (aref rewritten 0))))))
+               (ok (nth-value 2 (pg::toast-pointer-storage-size source-toast compressed)))
+               (dolist (old (list pointer compressed))
+                 (let ((rewritten (pg::vacuum-full-rewrite-values
+                                   source target (pg::make-htup :values (vector old) :cid 0) 42 0)))
+                   (ok (equalp (aref rewritten 0) bytes)))))
           (pg::release-snapshot-registration registration)
           (when pg::*clog-stream* (close pg::*clog-stream*))
           (pg::smgr-close-all)))))

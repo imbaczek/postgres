@@ -25,6 +25,19 @@ run() {
     PGPASSWORD=x psql -X -q -A -t -h 127.0.0.1 -p "$PORT" \
         -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"
 }
+wait_for_toast_marker() {
+    # The background psql process may still be opening its output file.
+    marker_attempt=0
+    until [ -f "$1" ] && grep -Fxq "$2" "$1"; do
+        marker_attempt=$((marker_attempt + 1))
+        if [ "$marker_attempt" -ge 100 ]; then
+            echo "Timed out waiting for $2 in $1" >&2
+            if [ -f "$1" ]; then cat "$1" >&2; fi
+            return 1
+        fi
+        sleep 0.1
+    done
+}
 test_debug_start_server "$LOG" -p "$PORT" -D "$TMP/data" --control-socket "$TMP/control.sock"
 test_wait_owned_sql_server "$SRV" "$PORT" || { cat "$LOG" >&2; exit 1; }
 # Each 600-byte datum is above PostgreSQL's index compression target, even
@@ -318,10 +331,7 @@ run < "$TMP/conflict-origin-epq.sql" > "$TMP/conflict-origin-epq.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/conflict-origin-epq.sql"
 printf '%s\n' "begin; update toast_conflict_origins set b='after' where id=1;" '\echo ready' >&3
-i=0
-until grep -Fxq ready "$TMP/conflict-origin-epq.out"; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$TMP/conflict-origin-epq.out" >&2; exit 1; }; sleep 0.1
-done
+wait_for_toast_marker "$TMP/conflict-origin-epq.out" ready
 run -c 'select pg_backend_pid()' -c "insert into toast_conflict_origins select 1,v,'ignored' from toast_scalar_source where id=2 on conflict (id) do update set b=case when toast_conflict_origins.b='after' then excluded.a else 'bad' end" >"$TMP/conflict-origin-waiter.out" 2>&1 &
 WRITER=$!
 i=0
@@ -369,10 +379,7 @@ run < "$TMP/scalar-epq.sql" > "$TMP/scalar-epq.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/scalar-epq.sql"
 printf '%s\n' 'begin; update toast_scalar_epq set id=2 where id=1;' '\echo ready' >&3
-i=0
-until grep -Fxq ready "$TMP/scalar-epq.out"; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$TMP/scalar-epq.out" >&2; exit 1; }; sleep 0.1
-done
+wait_for_toast_marker "$TMP/scalar-epq.out" ready
 run -c 'select pg_backend_pid()' -c 'update toast_scalar_epq set v=(select v from toast_scalar_source s where s.id=toast_scalar_epq.id) where id<=2' >"$TMP/scalar-epq-waiter.out" 2>&1 &
 WRITER=$!
 i=0
@@ -412,10 +419,7 @@ run < "$TMP/from-epq.sql" > "$TMP/from-epq.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/from-epq.sql"
 printf '%s\n' 'begin; update toast_from_epq set id=2 where id=1;' '\echo ready' >&3
-i=0
-until grep -Fxq ready "$TMP/from-epq.out"; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$TMP/from-epq.out" >&2; exit 1; }; sleep 0.1
-done
+wait_for_toast_marker "$TMP/from-epq.out" ready
 run -c 'select pg_backend_pid()' -c 'update toast_from_epq t set v=case when t.id=1 then s.a else s.b end from toast_from_pair s where t.id<=2' >"$TMP/from-epq-waiter.out" 2>&1 &
 WRITER=$!
 i=0
@@ -663,10 +667,7 @@ run < "$TMP/conflict-descriptor.sql" > "$TMP/conflict-descriptor.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/conflict-descriptor.sql"
 printf '%s\n' "begin; update toast_conflict_external set b='short' where id=1;" '\echo ready' >&3
-i=0
-until grep -Fxq ready "$TMP/conflict-descriptor.out"; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$TMP/conflict-descriptor.out" >&2; exit 1; }; sleep 0.1
-done
+wait_for_toast_marker "$TMP/conflict-descriptor.out" ready
 run -v VERBOSITY=verbose -c 'select pg_backend_pid()' -c "insert into toast_conflict_external select 1,b,'ignored' from toast_conflict_external where id=1 on conflict (id) do update set b=excluded.a" >"$TMP/conflict-descriptor-waiter.out" 2>&1 &
 WRITER=$!
 i=0
@@ -715,10 +716,7 @@ run < "$TMP/descriptor-epq.sql" > "$TMP/descriptor-epq.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/descriptor-epq.sql"
 printf '%s\n' "begin; update toast_raw_self set v='short' where id=1;" '\echo ready' >&3
-i=0
-until grep -Fxq ready "$TMP/descriptor-epq.out"; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$TMP/descriptor-epq.out" >&2; exit 1; }; sleep 0.1
-done
+wait_for_toast_marker "$TMP/descriptor-epq.out" ready
 run -v VERBOSITY=verbose -c 'select pg_backend_pid()' -c 'update toast_raw_self set v=(select v from toast_raw_self where id=1) where id=1' >"$TMP/descriptor-epq-waiter.out" 2>&1 &
 WRITER=$!
 i=0
@@ -1067,12 +1065,7 @@ run < "$TMP/reader.sql" > "$TMP/reader.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/reader.sql"
 printf 'begin isolation level repeatable read; select length(v) from toast_dml where id = 2;\n\\echo ready\n' >&3
-i=0
-until grep -q '^ready$' "$TMP/reader.out"; do
-    i=$((i + 1))
-    [ "$i" -lt 100 ] || { cat "$TMP/reader.out" >&2; exit 1; }
-    sleep 0.1
-done
+wait_for_toast_marker "$TMP/reader.out" ready
 run -c "update toast_dml set v = '$other' where id = 2" >/dev/null
 run -c 'vacuum toast_dml' >/dev/null
 printf "select v = '%s' from toast_dml where id = 2; commit;\n\\q\n" "$big" >&3
@@ -1131,12 +1124,7 @@ run < "$TMP/rewrite-reader.sql" > "$TMP/rewrite-reader.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/rewrite-reader.sql"
 printf 'begin isolation level repeatable read; select 1;\n\\echo ready\n' >&3
-i=0
-until grep -q '^ready$' "$TMP/rewrite-reader.out"; do
-    i=$((i + 1))
-    [ "$i" -lt 100 ] || { cat "$TMP/rewrite-reader.out" >&2; exit 1; }
-    sleep 0.1
-done
+wait_for_toast_marker "$TMP/rewrite-reader.out" ready
 run -c "update rewrite_snapshot set v = '$other' where id = 1" >/dev/null
 # Plain VACUUM must retain the old TOAST value for the open snapshot.
 run -c 'vacuum rewrite_snapshot' >/dev/null
@@ -1302,12 +1290,7 @@ run < "$TMP/reuse-reader.sql" > "$TMP/reuse-reader.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/reuse-reader.sql"
 printf "%s\n" "begin isolation level repeatable read; select v = '$big' from toast_reuse where id = 1;" '\echo reuse-ready' >&3
-i=0
-until grep -Fxq 'reuse-ready' "$TMP/reuse-reader.out"; do
-    i=$((i + 1))
-    [ "$i" -lt 100 ] || { cat "$TMP/reuse-reader.out" >&2; exit 1; }
-    sleep 0.1
-done
+wait_for_toast_marker "$TMP/reuse-reader.out" reuse-ready
 run -c 'update toast_reuse set marker = 1 where id = 1' >/dev/null
 [ "$(reuse_pointer)" = "$original_pointer" ]
 run -c "insert into toast_reuse values (1, 2, '$other') on conflict (id) do update set marker = excluded.marker" >/dev/null
@@ -1339,12 +1322,7 @@ run < "$TMP/reuse-writer.sql" > "$TMP/reuse-writer.out" 2>&1 &
 READER=$!
 exec 3> "$TMP/reuse-writer.sql"
 printf '%s\n' "begin; update toast_reuse set v = '$big', marker = 5 where id = 1;" '\echo replacement-ready' >&3
-i=0
-until grep -Fxq 'replacement-ready' "$TMP/reuse-writer.out"; do
-    i=$((i + 1))
-    [ "$i" -lt 100 ] || { cat "$TMP/reuse-writer.out" >&2; exit 1; }
-    sleep 0.1
-done
+wait_for_toast_marker "$TMP/reuse-writer.out" replacement-ready
 toast_next_id() {
     printf '%s\n(quit)\n' '(format t "NEXT-ID=~d~%" *toast-next-value-id*)' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-next-id.out"
     if grep -q ';; error:' "$TMP/reuse-next-id.out"; then cat "$TMP/reuse-next-id.out" >&2; exit 1; fi

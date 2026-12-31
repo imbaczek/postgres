@@ -322,13 +322,21 @@
         (setf state (logand #xffffffff (+ (* state 1664525) 1013904223))
               (aref block i) (if (< i 200) 42 (ldb (byte 8 24) state))))
       (let ((value (concatenate '(vector (unsigned-byte 8)) block block block)))
-        (dolist (case '((#\x (0)) (#\e nil)))
-          (let ((columns (vector (make-pg-column :type :bytea :storage (first case)))))
-            (multiple-value-bind (physical selected compressed)
+        (dolist (storage '(#\x #\e))
+          (let ((columns (vector (make-pg-column :type :bytea :storage storage))))
+            (multiple-value-bind (physical selected payloads)
                 (toast-plan-tuple (vector value) columns)
               (rove:ok (heap-external-varlena-p (aref physical 0)))
               (rove:ok (equal selected '(0)))
-              (rove:ok (equal compressed (second case)))))))))
+              (let ((datum (aref payloads 0)))
+                (if (char= storage #\x)
+                    (progn
+                      (rove:ok (equalp (heap-compressed-varlena-payload datum)
+                                       (toast-compressed-payload value)))
+                      (let ((retained (nth-value 2 (toast-plan-tuple (vector value) columns
+                                                                     :compressed-reuse payloads))))
+                        (rove:ok (eq datum (aref retained 0)))))
+                    (rove:ok (equalp datum value))))))))))
 
 (rove:deftest test-inline-compressed-corruption
     (let* ((column (make-pg-column :type :bytea))
