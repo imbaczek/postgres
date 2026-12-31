@@ -48,14 +48,14 @@
 (defvar *sql-array-output-max-bytes* (- #x3fffffff 4)
   "Maximum UTF-8 bytes in an array's textual output.")
 
-(defclass sql-array-jsonb-count-stream (logical-utf8-output-stream)
+(defclass sql-array-jsonb-count-stream (utf8-output-stream)
   ((limit :initarg :limit :reader sql-array-jsonb-count-limit)))
 
 (defmethod sb-gray:stream-write-char ((stream sql-array-jsonb-count-stream) character)
   (prog1 (call-next-method)
-    (when (zerop (length (logical-utf8-characters stream)))
+    (when (zerop (length (utf8-output-characters stream)))
       (check-for-interrupts)
-      (when (> (logical-utf8-size stream) (sql-array-jsonb-count-limit stream))
+      (when (> (utf8-output-size stream) (sql-array-jsonb-count-limit stream))
         (ereport "54000" "array output exceeds maximum size")))))
 
 (defun sql-array-output (array &optional (render-element #'value->text))
@@ -84,8 +84,8 @@
                          (let ((counter (make-instance 'sql-array-jsonb-count-stream :buffer nil
                                                                                      :limit (- *sql-array-output-max-bytes* used))))
                            (sql-jsonb-write value counter)
-                           (logical-flush-utf8-output counter)
-                           (when (> (+ used (logical-utf8-size counter)) *sql-array-output-max-bytes*)
+                           (flush-utf8-output counter)
+                           (when (> (+ used (utf8-output-size counter)) *sql-array-output-max-bytes*)
                              (ereport "54000" "array output exceeds maximum size"))))
                        (when (eq element-type :bytea)
                          (let ((format (or (session-extra-setting-value "bytea_output") "hex")))

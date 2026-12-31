@@ -801,6 +801,62 @@
                          (select-row-utf8-write (lambda (out) (write-string value out)) nil))))
         (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse chunks)))))))
 
+(cl-spec:defproperty jsonb-datarow-byte-boundaries
+    ((n (range integer 0 300)) (start (range integer 0 19)) (binary (range integer 0 1)))
+  (:about encode-small-select-data-row try-store-jsonb-field)
+  (:trials (:normal 130))
+  (let* ((*select-result-formats* (vector binary binary))
+         (text (make-string n :initial-element #\β))
+         (json (make-sql-jsonb (vector :json-null text (coerce (list #\" #\Tab #\\ #\🙂) 'string))))
+         (payload (string->bytes (format nil "[null, \"~a\", \"\\\"\\t\\\\🙂\"]" text)))
+         (row (vector +null+ json))
+         (targets '((:type :jsonb) (:type :jsonb)))
+         (size (+ binary (length payload)))
+         (end (+ start 15 size))
+         (buffer (make-array end :element-type '(unsigned-byte 8) :initial-element 170))
+         (short (subseq buffer 0 (1- end))))
+    (and (eql end (encode-small-select-data-row row targets buffer start))
+         (null (encode-small-select-data-row row targets short start))
+         (loop for i below start always (= 170 (aref buffer i) (aref short i)))
+         (= (aref buffer start) (char-code #\D))
+         (= (bytes-to-u32 buffer (+ start 1)) (- end start 1))
+         (= (bytes-to-u32 buffer (+ start 7)) #xffffffff)
+         (= (bytes-to-u32 buffer (+ start 11)) size)
+         (or (zerop binary) (= 1 (aref buffer (+ start 15))))
+         (equalp payload (subseq buffer (+ start 15 binary))))))
+
+(rove:deftest jsonb-frames-use-private-space-and-bounded-fallback
+    (unit-check-property 'jsonb-datarow-byte-boundaries)
+  (let* ((body (make-string 9050 :initial-element #\β))
+         (value (make-sql-jsonb body))
+         (expected (concatenate '(vector (unsigned-byte 8)) #(1) (string->bytes (format nil "\"~a\"" body))))
+         (buffer (make-array +select-data-row-buffer-size+ :element-type '(unsigned-byte 8)))
+         (*select-result-formats* #(1))
+         (chunks nil))
+    (rove:ng (encode-small-select-data-row (vector value) '((:type :jsonb)) buffer))
+    (rove:ng (try-store-jsonb-field value t buffer (length buffer)))
+    (multiple-value-bind (size crc)
+        (select-row-binary-write value :jsonb (lambda (chunk) (push chunk chunks)))
+      (rove:ok (= (length expected) size))
+      (rove:ok (= (wal-crc32 expected) crc))
+      (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse chunks)))))
+    (rove:ok (signals-sqlstate-p "54000"
+                                 (select-row-binary-write value :jsonb nil (1- (length expected)))))))
+
+(rove:deftest checked-output-propagates-failure-before-forwarding
+    (let ((payload (make-payload)))
+      (rove:ok (signals-sqlstate-p "54000"
+                                   (with-checked-output (emit (lambda (part) (payload-push payload part)) 4)
+                                     (with-utf8-output (out #'emit :capacity 4)
+                                       (write-string "1234λ" out)))))
+      (rove:ok (equalp payload (string->bytes "1234")))
+      (rove:ok (eq :stopped
+                   (catch 'stop
+                     (with-utf8-output (out payload)
+                       (write-string "uncommitted" out)
+                       (throw 'stop :stopped)))))
+      (rove:ok (equalp payload (string->bytes "1234")))))
+
 (cl-spec:defproperty integer-text-row-matches-decimal-printing
     ((value (range integer -9223372036854775808 9223372036854775807)))
   (:about encode-small-select-data-row)

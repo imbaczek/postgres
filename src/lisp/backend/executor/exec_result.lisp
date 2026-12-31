@@ -43,16 +43,8 @@
              text))))
 
 (defun select-row-utf8-write (writer sink &optional (limit #x7fffffff))
-  (multiple-value-bind (counter metrics) (logical-encoding-sink limit)
-    (let ((out (make-instance 'logical-utf8-output-stream
-                              :buffer (lambda (octets)
-                                        (funcall counter octets)
-                                        (when sink (funcall sink octets))))))
-      (funcall writer out)
-      (logical-flush-utf8-output out)
-      (multiple-value-bind (count checksum) (funcall metrics)
-        (unless (= count (logical-utf8-size out)) (error "invalid DataRow field count"))
-        (values count checksum)))))
+  "Preflight or deliver a text field within the DataRow's signed length limit."
+  (write-checked-utf8 writer sink limit))
 
 (defvar *select-result-formats* nil
   "Optional per-column PostgreSQL result format codes for SELECT rows.")
@@ -79,18 +71,19 @@ starts the wait after row encoding and ends it before admission is restored."
 (defun select-row-binary-bytea-write (value sink &optional (limit #x7fffffff))
   "Count, checksum and optionally emit a bytea value in bounded blocks."
   (check-type value (vector (unsigned-byte 8)))
-  (multiple-value-bind (counting metrics) (logical-encoding-sink limit)
-    (flet ((emit (part)
-             (funcall counting part)
-             (when sink (funcall sink part))))
-      (cond ((zerop (length value)))
-            ((<= (length value) 65536) (emit value))
-            (t (loop for start from 0 below (length value) by 65536
-                     do (emit (subseq value start (min (length value) (+ start 65536))))))))
-    (funcall metrics)))
+  (with-checked-output (emit sink limit)
+    (cond ((zerop (length value)))
+          ((<= (length value) 65536) (emit value))
+          (t (loop for start from 0 below (length value) by 65536
+                   do (emit (subseq value start (min (length value) (+ start 65536)))))))))
+
+(defconstant +select-data-row-buffer-size+ 4096)
+
+(defconstant +small-data-row-string-limit+ (floor +select-data-row-buffer-size+ 4)
+  "An unescaped string of this many characters fits in one UTF-8 staging block.")
 
 (defun select-row-text-write (writer sink &optional (limit #x7fffffff))
-  (cond ((and (stringp writer) (<= (length writer) 1024))
+  (cond ((and (stringp writer) (<= (length writer) +small-data-row-string-limit+))
          ;; A short rendered string needs at most 4 KiB of UTF-8. Encode it
          ;; directly to avoid allocating the staging stream's character buffer.
          (select-row-binary-bytea-write (string->bytes writer) sink limit))
@@ -162,52 +155,50 @@ starts the wait after row encoding and ends it before admission is restored."
 
 (defun select-row-binary-write (value type sink &optional (limit #x7fffffff))
   "Count, checksum and optionally emit a supported binary field."
-  (multiple-value-bind (counting metrics) (logical-encoding-sink limit)
-    (flet ((emit (octets) (funcall counting octets) (when sink (funcall sink octets))))
-      (case type
-        (:bool (emit (if value #(1) #(0))))
-        (:char (emit (vector value)))
-        ((:int2 :int4 :int8) (emit (sql-integer-to-bytea value type)))
-        (:float4 (emit (u32-to-bytes (sql-float-bits value type))))
-        (:float8 (emit (sql-integer-to-bytea (sql-float-bits value type) :int8)))
-        (:date (emit (sql-integer-to-bytea value :int4)))
-        ((:time :timestamp :timestamptz :pg-lsn :oid8 :xid8) (emit (sql-integer-to-bytea value :int8)))
-        ((:bit :varbit)
-         (let* ((count (length value))
-                (packed (make-array (ceiling count 8) :element-type '(unsigned-byte 8)
-                                                      :initial-element 0)))
-           (emit (u32-to-bytes count))
-           (emit (pack-sql-bit-bytes value packed 0))))
-        (:timetz
-         (emit (sql-integer-to-bytea (sql-timetz-microseconds value) :int8))
-         (emit (sql-integer-to-bytea (sql-timetz-zone-west value) :int4)))
-        (:interval
-         (emit (sql-integer-to-bytea (sql-interval-microseconds value) :int8))
-         (emit (sql-integer-to-bytea (sql-interval-days value) :int4))
-         (emit (sql-integer-to-bytea (sql-interval-months value) :int4)))
-        ((:oid :xid :regclass :regtype :regnamespace :regcollation :regproc :regprocedure :regoperator) (emit (u32-to-bytes value)))
-        (:int2vector
-         (select-row-binary-array-write
-          (if (sql-array-p value) value (sql-cast-value value :int2vector :int2-array -1))
-          :int2 #'emit limit))
-        (:oidvector (select-row-binary-array-write value :oid #'emit limit))
-        (:uuid (emit (sql-uuid-bytes value)))
-        (:inet (emit (sql-inet-send value)))
-        (:bytea (select-row-binary-bytea-write value #'emit limit))
-        (:record (select-row-binary-record-write value #'emit limit))
-        ((:aclitem :aclitem-array)
-         (report-missing-aclitem-binary-output))
-        (:numeric (emit (extended-binary-numeric-output value)))
-        (:void nil)
-        ((:text :varchar :name :cstring :json :jsonb :pg-node-tree)
-         (when (eq type :jsonb) (emit (vector 1)))
-         (select-row-text-write (select-row-field-writer value type) #'emit limit))
-        (otherwise
-         (let ((element (sql-array-element-type type)))
-           (if (and element (extended-binary-type-p element))
-               (select-row-binary-array-write value element #'emit limit)
-               (error "unsupported binary DataRow type"))))))
-    (funcall metrics)))
+  (with-checked-output (emit sink limit)
+    (case type
+      (:bool (emit (if value #(1) #(0))))
+      (:char (emit (vector value)))
+      ((:int2 :int4 :int8) (emit (sql-integer-to-bytea value type)))
+      (:float4 (emit (u32-to-bytes (sql-float-bits value type))))
+      (:float8 (emit (sql-integer-to-bytea (sql-float-bits value type) :int8)))
+      (:date (emit (sql-integer-to-bytea value :int4)))
+      ((:time :timestamp :timestamptz :pg-lsn :oid8 :xid8) (emit (sql-integer-to-bytea value :int8)))
+      ((:bit :varbit)
+       (let* ((count (length value))
+              (packed (make-array (ceiling count 8) :element-type '(unsigned-byte 8)
+                                                    :initial-element 0)))
+         (emit (u32-to-bytes count))
+         (emit (pack-sql-bit-bytes value packed 0))))
+      (:timetz
+       (emit (sql-integer-to-bytea (sql-timetz-microseconds value) :int8))
+       (emit (sql-integer-to-bytea (sql-timetz-zone-west value) :int4)))
+      (:interval
+       (emit (sql-integer-to-bytea (sql-interval-microseconds value) :int8))
+       (emit (sql-integer-to-bytea (sql-interval-days value) :int4))
+       (emit (sql-integer-to-bytea (sql-interval-months value) :int4)))
+      ((:oid :xid :regclass :regtype :regnamespace :regcollation :regproc :regprocedure :regoperator) (emit (u32-to-bytes value)))
+      (:int2vector
+       (select-row-binary-array-write
+        (if (sql-array-p value) value (sql-cast-value value :int2vector :int2-array -1))
+        :int2 #'emit limit))
+      (:oidvector (select-row-binary-array-write value :oid #'emit limit))
+      (:uuid (emit (sql-uuid-bytes value)))
+      (:inet (emit (sql-inet-send value)))
+      (:bytea (select-row-binary-bytea-write value #'emit limit))
+      (:record (select-row-binary-record-write value #'emit limit))
+      ((:aclitem :aclitem-array)
+       (report-missing-aclitem-binary-output))
+      (:numeric (emit (extended-binary-numeric-output value)))
+      (:void nil)
+      ((:text :varchar :name :cstring :json :jsonb :pg-node-tree)
+       (when (eq type :jsonb) (emit (vector 1)))
+       (select-row-text-write (select-row-field-writer value type) #'emit limit))
+      (otherwise
+       (let ((element (sql-array-element-type type)))
+         (if (and element (extended-binary-type-p element))
+             (select-row-binary-array-write value element #'emit limit)
+             (error "unsupported binary DataRow type")))))))
 
 (defun make-select-data-row-frame (size width fields)
   "Build a DataRow from fields fully encoded during preflight.
@@ -231,8 +222,6 @@ SIZE includes the four-byte length word and excludes the message type byte."
             (replace frame octets :start1 position)
             (incf position (length octets))))))
     frame))
-
-(defconstant +select-data-row-buffer-size+ 4096)
 
 (defconstant +single-field-data-row-overhead+ 11
   "Bytes for the message type, frame length, field count and single field length.")
@@ -380,6 +369,30 @@ NIL leaves scratch at and after START unspecified for the generic retry."
                    (setf position end))))
     (finish-select-data-row buffer start position (length row))))
 
+(defun try-store-jsonb-field (value binary-p buffer start)
+  "Render once into private frame space. The caller publishes only complete rows.
+A field that outgrows BUFFER can still use the checked streaming writer."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start))
+  (let ((position start) (limit (length buffer)) (root (sql-jsonb-value value)))
+    (declare (type fixnum position))
+    (when binary-p
+      (when (>= position limit) (return-from try-store-jsonb-field nil))
+      (setf (aref buffer position) 1)
+      (incf position))
+    ;; Don't re-render a wide string when the frame writer retries after a drain.
+    (when (and (stringp root)
+               (> (length root) (min +small-data-row-string-limit+ (- limit position 2))))
+      (return-from try-store-jsonb-field nil))
+    (flet ((emit (octets)
+             (let ((end (+ position (length octets))))
+               (when (> end limit) (return-from try-store-jsonb-field nil))
+               (replace buffer octets :start1 position)
+               (setf position end))))
+      (with-utf8-output (out #'emit :capacity 128)
+        (sql-jsonb-write value out)))
+    position))
+
 (defun encode-small-select-data-row (values targets buffer &optional (start 0))
   "Build a bounded text or binary DataRow at START in BUFFER and return its exclusive end.
 Return NIL when a field needs the streaming encoder or the frame cannot fit."
@@ -409,6 +422,10 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                    ((and (/= format 0) (not (and (= format 1) (extended-binary-output-type-p type))))
                     (report-unsupported-data-row-format type format))
                    ((eq value +null+))
+                   ((eq type :jsonb)
+                    (let ((end (try-store-jsonb-field value (= format 1) buffer position)))
+                      (unless end (return-from encode-small-select-data-row nil))
+                      (setf position end)))
                    ((and (= format 0) (member type '(:int2 :int4 :int8))
                          (typep value '(signed-byte 64)))
                     (let ((end (try-store-integer-text value buffer position)))
@@ -425,7 +442,7 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (if end
                           (setf position end)
                           (let ((writer (select-row-field-writer value type)))
-                            (cond ((and (stringp writer) (<= (length writer) 1024))
+                            (cond ((and (stringp writer) (<= (length writer) +small-data-row-string-limit+))
                                    (emit-string writer))
                                   ((typep writer '(vector (unsigned-byte 8)))
                                    (emit writer))
@@ -440,7 +457,7 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                    ((and (member type '(:text :varchar))
                          (typep value '(vector (unsigned-byte 8))))
                     (emit value))
-                   ((and (member type '(:text :varchar :name)) (<= (length value) 1024))
+                   ((and (member type '(:text :varchar :name)) (<= (length value) +small-data-row-string-limit+))
                     (let ((writer (select-row-field-writer value type)))
                       (if (stringp writer) (emit-string writer) (emit writer))))
                    ((eq type :bytea)
@@ -525,7 +542,7 @@ Close the stream on a failed write, since a partial frame cannot be retried."
                            (select-row-field-writer value type))
           ;; Materialize small, already-rendered fields once. Large fields still
           ;; stream in bounded chunks and validate the second pass.
-          for encoded = (and (stringp writer) (<= (length writer) 1024)
+          for encoded = (and (stringp writer) (<= (length writer) +small-data-row-string-limit+)
                              (<= (+ cached-bytes (* 4 (length writer))) 65536)
                              (string->bytes writer))
           do (cond (encoded (incf cached-bytes (length encoded)))

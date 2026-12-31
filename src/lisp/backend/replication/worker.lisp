@@ -991,10 +991,10 @@ Invalid scalars fall back to the encoder and retain its error behavior."
        (format stream "$~d" index)))
     ((logical-admission-value-p value)
      (unless (and (typep stream 'pg-client-query-output-stream)
-                  (null (logical-utf8-buffer stream)))
+                  (null (utf8-output-buffer stream)))
        (error "logical admission values require a counting stream"))
-     (logical-flush-utf8-output stream)
-     (incf (logical-utf8-size stream)
+     (flush-utf8-output stream)
+     (incf (utf8-output-size stream)
            (+ (logical-admission-value-bytes value)
               (if (member type '(20 21 23)) 0
                   (+ 2 (logical-admission-value-quotes value))))))

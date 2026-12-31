@@ -1,4 +1,4 @@
-;;;; json.lisp -- validation of the preserved SQL JSON text.
+;;;; Validation of SQL JSON text and string escaping for JSON, JSONB and EXPLAIN.
 
 (in-package #:pg)
 
@@ -37,7 +37,7 @@
                        (t (code-char high)))))))
       (unless (eql (take) #\") (fail))
       (let ((out (when decode-p
-                    (make-string-output-stream))))
+                   (make-string-output-stream))))
         (loop
           (let ((c (take)))
             (unless c (fail))
@@ -71,22 +71,22 @@
   (labels ((peek () (and (< position length) (char text position)))
            (take () (incf position))
            (fail () (ereport "22P02" "invalid input syntax for type json")))
-      (when (eql (peek) #\-) (take))
-      (cond ((eql (peek) #\0) (take))
-            ((and (peek) (char<= #\1 (peek) #\9))
-             (loop while (json-input-digit-p (peek)) do (take)))
-            (t (fail)))
-      (when (eql (peek) #\.)
-        (take)
-        (unless (json-input-digit-p (peek)) (fail))
-        (loop while (json-input-digit-p (peek)) do (take)))
-      (when (and (peek) (find (peek) '(#\e #\E)))
-        (take)
-        (when (and (peek) (find (peek) '(#\+ #\-))) (take))
-        (unless (json-input-digit-p (peek)) (fail))
-        (loop while (json-input-digit-p (peek)) do (take)))
-      ;; json_lex_number consumes trailing alphanumeric garbage.
-      (when (json-input-alnum-p (peek)) (fail))
+    (when (eql (peek) #\-) (take))
+    (cond ((eql (peek) #\0) (take))
+          ((and (peek) (char<= #\1 (peek) #\9))
+           (loop while (json-input-digit-p (peek)) do (take)))
+          (t (fail)))
+    (when (eql (peek) #\.)
+      (take)
+      (unless (json-input-digit-p (peek)) (fail))
+      (loop while (json-input-digit-p (peek)) do (take)))
+    (when (and (peek) (find (peek) '(#\e #\E)))
+      (take)
+      (when (and (peek) (find (peek) '(#\+ #\-))) (take))
+      (unless (json-input-digit-p (peek)) (fail))
+      (loop while (json-input-digit-p (peek)) do (take)))
+    ;; json_lex_number consumes trailing alphanumeric garbage.
+    (when (json-input-alnum-p (peek)) (fail))
     position))
 
 (defun sql-json-input (text &key jsonb-p scalar-cache unique-keys-p)
@@ -165,8 +165,8 @@ checks decoded keys per object without converting numbers to JSONB."
                (case (peek)
                  (#\" (string-token))
                  (#\{ (take)
-                       (when unique-keys-p (push (make-hash-table :test #'equal) object-keys))
-                       (push :object-first stack))
+                  (when unique-keys-p (push (make-hash-table :test #'equal) object-keys))
+                  (push :object-first stack))
                  (#\[ (take) (push :array-first stack))
                  (#\t (literal-token "true"))
                  (#\f (literal-token "false"))
@@ -205,7 +205,38 @@ checks decoded keys per object without converting numbers to JSONB."
                   (case (take)
                     (#\, (setf (car stack) :object-key))
                     (#\} (when jsonb-p (lex-lookahead))
-                          (when unique-keys-p (pop object-keys))
-                          (pop stack))
+                     (when unique-keys-p (pop object-keys))
+                     (pop stack))
                     (otherwise (fail))))))
       text)))
+
+(defun write-plain-json-prefix (value out)
+  "Emit up to the first escape. Limit read-ahead so a bounded sink can stop
+a large plain string at the next block for an interrupt or output limit."
+  (declare (type string value))
+  (let ((tiny (<= (length value) 4)))
+    (loop for start fixnum from 0 below (length value) by 4096
+          for end fixnum = (min (length value) (+ start 4096))
+          for first fixnum = (loop for i fixnum from start below end
+                                   for c = (char value i)
+                                   do (cond ((json-escape-letter c) (return i))
+                                            ;; Emit short keys during the escape check.
+                                            (tiny (write-char c out)))
+                                   finally (return i))
+          do (unless tiny (write-string value out :start start :end first))
+             (when (< first end) (return first))
+          finally (return (length value)))))
+
+(defun sql-json-write-string (value out)
+  "Write a quoted JSON string, buffering two- and six-character escapes
+to avoid one Gray stream dispatch per character."
+  (declare (type string value))
+  (write-char #\" out)
+  (let ((start (write-plain-json-prefix value out)))
+    (when (< start (length value))
+      (let ((block (make-string (min 256 (+ 6 (- (length value) start))))))
+        (loop while (< start (length value))
+              do (multiple-value-bind (next used) (fill-json-string-block value start block)
+                   (write-string block out :end used)
+                   (setf start next))))))
+  (write-char #\" out))

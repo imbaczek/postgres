@@ -75,29 +75,6 @@ Transaction page spools alone can retain a prefix before the first file frame."
     (setf (logical-spool-events spool) nil))
   (values))
 
-(defun logical-encoding-sink (limit &optional stream)
-  "Return a sink and a metrics closure for bounded counting, CRC and optional output."
-  (let ((size 0) (crc #xffffffff))
-    (values
-     (lambda (part)
-       (let ((length (if (integerp part) 1 (length part))))
-         (when (> (+ size length) limit)
-           (ereport "54000" "logical change stream transaction exceeds the 64 MiB limit"))
-         (incf size length)
-         (flet ((step-byte (byte)
-                  (setf crc (logxor (ash crc -8)
-                                    (aref *wal-crc32-table* (logand (logxor crc byte) #xff))))))
-           (if (integerp part)
-               (progn (step-byte part) (when stream (write-byte part stream)))
-               (progn (if (and (>= length 1024)
-                               (typep part '(simple-array (unsigned-byte 8) (*))))
-                          ;; WAL returns the final XOR. Keep the raw state
-                          ;; for the next part of this stream.
-                          (setf crc (logxor (wal-crc32 part 0 length crc) #xffffffff))
-                          (loop for byte across part do (step-byte byte)))
-                      (when stream (write-sequence part stream)))))))
-     (lambda () (values size (logxor crc #xffffffff))))))
-
 (defun logical-spool-append (spool event &key resident-prefix-bytes)
   "Take ownership of a fresh EVENT, spilling once the memory limit is reached.
 After a successful append, the caller may reuse EVENT if SPOOL has a disk stream.

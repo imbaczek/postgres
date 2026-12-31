@@ -51,7 +51,7 @@
          (let ((output (logical-wire-field-open owner))
                (buffer (make-array 65536 :element-type '(unsigned-byte 8)))
                (remaining size))
-           (multiple-value-bind (sink metrics) (logical-encoding-sink size output)
+           (multiple-value-bind (sink metrics) (make-checked-output-sink size output)
              (loop while (plusp remaining) do
                (let* ((count (min remaining (length buffer)))
                       (end (with-backend-client-read-wait
@@ -76,7 +76,7 @@
         (remaining (extended-bind-spool-size spool))
         (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
     (unless (file-position stream 0) (error "cannot seek Bind spool"))
-    (multiple-value-bind (sink metrics) (logical-encoding-sink remaining)
+    (multiple-value-bind (sink metrics) (make-checked-output-sink remaining)
       (loop while (plusp remaining) do
         (let* ((count (min remaining (length buffer)))
                (end (read-sequence buffer stream :end count)))

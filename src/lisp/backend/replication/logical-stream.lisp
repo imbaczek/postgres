@@ -48,6 +48,10 @@ Discard the cursor after a read error; the stream may have advanced."
 
 (defvar *logical-event-lease* nil)
 
+(defun logical-encoding-sink (limit &optional stream)
+  "Apply the transaction spool's size diagnostic to a checked byte sink."
+  (make-checked-output-sink limit stream "logical change stream transaction exceeds the 64 MiB limit"))
+
 (defun logical-event-slice-visit (slice function &key (check-crc t))
   "Visit a slice in bounded blocks while its event callback owns the cursor."
   (let* ((lease (logical-event-slice-lease slice))
@@ -283,12 +287,6 @@ Discard the cursor after a read error; the stream may have advanced."
 (define-logical-int-writer logical-write-u32 4)
 (define-logical-int-writer logical-write-u64 8)
 
-(defun logical-write-octets (buffer octets)
-  (if (functionp buffer)
-      (funcall buffer octets)
-      (loop for byte across octets do (vector-push-extend byte buffer)))
-  buffer)
-
 (defun logical-write-string-u32 (buffer string)
   "Encode UTF-8 in bounded blocks, retaining the existing u32 byte length."
   (let ((size (loop for start from 0 below (length string) by 4096
@@ -298,68 +296,9 @@ Discard the cursor after a read error; the stream may have advanced."
     (logical-write-u32 buffer size)
     (loop for start from 0 below (length string) by 4096
           for end = (min (length string) (+ start 4096))
-          do (logical-write-octets buffer
-                                   (sb-ext:string-to-octets string :external-format :utf-8
-                                                                   :start start :end end)))))
-
-(defclass logical-utf8-output-stream (sb-gray:fundamental-character-output-stream)
-  ((buffer :initarg :buffer :reader logical-utf8-buffer)
-   (characters :initform (make-array 4096 :element-type 'character :fill-pointer 0)
-               :reader logical-utf8-characters)
-   (size :initform 0 :accessor logical-utf8-size)))
-
-(defun logical-emit-utf8-span (stream string start end)
-  "Count a bounded UTF-8 block after the sink accepts it."
-  (let ((octets (sb-ext:string-to-octets string :start start :end end :external-format :utf-8))
-        (buffer (logical-utf8-buffer stream)))
-    (when buffer
-      (logical-write-octets buffer octets))
-    (incf (logical-utf8-size stream) (length octets))))
-
-(defun logical-flush-utf8-output (stream)
-  (let ((characters (logical-utf8-characters stream)))
-    (unless (zerop (length characters))
-      (logical-emit-utf8-span stream characters 0 (length characters))
-      (setf (fill-pointer characters) 0))))
-
-(defmethod sb-gray:stream-write-char ((stream logical-utf8-output-stream) character)
-  (let ((characters (logical-utf8-characters stream)))
-    (vector-push character characters)
-    (when (= (length characters) (array-total-size characters))
-      (logical-flush-utf8-output stream)))
-  character)
-
-(defmethod sb-gray:stream-write-string ((stream logical-utf8-output-stream) string
-                                        &optional (start 0) end)
-  ;; Subclasses can validate characters or check limits in STREAM-WRITE-CHAR.
-  (unless (eq (class-of stream) (load-time-value (find-class 'logical-utf8-output-stream)))
-    (return-from sb-gray:stream-write-string (call-next-method)))
-  (let* ((end (or end (length string)))
-         (characters (logical-utf8-characters stream))
-         (capacity (array-total-size characters)))
-    (loop while (< start end)
-          do (let* ((used (fill-pointer characters))
-                    (count (min (- capacity used) (- end start)))
-                    (next (+ start count)))
-               (if (and (zerop used) (= count capacity))
-                   (logical-emit-utf8-span stream string start next)
-                   (let ((filled (+ used count)))
-                     (setf (fill-pointer characters) filled)
-                     (replace characters string :start1 used :start2 start :end2 next)
-                     (when (= filled capacity)
-                       (logical-flush-utf8-output stream))))
-               (setf start next))))
-  string)
-
-(defun logical-write-jsonb-u32 (buffer value)
-  "Count canonical UTF-8 bytes, then emit them in bounded blocks."
-  (let ((counter (make-instance 'logical-utf8-output-stream :buffer nil)))
-    (sql-jsonb-write value counter)
-    (logical-flush-utf8-output counter)
-    (logical-write-u32 buffer (logical-utf8-size counter))
-    (let ((writer (make-instance 'logical-utf8-output-stream :buffer buffer)))
-      (sql-jsonb-write value writer)
-      (logical-flush-utf8-output writer))))
+          do (emit-output-octets buffer
+                                 (sb-ext:string-to-octets string :external-format :utf-8
+                                                                 :start start :end end)))))
 
 (defun logical-array-value-tag (type)
   "Keep the existing array tags. New types share a tag and validate the payload OID."
@@ -378,7 +317,7 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
      (logical-write-u8 buffer 0))
     ((eq type :uuid)
      (logical-write-u8 buffer 23)
-     (logical-write-octets buffer (sql-uuid-bytes value)))
+     (emit-output-octets buffer (sql-uuid-bytes value)))
     ((eq type :bool)
      (logical-write-u8 buffer 22)
      (logical-write-u8 buffer (if value 1 0)))
@@ -429,21 +368,21 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
      (let ((payload (sql-varlena-array-encode value (heap-varlena-array-element-type type))))
        (logical-write-u8 buffer (logical-array-value-tag type))
        (logical-write-u32 buffer (length payload))
-       (logical-write-octets buffer payload)))
+       (emit-output-octets buffer payload)))
     ((eq type :jsonb)
      (unless (sql-jsonb-p value) (error "invalid jsonb logical row value"))
      (logical-write-u8 buffer 17)
-     (logical-write-jsonb-u32 buffer value))
+     (write-length-prefixed-jsonb value buffer #'logical-write-u32))
     ((eq type :inet)
      (let ((payload (heap-encode-inet-payload value)))
        (logical-write-u8 buffer 25)
        (logical-write-u8 buffer (length payload))
-       (logical-write-octets buffer payload)))
+       (emit-output-octets buffer payload)))
     ((eq type :bytea)
      (check-type value (vector (unsigned-byte 8)))
      (logical-write-u8 buffer 15)
      (logical-write-u32 buffer (length value))
-     (logical-write-octets buffer value))
+     (emit-output-octets buffer value))
     ((member type '(:varchar :text :json))
      (unless (stringp value)
        (error "invalid varchar logical row value ~s" value))
@@ -1256,7 +1195,7 @@ Other types retain their normal semantic checks and may allocate their values."
                               :adjustable t :fill-pointer 0)))
     (logical-write-u32 buffer database-oid)
     (logical-write-u32 buffer (length event-bytes))
-    (logical-write-octets buffer event-bytes)))
+    (emit-output-octets buffer event-bytes)))
 
 (defun logical-read-data-string (text)
   "Read one data-only S-expression, rejecting evaluation and trailing forms."
@@ -1536,7 +1475,7 @@ executor, so capture the same operation before transaction commit."
     (logical-write-u32 buffer (length events))
     (dolist (event events)
       (logical-write-u32 buffer (length event))
-      (logical-write-octets buffer event))
+      (emit-output-octets buffer event))
     buffer))
 
 (defun logical-split-encoded-changes (events)

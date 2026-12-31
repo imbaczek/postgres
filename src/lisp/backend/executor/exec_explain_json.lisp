@@ -15,23 +15,23 @@
                          (:index-only-scan "\"Node Type\":\"Index Only Scan\",\"Relation Name\":")
                          (:seq-scan "\"Node Type\":\"Seq Scan\",\"Relation Name\":"))
                        stream)
-         (sql-jsonb-write-string (pg-class-name table) stream)
+         (sql-json-write-string (pg-class-name table) stream)
          (when index-p
            (write-string (if (eq (eighth node) :backward)
                              ",\"Scan Direction\":\"Backward\",\"Index Name\":"
                              ",\"Scan Direction\":\"Forward\",\"Index Name\":") stream)
            (let ((index (select-scan-path-index (physical-scan-path node relation))))
-             (sql-jsonb-write-string (pg-index-name index) stream)
+             (sql-json-write-string (pg-index-name index) stream)
              (unless (btree-index-p index)
                (format stream ",\"Native Index Method\":\"~(~a~)\",\"Native Candidate\":\"~a\""
                        (pg-index-method index) (if (block-range-index-p index) "Block Range" "TID")))))))
       (:bitmap-heap-scan
        (write-string "\"Node Type\":\"Bitmap Heap Scan\",\"Relation Name\":" stream)
-       (sql-jsonb-write-string (pg-class-name (getf (physical-scan-relation node relations) :table)) stream))
+       (sql-json-write-string (pg-class-name (getf (physical-scan-relation node relations) :table)) stream))
       (:bitmap-index-scan
        (format stream "\"Node Type\":\"Bitmap Index Scan\",\"Native Index Method\":\"~(~a~)\",\"Index Name\":"
                (fourth node))
-       (sql-jsonb-write-string (third node) stream))
+       (sql-json-write-string (third node) stream))
       ((:cte-scan :worktable-scan :subquery-scan)
        (let* ((relation (physical-scan-relation node relations))
               (node-type (ecase kind
@@ -41,13 +41,13 @@
               (cte (getf relation :cte))
               (alias (getf relation :alias)))
          (write-string "\"Node Type\":" stream)
-         (sql-jsonb-write-string node-type stream)
+         (sql-json-write-string node-type stream)
          (when cte
            (write-string ",\"CTE Name\":" stream)
-           (sql-jsonb-write-string (sql-cte-name cte) stream))
+           (sql-json-write-string (sql-cte-name cte) stream))
          (when alias
            (write-string ",\"Alias\":" stream)
-           (sql-jsonb-write-string alias stream))))
+           (sql-json-write-string alias stream))))
       (:hash-join (format stream "~s:~s,~s:~s,~s:~s" "Node Type" "Hash Join" "Join Type"
                           (string-capitalize (getf (second node) :type))
                           "Build Side" (if (getf (second node) :build-left-p) "Left" "Right")))
@@ -71,7 +71,7 @@
        (write-string "\"Node Type\":\"Aggregate\",\"Strategy\":\"Hashed\"" stream))
       (otherwise
        (write-string "\"Node Type\":" stream)
-       (sql-jsonb-write-string (physical-plan-node-label node relations) stream)))))
+       (sql-json-write-string (physical-plan-node-label node relations) stream)))))
 
 (defun format-query-plan-json (plan relations analyze-p timing-p execution-time &optional planning-time resources query-id temp-peak)
   "Encode the selected physical plan and its available execution statistics."
@@ -82,10 +82,10 @@
                (write-explain-json-node-identity stream node relations)
                (when relationship
                  (write-string ",\"Parent Relationship\":" stream)
-                 (sql-jsonb-write-string relationship stream))
+                 (sql-json-write-string relationship stream))
                (when label
                  (write-string ",\"Subplan Name\":" stream)
-                 (sql-jsonb-write-string label stream))
+                 (sql-json-write-string label stream))
                (let* ((metadata (gethash node (query-plan-metadata plan)))
                       (estimated (and metadata (plan-node-metadata-estimated-rows metadata))))
                  (when estimated

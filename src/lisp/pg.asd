@@ -51,6 +51,7 @@
     ((:file "utils/recovery")
      (:file "utils/lwlock")
      (:file "utils/query-observation")
+     (:file "utils/utf8-output")
      (:module "libpq"
       :serial t
       :components ((:file "pqcomm.hot")
@@ -93,8 +94,10 @@
                    (:file "wal-logical-status")
                    (:file "wal-logical-policy")
                    (:file "bufmgr")))
+     (:file "utils/checked-output")
      (:file "utils/adt/composite")
      (:file "utils/adt/pglz")
+     (:file "utils/adt/json.hot")
      (:file "utils/adt/json")
      (:file "utils/adt/numeric")
      (:file "utils/adt/numeric-input")

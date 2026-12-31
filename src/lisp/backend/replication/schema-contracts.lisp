@@ -316,9 +316,8 @@ preserve catalog state after a durable save."
           (logical-write-sized-catalog-field
            buffer
            (lambda (buffer)
-             (let ((stream (make-instance 'logical-utf8-output-stream :buffer buffer)))
-               (write-catalog-readable-data envelope stream)
-               (logical-flush-utf8-output stream))))))))
+             (with-utf8-output (out buffer)
+               (write-catalog-readable-data envelope out))))))))
     buffer))
 
 (defun logical-storage-ddl-replay-ast (ast)

@@ -72,22 +72,6 @@ Values at depth greater than 512 are rejected with SQLSTATE 54001; the root has 
                     (cdr cached))))))
       (make-sql-jsonb (value-token 0)))))
 
-(defun sql-jsonb-write-string (value out)
-  "Write one string in JSONB's canonical JSON output form."
-  (write-char #\" out)
-  (loop for c across value
-        for code = (char-code c)
-        do (cond ((or (char= c #\") (= code 92))
-                  (write-char (code-char 92) out) (write-char c out))
-                 ((= code 8) (write-string "\\b" out))
-                 ((= code 12) (write-string "\\f" out))
-                 ((= code 10) (write-string "\\n" out))
-                 ((= code 13) (write-string "\\r" out))
-                 ((= code 9) (write-string "\\t" out))
-                 ((< code 32) (format out "\\u~a" (string-downcase (format nil "~4,'0x" code))))
-                 (t (write-char c out))))
-  (write-char #\" out))
-
 (defun sql-jsonb-write (jsonb out)
   "Write normalized JSONB in PostgreSQL's spaced, canonical text form."
   (labels ((emit (value out)
@@ -95,12 +79,12 @@ Values at depth greater than 512 are rejected with SQLSTATE 54001; the root has 
                ((eq value :json-null) (write-string "null" out))
                ((eq value :json-true) (write-string "true" out))
                ((eq value :json-false) (write-string "false" out))
-               ((stringp value) (sql-jsonb-write-string value out))
+               ((stringp value) (sql-json-write-string value out))
                ((and (consp value) (eq (car value) :object))
                 (write-char #\{ out)
                 (loop for (key . item) in (cdr value) for first = t then nil
                       do (unless first (write-string ", " out))
-                         (sql-jsonb-write-string key out)
+                         (sql-json-write-string key out)
                          (write-string ": " out)
                          (emit item out))
                 (write-char #\} out))
@@ -111,6 +95,11 @@ Values at depth greater than 512 are rejected with SQLSTATE 54001; the root has 
                 (write-char #\] out))
                (t (write-string (sql-numeric-output value) out)))))
     (emit (sql-jsonb-value jsonb) out)))
+
+(defun write-length-prefixed-jsonb (value sink write-size)
+  "Stream canonical JSONB, letting the enclosing protocol choose its byte order."
+  (funcall write-size sink (with-utf8-output (out nil) (sql-jsonb-write value out)))
+  (with-utf8-output (out sink) (sql-jsonb-write value out)))
 
 (defun sql-jsonb-output (jsonb)
   "Render normalized JSONB in PostgreSQL's spaced, canonical text form."

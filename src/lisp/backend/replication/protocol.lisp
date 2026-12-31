@@ -524,14 +524,7 @@ Invalid scalars fall back to the encoder and retain its error behavior."
                       do (setf (aref buffer offset) (aref digits (ash byte -4))
                                (aref buffer (1+ offset)) (aref digits (logand byte 15))))
                 (funcall sink (subseq buffer 0 (* 2 (- end start)))))))
-    (:jsonb
-     (let ((counter (make-instance 'logical-utf8-output-stream :buffer nil)))
-       (sql-jsonb-write value counter)
-       (logical-flush-utf8-output counter)
-       (pgoutput-emit-u32 sink (logical-utf8-size counter))
-       (let ((writer (make-instance 'logical-utf8-output-stream :buffer sink)))
-         (sql-jsonb-write value writer)
-         (logical-flush-utf8-output writer))))
+    (:jsonb (write-length-prefixed-jsonb value sink #'pgoutput-emit-u32))
     (otherwise
      (let ((text (pgoutput-value-text value type)))
        (unless (stringp text) (error "invalid pgoutput text value"))

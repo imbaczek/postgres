@@ -143,30 +143,27 @@ accumulator after the first scaled input. Only finalization checks bounds."
   ;; Render now to freeze session-dependent formatting and enforce the byte cap
   ;; before later inputs.  A failed transition must be closed, not resumed.
   ;; NULL inputs render as JSON null; structured types use C's newline separator.
-  (let* ((spool (json-aggregate-transition-spool state))
-         (type (json-aggregate-transition-type state))
-         (out
-           (make-instance
-            'logical-utf8-output-stream
-            :buffer
-            (lambda (octets)
-              (check-for-interrupts)
-              (let ((bytes (check-json-aggregate-output-size
-                            (+ (json-aggregate-transition-bytes state) (length octets)))))
-                (spool-json-aggregate-chunk state octets)
-                (setf (json-aggregate-transition-bytes state) bytes))))))
+  (let ((spool (json-aggregate-transition-spool state))
+        (type (json-aggregate-transition-type state)))
     (when (query-row-spool-sealed-p spool)
       (error "Cannot append to a sealed JSON aggregate"))
-    (if (zerop (json-aggregate-transition-rows state))
-        (write-char #\[ out)
-        (progn
-          (write-string ", " out)
-          (when (and (not (eq value +null+))
-                     (or (eq type :record) (eq type :int2vector) (sql-array-element-type type)))
-            (terpri out)
-            (write-char #\Space out))))
-    (sql-write-json value type out)
-    (logical-flush-utf8-output out)
+    (flet ((emit (octets)
+             (check-for-interrupts)
+             (let ((bytes (check-json-aggregate-output-size
+                           (+ (json-aggregate-transition-bytes state) (length octets)))))
+               (spool-json-aggregate-chunk state octets)
+               (setf (json-aggregate-transition-bytes state) bytes))))
+      ;; One block of UTF-8 needs at most one 4 KiB pending buffer.
+      (with-utf8-output (out #'emit :capacity 1024)
+        (if (zerop (json-aggregate-transition-rows state))
+            (write-char #\[ out)
+            (progn
+              (write-string ", " out)
+              (when (and (not (eq value +null+))
+                         (or (eq type :record) (eq type :int2vector) (sql-array-element-type type)))
+                (terpri out)
+                (write-char #\Space out))))
+        (sql-write-json value type out)))
     (incf (json-aggregate-transition-rows state))))
 
 (defun json-aggregate-result (state &optional (seal-p t))

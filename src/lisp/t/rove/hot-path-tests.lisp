@@ -2,6 +2,52 @@
 
 (defvar *unit-hot-probes* (make-hash-table :test #'equal))
 
+(setf (gethash 'json-escape-letter *unit-hot-probes*)
+      (mapcar #'list (list #\x #\λ #\" #\\ #\Backspace #\Page #\Newline #\Return #\Tab
+                           (code-char 0) (code-char 31))))
+
+(setf (gethash 'fill-json-string-block *unit-hot-probes*)
+      (let* ((special (coerce (append (loop for i below 32 collect (code-char i))
+                                      (list #\" #\\ #\a #\🙂)) 'string))
+             (window (make-array 4 :element-type 'character :displaced-to special
+                                   :displaced-index-offset 31)))
+        (list (list "" 0 (make-string 6))
+              (list special 0 (make-string 256))
+              (list special 31 (make-string 6))
+              (list special (length special) (make-string 6))
+              (list (coerce "ab" 'simple-base-string) 0 (make-string 6))
+              (list window 1 (make-string 20)))))
+
+(rove:deftest json-string-plain-prefix-and-repeated-escapes
+    (loop for size in '(0 1 2 3 4 5 255 256 257 4095 4096 4097)
+          for text = (make-string size :initial-element #\β)
+          do (rove:ok (string= (format nil "\"~a\"" text)
+                               (with-output-to-string (s) (sql-json-write-string text s))))
+             (let ((value (concatenate 'string text (string #\Newline) text)))
+               (rove:ok (string= (format nil "\"~a\\n~a\"" text text)
+                                 (with-output-to-string (s) (sql-json-write-string value s)))))))
+
+(rove:deftest json-escape-block-resumes-at-every-capacity
+    (let* ((input (coerce (append (loop for i below 32 collect (code-char i))
+                                  (list #\Space #\" #\\ #\a #\🙂)) 'string))
+           (expected (concatenate 'string
+                                  "\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007"
+                                  "\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f"
+                                  "\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017"
+                                  "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f"
+                                  " \\\"\\\\a🙂")))
+      (loop for width from 6 to 24
+            do (rove:ok
+                (string= expected
+                         (with-output-to-string (out)
+                           (loop with block = (make-string width)
+                                 with position = 0 while (< position (length input))
+                                 do (multiple-value-bind (next used)
+                                        (fill-json-string-block input position block)
+                                      (assert (< position next))
+                                      (write-string block out :end used)
+                                      (setf position next)))))))))
+
 (setf (gethash 'compare-packed-octet-spans *unit-hot-probes*)
       (let ((a (make-array 128 :element-type '(unsigned-byte 8) :initial-element 7))
             (b (make-array 130 :element-type '(unsigned-byte 8) :initial-element 7)))
