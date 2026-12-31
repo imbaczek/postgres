@@ -43,6 +43,10 @@
   chunked backup transfer and restored archived WAL through an ordered store.
   The [design memo](STORAGE-BACKENDS.md) evaluates remote redo, persistent
   objects and distributed KV, starting with an external recovery image store.
+- **P32, promotion and commit WAL.** [Promotion](STORAGE-BACKENDS.md#p32--promotion-validation)
+  now checks each retained extent once per handoff. [Indexed INSERTs](BENCHMARKING-writes.md#p32-indexed-insert-publication)
+  can log bounded changes against a completed full image and recover after
+  losing the home pages.
 - **Storage, replication and HA.** Completed the recorded WAL publication,
   acknowledgment and shutdown work, retained-root ownership checks, and
   reseed preparation and handoff milestones. See the [HA roadmap](PHYSICAL-HA.md)

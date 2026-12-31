@@ -2,6 +2,19 @@
 
 [Active TODO](TODO.md) · [Completed development work](COMPLETED.md)
 
+## P32 promotion and commit WAL
+
+* [Promotion validation](STORAGE-BACKENDS.md#p32--promotion-validation)
+  reduced reads of each retained extent from 21 to seven. The large
+  standby read 536 MiB, down from 1,046 MiB on the same 45 MiB fixture.
+  With compact INSERTs the workload generated a smaller standby and
+  read 493 MiB. Median promotion time fell from 6.64 to 2.96 seconds.
+* [Indexed INSERT publication](BENCHMARKING-writes.md#p32-indexed-insert-publication)
+  reduced WAL for 256 autocommitted integer inserts from 4,258,816
+  to 290,560 bytes. Grouped WAL fell from 24,852 to 16,488 bytes.
+  The report includes record counts, CPU, elapsed time, memory, shuffled
+  keys and [reproduction commands](BENCHMARKING-writes.md#reproduction-and-failure-boundaries).
+
 ## P30 scoped agent views
 
 [Compare delivery costs and reader interference](AGENT-VIEWS.md#measurements)
@@ -13,7 +26,7 @@ measures the cost of repeatedly using the control REPL to capture a view.
 See the [observability experiments](OBSERVABILITY.md#measurements) for
 recorder CPU and memory overhead, statement collection costs, latency
 under concurrent scrapes and WAL attribution by transaction.
-[Run the five benchmark suites](OBSERVABILITY.md#reproduce-the-checks)
+[Run the benchmark suites](OBSERVABILITY.md#reproduce-the-checks)
 with `t/observability-performance.py`.
 
 ## P28 coverage, bitmap, and sparse-write qualification

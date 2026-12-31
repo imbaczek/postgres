@@ -2,6 +2,265 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P32 indexed INSERT publication
+
+### What used the bytes
+
+[The recorder](OBSERVABILITY.md#following-an-expensive-write) put the
+extra WAL inside commit. Counting records between the first and last
+insert positions on a fresh integer primary key explains the entire
+4,258,816 bytes. Each of 256 ordinary commits wrote the following.
+
+| Record | Bytes per transaction | Bytes for 256 |
+| --- | ---: | ---: |
+| Two batch starts | 64 | 16,384 |
+| [Running XIDs](backend/access/transam/running-xacts.lisp#L223) | 64 | 16,384 |
+| Heap and B-tree leaf in one full page record | 16,468 | 4,215,808 |
+| Commit with timestamp | 40 | 10,240 |
+
+One batch start frames the running-XID snapshot. The other starts the
+[transaction](backend/storage/wal-transaction-publication.lisp).
+The page record contained a 32-byte header, a four-byte count and two
+8,192-byte images with 24 bytes each for identity and contributors.
+That one record type accounted for 99% of WAL. No checkpoint, reservation
+or segment padding occurred inside this sample. Grouping the statements
+published two heap blocks and one leaf just once, costing 24,684 bytes
+plus 168 bytes of framing and commit. Earlier transactions could not
+share the final dirty pages without changing their durability boundaries.
+
+C PostgreSQL logs the [heap insertion](../backend/access/heap/heapam.c#L2118)
+and [index insertion](../backend/access/nbtree/nbtinsert.c#L1384) separately.
+With full page writes enabled, its [ordinary image decision](../backend/access/transam/xloginsert.c#L682)
+compares the page LSN to the redo pointer. The native engine must also
+be able to reconstruct the result after losing a home page. It already
+[proves completed full images](backend/storage/wal-recovery.lisp#L410)
+for sparse DELETE and VACUUM.
+
+### What changed
+
+* [The writer](backend/storage/wal-insert-publication.lisp) can publish
+  a single ordinary batch of up to 16 resident main-fork pages with the
+  same row writer. The first full image omits a free interval only after
+  checking every byte is zero. A 512-slot table keeps bounds, fingerprints
+  and WAL addresses. A collision, eviction, new checkpoint, change of
+  timeline, namespace or storage lifetime can only cost a reuse opportunity.
+* Reuse requires the exact preceding page stamp, a durable terminal for
+  that version and a retained full image from a durable batch. Record
+  type 24 carries the writer's full XID, each full image's batch and
+  record addresses, source and result CRCs, the new header, changed line
+  pointers and tuple bytes. A leaf with shuffled keys can replace its
+  entire pointer array. The unchanged tuple suffix is always verified.
+  Each edit is cumulative from the full image. Redo never follows a chain
+  of edits or relies on a surviving home page.
+* Each page can grow by at most 2,048 bytes from its base in one such
+  edit. To avoid repeatedly logging the same growth, the writer estimates
+  the bytes repeated so far as half the current growth times the number
+  of previous edits. If the total across all pages exceeds their original
+  occupied bytes, it writes a fresh full record. This estimate affects
+  size only. Splits, spills, mixed writes, catalog changes and resets
+  retain the existing publication paths.
+* A borrowed wire buffer lives under the WAL lock. The writer compares
+  the sealed record CRC to the planned bytes, including contributors,
+  and validates packed full images with the recovery decoder. The
+  separate local spool still preflights and applies full stamped pages.
+  It retains the same queue charges, visibility and flush ordering.
+  INSERT hints advance only after publication.
+* [Redo](backend/storage/wal-heap-claims.lisp) checks both page
+  fingerprints and the committing writer. Rewind gets every changed
+  block. Logical readers starting beyond the full record can validate
+  framing and the writer without fetching page data. Physical redo
+  requires the authorized full record. A reader must understand type 24
+  before it consumes a stream containing compact INSERTs.
+
+### Matched results
+
+The integer run now uses 16 complete records (102,304 bytes) and 240
+edits (145,248 bytes), plus the same 43,008 bytes for running XIDs,
+batch starts and commits. The grouped record shrank to 16,320 bytes
+plus its original 168. A separate [crash test](t/index_only_recovery.py)
+checkpoints **after** the seed and therefore starts with a fresh full
+record. It saw 17 full records and 239 edits. Fifteen of those full
+records refreshed both bases before the hard limit, and later edits
+replayed from each of them.
+
+WAL position changes in bytes, median of seven [recorder](t/observability-performance.py)
+trials in ascending order. The C columns use the same SQL.
+
+| Key | Autocommit, before → after | C | Grouped, before → after | C |
+| --- | ---: | ---: | ---: | ---: |
+| int4 | 4,258,816 → 290,560 | 43,152 | 24,852 → 16,488 | 32,904 |
+| int8 | 4,258,816 → 325,152 | 43,128 | 24,852 → 18,792 | 32,904 |
+| UUID | 4,283,464 → 384,580 | 47,248 | 49,500 → 49,500 | 37,024 |
+| ASCII varchar(127) | 4,352,148 → 779,476 | 123,328 | 115,228 → 115,228 | 113,104 |
+
+For int4 the autocommit premium over one grouped transaction fell from
+171.4× to 17.6×. Autocommit still emits 6.73× the WAL of C. The native
+framing alone (43,008 bytes) almost equals C's entire sample. Further
+savings would require smaller repeated edits or fewer full images, and
+eventually a review of the fixed cost of publishing each transaction.
+
+The unprobed runs used seven pairs of fresh processes, alternating
+before/after launch order and the order of the two key distributions.
+Each process ran four samples, reversing transaction order on alternate
+samples. Values below are medians of those process medians. Each cell
+covers **all 256 statements**, including BEGIN and COMMIT when grouped.
+CPU covers the Lisp server process or the C client backend. Wall time
+also includes loopback client round trips. Neither includes setup, LSN
+queries or final row counting.
+
+| int4 ascending, ms | CPU before | CPU after | C CPU | Wall before | Wall after | C wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Autocommit | 51.29 | 49.73 | 12.03 | 108.29 | 103.53 | 55.32 |
+| Grouped | 26.15 | 26.64 | 10.57 | 76.35 | 74.31 | 53.84 |
+
+The large gain is in bytes. Across the four types and both orders the
+median paired CPU ratio was 0.968 for autocommit and 1.007 for grouped
+work. Wall ratios were 0.988 and 0.995. Individual pairs varied enough
+that these measurements do not establish a general latency win. Shuffled
+autocommit still cut WAL by 4.35–9.75×. The grouped UUID and varchar
+cases retained full records. A second heap block alone does not force
+fallback, as the grouped int4 case demonstrates. Autocommit CPU
+remains 3.76–4.58× C. The recorder still attributed about 45% of integer
+frame time to commit. Each commit still publishes a durable outcome
+and writes complete home pages.
+
+A separate Linux syscall trace of the ascending integer run checked that
+last point with `synchronous_commit = on`. Every autocommit on both builds
+issued two WAL writes, synced WAL, wrote and renamed the control file,
+synced its directory, wrote one transaction-status byte and wrote two
+8 KiB relation pages before replying. The grouped run had one such
+sequence and wrote three pages in two calls. WAL write sizes summed to
+the exact LSN deltas. Including replies, the write counts and bytes
+matched the server's `/proc/PID/io` counters.
+
+| Bytes written under the data directory | Before | After |
+| --- | ---: | ---: |
+| Autocommit, all files | 8,491,203 | 4,522,669 |
+| Of which heap and index | 4,194,304 | 4,194,304 |
+| Grouped, all files | 49,577 | 41,212 |
+| Of which heap and index | 24,576 | 24,576 |
+
+This measured bytes accepted by the kernel on tmpfs. The 93.2% reduction
+in autocommit WAL saved 46.7% across all files. Heap and index writes now
+account for 92.7% of the total. Any attempt to defer those writes needs
+to preserve [page visibility and checkpoint ordering](STORAGE-BACKENDS.md#where-a-page-comes-from).
+
+| int4, MiB | Ready RSS | Peak RSS | Growth | Allocated per batch |
+| --- | ---: | ---: | ---: | ---: |
+| Autocommit before | 160.71 | 161.41 | 0.70 | 2.77 |
+| Autocommit after | 161.14 | 161.47 | 0.33 | 2.71 |
+| C autocommit | 12.42 | 21.88 | 9.63 | — |
+| Grouped before | 160.71 | 161.41 | 0.70 | 1.74 |
+| Grouped after | 161.14 | 161.70 | 0.55 | 1.74 |
+| C grouped | 12.42 | 21.85 | 9.60 | — |
+
+The peak is the process high-water mark, including earlier work in that
+process. Growth is computed before taking medians. GC CPU had a zero
+median in each integer batch. Sub-MiB growth differences are noisy.
+
+### Sparse writes
+
+I repeated the [covering-index matrix](t/index-only-performance.py) on
+100,000 rows with three samples per cell and 60 queries per read batch.
+Each type ran on the same core before and after the change, alternating
+revision order between types. An earlier run was discarded for timing
+after the unchanged C control slowed by 7× on int4. In the repeat, C's
+median CPU ratio per type ranged from 0.96 to 1.08.
+
+All 150 write cells produced the same median WAL byte counts, including
+all 70 sparse DELETE, UPDATE and second VACUUM cells. The four remaining
+cases above 3× C are unchanged. The two updates change an included column
+and the two VACUUMs reclaim earlier versions. Neither operation qualifies
+as plain INSERT growth.
+
+| Churn workload | Native WAL, bytes | WAL / C | CPU / C before → after |
+| --- | ---: | ---: | ---: |
+| int4, plain, second VACUUM | 2,029,474 | 3.05 | 3.45 → 2.92 |
+| numeric, plain, second VACUUM | 2,028,157 | 3.05 | 3.79 → 3.34 |
+| int8, covering, UPDATE to 75% visibility | 4,289,796 | 4.79 | 6.50 → 6.12 |
+| UUID, covering, UPDATE to 75% visibility | 4,289,796 | 4.66 | 5.57 → 5.06 |
+
+Across all 450 cells the median after/before CPU ratio was 1.000,
+allocation 1.000 and peak RSS growth 0.996. On the 70 sparse writes,
+CPU was 0.967 and wall time 0.968, with 66 → 68 CPU medians above 3× C.
+That mix provides little evidence of a general CPU improvement.
+
+### Reproduction and failure boundaries
+
+The comparison used `5200c3aeeb2` and the engine in `caecd090f7e`.
+The measured tree `31bce5f352014fab98391c437b3aacbf4b9682ee` differs
+from that commit only in test fixtures. Run the new benchmark driver
+on both revisions with assertions enabled. The runs used SBCL 2.6.11.441
+at `225bd19bd`, C PostgreSQL 20devel (`2b303f726d2`) and fresh tmpfs
+data directories. From `src/lisp`,
+with `PG_C_BINDIR` pointing to the C installation and psycopg available,
+repeat the following on each revision. Select a free local CPU.
+
+```sh
+./t/test-ramdisk.sh run taskset --cpu-list 6 python3 t/observability-performance.py \
+  --postgres-bin "$PG_C_BINDIR" --suite commits --samples 7
+for order in ascending shuffled; do
+  ./t/test-ramdisk.sh run taskset --cpu-list 6 python3 t/observability-performance.py \
+    --postgres-bin "$PG_C_BINDIR" --suite publication --order "$order" --samples 4
+done
+for type in int4 int8 uuid numeric ascii; do
+  ./t/test-ramdisk.sh run taskset --cpu-list 6 python3 t/index-only-performance.py \
+    --postgres-bin "$PG_C_BINDIR" --rows 100000 --samples 3 --queries 60 --cases "$type"
+done
+```
+
+[Generated tests](t/rove/wal-insert-tests.lisp) compare reconstructed
+bytes, cover moved pointers, mixed packed images, retained ranges and
+lineage changes, and reject malformed edits. The live cases below
+exercise the same SQL paths with storage and replication enabled.
+
+```sh
+./t/test-ramdisk.sh run python3 t/index_only_recovery.py insert-wal insert-batch insert-fault insert-slot
+./t/test-ramdisk.sh run python3 t/async-commit.py
+./t/test-ramdisk.sh run python3 t/pitr.py --only inserts
+./t/test-ramdisk.sh run ./t/wal-crash-recovery.sh
+```
+
+The tests corrupt the packed gap descriptor, contributor XID or edit
+fingerprint before sealing, force process death before and after commit
+and erase the home heap and leaf before restart. Other checks cover an
+asynchronous acknowledgement, a restartpoint between full and compact
+records, and a logical slot starting after the base. [Archive recovery](t/pitr.py#L394)
+checks both sides of a commit whose edits depend on a full image in an
+earlier archive segment. [Patroni rewind](t/interop/patroni-reseed.py)
+has a `--case rewind-inserts` fixture for divergent updates to the same
+heap and leaf on two timelines.
+
+The smaller records also exposed fixtures that inferred segment rotation
+from a row count. [Archive and retention tests](t/interop/wal_filler.py)
+now add wide rows until the measured flush position is **past** the
+requested boundary. A commit can end exactly at the boundary before
+the next append opens a new segment. The pin tests still write and check
+the original narrow rows separately. In the [lost pin test](t/physical-retention.sh),
+the witness now commits before the checkpoint crash. Sending both statements
+in a single simple Query left the witness uncommitted at the crash on
+both revisions. The test checks its exact value after primary restart
+and its absence on the disconnected standby.
+
+In the [three-server logical test](t/logical-replication.sh), a killed
+subscriber's slot still showed `active = true` with 147,758 bytes retained.
+The [sender](backend/replication/protocol.lisp#L937) can be between keepalives
+when the client exits. The test now waits for publisher-side release before
+creating the backlog. It still requires a positive retained range, unchanged
+subscriber progress, and identical rows after reconnect.
+
+A separate stress run interleaved 3,072 shuffled autocommitted inserts
+per key type with rollbacks and deletes after a checkpoint. An independent
+[WAL scan](t/pitr.py#L36) checked record CRCs across three segments.
+10,765 compact records included 854 page references into earlier segments.
+After killing the server, I erased all 245 changed blocks in the eight
+heap and index files. Two successive crash restarts reproduced every
+file byte for byte. Ordered scans of 12,392 rows and 116 point lookups
+also matched C after each restart.
+
+These are process crashes and ordering checks on tmpfs. They cannot
+establish persistence across host power loss.
+
 ## P08 VALUES allocation
 
 The nine [primary-key setup cases](t/point-setup-reference.py) insert

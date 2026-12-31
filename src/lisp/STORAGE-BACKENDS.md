@@ -58,7 +58,7 @@ required in either case.
   records were batch start, running transactions, batch start, then a 16,484-byte
   pages record. Heap block 0 contained **both** payloads and contributor XIDs
   6 and 5. Only the second run had the extra 40-byte commit for XID 6.
-  [Record framing](backend/storage/wal-record.lisp#L172) and
+  [Record framing](backend/storage/wal-record.lisp#L175) and
   [image decoding](backend/storage/wal-page-image.lisp#L421) give the layout.
 * Restarting the original and a copy reconstructed from 8 KiB chunks gave
   the same results. Both accepted a fresh key 1, checkpointed and survived a
@@ -105,11 +105,11 @@ native replay path. The map only carried the two base trees.
 
 The existing [archive restore interface](backend/replication/physical-store.lisp#L161)
 let a second helper serve WAL without changing pg-lisp. I ran the
-[native PITR fixtures](t/pitr.py#L557) with a replacement `restore_command`.
+[native PITR fixtures](t/pitr.py#L613) with a replacement `restore_command`.
 After each source closed its archive, I imported it into a private SQLite
 database and renamed the original archive out of the way. Each fixture had
 its own immutable database. To repeat the experiment, use the normal backup
-and change only the command supplied by [`options`](t/pitr.py#L297).
+and change only the command supplied by [`options`](t/pitr.py#L288).
 
 1. Store a length and SHA-256 per archive name. Key 64 KiB blobs by
    `(name, byte_offset)`. Commit and close the database before exposing it.
@@ -129,7 +129,7 @@ at 104,396. Serving the entire closed segment for that 34,926-byte advance
 cost about **479 times** the LSN distance in payload alone. Whole-segment
 restore is a useful first interface, a poor unit for a point page read.
 The LSN, name, XID and time cases passed, including repeated and decreasing
-clocks, along with [sparse DELETE and two-pass VACUUM](t/pitr.py#L341).
+clocks, along with [sparse DELETE and two-pass VACUUM](t/pitr.py#L332).
 The ordinary file-based run agreed on all 32 reported target results and
 replay positions, allowing for different wall-clock inputs.
 [C PostgreSQL 20devel](t/pitr-c.py#L186) separately passed its 31 target cases
@@ -171,12 +171,12 @@ the process on tmpfs. The kernel can serve repeated reads from cache.
 Both runs of the first case read two retained extents 21 times each and
 the base overlap 15 times. The smaller case had one extent and the same
 counts. These reads span several checks and changes of ownership. A
-[full inventory check](backend/replication/physical-retained-inventory.lisp#L230)
+[full inventory check](backend/replication/physical-retained-inventory.lisp#L238)
 validates every extent even if a caller only needs a prefix. A cache of bytes
 alone still incurs the costs of decoding, digest checks and history checks.
 
 There is a narrow experiment available today. The
-[promotion verifier](backend/replication/physical-promotion-retained.lisp#L42)
+[promotion verifier](backend/replication/physical-promotion-retained.lisp#L69)
 accepts a `:reader` function of `(directory kind id maximum)`. On a private
 stopped child, I checked the [child checkpoint](backend/replication/physical-promotion-primary.lisp#L66)
 and derived the parent history and selected reference. I wrapped the ordinary
@@ -223,7 +223,15 @@ change with the original mtime restored, swapped parent histories, multiple
 slots, and failures before registration. [Projection tests](t/retained-project-tests.lisp)
 compare reuse with an independent re-encoding and exercise mismatched overlap.
 
-I repeated the P31 trace from `5200c3aeeb2` and changed only promotion.
+The counts describe an uninterrupted promotion. [Cold resume](backend/replication/physical-promotion-resume.lisp)
+checks the selected pending archive before opening the receive store.
+It validates the held pending root again with the slot and child checks
+before restoring the catalog. A failed attempt leaves no reusable proof.
+
+I repeated the P31 trace from `5200c3aeeb2` and changed only promotion
+(tree `371048899d2276e5841215e6ee5526ba31ebc80f`). The promotion commit
+`e86017e5b90` also rejects an earlier slot segment when no archive is
+present. Both measured fixtures have an archive.
 Times below are medians of seven separately timed pairs with alternating
 launch order, pinned to the same CPUs. Each run promoted a freshly restarted
 standby on tmpfs. The faster version won all seven pairs for each fixture.
@@ -240,6 +248,24 @@ account for almost all remaining reads outside the archive. A future remote
 reader should first stage a verified immutable copy locally and measure
 network transfers separately from these process reads.
 
+I ran seven more pairs after enabling [compact INSERTs](BENCHMARKING-writes.md#p32-indexed-insert-publication).
+The same spill workload now starts promotion with **40.74 MiB** of files.
+The combined build read **516,866,065 bytes** (492.92 MiB), including
+228.82 MiB from retained extents and overlap. Extent and overlap counts
+stayed at seven and five. The smaller fixture still started with 2.04 MiB
+and read 34,194,345 bytes (32.61 MiB). Each build used a freshly generated
+standby, and the combined build finished first in all seven pairs for
+each workload.
+
+| Workload, both changes | Wall, s | Server CPU, s |
+| --- | ---: | ---: |
+| Spill | 6.639 → 2.956 | 6.53 → 2.78 |
+| Slot | 0.521 → 0.414 | 0.36 → 0.21 |
+
+Use the first table to isolate the validation change. The second includes
+the effect of writing less WAL before promotion. Timings exclude tracing,
+initial standby startup and workload generation.
+
 ## Current storage contract
 
 ### Where a page comes from
@@ -250,7 +276,7 @@ precedence, the page comes from a transaction's whole-fork replacement,
 references, then pending publications), or storage. Storage
 can itself have a durable image deferred by heap VACUUM ahead of the home
 file. Clean cache hits and scan windows must describe that same view. A direct
-`smgr-read` reads the home page. [Length](backend/storage/wal-core.lisp#L1274)
+`smgr-read` reads the home page. [Length](backend/storage/wal-core.lisp#L1273)
 has similar overlays, so a filesystem `stat` cannot answer `buf-nblocks`.
 
 * [bufmgr](backend/storage/bufmgr.lisp#L405) pins a shared page for read-only
@@ -281,7 +307,7 @@ has similar overlays, so a filesystem `stat` cannot answer `buf-nblocks`.
 | Surface | Operation that a substitute must account for |
 | --- | --- |
 | [Relation forks](backend/storage/smgr.lisp#L75) | `base/<relfilenode>` and optional `.vm`. A missing VM reads as zero blocks. Empty main, absent main and a short page inside a known extent have different meanings. Creation syncs file and directory. [Extend, reset and forget](backend/storage/smgr.lisp#L794) use a serialized length decision, deferred-write settlement, truncate/reopen and unlink. Dropping or reusing an address must invalidate old hits. |
-| [SBCL file port](port/sbcl/files.lisp#L344) | Unsigned-byte streams. Block count is file length divided by 8,192 rounded down. Reads use positional `pread` on pinned octets, with partial-transfer and interrupt handling. A short scalar page read can return `nil`. Default scalar writes seek, write and finish the stream. [`PG_LISP_EXPERIMENTAL_POSITIONAL_RELATION_IO=1`](backend/tcop/postgres.lisp#L1319) selects `pwrite`. [Multi-page transaction apply](backend/storage/wal-core.lisp#L2611) selects positional I/O even by default and can gather up to 16 full spans with `pwritev`. |
+| [SBCL file port](port/sbcl/files.lisp#L344) | Unsigned-byte streams. Block count is file length divided by 8,192 rounded down. Reads use positional `pread` on pinned octets, with partial-transfer and interrupt handling. A short scalar page read can return `nil`. Default scalar writes seek, write and finish the stream. [`PG_LISP_EXPERIMENTAL_POSITIONAL_RELATION_IO=1`](backend/tcop/postgres.lisp#L1319) selects `pwrite`. [Multi-page transaction apply](backend/storage/wal-core.lisp#L2619) selects positional I/O even by default and can gather up to 16 full spans with `pwritev`. |
 | [Small durable objects](port/sbcl/files.lisp#L679) | Create an exclusive, no-follow temporary inode. Sync contents, close, rename over target and sync its parent. Eligible 1–8,192 byte vectors can use `O_SYNC` instead of a separate file sync. Slot files and explicit sync hooks keep a separate boundary. A reader seeing the new name does not yet prove the rename survived a crash. |
 | [Ownership](backend/postmaster/pidfile.lisp#L204) | `postmaster.pid`, `.pg_lisp.lock`, nonblocking exclusive `flock`, descriptor/path identity and [Linux lock evidence](port/sbcl/files.lisp#L270) protect a local root. [Physical images](port/sbcl/physical-image.lisp#L167) also rely on rooted descriptor operations, regular-file and directory identity checks. Copying names cannot transfer ownership. |
 | [Local scratch](backend/executor/exec_spill.lisp#L1096) | Query spills under `pgsql_tmp`, WAL dirty spill and [recovery spools](backend/storage/wal-recovery.lisp#L17) have bounded lifetimes and different cleanup obligations. Keep scratch, sockets, process locks and local configuration outside a portable page namespace. Recreate required directories with private permissions. |
@@ -306,23 +332,23 @@ heap, index, VM, CLOG and directory syncs between publications. This sample desc
 
 [Native WAL v9](backend/storage/wal-record.lisp#L4) uses a 32-byte `PGWL`
 header with length, start, XID and CRC32C. Records stay within 16 MiB
-timeline-qualified `pg_wal/*.wal` segments. [Placement and rotation](backend/storage/wal-core.lisp#L1625)
+timeline-qualified `pg_wal/*.wal` segments. [Placement and rotation](backend/storage/wal-core.lisp#L1624)
 can leave an unused suffix when the next record will not fit. Rotation syncs
 the old segment and any new name before moving on, even mid-batch. An LSN is
 only meaningful with its source and history.
 
 | Boundary | Evidence and consequence |
 | --- | --- |
-| Inserted / written | Append advances `*wal-end-lsn*`. [Finishing output](backend/storage/wal-core.lisp#L1774) hands bytes to the OS. Neither operation guarantees persistence. |
+| Inserted / written | Append advances `*wal-end-lsn*`. [Finishing output](backend/storage/wal-core.lisp#L1773) hands bytes to the OS. Neither operation guarantees persistence. |
 | Locally durable | `wal-flush-core` syncs WAL and new segment names, then [atomically saves control](backend/storage/wal-control.lisp#L74) retaining the old checkpoint. Only then does `*wal-durable-lsn*` advance. A flush can cover more than one request. |
 | Complete batch | [Admission](backend/storage/wal-transaction-publication.lisp#L49) records page contributors, resets, images or edits and any logical or catalog chunks. It reserves a CLOG completion against the planned terminal end, then appends the terminal and transfers page ownership. Other terminals include maintenance and XID reservations. Validate their different grammars. |
-| Locally accepted | With [eligible asynchronous commit](backend/storage/wal-transaction-publication.lisp#L159), a live writer can take flush responsibility. A logical overlay can show commit while raw status is still in progress. This reply can precede durability and the change can be lost. Pressure, catalog work or resets can force a flush. |
-| Home effects | [Ordered publications](backend/storage/wal-page-publication.lisp#L183) bind work to the storage incarnation and terminal. For a synchronous row commit, flush, drain predecessors, complete the raw status and apply the pages. A combined catalog transaction creates provisional files after flush and applies pages before catalog replacement or deletion. [VACUUM](backend/storage/wal-core.lisp#L2520) can defer home writes within one owned heap scan. |
+| Locally accepted | With [eligible asynchronous commit](backend/storage/wal-transaction-publication.lisp#L160), a live writer can take flush responsibility. A logical overlay can show commit while raw status is still in progress. This reply can precede durability and the change can be lost. Pressure, catalog work or resets can force a flush. |
+| Home effects | [Ordered publications](backend/storage/wal-page-publication.lisp#L183) bind work to the storage incarnation and terminal. For a synchronous row commit, flush, drain predecessors, complete the raw status and apply the pages. A combined catalog transaction creates provisional files after flush and applies pages before catalog replacement or deletion. [VACUUM](backend/storage/wal-core.lisp#L2528) can defer home writes within one owned heap scan. |
 | Remote acknowledgment | [Synchronous replication](backend/access/transam/xact-lifecycle.lisp#L336) has its own source, end and wait policy. Losing the connection or timing out after local commit cannot undo it. A storage quorum would not establish standby replay. |
 
 These facts can become true in different orders. A valid terminal may be
 written before it is durable. A durable prefix can end inside a batch. A
-[publication failure](backend/storage/wal-core.lisp#L1511) can poison the
+[publication failure](backend/storage/wal-core.lisp#L1510) can poison the
 writer and force shutdown. A caller cannot safely replay the SQL on a guessed
 rollback.
 
@@ -361,7 +387,7 @@ rollback.
 
 ### Checkpoint, crash and reclamation
 
-1. [Primary checkpoint](backend/storage/wal-core.lisp#L2923) takes the
+1. [Primary checkpoint](backend/storage/wal-core.lisp#L2931) takes the
    write lock then WAL lock, settles pending page and CLOG work and seals
    staged pages into a batch. It [samples](backend/storage/wal-checkpoint.lisp#L633)
    XID counters and reservation, oldest active XID, next OID, timeline,
@@ -371,7 +397,7 @@ rollback.
    sync `PGDATA`, `base/` and `global/`. Publish the checkpoint **end**, copied
    snapshot and CLOG extent atomically. The home files remain mutable. Reading
    them one by one after CHECKPOINT does not produce a consistent backup.
-3. [Recycle](backend/storage/wal-core.lisp#L2991) only a removable contiguous
+3. [Recycle](backend/storage/wal-core.lisp#L2999) only a removable contiguous
    prefix. Keep the segment containing the checkpoint's last byte, including
    at an exact segment end. [Slot policy](backend/replication/logical-retention.lisp#L219),
    source pins, WAL keep settings, active XID and snapshot floors, archive
@@ -389,7 +415,7 @@ rollback.
    placement, framing, checksums and the checkpoint against control. Only a
    repairable tail in the last segment whose record **starts at or after** the
    saved durable end can be truncated and synced. Earlier damage or a missing
-   required segment is fatal. [Initialization](backend/storage/wal-core.lisp#L2829)
+   required segment is fatal. [Initialization](backend/storage/wal-core.lisp#L2837)
    syncs and adopts complete records beyond that end on the selected history.
 6. [Redo](backend/storage/wal-recovery.lisp#L160) applies batches after the
    checkpoint. Prepare the terminal and validate spooled pages **before**
@@ -400,7 +426,7 @@ rollback.
 
 **Nonlocal redo dependency.** A full image can encode a zero gap or compressed
 bytes. [Heap claims](backend/storage/wal-heap-claims.lisp) for sparse UPDATE
-and DELETE and [compact VACUUM edits](backend/storage/wal-page-image.lisp#L695)
+and DELETE and [compact VACUUM edits](backend/storage/wal-page-image.lisp#L693)
 can instead require an exact earlier full image in a completed batch. The
 [anchor reader](backend/storage/wal-recovery.lisp#L409) needs a proven scan
 boundary, identity, record and batch bounds, integrity and intervening history.

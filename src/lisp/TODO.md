@@ -72,6 +72,10 @@ See [completed work](COMPLETED.md) for shipped milestones and verification recor
 
 [Architecture review](STORAGE-BACKENDS.md) · [Experiments and exit criteria](STORAGE-BACKENDS.md#experiments-and-exit-criteria)
 
+## P32 — Promotion and commit WAL
+
+[Promotion validation](STORAGE-BACKENDS.md#p32--promotion-validation) · [Indexed writes and remaining costs](BENCHMARKING-writes.md#p32-indexed-insert-publication)
+
 ## Open development tasks
 
 [Remaining implementation work and audits](TODO-open.md)

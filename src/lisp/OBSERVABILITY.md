@@ -291,7 +291,10 @@ and checks that stopping exposes the new definitions.
 retained totals and chronological ring snapshots.
 
 [The benchmark](t/observability-performance.py) emits JSON lines. Select
-`--suite recorder`, `scrape`, `clients`, `commits` or `footprint` to isolate a run.
+`--suite recorder`, `scrape`, `clients`, `commits`, `publication` or `footprint`
+to isolate a run. The two write suites use the same SQL. `commits` records
+attribution and `publication` measures server CPU and elapsed time with
+the probes off. Both accept `--order shuffled` to move existing leaf entries.
 The clients suite accepts repeated `--entries N` and `--pollers N`. Its
 defaults are 4,096 and 65,536 entries with one poller. The million-entry
 stress run below used an SBCL build with 16 GiB of dynamic space. Seeding
@@ -458,6 +461,9 @@ fresh scrape succeeded after release.
 
 ### Following an expensive write
 
+These are the original P29 measurements. The [P32 follow-up](BENCHMARKING.md#p32-promotion-and-commit-wal)
+traces the page records, changes how they are written and repeats the experiment.
+
 Why is that insert expensive? The commit probe can disambiguate statement
 work from transaction publication. We created a fresh table with a primary
 key, seeded 32 rows, then sent the same 256 single-row inserts with and
@@ -479,10 +485,9 @@ the server with the probes on. It excludes the round trips between frames.
 [Native commit](backend/access/transam/xact-lifecycle.lisp) publishes
 private page changes. C logs the [heap insertion](../backend/access/heap/heapam.c)
 and [B-tree insertion](../backend/access/nbtree/nbtinsert.c) as operations.
-The largest difference here is the cost of publishing the same few pages
-repeatedly. Grouping changes transaction semantics. To improve the
-autocommit case, investigate how to log smaller changes at publication
-while retaining crash recovery and replica replay guarantees.
+The largest difference here was the cost of publishing the same few pages
+repeatedly. Grouping changes transaction semantics. [Compact INSERT records](backend/storage/wal-insert-publication.lisp)
+now reduce that cost while keeping all 256 autocommit boundaries.
 
 The three byte counts answer different questions. [Storage events](backend/storage/wal-core.lisp)
 charge record lengths. The commit wrapper charges the part recorded within
