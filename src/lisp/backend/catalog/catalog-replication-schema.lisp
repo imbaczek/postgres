@@ -1,4 +1,4 @@
-;;;; Catalog snapshots and readable schema data for logical replication.
+;;;; Build logical replication snapshots of the catalog.
 
 (in-package #:pg)
 
@@ -114,13 +114,3 @@ user-defined routines, which the logical bootstrap cannot restore."
                               :increment (pg-sequence-increment sequence)
                               :last (pg-sequence-last-value sequence)
                               :called (pg-sequence-called-p sequence)))))
-
-(defun write-catalog-readable-data (data stream)
-  "Print catalog data using the existing readable S-expression format."
-  (with-standard-io-syntax
-    (let ((*print-readably* t) (*print-pretty* nil))
-      (prin1 data stream))))
-
-(defun catalog-readable-data-string (data)
-  (with-output-to-string (stream)
-    (write-catalog-readable-data data stream)))

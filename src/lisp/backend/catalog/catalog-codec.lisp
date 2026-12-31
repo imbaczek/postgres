@@ -2,6 +2,16 @@
 
 (in-package #:pg)
 
+(defun write-catalog-readable-data (data stream)
+  "Print catalog data using the existing readable S-expression format."
+  (with-standard-io-syntax
+    (let ((*print-readably* t) (*print-pretty* nil))
+      (prin1 data stream))))
+
+(defun catalog-readable-data-string (data)
+  (with-output-to-string (stream)
+    (write-catalog-readable-data data stream)))
+
 (defun catalog-image-value-matches-p (value saved)
   "Check encoded values, including string element types ignored by EQUAL.
 SBCL prints base strings with an explicit array type in readable images."

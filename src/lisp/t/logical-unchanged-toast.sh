@@ -6,7 +6,7 @@ BASE=$(cd "$(dirname "$0")/.." && pwd)
 PORT_BASE=${PORT_BASE:-5896}
 SOURCE_PORT=$PORT_BASE
 TARGET_PORT=$((PORT_BASE + 1))
-TMP=$(mktemp -d /tmp/pg-logical-unchanged-toast.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-logical-unchanged-toast.XXXXXX")
 SOURCE_PID=
 TARGET_PID=
 WORKER_PID=
@@ -43,7 +43,8 @@ start_target() {
     test_wait_owned_sql_server "$TARGET_PID" "$TARGET_PORT" psql 300
 }
 start_worker() {
-    "$BASE/pg-lisp-subscribe" --slot unchanged_toast --source-port "$SOURCE_PORT" --target-port "$TARGET_PORT" --table unchanged_toast >>"$TMP/worker.log" 2>&1 &
+    "$BASE/pg-lisp-subscribe" --slot unchanged_toast --source-port "$SOURCE_PORT" --target-port "$TARGET_PORT" \
+        --table unchanged_toast --table unchanged_arrays >>"$TMP/worker.log" 2>&1 &
     WORKER_PID=$!
 }
 stop_worker() {
@@ -55,6 +56,10 @@ start_source
 start_target
 sql "$SOURCE_PORT" 'CREATE TABLE unchanged_toast (id int PRIMARY KEY, marker int, v text)' >/dev/null
 sql "$SOURCE_PORT" 'ALTER TABLE unchanged_toast ALTER COLUMN v SET STORAGE EXTERNAL' >/dev/null
+sql "$SOURCE_PORT" 'CREATE TABLE unchanged_arrays (id int PRIMARY KEY, marker int, v int[])' >/dev/null
+sql "$SOURCE_PORT" 'ALTER TABLE unchanged_arrays ALTER COLUMN v SET STORAGE EXTERNAL' >/dev/null
+sql "$SOURCE_PORT" 'INSERT INTO unchanged_arrays SELECT 1, 0, array_agg(i ORDER BY i) FROM generate_series(1,4096) AS g(i)' >/dev/null
+sql "$SOURCE_PORT" 'SELECT v FROM unchanged_arrays' >"$TMP/array"
 start_worker
 i=0
 until [ "$(sql "$TARGET_PORT" "SELECT state FROM pg_lisp_subscription_progress WHERE source_slot='unchanged_toast'" 2>/dev/null || true)" = ready ]; do
@@ -70,6 +75,8 @@ until [ "$(sql "$SOURCE_PORT" "SELECT active FROM pg_replication_slots WHERE slo
 done
 slot_floor=$(sql "$SOURCE_PORT" "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='unchanged_toast'")
 sql "$TARGET_PORT" 'ALTER TABLE unchanged_toast ALTER COLUMN v SET STORAGE EXTERNAL' >/dev/null
+# A non-key array can carry the same unchanged marker as external text.
+sql "$SOURCE_PORT" 'UPDATE unchanged_arrays SET marker=1 WHERE id=1' >/dev/null
 awk 'BEGIN { printf "INSERT INTO unchanged_toast VALUES (1, 0, \047"; for (i=0;i<41943040;i++) printf "x"; printf "\047);\n" }' >"$TMP/insert.sql"
 psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$SOURCE_PORT" -U postgres -d postgres -f "$TMP/insert.sql" >/dev/null
 before_update=$(sql "$SOURCE_PORT" 'SELECT pg_current_wal_lsn()')
@@ -106,6 +113,8 @@ stop_worker
 kill "$TARGET_PID"; wait "$TARGET_PID" 2>/dev/null || true; TARGET_PID=
 start_target
 [ "$(sql "$TARGET_PORT" 'SELECT marker, length(v) FROM unchanged_toast WHERE id=4')" = '2|41943040' ]
+sql "$TARGET_PORT" 'SELECT v FROM unchanged_arrays WHERE id=1 AND marker=1' >"$TMP/array-after-restart"
+cmp "$TMP/array" "$TMP/array-after-restart"
 [ "$(sql "$TARGET_PORT" 'SELECT v IS NULL FROM unchanged_toast WHERE id=2')" = t ]
 [ "$(sql "$TARGET_PORT" 'SELECT marker, v FROM unchanged_toast WHERE id=3')" = '3|same transaction' ]
 start_worker

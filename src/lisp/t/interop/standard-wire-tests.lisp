@@ -46,7 +46,7 @@
            (multiple-value-bind (kind bytes) (pg::pg-client-frame stream)
              (case kind
                (#\c (incf copydone))
-               (#\C (push (pg::pg-client-cstring bytes 0) tags))
+               (#\C (push (pg::read-wire-cstring bytes 0) tags))
                (#\d nil)
                (#\Z (ok (= (char-code #\I) (aref bytes 0))) (return))
                (otherwise (error "unexpected CopyDone response ~a" kind)))))

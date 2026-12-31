@@ -157,6 +157,31 @@ IDENTIFY_SYSTEM"))
           (rove:ok (zerop (length (logical-binary-bytea-data (aref tuple 0)))))
           (rove:ok (null (aref tuple 1)))))))
 
+(rove:deftest subscriber-and-publisher-agree-on-unchanged-fields
+    (let ((tuple #("7" :unchanged-toast)))
+      (dolist (type +logical-replication-types+)
+        (let* ((oid (pgoutput-type-oid type))
+               (id (make-pgoutput-column :name "id" :type-oid 23 :key-p t))
+               (value (make-pgoutput-column :name "body" :type-oid oid))
+               (relation (make-pgoutput-relation :name "t" :columns (list id value)))
+               (change (make-logical-change
+                        :kind :update :key-attnums '(1)
+                        :columns (list (list :attnum 1 :type :int4) (list :attnum 2 :type type))
+                        :new-values (vector 7 +logical-unchanged-toast+))))
+          (let ((accepted (handler-case (progn (logical-validate-unchanged-toast change) t)
+                            (simple-error () nil))))
+            (rove:ok (eq accepted
+                         (handler-case (progn (logical-validate-pgoutput-tuple relation tuple t) t)
+                           (simple-error () nil)))
+                     (symbol-name type)))
+          (rove:ok (rove:signals (logical-validate-pgoutput-tuple relation tuple nil) 'simple-error))))
+      (let* ((value (make-pgoutput-column :name "v" :type-oid 1007))
+             (relation (make-pgoutput-relation :columns (list value))))
+        (rove:ok (logical-validate-pgoutput-tuple relation #(:unchanged-toast) t))
+        (setf (pgoutput-column-type-oid value) 869)
+        (rove:ok (rove:signals (logical-validate-pgoutput-tuple relation #(:unchanged-toast) t)
+                               'simple-error)))))
+
 (rove:deftest test-pgoutput-binary-other-type-selected-versus-skipped
     (let* ((path (merge-pathnames (format nil "pg-binary-other-~d-~d" (sb-posix:getpid) (random 1000000)) (uiop:temporary-directory)))
            (payload #(0 1 98 0 0 0 1 42))
