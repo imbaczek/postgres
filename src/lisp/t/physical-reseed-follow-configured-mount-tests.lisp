@@ -263,10 +263,7 @@
                              :complete t)
                        :stream out :readably t))
               (format t "~%CONFIGURED-MOUNT-CHILD-PASS~%"))))
-    (let ((*package* (find-package :cl-user))
-          (*print-length* nil) (*print-level* nil) (*print-readably* t))
-      (append (butlast (retirement-intent-test-child-arguments nil nil cache nil) 2)
-              (list "--eval" (write-to-string form))))))
+    (physical-suite-child-arguments cache form)))
 
 (defun run-configured-mount-child (root &optional (timeout 1200))
   (let* ((cache (merge-pathnames "cache/" root))

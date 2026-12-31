@@ -60,37 +60,24 @@
       (reseed-main-native-dispose client))))
 
 (defun reseed-main-native-arguments (root socket port cache hot-standby)
-  (let* ((directories (remove-duplicates
-                       (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
-                       :test #'equal))
-         (registry `(:source-registry
-                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
-                     :ignore-inherited-configuration))
-         (argv (list "pg-lisp" "-D" (namestring root) "-p" (write-to-string port)
-                     "--control-socket" (namestring socket)
-                     "-c" (if hot-standby "hot_standby=on" "hot_standby=off")))
-         (forms
-           (list
-            '(require :asdf)
-            `(asdf:initialize-source-registry ',registry)
-            `(asdf:initialize-output-translations
-              '(:output-translations (t ,(namestring (or *physical-test-plain-cache* cache))) :ignore-inherited-configuration))
-            '(asdf:load-system "pg")
-            `(let ((cl-user::reseed-main-worker-start (symbol-function 'pg::start-postmaster-recovery-workers)))
-               (setf (symbol-function 'pg::start-postmaster-recovery-workers)
-                     (lambda ()
-                       (unwind-protect
-                            (progn
-                              (pg::physical-restartpoint-start-worker)
-                              (pg::physical-promotion-start-worker)
-                              (format t "~%RESEED-MAIN-NATIVE-NETWORK-WORKERS-ISOLATED ~d~%" (sb-posix:getpid))
-                              (finish-output))
-                         (setf (symbol-function 'pg::start-postmaster-recovery-workers) cl-user::reseed-main-worker-start))))
-               (let ((sb-ext:*posix-argv* ',argv))
-                 (pg::main))))))
-    (let ((*package* (find-package :cl-user)) (*print-length* nil) (*print-level* nil))
-      (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-              (loop for form in forms append (list "--eval" (write-to-string form :readably t)))))))
+  (let ((argv (list "pg-lisp" "-D" (namestring root) "-p" (write-to-string port)
+                    "--control-socket" (namestring socket)
+                    "-c" (if hot-standby "hot_standby=on" "hot_standby=off"))))
+    (physical-pg-child-arguments
+     cache
+     `(let ((cl-user::reseed-main-worker-start (symbol-function 'pg::start-postmaster-recovery-workers)))
+        (setf (symbol-function 'pg::start-postmaster-recovery-workers)
+              (lambda ()
+                (unwind-protect
+                     (progn
+                       (pg::physical-restartpoint-start-worker)
+                       (pg::physical-promotion-start-worker)
+                       (format t "~%RESEED-MAIN-NATIVE-NETWORK-WORKERS-ISOLATED ~d~%" (sb-posix:getpid))
+                       (finish-output))
+                  (setf (symbol-function 'pg::start-postmaster-recovery-workers) cl-user::reseed-main-worker-start))))
+        (let ((sb-ext:*posix-argv* ',argv))
+          (pg::main)))
+     :test-package nil)))
 
 (deftest reseed-main-native-arguments-reuses-verified-plain-cache
     (let* ((base (uiop:temporary-directory))

@@ -245,33 +245,30 @@
          (check-receipt-effect-syscall-failure root root-fd record case)))))
 
 (defun receipt-test-crash-child-arguments (root point cache marker &optional (operation :receipt))
-  (let* ((arguments (retirement-intent-test-child-arguments root point cache marker))
-         (form
-           `(let ((pg::*physical-reseed-follow-test-hook*
-                    (lambda (event path)
-                      (declare (ignore path))
-                      (when (eq event ,point)
-                        (with-open-file (out ,marker :direction :output :if-exists :error)
-                          (write (list (sb-posix:getpid) ,point) :stream out :readably t))
-                        (format t "~%RECEIPT-CRASH-REACHED ~d ~s~%" (sb-posix:getpid) ,point)
-                        (finish-output)
-                        (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
-                        (error "receipt child SIGKILL returned")))))
-              (format t "~%RETIREMENT-CRASH-CHILD ~d ~s ~s~%" (sb-posix:getpid) ,root ,point)
-              (finish-output)
-              (call-with-retired-startup-test-context
-               ,root
-               (lambda (before after)
-                 (declare (ignore before))
-                 (pg::call-with-physical-reseed-follow-retirement-startup-owner
-                  after
-                  ,(ecase operation
-                     (:receipt '(function pg::physical-reseed-follow-retirement-publish-receipt))
-                     (:receipt-consumption '(function pg::physical-reseed-follow-retirement-consume-receipt))))))
-              (error "receipt child did not reach its crash point"))))
-    (let ((*package* (find-package :cl-user))
-          (*print-length* nil) (*print-level* nil) (*print-readably* t))
-      (append (butlast arguments 2) (list "--eval" (write-to-string form))))))
+  (let ((form
+          `(let ((pg::*physical-reseed-follow-test-hook*
+                   (lambda (event path)
+                     (declare (ignore path))
+                     (when (eq event ,point)
+                       (with-open-file (out ,marker :direction :output :if-exists :error)
+                         (write (list (sb-posix:getpid) ,point) :stream out :readably t))
+                       (format t "~%RECEIPT-CRASH-REACHED ~d ~s~%" (sb-posix:getpid) ,point)
+                       (finish-output)
+                       (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
+                       (error "receipt child SIGKILL returned")))))
+             (format t "~%RETIREMENT-CRASH-CHILD ~d ~s ~s~%" (sb-posix:getpid) ,root ,point)
+             (finish-output)
+             (call-with-retired-startup-test-context
+              ,root
+              (lambda (before after)
+                (declare (ignore before))
+                (pg::call-with-physical-reseed-follow-retirement-startup-owner
+                 after
+                 ,(ecase operation
+                    (:receipt '(function pg::physical-reseed-follow-retirement-publish-receipt))
+                    (:receipt-consumption '(function pg::physical-reseed-follow-retirement-consume-receipt))))))
+             (error "receipt child did not reach its crash point"))))
+    (physical-suite-child-arguments cache form)))
 
 (deftest reseed-receipt-survives-native-process-crashes-at-every-durability-boundary
     (call-with-retired-startup-test-fixture

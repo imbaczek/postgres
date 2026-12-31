@@ -7,12 +7,14 @@
   (asdf:initialize-source-registry
    `(:source-registry (:directory ,root) :ignore-inherited-configuration)))
 
+(defvar *physical-child-verified-cache* (uiop:getenv "PG_LISP_TEST_CHILD_CACHE_EXPECTED"))
+
 (defvar *physical-child-pg-compilations* 0)
 
 (defmethod asdf:perform :before ((operation asdf:compile-op) (component asdf:cl-source-file))
   ;; A strict child must never repair missing or stale compiler output.
   (declare (ignore operation))
-  (when (uiop:getenv "PG_LISP_TEST_CHILD_CACHE_EXPECTED")
+  (when *physical-child-verified-cache*
     (error "Unqualified compilation in physical child for ~a" component))
   (incf *physical-child-pg-compilations*))
 

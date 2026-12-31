@@ -325,34 +325,31 @@
          (ok (= 1 bodies))))))
 
 (defun source-closed-test-crash-child-arguments (root point cache marker)
-  (let* ((arguments (retirement-intent-test-child-arguments root point cache marker))
-         (form
-           `(let ((pg::*pgdata* ,root)
-                  (pg::*physical-reseed-follow-write-limit* 257)
-                  (pg::*physical-reseed-follow-test-hook*
-                    (lambda (event path)
-                      (declare (ignore path))
-                      (when (eq event ,point)
-                        (with-open-file (out ,marker :direction :output :if-exists :error)
-                          (write (list (sb-posix:getpid) ,point) :stream out :readably t))
-                        (format t "~%SOURCE-CLOSED-CRASH-REACHED ~d ~s~%" (sb-posix:getpid) ,point)
-                        (finish-output)
-                        (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
-                        (error "cancellation child SIGKILL returned")))))
-              (pg::call-with-physical-reseed-follow-owner
-               ,root
-               (lambda (owner)
-                 (let* ((record
-                          (pg::call-with-physical-directory-root
-                           owner (lambda (fd directory)
-                                   (declare (ignore directory))
-                                   (pg::physical-reseed-follow-read-at fd "physical-reseed.follow"))))
-                        (receipt (reseed-cancellation-source-parent record :closed :aborted t)))
-                   (pg::physical-reseed-follow-record-cancellation-source-closed owner receipt))))
-              (error "cancellation child did not reach its crash point"))))
-    (let ((*package* (find-package :cl-user))
-          (*print-length* nil) (*print-level* nil) (*print-readably* t))
-      (append (butlast arguments 2) (list "--eval" (write-to-string form))))))
+  (let ((form
+          `(let ((pg::*pgdata* ,root)
+                 (pg::*physical-reseed-follow-write-limit* 257)
+                 (pg::*physical-reseed-follow-test-hook*
+                   (lambda (event path)
+                     (declare (ignore path))
+                     (when (eq event ,point)
+                       (with-open-file (out ,marker :direction :output :if-exists :error)
+                         (write (list (sb-posix:getpid) ,point) :stream out :readably t))
+                       (format t "~%SOURCE-CLOSED-CRASH-REACHED ~d ~s~%" (sb-posix:getpid) ,point)
+                       (finish-output)
+                       (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
+                       (error "cancellation child SIGKILL returned")))))
+             (pg::call-with-physical-reseed-follow-owner
+              ,root
+              (lambda (owner)
+                (let* ((record
+                         (pg::call-with-physical-directory-root
+                          owner (lambda (fd directory)
+                                  (declare (ignore directory))
+                                  (pg::physical-reseed-follow-read-at fd "physical-reseed.follow"))))
+                       (receipt (reseed-cancellation-source-parent record :closed :aborted t)))
+                  (pg::physical-reseed-follow-record-cancellation-source-closed owner receipt))))
+             (error "cancellation child did not reach its crash point"))))
+    (physical-suite-child-arguments cache form)))
 
 (deftest reseed-source-closed-recovers-sigkill-cuts-in-fresh-images
     (with-physical-child-cache (cache cache-root)

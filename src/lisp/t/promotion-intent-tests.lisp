@@ -184,28 +184,10 @@
 
 (defun run-promotion-handoff-child (root driver boundary kind &key (form-builder #'promotion-handoff-child-form) cache)
   ;; Strict runs supply a plain compiler cache; the child remains a fresh image.
-  (let* ((cache (or *physical-test-plain-cache* cache (merge-pathnames "cache/" driver)))
+  (let* ((cache (or cache (merge-pathnames "cache/" driver)))
          (marker (merge-pathnames "result" driver))
          (log (merge-pathnames "child.log" driver))
-         (directories
-           (remove-duplicates
-            (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
-            :test #'equal))
-         (registry `(:source-registry
-                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
-                     :ignore-inherited-configuration))
-         (forms (list '(require :asdf)
-                      `(asdf:initialize-source-registry ',registry)
-                      `(asdf:initialize-output-translations
-                        '(:output-translations (t ,(namestring cache)) :ignore-inherited-configuration))
-                      '(asdf:load-system "pg")
-                      '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))
-                      (funcall form-builder root marker boundary kind)))
-         (arguments
-           (let ((*package* (find-package :cl-user))
-                 (*print-length* nil) (*print-level* nil) (*print-readably* t))
-             (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-                     (loop for form in forms append (list "--eval" (write-to-string form))))))
+         (arguments (physical-pg-child-arguments cache (funcall form-builder root marker boundary kind)))
          (process nil))
     (unwind-protect
          (progn

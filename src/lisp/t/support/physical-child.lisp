@@ -17,6 +17,58 @@
   ;; compile of the identical pinned source and runtime.
   nil)
 
+(defun physical-child-output-translations (cache)
+  "Keep a child's FASLs separate from user and Quicklisp output."
+  (unless (uiop:absolute-pathname-p cache) (error "physical child cache must be absolute"))
+  (list :output-translations (list t (namestring (uiop:ensure-directory-pathname cache)))
+        :ignore-inherited-configuration))
+
+(defun physical-child-print-form (form)
+  "Print each argument in the namespace where SBCL will read it.
+The pretty printer can lose sharing within the generated SETF forms."
+  (let ((*package* (find-package :cl-user))
+        (*print-length* nil) (*print-level* nil) (*print-readably* t)
+        (*print-pretty* nil) (*print-circle* t))
+    (write-to-string form)))
+
+(defun physical-child-eval-arguments (forms)
+  "Use separate --eval arguments so packages exist before symbols are read."
+  (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
+          (loop for form in forms
+                append (list "--eval" (physical-child-print-form form)))))
+
+(defun physical-suite-child-arguments (cache form)
+  "A child using test helpers needs the entire suite and its own private FASLs."
+  (let* ((directories
+           (remove-duplicates
+            (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
+            :test #'equal))
+         (registry `(:source-registry
+                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
+                     :ignore-inherited-configuration)))
+    (physical-child-eval-arguments
+     (list '(require :asdf)
+           `(asdf:initialize-source-registry ',registry)
+           `(asdf:initialize-output-translations ',(physical-child-output-translations cache))
+           '(asdf:load-system "pg-physical-tests")
+           form))))
+
+(defun physical-pg-child-arguments (cache form &key before-load (test-package t))
+  "Ordinary PG can use the runner's strict cache. A pre-load compiler policy
+must use its own scratch directory. The test package stub holds symbols in
+mock forms without loading Rove or the physical test suite."
+  (let* ((strict (and (null before-load) *physical-test-plain-cache*))
+         (translations (physical-child-output-translations (or strict cache))))
+    (physical-child-eval-arguments
+     (append
+      (list '(require :asdf)
+            `(asdf:initialize-output-translations ',translations)
+            `(defvar cl-user::*physical-child-verified-cache* ,(not (null strict))))
+      before-load
+      (list `(load ,(asdf:system-relative-pathname "pg" "t/physical-child-boot.lisp")))
+      (when test-package (list '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))))
+      (list form)))))
+
 (defun physical-test-child-command (command &optional scratch)
   ;; Pass environment entries as literal arguments and retain a fresh child.
   (unless (and (consp command) (list-length command)
@@ -26,18 +78,12 @@
     (error "physical test children require an argument list, not a shell command"))
   (let ((cache (or *physical-test-plain-cache* scratch)))
     (unless cache (return-from physical-test-child-command command))
-    (unless (uiop:absolute-pathname-p cache) (error "physical child cache must be absolute"))
-    (let ((*print-length* nil) (*print-level* nil) (*print-readably* t)
-                               (*package* (find-package :cl-user)))
-      (list* "env"
-             (concatenate 'string "ASDF_OUTPUT_TRANSLATIONS="
-                          (write-to-string
-                           (list :output-translations
-                                 (list t (namestring (uiop:ensure-directory-pathname cache)))
-                                 :ignore-inherited-configuration)))
-             (if *physical-test-plain-cache*
-                 (cons "PG_LISP_TEST_CHILD_CACHE_EXPECTED=1" command)
-                 command)))))
+    (list* "env"
+           (concatenate 'string "ASDF_OUTPUT_TRANSLATIONS="
+                        (physical-child-print-form (physical-child-output-translations cache)))
+           (if *physical-test-plain-cache*
+               (cons "PG_LISP_TEST_CHILD_CACHE_EXPECTED=1" command)
+               command))))
 
 (defmacro with-physical-child-cache ((cache &optional (root (gensym "ROOT"))) &body body)
   "Keep any fallback compiler output private for this head's crash and restart cases."

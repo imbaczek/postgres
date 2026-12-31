@@ -1,33 +1,17 @@
 (in-package #:pg-physical-tests)
 
-(defun configured-cancellation-test-child-arguments (root cut cache marker form)
-  (let* ((*package* (find-package :cl-user))
-         (*print-length* nil) (*print-level* nil) (*print-readably* t)
-         ;; SBCL pretty printing can corrupt a shared SETF form on readback.
-         (*print-pretty* nil) (*print-circle* t)
-         (arguments (retirement-intent-test-child-arguments root cut cache marker))
-         (old-load (write-to-string '(asdf:load-system "pg-physical-tests")))
-         ;; Child mocks need PG, while the driver keeps the test suite loaded.
-         (new-load (write-to-string '(asdf:load-system "pg"))))
-    (unless (= 1 (count old-load arguments :test #'string=))
-      (error "configured cancellation child lacks its expected system load"))
-    (append (substitute new-load old-load (butlast arguments 2) :test #'string=)
-            (list "--eval" "(make-package \"PG-PHYSICAL-TESTS\" :use '(\"CL\"))"
-                  "--eval" (write-to-string form)))))
-
 (cl-spec:defproperty configured-cancellation-child-printing-preserves-shared-forms
     ((pretty boolean) (circle boolean) (downcase boolean))
-  (:about configured-cancellation-test-child-arguments)
+  (:about physical-pg-child-arguments)
   (:trials (:normal 100))
   (let* ((*print-pretty* pretty) (*print-circle* circle)
                                  (*print-case* (if downcase :downcase :upcase))
                                  (*read-eval* nil)
                                  (binding (list 'source-live nil))
                                  (form (list 'let (list binding) (cons 'setf binding)))
-                                 (arguments (configured-cancellation-test-child-arguments
-                                             (pathname "/tmp/native-print-probe/") :before-follow-rename
-                                             (pathname "/tmp/native-print-probe/cache/") (pathname "/tmp/native-print-probe/marker") form)))
-    (equal form (read-from-string (car (last arguments))))))
+                                 (arguments (physical-pg-child-arguments #p"/tmp/native-print-probe/cache/" form))
+                                 (copy (read-from-string (car (last arguments)))))
+    (and (equal form copy) (eq (first (second copy)) (rest (third copy))))))
 
 (deftest generated-configured-cancellation-child-printing-contract
     (let ((result
@@ -204,43 +188,42 @@
            (pg::physical-reseed-follow-decode
             (lineage-test-bytes (merge-pathnames "physical-reseed.follow" root))))))
   (let ((evidence-path (pathname (concatenate 'string (namestring marker) ".evidence"))))
-    (configured-cancellation-test-child-arguments
-     root cut cache marker
-     `(let ((pg::*pgdata* ,root))
-        (assert (equal (truename (asdf:system-source-directory "pg"))
-                       ,(truename (asdf:system-source-directory "pg"))))
-        ,(configured-cancellation-test-source-form
-          phase candidate
-          `(let ((pg::*physical-reseed-follow-write-limit* 257)
-                 (pg::*physical-reseed-follow-test-hook*
-                   (lambda (event path)
-                     (declare (ignore path))
-                     (let ((authority pg::*physical-reseed-follow-cancellation-authority*))
-                       (when (and (eq event ,cut)
-                                  (pg::physical-reseed-follow-cancellation-authority-p authority)
-                                  (eq ,phase (getf (getf (pg::physical-reseed-follow-cancellation-authority-candidate
-                                                          authority) :cancellation) :phase)))
-                         (assert (equal ',candidate
-                                        (pg::physical-reseed-follow-cancellation-authority-candidate authority)))
-                         (let ((source-evidence (list connections identities (reverse events) (not source-live))))
-                           (assert (equal ',(configured-cancellation-test-source-evidence phase t) source-evidence))
-                           ;; Keep the inherited crash marker format and record source evidence separately.
-                           (with-open-file (output ,marker :direction :output :if-exists :error)
-                             (with-standard-io-syntax
-                               (write (list (sb-posix:getpid) ,cut) :stream output)))
-                           (with-open-file (output ,evidence-path :direction :output :if-exists :error)
-                             (with-standard-io-syntax
-                               (write (list (sb-posix:getpid) ,cut ,phase source-evidence) :stream output)))
-                           (format t "~%CONFIGURED-CANCELLATION-CRASH-REACHED ~d ~s ~s ~s~%"
-                                   (sb-posix:getpid) ,cut ,phase source-evidence)
-                           (finish-output))
-                         (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
-                         (error "configured cancellation child SIGKILL returned"))))))
-             (pg::call-with-physical-reseed-follow-cancellation-owner
-              ,root
-              (lambda (owner)
-                ,(configured-cancellation-test-native-action phase candidate 'owner)))))
-        (error "configured cancellation child did not reach its crash point")))))
+    (physical-pg-child-arguments cache
+                                 `(let ((pg::*pgdata* ,root))
+                                    (assert (equal (truename (asdf:system-source-directory "pg"))
+                                                   ,(truename (asdf:system-source-directory "pg"))))
+                                    ,(configured-cancellation-test-source-form
+                                      phase candidate
+                                      `(let ((pg::*physical-reseed-follow-write-limit* 257)
+                                             (pg::*physical-reseed-follow-test-hook*
+                                               (lambda (event path)
+                                                 (declare (ignore path))
+                                                 (let ((authority pg::*physical-reseed-follow-cancellation-authority*))
+                                                   (when (and (eq event ,cut)
+                                                              (pg::physical-reseed-follow-cancellation-authority-p authority)
+                                                              (eq ,phase (getf (getf (pg::physical-reseed-follow-cancellation-authority-candidate
+                                                                                      authority) :cancellation) :phase)))
+                                                     (assert (equal ',candidate
+                                                                    (pg::physical-reseed-follow-cancellation-authority-candidate authority)))
+                                                     (let ((source-evidence (list connections identities (reverse events) (not source-live))))
+                                                       (assert (equal ',(configured-cancellation-test-source-evidence phase t) source-evidence))
+                                                       ;; Keep the inherited crash marker format and record source evidence separately.
+                                                       (with-open-file (output ,marker :direction :output :if-exists :error)
+                                                         (with-standard-io-syntax
+                                                           (write (list (sb-posix:getpid) ,cut) :stream output)))
+                                                       (with-open-file (output ,evidence-path :direction :output :if-exists :error)
+                                                         (with-standard-io-syntax
+                                                           (write (list (sb-posix:getpid) ,cut ,phase source-evidence) :stream output)))
+                                                       (format t "~%CONFIGURED-CANCELLATION-CRASH-REACHED ~d ~s ~s ~s~%"
+                                                               (sb-posix:getpid) ,cut ,phase source-evidence)
+                                                       (finish-output))
+                                                     (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
+                                                     (error "configured cancellation child SIGKILL returned"))))))
+                                         (pg::call-with-physical-reseed-follow-cancellation-owner
+                                          ,root
+                                          (lambda (owner)
+                                            ,(configured-cancellation-test-native-action phase candidate 'owner)))))
+                                    (error "configured cancellation child did not reach its crash point")))))
 
 (defun configured-cancellation-test-recovery-child-form
     (root cut candidate marker &optional (phase :pending))
@@ -297,7 +280,7 @@
 
 (defun run-configured-cancellation-test-recovery-child (root cut candidate cache marker log &optional (phase :pending))
   (let* ((form (configured-cancellation-test-recovery-child-form root cut candidate marker phase))
-         (arguments (configured-cancellation-test-child-arguments root cut cache marker form))
+         (arguments (physical-pg-child-arguments cache form))
          (stage (configured-cancellation-test-cut-stage cut))
          (checks (if (member stage '(:absent :partial)) 7 6))
          (source-evidence

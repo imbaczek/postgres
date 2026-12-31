@@ -71,3 +71,23 @@
         (ok (not (zerop (second status))))
         (ok (search "Unqualified compilation in physical child" (uiop:read-file-string log)))
         (ok (null (directory (merge-pathnames "**/*.fasl" cache)))))))
+
+(deftest physical-child-load-policy-isolates-special-compilations
+    (let ((*physical-test-plain-cache* #p"/verified/")
+          (private #p"/private/")
+          (*read-eval* nil)
+          (*package* (find-package :cl-user)))
+      (flet ((translations (arguments)
+               (loop for (flag expression) on (nthcdr 4 arguments) by #'cddr
+                     for form = (read-from-string expression)
+                     when (and (string= flag "--eval")
+                               (eq (first form) 'asdf:initialize-output-translations))
+                       return (second (second form)))))
+        (ok (equal (physical-child-output-translations *physical-test-plain-cache*)
+                   (translations (physical-pg-child-arguments private '(values)))))
+        (ok (equal (physical-child-output-translations private)
+                   (translations
+                    (physical-pg-child-arguments
+                     private '(values) :before-load '((declaim (notinline sb-posix:close)))))))
+        (ok (equal (physical-child-output-translations private)
+                   (translations (physical-suite-child-arguments private '(values))))))))

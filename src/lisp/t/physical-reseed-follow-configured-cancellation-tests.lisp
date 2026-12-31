@@ -1089,27 +1089,10 @@
 (defun run-configured-cancellation-receive-close-child (root driver kind cache)
   (let* ((marker (merge-pathnames (format nil "~(~a~).result" kind) driver))
          (log (merge-pathnames (format nil "~(~a~).log" kind) driver))
-         (directories
-           (remove-duplicates
-            (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
-            :test #'equal))
-         (registry `(:source-registry
-                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
-                     :ignore-inherited-configuration))
-         (forms (list '(require :asdf)
-                      `(asdf:initialize-source-registry ',registry)
-                      `(asdf:initialize-output-translations
-                        '(:output-translations (t ,(namestring cache)) :ignore-inherited-configuration))
-                      '(require :sb-posix)
-                      '(declaim (notinline sb-posix:close))
-                      '(asdf:load-system "pg")
-                      '(make-package "PG-PHYSICAL-TESTS" :use '("CL"))
-                      (configured-cancellation-receive-close-child-form root marker kind)))
          (arguments
-           (let ((*package* (find-package :cl-user))
-                 (*print-length* nil) (*print-level* nil) (*print-readably* t))
-             (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-                     (loop for form in forms append (list "--eval" (write-to-string form))))))
+           (physical-pg-child-arguments
+            cache (configured-cancellation-receive-close-child-form root marker kind)
+            :before-load '((require :sb-posix) (declaim (notinline sb-posix:close)))))
          (process nil))
     (unwind-protect
          (progn

@@ -59,50 +59,34 @@
           (ok (not (reseed-activation-layout-facts-equal-p before (retirement-intent-test-nonjournal-facts root))))))))
 
 (defun retirement-intent-test-child-arguments (root point cache marker &optional (operation :initial))
-  (let* ((directories
-           (remove-duplicates
-            (remove nil (mapcar #'asdf:system-source-directory (asdf:already-loaded-systems)))
-            :test #'equal))
-         (registry `(:source-registry
-                     ,@(mapcar (lambda (directory) `(:directory ,directory)) directories)
-                     :ignore-inherited-configuration))
-         (forms
-           (list
-            '(require :asdf)
-            `(asdf:initialize-source-registry ',registry)
-            `(asdf:initialize-output-translations
-              '(:output-translations (t ,(namestring cache)) :ignore-inherited-configuration))
-            '(asdf:load-system "pg-physical-tests")
-            `(let ((pg::*physical-reseed-follow-test-hook*
-                     (lambda (event path)
-                       (declare (ignore path))
-                       (when (eq event ,point)
-                         (with-open-file (out ,marker :direction :output :if-exists :error)
-                           (write (list (sb-posix:getpid) ,point) :stream out :readably t))
-                         (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
-                         (error "retirement child SIGKILL returned")))))
-               (format t "~%RETIREMENT-CRASH-CHILD ~d ~s ~s~%" (sb-posix:getpid) ,root ,point)
-               (finish-output)
-               (call-with-retirement-intent-published-owner
-                ,root
-                (lambda (owner directory root-fd snapshot)
-                  (declare (ignore directory))
-                  (let* ((record (getf snapshot :record))
-                         (candidate
-                           (pg::physical-reseed-follow-retirement-next-record
-                            record (pg::physical-reseed-follow-retirement-next-reference root-fd record)))
-                         (pg::*physical-reseed-follow-write-limit*
-                           (ceiling (length (pg::physical-reseed-follow-image candidate)) 2)))
-                    ,(ecase operation
-                       (:initial '(pg::physical-reseed-follow-retirement-publish-initial owner))
-                       (:archive '(pg::physical-reseed-follow-retirement-archive-install owner))
-                       (:attempt '(pg::physical-reseed-follow-retirement-archive-attempt owner))
-                       (:terminal '(pg::physical-reseed-follow-retirement-publish-terminal owner))))))
-               (error "retirement child did not reach its crash point")))))
-    (let ((*package* (find-package :cl-user))
-          (*print-length* nil) (*print-level* nil) (*print-readably* t))
-      (append '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-              (loop for form in forms append (list "--eval" (write-to-string form)))))))
+  (physical-suite-child-arguments
+   cache
+   `(let ((pg::*physical-reseed-follow-test-hook*
+            (lambda (event path)
+              (declare (ignore path))
+              (when (eq event ,point)
+                (with-open-file (out ,marker :direction :output :if-exists :error)
+                  (write (list (sb-posix:getpid) ,point) :stream out :readably t))
+                (sb-posix:kill (sb-posix:getpid) sb-posix:sigkill)
+                (error "retirement child SIGKILL returned")))))
+      (format t "~%RETIREMENT-CRASH-CHILD ~d ~s ~s~%" (sb-posix:getpid) ,root ,point)
+      (finish-output)
+      (call-with-retirement-intent-published-owner
+       ,root
+       (lambda (owner directory root-fd snapshot)
+         (declare (ignore directory))
+         (let* ((record (getf snapshot :record))
+                (candidate
+                  (pg::physical-reseed-follow-retirement-next-record
+                   record (pg::physical-reseed-follow-retirement-next-reference root-fd record)))
+                (pg::*physical-reseed-follow-write-limit*
+                  (ceiling (length (pg::physical-reseed-follow-image candidate)) 2)))
+           ,(ecase operation
+              (:initial '(pg::physical-reseed-follow-retirement-publish-initial owner))
+              (:archive '(pg::physical-reseed-follow-retirement-archive-install owner))
+              (:attempt '(pg::physical-reseed-follow-retirement-archive-attempt owner))
+              (:terminal '(pg::physical-reseed-follow-retirement-publish-terminal owner))))))
+      (error "retirement child did not reach its crash point"))))
 
 (defun run-retirement-intent-test-crash-child
     (root point cache marker &key (timeout 300) (operation :initial) argument-builder
