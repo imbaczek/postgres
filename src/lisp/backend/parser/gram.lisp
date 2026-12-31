@@ -3697,13 +3697,6 @@ Qualified names use catalog cast syntax, with admission checked against the heap
           (ereport "42883" "operator ~a.~a does not exist" schema name))
         (if (string= name "!=") "<>" name)))))
 
-(defun like-operator-p (operator)
-  (member operator '("~~" "!~~" "~~*" "!~~*") :test #'string=))
-
-(defun pattern-comparison-operator-p (operator)
-  (or (like-operator-p operator) (regex-operator-p operator)
-      (string= operator "^@")))
-
 (defun parse-concatenation (p)
   "Parse generic operators at gram.y's left-associative Op precedence.
 Arithmetic binds more tightly; comparison and boolean operators bind less tightly."

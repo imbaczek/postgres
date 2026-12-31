@@ -2,11 +2,7 @@
 
 (in-package #:pg)
 
-;; Query analysis can enter routine planning, which analyzes the body in
-;; its own scope. These are the recursive entry points for that analysis.
-(declaim (ftype (function (t &optional t) *) prepare-select-internal)
-         (ftype (function (t) *) plan-select-query)
-         (ftype (function (t t) *) validate-plpgsql-block))
+(declaim (ftype (function (t t) *) validate-plpgsql-block))
 
 (defun parse-scalar-sql-routine-statements (source &optional procedure-p)
   "Check admitted SQL body statements and the final result required by functions."
@@ -151,11 +147,11 @@ still rejects LIMIT and OFFSET to preserve routine replacement behavior."
                                 (and execution-p (scalar-select-keeps-row-p key value))))
                (simple-scalar-expression-p (getf (first targets) :expr)))
       (with-sql-routine-analysis (routine input-collation)
-        ;; Index validation already holds the writer lock. The admitted
-        ;; SELECT has no sources or plan-dependent expression nodes.
+        ;; Preserve catalog admission for ordinary callers. Index validation
+        ;; already holds the write lock. Neither needs a physical plan.
         (let* ((query (if (sb-thread:holding-mutex-p *write-lock*)
                           (prepare-select-internal statement)
-                          (query-plan-prepared (plan-select-query statement))))
+                          (prepare-select statement)))
                (prepared (getf query :targets))
                (expression (getf (first prepared) :expr)))
           (when (simple-scalar-expression-p expression t)

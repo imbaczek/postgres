@@ -2428,31 +2428,6 @@ and mixed numbers widen as in parse_oper.c."
     (list :binop operator (first operands) (second operands) :type :bool :typmod -1
           :indeterminate-collation-p (eql (scalar-comparison-collation left right operands) 0))))
 
-(defun sql-array-predicate (operator left right &optional indeterminate-collation-p)
-  "Match array_contain_compare: NULL elements never match, and dimensions are ignored."
-  (check-sql-array-element-comparison left right nil)
-  (let* ((subset (if (string= operator "@>") right left))
-         (superset (if (string= operator "@>") left right))
-         (candidates (sql-array-elements superset))
-         (acl-p (eq (sql-array-element-type-id subset) :aclitem)))
-    (let ((elements (sql-array-elements subset))
-          (overlap-p (string= operator "&&")))
-      (flet ((matches-p (item)
-               (and (not (eq item +null+))
-                    (loop for candidate across candidates for index from 1
-                          when (zerop (logand index 4095)) do (check-for-interrupts)
-                            thereis (and (not (eq candidate +null+))
-                                         (progn
-                                           (when indeterminate-collation-p
-                                             (report-indeterminate-comparison-collation operator))
-                                           (or (eql item candidate)
-                                               (if acl-p (sql-aclitem-equal-p item candidate)
-                                                   (sql-compare "=" item candidate)))))))))
-        (loop for item across elements for index from 1
-              when (zerop (logand index 4095)) do (check-for-interrupts)
-                when (eq (matches-p item) overlap-p) do (return overlap-p)
-                  finally (return (not overlap-p)))))))
-
 (defun comparison-parameter-type (other)
   "Choose a type for an unknown comparison input.
 For types with same-type comparison operators, binary_oper_exact assumes
@@ -2696,21 +2671,6 @@ the known operand's type. VARCHAR comparisons use the TEXT operator."
                                          (expr-type result))
                :type (expr-type result) :typmod (expr-typmod result))
          (list left right))))))
-
-(defun eval-nullif-expression (expression environment)
-  "Evaluate each operand once, returning the first unless equality is true."
-  (let* ((left (eval-expr (second expression) environment))
-         (right (eval-expr (third expression) environment))
-         (type (expr-type expression))
-         (comparison-type (getf (cdddr expression) :comparison-left-type))
-         (comparison-left (if (eq type comparison-type) left
-                              (sql-cast-value left type comparison-type -1))))
-    (let* ((right-type (expr-type (third expression)))
-           (same (if (mixed-datetime-comparison-p comparison-type right-type)
-                     (sql-strict-let ((a comparison-left) (b right))
-                       (zerop (sql-mixed-datetime-compare a b comparison-type right-type)))
-                     (sql-compare "=" comparison-left right))))
-      (if (eq t same) +null+ left))))
 
 (defun distinctness-operator-p (operator)
   "Recognize the null-safe equality operators represented as binary nodes."
@@ -3120,9 +3080,6 @@ The original typed operands retain their collation through internal casts."
      (list :simple-case input searched :type (expr-type searched) :typmod (expr-typmod searched))
      (list searched))))
 
-(defvar *simple-case-value* nil
-  "Evaluation value of the innermost simple CASE test placeholder.")
-
 (defun analyze-array-literal (expression scope &optional target-element)
   (let* ((raw-items (second expression))
          (items (mapcar (lambda (item)
@@ -3215,52 +3172,6 @@ The original typed operands retain their collation through internal casts."
        (list :array-subscript array indices :type element-type :typmod (expr-typmod array))
        (list array)))))
 
-(defun eval-jsonb-subscript-path (indices env)
-  "Evaluate the path operands in order and render integer indices as JSONB path text."
-  (map 'vector (lambda (index)
-                 (let ((value (eval-expr index env)))
-                   (if (integerp value) (format nil "~d" value) value)))
-       indices))
-
-(defun eval-jsonb-subscript-assignment (expression env)
-  "Evaluate a JSONB subscript store, including SQL NULL sources and values."
-  (let* ((source (eval-expr (second expression) env))
-         (indices (third expression))
-         (path (eval-jsonb-subscript-path indices env)))
-    (when (find +null+ path)
-      (ereport "22004" "jsonb subscript in assignment must not be null"))
-    (let ((replacement (eval-expr (fourth expression) env)))
-      (sql-jsonb-set
-       (if (eq source +null+)
-           (make-sql-jsonb (if (eq (expr-type (first indices)) :int4) #() (list :object)))
-           source)
-       path
-       (if (eq replacement +null+) (make-sql-jsonb :json-null) replacement)
-       t :subscript-p t))))
-
-(defun eval-array-subscript (expression env)
-  "Read an array element or a JSONB path."
-  (let ((array (eval-expr (second expression) env)))
-    (when (eq array +null+) (return-from eval-array-subscript +null+))
-    (when (eq (expr-type (second expression)) :jsonb)
-      ;; jsonb_subscript_fetch uses the same path lookup as the #> operator.
-      (return-from eval-array-subscript
-        (sql-json-path-extract
-         array (eval-jsonb-subscript-path (third expression) env) t nil)))
-    (let* ((indices (mapcar (lambda (index) (eval-expr index env)) (third expression)))
-           (dimensions (sql-array-dimensions array))
-           (bounds (sql-array-lower-bounds array))
-           (offset 0))
-      (unless (and (= (length indices) (length dimensions))
-                   (notany (lambda (index) (eq index +null+)) indices))
-        (return-from eval-array-subscript +null+))
-      (loop for index in indices for dimension in dimensions for lower in bounds
-            for relative = (- index lower)
-            do (unless (<= 0 relative (1- dimension))
-                 (return-from eval-array-subscript +null+))
-               (setf offset (+ (* offset dimension) relative)))
-      (aref (sql-array-elements array) offset))))
-
 (defun analyze-array-slice (expression scope)
   "Resolve slice bounds while retaining omitted bounds."
   (let ((array (analyze-array-subscript-container (second expression) scope)))
@@ -3276,169 +3187,6 @@ The original typed operands retain their collation through internal casts."
       (inherit-expression-collation
        (list :array-slice array bounds :type (expr-type array) :typmod (expr-typmod array))
        (list array)))))
-
-(defun eval-array-slice (expression env)
-  "Return a clipped array slice with fresh one-based dimensions."
-  (let ((array (eval-expr (second expression) env)))
-    (when (eq array +null+) (return-from eval-array-slice +null+))
-    (let* ((specs (third expression))
-           (uppers (mapcar (lambda (pair) (when (second pair) (eval-expr (second pair) env))) specs))
-           (lowers (mapcar (lambda (pair) (when (first pair) (eval-expr (first pair) env))) specs))
-           (dimensions (sql-array-dimensions array))
-           (bounds (sql-array-lower-bounds array))
-           (element-type (sql-array-element-type-id array))
-           (empty (lambda () (make-sql-array :element-type-id element-type
-                                             :elements #() :dimensions nil :lower-bounds nil))))
-      (when (or (member +null+ uppers) (member +null+ lowers))
-        (return-from eval-array-slice +null+))
-      (when (or (null dimensions) (> (length specs) (length dimensions)))
-        (return-from eval-array-slice (funcall empty)))
-      (let ((starts nil) (sizes nil))
-        (loop for dim in dimensions for base in bounds for i from 0
-              for low = (or (nth i lowers) base)
-              for high = (or (nth i uppers) (+ base dim -1))
-              for start = (max low base)
-              for end = (min high (+ base dim -1))
-              do (when (> start end) (return-from eval-array-slice (funcall empty)))
-                 (push (- start base) starts)
-                 (push (1+ (- end start)) sizes))
-        (setf starts (nreverse starts) sizes (nreverse sizes))
-        (let* ((count (reduce #'* sizes :initial-value 1))
-               (result (make-array count))
-               (source (sql-array-elements array))
-               (reverse-dimensions (reverse dimensions))
-               (reverse-sizes (reverse sizes))
-               (reverse-starts (reverse starts)))
-          (dotimes (index count)
-            (when (zerop (mod index 4096)) (check-for-interrupts))
-            (let ((remainder index) (offset 0) (stride 1))
-              (loop for dimension in reverse-dimensions
-                    for size in reverse-sizes for start in reverse-starts
-                    do (multiple-value-bind (quotient coordinate) (floor remainder size)
-                         (incf offset (* (+ start coordinate) stride))
-                         (setf remainder quotient stride (* stride dimension))))
-              (setf (aref result index) (aref source offset))))
-          (make-sql-array :element-type-id element-type :elements result
-                          :dimensions sizes :lower-bounds (make-list (length sizes) :initial-element 1)))))))
-
-(defun eval-array-assignment (expression env)
-  "Assign an element without mutating the input array or its element vector."
-  (let* ((array (eval-expr (second expression) env))
-         (indices (mapcar (lambda (index) (eval-expr index env)) (third expression))))
-    (when (member +null+ indices)
-      (ereport "22004" "array subscript in assignment must not be null"))
-    (let* ((value (eval-expr (fourth expression) env))
-           (element-type (sql-array-element-type (expr-type expression)))
-           (dimensions (unless (eq array +null+) (sql-array-dimensions array)))
-           (bounds (unless (eq array +null+) (sql-array-lower-bounds array))))
-      (when (null dimensions)
-        (when (member #x7fffffff indices)
-          (ereport "54000" "array subscript out of range"))
-        (return-from eval-array-assignment
-          (make-sql-array :element-type-id element-type :elements (vector value)
-                          :dimensions (make-list (length indices) :initial-element 1)
-                          :lower-bounds (copy-list indices))))
-      (unless (= (length indices) (length dimensions))
-        (ereport "2202E" "wrong number of array subscripts"))
-      (if (= (length dimensions) 1)
-          (let* ((old-lower (first bounds)) (old-size (first dimensions))
-                                            (index (first indices))
-                                            (new-lower (min old-lower index))
-                                            (new-upper (max (+ old-lower old-size -1) index))
-                                            (size (1+ (- new-upper new-lower))))
-            (when (or (> size +max-varlena-array-elements+) (> size #x7fffffff)
-                      (= new-upper #x7fffffff))
-              (ereport "54000" "array size exceeds the maximum allowed"))
-            (let ((result (make-array size :initial-element +null+)))
-              (replace result (sql-array-elements array) :start1 (- old-lower new-lower))
-              (setf (aref result (- index new-lower)) value)
-              (make-sql-array :element-type-id element-type :elements result
-                              :dimensions (list size) :lower-bounds (list new-lower))))
-          (let ((offset 0))
-            (loop for index in indices for dimension in dimensions for lower in bounds
-                  for relative = (- index lower)
-                  do (unless (<= 0 relative (1- dimension))
-                       (ereport "2202E" "array subscript out of range"))
-                     (setf offset (+ (* offset dimension) relative)))
-            (let ((result (copy-seq (sql-array-elements array))))
-              (setf (aref result offset) value)
-              (make-sql-array :element-type-id element-type :elements result
-                              :dimensions (copy-list dimensions) :lower-bounds (copy-list bounds))))))))
-
-(defun eval-array-slice-assignment (expression env)
-  "Assign a row-major source prefix into an array slice."
-  (let* ((array (eval-expr (second expression) env))
-         (specs (third expression))
-         (uppers (mapcar (lambda (pair) (when (second pair) (eval-expr (second pair) env))) specs))
-         (lowers (mapcar (lambda (pair) (when (first pair) (eval-expr (first pair) env))) specs))
-         (element-type (sql-array-element-type (expr-type expression))))
-    (when (or (member +null+ uppers) (member +null+ lowers))
-      (ereport "22004" "array subscript in assignment must not be null"))
-    (when (eq array +null+)
-      (setf array (make-sql-array :element-type-id element-type :elements #() :dimensions nil :lower-bounds nil)))
-    (let ((source (eval-expr (fourth expression) env)))
-      (when (eq source +null+) (return-from eval-array-slice-assignment array))
-      (let* ((dimensions (sql-array-dimensions array))
-             (bounds (sql-array-lower-bounds array))
-             (empty-p (null dimensions))
-             (rank (if empty-p (length specs) (length dimensions)))
-             (starts nil) (sizes nil) (new-dims nil) (new-bounds nil))
-        (when (and (not empty-p) (> (length specs) rank))
-          (ereport "2202E" "wrong number of array subscripts"))
-        (loop for i below rank
-              for old-size = (and dimensions (nth i dimensions))
-              for old-base = (and bounds (nth i bounds))
-              for low = (or (nth i lowers) old-base)
-              for high = (or (nth i uppers) (and old-base (+ old-base old-size -1)))
-              do (unless (and low high) (ereport "2202E" "array slice bounds are required"))
-                 (let ((size (1+ (- high low))))
-                   (when (and (not empty-p)
-                              (or (> low high)
-                                  (and (> rank 1)
-                                       (or (< low old-base) (> high (+ old-base old-size -1))))))
-                     (ereport "2202E" "array subscript out of range"))
-                   (when (or (< size 0) (> size #x7fffffff))
-                     (ereport "54000" "array size exceeds the maximum allowed"))
-                   (let* ((new-low (if empty-p low (min low old-base)))
-                          (new-high (if empty-p high (max high (+ old-base old-size -1)))))
-                     (push (- low new-low) starts)
-                     (push size sizes)
-                     (push new-low new-bounds)
-                     (push (1+ (- new-high new-low)) new-dims))))
-        (setf starts (nreverse starts) sizes (nreverse sizes)
-              new-bounds (nreverse new-bounds) new-dims (nreverse new-dims))
-        (let ((count (reduce #'* sizes :initial-value 1))
-              (total (reduce #'* new-dims :initial-value 1)))
-          (when (or (> count +max-varlena-array-elements+) (> total +max-varlena-array-elements+))
-            (ereport "54000" "array size exceeds the maximum allowed"))
-          (when (and (not empty-p)
-                     (loop for lower in new-bounds for dimension in new-dims
-                             thereis (> (+ lower dimension) #x7fffffff)))
-            (ereport "54000" "array size exceeds the maximum allowed"))
-          (when (> count (length (sql-array-elements source)))
-            (ereport "2202E" "source array too small"))
-          (when (zerop total)
-            (return-from eval-array-slice-assignment
-              (make-sql-array :element-type-id element-type :elements #() :dimensions nil :lower-bounds nil)))
-          (when (loop for lower in new-bounds for dimension in new-dims
-                        thereis (> (+ lower dimension) #x7fffffff))
-            (ereport "54000" "array size exceeds the maximum allowed"))
-          (let ((result (make-array total :initial-element +null+))
-                (reverse-dims (reverse new-dims)) (reverse-sizes (reverse sizes))
-                (reverse-starts (reverse starts)))
-            (unless empty-p
-              (replace result (sql-array-elements array)
-                       :start1 (if (= rank 1) (- (first bounds) (first new-bounds)) 0)))
-            (dotimes (index count)
-              (when (zerop (mod index 4096)) (check-for-interrupts))
-              (let ((remainder index) (offset 0) (stride 1))
-                (loop for dimension in reverse-dims for size in reverse-sizes for start in reverse-starts
-                      do (multiple-value-bind (quotient coordinate) (floor remainder size)
-                           (incf offset (* (+ start coordinate) stride))
-                           (setf remainder quotient stride (* stride dimension))))
-                (setf (aref result offset) (aref (sql-array-elements source) index))))
-            (make-sql-array :element-type-id element-type :elements result
-                            :dimensions new-dims :lower-bounds new-bounds)))))))
 
 (defun analyze-scalar-array-argument (raw scope)
   (let ((array (analyze-expr raw scope)))

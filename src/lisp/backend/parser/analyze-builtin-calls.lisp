@@ -8,16 +8,22 @@
       (when (and (consp evaluator) (eq (car evaluator) :iterator))
         (second evaluator)))))
 
-(defun eval-scalar-builtin (builtin arguments first-argument call)
-  (if (and (scalar-builtin-strict-p builtin) (member +null+ arguments))
-      +null+
-      (let ((evaluator (scalar-builtin-evaluator builtin)))
-        (if (consp evaluator)
-            (ecase (car evaluator)
-              (:typed-first (apply (cdr evaluator) (expr-type first-argument) arguments))
-              (:call (funcall (second evaluator) call arguments))
-              (:named (apply (second evaluator) arguments)))
-            (apply evaluator arguments)))))
+(defun scalar-builtin-for-evaluation (candidates arity first-argument)
+  "Resolve by arity, then by the first analyzed input for same-arity overloads."
+  (let ((first-type (expr-type first-argument))
+        (match nil)
+        (implicit-match nil)
+        (ambiguous-p nil))
+    (dolist (candidate candidates (if ambiguous-p implicit-match match))
+      (let ((types (scalar-builtin-argument-types candidate)))
+        (when (if (member :variadic-any types) (>= arity (length types)) (= arity (length types)))
+          (when (eq first-type (first types)) (return candidate))
+          ;; Stored unary text calls can still carry their original varchar or name input.
+          (when (and (= arity 1) (member first-type '(:varchar :name))
+                     (eq (first types) :text) (scalar-builtin-implicit-arguments-p candidate))
+            (setf implicit-match candidate))
+          (when match (setf ambiguous-p t))
+          (setf match candidate))))))
 
 (defun scalar-builtin-match-p (builtin arguments)
   (let ((types (scalar-builtin-argument-types builtin))
@@ -686,12 +692,6 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
     (report-indeterminate-comparison-collation "="))
   (apply #'sql-position arguments))
 
-(defun sql-text-starts-with (source prefix)
-  "Compare only the source prefix under the supported deterministic collations."
-  (let ((length (length prefix)))
-    (and (>= (length source) length)
-         (not (mismatch source prefix :end1 length)))))
-
 (defun eval-sql-starts-with (call arguments)
   "Check the input collation before comparing the text prefix."
   (when (getf (cdddr call) :indeterminate-collation-p)
@@ -748,74 +748,6 @@ Copy both source ranges directly into the result to avoid substring temporaries.
   "Take COUNT characters from the right, or omit its absolute count from the left."
   (let ((size (length text)))
     (subseq text (if (minusp count) (min (- count) size) (max 0 (- size count))))))
-
-(defvar *toast-slice-current* nil)
-
-(defun eval-toast-substring (arguments context type)
-  "Evaluate a selected external bytea or text substring at its projection position."
-  (let ((bounds (mapcar (lambda (argument) (eval-expr argument nil)) (rest arguments))))
-    (when (member +null+ bounds)
-      ;; Full text materialization validated UTF-8 even when a bound was NULL.
-      (when (eq type :text)
-        (destructuring-bind (toast pointer snapshot environment) context
-          (declare (ignore environment))
-          (unless toast (ereport "XX001" "external value has no owning TOAST relation"))
-          (toast-fetch-text-slice toast pointer snapshot 0 0
-                                  :index-reader #'select-toast-index-reader)))
-      (return-from eval-toast-substring +null+))
-    (when (and (eq type :text) (rest bounds) (minusp (second bounds)))
-      ;; Preserve full-materialization error ordering for corrupt text.
-      (destructuring-bind (toast pointer snapshot environment) context
-        (declare (ignore environment))
-        (unless toast (ereport "XX001" "external value has no owning TOAST relation"))
-        (toast-fetch-text-slice toast pointer snapshot 0 0
-                                :index-reader #'select-toast-index-reader)))
-    (multiple-value-bind (offset count)
-        (sql-substring-range (first bounds) (second bounds) (not (null (rest bounds))))
-      (destructuring-bind (toast pointer snapshot environment) context
-        (declare (ignore environment))
-        (unless toast (ereport "XX001" "external value has no owning TOAST relation"))
-        (if (eq type :bytea)
-            (toast-fetch-value-slice toast pointer snapshot offset (or count #x40000000)
-                                     :index-reader #'select-toast-index-reader)
-            (toast-fetch-text-slice toast pointer snapshot offset count
-                                    :index-reader #'select-toast-index-reader))))))
-
-(defun varchar-text-column-argument (argument &optional (signature nil signature-p))
-  "Unwrap a varchar column's byte-preserving cast to text.
-If supplied, SIGNATURE must be the exact native text binding for inline length counts."
-  (if (and (consp argument) (eq (first argument) :cast)
-           (eq (expr-type argument) :text)
-           (consp (second argument)) (eq (first (second argument)) :col)
-           (eq (expr-type (second argument)) :varchar)
-           (or (not signature-p) (equal signature '(:text))))
-      (second argument)
-      argument))
-
-(defun toast-length-mode (expression)
-  "Identify the TOAST length operation shared by projection planning and evaluation."
-  (let ((name (second expression))
-        (arguments (third expression)))
-    (when (and arguments (null (rest arguments)))
-      (let ((type (expr-type (first arguments))))
-        (cond
-          ((string= name "octet_length")
-           (when (member type '(:text :varchar :bytea)) :octets))
-          ((eq type :bytea)
-           (when (string= name "length") :octets))
-          ((and (member type '(:text :varchar))
-                (member name '("length" "char_length" "character_length") :test #'string=))
-           :characters))))))
-
-(defun eval-toast-length (mode context)
-  "Evaluate a direct external length projection without materializing the value."
-  (destructuring-bind (toast pointer snapshot environment) context
-    (declare (ignore environment))
-    (unless toast (ereport "XX001" "external value has no owning TOAST relation"))
-    (ecase mode
-      (:octets (toast-raw-value-size toast pointer snapshot))
-      (:characters (toast-map-text-characters toast pointer snapshot nil
-                                              :index-reader #'select-toast-index-reader)))))
 
 (defun scalar-builtin-record-fields (builtin)
   "Resolve a record field binding at use time so reloads see the current fields."

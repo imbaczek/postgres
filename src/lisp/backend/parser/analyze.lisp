@@ -249,53 +249,6 @@ scope structures have disjoint identities, so they can share one EQ table."
       (query prepared)))
   prepared)
 
-(defvar *sql-prng-state* nil
-  "Connection-local xoroshiro128** state, initialized on first use.")
-
-(defun sql-prng-u64 (value)
-  (logand value #xffffffffffffffff))
-
-(defun sql-prng-rotl (value bits)
-  (sql-prng-u64 (logior (ash value bits) (ash value (- bits 64)))))
-
-(defun sql-prng-seed (seed)
-  (let ((value (sql-prng-u64 seed)))
-    (flet ((next ()
-             (setf value (sql-prng-u64 (+ value #x9e3779b97f4a7c15)))
-             (let ((v value))
-               (setf v (sql-prng-u64 (* (logxor v (ash v -30)) #xbf58476d1ce4e5b9)))
-               (setf v (sql-prng-u64 (* (logxor v (ash v -27)) #x94d049bb133111eb)))
-               (logxor v (ash v -31)))))
-      (setf *sql-prng-state* (vector (next) (next))))))
-
-(defun sql-prng-next ()
-  (unless *sql-prng-state*
-    (sql-prng-seed (random (ash 1 64) (make-random-state t))))
-  (let* ((s0 (aref *sql-prng-state* 0))
-         (sx (logxor (aref *sql-prng-state* 1) s0))
-         (value (sql-prng-u64 (* (sql-prng-rotl (sql-prng-u64 (* s0 5)) 7) 9))))
-    (setf (aref *sql-prng-state* 0)
-          (sql-prng-u64 (logxor (sql-prng-rotl s0 24) sx (ash sx 16)))
-          (aref *sql-prng-state* 1) (sql-prng-rotl sx 37))
-    value))
-
-(defun sql-prng-range (minimum maximum)
-  (if (<= maximum minimum)
-      minimum
-      (let* ((range (- maximum minimum))
-             (shift (- 64 (integer-length range))))
-        (+ minimum (loop for value = (ash (sql-prng-next) (- shift))
-                         when (<= value range) return value)))))
-
-(defmacro sql-strict-let (bindings &body body)
-  "Evaluate all BINDINGS once, returning SQL NULL if any value is NULL."
-  `(let* ,bindings
-     (if (or ,@(mapcar (lambda (binding)
-                         `(eq ,(first binding) +null+))
-                       bindings))
-         +null+
-         (progn ,@body))))
-
 (defun expr-type (expr)
   (let ((tail (member :type expr)))
     (and tail (second tail))))
@@ -400,10 +353,6 @@ NIL means no collatable input and zero means conflicting implicit inputs."
               (member (expr-type argument) '(:int2 :int4 :int8 :oid)))
     (ereport "42883" "function ~a(~a) does not exist" name (typed-arg-name argument)))
   (coerce-numeric-expression-to-oid (coerce-in-constant argument :oid)))
-
-(defun sql-lower-c (value)
-  "Match formatting.c:asc_tolower for the supported C/POSIX collation."
-  (map 'string (lambda (character) (code-char (ascii-lower-code (char-code character)))) value))
 
 (defun check-case-mapping-collation (call name)
   "Report an indeterminate collation for a strict text case-mapping call."

@@ -715,6 +715,29 @@
                         "LIMIT 9223372036854775808" "WHERE false" "FROM other_table"))
           (rove:ok (null (simple-sql-routine-evaluator (routine tail))) tail)))))
 
+(rove:deftest index-inline-omissions-survive-only-compatible-replacements
+    (let* ((*query-parameter-types* (vector :text))
+           (*query-parameter-values* #("outside"))
+           (call '(:func "first_arg" ((:col 1 :type :int8) (:col 2 :type :int8)) :type :int8)))
+      (flet ((body (source generation)
+               (make-pg-routine :oid 10001 :generation generation :name "first_arg" :language :sql
+                                :argument-types '(:int8 :int8) :result-type :int8
+                                :volatility :immutable :source source)))
+        (let* ((original (body "SELECT $1 + 1" 1))
+               (expression (prepare-simple-sql-routine-expression original))
+               (mask (nth-value 1 (immutable-index-routine-call-p original (third call) :prove-omissions-p t)))
+               (binding (cons (pg-routine-generation original) mask)))
+          (rove:ok (eq :int8 (expr-type (third expression))))
+          (rove:ok (equalp expression (with-write-lock (prepare-simple-sql-routine-expression original))))
+          (rove:ok (eql mask 2))
+          (rove:ok (eql mask (current-index-inline-mask original call binding)))
+          (rove:ok (eql mask (current-index-inline-mask (body "SELECT $1 - 1" 2) call binding)))
+          (rove:ok (eql 3 (current-index-inline-mask (body "SELECT 42::bigint" 3) call binding)))
+          (rove:ok (null (current-index-inline-mask (body "SELECT $2" 4) call binding)))
+          (rove:ok (null (current-index-inline-mask (body "SELECT $1 LIMIT 1" 5) call binding)))
+          (rove:ok (null (current-index-inline-mask nil call binding)))
+          (rove:ok (eq :text (aref *query-parameter-types* 0)))))))
+
 (rove:deftest portal-unary-integer-routine-keeps-strictness-and-width
     (let* ((*statement-statistics-store* nil)
            (routine (make-pg-routine :language :sql :argument-types '(:int4)

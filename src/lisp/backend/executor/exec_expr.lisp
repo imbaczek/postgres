@@ -1,4 +1,4 @@
-;;;; eval-expression.lisp -- Runtime expression evaluation and value origins.
+;;;; Evaluate analyzed expressions, including subquery frames and datum origins.
 
 (in-package #:pg)
 
@@ -29,6 +29,21 @@
   (dolist (argument (second expression) +null+)
     (let ((value (eval-expr argument environment)))
       (unless (eq value +null+) (return value)))))
+
+(defun eval-nullif-expression (expression environment)
+  "Evaluate each operand once, returning the first unless equality is true."
+  (let* ((left (eval-expr (second expression) environment))
+         (right (eval-expr (third expression) environment))
+         (type (expr-type expression))
+         (comparison-type (getf (cdddr expression) :comparison-left-type))
+         (comparison-left (if (eq type comparison-type) left
+                              (sql-cast-value left type comparison-type -1))))
+    (let* ((right-type (expr-type (third expression)))
+           (same (if (mixed-datetime-comparison-p comparison-type right-type)
+                     (sql-strict-let ((a comparison-left) (b right))
+                       (zerop (sql-mixed-datetime-compare a b comparison-type right-type)))
+                     (sql-compare "=" comparison-left right))))
+      (if (eq t same) +null+ left))))
 
 (defun eval-case-expression (expression environment)
   (dolist (branch (second expression))
@@ -167,308 +182,6 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
              (when (eq result +null+) (setf null-seen t)))
     (if null-seen +null+ all-p)))
 
-(defun eval-array-constructor (expression environment)
-  (let* ((values (map 'vector (lambda (argument) (eval-expr argument environment))
-                      (second expression)))
-         (element-type (sql-array-element-type (expr-type expression))))
-    (if (getf (cddr expression) :multidims)
-        (let ((shape nil) (bounds nil) (nonempty nil) (empty nil))
-          (loop for value across values do
-            (when (and (not nonempty) (sql-array-p value)
-                       (>= (length (sql-array-dimensions value)) 6))
-              (ereport "54000" "number of array dimensions exceeds the maximum allowed"))
-            (if (or (eq value +null+) (null (sql-array-dimensions value)))
-                (setf empty t)
-                (if nonempty
-                    (unless (and (equal shape (sql-array-dimensions value))
-                                 (equal bounds (sql-array-lower-bounds value)))
-                      (ereport "2202E" "multidimensional arrays must have array expressions with matching dimensions"))
-                    (setf nonempty t shape (sql-array-dimensions value)
-                          bounds (sql-array-lower-bounds value)))))
-          (when (and empty nonempty)
-            (ereport "2202E" "multidimensional arrays must have array expressions with matching dimensions"))
-          (if nonempty
-              (make-sql-array :element-type-id element-type
-                              :elements (apply #'concatenate 'vector (map 'list #'sql-array-elements values))
-                              :dimensions (cons (length values) shape) :lower-bounds (cons 1 bounds))
-              (make-sql-array :element-type-id element-type :elements #() :dimensions nil :lower-bounds nil)))
-        (make-sql-array :element-type-id element-type :elements values
-                        :dimensions (and (plusp (length values)) (list (length values)))
-                        :lower-bounds (and (plusp (length values)) (list 1))))))
-
-(defun sql-array-dims (array)
-  "Render bounds even when they are one-based. Catalog vectors are zero-based."
-  (if (sql-array-p array)
-      (let ((dimensions (sql-array-dimensions array)))
-        (if dimensions
-            (with-output-to-string (output)
-              (loop for low in (sql-array-lower-bounds array)
-                    for length in dimensions
-                    do (format output "[~d:~d]" low (+ low length -1))))
-            +null+))
-      (format nil "[0:~d]" (1- (length array)))))
-
-(defun sql-array-ndims (array)
-  (if (sql-array-p array)
-      (let ((rank (length (sql-array-dimensions array))))
-        (if (plusp rank) rank +null+))
-      1))
-
-(defun sql-array-cardinality (array)
-  (length (if (sql-array-p array) (sql-array-elements array) array)))
-
-(defun sql-array-length (array dimension)
-  "Return the requested dimension length, preserving int2vector's single dimension."
-  (if (sql-array-p array)
-      (let ((dimensions (sql-array-dimensions array)))
-        (if (<= 1 dimension (length dimensions))
-            (nth (1- dimension) dimensions)
-            +null+))
-      (if (= dimension 1) (length array) +null+)))
-
-(defun sql-array-lower (array dimension)
-  "Return the requested lower bound or SQL NULL for an absent dimension."
-  (if (sql-array-p array)
-      (let ((bounds (sql-array-lower-bounds array)))
-        (if (<= 1 dimension (length bounds)) (nth (1- dimension) bounds) +null+))
-      (if (= dimension 1) 0 +null+)))
-
-(defun sql-array-upper (array dimension)
-  "Return the requested upper bound, including lower minus one for an empty dimension."
-  (let ((lower (sql-array-lower array dimension)))
-    (if (eq lower +null+) +null+
-        (+ lower (sql-array-length array dimension) -1))))
-
-(defun eval-array-length (expression environment)
-  "Evaluate the array-length node retained in stored expressions."
-  (sql-strict-let ((array (eval-expr (second expression) environment))
-                   (dimension (eval-expr (third expression) environment)))
-    (sql-array-length array dimension)))
-
-(defun sql-random-numeric (minimum maximum)
-  (when (sql-numeric-special-p minimum)
-    (ereport "22023" "lower bound cannot be ~a" (if (eq minimum :numeric-nan) "NaN" "infinity")))
-  (when (sql-numeric-special-p maximum)
-    (ereport "22023" "upper bound cannot be ~a" (if (eq maximum :numeric-nan) "NaN" "infinity")))
-  (let* ((scale (max (sql-numeric-scale minimum) (sql-numeric-scale maximum)))
-         (factor (expt 10 scale))
-         (low (* factor (sql-numeric-rational minimum)))
-         (high (* factor (sql-numeric-rational maximum)))
-         (range (- high low)))
-    (when (minusp range) (ereport "22023" "lower bound must be less than or equal to upper bound"))
-    (when (zerop range) (return-from sql-random-numeric (make-sql-decimal low scale)))
-    (let* ((padding (expt 10 (mod (- scale) 4)))
-           (limit (* range padding))
-           (digits (loop for n = limit then (floor n 10000) count t while (>= n 10000)))
-           (prefix-count (min digits 4))
-           (suffix-count (- digits prefix-count))
-           (prefix (floor limit (expt 10000 suffix-count)))
-           (whole (- digits (if (= padding 1) 0 1))))
-      (loop
-        for result = (if (and (zerop suffix-count) (/= padding 1))
-                         (* padding (sql-prng-range 0 (floor prefix padding)))
-                         (sql-prng-range 0 prefix))
-        do (let ((i prefix-count))
-             (loop while (< i (- whole 3))
-                   do (let ((v (sql-prng-range 0 (1- (expt 10000 4)))))
-                        (dotimes (j 4)
-                          (multiple-value-bind (q digit) (floor v 10000)
-                            (setf result (+ (* result 10000) digit) v q))))
-                      (incf i 4))
-             (loop while (< i whole) do
-               (setf result (+ (* result 10000) (sql-prng-range 0 9999))) (incf i))
-             (when (< i digits)
-               (setf result (+ (* result 10000) (* padding (sql-prng-range 0 (1- (/ 10000 padding))))))))
-        when (<= result limit) return (make-sql-decimal (+ low (/ result padding)) scale)))))
-
-(defun sql-setseed (seed)
-  (unless (and (not (sb-ext:float-nan-p seed)) (<= -1d0 seed) (<= seed 1d0))
-    (ereport "22023" "setseed parameter ~a is out of allowed range [-1,1]"
-             (sql-float-output seed :float8 -9)))
-  (sql-prng-seed (truncate (* (1- (ash 1 52)) seed)))
-  nil)
-
-(defun sql-random-float ()
-  (scale-float (float (ash (sql-prng-next) -12) 1d0) -52))
-
-(defun sql-random-integer (minimum maximum &optional negative-infinity)
-  (when (> minimum maximum)
-    (ereport "22023" "lower bound must be less than or equal to upper bound"))
-  (when (and negative-infinity
-             (or (= minimum negative-infinity)
-                 (= maximum (lognot negative-infinity))))
-    (ereport "22023" "lower and upper bounds must be finite"))
-  (sql-prng-range minimum maximum))
-
-(defun sql-random-date (minimum maximum)
-  (sql-random-integer minimum maximum (- #x80000000)))
-
-(defun sql-random-timestamp (minimum maximum)
-  (sql-random-integer minimum maximum (- #x8000000000000000)))
-
-(defun sql-byte-bit-operation (value index input-type bit-p set-p new-value)
-  "Apply the C bytea or bit indexing and copy-on-write semantics."
-  (let ((limit (if (and bit-p (eq input-type :bytea)) (* 8 (length value)) (length value))))
-    (unless (<= 0 index (1- limit))
-      (if (eq input-type :bit)
-          (ereport "2202E" "bit index ~d out of valid range (0..~d)" index (1- limit))
-          (ereport "2202E" "index ~d out of valid range, 0..~d" index (1- limit))))
-    (when (and set-p bit-p (not (member new-value '(0 1))))
-      (ereport "22023" "new bit must be 0 or 1"))
-    (if (eq input-type :bit)
-        (if set-p
-            (let ((copy (copy-seq value)))
-              (setf (char copy index) (if (zerop new-value) #\0 #\1))
-              copy)
-            (if (char= (char value index) #\1) 1 0))
-        (let* ((byte-index (if bit-p (floor index 8) index))
-               (byte (aref value byte-index))
-               (bit (and bit-p (mod index 8))))
-          (if set-p
-              (let ((copy (copy-seq value)))
-                (setf (aref copy byte-index)
-                      (if bit-p
-                          (if (zerop new-value) (logandc2 byte (ash 1 bit))
-                              (logior byte (ash 1 bit)))
-                          (logand new-value 255)))
-                copy)
-              (if bit-p (if (logbitp bit byte) 1 0) byte))))))
-
-(defun sql-get-byte (value index)
-  (sql-byte-bit-operation value index :bytea nil nil nil))
-
-(defun sql-set-byte (value index new-value)
-  (sql-byte-bit-operation value index :bytea nil t new-value))
-
-(defun sql-bytea-get-bit (value index)
-  (sql-byte-bit-operation value index :bytea t nil nil))
-
-(defun sql-bytea-set-bit (value index bit)
-  (sql-byte-bit-operation value index :bytea t t bit))
-
-(defun sql-bit-get-bit (value index)
-  (sql-byte-bit-operation value index :bit t nil nil))
-
-(defun sql-bit-set-bit (value index bit)
-  (sql-byte-bit-operation value index :bit t t bit))
-
-(defun sql-integer-abs (input type)
-  "ABS already produces an integer. Only the result width needs checking."
-  (pg.sql-runtime:check-sql-integer-width (abs input) type))
-
-(defun sql-integer-bitwise (op l r type)
-  "Evaluate bitwise operators on already coerced, non-NULL integer operands.
-C's signed shifts can be undefined or implementation-defined. Match the x86
-behavior used by the C peer: mask the count, promote int2 to 32 bits, then
-truncate and interpret the result at TYPE's signed width."
-  (let* ((bits (ecase type (:int2 16) (:int4 32) (:int8 64)))
-         (shift-bits (if (= bits 16) 32 bits))
-         (raw (cond ((string= op "&") (logand l r))
-                    ((string= op "|") (logior l r))
-                    ((string= op "#") (logxor l r))
-                    ((string= op "<<") (ash l (mod r shift-bits)))
-                    (t (ash l (- (mod r shift-bits))))))
-         (unsigned (ldb (byte bits 0) raw)))
-    (if (logbitp (1- bits) unsigned) (- unsigned (ash 1 bits)) unsigned)))
-
-(declaim (ftype function sql-to-jsonb))
-
-(defun sql-like-escape (pattern escape)
-  "Translate an explicit LIKE escape to the matcher's backslash convention."
-  (when (> (length escape) 1)
-    (ereport "22025" "invalid escape string"))
-  (let* ((text-p (stringp pattern))
-         (backslash (if text-p #\\ 92))
-         (escape-character (unless (zerop (length escape)) (elt escape 0))))
-    (if (eql escape-character backslash)
-        pattern
-        (let ((output (make-array (length pattern)
-                                  :element-type (if text-p 'character '(unsigned-byte 8))
-                                  :adjustable t :fill-pointer 0))
-              (escaped-p nil))
-          (loop for character across pattern
-                do (cond (escaped-p
-                          (vector-push-extend character output)
-                          (setf escaped-p nil))
-                         ((eql character escape-character)
-                          (vector-push-extend backslash output)
-                          (setf escaped-p t))
-                         (t
-                          (when (eql character backslash)
-                            (vector-push-extend backslash output))
-                          (vector-push-extend character output))))
-          output))))
-
-(defun sql-like-match-p (value pattern)
-  "Match LIKE wildcards by character for text and by byte for bytea."
-  (let* ((text-p (stringp value))
-         (many (if text-p #\% 37))
-         (one (if text-p #\_ 95))
-         (escape (if text-p #\\ 92))
-         (input 0)
-         (token 0)
-         (retry-input nil)
-         (retry-token nil))
-    (loop while (< input (length value))
-          for item = (when (< token (length pattern)) (elt pattern token))
-          do (cond
-               ((eql item many)
-                ;; A percent and adjacent underscores can match a single run.
-                ;; Check its trailing escape even if the underscores use all input.
-                (loop while (< token (length pattern))
-                      for wildcard = (elt pattern token)
-                      do (cond ((eql wildcard many) (incf token))
-                               ((eql wildcard one)
-                                (when (= input (length value))
-                                  (return-from sql-like-match-p nil))
-                                (incf input)
-                                (incf token))
-                               (t (return))))
-                (when (= token (length pattern))
-                  (return-from sql-like-match-p t))
-                (when (and (= (1+ token) (length pattern))
-                           (eql (elt pattern token) escape))
-                  (ereport "22025" "LIKE pattern must not end with escape character"))
-                (setf retry-input input retry-token token))
-               (t
-                (let ((escaped-p (eql item escape)))
-                  (when escaped-p
-                    (when (= (1+ token) (length pattern))
-                      (ereport "22025" "LIKE pattern must not end with escape character"))
-                    (setf item (elt pattern (1+ token))))
-                  (cond ((or (eql item (elt value input)) (and (not escaped-p) (eql item one)))
-                         (incf input)
-                         (incf token (if escaped-p 2 1)))
-                        (retry-token
-                         (setf input (incf retry-input) token retry-token))
-                        (t (return-from sql-like-match-p nil)))))))
-    (loop while (and (< token (length pattern)) (eql (elt pattern token) many))
-          do (incf token))
-    (= token (length pattern))))
-
-(defun like-infix-literal (pattern fold-p)
-  "Prepare a text search key only for %literal%. The scalar matcher
-retains patterns with more wildcards, escape handling or errors."
-  (let ((end (1- (length pattern))))
-    (when (and (plusp end) (char= (char pattern 0) #\%) (char= (char pattern end) #\%)
-               (loop for i from 1 below end never (member (char pattern i) '(#\_ #\\ #\%))))
-      (let ((literal (subseq pattern 1 end)))
-        (if fold-p (sql-lower-c literal) literal)))))
-
-(defun sql-like-operator (operator value pattern &optional literal)
-  "LITERAL is a pre-folded key from LIKE-INFIX-LITERAL for a bound scan.
-ILIKE under C can test that key without allocating a lowercased row."
-  (let* ((fold-p (find #\* operator))
-         (matches
-           (cond (literal
-                  (not (null (if fold-p
-                                 (search literal value
-                                         :test (lambda (a b) (= (char-code a) (ascii-lower-code (char-code b)))))
-                                 (search literal value :test #'char=)))))
-                 (fold-p (sql-like-match-p (sql-lower-c value) (sql-lower-c pattern)))
-                 (t (sql-like-match-p value pattern)))))
-    (if (char= (char operator 0) #\!) (not matches) matches)))
-
 (defun eval-typed-sql-comparison (operator left right left-expression right-expression)
   "Use operand types when runtime representations are shared between SQL types."
   (let ((left-type (expr-type left-expression))
@@ -481,25 +194,6 @@ ILIKE under C can test that key without allocating a lowercased row."
        (sql-strict-let ((a left) (b right))
          (sql-compare operator (sql-mixed-datetime-compare a b left-type right-type) 0)))
       (t (sql-compare operator left right)))))
-
-(declaim (inline scalar-arithmetic-type))
-
-(defun scalar-arithmetic-type (expr)
-  "Identify the integer, decimal or IEEE operation shared by both evaluators.
-The result type alone cannot distinguish subtraction of two pg_lsn values
-from decimal subtraction, or dates from integers."
-  (let ((op (second expr)))
-    (when (and (= (length op) 1) (find (char op 0) "+-*/%"))
-      (let ((type (expr-type expr))
-            (left (expr-type (third expr)))
-            (right (expr-type (fourth expr))))
-        (when (case type
-                ((:int2 :int4 :int8)
-                 (and (member left '(:int2 :int4 :int8)) (member right '(:int2 :int4 :int8))))
-                (:numeric
-                 (and (member left '(:int2 :int4 :int8 :numeric)) (member right '(:int2 :int4 :int8 :numeric))))
-                ((:float4 :float8) (and (eq left type) (eq right type))))
-          type)))))
 
 (defun eval-binop-expression (expr env)
   (let ((op (second expr))
@@ -625,34 +319,6 @@ from decimal subtraction, or dates from integers."
               (sql-record-values value)))
       (t (not (null negated-p))))))
 
-(defun sql-concatenate-arrays (left right)
-  "Join arrays along the outer dimension, retaining its lower bound."
-  (cond ((eq left +null+) right)
-        ((eq right +null+) left)
-        ((zerop (length (sql-array-elements right))) left)
-        ((zerop (length (sql-array-elements left))) right)
-        (t
-         (let* ((left-dims (sql-array-dimensions left))
-                (right-dims (sql-array-dimensions right))
-                (left-bounds (sql-array-lower-bounds left))
-                (right-bounds (sql-array-lower-bounds right))
-                (difference (- (length left-dims) (length right-dims)))
-                (outer (if (minusp difference) right left))
-                (outer-dims (sql-array-dimensions outer)))
-           (unless (and (<= -1 difference 1)
-                        (equal (if (minusp difference) left-dims (rest left-dims))
-                               (if (plusp difference) right-dims (rest right-dims)))
-                        (equal (if (minusp difference) left-bounds (rest left-bounds))
-                               (if (plusp difference) right-bounds (rest right-bounds))))
-             (ereport "2202E" "cannot concatenate incompatible arrays"))
-           (make-sql-array
-            :element-type-id (sql-array-element-type-id outer)
-            :elements (concatenate 'vector (sql-array-elements left) (sql-array-elements right))
-            :dimensions (cons (+ (first outer-dims)
-                                 (if (zerop difference) (first right-dims) 1))
-                              (rest outer-dims))
-            :lower-bounds (sql-array-lower-bounds outer))))))
-
 (defun eval-row-order (expression environment)
   "Stop at the first unequal or NULL pair, evaluating each reached operand once."
   (let ((operator (second expression)))
@@ -675,125 +341,6 @@ from decimal subtraction, or dates from integers."
                (unless (zerop comparison)
                  (return-from eval-row-order (sql-compare operator comparison 0)))))
     (sql-compare operator 0 0)))
-
-(defun sql-negate-value (type value)
-  "Negate a non-NULL operand with the overflow rules of its SQL type."
-  (case type
-    (:interval (sql-interval-add (make-sql-interval 0 0 0) value t))
-    (:numeric (sql-numeric-negate value))
-    ((:int2 :int4 :int8) (sql-cast-value (- value) type type -1))
-    (otherwise (- value))))
-
-(declaim (inline eval-function-expression))
-(defun native-integer-evaluator (call)
-  "Resolve exact unary and binary integer bindings with no routine context."
-  (when (and (eq (first call) :func) (member (expr-type call) '(:int2 :int4 :int8)))
-    (let* ((arguments (third call))
-           (options (cdddr call))
-           (signature (getf options :builtin-argument-types)))
-      (when (and (not (getf options :routine-signature))
-                 (consp signature) (member (length signature) '(1 2))
-                 (= (length signature) (length arguments))
-                 (every (lambda (type argument)
-                          (and (member type '(:int2 :int4 :int8)) (eq type (expr-type argument))))
-                        signature arguments))
-        (let* ((builtin (find-scalar-builtin-signature (second call) signature))
-               (evaluate (and builtin (scalar-builtin-evaluator builtin))))
-          (when (and evaluate (not (consp evaluate))
-                     (scalar-builtin-strict-p builtin)
-                     (eq (scalar-builtin-volatility builtin) :immutable)
-                     (eq (scalar-builtin-result-type builtin) (expr-type call)))
-            evaluate))))))
-(defun native-unary-integer-column (call)
-  "Return the strict immutable evaluator and zero-based input slot."
-  (when (and (eq (first call) :func) (null (rest (third call)))
-             (eq (first (first (third call))) :col))
-    (let ((evaluate (native-integer-evaluator call)))
-      (when evaluate (values evaluate (1- (second (first (third call)))))))))
-(defun native-length-input (expression)
-  "Return the inline length mode and operand of an exact native binding."
-  (let* ((name (second expression))
-         (octets-p (string= name "octet_length"))
-         (length-p (string= name "length")))
-    (when (or octets-p length-p (string= name "char_length") (string= name "character_length"))
-      (let ((signature (getf (cdddr expression) :builtin-argument-types))
-            (input (first (third expression))))
-        (when (and (consp signature) (null (rest signature)))
-          (case (first signature)
-            (:bytea (when (or octets-p length-p) (values :octets input)))
-            (:text (values (if octets-p :octets :characters)
-                           (varchar-text-column-argument input signature)))))))))
-
-(defun native-length-inline-value (value mode)
-  (cond ((eq value +null+) +null+)
-        ((eq mode :octets) (sql-varlena-octet-length value))
-        ((heap-inline-character-count-p value) (heap-inline-character-count-size value))
-        (t (length value))))
-(defun native-concat-length (left right mode type)
-  "Measure two non-NULL concatenation operands using the native result limits."
-  (ecase type
-    (:bytea
-     (if (and (typep left '(vector (unsigned-byte 8)))
-              (typep right '(vector (unsigned-byte 8))))
-         (sql-bytea-concat-size (length left) (length right))
-         (native-length-inline-value (sql-bytea-concat left right) mode)))
-    (:text
-     (let ((characters (and (stringp left) (stringp right)
-                            (+ (length left) (length right)))))
-       ;; Allow four UTF-8 bytes per character plus the varlena header.
-       (if (and characters
-                (<= characters (min (floor (- #x3fffffff 4) 4)
-                                    (1- array-dimension-limit)
-                                    (1- array-total-size-limit))))
-           (ecase mode
-             (:characters characters)
-             (:octets (+ (sql-text-octet-length left) (sql-text-octet-length right))))
-           (native-length-inline-value (sql-text-concat left right) mode))))))
-(defun eval-native-concat-length (argument env mode type)
-  "Count native text or bytea concatenation without materializing the result when possible."
-  (sql-strict-let ((left (eval-expr (second argument) env))
-                   (right (eval-expr (third argument) env)))
-    (native-concat-length left right mode type)))
-(defun eval-function-expression (expr env)
-  "Evaluate a bound scalar call, including scan-private TOAST operands."
-  (let ((binding (getf (cdddr expr) :index-inline-omitted)))
-    (when binding
-      (return-from eval-function-expression (eval-index-inline-routine expr env binding))))
-  (when (getf (cdddr expr) :deferred-routine-defaults)
-    (return-from eval-function-expression (eval-deferred-routine-defaults expr env)))
-  (let ((slice (assoc expr *toast-slice-current* :test #'eq)))
-    (when (and slice (eq env (fourth (cdr slice))))
-      (let ((mode (toast-length-mode expr)))
-        (return-from eval-function-expression
-          (if mode
-              (eval-toast-length mode (cdr slice))
-              (eval-toast-substring (third expr) (cdr slice) (expr-type expr)))))))
-  (unless *statement-statistics-store*
-    (let ((evaluate (getf (cdddr expr) :portal-unary-routine-evaluator)))
-      (when evaluate
-        (return-from eval-function-expression (funcall evaluate (eval-expr (first (third expr)) env))))))
-  ;; Exact native length bindings need neither an argument list nor a
-  ;; catalog lookup. Keep external TOAST slices on the path above.
-  (multiple-value-bind (mode argument) (native-length-input expr)
-    (when mode
-      (return-from eval-function-expression
-        (let ((concat-type (when (eq (first argument) :concat) (expr-type argument)))
-              (measure (when (and (eq (first argument) :func) (not *statement-statistics-store*))
-                         (let ((options (cdddr argument)))
-                           (unless (or (getf options :index-inline-omitted)
-                                       (getf options :deferred-routine-defaults))
-                             (getf options :portal-unary-routine-length-evaluator))))))
-          (cond (measure (funcall measure (eval-expr (first (third argument)) env) mode))
-                ((member concat-type '(:text :bytea))
-                 (eval-native-concat-length argument env mode concat-type))
-                (t (native-length-inline-value (eval-expr argument env) mode)))))))
-  (let* ((unused (getf (cdddr expr) :portal-inline-unused-arguments))
-         (arguments
-           (if unused
-               (loop for argument in (third expr) for index from 0
-                     collect (if (logbitp index unused) +null+ (eval-expr argument env)))
-               (mapcar (lambda (argument) (eval-expr argument env)) (third expr)))))
-    (eval-func (second expr) arguments (first (third expr)) expr)))
 
 (defun json-predicate-text-kind (text)
   (let ((start (position-if-not (lambda (c) (find c '(#\Space #\Tab #\Newline #\Return)))
