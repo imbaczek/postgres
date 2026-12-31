@@ -12,23 +12,11 @@
 
 (defstruct logical-subscription-options
   (source-host "127.0.0.1") (source-port 5433) (source-database "postgres")
-  source-identity (mode :extension) publication actual-slot (binary-bytea-p nil)
+  source-identity (mode :extension) publication actual-slot (binary-bytea-p nil) (binary-copy-p nil)
   (target-host "127.0.0.1") (target-port 5433) (target-database "postgres")
   slot-name (tables '()))
 
-(defvar *logical-subscription-binary-copy* (make-hash-table :test #'eq :weakness :key))
-
-(defvar *logical-subscription-binary-copy-lock* (sb-thread:make-mutex :name "subscription binary copy"))
-
-(defun logical-subscription-options-binary-copy-p (options)
-  (sb-thread:with-mutex (*logical-subscription-binary-copy-lock*)
-    (gethash options *logical-subscription-binary-copy*)))
-
-(defun (setf logical-subscription-options-binary-copy-p) (value options)
-  (sb-thread:with-mutex (*logical-subscription-binary-copy-lock*)
-    (setf (gethash options *logical-subscription-binary-copy*) value)))
-
-(defstruct pgoutput-column name type-oid key-p (typmod -1))
+(defstruct (pgoutput-column (:include logical-column)) key-p)
 
 (defstruct pgoutput-relation oid namespace name columns key-columns)
 
@@ -1482,7 +1470,7 @@ Invalid scalars fall back to the encoder and retain its error behavior."
   (let ((source (logical-wire-cursor-bytes cursor)))
     (if source
         (multiple-value-bind (value next)
-            (pg-client-cstring source (- (length source) (logical-wire-cursor-remaining cursor)))
+            (read-wire-cstring source (- (length source) (logical-wire-cursor-remaining cursor)))
           (setf (logical-wire-cursor-remaining cursor) (- (length source) next))
           value)
         (let ((bytes (make-array 0 :element-type '(unsigned-byte 8)
@@ -1491,21 +1479,22 @@ Invalid scalars fall back to the encoder and retain its error behavior."
                 until (zerop byte) do (vector-push-extend byte bytes))
           (bytes->string bytes)))))
 
-(defun logical-wire-tuple (cursor &optional columns)
+(defun logical-wire-tuple (cursor)
+  "Read relation-width pgoutput fields. Apply validates types on selected tables."
   (let ((count (logical-wire-uint cursor 2)))
-    (coerce
-     (loop for index below count
-           for column = (pop columns)
-           collect (case (code-char (logical-wire-byte cursor))
-                     (#\n nil)
-                     (#\u :unchanged-toast)
-                     (#\t (let ((size (logical-wire-uint cursor 4)))
-                            (logical-wire-received-field cursor size *logical-wire-field-owner*
-                                                         (and column (pgoutput-column-type-oid column)))))
-                     (#\b (logical-wire-received-binary-bytea
-                           cursor (logical-wire-uint cursor 4) *logical-wire-field-owner*))
-                     (otherwise (error "unsupported pgoutput tuple value kind"))))
-     'vector)))
+    (when (> count (logical-wire-cursor-remaining cursor))
+      (error "truncated logical replication frame"))
+    (let ((row (make-array count)))
+      (dotimes (index count row)
+        (setf (aref row index)
+              (case (code-char (logical-wire-byte cursor))
+                (#\n nil)
+                (#\u :unchanged-toast)
+                (#\t (logical-wire-received-field
+                      cursor (logical-wire-uint cursor 4) *logical-wire-field-owner*))
+                (#\b (logical-wire-received-binary-bytea
+                      cursor (logical-wire-uint cursor 4) *logical-wire-field-owner*))
+                (otherwise (error "unsupported pgoutput tuple value kind"))))))))
 
 (defun logical-wire-relation (cursor standard-p)
   (let* ((oid (logical-wire-uint cursor 4))
@@ -1573,20 +1562,18 @@ Invalid scalars fall back to the encoder and retain its error behavior."
        (unless (logical-subscription-runtime-transaction-open-p runtime)
          (error "pgoutput row change appeared outside a transaction"))
        (let* ((oid (logical-wire-uint cursor 4))
-              (tag (code-char (logical-wire-byte cursor)))
-              (relation (gethash oid (logical-subscription-runtime-relations runtime)))
-              (columns (and relation (pgoutput-relation-columns relation))))
+              (tag (code-char (logical-wire-byte cursor))))
          (ecase kind
            (#\I (unless (char= tag #\N) (error "pgoutput INSERT lacks a new tuple"))
-            (list kind oid (logical-wire-tuple cursor columns)))
+            (list kind oid (logical-wire-tuple cursor)))
            (#\D (unless (member tag '(#\K #\O))
                   (error "pgoutput DELETE requires a K or O tuple tag, got ~s" tag))
-            (list kind oid (logical-wire-tuple cursor columns) tag))
+            (list kind oid (logical-wire-tuple cursor) tag))
            (#\U (let ((old nil) (initial tag))
                   (when (member tag '(#\K #\O))
-                    (setf old (logical-wire-tuple cursor columns) tag (code-char (logical-wire-byte cursor))))
+                    (setf old (logical-wire-tuple cursor) tag (code-char (logical-wire-byte cursor))))
                   (unless (char= tag #\N) (error "pgoutput UPDATE lacks a new tuple"))
-                  (list kind oid old (logical-wire-tuple cursor columns) initial))))))
+                  (list kind oid old (logical-wire-tuple cursor) initial))))))
       (#\T
        (unless (logical-subscription-runtime-transaction-open-p runtime)
          (error "pgoutput TRUNCATE appeared outside a transaction"))

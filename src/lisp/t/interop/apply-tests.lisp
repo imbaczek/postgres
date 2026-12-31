@@ -374,7 +374,7 @@ ORDER BY 1,2"
         (case kind
           (#\T
            (unless (= 1 (pg::bytes-to-u16 payload 0)) (error "expected one column"))
-           (multiple-value-bind (name offset) (pg::pg-client-cstring payload 2)
+           (multiple-value-bind (name offset) (pg::read-wire-cstring payload 2)
              (setf origin (list name (pg::bytes-to-u32 payload offset)
                                 (pg::bytes-to-u16 payload (+ offset 4))
                                 (pg::bytes-to-u32 payload (+ offset 6))))))
@@ -508,8 +508,8 @@ ORDER BY 1,2"
                (multiple-value-bind (kind payload) (pg::pg-client-frame stream)
                  (case kind
                    (#\S
-                    (multiple-value-bind (name offset) (pg::pg-client-cstring payload 0)
-                      (push (cons name (pg::pg-client-cstring payload offset)) parameters)))
+                    (multiple-value-bind (name offset) (pg::read-wire-cstring payload 0)
+                      (push (cons name (pg::read-wire-cstring payload offset)) parameters)))
                    (#\Z (return))
                    ((#\R #\K #\N) nil)
                    (otherwise (error "unexpected startup response ~s" kind)))))
@@ -720,8 +720,8 @@ ORDER BY 1,2"
           (#\T (setf columns (pg::pg-client-read-column-description payload)))
           (#\D (push (pg::pg-client-read-data-row payload columns) rows))
           (#\S
-           (multiple-value-bind (name offset) (pg::pg-client-cstring payload 0)
-             (push (cons name (pg::pg-client-cstring payload offset)) parameters)))
+           (multiple-value-bind (name offset) (pg::read-wire-cstring payload 0)
+             (push (cons name (pg::read-wire-cstring payload offset)) parameters)))
           (#\Z (return (values (list sqlstate (code-char (aref payload 0)))
                                (nreverse rows) (nreverse parameters))))
           ((#\C #\N) nil)

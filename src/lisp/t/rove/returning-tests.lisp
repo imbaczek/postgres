@@ -123,9 +123,9 @@
                      (loop repeat (bytes-to-u16 payload 0)
                            collect
                            (multiple-value-bind (name next)
-                               (extended-read-cstring payload position)
+                               (read-wire-cstring payload position)
                              (setf position (+ next 18))
-                             (make-pg-client-column-with-format
+                             (make-pg-client-column
                               :name name
                               :type-oid (bytes-to-u32 payload (+ next 6))
                               :format (bytes-to-u16 payload (+ next 16))))))))

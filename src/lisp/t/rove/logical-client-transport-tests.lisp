@@ -7,7 +7,7 @@
           (*logical-copy-binary-bytea* t))
       (rove:ok (handler-case (progn (logical-copy-validate-description columns nil) nil) (error () t)))
       (rove:ok (handler-case (progn (logical-copy-validate-description columns (list (make-pg-client-column :name "b" :type-oid 17))) nil) (error () t)))
-      (rove:ok (not (handler-case (progn (logical-copy-validate-description columns (list (make-pg-client-column-with-format :name "b" :type-oid 17 :format 1))) nil) (error () t))))))
+      (rove:ok (not (handler-case (progn (logical-copy-validate-description columns (list (make-pg-client-column :name "b" :type-oid 17 :format 1))) nil) (error () t))))))
 
 (rove:deftest test-empty-copy-validates-returned-description
     (let ((old (symbol-function 'pg-client-query))
@@ -29,10 +29,73 @@
                 (error () t))))
         (setf (symbol-function 'pg-client-query) old))))
 
+(rove:deftest copied-client-metadata-keeps-the-wire-contract
+    (let* ((column (make-pg-client-column :name "body" :type-oid 17 :format 1))
+           (copy (copy-pg-client-column column))
+           (query (make-pg-client-select-query "SELECT body FROM t" '(1)))
+           (options (make-logical-subscription-options :binary-copy-p t))
+           (second (copy-logical-subscription-options options)))
+      (setf (pg-client-column-format column) 0
+            (logical-subscription-options-binary-copy-p options) nil)
+      (rove:ok (= 1 (pg-client-column-format copy)))
+      (rove:ok (logical-subscription-options-binary-copy-p second))
+      (rove:ok (not (logical-subscription-options-binary-bytea-p second)))
+      (dolist (q (list query (make-pg-client-select-query "SELECT 1" nil)))
+        (let ((duplicate (copy-pg-client-bound-query q)))
+          (rove:ok (pg-client-bound-query-describe-p duplicate))
+          (rove:ok (equal (pg-client-bound-query-result-formats q)
+                          (pg-client-bound-query-result-formats duplicate)))))))
+
+(cl-spec:defproperty client-row-formats-and-ownership
+    ((width (range integer 1 32)) (rotation (range integer 0 3)))
+  (:about pg-client-read-data-row)
+  (:trials (:normal 64))
+  (let ((payload (make-payload)) (columns nil))
+    (payload-push-u16 payload width)
+    (dotimes (i width)
+      (let ((kind (mod (+ i rotation) 4)))
+        (push (if (= kind 1)
+                  (make-pg-client-column :type-oid 17 :format 1)
+                  (make-pg-client-column :type-oid 25))
+              columns)
+        (payload-push payload (ecase kind
+                                (0 #(0 0 0 2 206 187))
+                                (1 #(0 0 0 3 0 128 255))
+                                (2 #(255 255 255 255))
+                                (3 #(0 0 0 0))))))
+    (let ((row (pg-client-read-data-row payload (nreverse columns))))
+      (fill payload 0)
+      (and (= width (length row))
+           (loop for i from 0 for value across row
+                 always (ecase (mod (+ i rotation) 4)
+                          (0 (equal value "λ"))
+                          (1 (equalp (logical-binary-bytea-data value) #(0 128 255)))
+                          (2 (null value))
+                          (3 (equal value ""))))))))
+
+(rove:deftest client-data-and-description-frame-boundaries
+    (unit-check-property 'client-row-formats-and-ownership)
+  (let* ((description (coerce #(0 1 98 0 0 0 0 4 0 2 0 0 0 17 255 255 255 255 255 255 0 1)
+                              '(simple-array (unsigned-byte 8) (*))))
+         (columns (pg-client-read-column-description description))
+         (row #(0 1 0 0 0 1 254)))
+    (rove:ok (= -1 (pg-client-column-typmod (first columns))))
+    (rove:ok (equalp #(254) (logical-binary-bytea-data (aref (pg-client-read-data-row row columns) 0))))
+    (loop for end below (length description)
+          do (rove:ok (rove:signals (pg-client-read-column-description (subseq description 0 end))
+                                    'simple-error)))
+    (loop for end below (length row)
+          do (rove:ok (rove:signals (pg-client-read-data-row (subseq row 0 end) columns)
+                                    'simple-error)))
+    (dolist (bad '(#(0 1 255 255 255 254) #(0 0) #(0 1 0 0 0 1 254 0)))
+      (rove:ok (rove:signals (pg-client-read-data-row bad columns) 'simple-error)))
+    (rove:ok (rove:signals (pg-client-read-column-description (concatenate '(vector (unsigned-byte 8)) description #(0)))
+                           'simple-error))))
+
 (rove:deftest test-client-mixed-binary-bytea-datarow
     (let* ((path (merge-pathnames (format nil "pg-client-binary-~d-~d" (sb-posix:getpid) (random 1000000)) (uiop:temporary-directory)))
            (columns (list (make-pg-client-column :name "i" :type-oid 23)
-                          (make-pg-client-column-with-format :name "b" :type-oid 17 :format 1)
+                          (make-pg-client-column :name "b" :type-oid 17 :format 1)
                           (make-pg-client-column :name "t" :type-oid 25)))
            (owner (make-logical-wire-field-owner)) (*logical-wire-field-spill-threshold* 2))
       (unwind-protect

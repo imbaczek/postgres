@@ -42,12 +42,6 @@
       (cancel-backend backend)))
   (values))
 
-(defun next-cstring (bytes start)
-  (let ((end (position 0 bytes :start start)))
-    (unless end
-      (return-from next-cstring (values nil nil)))
-    (values (bytes->string bytes :start start :end end) (1+ end))))
-
 (defun parse-startup-params (body)
   (let ((params '())
         (i 4))
@@ -58,10 +52,10 @@
         (unless (= i (1- (length body)))
           (ereport-fatal "08P01" "startup packet has bytes after its terminator"))
         (return))
-      (multiple-value-bind (key next) (next-cstring body i)
+      (multiple-value-bind (key next) (read-wire-cstring body i :errorp nil)
         (unless key
           (ereport-fatal "08P01" "startup packet contains an unterminated parameter name"))
-        (multiple-value-bind (value next2) (next-cstring body next)
+        (multiple-value-bind (value next2) (read-wire-cstring body next :errorp nil)
           (unless value
             (ereport-fatal "08P01" "startup packet contains an unterminated parameter value"))
           (push (cons key value) params)

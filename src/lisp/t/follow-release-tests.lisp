@@ -214,7 +214,7 @@
              (multiple-value-bind (type payload) (pg::pg-client-frame in)
                (ok (eql #\Q type))
                (ok (equal request (pg::physical-follow-prepare-request
-                                   (pg::parse-replication-command (pg::pg-client-cstring payload 0)))))))))
+                                   (pg::parse-replication-command (pg::read-wire-cstring payload 0)))))))))
        (lambda (out)
          (physical-client-test-error-response out :valid)
          (pg::send-command-complete out "RELEASE_FOLLOW")
@@ -470,7 +470,7 @@
                    (ok (eql #\Q type))
                    (ok (eq :physical-release
                            (pg::logical-replication-command-type
-                            (pg::parse-replication-command (pg::pg-client-cstring payload 0))))))))
+                            (pg::parse-replication-command (pg::read-wire-cstring payload 0))))))))
              (ok (physical-client-test-protocol-error-p
                   (lambda () (pg::pg-client-native-release client "release_follow" 123))))))
        (lambda (out)

@@ -37,7 +37,7 @@ Malformed or interrupted framing leaves cleanup and client closure to the caller
 
 (defun pg-client-native-cstring (payload position)
   "Decode one terminated text field or signal a protocol violation."
-  (handler-case (pg-client-cstring payload position)
+  (handler-case (read-wire-cstring payload position)
     (error () (pg-client-native-reject "native response has an invalid text field"))))
 
 (defun pg-client-native-check-description (payload schema)

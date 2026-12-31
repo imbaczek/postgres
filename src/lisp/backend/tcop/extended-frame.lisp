@@ -2,12 +2,6 @@
 
 (in-package #:pg)
 
-(defun extended-read-cstring (payload position)
-  "Unnamed portals and statements need no UTF-8 conversion."
-  (if (and (< position (length payload)) (zerop (aref payload position)))
-      (values "" (1+ position))
-      (pg-client-cstring payload position)))
-
 (defun call-with-extended-bind-spool (input size function)
   "Read SIZE bytes into a checksummed anonymous spool, scoped to FUNCTION."
   (unless (<= 0 size (- +max-query-message-size+ 4))
@@ -109,7 +103,7 @@ SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields
     (labels ((need (n) (unless (<= (+ position n) length) (malformed-protocol-message "truncated extended query message")))
              (u16 () (need 2) (prog1 (bytes-to-u16 payload position) (incf position 2)))
              (u32 () (need 4) (prog1 (bytes-to-u32 payload position) (incf position 4)))
-             (cstring () (multiple-value-bind (value next) (extended-read-cstring payload position)
+             (cstring () (multiple-value-bind (value next) (read-wire-cstring payload position)
                            (setf position next) value))
              (finish (&rest operation)
                (declare (dynamic-extent operation))

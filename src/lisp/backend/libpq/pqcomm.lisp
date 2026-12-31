@@ -117,6 +117,21 @@ REUSE may supply private storage of the chosen element type and exact length."
           (when decoded (return-from bytes->string decoded))))))
   (sb-ext:octets-to-string bytes :start start :end end :external-format :utf-8))
 
+(declaim (sb-ext:maybe-inline read-wire-cstring))
+
+(defun read-wire-cstring (bytes start &key (errorp t) compact-ascii-p)
+  "Read one UTF-8 field and return the offset after its terminator.
+Startup reports a distinct protocol error for a missing name or value.
+An empty portal or statement name needs no conversion."
+  (when (and (< start (length bytes)) (zerop (aref bytes start)))
+    (return-from read-wire-cstring (values "" (1+ start))))
+  (let ((end (position 0 bytes :start start)))
+    (cond (end (values (bytes->string bytes :start start :end end
+                                            :compact-ascii-p compact-ascii-p)
+                       (1+ end)))
+          (errorp (error "unterminated PostgreSQL frontend string"))
+          (t (values nil nil)))))
+
 ;;; ---- reading ----
 
 (defun read-exact-bytes (stream n)

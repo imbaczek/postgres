@@ -624,7 +624,7 @@
                     (ok (eql #\Q kind))
                     (ok (equal before
                                (pg::physical-backup-lease-command-allocation
-                                (pg::parse-replication-command (pg::pg-client-cstring payload 0))))))))
+                                (pg::parse-replication-command (pg::read-wire-cstring payload 0))))))))
               (lambda (output)
                 (let ((row (copy-list response)))
                   (ecase fault

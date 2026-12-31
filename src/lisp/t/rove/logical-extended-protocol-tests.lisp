@@ -308,13 +308,13 @@
 (rove:deftest empty-extended-field-consumes-only-its-terminator
     (let ((payload (make-array 5 :element-type '(unsigned-byte 8)
                                  :initial-contents '(65 0 0 66 0))))
-      (multiple-value-bind (name next) (extended-read-cstring payload 2)
+      (multiple-value-bind (name next) (read-wire-cstring payload 2)
         (rove:ok (string= name ""))
         (rove:ok (= next 3))
-        (multiple-value-bind (following end) (extended-read-cstring payload next)
+        (multiple-value-bind (following end) (read-wire-cstring payload next)
           (rove:ok (string= following "B"))
           (rove:ok (= end (length payload)))
-          (rove:ok (rove:signals (extended-read-cstring payload end) 'error))))))
+          (rove:ok (rove:signals (read-wire-cstring payload end) 'error))))))
 
 (rove:deftest test-extended-bind-rejects-text-nul-and-accepts-binary-bytea
     (let* ((*extended-query-state* (make-extended-query-state))
