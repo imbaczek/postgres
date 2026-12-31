@@ -1,9 +1,7 @@
 ;;;; Primary WAL writer; independent of managed background-worker slots.
 (in-package #:pg)
 
-(declaim (special *reload-definition-lock* *reload-run-lock* *live-operation-depth*
-                  *postmaster-data-lock* *server-output* *server-error*
-                  *physical-follow-generation-lock* *live-operation-lock*))
+(declaim (special *postmaster-data-lock* *physical-follow-generation-lock*))
 
 (defstruct (wal-writer-epoch
             (:constructor make-wal-writer-epoch (incarnation timeline ownership)))
@@ -283,8 +281,6 @@ The wait path consumes signals and clears the pending flag under this lock."
                (not (primary-wal-writer-failure *primary-wal-writer*)))
       (wake-primary-wal-writer-under-state-lock *primary-wal-writer*)))
   (values))
-
-(declaim (ftype function startup-wal-writer-settings))
 
 (defun primary-wal-writer-capture-policy ()
   "Capture a policy from the installed root or test delay override for one cycle and wait."

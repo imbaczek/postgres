@@ -314,8 +314,6 @@ the WAL lock is held. Native page images remain conservative."
   (with-wal-publication-fence (begin-publication)
     (wal-report-full-page-writes-under-lock enabled incarnation #'begin-publication)))
 
-(declaim (ftype function startup-full-page-writes-policy))
-
 (defun wal-report-configured-full-page-writes ()
   "Publish the installed desired FPW policy when configuration is available.
 Capture the desired policy before taking the WAL lock."

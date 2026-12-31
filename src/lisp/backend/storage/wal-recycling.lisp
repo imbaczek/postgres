@@ -2,8 +2,6 @@
 
 (in-package #:pg)
 
-(declaim (ftype function startup-checkpoint-commit-ts-facts))
-
 (declaim (ftype function wal-settle-page-publications-under-lock))
 
 (defun wal-checkpoint-core ()
@@ -68,7 +66,7 @@ release their claims to the retained WAL."
   "Return the segment containing the checkpoint's last byte; zero for LSN zero."
   (if (zerop checkpoint-lsn) 0 (floor (1- checkpoint-lsn) +wal-segment-size+)))
 
-(declaim (ftype function startup-primary-wal-archive-enabled-p query-temp-lstat))
+(declaim (ftype function query-temp-lstat))
 
 (declaim (ftype function query-temp-open-directory query-temp-fd-child-path))
 

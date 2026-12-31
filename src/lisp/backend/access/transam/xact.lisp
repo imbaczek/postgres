@@ -101,8 +101,6 @@ durable boundaries count. An XID alone does not require a WAL obligation."
                          (transaction-wal-obligation-user-end context))))
       (transaction-has-relation-replacements-p backend)))
 
-(declaim (special *live-operation-lock*))
-(declaim (special *live-operation-cv*))
 (declaim (notinline get-database database-oid))
 
 (defun notify-live-operation-drain ()

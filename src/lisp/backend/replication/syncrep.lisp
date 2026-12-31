@@ -435,8 +435,6 @@ including on unwind; the second value is the exact backend list to notify."
    (prepare-sync-replication-configuration text source-id expected-source-id expected-generation)
    :defer-notifications defer-notifications))
 
-(declaim (special *live-operation-quiescence-owner-thread*))
-
 (defun sync-replication-new-source-incarnation (&key defer-notifications)
   "Replace the source identity while preserving synchronous standby names.
 The caller must own live-operation quiescence and must not hold the WAL mutex.

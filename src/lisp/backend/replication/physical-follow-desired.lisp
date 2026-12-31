@@ -65,14 +65,6 @@ generations. Printing hides credentials."
 (defun physical-follow-desired-claimed-p (desired)
   (and desired (%physical-follow-desired-claimed-p desired)))
 
-(defun physical-follow-configured-slot (slot)
-  (unless (and (stringp slot)
-               (<= (length slot) 63)
-               (every (lambda (char) (find char "abcdefghijklmnopqrstuvwxyz0123456789_")) slot)
-               (not (string= slot "pg_conflict_detection")))
-    (error "invalid primary_slot_name"))
-  (when (plusp (length slot)) (copy-seq slot)))
-
 (defun physical-follow-next-desired (previous conninfo slot fallback policy claimed-p &optional archive-receipt-p)
   "Return the existing generation if unchanged, or an owned successor snapshot."
   (let* ((bytes (etypecase conninfo

@@ -51,6 +51,9 @@
     :components
     ((:file "utils/recovery")
      (:file "utils/backend-state")
+     (:file "utils/startup-config")
+     (:file "tcop/live-operation-state")
+     (:file "postmaster/reload-requests")
      (:file "utils/backend-wait")
      (:file "utils/timestamp")
      (:file "utils/byteorder")
@@ -564,16 +567,19 @@
       :depends-on ("storage/wal-recovery")
       :serial t
       :components ((:file "dest")
-                   (:file "control")))
+                   (:file "live-operation")))
      (:module "startup-policy"
       :pathname "tcop"
       :depends-on ("tcop")
       :serial t
       :components ((:file "../replication/walsender-shutdown")
                    (:file "../replication/recovery-target")
-                   (:file "../utils/startup-config")
-                   (:file "../libpq/auth-policy")
+                   (:file "../utils/startup-settings")
                    (:file "../utils/session-config")
+                   (:file "../utils/startup-files")
+                   (:file "../utils/startup-options")
+                   (:file "../libpq/auth-policy")
+                   (:file "../utils/startup-display")
                    (:file "../utils/session-sql")
                    (:file "session-options")
                    (:file "../access/transam/timeline")
@@ -1037,7 +1043,14 @@
                    (:file "pg-stat-rows")
                    (:file "pg-replication-rows")
                    (:file "pg-procedure-rows")))
-     (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))))))
+     (:file "utils/startup-install")
+     (:file "postmaster/reload")
+     (:file "tcop/control")
+     (:file "tcop/frontend-startup")
+     (:file "tcop/postgres" :depends-on ("logical-slot-runtime" "catalog-projections"))
+     (:file "tcop/connection")
+     (:file "tcop/primary-startup")
+     (:file "tcop/main")))))
 
 (asdf:defsystem "pg/observe"
   :description "Optional live recorder for one pg-lisp SQL connection"

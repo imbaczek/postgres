@@ -257,3 +257,17 @@ unknown, even if the copied control has known resource metadata."
                           (physical-store-update-digest #xCBF29CE484222325 bytes))
          collect (list name (length bytes) digest))
    (getf manifest :files)))
+
+(defun authentication-check-backup-policy (directory)
+  "Require the marker and both canonical policy files when the backup manifest
+requires them. Validate the files before allowing startup to create defaults."
+  (when (authentication-entry-exists-p (merge-pathnames "physical-backup.manifest" directory))
+    (let ((manifest (recovery-check-manifest-schema (recovery-read-manifest directory))))
+      (when (find-if #'bootstrap-scram-path-p (getf manifest :files) :key #'first)
+        (let ((*pgdata* directory))
+          (read-bootstrap-scram-verifier)))
+      (when (eql 1 (getf manifest :auth-policy-required))
+        (authentication-check-marker directory)
+        (hba-read-file (merge-pathnames "pg_hba.conf" directory))
+        (ident-read-file (merge-pathnames "pg_ident.conf" directory))
+        t))))

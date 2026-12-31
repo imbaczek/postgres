@@ -399,8 +399,6 @@ Keep the descriptors open through unlink and sync the WAL directory."
        (member (getf *wal-control-metadata* :db-state)
                (list +db-in-production+ +db-shutdowning+ +db-shutdowned+))))
 
-(declaim (ftype function startup-standby-wal-archive-enabled-p))
-
 (defun wal-archive-staged-history-state (wal-fd name primary-facts)
   "Recognize a matching history already owned by the standby archive queue."
   (handler-case
@@ -616,8 +614,6 @@ Exclude the open output segment and sync the status directory."
       (warn "WAL archive notification failed: ~a" condition)))
   (values))
 
-(declaim (ftype function startup-archive-command))
-
 (defvar *wal-archiver-thread* nil)
 
 (defvar *wal-archiver-stop* nil)
@@ -745,8 +741,6 @@ Skip an optional partial when it cannot be checked or does not match."
                    (warn "archive_command failed for staged WAL ~a; will retry" name)
                    (unless (wal-archive-proof-segment-name name)
                      (return nil))))))))
-
-(declaim (ftype function startup-standby-wal-archive-enabled-p))
 
 (declaim (ftype function physical-recovery-archive-receive-step))
 

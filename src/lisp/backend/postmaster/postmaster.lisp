@@ -102,10 +102,6 @@ DEFVAR preserves reservations across function reloads.")
 (defvar *backend-client-ports* (make-hash-table :test #'eq)
   "Numeric TCP peer ports captured at admission, protected by the registry lock.")
 
-(declaim (special *live-operation-lock* *live-operation-cv*
-                  *live-operation-admission-open*
-                  *live-operation-cleanup-backends* *live-operation-depth*))
-
 (defun list-backends ()
   (sb-thread:with-mutex (*backend-registry-lock*)
     (loop for backend being the hash-values of *backend-registry*
