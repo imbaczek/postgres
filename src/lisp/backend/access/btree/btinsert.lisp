@@ -240,7 +240,7 @@ Use the decoded path when singletons could form a posting instead."
                    (when (and typed (not (logbitp 13 field)))
                      (return-from btree-packed-leaf-split nil))
                    (when last-source
-                     (let ((order (btree-compare-packed-key-spans
+                     (let ((order (compare-packed-octet-spans
                                    last-source last-start last-size source key-start key-size)))
                        (when (or (plusp order)
                                  (and (zerop order) singleton last-singleton
@@ -315,7 +315,7 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
                  (declare (ignore size))
                  (let ((field (page-u16 next start)))
                    (and (= field key-size)
-                        (zerop (btree-compare-packed-key-spans
+                        (zerop (compare-packed-octet-spans
                                 source key-start key-size next (+ start 2) field)))))))
         (loop for index from 1 to count
               do (multiple-value-bind (source start length) (btree-packed-leaf-item page incoming slot index)
@@ -325,7 +325,7 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
                           (singleton-p (not (logbitp 14 field))))
                      ;; Compare this span's first TID with the previous span's last.
                      (when previous-source
-                       (let ((order (btree-compare-packed-key-spans
+                       (let ((order (compare-packed-octet-spans
                                      previous-source previous-key-start previous-key-size
                                      source key-start key-size)))
                          (when (or (plusp order)

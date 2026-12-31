@@ -296,15 +296,3 @@ Slot one contributes only its downlink because its key may be stale."
                (-1 (setf high mid))
                (1 (setf low (1+ mid)))))
         finally (return (btree-plain-downlink page (1- low)))))
-
-(defun btree-compare-packed-key-spans (left left-start left-size right right-start right-size)
-  "Compare packed key slices in unsigned byte order.
-Walk the validated spans directly to avoid generic sequence dispatch."
-  (declare (type (simple-array (unsigned-byte 8) (*)) left right)
-           (type fixnum left-start left-size right-start right-size)
-           (optimize (speed 3) (safety 1)))
-  (loop for index fixnum from 0 below (min left-size right-size)
-        for a = (aref left (the fixnum (+ left-start index)))
-        for b = (aref right (the fixnum (+ right-start index)))
-        unless (= a b) return (- a b)
-          finally (return (- left-size right-size))))

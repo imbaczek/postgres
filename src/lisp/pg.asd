@@ -61,7 +61,8 @@
                    (:file "hba")))
      (:module "storage"
       :serial t
-      :components ((:file "bufpage")
+      :components ((:file "bufpage.hot")
+                   (:file "bufpage")
                    (:file "smgr-forks")
                    (:file "page-locks")
                    (:file "smgr")
@@ -316,6 +317,7 @@
                    (:file "exec_session_commands")
                    (:file "exec_foreign_keys")
                    (:file "exec_index_build_scan")
+                   (:file "exec_index_build_sort.hot")
                    (:file "exec_index_build_sort")
                    (:file "exec_index_build")
                    (:file "exec_table_index")

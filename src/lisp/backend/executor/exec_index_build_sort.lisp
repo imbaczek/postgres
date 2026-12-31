@@ -19,29 +19,17 @@ signed key vectors and a permutation workspace, which this spool lacks."
         (return-from sort-private-index-entries (general-sort)))
       (loop for (stored) in entries for key = (btree-logical-key stored) for index from 0
             do (when (zerop (logand index 4095)) (check-for-interrupts))
-               (unless (= (length key) width)
+               (unless (and (typep key '(simple-array (unsigned-byte 8) (*)))
+                            (= (length key) width))
                  (return-from sort-private-index-entries (general-sort)))
                (loop for i below prefix
                      unless (= (aref key i) (aref sample i))
                        do (setf prefix i) (return))))
     (let ((heads (make-array 256))
           (tails (make-array 256)))
+      (declare (dynamic-extent heads tails))
       (loop for offset downfrom (1- width) to prefix
-            do (fill heads nil)
-               ;; Each pass preserves the order established by lower bytes.
-               (loop for index from 0 while entries
-                     for cell = entries
-                     for digit = (aref (btree-logical-key (caar cell)) offset)
-                     do (when (zerop (logand index 4095)) (check-for-interrupts))
-                        (setf entries (cdr cell))
-                        (if (aref heads digit)
-                            (setf (cdr (aref tails digit)) cell)
-                            (setf (aref heads digit) cell))
-                        (setf (aref tails digit) cell))
-               (loop for digit downfrom 255 to 0
-                     when (aref heads digit)
-                       do (setf (cdr (aref tails digit)) entries
-                                entries (aref heads digit)))))
+            do (setf entries (radix-sort-index-byte entries offset heads tails))))
     entries))
 
 (defun write-index-build-run (entries width register-run)

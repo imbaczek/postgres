@@ -2,6 +2,74 @@
 
 (defvar *unit-hot-probes* (make-hash-table :test #'equal))
 
+(setf (gethash 'compare-packed-octet-spans *unit-hot-probes*)
+      (let ((a (make-array 128 :element-type '(unsigned-byte 8) :initial-element 7))
+            (b (make-array 130 :element-type '(unsigned-byte 8) :initial-element 7)))
+        (setf (aref b 129) 255)
+        (list (list a 128 0 b 130 0)
+              (list a 1 127 b 2 127)
+              (list a 0 128 b 1 127 127)
+              (list a 0 128 b 2 128 120)
+              (list b 2 128 a 0 128 127))))
+
+(setf (gethash 'radix-sort-index-byte *unit-hot-probes*)
+      (loop for count in '(0 1 4097)
+            for offset in '(0 0 23)
+            collect
+            (list (loop for i below count
+                        for key = (make-array (1+ offset) :element-type '(unsigned-byte 8)
+                                                          :initial-element (if (zerop i) 0 (logand i 255)))
+                        collect (cons (if (oddp i) (make-btree-storage-key :logical key) key) i))
+                  offset (make-array 256) (make-array 256))))
+
+(cl-spec:defproperty packed-order-agrees-with-unsigned-lexicographic-order
+    ((size (range integer 0 130)) (cut (range integer 0 130))
+                                  (offset (range integer 0 15)) (byte (range integer 0 255)))
+  (:about compare-packed-octet-spans)
+  (:trials (:normal 160))
+  (let* ((body (make-array size :element-type '(unsigned-byte 8) :initial-element 127))
+         (page (make-array (+ size offset 1) :element-type '(unsigned-byte 8) :initial-element 127))
+         (start (min size cut))
+         (expected (if (< start size) (signum (- 127 byte)) 0)))
+    (setf (aref page (+ offset start)) byte)
+    (and (= expected (signum (compare-packed-octet-spans body 0 size page offset size start))
+            (compare-octet-vector-to-span body page offset size)
+            (compare-octet-vector-to-span (coerce body 'simple-vector) page offset size))
+         (= (- expected) (signum (compare-packed-octet-spans page offset size body 0 size)))
+         (= (if (zerop size) 0 1)
+            (compare-octet-vector-to-span body body 0 (max 0 (1- size)))))))
+
+(rove:deftest packed-order-respects-prefixes-offsets-and-slice-ends
+    (unit-check-property 'packed-order-agrees-with-unsigned-lexicographic-order))
+
+(cl-spec:defproperty private-index-sort-preserves-physical-ties
+    ((width (range integer 1 25)) (step (range integer 1 255))
+                                  (budget (range integer 4158 4161)))
+  (:about sort-private-index-entries)
+  (:trials (:normal 100))
+  (let* ((entries
+           (loop for i below 129
+                 for key = (make-array width :element-type '(unsigned-byte 8) :initial-element 0)
+                 do (setf (aref key (1- width)) (mod (* step i) 17))
+                    (when (> width 1) (setf (aref key 0) (mod i 3)))
+                 collect (cons (if (evenp i) key (make-btree-storage-key :logical key)) i)))
+         (expected (stable-sort (copy-list entries) #'key< :key #'car))
+         (sorted (sort-private-index-entries entries budget)))
+    (and (eql (list-length sorted) 129) (every #'eq expected sorted))))
+
+(rove:deftest private-index-radix-and-comparison-sorts-agree
+    (unit-check-property 'private-index-sort-preserves-physical-ties)
+  (dolist (keys (list (list #(255) #(0) #(255))
+                      (list (string->bytes "zx") (string->bytes "z") (string->bytes "z"))
+                      (loop for i below 4100
+                            collect (make-array 1 :element-type '(unsigned-byte 8)
+                                                  :initial-element (if (oddp i) 0 255)))))
+    (let* ((entries (loop for key in keys for i from 0 collect (cons key i)))
+           (expected (stable-sort (copy-list entries) #'key< :key #'car))
+           (sorted (sort-private-index-entries entries 4160)))
+      (rove:ok (eql (list-length sorted) (length keys)))
+      (rove:ok (every #'eq expected sorted)))))
+
 (setf (gethash '%string-span-utf8-size *unit-hot-probes*)
       (let ((text (coerce (mapcar #'code-char
                                   '(0 127 128 2047 2048 55295 57344 65535 65536 1114111))

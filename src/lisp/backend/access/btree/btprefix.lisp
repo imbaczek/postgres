@@ -62,7 +62,7 @@
                  (key-length (- key-end key-start)))
             (when (or (logbitp 15 field)
                       (and previous-start
-                           (plusp (btree-compare-packed-key-spans
+                           (plusp (compare-packed-octet-spans
                                    page previous-start previous-length page key-start key-length))))
               (return-from btree-plain-prefix-page-ordered-p nil))
             (setf previous-start key-start previous-length key-length))))
