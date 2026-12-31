@@ -223,7 +223,10 @@
                    (:file "regex" :depends-on ("sql-text"))
                    (:file "sql-random" :depends-on ("sql-casts"))
                    (:file "sql-operators" :depends-on ("regex"))
-                   (:file "sql-scalar" :depends-on ("sql-operators"))))
+                   (:file "sql-scalar" :depends-on ("sql-operators"))
+                   (:file "sql-string" :depends-on ("sql-scalar"))
+                   (:file "sql-datetime-functions" :depends-on ("sql-scalar"))
+                   (:file "sql-json" :depends-on ("sql-scalar"))))
      (:module "parser"
       :depends-on ("sql-runtime")
       :serial t
@@ -261,8 +264,7 @@
                    (:file "analyze-targets")
                    (:file "analyze-group")
                    (:file "analyze-aggregate")
-                   (:file "analyze-query-expressions")
-                   (:file "eval-json-constructor")))
+                   (:file "analyze-query-expressions")))
      (:file "utils/adt/sql-system")
      (:file "utils/query-identity")
      (:module "executor"
@@ -304,6 +306,8 @@
                    (:file "exec_bitmap_scan")
                    (:file "exec_toast")
                    (:file "exec_expr_array")
+                   (:file "exec_expr_builtins")
+                   (:file "exec_expr_json")
                    (:file "exec_expr_calls")
                    (:file "exec_expr")
                    (:file "exec_scan")

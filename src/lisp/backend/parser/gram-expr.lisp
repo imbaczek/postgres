@@ -260,9 +260,6 @@ Unary plus retains its expression node for type resolution."
                      (parse-comparison-right-operand p restricted-p #'parse-membership)))))
         left)))
 
-(defparameter +sql-unicode-normal-forms+
-  '(("NFC" . :nfc) ("NFD" . :nfd) ("NFKC" . :nfkc) ("NFKD" . :nfkd)))
-
 (defun parse-unicode-normal-form (p)
   (loop for (name) in +sql-unicode-normal-forms+
         when (match-kw p (string-downcase name)) return (list :const name)))

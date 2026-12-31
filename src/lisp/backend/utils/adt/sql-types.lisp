@@ -82,6 +82,13 @@
 (defun sql-array-element-type (array-type)
   (values (gethash array-type *sql-element-types-by-array*)))
 
+(defun sql-array-argument-element-type (type)
+  "Return the element type of arrays and the catalog's array-shaped vector types."
+  (case type
+    (:int2vector :int2)
+    (:oidvector :oid)
+    (otherwise (sql-array-element-type type))))
+
 (defun sql-expression-type-description (type)
   (or (assoc type +sql-expression-types+)
       (ereport "0A000" "unsupported expression type ~a" type)))

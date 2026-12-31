@@ -137,13 +137,6 @@
       (ereport "42704" "could not find array type for data type ~a"
                (typed-arg-name (list :col 0 :type type)))))
 
-(defun sql-array-argument-element-type (type)
-  "Return the element type of arrays and the catalog's array-shaped vector types."
-  (case type
-    (:int2vector :int2)
-    (:oidvector :oid)
-    (otherwise (sql-array-element-type type))))
-
 (defun scalar-builtin-variadic-analyzer (builtin)
   "Find the input-packing policy for a registered variadic evaluator."
   (let ((evaluator (scalar-builtin-evaluator builtin)))

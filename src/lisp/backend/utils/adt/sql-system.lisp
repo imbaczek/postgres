@@ -234,3 +234,114 @@ the full 64-bit ID as a signed value."
   (destructuring-bind (name value &optional (is-called t)) arguments
     (multiple-value-bind (target oid) (sequence-call-target call name)
       (sql-setval target value is-called oid))))
+
+(defun sql-user-name-by-oid (oid)
+  (let ((role (find oid (sql-visible-roles) :key #'pg-role-oid)))
+    (if role (pg-role-name role) (format nil "unknown (OID=~d)" oid))))
+
+(defparameter +sql-encoding-names+
+  ;; Indices are PostgreSQL's pg_enc values. Slot 7 was MULE_INTERNAL.
+  #("SQL_ASCII" "EUC_JP" "EUC_CN" "EUC_KR" "EUC_TW" "EUC_JIS_2004" "UTF8" ""
+    "LATIN1" "LATIN2" "LATIN3" "LATIN4" "LATIN5" "LATIN6" "LATIN7" "LATIN8" "LATIN9" "LATIN10"
+    "WIN1256" "WIN1258" "WIN866" "WIN874" "KOI8R" "WIN1251" "WIN1252"
+    "ISO_8859_5" "ISO_8859_6" "ISO_8859_7" "ISO_8859_8"
+    "WIN1250" "WIN1253" "WIN1254" "WIN1255" "WIN1257" "KOI8U"
+    "SJIS" "BIG5" "GBK" "UHC" "GB18030" "JOHAB" "SHIFT_JIS_2004"))
+
+(defparameter +sql-encoding-aliases+
+  '(("WIN1258" "abc" "tcvn" "tcvn5712" "vscii" "win1258" "windows1258")
+    ("WIN866" "alt" "win866" "windows866")
+    ("BIG5" "big5" "win950" "windows950")
+    ("EUC_CN" "euccn")
+    ("EUC_JIS_2004" "eucjis2004")
+    ("EUC_JP" "eucjp")
+    ("EUC_KR" "euckr")
+    ("EUC_TW" "euctw")
+    ("GB18030" "gb18030")
+    ("GBK" "gbk" "win936" "windows936")
+    ("LATIN1" "iso88591" "latin1")
+    ("LATIN6" "iso885910" "latin6")
+    ("LATIN7" "iso885913" "latin7")
+    ("LATIN8" "iso885914" "latin8")
+    ("LATIN9" "iso885915" "latin9")
+    ("LATIN10" "iso885916" "latin10")
+    ("LATIN2" "iso88592" "latin2")
+    ("LATIN3" "iso88593" "latin3")
+    ("LATIN4" "iso88594" "latin4")
+    ("ISO_8859_5" "iso88595")
+    ("ISO_8859_6" "iso88596")
+    ("ISO_8859_7" "iso88597")
+    ("ISO_8859_8" "iso88598")
+    ("LATIN5" "iso88599" "latin5")
+    ("JOHAB" "johab")
+    ("KOI8R" "koi8" "koi8r")
+    ("KOI8U" "koi8u")
+    ("SJIS" "mskanji" "shiftjis" "sjis" "win932" "windows932")
+    ("SHIFT_JIS_2004" "shiftjis2004")
+    ("SQL_ASCII" "sqlascii")
+    ("UHC" "uhc" "win949" "windows949")
+    ("UTF8" "unicode" "utf8")
+    ("WIN1251" "win" "win1251" "windows1251")
+    ("WIN1250" "win1250" "windows1250")
+    ("WIN1252" "win1252" "windows1252")
+    ("WIN1253" "win1253" "windows1253")
+    ("WIN1254" "win1254" "windows1254")
+    ("WIN1255" "win1255" "windows1255")
+    ("WIN1256" "win1256" "windows1256")
+    ("WIN1257" "win1257" "windows1257")
+    ("WIN874" "win874" "windows874"))
+  "Normalized SQL encoding aliases from PostgreSQL's encnames.c.")
+
+(defun sql-encoding-id (name)
+  "Map a normalized PostgreSQL encoding name or alias to its numeric ID."
+  (let* ((key (string-downcase
+               (remove-if-not (lambda (char)
+                                (or (char<= #\a char #\z) (char<= #\A char #\Z)
+                                    (char<= #\0 char #\9)))
+                              name)))
+         (entry (find-if (lambda (group) (member key (rest group) :test #'string=))
+                         +sql-encoding-aliases+)))
+    (or (when entry (position (first entry) +sql-encoding-names+ :test #'string=))
+        -1)))
+
+(defun sql-database-encoding-name ()
+  "The only admitted database encoding is UTF-8."
+  (sql-encoding-name 6))
+
+(defun sql-encoding-name (encoding)
+  (if (<= 0 encoding (1- (length +sql-encoding-names+)))
+      (aref +sql-encoding-names+ encoding)
+      ""))
+
+(defun sql-wal-lsn-diff (left right)
+  "Match pg_lsn_mi without signed-int64 truncation or floating point."
+  (- left right))
+
+(defun sql-wal-filename (location)
+  "Compute the PostgreSQL filename for LOCATION on the current timeline."
+  (when (recovery-in-progress-p)
+    (ereport "55000" "recovery is in progress"
+             :hint "pg_walfile_name() cannot be executed during recovery."))
+  (subseq (wal-segment-filename (floor location +wal-segment-size+)
+                                *wal-insert-timeline* :timeline) 0 24))
+
+(defun sql-create-physical-slot (name immediately-reserve temporary)
+  (let ((slot (wal-create-physical-replication-slot
+               name :immediately-reserve immediately-reserve :temporary temporary)))
+    (make-sql-record :fields +physical-slot-create-result-fields+
+                     :values (vector (wal-replication-slot-name slot)
+                                     (or (wal-replication-slot-restart-lsn slot) +null+)))))
+
+(defun sql-create-logical-slot (name plugin temporary twophase failover)
+  (make-sql-record :fields +physical-slot-create-result-fields+
+                   :values (vector name (create-sql-logical-replication-slot
+                                         name plugin temporary twophase failover))))
+
+(defun sql-advance-replication-slot (name lsn)
+  (make-sql-record :fields +physical-slot-advance-result-fields+
+                   :values (vector name (wal-advance-physical-replication-slot
+                                         name lsn :allow-standby-logical t))))
+
+(defun sql-drop-replication-slot (name)
+  (wal-drop-replication-slot name)
+  nil)

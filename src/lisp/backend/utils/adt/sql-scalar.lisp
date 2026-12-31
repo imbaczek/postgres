@@ -304,3 +304,137 @@ Compiled expressions can provide the resolved operator to skip string dispatch."
 
 (defun sql-integer-mod (left right)
   (sql-arith "%" left right))
+
+(defun sql-inet-hash-bytes (value)
+  "Encode family, prefix and address, the payload hashed by C's hashinet."
+  (multiple-value-bind (address prefix) (sql-inet-parts value)
+    (let* ((size (length address))
+           (bytes (make-array (+ 2 size) :element-type '(unsigned-byte 8))))
+      (setf (aref bytes 0) (ecase size (4 2) (16 3))
+            (aref bytes 1) prefix)
+      (replace bytes address :start1 2))))
+
+(defun sql-inet-set-masklen (value prefix)
+  "Replace the network prefix without changing the address bits."
+  (let* ((address (sql-inet-parts value))
+         (width (* 8 (length address)))
+         (bits (if (= prefix -1) width prefix)))
+    (unless (<= 0 bits width)
+      (ereport "22023" "invalid mask length: ~d" bits))
+    (make-sql-inet :address (copy-seq address) :prefix bits)))
+
+(defun sql-inet-mask (value operation)
+  "Apply a network or host mask, preserving the original prefix for broadcast."
+  (multiple-value-bind (address prefix) (sql-inet-parts value)
+    (let ((result (make-array (length address) :element-type '(unsigned-byte 8))))
+      (dotimes (index (length address))
+        (let* ((bits (min 8 (max 0 (- prefix (* index 8)))))
+               (host-mask (1- (ash 1 (- 8 bits)))))
+          (setf (aref result index)
+                (ecase operation
+                  (:netmask (logxor #xff host-mask))
+                  (:hostmask host-mask)
+                  (:broadcast (logior (aref address index) host-mask))))))
+      (make-sql-inet :address result
+                     :prefix (if (eq operation :broadcast) prefix (* 8 (length address)))))))
+
+(defun sql-minmax (better-p arguments)
+  "Select an extremum, ignoring NULL unless every input is NULL."
+  (let ((result +null+))
+    (dolist (value arguments result)
+      (unless (eq value +null+)
+        (when (or (eq result +null+) (funcall better-p (compare-3way value result)))
+          (setf result value))))))
+
+(defun sql-finite-numeric-scale (value)
+  (if (sql-numeric-special-p value) +null+ (sql-numeric-scale value)))
+
+(defun sql-finite-numeric-min-scale (value)
+  (if (sql-numeric-special-p value) +null+ (sql-numeric-min-scale value)))
+
+(defun sql-numeric-increment (value)
+  (sql-numeric-arithmetic "+" value 1))
+
+(defun sql-numeric-smaller (left right)
+  "Choose the right operand on a tie, preserving its display scale."
+  (if (minusp (sql-numeric-compare left right)) left right))
+
+(defun sql-numeric-larger (left right)
+  "Choose the right operand on a tie, preserving its display scale."
+  (if (plusp (sql-numeric-compare left right)) left right))
+
+(defun sql-width-bucket-timetz-bytes (elements)
+  "Serialize non-NULL timetz elements in the tested C peer's little-endian 16-byte aligned layout.
+The 12-byte payload contains an int64 time and int32 zone followed by padding."
+  (let ((bytes (make-array (* 16 (length elements)) :element-type '(unsigned-byte 8) :initial-element 0)))
+    (loop for value across elements for offset from 0 by 16 do
+      (dotimes (i 8)
+        (setf (aref bytes (+ offset i)) (ldb (byte 8 (* i 8)) (sql-timetz-microseconds value))))
+      (dotimes (i 4)
+        (setf (aref bytes (+ offset 8 i)) (ldb (byte 8 (* i 8)) (sql-timetz-zone-west value)))))
+    bytes))
+
+(defun sql-width-bucket-timetz-at (bytes index)
+  "Decode a timetz at INDEX using C width_bucket_array_fixed's 12-byte typlen stride.
+The tested peer stores aligned 16-byte elements, so later reads can span elements;
+this models that platform-specific behavior rather than a portable C layout."
+  (let ((offset (* 12 index)))
+    (labels ((signed-word (start count)
+               (let ((word (loop for i below count
+                                 sum (ash (aref bytes (+ offset start i)) (* i 8)))))
+                 (if (logbitp (1- (* count 8)) word) (- word (ash 1 (* count 8))) word))))
+      (make-sql-timetz (signed-word 0 8) (signed-word 8 4)))))
+
+(defun sql-width-bucket-array (value array)
+  ;; C width_bucket_array searches ascending thresholds for the first greater value.
+  (when (> (length (sql-array-dimensions array)) 1)
+    (ereport "2202E" "thresholds must be one-dimensional array"))
+  (let* ((timetz-p (eq (sql-array-element-type-id array) :timetz))
+         (elements (sql-array-elements array)))
+    (when (find +null+ elements)
+      (ereport "22004" "thresholds array must not contain NULLs"))
+    (let ((left 0) (right (length elements))
+                   (bytes (and timetz-p (sql-width-bucket-timetz-bytes elements))))
+      (loop while (< left right)
+            for mid = (floor (+ left right) 2)
+            for comparison = (if timetz-p
+                                 (sql-timetz-compare-wrapping value (sql-width-bucket-timetz-at bytes mid))
+                                 (compare-3way value (aref elements mid)))
+            do (if (< comparison 0) (setf right mid) (setf left (1+ mid))))
+      left)))
+
+(defun sql-width-bucket-range (operand bound1 bound2 count)
+  ;; C width_bucket_float8/width_bucket_numeric: equal-width ascending or
+  ;; descending buckets, with exterior buckets 0 and COUNT+1.
+  (when (<= count 0) (ereport "2201G" "count must be greater than zero"))
+  (let* ((float-p (floatp bound1))
+         (nan-p (lambda (v) (if float-p (sb-ext:float-nan-p v) (eq v :numeric-nan))))
+         (infinite-p (lambda (v) (if float-p (sb-ext:float-infinity-p v)
+                                     (member v '(:numeric-positive-infinity :numeric-negative-infinity)))))
+         (compare (if float-p #'sql-float-compare #'sql-numeric-compare)))
+    (when (or (funcall nan-p bound1) (funcall nan-p bound2))
+      (ereport "2201G" "lower and upper bounds cannot be NaN"))
+    (when (or (funcall infinite-p bound1) (funcall infinite-p bound2))
+      (ereport "2201G" "lower and upper bounds must be finite"))
+    (let ((direction (funcall compare bound1 bound2)))
+      (when (zerop direction) (ereport "2201G" "lower bound cannot equal upper bound"))
+      (let ((first-cmp (funcall compare operand bound1))
+            (second-cmp (funcall compare operand bound2)))
+        (cond ((if (minusp direction) (< first-cmp 0) (> first-cmp 0)) 0)
+              ((if (minusp direction) (>= second-cmp 0) (<= second-cmp 0))
+               (when (= count +int4-max+) (ereport "22003" "integer out of range"))
+               (1+ count))
+              (float-p
+               (let* ((a (if (minusp direction) operand bound1))
+                      (b (if (minusp direction) bound1 operand))
+                      (upper (if (minusp direction) bound2 bound1))
+                      (lower (if (minusp direction) bound1 bound2))
+                      (wide (> (- (rational upper) (rational lower)) (rational most-positive-double-float)))
+                      (fraction (if wide
+                                    (/ (- (/ a 2d0) (/ b 2d0)) (- (/ upper 2d0) (/ lower 2d0)))
+                                    (/ (- a b) (- upper lower)))))
+                 (1+ (min (1- count) (truncate (* count fraction))))))
+              (t (1+ (floor (* count (- (sql-numeric-rational operand)
+                                        (sql-numeric-rational bound1)))
+                            (- (sql-numeric-rational bound2)
+                               (sql-numeric-rational bound1))))))))))

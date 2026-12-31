@@ -123,154 +123,11 @@
         (when (and (consp evaluator) (eq (car evaluator) :named))
           (cddr evaluator))))))
 
-(defun sql-user-name-by-oid (oid)
-  (let ((role (find oid (sql-visible-roles) :key #'pg-role-oid)))
-    (if role (pg-role-name role) (format nil "unknown (OID=~d)" oid))))
-
-(defparameter +sql-encoding-names+
-  ;; Indices are PostgreSQL's pg_enc values. Slot 7 was MULE_INTERNAL.
-  #("SQL_ASCII" "EUC_JP" "EUC_CN" "EUC_KR" "EUC_TW" "EUC_JIS_2004" "UTF8" ""
-    "LATIN1" "LATIN2" "LATIN3" "LATIN4" "LATIN5" "LATIN6" "LATIN7" "LATIN8" "LATIN9" "LATIN10"
-    "WIN1256" "WIN1258" "WIN866" "WIN874" "KOI8R" "WIN1251" "WIN1252"
-    "ISO_8859_5" "ISO_8859_6" "ISO_8859_7" "ISO_8859_8"
-    "WIN1250" "WIN1253" "WIN1254" "WIN1255" "WIN1257" "KOI8U"
-    "SJIS" "BIG5" "GBK" "UHC" "GB18030" "JOHAB" "SHIFT_JIS_2004"))
-
-(defparameter +sql-encoding-aliases+
-  '(("WIN1258" "abc" "tcvn" "tcvn5712" "vscii" "win1258" "windows1258")
-    ("WIN866" "alt" "win866" "windows866")
-    ("BIG5" "big5" "win950" "windows950")
-    ("EUC_CN" "euccn")
-    ("EUC_JIS_2004" "eucjis2004")
-    ("EUC_JP" "eucjp")
-    ("EUC_KR" "euckr")
-    ("EUC_TW" "euctw")
-    ("GB18030" "gb18030")
-    ("GBK" "gbk" "win936" "windows936")
-    ("LATIN1" "iso88591" "latin1")
-    ("LATIN6" "iso885910" "latin6")
-    ("LATIN7" "iso885913" "latin7")
-    ("LATIN8" "iso885914" "latin8")
-    ("LATIN9" "iso885915" "latin9")
-    ("LATIN10" "iso885916" "latin10")
-    ("LATIN2" "iso88592" "latin2")
-    ("LATIN3" "iso88593" "latin3")
-    ("LATIN4" "iso88594" "latin4")
-    ("ISO_8859_5" "iso88595")
-    ("ISO_8859_6" "iso88596")
-    ("ISO_8859_7" "iso88597")
-    ("ISO_8859_8" "iso88598")
-    ("LATIN5" "iso88599" "latin5")
-    ("JOHAB" "johab")
-    ("KOI8R" "koi8" "koi8r")
-    ("KOI8U" "koi8u")
-    ("SJIS" "mskanji" "shiftjis" "sjis" "win932" "windows932")
-    ("SHIFT_JIS_2004" "shiftjis2004")
-    ("SQL_ASCII" "sqlascii")
-    ("UHC" "uhc" "win949" "windows949")
-    ("UTF8" "unicode" "utf8")
-    ("WIN1251" "win" "win1251" "windows1251")
-    ("WIN1250" "win1250" "windows1250")
-    ("WIN1252" "win1252" "windows1252")
-    ("WIN1253" "win1253" "windows1253")
-    ("WIN1254" "win1254" "windows1254")
-    ("WIN1255" "win1255" "windows1255")
-    ("WIN1256" "win1256" "windows1256")
-    ("WIN1257" "win1257" "windows1257")
-    ("WIN874" "win874" "windows874"))
-  "Normalized SQL encoding aliases from PostgreSQL's encnames.c.")
-
-(defun sql-encoding-id (name)
-  "Map a normalized PostgreSQL encoding name or alias to its numeric ID."
-  (let* ((key (string-downcase
-               (remove-if-not (lambda (char)
-                                (or (char<= #\a char #\z) (char<= #\A char #\Z)
-                                    (char<= #\0 char #\9)))
-                              name)))
-         (entry (find-if (lambda (group) (member key (rest group) :test #'string=))
-                         +sql-encoding-aliases+)))
-    (or (when entry (position (first entry) +sql-encoding-names+ :test #'string=))
-        -1)))
-
-(defun sql-database-encoding-name ()
-  "The only admitted database encoding is UTF-8."
-  (sql-encoding-name 6))
-
-(defun sql-encoding-name (encoding)
-  (if (<= 0 encoding (1- (length +sql-encoding-names+)))
-      (aref +sql-encoding-names+ encoding)
-      ""))
-
-(defun check-window-range-offset (offset-value)
-  (when (minusp offset-value)
-    (ereport "22013" "invalid preceding or following size in window function")))
-
-(defun window-range-comparison-p (comparison less-p)
-  (if less-p (<= comparison 0) (>= comparison 0)))
-
-(defun sql-integer-in-range (value base offset subtract-p less-p)
-  "Compare against the mathematical frame bound, even outside the integer type."
-  (check-window-range-offset offset)
-  (let ((bound (if subtract-p (- base offset) (+ base offset))))
-    (if less-p (<= value bound) (>= value bound))))
-
-(defun sql-time-in-range (value base offset subtract-p less-p)
-  "Use the non-wrapping window bound and ignore interval months and days."
-  (sql-integer-in-range value base (sql-interval-microseconds offset) subtract-p less-p))
-
-(defun sql-timetz-in-range (value base offset subtract-p less-p)
-  "Compare a non-wrapping local bound with the base's original zone."
-  (let ((microseconds (sql-interval-microseconds offset)))
-    (check-window-range-offset microseconds)
-    (let ((bound (+ (sql-timetz-microseconds base) (if subtract-p (- microseconds) microseconds))))
-      (if (> bound +int8-max+)
-          less-p
-          (window-range-comparison-p
-           (sql-timetz-compare-wrapping
-            value (make-sql-timetz bound (sql-timetz-zone-west base)))
-           less-p)))))
-
-(defun sql-interval-in-range (value base offset subtract-p less-p)
-  "Compare an interval against a RANGE bound using the ordinary interval arithmetic."
-  (check-window-range-offset (sql-interval-comparison-value offset))
-  ;; C includes every value when opposite infinities make the bound indeterminate.
-  (or (and (eql (sql-interval-infinity-sign offset) 1)
-           (eql (sql-interval-infinity-sign base) (if subtract-p 1 -1)))
-      (window-range-comparison-p
-       (compare-3way value (sql-interval-add base offset subtract-p))
-       less-p)))
-
-(defun sql-timestamp-in-range (value base offset subtract-p less-p &optional zoned-p)
-  "Apply a datetime RANGE offset using the ordinary timestamp interval arithmetic."
-  (check-window-range-offset (sql-interval-comparison-value offset))
-  (or (and (eql (sql-interval-infinity-sign offset) 1)
-           (= base (if subtract-p +int8-max+ +int8-min+)))
-      (let ((bound (if zoned-p
-                       (sql-timestamptz-add-interval base offset subtract-p (sql-session-timezone))
-                       (sql-timestamp-add-interval
-                        base (if subtract-p
-                                 (sql-interval-add (make-sql-interval 0 0 0) offset t)
-                                 offset)
-                        nil))))
-        (if less-p (<= value bound) (>= value bound)))))
-
-(defun sql-date-in-range (value base offset subtract-p less-p)
-  "Promote both dates with checked casts before validating the interval offset."
-  (sql-timestamp-in-range (sql-date-to-timestamp value) (sql-date-to-timestamp base)
-                          offset subtract-p less-p))
-
 (defun sql-btree-support-arguments (number left right)
   (ecase number
     (1 (list left right))
     (3 (list left left right :bool :bool))
     ((2 6) '(:internal))))
-
-(defun sql-varlena-octet-length (value)
-  "Read a scan-private size or count the octets of an ordinary SQL value."
-  (typecase value
-    (heap-inline-octet-count (heap-inline-octet-count-size value))
-    (string (sql-text-octet-length value))
-    (t (length value))))
 
 (defun mixed-datetime-comparison-p (left right)
   (and right (not (eq left right))
@@ -282,65 +139,6 @@
            (or (eq left :timestamptz) (eq right :timestamptz)))
       :stable
       :immutable))
-
-(defun sql-inet-hash-bytes (value)
-  "Encode family, prefix and address, the payload hashed by C's hashinet."
-  (multiple-value-bind (address prefix) (sql-inet-parts value)
-    (let* ((size (length address))
-           (bytes (make-array (+ 2 size) :element-type '(unsigned-byte 8))))
-      (setf (aref bytes 0) (ecase size (4 2) (16 3))
-            (aref bytes 1) prefix)
-      (replace bytes address :start1 2))))
-
-(defun sql-inet-set-masklen (value prefix)
-  "Replace the network prefix without changing the address bits."
-  (let* ((address (sql-inet-parts value))
-         (width (* 8 (length address)))
-         (bits (if (= prefix -1) width prefix)))
-    (unless (<= 0 bits width)
-      (ereport "22023" "invalid mask length: ~d" bits))
-    (make-sql-inet :address (copy-seq address) :prefix bits)))
-
-(defun sql-inet-mask (value operation)
-  "Apply a network or host mask, preserving the original prefix for broadcast."
-  (multiple-value-bind (address prefix) (sql-inet-parts value)
-    (let ((result (make-array (length address) :element-type '(unsigned-byte 8))))
-      (dotimes (index (length address))
-        (let* ((bits (min 8 (max 0 (- prefix (* index 8)))))
-               (host-mask (1- (ash 1 (- 8 bits)))))
-          (setf (aref result index)
-                (ecase operation
-                  (:netmask (logxor #xff host-mask))
-                  (:hostmask host-mask)
-                  (:broadcast (logior (aref address index) host-mask))))))
-      (make-sql-inet :address result
-                     :prefix (if (eq operation :broadcast) prefix (* 8 (length address)))))))
-
-(defun sql-overlaps-endpoints (less-p first-start first-end second-start second-end)
-  "Compare two SQL periods with PostgreSQL's partial-NULL endpoint semantics."
-  (when (eq first-start +null+) (rotatef first-start first-end))
-  (when (eq second-start +null+) (rotatef second-start second-end))
-  (when (or (eq first-start +null+) (eq second-start +null+))
-    (return-from sql-overlaps-endpoints +null+))
-  (when (and (not (eq first-end +null+)) (funcall less-p first-end first-start))
-    (rotatef first-start first-end))
-  (when (and (not (eq second-end +null+)) (funcall less-p second-end second-start))
-    (rotatef second-start second-end))
-  (when (funcall less-p second-start first-start)
-    (rotatef first-start second-start)
-    (rotatef first-end second-end))
-  (cond ((eq first-end +null+) +null+)
-        ((and (funcall less-p first-start second-start)
-              (funcall less-p second-start first-end)) t)
-        ((eq second-end +null+) +null+)
-        (t (not (funcall less-p first-start second-start)))))
-
-(defun sql-overlaps-linear (first-start first-end second-start second-end)
-  (sql-overlaps-endpoints #'< first-start first-end second-start second-end))
-
-(defun sql-overlaps-timetz (first-start first-end second-start second-end)
-  (sql-overlaps-endpoints (lambda (left right) (minusp (sql-timetz-compare left right)))
-                          first-start first-end second-start second-end))
 
 (defparameter +sql-overlaps-endpoint-signatures+
   '((:time 1308 "overlaps_time" sql-overlaps-linear)
@@ -358,20 +156,6 @@
   (list (list type :interval type :interval)
         (list type type type :interval)
         (list type :interval type type)))
-
-(defun sql-overlaps-with-duration (call values)
-  "Evaluate the catalog SQL wrappers using ordinary temporal addition."
-  (destructuring-bind (first-start first-end second-start second-end) values
-    (destructuring-bind (start-node first-end-node second-start-node second-end-node) (third call)
-      (declare (ignore second-start-node))
-      (let* ((type (expr-type start-node))
-             (zone (when (eq type :timestamptz) (sql-session-timezone))))
-        (flet ((endpoint (start end node)
-                 (cond ((not (eq (expr-type node) :interval)) end)
-                       ((or (eq start +null+) (eq end +null+)) +null+)
-                       (t (sql-temporal-arithmetic "+" start end type :interval zone)))))
-          (sql-overlaps-linear first-start (endpoint first-start first-end first-end-node)
-                               second-start (endpoint second-start second-end second-end-node)))))))
 
 (defmacro scalar-builtin-list (&body entries)
   "Build a list of scalar-builtin descriptors from compact entries.

@@ -459,65 +459,6 @@ NIL means no collatable input and zero means conflicting implicit inputs."
 (defvar *defer-function-constant-coercion-p* nil
   "Defer input conversion while checking decorated scalar calls.")
 
-(defun check-case-mapping-collation (call name)
-  "Report an indeterminate collation for a strict text case-mapping call."
-  (when (and call (zerop (expr-collation (first (third call)))))
-    (ereport "42P22" "could not determine which collation to use for ~a() function" name
-             :hint "Use the COLLATE clause to set the collation explicitly.")))
-
-(defun eval-sql-lower (call arguments)
-  "Check lower's input collation before applying the C/POSIX case mapping."
-  (check-case-mapping-collation call "lower")
-  (sql-lower-c (first arguments)))
-
-(defun eval-sql-upper (call arguments)
-  "Match formatting.c:asc_toupper for the supported C/POSIX collation."
-  (check-case-mapping-collation call "upper")
-  (map 'string (lambda (character)
-                 (let ((code (char-code character)))
-                   (if (<= 97 code 122) (code-char (- code 32)) character)))
-       (first arguments)))
-
-(defun eval-sql-initcap (call arguments)
-  "Capitalize ASCII alphanumeric runs as PostgreSQL does for C/POSIX."
-  (check-case-mapping-collation call "initcap")
-  (let ((in-word-p nil))
-    (map 'string
-         (lambda (character)
-           (let* ((code (char-code character))
-                  (letter-p (or (<= 65 code 90) (<= 97 code 122)))
-                  (result (cond ((not letter-p) character)
-                                (in-word-p (char-downcase character))
-                                (t (char-upcase character)))))
-             (setf in-word-p (or letter-p (<= 48 code 57)))
-             result))
-         (first arguments))))
-
-(defun eval-sql-regex-substring (call arguments)
-  "Check the regex function's input collation before compiling its pattern."
-  (when (getf (cdddr call) :indeterminate-collation-p)
-    (report-indeterminate-comparison-collation "~"))
-  (apply #'sql-regex-substring arguments))
-
-(defun eval-sql-regexp-like (call arguments)
-  "Check SQL match flags before reporting an unresolved input collation."
-  (when (getf (cdddr call) :indeterminate-collation-p)
-    (sql-regexp-like-flags (or (third arguments) ""))
-    (report-indeterminate-comparison-collation "~"))
-  (apply #'sql-regexp-like arguments))
-
-(defun sql-wal-lsn-diff (left right)
-  "Match pg_lsn_mi without signed-int64 truncation or floating point."
-  (- left right))
-
-(defun sql-wal-filename (location)
-  "Compute the PostgreSQL filename for LOCATION on the current timeline."
-  (when (recovery-in-progress-p)
-    (ereport "55000" "recovery is in progress"
-             :hint "pg_walfile_name() cannot be executed during recovery."))
-  (subseq (wal-segment-filename (floor location +wal-segment-size+)
-                                *wal-insert-timeline* :timeline) 0 24))
-
 (defun cast-expression-to-text (argument)
   (if (eq (expr-type argument) :text) argument
       (list :cast argument :type :text :typmod -1)))
