@@ -145,3 +145,28 @@
     (rove:ok (equal (find "typdelim" fields :key #'first :test #'equal) '("typdelim" :char t 11)))
     (rove:ok (= (length fields) (length row)))
     (rove:ok (and slot (= (char-code #\,) (svref row slot))))))
+
+(cl-spec:defproperty qualified-catalog-column-crosses-shadowing-scopes
+    ((depth (range integer 0 4)) (alias (range integer 1 32)))
+  (:about resolve-select-column)
+  (:trials (:normal 40))
+  (let ((expression "pg_catalog.pg_type.oid"))
+    (dotimes (level depth)
+      (setf expression
+            (format nil "(SELECT ~a FROM (SELECT ~d AS oid) pg_type)"
+                    expression (+ 100 alias level))))
+    (equal '((23)) (subquery-test-rows
+                    (format nil "SELECT ~a FROM pg_type WHERE oid=23" expression)))))
+
+(rove:deftest qualified-column-matches-a-relation-without-an-alias
+    (unit-check-property 'qualified-catalog-column-crosses-shadowing-scopes :seed 3631)
+  (dolist (case '(("SELECT pg_catalog.pg_type.oid FROM pg_type pg_type" "42P01")
+                  ("SELECT pg_catalog.t.oid FROM pg_type t" "42P01")
+                  ("SELECT public.pg_type.oid FROM pg_type" "42P01")
+                  ("SELECT pg_catalog.pg_type.missing FROM pg_type" "42703")
+                  ("SELECT pg_catalog.pg_type.oid FROM (SELECT 1 AS oid) pg_type" "42P01")
+                  ("SELECT pg_catalog.pg_type.oid" "42P01")))
+    (rove:ok (signals-sqlstate-p (second case) (prepare-select (first (parse-statements (first case)))))
+             (first case)))
+  (rove:ok (equal '((42)) (subquery-test-rows
+                           "SELECT \"pg_catalog.pg_type\".oid FROM (SELECT 42 AS oid) \"pg_catalog.pg_type\""))))

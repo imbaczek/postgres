@@ -206,8 +206,10 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
       ((typep table 'select-scope)
        (resolve-select-column table qualifier name))
       (t
-       (when (and (null table) qualifier)
-         (ereport "42P01" "missing FROM-clause entry for table \"~a\"" qualifier))
+       (when (and qualifier
+                  (or (null table)
+                      (not (table-matches-column-qualifier-p table qualifier))))
+         (ereport "42P01" "missing FROM-clause entry for table \"~a\"" (sql-relation-base-name qualifier)))
        (unless table
          (ereport "42703" "column \"~a\" does not exist" name))
        (let ((col (find-column table name)))

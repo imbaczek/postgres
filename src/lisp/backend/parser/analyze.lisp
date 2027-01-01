@@ -119,9 +119,25 @@
 
 (defvar *dml-source-target-scope* nil)
 
+(defun table-matches-column-qualifier-p (table qualifier &optional (name (pg-class-name table)))
+  "Match a table name in the namespace in which it was bound.
+A stored view can retain an earlier spelling after a table rename."
+  (and (equal (sql-relation-base-name qualifier) name)
+       (or (not (sql-relation-name-p qualifier))
+           (equal (sql-relation-name-schema qualifier) (sql-relation-schema table)))))
+
+(defun select-relation-matches-qualifier-p (relation qualifier)
+  "As in parse_relation.c, only an unaliased relation can match schema.table."
+  (if (sql-relation-name-p qualifier)
+      (let ((table (select-relation-table relation)))
+        (and (not (select-relation-alias relation))
+             (plusp (pg-class-oid table))
+             (table-matches-column-qualifier-p table qualifier (select-relation-qualifier relation))))
+      (equal qualifier (select-relation-qualifier relation))))
+
 (defun find-select-qualified-relation (scope qualifier)
   (let ((matches (remove-if-not
-                  (lambda (relation) (equal qualifier (select-relation-qualifier relation)))
+                  (lambda (relation) (select-relation-matches-qualifier-p relation qualifier))
                   (select-scope-relations scope))))
     (when (and matches (select-relation-lateral-forbidden-p (first matches)))
       (ereport "42P10" "invalid reference to the target table in a FROM subquery"))
@@ -136,7 +152,7 @@
         for relation = (find-select-qualified-relation current qualifier)
         when relation do (return-from resolve-select-qualified-relation
                            (values relation depth current)))
-  (ereport "42P01" "missing FROM-clause entry for table \"~a\"" qualifier))
+  (ereport "42P01" "missing FROM-clause entry for table \"~a\"" (sql-relation-base-name qualifier)))
 
 (defun select-outer-reference (expression depth)
   (if (zerop depth) expression
@@ -220,7 +236,7 @@ supplies the physical OID at execution, as in TupleTableSlot.tts_tableOid."
            (when relation
              (ereport "42703" "column \"~a\" does not exist" name)))
   (if qualifier
-      (ereport "42P01" "missing FROM-clause entry for table \"~a\"" qualifier)
+      (ereport "42P01" "missing FROM-clause entry for table \"~a\"" (sql-relation-base-name qualifier))
       (if (loop for current = scope then (select-scope-parent current)
                 while current
                   thereis (find-select-qualified-relation current name))

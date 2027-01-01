@@ -4,7 +4,46 @@ from returning_portals import bind, compare, describe, execute, parse
 from subqueries import paired_statement as paired
 
 
+def check_qualification(peers):
+    for sql in (
+        "SELECT pg_catalog.pg_type.oid FROM pg_type WHERE oid=23",
+        "SELECT postgres.pg_catalog.pg_type.oid FROM pg_type WHERE oid=23",
+        "SELECT postgres.pg_catalog.lower('ABC')",
+        "SELECT (SELECT pg_catalog.pg_type.oid FROM (SELECT 1 AS oid) pg_type) "
+        "FROM pg_type WHERE oid=23",
+        "SELECT public.arb_keys.* FROM public.arb_keys",
+        "SELECT public.arb_keys.id, public.arb_keys.label FROM public.arb_keys "
+        "WHERE public.arb_keys.id=1 ORDER BY public.arb_keys.id",
+        "SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class "
+        "JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid=pg_catalog.pg_class.relnamespace "
+        "WHERE pg_catalog.pg_class.relname='arb_keys' AND pg_catalog.pg_namespace.nspname='public'",
+    ):
+        paired(peers, sql)
+    for sql, state in (
+        ("SELECT pg_catalog.pg_type.oid FROM pg_type AS pg_type", "42P01"),
+        ("SELECT pg_catalog.t.oid FROM pg_type t", "42P01"),
+        ("SELECT pg_catalog.pg_type.oid FROM (SELECT 1 AS oid) pg_type", "42P01"),
+        ("SELECT public.pg_type.oid FROM pg_type", "42P01"),
+        ("SELECT pg_catalog.pg_type.no_field FROM pg_type", "42703"),
+        ("SELECT elsewhere.pg_catalog.pg_type.oid FROM pg_type", "0A000"),
+        ("SELECT public.arb_keys.* FROM public.arb_keys AS arb_keys", "42P01"),
+        ("SELECT public.arb_keys.id FROM public.arb_keys AS arb_keys", "42P01"),
+        ("UPDATE public.arb_keys AS arb_keys SET amount=public.arb_keys.id", "42P01"),
+    ):
+        paired(peers, sql, state)
+    paired(peers, "CREATE TABLE binding(id int, tag text CHECK (public.binding.id>0))")
+    paired(peers, "INSERT INTO binding VALUES (9,'v')")
+    paired(peers, "INSERT INTO binding VALUES (0,'bad')", "23514")
+    paired(peers, "CREATE VIEW visible_binding AS SELECT public.binding.id, public.binding.tag "
+           "FROM public.binding")
+    paired(peers, "ALTER TABLE binding RENAME COLUMN tag TO renamed")
+    paired(peers, "ALTER TABLE binding RENAME TO new_binding")
+    paired(peers, "CREATE TABLE binding(id int, tag text)")
+    paired(peers, "INSERT INTO binding VALUES (3,'other')")
+
+
 def check(peers):
+    check_qualification(peers)
     for sql in (
         "SELECT * FROM unnest(ARRAY[1,2],ARRAY['a']) AS t",
         "SELECT * FROM unnest('{}'::int[],'{}'::text[])",
@@ -42,5 +81,6 @@ def check(peers):
 
 
 def check_saved(peers):
+    assert paired(peers, "SELECT * FROM visible_binding") == [["9", "v"]]
     assert paired(peers, "SELECT * FROM expanded_keys ORDER BY n") == [
         ["1", "first", "1"], ["2", None, "2"]]

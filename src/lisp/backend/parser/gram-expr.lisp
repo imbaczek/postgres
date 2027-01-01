@@ -704,6 +704,23 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
     (expect-punct p #\])
     (list :array-literal (nreverse items))))
 
+(defun parse-qualified-expression-tail (p schema relation)
+  "Distinguish schema.table.field from a database-qualified function.
+Keep a qualified table name intact through lexical resolution, including
+the outer scopes of a correlated subquery."
+  (let* ((quoted (token-quoted-p (pcur p)))
+         (field (unless (match-op p "*") (pident p))))
+    (when (and field (or (punct-p p #\() (punct-p p #\.)))
+      (require-current-database-reference (list schema relation field))
+      (when (match-punct p #\()
+        (return-from parse-qualified-expression-tail
+          (parse-function-call p field relation nil nil quoted)))
+      (pnext p)
+      (setf schema relation relation field
+            field (unless (match-op p "*") (pident p))))
+    (let ((reference (make-sql-relation-name :schema schema :name relation)))
+      (if field (list :column reference field) (list :whole-row reference)))))
+
 (defun parse-primary (p)
   (cond
     ((eq (pkind p) :parameter)
@@ -799,10 +816,7 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
                 (cond ((match-punct p #\()
                        (parse-function-call p col name))
                       ((match-punct p #\.)
-                       (multiple-value-bind (function schema quoted-p)
-                           (parse-qualified-function-tail p name col)
-                         (pnext p)
-                         (parse-function-call p function schema nil nil quoted-p)))
+                       (parse-qualified-expression-tail p name col))
                       (t (list :column name col))))))
          ((match-punct p #\()
           (parse-function-call p name nil (and (not quoted) (member name '("greatest" "least") :test #'string=))

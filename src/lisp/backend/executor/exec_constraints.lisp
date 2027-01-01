@@ -12,8 +12,8 @@
                   (when (eq context :default)
                     (ereport "0A000" "cannot use column reference in DEFAULT expression"))
                   (when (and scope (third node)
-                             (not (string= (second node) (pg-class-name scope))))
-                    (ereport "42P01" "missing FROM-clause entry for table ~s" (second node)))))
+                             (not (table-matches-column-qualifier-p scope (second node))))
+                    (ereport "42P01" "missing FROM-clause entry for table ~s" (sql-relation-base-name (second node))))))
                (if (eq (first node) :func)
                    ;; Analyze decorated arguments only after resolving the call.
                    (walk (third node))

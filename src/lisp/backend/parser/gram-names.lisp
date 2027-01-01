@@ -51,14 +51,17 @@
   "Read the dotted identifiers of a routine identity."
   (loop collect (pident parser) while (match-punct parser #\.)))
 
+(defun require-current-database-reference (parts)
+  (unless (equal (first parts) (backend-database *backend*))
+    (ereport "0A000" "cross-database references are not implemented: ~{~a~^.~}" parts)))
+
 (defun sql-reg-routine-name (parts)
   "Resolve a routine identity's optional database and explicit schema."
   (case (length parts)
     (1 (values (first parts) (effective-sql-search-path)))
     (2 (values (second parts) (list (first parts))))
     (3
-     (unless (equal (first parts) (backend-database *backend*))
-       (ereport "0A000" "cross-database references are not implemented: ~{~a~^.~}" parts))
+     (require-current-database-reference parts)
      (values (third parts) (list (second parts))))
     (otherwise
      (ereport "42601" "improper qualified name (too many dotted names): ~{~a~^.~}" parts))))
