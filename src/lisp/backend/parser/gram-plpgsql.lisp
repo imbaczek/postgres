@@ -74,15 +74,9 @@
     ("assert_failure" . "P0004") ("query_canceled" . "57014")
     ("undefined_table" . "42P01") ("undefined_column" . "42703")))
 
-(defun plpgsql-sqlstate-code-p (state)
-  (and (= 5 (length state))
-       (every (lambda (character)
-                (or (char<= #\0 character #\9) (char<= #\A character #\Z)))
-              state)))
-
 (defun parse-plpgsql-sqlstate (p)
   (let ((state (parse-string-literal p)))
-    (unless (and (plpgsql-sqlstate-code-p state)
+    (unless (and (sqlstate-code-p state)
                  (not (string= state "00000")))
       (ereport "42601" "invalid SQLSTATE code ~s" state))
     state))

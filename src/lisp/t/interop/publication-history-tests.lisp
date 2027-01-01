@@ -13,7 +13,7 @@
 
 (deftest historic-publication-bytes-and-corruption
     (let* ((selection '((:relation-oid 7 :publications
-                         ((:name "p" :oid 9 :generation 11 :transition :enter)))))
+                         ((:name "p" :oid 9 :generation 11 :filter-result :enter)))))
            (buffer (pg::make-payload))
            (expected (octets '(1 0 7 0 0 0 1 0 1 0 0 0 112 9 0 0 0 11 0 0 0 0 0 0 0 73))))
       (pg::logical-write-publication-selection buffer selection)
@@ -81,10 +81,10 @@
 
 (deftest historic-selection-validates-duplicates-and-transitions
     (let ((duplicate '((:relation-oid 201 :publications
-                        ((:name "p" :oid 9 :generation 1 :transition nil)
-                         (:name "p" :oid 10 :generation 2 :transition nil)))))
+                        ((:name "p" :oid 9 :generation 1 :filter-result nil)
+                         (:name "p" :oid 10 :generation 2 :filter-result nil)))))
           (enter '((:relation-oid 201 :publications
-                    ((:name "p" :oid 9 :generation 1 :transition :enter))))))
+                    ((:name "p" :oid 9 :generation 1 :filter-result :enter))))))
       (dolist (selection (list duplicate enter))
         (ok (handler-case (progn (pg::logical-encode-change (history-test-row :insert selection)) nil)
               (error () t))))
@@ -98,13 +98,30 @@
               (pg::logical-change-new-values row) (vector 2 pg::+logical-unchanged-toast+))
         (ok (handler-case (progn (pg::logical-encode-change row) nil) (error () t)))
         (setf (getf (first (getf (first (pg::logical-change-publication-selection row))
-                                 :publications)) :transition) :leave)
+                                 :publications)) :filter-result) :leave)
         (let ((bytes (pg::logical-encode-change row)))
           (ok (equal :delete (pg::logical-change-kind
                               (first (history-test-select (list (pg::logical-decode-change bytes)) '("p"))))))
           (ok (= (char-code #\D) (aref bytes 33)))
           (setf (aref bytes 33) (char-code #\I))
           (ok (handler-case (progn (pg::logical-decode-change bytes) nil) (error () t)))))))
+
+(deftest historic-filter-errors-respect-publication-order
+    (let* ((selection '((:relation-oid 201 :publications
+                         ((:name "p" :oid 9 :generation 1 :filter-result ("22012" . "22003"))
+                          (:name "old" :oid 10 :generation 1 :filter-result :leave)
+                          (:name "new" :oid 11 :generation 1 :filter-result :enter)
+                          (:name "all" :oid 12 :generation 1 :filter-result nil)))))
+           (bytes (pg::logical-encode-change (history-test-row :update selection)))
+           (changes (list (pg::logical-decode-change bytes))))
+      (ok (equal "22012" (sqlstate-of (history-test-select changes '("p" "new")))))
+      (ok (equal "22003" (sqlstate-of (history-test-select changes '("old" "p")))))
+      (ok (equal changes (history-test-select changes '("old" "new" "p"))))
+      (ok (equal changes (history-test-select changes '("p" "all"))))
+      ;; Neither cancellation nor a success code is a stored data error.
+      (dolist (code '("57014" "00000"))
+        (replace bytes (pg::string->bytes code) :start1 35)
+        (ok (handler-case (progn (pg::logical-decode-change bytes) nil) (error () t))))))
 
 (deftest historic-truncate-selection-is-per-relation
     (call-with-publication-srf-fixture

@@ -2,14 +2,59 @@
 
 (in-package #:pg)
 
+(defun logical-filter-data-error-p (state)
+  "Defer class 22 data errors to the subscriber selecting the failed filter.
+Never turn cancellation, a limit or an internal failure into a row decision."
+  (and (stringp state) (sqlstate-code-p state) (string= state "22" :end1 2)))
+
+(defun logical-filter-result-valid-p (result)
+  "NIL denotes an unfiltered publication. A filtered match retains the action
+or enters or leaves the predicate on UPDATE. Only an error needs both image
+results, each a boolean or the SQLSTATE, never the source data or message."
+  (or (member result '(nil :match :enter :leave))
+      (and (consp result)
+           (or (logical-filter-data-error-p (car result))
+               (logical-filter-data-error-p (cdr result)))
+           (or (typep (car result) 'boolean) (logical-filter-data-error-p (car result)))
+           (or (typep (cdr result) 'boolean) (logical-filter-data-error-p (cdr result))))))
+
+(defun logical-write-filter-result (buffer result)
+  (flet ((write-image (value)
+           (cond ((null value) (logical-write-u8 buffer 0))
+                 ((eq value t) (logical-write-u8 buffer 1))
+                 (t (logical-write-u8 buffer 2)
+                    (loop for char across value do (logical-write-u8 buffer (char-code char)))))))
+    (if (consp result)
+        (progn
+          (logical-write-u8 buffer (char-code #\E))
+          (write-image (car result))
+          (write-image (cdr result)))
+        (logical-write-u8 buffer (ecase result
+                                   ((nil) 0) (:match (char-code #\M))
+                                   (:enter (char-code #\I)) (:leave (char-code #\D)))))))
+
+(defun logical-read-filter-result (cursor)
+  (flet ((read-image ()
+           (case (logical-read-u8 cursor)
+             (0 nil) (1 t)
+             (2 (map 'string #'code-char (logical-read-octets cursor 5)))
+             (otherwise (error "invalid historic filter image")))))
+    (case (code-char (logical-read-u8 cursor))
+      (#\Nul nil)
+      (#\M :match)
+      (#\I :enter)
+      (#\D :leave)
+      (#\E (cons (read-image) (read-image)))
+      (otherwise (error "invalid historic publication filter result")))))
+
 (defun logical-publication-entry-valid-p (entry)
-  (and (logical-plist-has-exact-keys-p entry '(:name :oid :generation :transition))
+  (and (logical-plist-has-exact-keys-p entry '(:name :oid :generation :filter-result))
        (let ((name (getf entry :name)) (oid (getf entry :oid)) (generation (getf entry :generation)))
          (and (stringp name) (not (find (code-char 0) name))
               (<= 1 (length (string->bytes name)) 63)
               (integerp oid) (< 0 oid #x100000000)
               (integerp generation) (<= 0 generation #xffffffffffffffff)
-              (not (null (member (getf entry :transition) '(nil :enter :leave))))))))
+              (not (null (logical-filter-result-valid-p (getf entry :filter-result))))))))
 
 (defun logical-validate-publication-selection (selection)
   (unless (and (listp selection) (<= (length selection) #xffff))
@@ -41,10 +86,7 @@
       (logical-write-string-u32 buffer (getf publication :name))
       (logical-write-u32 buffer (getf publication :oid))
       (logical-write-u64 buffer (getf publication :generation))
-      ;; Only an UPDATE can change kind. Use the pgoutput tags for a
-      ;; boundary crossing. Zero preserves the original operation.
-      (logical-write-u8 buffer (ecase (getf publication :transition)
-                                 ((nil) 0) (:enter (char-code #\I)) (:leave (char-code #\D)))))))
+      (logical-write-filter-result buffer (getf publication :filter-result)))))
 
 (defun logical-validate-row-columns (columns)
   "Require the relation descriptor to use physical slot order exactly."
@@ -107,13 +149,15 @@
           (funcall event-payload-writer buffer)
           (logical-write-string-u32 buffer (logical-change-event-payload change)))
       (return-from logical-encode-change buffer))
-    ;; Row format 5 carries a publication-selection presence flag and supports
-    ;; the unchanged external value marker.
+    ;; The selection flag also distinguishes a private fallback identity
+    ;; from the primary key that standard pgoutput advertises.
     (logical-write-u8 buffer 0)
     (logical-write-u8 buffer 5)
     (logical-write-u8 buffer (logical-kind-code (logical-change-kind change)))
     (logical-write-u32 buffer (logical-change-database-oid change))
-    (logical-write-u8 buffer (if (eq (logical-change-publication-selection change) :unknown) 0 1))
+    (logical-write-u8 buffer (cond ((eq (logical-change-publication-selection change) :unknown) 0)
+                                   ((logical-change-private-key-p change) 2)
+                                   (t 1)))
     (unless (eq (logical-change-publication-selection change) :unknown)
       (logical-write-publication-selection buffer (logical-change-publication-selection change)))
     (logical-write-u32 buffer (logical-change-relation-oid change))
@@ -152,27 +196,38 @@
                      collect (list :name (logical-read-string-u32 cursor)
                                    :oid (logical-read-u32 cursor)
                                    :generation (logical-read-u64 cursor)
-                                   :transition
-                                   (case (code-char (logical-read-u8 cursor))
-                                     (#\Nul nil)
-                                     (#\I :enter)
-                                     (#\D :leave)
-                                     (otherwise (error "invalid historic publication transition")))))))))
+                                   :filter-result (logical-read-filter-result cursor)))))))
+
+(defun logical-validate-filter-result (change result)
+  "Check the image dependencies even when no subscriber selects this publication."
+  (let ((kind (logical-change-kind change)))
+    (when (eq kind :truncate)
+      (error "TRUNCATE cannot contain row filter results"))
+    (cond ((consp result)
+           (when (or (and (eq kind :insert) (car result))
+                     (and (eq kind :delete) (cdr result)))
+             (error "historic filter result references an absent image")))
+          ((member result '(:enter :leave))
+           (unless (and (eq kind :update) (logical-change-key-attnums change))
+             (error "publication transition requires a keyed UPDATE"))
+           (when (and (eq result :enter)
+                      (find +logical-unchanged-toast+ (logical-change-new-values change) :test #'eq))
+             (error "publication INSERT requires a complete new row"))))))
 
 (defun logical-validate-change-publications (change)
   (let ((selection (logical-change-publication-selection change)))
+    (when (logical-change-private-key-p change)
+      (unless (and (logical-change-key-attnums change)
+                   (consp selection)
+                   (or (eq (logical-change-kind change) :insert)
+                       (null (getf (first selection) :publications))))
+        (error "invalid private replica identity in publication metadata")))
     (unless (eq selection :unknown)
       (logical-validate-publication-selection selection)
       (dolist (relation selection)
         (dolist (entry (getf relation :publications))
-          (let ((transition (getf entry :transition)))
-            (when transition
-              (unless (and (eq (logical-change-kind change) :update)
-                           (logical-change-key-attnums change))
-                (error "publication transition requires a keyed UPDATE"))
-              (when (and (eq transition :enter)
-                         (find +logical-unchanged-toast+ (logical-change-new-values change) :test #'eq))
-                (error "publication INSERT requires a complete new row"))))))
+          (let ((result (getf entry :filter-result)))
+            (when result (logical-validate-filter-result change result)))))
       (let ((expected
               (case (logical-change-kind change)
                 ((:insert :update :delete) (list (logical-change-relation-oid change)))
@@ -191,11 +246,12 @@
          (kind (logical-kind-from-code
                 (if (zerop marker) (logical-read-u8 cursor) marker)))
          (database-oid (logical-read-u32 cursor))
+         (selection-tag (when (= event-version 5) (logical-read-u8 cursor)))
          (selection (case event-version
                       (4 (logical-read-publication-selection cursor))
-                      (5 (case (logical-read-u8 cursor)
+                      (5 (case selection-tag
                            (0 :unknown)
-                           (1 (logical-read-publication-selection cursor))
+                           ((1 2) (logical-read-publication-selection cursor))
                            (otherwise (error "invalid logical publication-selection flag"))))
                       (otherwise :unknown))))
     (when (member event-version '(2 4))
@@ -244,7 +300,7 @@
                                         :relation-oid relation-oid
                                         :relation-name relation-name
                                         :columns columns
-                                        :key-attnums key-attnums
+                                        :key-attnums key-attnums :private-key-p (= selection-tag 2)
                                         :old-values (first rows)
                                         :new-values (second rows)
                                         :publication-selection selection)))

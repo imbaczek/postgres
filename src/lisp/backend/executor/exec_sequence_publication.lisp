@@ -152,6 +152,20 @@
                      (logical-catalog-event-for-ast ast))))
     (send-command-complete stream "DROP SEQUENCE")))
 
+(defun invalid-publication-filter-node-p (node walk)
+  "Apply publicationcmds.c's simple-expression restriction before checking
+immutability. Index expressions also admit array subscripts, slices and
+IS JSON. A pgoutput predicate must use the smaller set of built-in nodes."
+  (declare (ignore walk))
+  (let ((tag (first node)))
+    (unless (consp tag) ; structural lists of operands
+      (or (catalog-routine-dependency-oid node)
+          (and (eq tag :cast)
+               (not (sql-function-or-binary-cast-p (expr-type (second node)) (expr-type node))))
+          (not (member tag '(:col :const :bool :scalar-array-const :not :is-null :is-bool :and :or
+                             :case :simple-case :case-test :array :coalesce :array-length
+                             :unary :concat :join-relabel :in :binop :any :all :func :cast :nullif)))))))
+
 (defun analyze-publication-filter (raw table)
   "Bind publicationcmds.c's simple immutable predicates at DDL time.
 An index can track dependencies on stored routines. A publication cannot
@@ -160,7 +174,7 @@ run one on behalf of a replication client, even if marked immutable."
          (*select-set-functions-allowed-p* nil)
          (context "PUBLICATION WHERE")
          (filter (coerce-boolean-expression (analyze-stored-expression raw context table) context)))
-    (when (catalog-expression-uses-routine-p filter)
+    (when (some-local-plan-expression #'invalid-publication-filter-node-p filter)
       (ereport "0A000" "invalid publication WHERE expression"))
     (handler-case (validate-index-expression filter context (constantly nil))
       (pg-error (e)

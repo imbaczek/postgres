@@ -14,7 +14,7 @@
 (define-condition logical-transport-frame-overflow (simple-error) ())
 
 (defstruct logical-change
-  kind database-oid relation-oid relation-name columns key-attnums
+  kind database-oid relation-oid relation-name columns key-attnums private-key-p
   old-values new-values event-payload (publication-selection :unknown))
 
 (defstruct logical-transaction

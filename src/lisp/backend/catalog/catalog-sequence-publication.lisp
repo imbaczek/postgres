@@ -106,23 +106,16 @@
                        (backend-sequence-currvals *backend*)) value))
       value)))
 
-(defun publication-table-entry (publication table-name)
-  (when (pg-publication-all-tables-p publication)
-    (return-from publication-table-entry
-      (when (gethash table-name (database-tables (current-database)))
-        (list :name table-name :filter nil))))
-  (let* ((entry (find table-name (pg-publication-tables publication)
-                      :key (lambda (candidate) (getf candidate :name))
-                      :test #'string=))
-         (table (gethash table-name (database-tables (current-database))))
-         (entry-oid (and entry (getf entry :table-oid))))
-    (when (and entry table
-               (or (null entry-oid) (= entry-oid (pg-class-oid table))))
-      entry)))
-
-(defun publication-selects-table-p (publication table-name)
-  (or (pg-publication-all-tables-p publication)
-      (not (null (publication-table-entry publication table-name)))))
+(defun publication-table-entry (publication table)
+  "Use the admitted descriptor, including a same-transaction CREATE.
+Name lookup in the committed catalog would omit a new table or select
+the old identity after DROP and CREATE."
+  (unless (pg-class-view-definition table)
+    (if (pg-publication-all-tables-p publication)
+        '(:filter nil)
+        (let ((entry (find (pg-class-name table) (pg-publication-tables publication)
+                           :key (lambda (item) (getf item :name)) :test #'string=)))
+          (when (eql (getf entry :table-oid) (pg-class-oid table)) entry)))))
 
 (defun publication-selected-table-names (publication db)
   (if (pg-publication-all-tables-p publication)

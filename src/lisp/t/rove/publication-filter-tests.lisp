@@ -70,5 +70,25 @@
 (rove:deftest stored-publication-filter-uses-table-identity
     (unit-check-property 'publication-filter-survives-catalog :seed 3620))
 
+(cl-spec:defproperty publication-insert-uses-default-identity
+    ((key (range integer 1 4)) (primary (range integer 0 1)) (value (range integer -500 500)))
+  (:about standard-selected-row)
+  (:trials (:normal 64))
+  (let* ((columns (loop for i from 1 to 4
+                        collect (list :attnum i :name (format nil "c~d" i) :type :int4 :typmod -1 :notnull t)))
+         (selection '((:relation-oid 10 :publications ((:name "p" :oid 20 :generation 1 :filter-result nil)))))
+         (row (make-logical-change :kind :insert :database-oid 1 :relation-oid 10 :relation-name "t"
+                                   :columns columns :key-attnums (list key) :private-key-p (zerop primary)
+                                   :publication-selection selection
+                                   :new-values (make-array 4 :initial-element value)))
+         (decoded (logical-decode-change (logical-encode-change row)))
+         (standard (standard-selected-row '("p") decoded)))
+    (and (equal (logical-change-key-attnums standard) (and (plusp primary) (list key)))
+         (equal (logical-change-key-attnums decoded) (list key))
+         (equalp (logical-change-new-values standard) (logical-change-new-values row)))))
+
 (rove:deftest publication-filters-union-before-update-conversion
     (unit-check-property 'publication-union-follows-old-and-new-rows :seed 3621))
+
+(rove:deftest publication-insert-hides-private-fallback
+    (unit-check-property 'publication-insert-uses-default-identity :seed 3622))

@@ -58,7 +58,7 @@ Ordinary indexes have no predicate and need no table lookup."
            (when (and index (pg-index-predicate index))
              (catalog-display-expression-sql (pg-index-predicate index) table pretty))))
         ((loop for publication being the hash-values of (visible-publications)
-               for entry = (publication-table-entry publication (pg-class-name table))
+               for entry = (publication-table-entry publication table)
                  thereis (and (getf entry :filter)
                               (equal expression (sql-publication-filter-display entry table))
                               (catalog-display-expression-sql (getf entry :filter) table pretty))))

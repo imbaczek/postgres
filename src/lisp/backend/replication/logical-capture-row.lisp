@@ -33,11 +33,13 @@
                         :notnull (pg-column-notnull column))))
 
 (defun logical-relation-description (table)
-  (list :oid (pg-class-oid table) :name (copy-seq (pg-class-name table))
-        :columns (logical-relation-columns table)
-        :key-attnums (copy-list (logical-project-identity
-                                 (logical-live-column-slots table)
-                                 (logical-table-replica-identity table)))))
+  "TRUNCATE needs the standard Relation message's default key flags only."
+  (let ((primary (table-primary-index table)))
+    (list :oid (pg-class-oid table) :name (copy-seq (pg-class-name table))
+          :columns (logical-relation-columns table)
+          :key-attnums (when primary
+                         (copy-list (logical-project-identity (logical-live-column-slots table)
+                                                              (pg-index-columns primary)))))))
 
 (defun logical-capture-row-images (kind keys old-values new-values toast-reuse)
   "Copy SQL images, keeping identity fields and marking proven external reuse."
@@ -110,20 +112,30 @@
                          (return-from logical-array-admission-needed-p t)))))))
     nil))
 
-(defun logical-publication-filter-action (filter change table keys)
-  "Use both images before masking OLD or compacting dropped columns.
-Only SQL TRUE matches. An UPDATE crossing the filter is visible as an
-INSERT or DELETE even when only UPDATE is published."
+(defun logical-filter-image (filter row)
+  "Keep a data error local to decoding the publications that need this image."
+  (when row
+    (handler-case (true-p (eval-expr filter row))
+      (pg-error (condition)
+        (let ((state (pg-error-sqlstate condition)))
+          (if (and (logical-filter-data-error-p state) (not (fatal-error-p condition)))
+              state
+              (error condition)))))))
+
+(defun logical-publication-filter-result (filter change table keys)
+  "Test each unprojected row before masking OLD or compacting dropped columns.
+Keep both sides of any error. OR can short-circuit differently for the two images."
   (let ((old (logical-change-old-values change))
         (new (logical-change-new-values change)))
     ;; ALTER PUBLICATION can race write admission.
     (when old
       (check-publication-filter-identity filter keys table (logical-change-kind change)))
-    (let ((before (and old (true-p (eval-expr filter old))))
-          (after (and new (true-p (eval-expr filter new)))))
-      (cond ((and before after) :update)
-            (after :insert)
-            (before :delete)))))
+    (let ((before (logical-filter-image filter old))
+          (after (logical-filter-image filter new)))
+      (cond ((or (stringp before) (stringp after)) (cons before after))
+            ((and old new)
+             (cond ((and before after) :match) (before :leave) (after :enter)))
+            ((or before after) :match)))))
 
 (defun logical-resolve-publication-filters (change table keys)
   "Keep historic pgoutput decisions in the per-change selection.
@@ -132,20 +144,22 @@ stream still carries the original operation, including unmatched rows."
   (let* ((selection (logical-change-publication-selection change))
          (relation (and (consp selection) (first selection)))
          (members (getf relation :publications))
-         (kind (logical-change-kind change))
          (enters nil))
     (when (find-if (lambda (item) (getf item :filter)) members)
       (setf (getf relation :publications)
             (loop for item in members
                   for filter = (getf item :filter)
-                  for action = (if filter (logical-publication-filter-action filter change table keys) kind)
-                  when action
-                    do (when filter (remf item :filter))
-                       (unless (eq action kind)
-                         (ecase action
-                           (:insert (setf (getf item :transition) :enter enters t))
-                           (:delete (setf (getf item :transition) :leave))))
+                  for result = (and filter (logical-publication-filter-result filter change table keys))
+                  when (or (not filter) result)
+                    do (when filter
+                         (remf item :filter)
+                         (setf (getf item :filter-result) result)
+                         (when (eq result :enter) (setf enters t)))
                     and collect item)))
+    ;; Admission may have preceded a wait and a new publication. Recheck
+    ;; the exact set captured by the mutation, even when no filter matched.
+    (when (and members (logical-change-old-values change))
+      (require-publication-identity table (logical-change-kind change) keys))
     enters))
 
 (defun logical-note-row-change (kind table &key old-values new-values toast-reuse full-new-values (publication-selection :unknown))
@@ -160,7 +174,9 @@ executor, so capture the same operation before transaction commit."
     (let* ((columns
              (logical-relation-columns table))
            (slots (logical-live-column-slots table))
-           (physical-keys (logical-table-replica-identity table))
+           (index (logical-identity-index table (table-indexes table)))
+           (physical-keys (and index (pg-index-columns index)))
+           (primary-keys (and index (pg-index-primary-p index) physical-keys))
            (key-attnums (logical-project-identity slots physical-keys))
            (old-image nil)
            (new-image nil)
@@ -171,6 +187,7 @@ executor, so capture the same operation before transaction commit."
                     :relation-name (copy-seq (pg-class-name table))
                     :columns columns
                     :key-attnums key-attnums
+                    :private-key-p (and physical-keys (not primary-keys) (consp publication-selection))
                     :publication-selection publication-selection
                     :old-values old-values
                     :new-values new-values))
@@ -179,7 +196,7 @@ executor, so capture the same operation before transaction commit."
                                   "pg-lisp-subscribe-apply")
                          +max-logical-apply-headroom-bytes+
                          0))))
-      (when (logical-resolve-publication-filters change table physical-keys)
+      (when (logical-resolve-publication-filters change table primary-keys)
         ;; An entering row has no previous target tuple to supply an
         ;; unchanged TOAST value. Resolve it while the source snapshot lives.
         (when (and full-new-values (some #'identity toast-reuse))

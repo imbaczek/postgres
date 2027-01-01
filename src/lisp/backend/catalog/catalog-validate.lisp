@@ -12,7 +12,7 @@
 (defun catalog-publication-filter-column-conflict-p (publications base replacement)
   "Detect a filter installed while a same-OID descriptor change was private."
   (loop for publication being the hash-values of publications
-        for entry = (publication-table-entry publication (pg-class-name base))
+        for entry = (publication-table-entry publication base)
         for filter = (getf entry :filter)
           thereis
           (when filter

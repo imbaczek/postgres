@@ -25,6 +25,12 @@
   (:report (lambda (c s)
              (format s "~a: ~a" (pg-error-sqlstate c) (pg-error-message c)))))
 
+(defun sqlstate-code-p (state)
+  (and (= 5 (length state))
+       (every (lambda (character)
+                (or (char<= #\0 character #\9) (char<= #\A character #\Z)))
+              state)))
+
 (defun fatal-error-p (condition)
   "True if CONDITION is fatal or this backend has latched a WAL failure."
   (or (and (fboundp 'current-backend-wal-failed-p)

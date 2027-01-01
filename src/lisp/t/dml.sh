@@ -60,7 +60,7 @@ timeout --foreground --kill-after=5 120 "$PYTHON" \
 timeout --foreground --kill-after=5 120 "$PYTHON" \
     "$BASE/t/interop/returning_portals.py" "$REFERENCE_PORT" "$PORT"
 timeout --foreground --kill-after=5 60 "$PYTHON" \
-    "$BASE/t/interop/publication_stream.py" "$REFERENCE_PORT" "$PORT" prepare
+    "$BASE/t/interop/publication_stream.py" "$REFERENCE_PORT" "$PORT" prepare "$BASE" "$CONTROL_SOCKET"
 "$PYTHON" "$BASE/t/interop/signal-owned-server.py" "$NATIVE" "$ROOT/native" INT 20
 wait "$NATIVE"
 NATIVE=

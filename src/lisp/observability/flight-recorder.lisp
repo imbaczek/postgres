@@ -30,7 +30,7 @@ builds use CLOCK_MONOTONIC_COARSE for GET-INTERNAL-REAL-TIME."
 
 (defun new-flight-recorder (backend id capacity stop-on resources &optional count-calls)
   (check-type capacity (integer 1 1024))
-  (when (and stop-on (not (and (stringp stop-on) (plpgsql-sqlstate-code-p stop-on))))
+  (when (and stop-on (not (and (stringp stop-on) (sqlstate-code-p stop-on))))
     (error "Expected a five-character SQLSTATE"))
   (make-flight-recorder :id id :pid (backend-pid backend)
                         :target (sb-ext:make-weak-pointer backend)
@@ -212,7 +212,7 @@ The observed WAL is a subset of the frame total, even for an implicit commit."
 
 (defun recorded-sqlstate (condition)
   (let ((state (and (typep condition 'pg-error) (pg-error-sqlstate condition))))
-    (if (and (stringp state) (plpgsql-sqlstate-code-p state))
+    (if (and (stringp state) (sqlstate-code-p state))
         (copy-seq state)
         "XX000")))
 

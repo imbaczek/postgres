@@ -14,26 +14,44 @@
       (unless names (ereport "22023" "publication_names must not be empty"))
       (mapcar #'sql-name-input names))))
 
+(defun standard-image-selected-p (names publications old-p)
+  "Honor the requested OR order, including short-circuiting a later data error."
+  (dolist (name names)
+    (let ((entry (find name publications :key (lambda (item) (getf item :name)) :test #'string=)))
+      (when entry
+        (let* ((result (getf entry :filter-result))
+               (match (if (consp result)
+                          (if old-p (car result) (cdr result))
+                          (or (eq result :match) (eq result (if old-p :leave :enter))))))
+          (when (stringp match)
+            (ereport match "error evaluating row filter for publication ~s" name))
+          (when match (return t)))))))
+
+(defun standard-publication-action (names publications kind)
+  "Union OLD and NEW separately. An unfiltered publication bypasses every
+filter for the original action, as in pgoutput_row_filter_init."
+  (when (loop for entry in publications
+                thereis (and (not (getf entry :filter-result))
+                             (member (getf entry :name) names :test #'string=)))
+    (return-from standard-publication-action kind))
+  (unless (eq kind :truncate)
+    (let ((old (and (not (eq kind :insert)) (standard-image-selected-p names publications t)))
+          (new (and (not (eq kind :delete)) (standard-image-selected-p names publications nil))))
+      (cond ((and old new) :update)
+            (old :delete)
+            (new :insert)))))
+
 (defun standard-selected-actions (names change)
-  "Union historic membership across requested publications, per relation.
-A subscriber seeing the old row through one filter and the new row through
-another needs a single UPDATE. A publication without a filter sees both."
+  "Apply only the publication state recorded with this change."
   (let ((history (logical-change-publication-selection change))
         (selection (make-hash-table :test #'eql)))
     (when (eq history :unknown)
       (ereport "0A000" "logical WAL lacks historic publication selection"))
     (logical-validate-publication-selection history)
     (dolist (relation history)
-      (let ((oid (getf relation :relation-oid)))
-        (dolist (publication (getf relation :publications))
-          (when (member (getf publication :name) names :test #'string=)
-            (let* ((previous (gethash oid selection))
-                   (action (ecase (getf publication :transition)
-                             ((nil) (logical-change-kind change))
-                             (:enter :insert)
-                             (:leave :delete))))
-              (setf (gethash oid selection)
-                    (if (and previous (not (eq previous action))) :update action)))))))
+      (let ((action (standard-publication-action names (getf relation :publications)
+                                                 (logical-change-kind change))))
+        (when action (setf (gethash (getf relation :relation-oid) selection) action))))
     selection))
 
 (defun standard-selected-row (names change)
@@ -41,6 +59,13 @@ another needs a single UPDATE. A publication without a filter sees both."
   (let ((action (gethash (logical-change-relation-oid change)
                          (standard-selected-actions names change))))
     (cond ((null action) nil)
+          ((logical-change-private-key-p change)
+           ;; The private receiver requires a usable unique key. Under
+           ;; default replica identity C advertises only primary keys.
+           (let ((row (copy-logical-change change)))
+             (setf (logical-change-key-attnums row) nil
+                   (logical-change-private-key-p row) nil)
+             row))
           ((eq action (logical-change-kind change)) change)
           (t
            (unless (eq :update (logical-change-kind change))

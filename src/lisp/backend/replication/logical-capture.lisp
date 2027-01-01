@@ -18,13 +18,15 @@
                        (aref (pg-class-columns table) (1- attnum))))
                     attnums)))))
 
+(defun logical-identity-index (table indexes)
+  "Prefer the default replica identity, falling back only for private streams."
+  (let ((primary (table-primary-index table indexes)))
+    (or (and primary (logical-identity-index-usable-p primary table) primary)
+        (find-if (lambda (candidate) (logical-identity-index-usable-p candidate table)) indexes))))
+
 (defun logical-table-replica-identity (table &optional (indexes (table-indexes table)))
-  "Choose the primary or otherwise unambiguous unique index for pgoutput K."
-  (let* ((primary (table-primary-index table indexes))
-         (index (or (and primary (logical-identity-index-usable-p primary table) primary)
-                    (find-if (lambda (candidate)
-                               (logical-identity-index-usable-p candidate table))
-                             indexes))))
+  "Return a private copy of the key slots needed for logical capture."
+  (let ((index (logical-identity-index table indexes)))
     (and index (copy-list (pg-index-columns index)))))
 
 (defun check-publication-filter-identity (filter keys table kind)
@@ -40,22 +42,25 @@ A missing column is an error even in a publication which also publishes inserts.
              (if (eq kind :update) "update" "delete from") (pg-class-name table)
              :detail "Column used in the publication WHERE expression is not part of the replica identity.")))
 
+(defun require-publication-identity (table kind keys)
+  (unless keys
+    (ereport "55000" "cannot ~a table ~s because it does not have a replica identity and publishes ~as"
+             (if (eq kind :update) "update" "delete from") (pg-class-name table)
+             (if (eq kind :update) "update" "delete"))))
+
 (defun check-publication-change (table kind publications)
   "Check eligibility before the first row, independently of slot activity.
 An invalid filter takes precedence over an absent identity across publications."
   (let ((published nil) (keys nil))
     (loop for publication being the hash-values of publications
           when (member kind (pg-publication-publish-actions publication))
-            do (let ((entry (publication-table-entry publication (pg-class-name table))))
+            do (let ((entry (publication-table-entry publication table)))
                  (when entry
                    (unless published
                      (let ((primary (table-primary-index table)))
                        (setf published t keys (when primary (pg-index-columns primary)))))
                    (check-publication-filter-identity (getf entry :filter) keys table kind))))
-    (when (and published (null keys))
-      (ereport "55000" "cannot ~a table ~s because it does not have a replica identity and publishes ~as"
-               (if (eq kind :update) "update" "delete from") (pg-class-name table)
-               (if (eq kind :update) "update" "delete")))))
+    (when published (require-publication-identity table kind keys))))
 
 (defun logical-capture-publications (tables kind)
   "Freeze selection at the successful mutation's writer-lock linearization point."
@@ -70,12 +75,12 @@ An invalid filter takes precedence over an absent identity across publications."
                 :publications
                 (sort
                  (loop for publication being the hash-values of (visible-publications)
-                       for entry = (publication-table-entry publication (pg-class-name table))
+                       for entry = (publication-table-entry publication table)
                        when (and entry (member kind (pg-publication-publish-actions publication)))
                          collect (let ((member (list :name (copy-seq (pg-publication-name publication))
                                                      :oid (pg-publication-oid publication)
                                                      :generation (or (pg-publication-generation publication) 0)
-                                                     :transition nil)))
+                                                     :filter-result nil)))
                                    ;; Capture the immutable expression here. Evaluate after
                                    ;; releasing catalog and page locks, before projection.
                                    (when (and (not (eq kind :truncate)) (getf entry :filter))

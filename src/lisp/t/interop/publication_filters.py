@@ -15,10 +15,21 @@ EXPRESSION = """SELECT pg_get_expr(qual,relid),pg_get_expr(qual,relid,true)
 def check(peers):
     query = partial(paired_statement, peers)
     query("CREATE TABLE pub_fixture (k integer PRIMARY KEY, label text, ok boolean)")
+    query("CREATE TABLE pub_arrays(k int PRIMARY KEY, v int[], doc text)")
+    for expr in ("v[1]=1", "v[1:2]=ARRAY[1,2]", "doc IS JSON", "doc::int=1", "k::text='1'"):
+        query(f"CREATE PUBLICATION pub_expr FOR TABLE pub_arrays WHERE ({expr})", "0A000")
+    query("CREATE PUBLICATION pub_expr FOR TABLE pub_arrays WHERE (array_length(v,1)>1 AND k::bigint > 0)")
+    query("DROP PUBLICATION pub_expr")
+    query("DROP TABLE pub_arrays")
     for targets in ("ALL TABLES, ALL SEQUENCES", "ALL SEQUENCES, ALL TABLES"):
         query("CREATE PUBLICATION pub_ddl FOR " + targets)
         assert query("SELECT puballtables,puballsequences FROM pg_publication "
                      "WHERE pubname='pub_ddl'") == [["t", "t"]]
+        query("BEGIN")
+        query("CREATE TABLE pub_staged(k int)")
+        query("INSERT INTO pub_staged VALUES(1)")
+        query("UPDATE pub_staged SET k=2", "55000")
+        query("ROLLBACK")
         query("DROP PUBLICATION pub_ddl")
     query("CREATE PUBLICATION pub_ddl")
     assert query(CATALOG) == []

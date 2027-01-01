@@ -7,10 +7,13 @@ include multi-column key changes, NULLs, multiple publications and TRUNCATE.
 import struct
 import sys
 import time
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from pathlib import Path
 
 from binary_values import frame
 from parking_wire import RawConnection, WireError
+from subqueries_concurrency import wait_for_lock
 
 
 # Each space separates transactions. Empty transactions must be suppressed.
@@ -18,8 +21,11 @@ STREAMS = {
     "hi": ("rf_hi", "I I U D D I T"),
     "lo": ("rf_lo", "I U D I D T"),
     "both": ("rf_hi,rf_lo", "II U U U U D D I T"),
-    "all": ("rf_hi,rf_all", "I II U U U U D D D I I T"),
+    "all": ("rf_err,rf_hi,rf_all", "I II U U U U D D D I I T"),
     "ins": ("rf_insert", "I I I T"),
+    "safe": ("rf_zero,rf_err", "I I I U D D D I T"),
+    "fault": ("rf_err,rf_zero", "22012"),
+    "unique": ("rf_unique", "I T"),
 }
 
 
@@ -36,6 +42,14 @@ def prepare(port):
         q.query("CREATE PUBLICATION rf_all FOR TABLE rf_data")
         q.query("CREATE PUBLICATION rf_insert FOR TABLE rf_data WHERE (length(v) > 3) "
                 "WITH (publish = 'insert,truncate')")
+        # A filter's data errors belong to decoding, never the source write.
+        # No filter wins outright. Other filters are ORed in request order.
+        q.query("CREATE PUBLICATION rf_err FOR TABLE rf_data WHERE (10 / k > 0)")
+        q.query("CREATE PUBLICATION rf_zero FOR TABLE rf_data WHERE (k = 0)")
+        q.query("CREATE TABLE rf_no_pk(k int NOT NULL UNIQUE, v text)")
+        q.query("CREATE PUBLICATION rf_unique FOR TABLE rf_no_pk WHERE (k > 0) "
+                "WITH (publish = 'insert,truncate')")
+        q.query("CREATE TABLE rf_wait(k int NOT NULL UNIQUE, v text)")
         for key in STREAMS:
             q.query(f"SELECT * FROM pg_create_logical_replication_slot('rf_{key}', 'pgoutput')")
         for sql in (
@@ -58,8 +72,42 @@ def prepare(port):
             "INSERT INTO rf_data VALUES (2, 'newer')",
             "INSERT INTO rf_data VALUES (12, 'after')",
             "TRUNCATE rf_data",
+            "INSERT INTO rf_no_pk VALUES (0, 'skip'), (1, 'unique')",
+            "TRUNCATE rf_no_pk",
         ):
             q.query(sql)
+
+
+def check_waiting_update(port, native, base, socket):
+    """Install a publication after admission, while the writer is waiting."""
+    with ExitStack() as stack:
+        admin, holder, writer = [
+            stack.enter_context(closing(RawConnection(port, database="rf_filter")))
+            for _ in range(3)
+        ]
+        admin.query("SET statement_timeout = '5s'")
+        admin.query("INSERT INTO rf_wait VALUES (1, 'old')")
+        pid = int(writer.query("SELECT pg_backend_pid()")[0][0])
+        holder.query("BEGIN")
+        holder.query("UPDATE rf_wait SET v='holder' WHERE k=1")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(writer.query, "UPDATE rf_wait SET v='new' WHERE k=1")
+            try:
+                wait_for_lock(admin, future, pid, native, base, socket)
+                admin.query("CREATE PUBLICATION rf_late FOR TABLE rf_wait")
+            finally:
+                holder.query("ROLLBACK")
+            # C admits based on the statement's initial identity. The native
+            # publisher freezes membership with each mutation, so it must
+            # recheck to avoid emitting an unaddressable UPDATE.
+            try:
+                future.result(timeout=10)
+            except WireError as exc:
+                assert native and exc.sqlstate == "55000", exc
+            else:
+                assert not native, "UPDATE accepted with a newly required identity"
+        assert admin.query("SELECT v FROM rf_wait") == [["old" if native else "new"]]
+        admin.query("DROP PUBLICATION rf_late")
 
 
 def row_change(payload):
@@ -116,7 +164,12 @@ def transactions(port, key, publications):
                 current = None
             elif action == "R":
                 # Publishers can cache relation descriptions for different lifetimes.
-                assert payload[5:].startswith(b"public\0rf_data\0")
+                table = b"rf_no_pk" if key == "unique" else b"rf_data"
+                # Default replica identity flags primary keys only, even when
+                # the private stream can replicate using a UNIQUE constraint.
+                flag = b"\0" if key == "unique" else b"\1"
+                prefix = b"public\0" + table + b"\0d\0\2" + flag + b"k\0"
+                assert payload[5:].startswith(prefix), (key, payload)
             elif action == "T":
                 assert struct.unpack_from("!I", payload, 1) == (1,)
                 current.append(("T",))
@@ -127,12 +180,21 @@ def transactions(port, key, publications):
 
 def check(reference, native):
     for key, (publications, actions) in STREAMS.items():
+        if key == "fault":
+            for port in (reference, native):
+                try:
+                    transactions(port, key, publications)
+                except WireError as exc:
+                    assert exc.sqlstate == actions, exc
+                else:
+                    raise AssertionError(("missing filter error", port))
+            continue
         expected = transactions(reference, key, publications)
         actual = transactions(native, key, publications)
         summary = " ".join("".join(row[0] for row in txn) for txn in expected)
         assert summary == actions, (key, expected)
         assert actual == expected, (key, actual, expected)
-    print("publication filters matched C for five pgoutput streams after restart")
+    print("publication filters matched C for eight pgoutput streams after restart")
 
 
 if __name__ == "__main__":
@@ -140,6 +202,7 @@ if __name__ == "__main__":
     if sys.argv[3] == "prepare":
         for port in ports:
             prepare(port)
+            check_waiting_update(port, port == ports[1], Path(sys.argv[4]), sys.argv[5])
     else:
         assert sys.argv[3] == "restart"
         check(*ports)

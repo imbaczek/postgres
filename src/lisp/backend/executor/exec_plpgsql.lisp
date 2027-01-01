@@ -38,7 +38,7 @@
             (:errcode
              (setf name text
                    state (cond ((string= text "00000") nil)
-                               ((plpgsql-sqlstate-code-p text) text)
+                               ((sqlstate-code-p text) text)
                                (t (or (cdr (assoc text *plpgsql-condition-sqlstates* :test #'string=))
                                       (ereport "42704" "unrecognized exception condition ~s" text))))))
             (:message (setf message text))

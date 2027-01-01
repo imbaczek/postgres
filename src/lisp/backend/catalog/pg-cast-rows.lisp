@@ -152,6 +152,14 @@ leakproof flag, coercion context and optional volatility and description.")
 The row OIDs follow the PostgreSQL 20 bootstrap catalog. Coercion via I/O
 and synthesized array coercions without a pg_cast row are omitted.")
 
+(defun sql-function-or-binary-cast-p (source target)
+  "Recognize FuncExpr and RelabelType casts in the supported pg_cast rows.
+CoerceViaIO and synthesized array casts are not simple publication nodes."
+  (or (eq source target)
+      (sql-scalar-cast-function source target)
+      (loop for (nil from to nil nil method) in +sql-builtin-casts+
+              thereis (and (eq source from) (eq target to) (member method '(#\b #\f))))))
+
 (defun sql-cast-rows ()
   (nconc
    (loop for (oid source target function nil nil context) in +sql-scalar-cast-functions+
