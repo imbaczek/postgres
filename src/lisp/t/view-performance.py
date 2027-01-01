@@ -27,7 +27,7 @@ TYPES = {
 
 
 @contextlib.contextmanager
-def c_server(binaries):
+def c_server(binaries, *, autovacuum=True):
     require_test_disk_space(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix="pg-view-c-") as root:
         data = Path(root) / "data"
@@ -38,14 +38,20 @@ def c_server(binaries):
                         "-E", "UTF8", "--locale=C", "-D", data],
                        check=True, stdout=subprocess.DEVNULL)
         command = [binaries / "pg_ctl", "-w", "-D", data]
-        subprocess.run(command + ["-l", Path(root) / "postgres.log",
-                                  "-o", f"-p {port} -h 127.0.0.1", "start"],
-                       check=True, stdout=subprocess.DEVNULL)
+        options = f"-p {port} -h 127.0.0.1"
+        if not autovacuum:
+            options += " -c autovacuum=off"
+        started = False
         try:
+            subprocess.run(command + ["-l", Path(root) / "postgres.log", "-o", options, "start"],
+                           check=True, stdout=subprocess.DEVNULL)
+            started = True
             yield port
         finally:
-            subprocess.run(command + ["stop", "-m", "fast"], check=True,
-                           stdout=subprocess.DEVNULL)
+            # pg_ctl can time out after the postmaster has written its PID file.
+            if started or (data / "postmaster.pid").exists():
+                subprocess.run(command + ["stop", "-m", "fast"], check=started,
+                               stdout=subprocess.DEVNULL)
 
 
 def dispersed_uuid(value, rows):
