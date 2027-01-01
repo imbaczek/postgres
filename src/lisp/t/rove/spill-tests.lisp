@@ -264,10 +264,26 @@
       (rove:ok (eq head (prepend-ordered-sort-bucket tail result)))
       (rove:ok (equal head '(7 8 9 10)))
       (rove:ok (eq (cdr tail) result)))
-  (let ((*backend* (make-backend)))
-    (setf (backend-cancel-pending *backend*) t)
-    (rove:ok (signals-sqlstate-p "57014"
-                                 (prepend-ordered-sort-bucket (make-list +radix-sort-chunk-positions+) nil)))))
+  (let* ((backend (make-backend))
+         (*backend* backend)
+         (bucket (make-list (1+ +radix-sort-chunk-positions+)))
+         (boundary (nthcdr (1- +radix-sort-chunk-positions+) bucket))
+         (pending (cdr boundary))
+         (polls 0)
+         (check (symbol-function 'check-for-interrupts)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'check-for-interrupts)
+                 (lambda ()
+                   (when (and (eq *backend* backend) (= 2 (incf polls)))
+                     (setf (backend-cancel-pending backend) t))
+                   (funcall check)))
+           (rove:ok (signals-sqlstate-p "57014" (prepend-ordered-sort-bucket bucket nil)))
+           ;; Exactly one chunk has been relinked. The old head is now its tail.
+           (rove:ok (eq (nthcdr (1- +radix-sort-chunk-positions+) boundary) bucket))
+           (rove:ng (cdr bucket))
+           (rove:ng (cdr pending)))
+      (setf (symbol-function 'check-for-interrupts) check))))
 
 (rove:deftest hash-spill-utf8-buffer-boundary
     (let ((*query-temp-directory* (uiop:temporary-directory)))
