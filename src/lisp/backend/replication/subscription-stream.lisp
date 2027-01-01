@@ -31,7 +31,8 @@ WalSndWaitForWal has skipped unpublished rows. Never confirm the skipped LSN."
                    (< (- time last) internal-time-units-per-second))
           (return-from logical-apply-stream-operation nil))
         ;; A stalled publisher must not leave the target transaction open.
-        (sb-ext:with-timeout 10 (logical-standard-check-live-publication runtime))
+        (handler-case (sb-ext:with-timeout 10 (logical-standard-check-live-publication runtime))
+          (sb-ext:timeout () (error "standard publication check timed out")))
         (setf (logical-subscription-runtime-publication-check-time runtime) time)))
     (if (char= kind #\k)
         (logical-progress-keepalive runtime (second operation))
