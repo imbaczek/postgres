@@ -37,7 +37,7 @@ Outer references and other runtime key expressions still require full fetch."
 (defun aggregate-source-demand-p (descriptor)
   "These descriptors enumerate every source expression used by the aggregate."
   (let ((kind (getf descriptor :kind)))
-    (and (member kind '(:count :count-expr :sum :avg :min :max :array-agg))
+    (and (or (eq kind :array-agg) (scalar-aggregate-kind-p kind))
          (or (eq kind :count) (getf descriptor :input)))))
 
 (defun aggregate-input-expressions (descriptor)

@@ -107,10 +107,11 @@
                     (if untyped-p
                         (resolve-deferred-query-parameter input type scope)
                         (coerce-scalar-builtin-argument argument type))))
-                 ((and unknown-p (member kind '(:min :max)))
-                  (if untyped-p
-                      (resolve-deferred-query-parameter input :text scope)
-                      (coerce-common-expression argument :text)))
+                 ((and unknown-p (member kind '(:min :max :bool-and :bool-or :every)))
+                  (let ((type (if (member kind '(:min :max)) :text :bool)))
+                    (if untyped-p
+                        (resolve-deferred-query-parameter input type scope)
+                        (coerce-common-expression argument type))))
                  ((and unknown-p (eq kind :array-agg) (native-call-namespace-overrides-p)
                        (= 1 (length (visible-native-aggregate-window-candidates raw "array_agg" 1))))
                   (ereport "42804" "could not determine polymorphic type because input has type unknown"))
@@ -122,7 +123,7 @@
          (type (expr-type argument)))
     (ecase kind
       (:count-expr (values argument :int8))
-      ((:min :max :sum :avg)
+      ((:min :max :sum :avg :bool-and :bool-or :every)
        (let* ((name (second raw))
               (descriptor (or transition
                               (find-native-aggregate-window-descriptor
@@ -289,7 +290,7 @@ An unknown literal is converted in place by C; compare its typed value."
             (ereport "42704" "could not find array type for data type ~a" (sql-type-display-name type)))
         type)))
 
-(defun check-aggregate-call-owner (owner input sort depth nested-depth arguments-preanalyzed)
+(defun check-aggregate-call-owner (owner input sort depth nested-depth)
   "Check nesting and placement after determining the aggregate's semantic owner."
   (when (or (local-window-reference-p input)
             (some #'local-window-reference-p (getf sort :order-inputs)))
@@ -304,8 +305,10 @@ An unknown literal is converted in place by C; compare its typed value."
                 (t "this expression"))))
     ((and (null owner) *aggregate-disallowed-context*)
      (ereport "42803" "aggregate functions are not allowed in ~a" *aggregate-disallowed-context*)))
-  (when (or (and owner (getf owner :inside-input))
-            (and arguments-preanalyzed (eql nested-depth depth)))
+  ;; As in check_agg_arguments, only a resolved outer call can reject
+  ;; a nested call at its own semantic level. An unknown signature or
+  ;; invalid FILTER on the outer call takes precedence.
+  (when (eql nested-depth depth)
     (ereport "42803" "aggregate function calls cannot be nested")))
 
 (defun analyze-aggregate-call (raw scope &optional analyzed-arguments unresolved analyzed-filter ordered-set-kind direct-args selected)
@@ -315,8 +318,6 @@ An unknown literal is converted in place by C; compare its typed value."
              (or *aggregate-disallowed-context*
                  (when *analyzing-call-arguments-p* "CALL arguments")
                  "this expression")))
-  (when (and (null *select-analysis-frame*) *inside-aggregate-input-p*)
-    (ereport "42803" "aggregate function calls cannot be nested"))
   (when (getf (cdddr raw) :null-treatment)
     (ereport "42809" "aggregate functions do not accept RESPECT/IGNORE NULLS"))
   (let ((kind (or ordered-set-kind
@@ -334,23 +335,20 @@ An unknown literal is converted in place by C; compare its typed value."
              (ereport "0A000" "set-returning functions are not allowed in this expression")))
          argument)))
     (multiple-value-bind (input type sort)
-        (let ((old-inside-input (and frame (getf frame :inside-input))))
-          (with-select-frame-property (frame :inside-input t)
-            (multiple-value-bind (argument result-type originals)
-                (if ordered-set-kind
-                    (let ((input (first analyzed-arguments)))
-                      (values input (ordered-set-result-type kind input direct-args) analyzed-arguments))
-                    (analyze-aggregate-input
-                     raw scope kind analyzed-arguments unresolved nil
-                     (when (and (null filter) (getf (cdddr raw) :call-filter))
-                       (lambda ()
-                         (let ((*inside-aggregate-input-p* inside-input-p))
-                           (with-select-frame-property (frame :inside-input old-inside-input)
-                             (setf filter (analyze-aggregate-filter raw scope))))))
-                     selected))
-              (values argument result-type
-                      (when (or ordered-set-kind (getf (cdddr raw) :call-order) (getf (cdddr raw) :call-distinct))
-                        (analyze-aggregate-sort raw scope kind argument originals))))))
+        (multiple-value-bind (argument result-type originals)
+            (if ordered-set-kind
+                (let ((input (first analyzed-arguments)))
+                  (values input (ordered-set-result-type kind input direct-args) analyzed-arguments))
+                (analyze-aggregate-input
+                 raw scope kind analyzed-arguments unresolved nil
+                 (when (and (null filter) (getf (cdddr raw) :call-filter))
+                   (lambda ()
+                     (let ((*inside-aggregate-input-p* inside-input-p))
+                       (setf filter (analyze-aggregate-filter raw scope)))))
+                 selected))
+          (values argument result-type
+                  (when (or ordered-set-kind (getf (cdddr raw) :call-order) (getf (cdddr raw) :call-distinct))
+                    (analyze-aggregate-sort raw scope kind argument originals))))
       (multiple-value-bind (depth nested-depth variable cte-depth cte-name)
           (aggregate-input-owner-depth
            (if (or filter sort)
@@ -363,7 +361,7 @@ An unknown literal is converted in place by C; compare its typed value."
                             do (setf current (getf current :parent))
                             finally (return current)))
                (analysis (or owner *select-aggregate-analysis*)))
-          (check-aggregate-call-owner owner input sort depth nested-depth analyzed-arguments)
+          (check-aggregate-call-owner owner input sort depth nested-depth)
           (check-aggregate-cte-depth depth cte-depth cte-name)
           (when direct-args (validate-ordered-set-direct-scope direct-args depth))
           (when (plusp depth)

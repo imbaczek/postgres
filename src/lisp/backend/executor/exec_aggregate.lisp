@@ -435,7 +435,7 @@ so arena-backed objects cannot outlive that call."
   (ecase (if (getf descriptor :aggregate-sort) :ordered (getf descriptor :kind))
     (:ordered (make-ordered-aggregate-state (getf descriptor :aggregate-sort) budget))
     ((:count :count-expr) 0)
-    ((:min :max) +null+)
+    ((:min :max :bool-and :bool-or :every) +null+)
     (:sum (if (eq (getf descriptor :type) :interval)
               (make-interval-aggregate-transition :kind :sum)
               (make-sum-transition :type (getf descriptor :type))))
@@ -538,8 +538,12 @@ files. A replayed join can hand over scalar transitions via INITIAL-STATES."
                          (and input-origins (aref input-origins (+ offset i)))
                          nil)))))
 
+(defun scalar-aggregate-kind-p (kind)
+  "These aggregates can advance from one scalar input slot without owned buffers."
+  (member kind '(:count :count-expr :sum :min :max :avg :bool-and :bool-or :every)))
+
 (defun plain-scalar-aggregate-p (descriptor)
-  (and (member (getf descriptor :kind) '(:count :count-expr :sum :min :max :avg))
+  (and (scalar-aggregate-kind-p (getf descriptor :kind))
        (not (getf descriptor :aggregate-sort))
        (not (getf descriptor :aggregate-filter))))
 
@@ -547,7 +551,7 @@ files. A replayed join can hand over scalar transitions via INITIAL-STATES."
   "Match the transition function's strictness in pg_aggregate.dat and pg_proc.dat.
 For supported strict ordered transitions the aggregate has one input."
   (case (getf descriptor :kind)
-    ((:count-expr :min :max :percentile-disc :percentile-cont) t)
+    ((:count-expr :min :max :bool-and :bool-or :every :percentile-disc :percentile-cont) t)
     (:sum (member (expr-type (getf descriptor :input)) '(:float4 :float8)))
     (:avg (member (expr-type (getf descriptor :input)) '(:int2 :int4 :float4 :float8)))))
 
@@ -562,6 +566,13 @@ For supported strict ordered transitions the aggregate has one input."
               (unless (eq value +null+) (interval-aggregate-accumulate state value))
               (setf (sum-transition-value state)
                     (sum-aggregate-transition (sum-transition-value state) value (sum-transition-type state)))))
+    ((:bool-and :bool-or :every)
+     ;; The first non-NULL input initializes the state, including false (NIL).
+     (unless (eq value +null+)
+       (setf (aref states index)
+             (cond ((eq state +null+) value)
+                   ((eq kind :bool-or) (or state value))
+                   (t (and state value))))))
     ((:min :max)
      (unless (eq value +null+)
        (when (or (eq state +null+)

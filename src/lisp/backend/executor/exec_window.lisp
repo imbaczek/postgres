@@ -154,7 +154,7 @@ Only plain scalar aggregates with no owned buffers use this path."
           for index from 0
           do (ecase kind
                ((:count :count-expr) (setf (svref states index) 0))
-               ((:min :max) (setf (svref states index) +null+))
+               ((:min :max :bool-and :bool-or :every) (setf (svref states index) +null+))
                (:sum (setf (sum-transition-value (svref states index)) +null+))
                (:avg (let ((state (svref states index)))
                        (setf (average-transition-count state) 0

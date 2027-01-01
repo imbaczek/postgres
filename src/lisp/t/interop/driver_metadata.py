@@ -87,8 +87,56 @@ def check_sequence_lookup(peers):
     paired(peers, "DROP SEQUENCE free_sequence")
 
 
+def check_boolean_aggregates(peers):
+    source = "FROM (VALUES(0,true),(1,NULL),(2,false),(3,false),(4,NULL),(5,true),(7,NULL)) d(i,b)"
+    for sql in (
+        "SELECT bool_and(NULL),every('true'),bool_or('false'),pg_catalog.bool_or(NULL)",
+        "SELECT bool_and(false),every(true),bool_or(true) WHERE false",
+        "SELECT every((SELECT bool_or(d.b) FROM (VALUES(true),(NULL)) d(b)))",
+        "SELECT i/3,bool_and(b),bool_or(b),every(b) " + source + " GROUP BY i/3 ORDER BY 1",
+        "SELECT bool_and(DISTINCT b ORDER BY b),bool_or(b ORDER BY i DESC),every(b) " + source,
+        "SELECT every(b) FILTER (WHERE b IS NOT FALSE), bool_or(b) FILTER (WHERE b IS NOT TRUE), "
+        "bool_and(b) FILTER (WHERE b IS UNKNOWN) " + source,
+        "SELECT i, bool_or(b) OVER w, every(b) OVER w, bool_and(b) OVER w " + source +
+        " WINDOW w AS (ORDER BY i RANGE 1 PRECEDING) ORDER BY i",
+        "SELECT i, bool_or(i>3) OVER w, every(b) FILTER (WHERE i<>3) OVER w, "
+        "bool_and(i>2 AND i<4) OVER w " + source +
+        " WINDOW w AS (PARTITION BY i/4 ORDER BY i RANGE 2 PRECEDING) ORDER BY i",
+        "SELECT i, bool_or(b) OVER w, every(b) OVER w, bool_and(b) OVER w " + source +
+        " WINDOW w AS (ORDER BY i ROWS CURRENT ROW) ORDER BY i",
+        "SELECT i, bool_or(n>2) OVER w, every(n<2) OVER w FROM (VALUES(0,NULL),(1,3),(2,0),"
+        "(3,NULL),(4,NULL)) d(i,n) WINDOW w AS (ORDER BY i RANGE 1 PRECEDING) ORDER BY i",
+        "SELECT oid, proname, prosrc, prokind, proargtypes, prorettype, proisstrict, "
+        "provolatile, proparallel, obj_description(oid,'pg_proc') FROM pg_proc "
+        "WHERE oid IN (2517,2518,2519) ORDER BY oid",
+    ):
+        paired(peers, sql)
+    for sql, state in (
+        ("SELECT bool_or(1)", "42883"), ("SELECT bool_and('true'::text)", "42883"),
+        ("SELECT every('invalid')", "22P02"), ("SELECT every(every(true))", "42803"),
+        ("SELECT bool_and(false,bool_or(true))", "42883"),
+        ("SELECT bool_and(count(*))", "42883"), ("SELECT sum(bool_or(true))", "42883"),
+        ("SELECT bool_or(every(false),missing)", "42703"),
+        ("SELECT bool_and(bool_or(true)) FILTER (WHERE 1)", "42804"),
+        ("SELECT every(false AND every(false))", "42803"),
+        ("SELECT bool_and(true ORDER BY count(*))", "42803"),
+        ("SELECT every((SELECT bool_or(d.b))) FROM (VALUES(true)) d(b)", "42803"),
+        ("SELECT bool_and(EXISTS (SELECT 1 WHERE bool_or(d.b))) FROM (VALUES(true)) d(b)", "42803"),
+        ("SELECT bool_or(false) FILTER (WHERE 1)", "42804"),
+    ):
+        paired(peers, sql, state)
+    sql = "SELECT bool_and($1),bool_or($2),every($3)"
+    name = b"boolean_aggregates"
+    assert compare(peers, [parse(sql, name=name)], sql) == [(b"1", b""), (b"Z", b"I")]
+    for values in ((b"f", b"t", None), (b"t", None, b"false")):
+        frames = [bind([1], values, statement=name), describe(b"P"), execute()]
+        assert [kind for kind, _ in compare(peers, frames, sql)] == [b"2", b"T", b"D", b"C", b"Z"]
+    paired(peers, "CREATE VIEW bool_view AS SELECT every(b),bool_or(b),bool_and(b) " + source)
+
+
 def check(peers):
     check_qualification(peers)
+    check_boolean_aggregates(peers)
     check_subscripts(peers)
     check_sequence_lookup(peers)
     for sql in (
@@ -132,6 +180,7 @@ def check(peers):
 
 
 def check_saved(peers):
+    assert paired(peers, "SELECT * FROM bool_view") == [["f", "t", "f"]]
     assert paired(peers, "SELECT * FROM visible_binding") == [["9", "v"]]
     assert paired(peers, "SELECT * FROM expanded_keys ORDER BY n") == [
         ["1", "first", "1"], ["2", None, "2"]]

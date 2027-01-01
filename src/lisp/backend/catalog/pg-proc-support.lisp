@@ -58,6 +58,9 @@
      "sum as interval across all interval input values")
     ("sum" (:numeric) :numeric 2114 "aggregate_dummy" #\a
      "sum as numeric across all numeric input values")
+    ("bool_and" (:bool) :bool 2517 "aggregate_dummy" #\a "boolean-and aggregate")
+    ("bool_or" (:bool) :bool 2518 "aggregate_dummy" #\a "boolean-or aggregate")
+    ("every" (:bool) :bool 2519 "aggregate_dummy" #\a "boolean-and aggregate")
     ("string_agg" (:text :text) :text 3538 "aggregate_dummy" #\a
      "concatenate aggregate input into a string" nil ("value" "delimiter"))
     ("string_agg" (:bytea :bytea) :bytea 3545 "aggregate_dummy" #\a

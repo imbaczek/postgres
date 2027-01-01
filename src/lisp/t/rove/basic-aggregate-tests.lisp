@@ -1501,6 +1501,35 @@
     (rove:ok (not (apply #'sql-implicit-coercion-p edge))))
   (rove:ok (= #xffffffff (coerce-dml-assignment-value #xffffffff :oid :oid8 -1))))
 
+(cl-spec:defproperty boolean-aggregates-track-only-nonnull-frame-rows
+    ((pattern (range integer 0 242)) (width (range integer 1 4)))
+  (:about make-invertible-window-range-aggregator)
+  (:trials (:normal 96))
+  ;; Five ternary digits give a mix of all-NULL, true, false and changing frames.
+  (let* ((values (loop for i below 5 collect (case (mod (floor pattern (expt 3 i)) 3)
+                                               (0 +null+) (1 t) (2 nil))))
+         (sql (format nil "SELECT bool_and(b) OVER w, bool_or(b) OVER w, every(b) OVER w
+                           FROM unnest(ARRAY[~{~a~^,~}]::boolean[]) WITH ORDINALITY AS d(b,i)
+                           WINDOW w AS (ORDER BY i RANGE ~d PRECEDING) ORDER BY i"
+                      (mapcar (lambda (item) (cond ((eq item +null+) "NULL") (item "true") (t "false"))) values)
+                      width))
+         (expected (loop for end from 1 to 5
+                         for frame = (remove +null+ (subseq values (max 0 (- end width 1)) end))
+                         for all = (if frame (every #'identity frame) +null+)
+                         collect (list all (if frame (some #'identity frame) +null+) all))))
+    (equal expected (subquery-test-rows sql))))
+
+(rove:deftest boolean-aggregates-share-strict-transitions
+    (unit-check-property 'boolean-aggregates-track-only-nonnull-frame-rows :seed 3633)
+  (dolist (case '(("SELECT every(NULL), bool_or(NULL), pg_catalog.bool_and('1')" ((:null :null t)))
+                  ("SELECT bool_or(false), every(true) WHERE false" ((:null :null)))
+                  ("SELECT bool_or(DISTINCT b), bool_and(b ORDER BY b),
+                             every(b) FILTER (WHERE b IS NOT FALSE),
+                             bool_or(b) FILTER (WHERE b IS NOT TRUE)
+                      FROM (VALUES (NULL),(true),(false),(NULL)) v(b)" ((t nil t nil)))))
+    (rove:ok (equal (subquery-test-expected (second case)) (subquery-test-rows (first case)))
+             (first case))))
+
 (rove:deftest basic-aggregate-null-and-type-semantics
     (dolist (case '(("SELECT count(NULL),count(false),count(0),min(NULL),max(NULL)" ((0 1 1 :null :null)))
                     ("SELECT min(NULL::uuid),max(NULL::uuid)" ((:null :null)))

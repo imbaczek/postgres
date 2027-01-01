@@ -156,7 +156,7 @@ or an omitted column's default, even for an ordinary target."
                    (definitions (prepare-with-definitions (getf ast :with) (getf ast :with-recursive)))
                    (*select-analysis-frame*
                      (list :parent nil :descriptors (make-array 0 :adjustable t :fill-pointer 0)
-                           :group-keys nil :kind :dml :inside-input nil))
+                           :group-keys nil :kind :dml))
                    (*select-aggregate-analysis* *select-analysis-frame*)
                    (*select-sublinks-allowed-p* t)
                    (*select-sublinks* nil)

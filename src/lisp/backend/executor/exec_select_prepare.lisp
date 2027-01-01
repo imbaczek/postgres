@@ -200,7 +200,7 @@ Capture mode :EXPLAIN returns the routine map without attaching it to the backen
          (*select-analysis-frame*
            (list :parent (and parent (select-scope-analysis-frame parent))
                  :descriptors (make-array 0 :adjustable t :fill-pointer 0)
-                 :group-keys nil :kind :from :inside-input nil
+                 :group-keys nil :kind :from
                  :group-layout-pending (not (null (getf ast :group-by)))
                  :pending-aggregate-refs nil))
          (*select-aggregate-analysis* *select-analysis-frame*)

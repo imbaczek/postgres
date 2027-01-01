@@ -290,7 +290,7 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
   (unless (or (not (window-aggregate-descriptor-p function))
               (if moving-offset-p
                   (bind-moving-aggregate-value function)
-                  (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
+                  (scalar-aggregate-kind-p (getf function :kind))))
     (return-from window-function-cost-units nil))
   (let ((units 1.0d0))
     (flet ((charge (expr)

@@ -133,6 +133,12 @@ can change VARIADIC without changing the routine's OID or argument types."
                             (member (native-implementation-schema descriptor) schemas :test #'equal)))
                      (native-aggregate-window-catalog-candidates name)))))))
 
+(defparameter +ordinary-aggregate-kinds+
+  '(("array_agg" . :array-agg) ("json_agg" . :json-agg) ("string_agg" . :string-agg)
+    ("sum" . :sum) ("min" . :min) ("max" . :max) ("avg" . :avg)
+    ("bool_and" . :bool-and) ("bool_or" . :bool-or) ("every" . :every))
+  "One-to-one names for call resolution and view deparsing. COUNT has two kinds.")
+
 (defun aggregate-call-kind-for-name (canonical-name arguments within-group-p)
   "Identify the execution family of an aggregate by its canonical catalog name."
   (cond ((equal canonical-name "count") (if arguments :count-expr :count))
@@ -141,11 +147,7 @@ can change VARIADIC without changing the routine's OID or argument types."
                                           ("percentile_cont" . :percentile-cont))
                          :test #'equal))
              (cdr (assoc canonical-name +hypothetical-aggregate-kinds+ :test #'equal))))
-        (t (cdr (assoc canonical-name
-                       '(("array_agg" . :array-agg) ("json_agg" . :json-agg)
-                         ("string_agg" . :string-agg) ("sum" . :sum)
-                         ("min" . :min) ("max" . :max) ("avg" . :avg))
-                       :test #'equal)))))
+        (t (cdr (assoc canonical-name +ordinary-aggregate-kinds+ :test #'equal)))))
 
 (defun raw-aggregate-kind (form)
   (cond ((and (consp form) (eq (first form) :count-star)) :count)
@@ -156,17 +158,10 @@ can change VARIADIC without changing the routine's OID or argument types."
 
 (defun aggregate-window-call-name (kind)
   "Return the catalog name of a grouped or window-plan call."
-  (when (hypothetical-aggregate-kind-p kind)
-    (return-from aggregate-window-call-name (car (hypothetical-aggregate-kind-p kind))))
+  (let ((entry (or (rassoc kind +ordinary-aggregate-kinds+) (hypothetical-aggregate-kind-p kind))))
+    (when entry (return-from aggregate-window-call-name (car entry))))
   (ecase kind
     ((:count :count-expr) "count")
-    (:sum "sum")
-    (:avg "avg")
-    (:min "min")
-    (:max "max")
-    (:string-agg "string_agg")
-    (:array-agg "array_agg")
-    (:json-agg "json_agg")
     (:mode "mode")
     (:percentile-disc "percentile_disc")
     (:percentile-cont "percentile_cont")

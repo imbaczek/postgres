@@ -324,7 +324,34 @@ def publication(peers):
                 assert peer.db.query(f"SELECT count(*) FROM {table}") == [[str(count)]]
 
 
-WORKLOADS = {"upsert": (upsert, 13), "fk": (foreign_keys, 17), "copy": (copy, 13),
+def booleans(peers):
+    """Check all values before timing plain, grouped and moving transitions."""
+    n = 4096
+    for peer in peers:
+        peer.db.query("CREATE TABLE flags(i int, b bool, j bigint)")
+        peer.db.query(f"INSERT INTO flags SELECT i, CASE WHEN i%7=0 THEN NULL ELSE i%509<>0 END, "
+                      f"CASE WHEN i%11=0 THEN NULL ELSE i::bigint END FROM generate_series(1,{n}) t(i)")
+    for name, sql, count, repeats, new in (
+        ("plain-sum", "SELECT sum(i),min(j),max(i),count(b) FROM flags", 1, 24, False),
+        ("moving-sum", "SELECT sum(j) OVER w, min(i) OVER w FROM flags "
+                       "WINDOW w AS (ORDER BY i RANGE 128 PRECEDING) ORDER BY i", n, 2, False),
+        ("plain-bool", "SELECT bool_and(b),bool_or(NOT b),every(j>0) FROM flags", 1, 24, True),
+        ("group-bool", "SELECT i/32,bool_and(b),every(i<4000),bool_or(j=13) FROM flags "
+                       "GROUP BY i/32 ORDER BY 1", n // 32 + 1, 8, True),
+        ("moving-bool", "SELECT bool_and(b) OVER w,bool_or(b) OVER w FROM flags "
+                        "WINDOW w AS (ORDER BY i RANGE 128 PRECEDING) ORDER BY i", n, 2, True),
+        ("filtered-bool", "SELECT every(j>i-1) FILTER (WHERE i>20) OVER w, "
+                          "bool_or(j=511 OR j>4050) OVER w FROM flags "
+                          "WINDOW w AS (ORDER BY i RANGE 512 PRECEDING) ORDER BY i", n, 1, True),
+    ):
+        group = targets(peers, new)
+        reference = next(p.db.query(sql) for p in group if p.phase == "c")
+        for peer in group:
+            assert peer.db.query(sql) == reference, (name, peer.phase)
+        reads(group, name, sql, count, repeats)
+
+
+WORKLOADS = {"booleans": (booleans, 11), "upsert": (upsert, 13), "fk": (foreign_keys, 17), "copy": (copy, 13),
              "reflection": (reflection, 15), "databases": (databases, 17), "publication": (publication, 16)}
 
 
