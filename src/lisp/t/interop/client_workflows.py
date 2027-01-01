@@ -4,6 +4,7 @@ from io import BytesIO
 
 import psycopg
 import psycopg2
+from psycopg.types import TypeInfo
 
 
 def copy_formats(cursor, setup):
@@ -77,3 +78,14 @@ def reflected_migration(cursor, setup):
     cursor.execute("DELETE FROM p13_client_fixture WHERE id=1")
     cursor.execute("SELECT count(*) FROM client_items")
     assert cursor.fetchone() == (0,)
+
+
+def type_discovery(cursor, _setup):
+    # SQLAlchemy probes an optional extension through TypeInfo.fetch on connect.
+    def describe(name):
+        info = TypeInfo.fetch(cursor.connection, name)
+        return info and (info.name, info.oid, info.array_oid, info.regtype, info.delimiter)
+
+    assert describe("p36_absent_type") is None
+    assert describe("integer") == ("int4", 23, 1007, "integer", ",")
+    assert describe("varchar[]") == ("_varchar", 1015, 0, "character varying[]", ",")

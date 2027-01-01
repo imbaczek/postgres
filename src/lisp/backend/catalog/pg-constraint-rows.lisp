@@ -151,7 +151,7 @@ in declaration order and the original column, check, foreign key or index."
              (push (vector (pg-toast-index-oid toast) (pg-toast-oid toast)
                            t t t #(1 2) 2 t t nil nil t nil +null+ 2
                            (sql-index-operator-class-vector '(:oid :int4))
-                           (make-sql-oidvector #(0 0)))
+                           (make-sql-oidvector #(0 0)) #(0 0) +null+)
                    rows))))
        database :table)
       (catalog-map-visible-relations
@@ -166,12 +166,16 @@ in declaration order and the original column, check, foreign key or index."
                          (map 'vector (lambda (key) (if (integerp key) key 0)) attributes)
                          (length keys) (pg-index-ready-p index) (pg-index-live-p index)
                          nil nil t (pg-index-nulls-not-distinct-p index)
-                         (sql-index-predicate-display index)
+                         (sql-index-predicate-display index table)
                          (length attributes) (if (pg-index-opclass index)
                                                  (make-sql-oidvector (vector (pg-index-opclass index)))
                                                  (sql-index-operator-class-vector (index-types index table)))
                          (make-sql-oidvector
-                          (coerce (index-ordering-collations index table) 'vector)))
+                          (coerce (index-ordering-collations index table) 'vector))
+                         ;; No DESC or nondefault NULL placement is admitted.
+                         ;; Like buildint2vector in index.c, exclude INCLUDE columns.
+                         (make-array (length keys) :initial-element 0)
+                         (sql-index-expressions index table))
                  rows)))
        database :index)
       rows)))

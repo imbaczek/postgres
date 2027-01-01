@@ -195,7 +195,9 @@
   "Keep catalog layout identical across scalar, composite, domain and array types."
   (vector oid name namespace length (char-code align) (char-code storage) collation
           relation element array owner +null+ (char-code category) preferred-p
-          (char-code kind) nil base typmod))
+          (char-code kind) nil base typmod
+          ;; All installed element types use pg_type.h's default delimiter.
+          (char-code #\,)))
 
 (defun information-domain-type-rows ()
   (let ((schema (sql-namespace-oid "information_schema")))

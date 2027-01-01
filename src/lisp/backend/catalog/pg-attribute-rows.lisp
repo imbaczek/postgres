@@ -32,6 +32,17 @@ Ordinary indexes have no predicate and need no table lookup."
         (catalog-canonical-expression-sql predicate owner)
         +null+)))
 
+(defun sql-index-expressions (index table &optional display-p pretty)
+  "Return the expression keys in indkey order, skipping attributes and INCLUDE.
+Like indpred, indexprs stores canonical SQL in the native catalog projection.
+pg_get_expr renders the matched trees with the requested display options."
+  (let ((expressions
+          (loop for key in (pg-index-expression-keys index)
+                unless (integerp key)
+                  collect (if display-p (catalog-display-expression-sql key table pretty)
+                              (catalog-canonical-expression-sql key table)))))
+    (if expressions (format nil "~{~a~^, ~}" expressions) +null+)))
+
 (defun sql-get-catalog-expression (expression relation-oid &optional pretty)
   "Deparse captured RANGE bounds and supported stored catalog expressions."
   (with-write-lock
@@ -53,16 +64,17 @@ Ordinary indexes have no predicate and need no table lookup."
                  thereis (and (not (pg-column-dropped-p column))
                               (equal expression (catalog-column-default-display-sql column))))
          expression)
-        ((let ((index (find expression (table-indexes table) :test #'equal
-                                                             :key (lambda (index) (sql-index-predicate-display index table)))))
-           (when (and index (pg-index-predicate index))
-             (catalog-display-expression-sql (pg-index-predicate index) table pretty))))
+        ((loop for index in (table-indexes table)
+               when (and (pg-index-predicate index) (equal expression (sql-index-predicate-display index table)))
+                 return (catalog-display-expression-sql (pg-index-predicate index) table pretty)
+               when (and (pg-index-expression-keys index) (equal expression (sql-index-expressions index table)))
+                 return (sql-index-expressions index table t pretty)))
         ((loop for publication being the hash-values of (visible-publications)
                for entry = (publication-table-entry publication table)
                  thereis (and (getf entry :filter)
                               (equal expression (sql-publication-filter-display entry table))
                               (catalog-display-expression-sql (getf entry :filter) table pretty))))
-        (t (ereport "0A000" "pg_get_expr only supports stored defaults, index predicates, publication filters and partition bounds"))))))
+        (t (ereport "0A000" "pg_get_expr only supports stored defaults, index expressions and predicates, publication filters and partition bounds"))))))
 
 (defun sql-attribute-row (oid name type number typmod notnull &optional storage dropped-p missing-p has-default-p
                                                                 (collation (sql-type-collation-oid type)) index-key-p domain-oid)

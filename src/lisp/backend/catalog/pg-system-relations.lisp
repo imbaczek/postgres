@@ -422,7 +422,8 @@ and per-shard rows append these fields to different identifying columns."
                                           ("typowner" :oid t 4) ("typacl" :aclitem-array nil 32)
                                           ("typcategory" :char t 8) ("typispreferred" :bool t 9)
                                           ("typtype" :char t 7) ("typnotnull" :bool t 25)
-                                          ("typbasetype" :oid t 26) ("typtypmod" :int4 t 27)))
+                                          ("typbasetype" :oid t 26) ("typtypmod" :int4 t 27)
+                                          ("typdelim" :char t 11)))
    (make-sql-system-relation-descriptor 3501 "pg_enum" #\r 'sql-empty-feature-catalog-rows
                                         '(("oid" :oid t 1) ("enumtypid" :oid t 2)
                                           ("enumsortorder" :float4 t 3) ("enumlabel" :name t 4)))
@@ -435,7 +436,8 @@ and per-shard rows append these fields to different identifying columns."
                                           ("indisclustered" :bool t 10) ("indisreplident" :bool t 15)
                                           ("indimmediate" :bool t 9) ("indnullsnotdistinct" :bool t 6)
                                           ("indpred" :pg-node-tree nil 21) ("indnatts" :int2 t 3)
-                                          ("indclass" :oidvector t 18) ("indcollation" :oidvector t 17)))
+                                          ("indclass" :oidvector t 18) ("indcollation" :oidvector t 17)
+                                          ("indoption" :int2vector t 19) ("indexprs" :pg-node-tree nil 20)))
    (make-sql-system-relation-descriptor 2606 "pg_constraint" #\r 'sql-table-constraint-rows
                                         '(("oid" :oid t 1) ("conname" :name t 2)
                                           ("connamespace" :oid t 3) ("contype" :char t 4)

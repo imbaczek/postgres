@@ -39,7 +39,9 @@ def check_ordering(peers):
 def check_ordering_catalog(peers):
     for name in ("arb_c", "arb_ci", "arb_twice"):
         paired(peers, f"SELECT pg_get_indexdef('{name}'::regclass)")
-        paired(peers, f"SELECT indkey, indcollation FROM pg_index WHERE indexrelid='{name}'::regclass")
+        paired(peers, "SELECT indkey, indcollation, indoption, indexprs IS NULL, "
+               "pg_get_expr(indexprs,indrelid), pg_get_expr(indexprs,indrelid,true) "
+               f"FROM pg_index WHERE indexrelid='{name}'::regclass")
         paired(peers, "SELECT attnum,attcollation FROM pg_attribute "
                f"WHERE attrelid='{name}'::regclass AND attnum > 0 ORDER BY attnum")
 
@@ -115,6 +117,7 @@ def check(peers):
         return paired(peers, sql, error)
 
     check_ordering(peers)
+    check_reflection(peers)
     check_ordering_catalog(peers)
     check_predicates(peers)
     run('CREATE TABLE arb (id int PRIMARY KEY, label text COLLATE "C", '
@@ -179,3 +182,21 @@ def check_restart(peers):
            '(lower(label) COLLATE "C") DO NOTHING')
     assert paired(peers, "SELECT arb_write('Alpha')") == [["1"]]
     assert paired(peers, "SELECT * FROM arb") == [["1", "Alpha", "1", "42", None]]
+
+
+def check_reflection(peers):
+    paired(peers, "SELECT attname, attnum, attnotnull, atttypid FROM pg_attribute WHERE "
+           "(attrelid='pg_type'::regclass AND attname='typdelim') OR "
+           "(attrelid='pg_index'::regclass AND attname IN ('indoption','indexprs')) ORDER BY attnum")
+    paired(peers, "CREATE TABLE reflect_keys(i int, x text, j int)")
+    paired(peers, "CREATE INDEX reflect_idx ON reflect_keys (lower(x), (i + 1), j) INCLUDE (x) WHERE i > 0")
+    columns = ("SELECT indoption, indkey, pg_get_expr(indexprs,indrelid), "
+               "pg_get_expr(indexprs,indrelid,true), pg_get_expr(indpred,indrelid) "
+               "FROM pg_index WHERE indexrelid='reflect_idx'::regclass")
+    paired(peers, columns)
+    paired(peers, "BEGIN")
+    paired(peers, "ALTER TABLE reflect_keys RENAME COLUMN x TO alt")
+    paired(peers, columns)
+    paired(peers, "ROLLBACK")
+    paired(peers, columns)
+    paired(peers, "DROP TABLE reflect_keys")

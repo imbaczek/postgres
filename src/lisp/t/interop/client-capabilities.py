@@ -19,7 +19,7 @@ import psycopg
 import psycopg2
 import psycopg2.extensions
 
-from client_workflows import copy_formats, reflected_migration
+from client_workflows import copy_formats, reflected_migration, type_discovery
 from test_disk_space import require_test_disk_space
 
 
@@ -5465,7 +5465,7 @@ def capture_server(psql, port, evidence, *, server, psql16):
     for module in (psycopg2, psycopg):
         scenarios = [returning, recover, server_cursor, server_cursor_table, copy_formats, reflected_migration]
         if module is psycopg:
-            scenarios.extend((prepared, prepared_explain, prepared_contextual_types, prepared_regexp_like,
+            scenarios.extend((type_discovery, prepared, prepared_explain, prepared_contextual_types, prepared_regexp_like,
                               access_method_metadata, language_metadata, catalog_acl_metadata,
                               binary_integers, binary_command_results, name_index_keys, activity_client_endpoint,
                               binary_server_cursor,

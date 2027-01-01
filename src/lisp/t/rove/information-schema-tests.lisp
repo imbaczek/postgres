@@ -108,3 +108,40 @@
                                (sql-system-relation-descriptor-oid definition))))
       (rove:ok (sql-public-relation-visible-p "tables" explicit))
       (rove:ng (sql-public-relation-visible-p "tables" (list schema "public")))))
+
+(cl-spec:defproperty catalog-index-options-follow-comparison-keys
+    ((n (range integer 1 8)) (extra (range integer 0 8)))
+  (:about sql-index-rows)
+  (:trials (:normal 64))
+  (let* ((database (make-database :oid 5 :name "test"))
+         (*backend* (make-backend :database "test"))
+         (*catalog* (make-catalog))
+         (columns (coerce (loop for i from 1 to (+ n extra)
+                                collect (make-pg-column :attnum i :name (format nil "c~d" i) :type :int4))
+                          'vector))
+         (table (make-pg-class :oid 11 :name "heap" :relfilenode 81 :columns columns))
+         (index (make-pg-index :oid 12 :name "probe" :relfilenode 82 :table-oid 11
+                               :columns (loop for i from 1 to n collect i)
+                               :include-columns (loop for i from (1+ n) to (+ n extra) collect i)))
+         (fields (sql-system-relation-descriptor-fields (sql-system-relation-definition "pg_index"))))
+    (setf (gethash "test" (catalog-databases *catalog*)) database
+          (gethash "heap" (database-tables database)) table
+          (gethash "probe" (database-indexes database)) index)
+    (let ((row (first (sql-index-rows))))
+      (flet ((field (name)
+               (let ((slot (position name fields :key #'first :test #'equal)))
+                 (when slot (svref row slot)))))
+        (and (= (length row) (length fields))
+             (= (length (field "indkey")) (+ n extra))
+             (= n (length (field "indoption")))
+             (every #'zerop (field "indoption"))
+             (eq +null+ (field "indexprs")))))))
+
+(rove:deftest driver-catalog-descriptors-match-their-rows
+    (unit-check-property 'catalog-index-options-follow-comparison-keys :seed 3629)
+  (let* ((fields (sql-system-relation-descriptor-fields (sql-system-relation-definition "pg_type")))
+         (slot (position "typdelim" fields :key #'first :test #'equal))
+         (row (sql-type-row 23 "int4" 11 4 #\i #\p 0 #\N #\b)))
+    (rove:ok (equal (find "typdelim" fields :key #'first :test #'equal) '("typdelim" :char t 11)))
+    (rove:ok (= (length fields) (length row)))
+    (rove:ok (and slot (= (char-code #\,) (svref row slot))))))
