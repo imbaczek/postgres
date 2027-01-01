@@ -336,6 +336,10 @@ def booleans(peers):
         ("plain-expr", "SELECT sum(i+7),min(j-3),max(i),count(j%9) FROM flags", 1, 16, False),
         ("group-expr", "SELECT j%23,sum(i+7),min(j-3),max(i),count(*) FROM flags "
                        "GROUP BY j%23 ORDER BY 1", 24, 8, False),
+        ("group-neg", "SELECT -i%127,count(j),max(i),min(j) FROM flags "
+                      "GROUP BY -i%127 ORDER BY 1 DESC", 127, 8, False),
+        ("sort-null", "SELECT j%31,i FROM flags ORDER BY 1 NULLS FIRST,2 DESC", n, 2, False),
+        ("sort-wide", "SELECT i%1009,j,i FROM flags ORDER BY 1 DESC,3", n, 2, False),
         ("moving-sum", "SELECT sum(j) OVER w, min(i) OVER w FROM flags "
                        "WINDOW w AS (ORDER BY i RANGE 128 PRECEDING) ORDER BY i", n, 2, False),
         ("plain-bool", "SELECT bool_and(b),bool_or(NOT b),every(j>0) FROM flags", 1, 24, True),

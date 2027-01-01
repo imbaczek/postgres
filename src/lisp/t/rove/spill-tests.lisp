@@ -183,6 +183,22 @@
 (rove:deftest metadata-sort-retained-storage-check
     (unit-check-property 'metadata-sort-retained-storage))
 
+(cl-spec:defproperty narrow-nullable-runs-keep-sql-order
+    ((width (range integer 1 256)) (stride (range integer 1 23)) (every (range integer 1 13)))
+  (:about sort-query-items query-sort-partition-bounds)
+  (:trials (:normal 48))
+  (let ((items (loop for i downfrom 511 to 0
+                     for key = (if (zerop (mod i every)) +null+ (- (mod (* stride i) width) 127))
+                     collect (make-query-sort-item i nil (vector key (mod i 3))))))
+    (loop for direction in '(nil t :asc-nulls-first :desc-nulls-last)
+          always (loop for secondary in '(nil (((:sort-output 2) . t)))
+                       for order = (cons (cons '(:sort-output 1) direction) secondary)
+                       always
+                       (and (query-sort-partition-bounds items (first order))
+                            (equal (sort-query-items (copy-list items) order)
+                                   (stable-sort (copy-list items)
+                                                (lambda (a b) (select-sort-item-less-p a b order)))))))))
+
 (rove:deftest sort-leading-integer-partitions
     (let ((key '(:sort-output 1)) (tie '(:sort-output 2)))
       (flet ((check (items order eligible)
@@ -206,12 +222,52 @@
             (dolist (exception (list +null+ most-positive-fixnum (1+ most-positive-fixnum) 256))
               (check (loop for i below 512
                            collect (make-query-sort-item i (vector (if (= i 511) exception (mod i 7)) i) nil))
-                     order nil))
+                     order (eq exception +null+)))
             (check (loop for i below 1024
                          collect (make-query-sort-item i (vector -3 (mod (* i 13) 37)) nil))
                    order t)
             (check (loop for i below 512 collect (make-query-sort-item i t (mod i 11)))
                    (list (cons key direction)) t))))))
+
+(rove:deftest nullable-sort-buckets-merge-across-runs
+    (unit-check-property 'narrow-nullable-runs-keep-sql-order :seed 3655)
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (*query-temp-file-limit-bytes* nil))
+    (dolist (direction '(nil t :asc-nulls-first :desc-nulls-last))
+      (with-query-temp-files ()
+                             (let* ((order (list (cons '(:sort-output 1 :type :int4) direction)))
+                                    (buffer (make-query-sort-run-buffer :memory-limit 65536 :order order))
+                                    (items (loop for i below 1024
+                                                 for key = (if (zerop (mod i 11)) +null+ (mod (* i 13) 37))
+                                                 collect (make-query-sort-item i nil (vector key))))
+                                    (reader nil))
+                               (unwind-protect
+                                    (progn
+                                      ;; Spill two eligible runs. Leave the last for the merge.
+                                      (loop for item in items for i from 1
+                                            do (offer-query-sort-run-item buffer item (projected-sort-item-charge item))
+                                               (when (member i '(384 768)) (flush-query-sort-run buffer nil)))
+                                      (rove:ok (= 2 (length (query-sort-run-buffer-runs buffer))))
+                                      (setf reader (finish-query-sort-run-buffer buffer))
+                                      (rove:ok (loop for expected in (stable-sort items
+                                                                                  (lambda (a b) (select-sort-item-less-p a b order)))
+                                                     for actual = (sql-iterator-next reader)
+                                                     always (equalp expected actual)))
+                                      (rove:ng (nth-value 1 (sql-iterator-next reader))))
+                                 (when reader (close-sql-iterator reader))
+                                 (close-query-sort-run-buffer buffer)))))))
+
+(rove:deftest ordered-sort-bucket-preserves-cells-and-checks-cancel
+    (let* ((result (list 10))
+           (tail (list 9 8 7))
+           (head (last tail)))
+      (rove:ok (eq head (prepend-ordered-sort-bucket tail result)))
+      (rove:ok (equal head '(7 8 9 10)))
+      (rove:ok (eq (cdr tail) result)))
+  (let ((*backend* (make-backend)))
+    (setf (backend-cancel-pending *backend*) t)
+    (rove:ok (signals-sqlstate-p "57014"
+                                 (prepend-ordered-sort-bucket (make-list +radix-sort-chunk-positions+) nil)))))
 
 (rove:deftest hash-spill-utf8-buffer-boundary
     (let ((*query-temp-directory* (uiop:temporary-directory)))

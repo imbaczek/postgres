@@ -44,56 +44,81 @@
   "One byte of key range. Require at least one row per directory slot on average.")
 
 (defun query-sort-partition-bounds (items entry)
-  "Check the leading key range before detaching any list cells."
+  "Check the leading integer range before detaching any list cells.
+Ignore NULLs when computing the range. A run of NULLs needs only one bucket."
   (when (and entry (nthcdr (1- +query-sort-buckets+) items))
     (loop with low = most-positive-fixnum
           with high = most-negative-fixnum
           for item in items
           for count fixnum from 1
           for key = (query-sort-item-key item entry 0)
-          unless (typep key 'fixnum) return nil
-            when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
-              do (setf low (min low key)
+          when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
+            unless (eq key +null+)
+              do (unless (typep key 'fixnum) (return nil))
+                 (setf low (min low key)
                        high (max high key))
-          when (>= (- high low) +query-sort-buckets+) return nil
-            finally (return (values low high)))))
+                 (when (>= (- high low) +query-sort-buckets+) (return nil))
+          finally (return (if (<= low high) (values low high) (values 0 0))))))
+
+(defun prepend-ordered-sort-bucket (bucket result)
+  "Restore encounter order and link the bucket in one pass. NRECONC cannot
+poll for cancellation inside a long run of ties, including an all-NULL key."
+  (loop for count fixnum from 0
+        while bucket
+        when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
+          do (let ((cell bucket))
+               (setf bucket (cdr cell)
+                     (cdr cell) result
+                     result cell))
+        finally (return result)))
 
 (defun sort-query-items (items order)
   "Destructively sort a run, retaining the sequence number as the final key.
-Like tuplesort.c's radix sort, partition on the leading integer key before
-comparing ties. For a narrow range one byte suffices. Reuse the list cells
-and a fixed directory. The compact radix sorter requires two integer key arrays
-and two permutation arrays, which ordinary runs do not own."
+Like radix_sort_tuple in tuplesort.c, separate NULLs and partition on
+the leading integer before comparing ties. A narrow range needs only a
+fixed directory and the original list cells. The compact radix sorter
+requires arrays of keys and positions that ordinary runs do not own."
   (flet ((less (left right) (select-sort-item-less-p left right order)))
     (multiple-value-bind (low high) (query-sort-partition-bounds items (first order))
       (unless low
         (return-from sort-query-items (stable-sort items #'less)))
-      (let* ((buckets (make-array +query-sort-buckets+ :initial-element nil))
+      (let* ((buckets (make-array (1+ +query-sort-buckets+) :initial-element nil))
              (entry (first order))
              (descending (order-descending-p (cdr entry)))
+             (nulls-first (minusp (order-key-compare +null+ 0 (cdr entry))))
              (width (- high low))
+             (ordered-ties (null (rest order)))
+             (previous (query-sort-item-sequence (first items)))
              (result nil))
         (declare (dynamic-extent buckets))
-        ;; Each bucket builds backwards. Concatenate from the last key
-        ;; towards the first, restoring input order within equal keys.
+        ;; Each bucket builds backwards. With no secondary keys a monotone
+        ;; input sequence proves that reversing the bucket orders all ties.
         (loop for count fixnum from 1 while items
               when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
                 do (let* ((cell items)
-                          (index (- (query-sort-item-key (car cell) entry 0) low)))
+                          (item (car cell))
+                          (key (query-sort-item-key item entry 0))
+                          (index (if (eq key +null+) +query-sort-buckets+ (- key low))))
+                     (when ordered-ties
+                       (let ((sequence (query-sort-item-sequence item)))
+                         (setf ordered-ties (<= previous sequence) previous sequence)))
                      (setf items (cdr cell)
                            (cdr cell) (svref buckets index)
                            (svref buckets index) cell)))
-        (loop for i from 0 to width
-              for index = (if descending i (- width i))
-              for bucket = (nreverse (svref buckets index))
-              when bucket
-                do (when (loop for (first second) on bucket
-                               for count fixnum from 1
-                               when (zerop (mod count +radix-sort-chunk-positions+))
-                                 do (check-for-interrupts)
-                                 thereis (and second (less second first)))
-                     (setf bucket (stable-sort bucket #'less)))
-                   (setf result (nconc bucket result)))
+        (flet ((prepend (index)
+                 (if ordered-ties
+                     (setf result (prepend-ordered-sort-bucket (svref buckets index) result))
+                     (let ((bucket (nreverse (svref buckets index))))
+                       (when (loop for (first second) on bucket
+                                   for count fixnum from 1
+                                   when (zerop (mod count +radix-sort-chunk-positions+))
+                                     do (check-for-interrupts)
+                                     thereis (and second (less second first)))
+                         (setf bucket (stable-sort bucket #'less)))
+                       (setf result (nconc bucket result))))))
+          (unless nulls-first (prepend +query-sort-buckets+))
+          (loop for i from 0 to width do (prepend (if descending i (- width i))))
+          (when nulls-first (prepend +query-sort-buckets+)))
         result))))
 
 (defun query-sort-run-bounds (path first last order)
