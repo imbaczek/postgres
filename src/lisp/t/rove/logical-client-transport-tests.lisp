@@ -675,17 +675,18 @@
            (table (make-pg-class :oid 10 :name "t" :toast (make-pg-toast :oid 7)
                                  :columns (vector (make-pg-column :name "id" :type :int4 :attnum 1 :typmod -1)
                                                   (make-pg-column :name "payload" :type :text :attnum 2 :typmod -1))))
-           (old-identity (symbol-function 'logical-table-replica-identity))
            (old-validator (symbol-function 'logical-validate-large-row-change))
            (resolved 0) (validated 0))
       (setf (gethash 42 *logical-capture-xid-modes*) :capture-written
             (gethash "postgres" (catalog-databases *catalog*)) database
+            (pg-class-indexes table) '(11)
+            (gethash "t_pkey" (database-indexes database))
+            (make-pg-index :name "t_pkey" :oid 11 :table-oid 10 :primary-p t :unique-p t :valid-p t
+                           :columns '(1))
             (backend-database *backend*) "postgres")
       (unwind-protect
            (progn
-             (setf (symbol-function 'logical-table-replica-identity)
-                   (lambda (table) (declare (ignore table)) '(1))
-                   (symbol-function 'logical-validate-large-row-change)
+             (setf (symbol-function 'logical-validate-large-row-change)
                    (lambda (change full) (declare (ignore change full))
                      (incf validated) (error "admission rejected")))
              (rove:ok (handler-case
@@ -698,8 +699,7 @@
              (rove:ok (= validated 1))
              (rove:ok (and (logical-spool-failed-p (backend-logical-spool *backend*))
                            (zerop (logical-spool-count (backend-logical-spool *backend*))))))
-        (setf (symbol-function 'logical-table-replica-identity) old-identity
-              (symbol-function 'logical-validate-large-row-change) old-validator)
+        (setf (symbol-function 'logical-validate-large-row-change) old-validator)
         (when (backend-logical-spool *backend*) (close-logical-spool (backend-logical-spool *backend*))))))
 
 (rove:deftest test-small-array-event-overlarge-transport-rejected
@@ -712,7 +712,6 @@
                                                   (make-pg-column :name "a" :type :jsonb-array :attnum 2 :typmod -1))))
            (array (make-sql-array :element-type-id :jsonb :elements (vector (sql-jsonb-input "1"))
                                   :dimensions '(1) :lower-bounds '(1)))
-           (old-identity (symbol-function 'logical-table-replica-identity))
            (old-measure (symbol-function 'logical-admission-measure-value))
            (measured 0))
       (setf (gethash 42 *logical-capture-xid-modes*) :capture-written
@@ -720,9 +719,7 @@
             (backend-database *backend*) "postgres")
       (unwind-protect
            (progn
-             (setf (symbol-function 'logical-table-replica-identity)
-                   (lambda (table) (declare (ignore table)) '(1))
-                   (symbol-function 'logical-admission-measure-value)
+             (setf (symbol-function 'logical-admission-measure-value)
                    (lambda (value type)
                      (if (eq type :jsonb-array)
                          (progn (incf measured)
@@ -734,8 +731,7 @@
              (rove:ok (plusp measured))
              (rove:ok (and (logical-spool-failed-p (backend-logical-spool *backend*))
                            (zerop (logical-spool-count (backend-logical-spool *backend*))))))
-        (setf (symbol-function 'logical-table-replica-identity) old-identity
-              (symbol-function 'logical-admission-measure-value) old-measure)
+        (setf (symbol-function 'logical-admission-measure-value) old-measure)
         (when (backend-logical-spool *backend*) (close-logical-spool (backend-logical-spool *backend*))))))
 
 (rove:deftest test-client-streamed-query-failure-closes-connection

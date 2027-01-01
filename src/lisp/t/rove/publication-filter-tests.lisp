@@ -201,3 +201,49 @@
             (rove:ok (rejected '(#\k 55 nil) (+ 100 internal-time-units-per-second))))
           (rove:ok (= 23 (logical-subscription-runtime-current-lsn runtime)))
           (rove:ok (logical-subscription-runtime-transaction-open-p runtime))))))
+
+(cl-spec:defproperty publication-spool-is-an-owned-byte-snapshot
+    ((n (range integer 0 1700)) (kind (range integer 0 2))
+                                (code (range integer 0 2)) (extra (range integer -1 1)))
+  (:about logical-spool-append-change)
+  (:trials (:normal 256))
+  (let* ((*query-temp-directory* (uiop:temporary-directory))
+         (spool (make-logical-spool))
+         (value (make-string n :initial-element (char "aą🙂" code)))
+         (row (vector 7 11 value))
+         (change (logical-test-change (nth kind '(:insert :update :delete)) 11 702
+                                      :old-values (unless (zerop kind) row)
+                                      :new-values (unless (= kind 2) row)))
+         (checks nil))
+    (setf (logical-change-publication-selection change)
+          '((:relation-oid 702 :publications ((:name "pub_α" :oid 710 :generation 42 :filter-result :match)))))
+    (let* ((expected (logical-encode-change change))
+           (size (length expected))
+           (*logical-capture-memory-bytes* (+ size extra)))
+      (unwind-protect
+           (progn
+             (logical-spool-append-change spool change size :after-measure (lambda (n) (push n checks)))
+             (fill value #\z)
+             (logical-spool-seal spool)
+             (and (equal (list size) checks) (= (logical-spool-bytes spool) size)
+                  (= (logical-spool-count spool) 1)
+                  (eql (not (null (logical-spool-stream spool))) (minusp extra))
+                  (equalp (logical-spool-events-in-order spool) (list expected))))
+        (close-logical-spool spool)))))
+
+(rove:deftest publication-spool-measures-before-storage
+    (unit-check-property 'publication-spool-is-an-owned-byte-snapshot :seed 3625)
+  (dolist (pad '(0 1023 1024 4095 4096 8192))
+    (let* ((message (make-string pad :initial-element #\λ))
+           (change (logical-test-change :insert 11 702 :new-values (vector 3 19 message)))
+           (event (logical-encode-change change))
+           (size (length event))
+           (*logical-capture-memory-bytes* (* 2 size))
+           (spool (make-logical-spool)))
+      (unwind-protect
+           (progn
+             (rove:ok (signals-sqlstate-p "54000" (logical-spool-append-change spool change (1- size))))
+             (rove:ok (logical-spool-failed-p spool))
+             (rove:ok (zerop (logical-spool-count spool)))
+             (rove:ok (zerop (logical-spool-bytes spool))))
+        (close-logical-spool spool)))))

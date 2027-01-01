@@ -44,26 +44,61 @@ only after a second encoding has matched both measurements."
             (logical-spool-write-measured spool size checksum #'encode))))))
   (values))
 
+(defun logical-measure-change (change limit available)
+  "Keep a small resident event as an owned snapshot on its measuring pass.
+The ordinary counting sink does not retain bytes. For an oversized event,
+feed it the bounded prefix and keep streaming, preserving the original limit
+and the checksum for the second pass without re-reading any source fields."
+  (multiple-value-bind (counter metrics) (logical-encoding-sink limit)
+    (let ((room (min limit available 1024)))
+      (if (plusp room)
+          (let ((prefix (make-array 1024 :element-type '(unsigned-byte 8)))
+                (used 0)
+                (overflow nil))
+            (declare (dynamic-extent prefix) (type (integer 0 1024) used))
+            (flet ((emit (part)
+                     (cond (overflow (funcall counter part))
+                           ((and (integerp part) (< used room))
+                            (setf (aref prefix used) part)
+                            (incf used))
+                           ((and (not (integerp part)) (<= (+ used (length part)) room))
+                            (replace prefix part :start1 used)
+                            (incf used (length part)))
+                           (t
+                            (setf overflow t)
+                            (funcall counter (subseq prefix 0 used))
+                            (funcall counter part)))))
+              (declare (dynamic-extent #'emit))
+              (logical-encode-change change #'emit))
+            (unless overflow
+              (return-from logical-measure-change (values used nil (subseq prefix 0 used)))))
+          (logical-encode-change change counter)))
+    (funcall metrics)))
+
 (defun logical-spool-append-change (spool change remaining &key after-measure)
-  "Encode CHANGE into SPOOL without retaining a large encoded event vector."
+  "Run admission before publishing any event. Check every second encoding
+against the measured size and CRC, including the forced mutation test path."
   (logical-spool-check-writable spool)
   (with-spool-failure-guard (spool)
-    (multiple-value-bind (counter metrics) (logical-encoding-sink remaining)
-      (logical-encode-change change counter)
-      (multiple-value-bind (size checksum) (funcall metrics)
+    (let ((room (if (or (logical-spool-stream spool) *logical-spool-test-after-measure*)
+                    0 (- *logical-capture-memory-bytes* (logical-spool-bytes spool)))))
+      (multiple-value-bind (size checksum snapshot) (logical-measure-change change remaining room)
         (unless (<= 1 size #xffffffff) (error "invalid logical spool event length"))
         (when after-measure (funcall after-measure size))
         (when *logical-spool-test-after-measure*
           (funcall *logical-spool-test-after-measure* change))
-        (if (and (null (logical-spool-stream spool))
-                 (<= (+ (logical-spool-bytes spool) size) *logical-capture-memory-bytes*))
-            (let ((event (logical-encode-change change)))
-              (unless (and (= (length event) size) (= (wal-crc32 event) checksum))
-                (error "logical event changed during encoding"))
-              (logical-spool-append spool event))
-            (flet ((encode (sink) (logical-encode-change change sink)))
-              (declare (dynamic-extent #'encode))
-              (logical-spool-write-measured spool size checksum #'encode)))
+        (cond (snapshot (logical-spool-append spool snapshot))
+              ((and (null (logical-spool-stream spool))
+                    (<= (+ (logical-spool-bytes spool) size) *logical-capture-memory-bytes*))
+               (let* ((buffer (make-array size :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+                      (event (logical-encode-change change buffer)))
+                 (unless (and (= (length event) size) (= (wal-crc32 event) checksum))
+                   (error "logical event changed during encoding"))
+                 (logical-spool-append spool event)))
+              (t
+               (flet ((encode (sink) (logical-encode-change change sink)))
+                 (declare (dynamic-extent #'encode))
+                 (logical-spool-write-measured spool size checksum #'encode))))
         size))))
 
 (defun logical-spool-visit-cursor (function cursor size &optional stream end)

@@ -134,17 +134,19 @@ Discard the cursor after a read error; the stream may have advanced."
 (define-logical-int-writer logical-write-u64 8)
 
 (defun logical-write-string-u32 (buffer string)
-  "Encode UTF-8 in bounded blocks, retaining the existing u32 byte length."
-  (let ((size (loop for start from 0 below (length string) by 4096
-                    for end = (min (length string) (+ start 4096))
-                    sum (length (sb-ext:string-to-octets string :external-format :utf-8
-                                                                :start start :end end)))))
-    (logical-write-u32 buffer size)
-    (loop for start from 0 below (length string) by 4096
-          for end = (min (length string) (+ start 4096))
-          do (emit-output-octets buffer
-                                 (sb-ext:string-to-octets string :external-format :utf-8
-                                                                 :start start :end end)))))
+  "Prefix UTF-8 bytes with their u32 length. Encode short names and values
+once. Count longer strings in place and bound the output scratch space."
+  (if (<= (length string) 4096)
+      (let ((bytes (string->bytes string)))
+        (logical-write-u32 buffer (length bytes))
+        (emit-output-octets buffer bytes))
+      (progn
+        (logical-write-u32 buffer (bounded-utf8-size string))
+        (loop for start from 0 below (length string) by 4096
+              for end = (min (length string) (+ start 4096))
+              do (emit-output-octets buffer
+                                     (sb-ext:string-to-octets string :external-format :utf-8
+                                                                     :start start :end end))))))
 
 (defun logical-cursor-limit (cursor)
   "Return the known byte bound of a vector- or stream-backed cursor."

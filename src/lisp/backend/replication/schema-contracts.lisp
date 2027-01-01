@@ -11,14 +11,14 @@
        (member name +logical-private-schema-table-names+ :test #'string=)))
 
 (defun logical-plist-has-exact-keys-p (plist keys)
+  "Check small fixed sets without allocating a key list for every WAL row.
+Equal cardinality and presence of every distinct key exclude duplicate,
+unknown and missing entries even if the required order differs."
   (and (listp plist)
-       (integerp (list-length plist))
-       (evenp (length plist))
-       (= (length plist) (* 2 (length keys)))
-       (let ((found (loop for (key value) on plist by #'cddr collect key)))
-         (and (= (length found) (length (remove-duplicates found :test #'eq)))
-              (every (lambda (key) (member key keys :test #'eq)) found)
-              (every (lambda (key) (member key found :test #'eq)) keys)))))
+       (eql (list-length plist) (* 2 (length keys)))
+       (loop for (key . others) on keys
+             always (and (not (member key others))
+                         (loop for tail on plist by #'cddr thereis (eq key (car tail)))))))
 
 (defun logical-bootstrap-table-entry-valid-p (entry)
   (and (logical-plist-has-exact-keys-p entry '(:name :sql))
