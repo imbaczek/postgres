@@ -15,9 +15,6 @@
       (error "legacy subscription progress exists; standard mode cannot reset it"))
     (logical-standard-validate-state options state nil)
     (with-pg-client (source (logical-startup-source-client options))
-      (setf (logical-subscription-options-source-identity options)
-            (logical-standard-source-identity options source))
-      (logical-standard-validate-state options state)
       ;; Probe on a fresh startup connection. C returns 42883, which would
       ;; abort the imported copy snapshot if this ran in that transaction.
       (handler-case
@@ -27,7 +24,10 @@
         (pg-client-error (condition)
           (unless (string= "42883" (pg-client-error-sqlstate condition))
             (error condition))))
-      (logical-standard-validate-publication source options))
+      (logical-standard-validate-publication source options)
+      (setf (logical-subscription-options-source-identity options)
+            (logical-standard-source-identity options source))
+      (logical-standard-validate-state options state))
     (logical-standard-ensure-state-table target)
     (when state
       (setf (logical-subscription-options-actual-slot options) (getf state :actual-slot)))

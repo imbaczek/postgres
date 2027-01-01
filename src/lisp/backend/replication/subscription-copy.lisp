@@ -70,7 +70,8 @@
                       columns actual))
     (error "initial copy RowDescription changed")))
 
-(defun logical-copy-source-table (source target table &optional (validate-schema #'logical-validate-copy-schema) (source-table table))
+(defun logical-copy-source-table (source target table &optional (validate-schema #'logical-validate-copy-schema)
+                                                        (source-query (format nil "SELECT * FROM ~a" table)))
   (let ((columns (funcall validate-schema source target table))
         (rows '()) (owners '()) (chunk-bytes 0) (spilled-owners 0)
         (field-budget (make-logical-wire-field-budget))
@@ -111,9 +112,9 @@
                  (pg-client-query source
                                   (if *logical-copy-binary-bytea*
                                       (make-pg-client-select-query
-                                       (format nil "SELECT * FROM ~a" source-table)
+                                       source-query
                                        (mapcar (lambda (column) (if (= (pg-client-column-type-oid column) 17) 1 0)) columns))
-                                      (format nil "SELECT * FROM ~a" source-table))
+                                      source-query)
                                   :on-row-with-owner #'consume-row :field-budget field-budget)
                (declare (ignore rows))
                (logical-copy-validate-description columns description))

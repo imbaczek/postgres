@@ -117,11 +117,11 @@
             (error () t)))))
 
 (deftest standard-publication-rejects-unsupported-effective-relations
-    (let ((row (vector "public" "rows" "r" "d" "1 2 3" "t" "3" "f")))
+    (let ((row (vector "public" "rows" "r" "d" "1 2 3" "t" "3" "f" nil "16389")))
       (ok (pg::logical-standard-publication-row-supported-p row))
-      ;; Namespace, partition root, nondefault identity, column list, filter,
+      ;; Namespace, partition root, nondefault identity, column list, missing deparse,
       ;; incomplete projection, and a leaf expanded from a partitioned root.
-      (dolist (change '((0 "other") (2 "p") (3 "f") (4 "1 2") (5 "f") (6 "4") (7 "t")))
+      (dolist (change '((0 "other") (2 "p") (3 "f") (4 "1 2") (5 "f") (6 "4") (7 "t") (8 "(id > 1)")))
         (let ((changed (copy-seq row)))
           (setf (aref changed (first change)) (second change))
           (ok (not (pg::logical-standard-publication-row-supported-p changed)))))))

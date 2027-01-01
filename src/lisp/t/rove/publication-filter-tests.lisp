@@ -90,5 +90,42 @@
 (rove:deftest publication-filters-union-before-update-conversion
     (unit-check-property 'publication-union-follows-old-and-new-rows :seed 3621))
 
+(cl-spec:defproperty standard-filter-preserves-boolean-groups
+    ((lo (range integer -900 900)) (hi (range integer -900 900)) (eq (range integer -900 900)))
+  (:about logical-standard-copy-filter)
+  (:trials (:normal 128))
+  (let* ((original (format nil "(id >= ~d AND id < ~d) OR NOT (id = ~d OR id IS NULL)" lo hi eq))
+         (copy (logical-standard-copy-filter original '("id"))))
+    (flet ((read-condition (sql)
+             (let* ((parser (make-sql-parser :tokens (tokenize sql)))
+                    (condition (parse-expr parser)))
+               (and (at-eof-p parser) condition))))
+      (equal (read-condition original) (read-condition copy)))))
+
 (rove:deftest publication-insert-hides-private-fallback
     (unit-check-property 'publication-insert-uses-default-identity :seed 3622))
+
+(rove:deftest standard-snapshot-restricts-remote-predicates
+    (unit-check-property 'standard-filter-preserves-boolean-groups :seed 3623)
+  (rove:ok (equal "(\"id\" = 'a''b'::text)"
+                  (logical-standard-copy-filter "(id = 'a''b'::text)" '("id"))))
+  (rove:ok (equal "NULL::boolean" (logical-standard-copy-filter "NULL::boolean" '("id"))))
+  (dolist (sql '("id > 0; SELECT 1" "id > 0 FOR UPDATE" "id IN (SELECT 1)"
+                 "nonkey > 0" "other.id = 1" "length(id) > 3" "id = $1"
+                 "id::other = 1" "id > 0 UNION SELECT 1" ""))
+    (rove:ok (handler-case (progn (logical-standard-copy-filter sql '("id")) nil)
+               (error () t)))))
+
+(rove:deftest standard-publication-signature-rejects-filter-drift
+    (let* ((options (make-logical-subscription-options :mode :standard))
+           (one '("a" . "SELECT * FROM ONLY public.a WHERE (k = 1)"))
+           (two '("b" . "SELECT * FROM ONLY public.b WHERE (k = 2)")))
+      (logical-standard-bind-filters options (list one two))
+      (let ((digest (logical-subscription-options-filter-signature options)))
+        (rove:ok (= (length digest) 64))
+        (logical-standard-bind-filters options (list two one))
+        (rove:ok (equal digest (logical-subscription-options-filter-signature options)))
+        (dolist (changed (list nil (list one) (list one (cons "b" "SELECT * FROM ONLY public.b WHERE (k = 3)"))))
+          (rove:ok (handler-case (progn (logical-standard-bind-filters options changed) nil)
+                     (error () t))))
+        (rove:ok (equal digest (logical-subscription-options-filter-signature options))))))

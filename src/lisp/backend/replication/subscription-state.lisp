@@ -4,7 +4,7 @@
 
 (defstruct logical-subscription-options
   (source-host "127.0.0.1") (source-port 5433) (source-database "postgres")
-  source-identity (mode :extension) publication actual-slot (binary-bytea-p nil) (binary-copy-p nil)
+  source-identity (mode :extension) publication filter-signature actual-slot (binary-bytea-p nil) (binary-copy-p nil)
   (target-host "127.0.0.1") (target-port 5433) (target-database "postgres")
   slot-name (tables '()))
 

@@ -4,11 +4,14 @@
 
 (defun logical-standard-copy-snapshot (options target source boundary)
   ;; SOURCE already owns the snapshot installed by CREATE ... SNAPSHOT 'use'.
-  (logical-standard-validate-publication source options)
-  (dolist (table (logical-subscription-options-tables options))
-    (logical-standard-copy-schema source target table))
-  (logical-copy-delay-if-configured)
-  (logical-copy-data-and-finish options target source boundary #'logical-standard-copy-schema))
+  ;; Check every filter and schema before reset, then recheck the target
+  ;; descriptor when each table starts its copy.
+  (let ((queries (logical-standard-validate-publication source options)))
+    (dolist (table (logical-subscription-options-tables options))
+      (logical-standard-copy-schema source target table))
+    (logical-copy-delay-if-configured)
+    (logical-copy-data-and-finish options target source boundary
+                                  :validate-schema #'logical-standard-copy-schema :queries queries)))
 
 (defun logical-standard-create-copy-state (options target)
   ;; Persist intent BEFORE CREATE, including the random actual slot. A lost

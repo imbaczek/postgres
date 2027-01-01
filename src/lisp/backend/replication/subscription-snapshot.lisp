@@ -34,17 +34,21 @@
                                   :before-commit before :after-commit after))))
 
 (defun logical-copy-data-and-finish (options target source boundary
-                                     &optional (validate-schema #'logical-validate-copy-schema))
+                                     &key (validate-schema #'logical-validate-copy-schema) queries)
   "Keep reset/copy/snapshot commit/durable READY ordering shared across modes."
   (let ((slot (logical-subscription-options-slot-name options))
         (*logical-copy-binary-bytea* (logical-subscription-options-binary-copy-p options)))
+    (when (eq (logical-subscription-options-mode options) :standard)
+      (unless (equal (mapcar #'car queries) (logical-subscription-options-tables options))
+        (error "missing standard publication copy queries")))
     (logical-test-failpoint :before-copy-reset slot boundary)
     (logical-reset-target-tables target (logical-subscription-options-tables options))
     (logical-test-failpoint :after-copy-reset slot boundary)
-    (dolist (table (logical-subscription-options-tables options))
-      (logical-copy-source-table source target table validate-schema
-                                 (if (eq (logical-subscription-options-mode options) :standard)
-                                     (format nil "public.~a" table) table)))
+    (if queries
+        (loop for (table . query) in queries
+              do (logical-copy-source-table source target table validate-schema query))
+        (dolist (table (logical-subscription-options-tables options))
+          (logical-copy-source-table source target table validate-schema)))
     (pg-client-query source "COMMIT")
     (when *logical-copy-exporter* (pg-client-query *logical-copy-exporter* "COMMIT"))
     (logical-test-failpoint :after-copy-snapshot-transaction-commit slot boundary)

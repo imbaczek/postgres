@@ -231,12 +231,12 @@ setup_tables() {
     for port in "$LISP_PORT" "$C_PORT"; do
         if [ "$DIRECTION" = c-to-lisp ] && [ "$port" = "$C_PORT" ]; then
             # INCLUDE attributes must not become replica-identity key columns.
-            sql "$port" 'CREATE TABLE interop_rows (id integer NOT NULL, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea, PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_other (id integer NOT NULL, amount bigint, label varchar(100), PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
+            sql "$port" 'CREATE TABLE interop_rows (id integer NOT NULL, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea, PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_other (id integer NOT NULL, amount bigint, label varchar(20000), PRIMARY KEY(id) INCLUDE(label)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
             # Worker connections inherit a path that shadows public tables.
             # Harness SQL explicitly selects public through PGOPTIONS above.
             sql "$port" "CREATE SCHEMA shadow; CREATE TABLE shadow.interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100)); INSERT INTO shadow.interop_rows VALUES (404,404,'wrong namespace'); ALTER ROLE postgres SET search_path=shadow,public" >/dev/null
         else
-            sql "$port" 'CREATE TABLE interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea); CREATE TABLE interop_other (id integer PRIMARY KEY, amount bigint, label varchar(100)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
+            sql "$port" 'CREATE TABLE interop_rows (id integer PRIMARY KEY, amount bigint, label varchar(100), price numeric, rate double precision, units smallint, workday date, at_time time, stamp timestamp, span interval day to second(2), zoned_time timetz, payload bytea); CREATE TABLE interop_other (id integer PRIMARY KEY, amount bigint, label varchar(20000)); CREATE TABLE interop_unpublished (id integer PRIMARY KEY, amount bigint, label varchar(100))' >/dev/null
         fi
         for table in interop_rows interop_other interop_unpublished; do
             sql "$port" "ALTER TABLE $table ALTER amount SET DEFAULT 40+2; ALTER TABLE $table ADD CONSTRAINT ${table}_amount_check CHECK(amount IS NULL OR amount >= '-9223372036854775808'::bigint)" >/dev/null
@@ -298,6 +298,12 @@ wait_standard_slot_active() {
     return 1
 }
 standard_copy_recovery() {
+    # An unsupported predicate must fail before a copy can reset the target.
+    sql "$LISP_PORT" "INSERT INTO interop_other VALUES (98,98,'sentinel')" >/dev/null
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (amount>0)' >/dev/null
+    reject_standard_publication 'unsupported standard publication filter expression'
+    test "$(sql "$LISP_PORT" 'SELECT label FROM interop_other')" = sentinel
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
     # The stable subscription key is not a license to drop a same-named slot.
     sql "$C_PORT" "SELECT slot_name FROM pg_create_logical_replication_slot('interop_sub','pgoutput')" >/dev/null
     start_standard_worker after-source-slot-created-before-copying-progress crash "$TMP/create.crashed"
@@ -407,7 +413,11 @@ standard_feedback_recovery() {
     # or changing durable target state. Restore the source contract afterwards.
     sql "$C_PORT" 'ALTER PUBLICATION interop_pub DROP TABLE interop_other' >/dev/null
     expect_standard_start_failure 'standard publication tables must match the configured table allowlist'
-    sql "$C_PORT" 'ALTER PUBLICATION interop_pub ADD TABLE interop_other' >/dev/null
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub ADD TABLE interop_other WHERE (abs(id)>0)' >/dev/null
+    expect_standard_start_failure 'unsupported standard publication filter expression'
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>1)' >/dev/null
+    expect_standard_start_failure 'standard subscriber source/publication/table configuration changed'
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
     sql "$C_PORT" "ALTER PUBLICATION interop_pub SET (publish='insert')" >/dev/null
     expect_standard_start_failure 'standard mode requires an explicit-table publication with all four publish actions'
     sql "$C_PORT" "ALTER PUBLICATION interop_pub SET (publish='insert,update,delete,truncate')" >/dev/null
@@ -431,6 +441,12 @@ standard_feedback_recovery() {
 }
 expect_standard_start_failure() {
     unchanged_marker=$(sql "$LISP_PORT" "SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub'")
+    reject_standard_publication "$1"
+    test "$(sql "$LISP_PORT" "SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub' AND state='ready'")" = "$unchanged_marker"
+    test "$(sql "$LISP_PORT" "SELECT actual_slot FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub'")" = "$ready_slot"
+    echo "logical-interop: READY startup rejected expected publication drift ($drift_sequence)"
+}
+reject_standard_publication() {
     drift_sequence=$((${drift_sequence:-0} + 1))
     drift_log="$TMP/publication-drift-$drift_sequence.log"
     start_standard_worker '' '' '' "$drift_log"
@@ -446,9 +462,6 @@ expect_standard_start_failure() {
     if wait "$WORKER_PID"; then echo 'logical-interop: expected publication rejection' >&2; return 1; fi
     WORKER_PID=
     grep -F "$1" "$drift_log" >/dev/null
-    test "$(sql "$LISP_PORT" "SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub' AND state='ready'")" = "$unchanged_marker"
-    test "$(sql "$LISP_PORT" "SELECT actual_slot FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub'")" = "$ready_slot"
-    echo "logical-interop: READY startup rejected expected publication drift ($drift_sequence)"
 }
 workload() {
     source=$1
@@ -619,13 +632,34 @@ native_feedback_recovery() {
     wait_rows "$C_PORT" "$(sql "$LISP_PORT" 'SELECT id, amount, label FROM interop_rows ORDER BY id')"
     echo 'logical-interop: native durable apply survived publisher crash before slot acknowledgment, resumed from origin without duplicates'
 }
+check_filtered_copy() {
+    filtered='SELECT id, amount, label FROM interop_other WHERE id > 0 ORDER BY id'
+    copied='SELECT id, amount, label FROM interop_other ORDER BY id'
+    wait_rows "$target" "$(sql "$source" "$filtered")" "$copied"
+    # The hidden row is absent from both new snapshot generations. Moving
+    # it in now requires an INSERT, including any external column value.
+    if [ "$direction" = lisp-to-c ]; then
+        sql "$source" 'ALTER TABLE interop_other ALTER COLUMN label SET STORAGE EXTERNAL' >/dev/null
+        external=$(awk 'BEGIN { for (i=0;i<17000;i++) printf "z" }')
+        sql "$source" "UPDATE interop_other SET label='$external' WHERE id=-1" >/dev/null
+    fi
+    sql "$source" 'UPDATE interop_other SET id=3 WHERE id=-1' >/dev/null
+    wait_rows "$target" "$(sql "$source" "$copied")" "$copied"
+    if [ "$direction" = lisp-to-c ]; then
+        test "$(sql "$target" 'SELECT length(label) FROM interop_other WHERE id=3')" = 17000
+    fi
+    sql "$source" "BEGIN; UPDATE interop_other SET id=-1 WHERE id=3; INSERT INTO interop_other VALUES (4,40,'filter barrier'); COMMIT" >/dev/null
+    wait_rows "$target" "$(sql "$source" "$filtered")" "$copied"
+    sql "$source" 'DELETE FROM interop_other WHERE id=-1' >/dev/null
+    echo "logical-interop: direction=$direction filtered snapshot and UPDATE entry/exit PASS"
+}
 run_direction() {
     direction=$1
     if [ "$direction" = lisp-to-c ]; then source=$LISP_PORT; target=$C_PORT
     else source=$C_PORT; target=$LISP_PORT; fi
     echo "logical-interop: direction=$direction phase=initial-copy copy_data=true"
     echo 'logical-interop: requested streaming=off binary=false two_phase=false failover=false origin=any'
-    sql "$source" "INSERT INTO interop_rows VALUES (1, 10, 'first'), (2, 20, 'second'); INSERT INTO interop_other VALUES (1, 10, 'copied'); CREATE PUBLICATION interop_pub FOR TABLE interop_rows, interop_other WITH (publish = 'insert, update, delete, truncate')" >/dev/null
+    sql "$source" "INSERT INTO interop_rows VALUES (1, 10, 'first'), (2, 20, 'second'); INSERT INTO interop_other VALUES (1, 10, 'copied'), (-1, 30, 'hidden'); CREATE PUBLICATION interop_pub FOR TABLE interop_rows, interop_other WHERE (id > 0) WITH (publish = 'insert, update, delete, truncate')" >/dev/null
     unicode_seed=$(printf "INSERT INTO interop_rows VALUES (21,NULL,'żółw ''quote'' \\\\N\tline\nend'),(22,9223372036854775807,NULL),(25,CAST('-9223372036854775808' AS bigint),'bigint minimum'),(26,260,'\\\\N')")
     sql "$source" "$unicode_seed" >/dev/null
     if [ "$direction" = lisp-to-c ]; then
@@ -636,7 +670,7 @@ run_direction() {
         standard_copy_recovery
     fi
     wait_rows "$target" "$(sql "$source" 'SELECT id, amount, label FROM interop_rows ORDER BY id')"
-    wait_rows "$target" "$(sql "$source" 'SELECT id, amount, label FROM interop_other ORDER BY id')" 'SELECT id, amount, label FROM interop_other ORDER BY id'
+    check_filtered_copy
     if [ "$direction" = lisp-to-c ]; then
         negotiated=$(awk -F '|' '$1 == "interop_sub" {print $2; exit}' "$TMP/native-protocol.txt")
         case "$negotiated" in 1|2|3|4) ;; *) echo 'logical-interop: native protocol was not observed' >&2; return 1;; esac
