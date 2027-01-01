@@ -167,7 +167,8 @@ from the projection in pgoutput Relation messages."
 (defun logical-standard-bind-filters (options queries)
   "Pin the same filter set at startup, inside the copy snapshot and on resume.
 Use the existing OpenSSL SHA-256 binding so target progress stores no predicate
-literals. A length prefix keeps adjacent queries distinct even with newlines."
+literals. A length prefix keeps adjacent queries distinct even with newlines.
+Sort a copy by table name so the signature does not depend on copy order."
   (let* ((expected (logical-subscription-options-filter-signature options))
          (signature
            (if queries
@@ -206,7 +207,8 @@ restores the original predicate. Never resume the old target in that case."
   "Check a fresh publisher catalog snapshot before advancing target progress.
 pgoutput has no notification for publication edits, including ones which hide
 all the affected rows. After slot validation this connection exclusively runs
-one SELECT. Rebind the plan, taking a fresh snapshot with every Execute."
+one SELECT. Rebind it to take a fresh snapshot at each Execute. If the
+membership changed, stop before committing the new target position."
   (let* ((options (logical-subscription-runtime-options runtime))
          (source (logical-subscription-runtime-publication-monitor runtime))
          (sql (if (logical-subscription-runtime-publication-check-time runtime)

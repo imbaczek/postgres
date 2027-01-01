@@ -4,8 +4,9 @@
 
 (defun copy-table-attributes (ast)
   "Resolve a table COPY in the same order as DoCopy and CopyGetAttnums.
-The last value marks a view or sequence. Its descriptor is only for
-checking the column list and reporting the COPY protocol response."
+Reject indexes on open. The last value marks a view or sequence. Use
+its descriptor to check the column list before reporting the relation
+kind error. COPY FROM also needs that descriptor for CopyInResponse."
   (with-write-lock
     (let ((reference (getf ast :table))
           (from-p (eq :copy-from (getf ast :type))))

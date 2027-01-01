@@ -186,8 +186,10 @@ count. The inference WHERE proves the stored predicate, never filters a row."
          (index-predicate-implied-p (inference-predicate (pg-index-predicate index)) conjuncts))))
 
 (defun on-conflict-arbiter-oids (table indexes conflict &optional admitted)
-  "Find ready unique arbiters. A new inference needs at least one valid
-match. Keep ready replacements and the arbiters of an admitted writer."
+  "Choose unique arbiters from the ready indexes. A new inference needs
+at least one valid match. Include ready replacements too, since they already
+enforce uniqueness. An admitted writer can retain a matching arbiter while
+a concurrent rebuild changes which index is valid."
   (let ((constraint (getf conflict :constraint))
         (inference (getf conflict :inference)))
     (cond

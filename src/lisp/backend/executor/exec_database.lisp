@@ -77,7 +77,9 @@ defaults for an unavailable owner, locale, encoding or storage policy."
 
 (defun check-database-users (database)
   "STARTUP-DATABASE sets the OID under the catalog lock after registration.
-An unassigned backend must do its lookup after we release that same lock."
+An unassigned backend must do its lookup after we release that same lock.
+Compare OIDs so a dropped and recreated database cannot be mistaken for the
+one a backend entered."
   (let ((oid (database-oid database)))
     (when (or (plusp (database-maintenance-users database))
               (loop for backend in (list-backends)

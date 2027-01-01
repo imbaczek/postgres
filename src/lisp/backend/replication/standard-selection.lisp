@@ -29,7 +29,8 @@
 
 (defun standard-publication-action (names publications kind)
   "Union OLD and NEW separately. An unfiltered publication bypasses every
-filter for the original action, as in pgoutput_row_filter_init."
+filter for the original action, as in pgoutput_row_filter_init. For an UPDATE,
+a row entering or leaving the union is sent as an INSERT or DELETE."
   (when (loop for entry in publications
                 thereis (and (not (getf entry :filter-result))
                              (member (getf entry :name) names :test #'string=)))

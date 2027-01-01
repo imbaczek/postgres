@@ -21,7 +21,8 @@
                 +null+))))
 
 (defun information-referential-constraint (db key index)
-  "A reference to a bare unique index has no unique constraint identity."
+  "A reference to a bare unique index has no unique constraint identity.
+The foreign key row still exists, but its unique constraint fields are NULL."
   (let ((named (and index (pg-index-constraint-p index))))
     (vector db "public" (pg-foreign-key-name key)
             (if named db +null+) (if named "public" +null+)

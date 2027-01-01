@@ -217,7 +217,9 @@ or whole tables, omit constraints removed with the owning attribute or table."
 
 (defun stage-dependent-foreign-key-drops (transaction dependents cascade-p &optional descriptor)
   "Remove each dependent constraint from its current owning descriptor.
-DESCRIPTOR holds unpublished changes from the current ALTER TABLE action."
+DESCRIPTOR holds unpublished changes from the current ALTER TABLE action.
+After admission, recheck each owner and its relation lock. If either is
+missing, fail with 40001 before replacing that descriptor."
   (when dependents
     (unless cascade-p
       (destructuring-bind (child . constraint) (first dependents)
