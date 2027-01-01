@@ -80,6 +80,11 @@ jobs:
         shell: bash
         run: |
           python3 src/lisp/t/interop/scram-wire.py 2>&1 | tee "$RUNNER_TEMP/pg-lisp-scram.log"
+      - name: Check persistent maintenance rights and scoped logins
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/maintenance-privileges.py \
+            --postgres-bin "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee "$RUNNER_TEMP/pg-maintenance.log"
       - name: Check SQL metrics, local export and live probes
         shell: bash
         run: |

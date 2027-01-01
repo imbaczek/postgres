@@ -54,3 +54,45 @@
                                (list (list 10 17001 right 0) (list 10 17001 right right))))
           (setf (getf item :acl) invalid)
           (rove:ok (rove:signals (restore) 'error)))))))
+
+(rove:deftest maintenance-login-admission-reads-one-catalog-state
+    (let* ((catalog (make-catalog))
+           (lock (sb-thread:make-mutex :name "maintenance admission test"))
+           (backend (make-backend :startup-user "maint"))
+           (role (make-pg-role :oid 17001 :name "maint" :login-p t))
+           (entered (sb-thread:make-semaphore :count 0))
+           (release (sb-thread:make-semaphore :count 0))
+           (original (symbol-function 'role-can-maintain-login-p))
+           (worker nil)
+           (result nil))
+      (setf (gethash "maint" (catalog-roles catalog)) role)
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'role-can-maintain-login-p)
+                   (lambda (current database)
+                     (declare (ignore current database))
+                     (sb-thread:signal-semaphore entered)
+                     (sb-thread:wait-on-semaphore release)
+                     t))
+             (setf worker
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (let ((*catalog* catalog)
+                            (*backend* backend)
+                            (*write-lock* lock))
+                        (setf result
+                              (handler-case
+                                  (progn
+                                    (authentication-check-role-admission "maint" nil "postgres")
+                                    :admitted)
+                                (error (condition) condition)))))))
+             (rove:ok (sb-thread:wait-on-semaphore entered :timeout 5))
+             (rove:ok (eq worker (sb-thread:mutex-owner lock)))
+             (sb-thread:signal-semaphore release)
+             (sb-thread:join-thread worker)
+             (rove:ok (eq result :admitted))
+             (rove:ok (backend-maintenance-only-p backend)))
+        (sb-thread:signal-semaphore release)
+        (when (and worker (sb-thread:thread-alive-p worker))
+          (sb-thread:join-thread worker))
+        (setf (symbol-function 'role-can-maintain-login-p) original))))

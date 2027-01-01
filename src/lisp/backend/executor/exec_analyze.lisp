@@ -149,22 +149,23 @@ not wait for this snapshot because the scan reads the heap directly."
   "Check each named and expanded target before requesting its relation gates.
 Collect warnings here so that no client I/O occurs under catalog exclusion."
   (with-catalog-read-lock
-    (let ((targets nil) (warnings nil))
-      (flet ((consider (table)
-               (if (role-may-maintain-relations-p table)
-                   (push table targets)
-                   (push (maintenance-permission-warning operation (pg-class-name table))
-                         warnings))))
-        (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
-              for only-p in (getf ast :only-flags)
-              for table = (resolve-table-or-error reference t)
-              do (consider table)
-                 (when (pg-class-partitioning table)
-                   (cond ((not only-p) (mapc #'consider (partition-children table)))
-                         ((eq (getf ast :type) :vacuum)
-                          (push (format nil "VACUUM ONLY of partitioned table ~s has no effect"
-                                        (pg-class-name table)) warnings))))))
-      (values (nreverse targets) (nreverse warnings)))))
+    (multiple-value-bind (superuser-p inherited) (current-maintenance-role-closure)
+      (let ((targets nil) (warnings nil))
+        (flet ((consider (table)
+                 (if (maintenance-role-authorized-p table superuser-p inherited)
+                     (push table targets)
+                     (push (maintenance-permission-warning operation (pg-class-name table))
+                           warnings))))
+          (loop for reference in (cons (getf ast :table) (getf ast :other-tables))
+                for only-p in (getf ast :only-flags)
+                for table = (resolve-table-or-error reference t)
+                do (consider table)
+                   (when (pg-class-partitioning table)
+                     (cond ((not only-p) (mapc #'consider (partition-children table)))
+                           ((eq (getf ast :type) :vacuum)
+                            (push (format nil "VACUUM ONLY of partitioned table ~s has no effect"
+                                          (pg-class-name table)) warnings))))))
+        (values (nreverse targets) (nreverse warnings))))))
 
 (defun map-maintenance-targets (stream ast function)
   "Process each authorized target, skipping a concurrent revocation.

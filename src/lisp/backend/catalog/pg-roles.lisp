@@ -121,18 +121,34 @@ usable grantor. Maintenance can reuse this closure across an entire tree."
                   ((equal name "postgres") +bootstrap-role-oid+))
             (if role (pg-role-superuser-p role) (equal name "postgres")))))
 
-(defun role-may-maintain-relations-p (&optional table)
-  "Use committed role membership and the current relation ACL for manual work."
+(defun current-maintenance-role-closure ()
+  "Capture committed maintenance membership under catalog exclusion.
+Reuse only before a relation-lock wait; execution rechecks rights afterward."
   (multiple-value-bind (user superuser-p) (sql-current-role-identity)
-    (or superuser-p
-        (and user
-             (let* ((roles (sql-visible-roles *catalog* nil))
-                    (memberships (sql-role-memberships roles))
-                    (inherited (sql-inherited-role-oids user memberships)))
-               (or (and table
-                        (table-privilege-p table inherited +sql-maintain-privilege+))
-                   (and (null table)
-                        (find +pg-maintain-role-oid+ inherited))))))))
+    (values superuser-p
+            (when (and user (not superuser-p))
+              (sql-inherited-role-oids
+               user (sql-role-memberships (sql-visible-roles *catalog* nil)))))))
+
+(defun maintenance-role-authorized-p (table superuser-p inherited)
+  "Apply one captured closure to a table, or test cluster MAINTAIN without one."
+  (or superuser-p
+      (and inherited
+           (if table
+               (table-privilege-p table inherited +sql-maintain-privilege+)
+               (find +pg-maintain-role-oid+ inherited)))))
+
+(defun role-may-maintain-relations-p (&optional table)
+  "Recheck committed membership and the current ACL after admission waits."
+  (multiple-value-bind (superuser-p inherited) (current-maintenance-role-closure)
+    (maintenance-role-authorized-p table superuser-p inherited)))
+
+(define-condition maintenance-permission-lost (error) ())
+
+(defun check-manual-maintenance-permission (table)
+  "Recheck the current descriptor after admission and each maintenance wait."
+  (unless (role-may-maintain-relations-p table)
+    (error 'maintenance-permission-lost)))
 
 (defun current-user-name ()
   (if *backend* (backend-startup-user *backend*) "postgres"))

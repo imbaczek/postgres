@@ -489,7 +489,7 @@ A rename can put fixed and variadic signatures from different families under one
          ;; The restricted SQL checker admits native names before analysis.
          ;; Bind unqualified calls to that namespace regardless of search_path.
          (restricted-p (and *backend* (backend-startup-user *backend*)
-                            (rewind-restricted-sql-session-p)))
+                            (restricted-sql-session-p)))
          (schema (or (getf options :schema) (and restricted-p "pg_catalog")))
          (arity (length raw))
          (named-p (some (lambda (input) (eq (first input) :named-arg)) raw))
@@ -727,7 +727,7 @@ A rename can put fixed and variadic signatures from different families under one
       (t
        (let ((candidates
                (unless (and *backend* (backend-startup-user *backend*)
-                            (rewind-restricted-sql-session-p))
+                            (restricted-sql-session-p))
                  (stored-routine-candidates name schema (length raw)))))
          (multiple-value-bind (result arguments builtins unresolved argument-order filter)
              (when (or candidates (find :named-arg raw :key #'first))

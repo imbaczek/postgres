@@ -205,7 +205,7 @@
 
         ;; Rewind SQL scope checks.
         (let ((*backend* (make-backend :database "postgres" :startup-user "rewind_u")))
-          (rove:ok (rewind-restricted-sql-session-p))
+          (rove:ok (restricted-sql-session-p))
           (rove:ok (rewind-slot-name-list-p '(:parameter 1)))
           (rove:ok (rewind-slot-name-list-p '(:array-literal ((:const "s1") (:const "s2")))))
           (rove:ok (not (rewind-slot-name-list-p '(:array-literal ((:const 1))))))
@@ -215,11 +215,11 @@
           (rove:ok (rewind-sql-expression-p '(:cast (:const "t") :bool)))
           (rove:ok (rewind-sql-expression-p '(:not (:bool t))))
           (rove:ok (rewind-sql-expression-p '(:and (:bool t) (:bool nil))))
-          (rove:ok (null (check-rewind-sql-statements
+          (rove:ok (null (check-restricted-sql-statements
                           (parse-statements "BEGIN; SELECT pg_catalog.pg_is_in_recovery(); COMMIT"))))
-          (rove:ok (null (check-rewind-sql-statements
+          (rove:ok (null (check-restricted-sql-statements
                           (parse-statements
                            "SELECT slot_name, catalog_xmin FROM pg_catalog.pg_get_replication_slots() WHERE NOT pg_catalog.pg_is_in_recovery() AND slot_name = ANY(ARRAY['s1'])"))))
           (rove:ok (signals-sqlstate-p "42501"
-                                       (check-rewind-sql-statements
+                                       (check-restricted-sql-statements
                                         (parse-statements "DROP TABLE important"))))))))

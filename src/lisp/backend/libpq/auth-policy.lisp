@@ -318,32 +318,34 @@ Other file overloads have separate grants and are unnecessary for admission."
                       thereis (table-privilege-p table inherited +sql-maintain-privilege+))))))))
 
 (defun authentication-check-role-admission (user replication &optional database)
-  "Enforce persisted LOGIN and REPLICATION attributes before admitting a connection."
-  (let ((role (or (authentication-committed-role user)
-                  (and (string= user "postgres") (catalog-bootstrap-role)))))
-    (unless role
-      (ereport-fatal "28000" "role ~s does not exist" user))
-    (when (not (pg-role-login-p role))
-      (ereport-fatal "28000" "role is not permitted to log in"))
-    (when (and replication
-               (not (pg-role-replication-p role))
-               (not (and (eq replication :physical) (role-can-rewind-native-p role))))
-      (ereport-fatal "42501" "permission denied to start WAL sender"))
-    (when (and *backend* (null replication))
-      (setf (backend-maintenance-only-p *backend*)
-            (and (not (string= user "postgres"))
-                 (not (or (pg-role-function-grants role)
-                          (role-can-delegate-language-p role database)))
-                 (role-can-maintain-login-p role database))))
-    (when (and (not (string= user "postgres"))
-               (not (or (eq replication :physical)
-                        (and (null replication)
-                             (or (pg-role-function-grants role)
-                                 (role-can-delegate-language-p role database)
-                                 (backend-maintenance-only-p *backend*))))))
-      (ereport-fatal "42501" "role has no supported SQL or physical replication access"))))
+  "Read committed roles and relation ACLs as one catalog state during admission."
+  (with-catalog-read-lock
+    (let ((role (or (authentication-committed-role user)
+                    (and (string= user "postgres") (catalog-bootstrap-role)))))
+      (unless role
+        (ereport-fatal "28000" "role ~s does not exist" user))
+      (when (not (pg-role-login-p role))
+        (ereport-fatal "28000" "role is not permitted to log in"))
+      (when (and replication
+                 (not (pg-role-replication-p role))
+                 (not (and (eq replication :physical) (role-can-rewind-native-p role))))
+        (ereport-fatal "42501" "permission denied to start WAL sender"))
+      (when (and *backend* (null replication))
+        (setf (backend-maintenance-only-p *backend*)
+              (and (not (string= user "postgres"))
+                   (not (or (pg-role-function-grants role)
+                            (role-can-delegate-language-p role database)))
+                   (role-can-maintain-login-p role database))))
+      (when (and (not (string= user "postgres"))
+                 (not (or (eq replication :physical)
+                          (and (null replication)
+                               (or (pg-role-function-grants role)
+                                   (role-can-delegate-language-p role database)
+                                   (backend-maintenance-only-p *backend*))))))
+        (ereport-fatal "42501" "role has no supported SQL or physical replication access")))))
 
-(defun rewind-restricted-sql-session-p (&optional (backend *backend*))
+(defun restricted-sql-session-p (&optional (backend *backend*))
+  "Recognize non-bootstrap SQL sessions admitted for limited capabilities."
   (and backend (null (backend-replication-mode backend))
        (not (string= (backend-startup-user backend) "postgres"))))
 
@@ -438,7 +440,8 @@ Other file overloads have separate grants and are unnecessary for admission."
   (and (role-can-rewind-native-p (authentication-committed-role (backend-startup-user *backend*)))
        (patroni-slot-query-shape-p statement t)))
 
-(defun check-rewind-sql-statements (statements)
+(defun check-restricted-sql-statements (statements)
+  "Recheck the live capabilities allowed to a restricted SQL session."
   (when (backend-maintenance-only-p *backend*)
     (dolist (statement statements)
       (unless (and (member (getf statement :type) '(:vacuum :analyze))
@@ -447,8 +450,8 @@ Other file overloads have separate grants and are unnecessary for admission."
                       (authentication-committed-role (backend-startup-user *backend*))
                       (backend-database *backend*))))
         (ereport "42501" "statement is outside the maintenance SQL scope")))
-    (return-from check-rewind-sql-statements nil))
-  (when (rewind-restricted-sql-session-p)
+    (return-from check-restricted-sql-statements nil))
+  (when (restricted-sql-session-p)
     (dolist (statement statements)
       (unless (or (and (member (getf statement :type) '(:vacuum :analyze))
                        (with-catalog-read-lock

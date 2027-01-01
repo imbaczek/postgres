@@ -2,8 +2,9 @@
 
 (in-package #:pg)
 
-(defun extended-execute-concurrent-index (stream state ast)
-  "Finish a standalone utility immediately, preserving the surrounding Sync."
+(defun extended-execute-standalone-utility (stream state ast operation)
+  "Close the Parse/Bind horizon before a standalone utility and emit its tag
+when the utility completes, while preserving the surrounding Sync."
   (when (and (extended-query-state-implicit-p state)
              (not (extended-query-state-executed-in-cycle-p state))
              (not (backend-explicit *backend*)))
@@ -13,30 +14,18 @@
     (setf (extended-query-state-implicit-p state) nil))
   (let ((*deferred-command-completes* nil))
     (let ((*defer-command-complete-p* t))
-      (execute-concurrent-index stream ast))
+      (funcall operation stream ast))
     (extended-clear-portals-for-backend *backend*)
     (dolist (response (nreverse *deferred-command-completes*))
       (apply #'send-command-complete response)))
   (clear-statement-timeout)
   t)
 
+(defun extended-execute-concurrent-index (stream state ast)
+  (extended-execute-standalone-utility stream state ast #'execute-concurrent-index))
+
 (defun extended-execute-vacuum (stream state ast)
-  "Finish a standalone utility immediately, preserving the surrounding Sync."
-  (when (and (extended-query-state-implicit-p state)
-             (not (extended-query-state-executed-in-cycle-p state))
-             (not (backend-explicit *backend*)))
-    ;; Parse and Bind can establish a planning horizon. With no prior Execute
-    ;; this is not an implicit pipeline transaction for utility admission.
-    (commit-transaction)
-    (setf (extended-query-state-implicit-p state) nil))
-  (let ((*deferred-command-completes* nil))
-    (let ((*defer-command-complete-p* t))
-      (exec-vacuum stream ast))
-    (extended-clear-portals-for-backend *backend*)
-    (dolist (response (nreverse *deferred-command-completes*))
-      (apply #'send-command-complete response)))
-  (clear-statement-timeout)
-  t)
+  (extended-execute-standalone-utility stream state ast #'exec-vacuum))
 
 (defun publish-extended-portal-activity (portal)
   (let* ((statement (extended-portal-statement portal))
@@ -127,8 +116,8 @@
       (publish-extended-portal-activity portal)
       (when (eq (backend-state *backend*) :aborted)
         (ereport "25P02" "current transaction is aborted, commands ignored until end of transaction block"))
-      (when (rewind-restricted-sql-session-p)
-        (check-rewind-sql-statements (list (extended-statement-ast (extended-portal-statement portal)))))
+      (when (restricted-sql-session-p)
+        (check-restricted-sql-statements (list (extended-statement-ast (extended-portal-statement portal)))))
       (let ((ast (extended-statement-ast (extended-portal-statement portal))))
         (recovery-check-statement ast)
         (when (or (concurrent-index-ddl-p ast) (eq (getf ast :type) :vacuum))

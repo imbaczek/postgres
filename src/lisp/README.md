@@ -87,6 +87,17 @@ support is limited to the implemented SQL and physical administration paths; it
 is not a complete PostgreSQL authorization system. Native TCP listens on IPv4; scoped IPv6 HBA addresses are
 unsupported. The separate control REPL does not use this policy.
 
+Table ownership and `MAINTAIN` grants persist in the catalog, including separate
+owners and grants on partitions. The bootstrap `postgres` role can use
+`ALTER TABLE ... OWNER TO`, `GRANT MAINTAIN ON TABLE ... TO`, and
+`REVOKE MAINTAIN ON TABLE ... FROM` to configure them. An eligible `LOGIN` role
+with table ownership, an inherited `MAINTAIN` grant, or inherited
+`pg_maintain` membership can connect for maintenance. Those sessions can submit
+only `VACUUM` and `ANALYZE`; a mixed statement string is rejected before any
+statement runs. Each target, including each partition, is checked before its
+relation lock and again after lock acquisition. Grants and membership are
+rechecked on every execution, so revocation affects an existing connection.
+
 `bin/initdb --auth-host=scram-sha-256 --pwfile=FILE` initializes a
 password-backed primary. It uses libpq to derive a verifier from the first
 line of the password file and stores the verifier in a private file in PGDATA.

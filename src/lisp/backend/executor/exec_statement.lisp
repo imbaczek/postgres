@@ -37,8 +37,10 @@
     ;; Every command still passes the cluster recovery guard before dispatch.
     ;; A failed transaction exits above without executing any command.
     (recovery-check-statement ast)
+    ;; Message preflight prevents a permitted prefix from running. Recheck each
+    ;; execution too, because a grant can be revoked after Parse or Bind.
     (when (backend-maintenance-only-p *backend*)
-      (check-rewind-sql-statements (list ast)))
+      (check-restricted-sql-statements (list ast)))
     (when (and (backend-savepoints *backend*)
                (not (foreign-key-rename-ddl-p ast))
                (not (and (eq type :alter-table) (eq (getf ast :action) :owner)))
@@ -125,7 +127,7 @@ Advance the command ID after each successful non-transaction statement."
 (defun execute-simple-query-statements (stream statements &optional pipelined-p)
   "A Query following Execute inherits its implicit block until the last command.
 Only start a fresh block for a supported batch or after a transaction command."
-  (check-rewind-sql-statements statements)
+  (check-restricted-sql-statements statements)
   (when (rest statements)
     (let ((concurrent (find-if #'concurrent-index-ddl-p statements)))
       (when concurrent (check-concurrent-index-transaction concurrent t))))

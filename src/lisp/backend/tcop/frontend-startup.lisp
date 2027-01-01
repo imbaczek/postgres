@@ -144,7 +144,7 @@ Like C ReportChangedGUCOptions, recovery can only change from on to off."
         ;; Another backend may have created it while we waited for the write lock.
         (or (gethash name (catalog-databases *catalog*))
             (progn
-              (when (or (recovery-in-progress-p) (rewind-restricted-sql-session-p))
+              (when (or (recovery-in-progress-p) (restricted-sql-session-p))
                 (ereport-fatal "3D000" "database ~s does not exist" name))
               (call-with-catalog-durability-rollback-under-lock
                (lambda () (remhash name (catalog-databases *catalog*)))

@@ -51,7 +51,7 @@
            (concurrent (or (concurrent-index-ddl-p ast) (eq (getf ast :type) :vacuum)))
            ;; With no expression to analyze, keep the declared OIDs verbatim.
            (types (if ast (extended-initial-parameter-types ast oids) (coerce oids 'vector))))
-      (check-rewind-sql-statements statements)
+      (check-restricted-sql-statements statements)
       (when (rest statements)
         (ereport "42601" "cannot insert multiple commands into a prepared statement"))
       (unless (or (null ast) concurrent (extended-catalog-ddl-p ast)

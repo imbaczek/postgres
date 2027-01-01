@@ -132,7 +132,7 @@
           (pg::*backend* (pg::make-backend :startup-user "rewind")))
       (setf (gethash "rewind" (pg::catalog-roles pg::*catalog*))
             (pg::make-pg-role :name "rewind" :function-grants '(:read-binary-file)))
-      (flet ((authorize (sql) (pg::check-rewind-sql-statements (pg::parse-statements sql))))
+      (flet ((authorize (sql) (pg::check-restricted-sql-statements (pg::parse-statements sql))))
         (ok (null (authorize "SELECT pg_catalog.pg_read_binary_file($1)")))
         (ok (null (authorize "SELECT * FROM pg_catalog.pg_roles")))
         (dolist (sql '("SELECT 1; DO $$BEGIN NULL; END$$"

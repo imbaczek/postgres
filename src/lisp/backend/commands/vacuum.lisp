@@ -2,13 +2,6 @@
 
 (in-package #:pg)
 
-(define-condition maintenance-permission-lost (error) ())
-
-(defun check-manual-maintenance-permission (table)
-  "Recheck the current descriptor after admission and each maintenance wait."
-  (unless (role-may-maintain-relations-p table)
-    (error 'maintenance-permission-lost)))
-
 (defun vacuum-data-oldest-xmin (&optional exclude-snapshot)
   "Return the data removal horizon from local activity and physical feedback.
 Exclude EXCLUDE-SNAPSHOT from the local horizon."
