@@ -141,6 +141,7 @@ def transactions(port, key, publications):
     with closing(RawConnection(port, replication="database", database="rf_filter")) as connection:
         connection.socket.settimeout(10)
         connection.socket.sendall(frame(b"Q", sql.encode() + b"\0"))
+        relation_seen = False
         completed = []
         current = None
         deadline = time.monotonic() + 15
@@ -170,10 +171,13 @@ def transactions(port, key, publications):
                 flag = b"\0" if key == "unique" else b"\1"
                 prefix = b"public\0" + table + b"\0d\0\2" + flag + b"k\0"
                 assert payload[5:].startswith(prefix), (key, payload)
+                relation_seen = True
             elif action == "T":
+                assert relation_seen, (key, action)
                 assert struct.unpack_from("!I", payload, 1) == (1,)
                 current.append(("T",))
             else:
+                assert relation_seen, (key, action)
                 current.append(row_change(payload))
         raise AssertionError(("missing TRUNCATE", port, key, completed))
 

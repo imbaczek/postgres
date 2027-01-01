@@ -29,6 +29,9 @@
                                   (logical-wire-octets cursor (logical-wire-cursor-remaining cursor)))))
                      (#\d (logical-read-copy-data runtime cursor))
                      (otherwise (error "unexpected CopyBoth frontend response ~s" type))))))
+           (when (and (logical-subscription-runtime-publication-monitor runtime)
+                      (member (first operation) '(#\C #\k)))
+             (logical-standard-check-live-publication runtime))
            (if (char= (first operation) #\k)
                (logical-progress-keepalive runtime (second operation))
                (logical-pgoutput-apply-operation runtime operation)))
@@ -45,16 +48,26 @@
         (error "publisher has no matching native logical slot"))
       plugin)))
 
+(defun logical-consume-stream (runtime source marker)
+  ;; The first feedback is the copy boundary or the target's durable
+  ;; restart marker. walsender.c validates it before entering its loop.
+  (pg-client-send-standby-status source marker)
+  (format *error-output* "pg-lisp-subscribe: streaming from ~a~%"
+          (wal-format-lsn marker))
+  (finish-output *error-output*)
+  (loop (logical-read-stream-operation runtime source)))
+
 (defun logical-run-stream (options target marker)
   (with-pg-client (source (logical-startup-replication-client options))
     (let ((runtime
             (make-logical-subscription-runtime
-             :options options :target target :current-lsn marker)))
-      (setf (logical-subscription-runtime-source-client runtime) source)
-      (when (eq (logical-subscription-options-mode options) :standard)
-        (logical-standard-validate-resume-slot options marker))
+             :options options :target target :source-client source :current-lsn marker)))
       (if (eq (logical-subscription-options-mode options) :standard)
-          (pg-client-start-replication source (logical-standard-start-command options marker))
+          (with-pg-client (monitor (logical-startup-source-client options))
+            (logical-standard-validate-resume-slot options marker monitor)
+            (setf (logical-subscription-runtime-publication-monitor runtime) monitor)
+            (pg-client-start-replication source (logical-standard-start-command options marker))
+            (logical-consume-stream runtime source marker))
           (let ((transactional-ddl-p
                   (wal-transactional-ddl-slot-plugin-p (logical-read-native-slot-plugin options))))
             (when transactional-ddl-p (logical-require-transactional-ddl target))
@@ -66,13 +79,5 @@
                      (if (logical-subscription-options-binary-bytea-p options)
                          ", binary_bytea 'true'" "")
                      (if transactional-ddl-p ", transactional_ddl 'true'" "")))
-            (setf (logical-subscription-runtime-transactional-ddl-p runtime) transactional-ddl-p)))
-      ;; The first feedback is the copy boundary or the target's durable
-      ;; restart marker; walsender.c validates it before entering its loop.
-      (pg-client-send-standby-status source marker)
-      (format *error-output* "pg-lisp-subscribe: streaming from ~a~%"
-              (wal-format-lsn marker))
-      (finish-output *error-output*)
-      (loop
-        (logical-read-stream-operation runtime source))
-      (values))))
+            (setf (logical-subscription-runtime-transactional-ddl-p runtime) transactional-ddl-p)
+            (logical-consume-stream runtime source marker))))))

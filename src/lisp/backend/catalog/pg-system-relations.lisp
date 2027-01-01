@@ -457,7 +457,7 @@ and per-shard rows append these fields to different identifying columns."
                                         '(("oid" :oid t 1) ("pnpubid" :oid t 2)
                                           ("pnnspid" :oid t 3)))
    (make-sql-system-relation-descriptor 6106 "pg_publication_rel" #\r 'sql-publication-relation-rows
-                                        '(("prpubid" :oid t 2) ("prrelid" :oid t 3)
+                                        '(("oid" :oid t 1) ("prpubid" :oid t 2) ("prrelid" :oid t 3)
                                           ("prexcept" :bool t 4) ("prqual" :pg-node-tree nil 5)
                                           ("prattrs" :int2vector nil 6)))
    (make-sql-system-relation-descriptor 12072 "pg_views" #\v 'sql-view-rows

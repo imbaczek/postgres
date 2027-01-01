@@ -112,9 +112,33 @@
   (rove:ok (equal "NULL::boolean" (logical-standard-copy-filter "NULL::boolean" '("id"))))
   (dolist (sql '("id > 0; SELECT 1" "id > 0 FOR UPDATE" "id IN (SELECT 1)"
                  "nonkey > 0" "other.id = 1" "length(id) > 3" "id = $1"
-                 "id::other = 1" "id > 0 UNION SELECT 1" ""))
+                 "id::smallint > 0" "id::integer > 1" "id::other = 1" "id > 0 UNION SELECT 1" ""))
     (rove:ok (handler-case (progn (logical-standard-copy-filter sql '("id")) nil)
                (error () t)))))
+
+(cl-spec:defproperty changed-publication-members-get-fresh-oids
+    ((threshold (range integer -500 500)) (delta (range integer -1 1)))
+  (:about assign-publication-member-oids)
+  (:trials (:normal 64))
+  (with-test-catalog (db)
+    (let ((key (make-pg-column :attnum 1 :name "k" :type :int4)))
+      (setf (gethash "t" (database-tables db))
+            (make-pg-class :name "t" :oid 17000 :columns (vector key))))
+    (flet ((publication (value previous)
+             (let* ((sql (format nil "CREATE PUBLICATION p FOR TABLE t WHERE (k > ~d)" value))
+                    (ast (first (parse-statements sql)))
+                    (pub (make-pg-publication :name "p" :oid 17100 :tables (getf ast :tables))))
+               (validate-publication-definition pub db)
+               (assign-publication-member-oids pub previous)
+               (publication-from-sexp (publication-to-sexp pub))))
+           (member-oid (pub) (getf (first (pg-publication-tables pub)) :member-oid)))
+      (let* ((first (publication threshold nil))
+             (next (publication (+ threshold delta) first))
+             (last (publication threshold next)))
+        (and (plusp (member-oid first))
+             (if (zerop delta)
+                 (= (member-oid first) (member-oid next) (member-oid last))
+                 (< (member-oid first) (member-oid next) (member-oid last))))))))
 
 (rove:deftest standard-publication-signature-rejects-filter-drift
     (let* ((options (make-logical-subscription-options :mode :standard))
@@ -129,3 +153,17 @@
           (rove:ok (handler-case (progn (logical-standard-bind-filters options changed) nil)
                      (error () t))))
         (rove:ok (equal digest (logical-subscription-options-filter-signature options))))))
+
+(rove:deftest publication-membership-follows-filter-identity
+    (unit-check-property 'changed-publication-members-get-fresh-oids :seed 3624))
+
+(rove:deftest standard-progress-retains-original-membership
+    (let* ((options (make-logical-subscription-options :mode :standard))
+           (members '(("51" "61" "71" "rows"))))
+      (logical-standard-check-members options members)
+      (logical-standard-check-members options (copy-tree members))
+      (dolist (changed '(nil (("52" "61" "71" "rows")) (("51" "62" "71" "rows"))
+                         (("51" "61" "72" "rows")) (("51" "61" "71" "renamed"))))
+        (rove:ok (handler-case (progn (logical-standard-check-members options changed) nil)
+                   (error (condition) (search "membership changed" (princ-to-string condition))))))
+      (rove:ok (equal members (logical-subscription-options-publication-members options)))))

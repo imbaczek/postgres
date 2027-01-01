@@ -303,6 +303,10 @@ standard_copy_recovery() {
     sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (amount>0)' >/dev/null
     reject_standard_publication 'unsupported standard publication filter expression'
     test "$(sql "$LISP_PORT" 'SELECT label FROM interop_other')" = sentinel
+    sql "$C_PORT" "INSERT INTO interop_other VALUES (40000,42,'wide key'); ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id::smallint>0)" >/dev/null
+    reject_standard_publication 'unsupported standard publication filter expression'
+    test "$(sql "$LISP_PORT" 'SELECT label FROM interop_other')" = sentinel
+    sql "$C_PORT" 'DELETE FROM interop_other WHERE id=40000' >/dev/null
     sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
     # The stable subscription key is not a license to drop a same-named slot.
     sql "$C_PORT" "SELECT slot_name FROM pg_create_logical_replication_slot('interop_sub','pgoutput')" >/dev/null
@@ -409,15 +413,7 @@ standard_feedback_recovery() {
     wait "$WORKER_PID" 2>/dev/null || :
     WORKER_PID=
     wait_standard_slot_inactive "$ready_slot"
-    # READY startup must refuse observable publication drift before streaming
-    # or changing durable target state. Restore the source contract afterwards.
-    sql "$C_PORT" 'ALTER PUBLICATION interop_pub DROP TABLE interop_other' >/dev/null
-    expect_standard_start_failure 'standard publication tables must match the configured table allowlist'
-    sql "$C_PORT" 'ALTER PUBLICATION interop_pub ADD TABLE interop_other WHERE (abs(id)>0)' >/dev/null
-    expect_standard_start_failure 'unsupported standard publication filter expression'
-    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>1)' >/dev/null
-    expect_standard_start_failure 'standard subscriber source/publication/table configuration changed'
-    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
+    # The publisher is idle while its publish actions are changed and restored.
     sql "$C_PORT" "ALTER PUBLICATION interop_pub SET (publish='insert')" >/dev/null
     expect_standard_start_failure 'standard mode requires an explicit-table publication with all four publish actions'
     sql "$C_PORT" "ALTER PUBLICATION interop_pub SET (publish='insert,update,delete,truncate')" >/dev/null
@@ -450,6 +446,9 @@ reject_standard_publication() {
     drift_sequence=$((${drift_sequence:-0} + 1))
     drift_log="$TMP/publication-drift-$drift_sequence.log"
     start_standard_worker '' '' '' "$drift_log"
+    expect_publication_rejection "$1" "$drift_log"
+}
+expect_publication_rejection() {
     attempt=0
     while kill -0 "$WORKER_PID" 2>/dev/null && [ "$attempt" -lt 100 ]; do
         attempt=$((attempt + 1))
@@ -461,7 +460,30 @@ reject_standard_publication() {
     fi
     if wait "$WORKER_PID"; then echo 'logical-interop: expected publication rejection' >&2; return 1; fi
     WORKER_PID=
-    grep -F "$1" "$drift_log" >/dev/null
+    grep -F "$1" "$2" >/dev/null
+}
+check_standard_membership_drift() {
+    # Hide a DELETE and send another change. Committing only the visible INSERT
+    # would silently diverge while advancing the target's durable marker.
+    ready_slot=$final_slot
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>5)' >/dev/null
+    sql "$C_PORT" "BEGIN; DELETE FROM interop_other WHERE id=5; INSERT INTO interop_other VALUES (7,70,'after filter'); COMMIT" >/dev/null
+    expect_publication_rejection 'standard publication membership changed' "$TMP/worker.log"
+    wait_standard_slot_inactive "$ready_slot"
+    test "$(sql "$LISP_PORT" 'SELECT id FROM interop_other WHERE id IN (5,7)')" = 5
+    test "$(sql "$LISP_PORT" "SELECT source_lsn FROM pg_lisp_standard_subscriptions WHERE subscription_key='interop_sub'")" = "$barrier_end"
+    expect_standard_start_failure 'standard subscriber source/publication/table configuration changed'
+    # Restoring identical text cannot bring the missed DELETE back. The
+    # pg_publication_rel row was replaced, so READY must still reject it.
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub SET TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
+    expect_standard_start_failure 'standard subscriber source/publication/table configuration changed'
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub DROP TABLE interop_other' >/dev/null
+    expect_standard_start_failure 'standard publication tables must match the configured table allowlist'
+    sql "$C_PORT" 'ALTER PUBLICATION interop_pub ADD TABLE interop_other WHERE (abs(id)>0)' >/dev/null
+    expect_standard_start_failure 'unsupported standard publication filter expression'
+    sql "$C_PORT" 'DROP PUBLICATION interop_pub; CREATE PUBLICATION interop_pub FOR TABLE interop_rows, interop_other WHERE (id>0)' >/dev/null
+    expect_standard_start_failure 'standard subscriber source/publication/table configuration changed'
+    echo 'logical-interop: live and reverted filter drift left rows and progress unchanged'
 }
 workload() {
     source=$1
@@ -756,6 +778,9 @@ run_direction() {
         standard_endpoint_recovery
     fi
     verify_final_barrier
+    if [ "$direction" = c-to-lisp ]; then
+        check_standard_membership_drift
+    fi
     echo "logical-interop: direction=$direction PASS"
 }
 

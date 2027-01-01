@@ -232,7 +232,7 @@ Capture policy and keep size once for every row in the snapshot."
   (with-write-lock
     (let ((publications (visible-publications)))
       (flet ((project (publication table entry)
-               (vector (pg-publication-oid publication) (pg-class-oid table) nil
+               (vector (getf entry :member-oid) (pg-publication-oid publication) (pg-class-oid table) nil
                        (sql-publication-filter-display entry table) +null+)))
         (loop for publication being the hash-values of publications
               unless (pg-publication-all-tables-p publication)

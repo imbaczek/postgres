@@ -222,6 +222,21 @@ run one on behalf of a replication client, even if marked immutable."
         (ereport "42P01" "publication sequence \"~a\" does not exist" name))))
   publication)
 
+(defun assign-publication-member-oids (publication previous)
+  "Give each pg_publication_rel row its own identity, as in publication_add_relation.
+SET TABLE retains unchanged rows. Replacing a predicate and changing it back
+must still leave evidence of an intervening change for a stopped subscriber."
+  (let ((prior (make-hash-table :test #'eql)))
+    (when previous
+      (dolist (entry (pg-publication-tables previous))
+        (setf (gethash (getf entry :table-oid) prior) entry)))
+    (setf (pg-publication-tables publication)
+          (loop for entry in (pg-publication-tables publication)
+                for old = (gethash (getf entry :table-oid) prior)
+                collect (cond ((getf entry :member-oid) entry)
+                              ((and old (equal (getf entry :filter) (getf old :filter))) old)
+                              (t (list* :member-oid (allocate-oid) entry)))))))
+
 (defun exec-create-publication (stream ast)
   (let* ((db (current-database))
          (name (getf ast :name))
@@ -245,6 +260,7 @@ run one on behalf of a replication client, even if marked immutable."
          (ereport "42710" "publication \"~a\" already exists" name))
        (validate-publication-definition publication db)
        (setf (pg-publication-oid publication) (allocate-oid))
+       (assign-publication-member-oids publication nil)
        (setf (gethash name (database-publications db)) publication
              created t)
        (save-catalog :final-ddl-p t :logical-event
@@ -331,6 +347,7 @@ run one on behalf of a replication client, even if marked immutable."
              (t (alter-publication-sequences candidate ast)))
            (incf (pg-publication-generation candidate))
            (validate-publication-definition candidate db)
+           (assign-publication-member-oids candidate current)
            (setf (gethash name (database-publications db)) candidate)
            (save-catalog :final-ddl-p t :logical-event (logical-catalog-event-for-ast ast))))))
     (send-command-complete stream "ALTER PUBLICATION")))

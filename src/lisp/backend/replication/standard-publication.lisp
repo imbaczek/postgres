@@ -11,9 +11,11 @@
       (let ((database (first (pg-client-query source
                                               "SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()"))))
         (unless database (error "source database has no durable OID"))
-        (format nil "standard|~a|~a|~a|~a" (aref identity 0) (aref database 0)
+        (format nil "standard|~a|~a|~a|~a|~:{~a.~a.~a.~a/~}"
+                (aref identity 0) (aref database 0)
                 (logical-subscription-options-publication options)
-                (logical-subscription-options-filter-signature options))))))
+                (logical-subscription-options-filter-signature options)
+                (logical-subscription-options-publication-members options))))))
 
 (defun logical-standard-key-attnums (text count)
   "Use only indnkeyatts entries; indkey's trailing INCLUDE attributes are not keys."
@@ -94,7 +96,12 @@ each key and literal, and refuse unsupported nodes before target reset."
                    (:const (literal a))
                    (:bool (if a "TRUE" "FALSE"))
                    (:cast
-                    (unless (and (eql c -1) (member b '(:int2 :int4 :int8 :bool :text :varchar :uuid)))
+                    ;; Narrowing a key could fail only after resetting the target.
+                    ;; Keep typed literals and unbounded text relabels.
+                    (unless (and (eql c -1)
+                                 (or (and (member (first a) '(:const :bool))
+                                          (member b '(:int2 :int4 :int8 :bool :text :varchar :uuid)))
+                                     (and (eq (first a) :column) (member b '(:text :varchar)))))
                       (unsupported))
                     (format nil "~a::~a" (render a) (catalog-expression-type-sql b c)))
                    (:binop
@@ -121,7 +128,8 @@ each key and literal, and refuse unsupported nodes before target reset."
         (render expression)))))
 
 (defun logical-standard-publication-row-supported-p (row)
-  (and (= 10 (length row))
+  (and (= 12 (length row))
+       (aref row 10) (aref row 11)
        (equal "public" (aref row 0)) (equal "r" (aref row 2))
        (equal "d" (aref row 3)) (equal "f" (aref row 7))
        ;; A missing deparse must never turn a filtered copy into a full one.
@@ -166,6 +174,35 @@ literals. A length prefix keeps adjacent queries distinct even with newlines."
       (error "standard publication filter changed"))
     (setf (logical-subscription-options-filter-signature options) signature)))
 
+(defun logical-standard-check-members (options members)
+  "Pin the ordered publication, table and membership OIDs with each table name.
+A SET TABLE filter change replaces pg_publication_rel even when a later SET
+restores the original predicate. Never resume the old target in that case."
+  (let ((expected (logical-subscription-options-publication-members options)))
+    (unless (and members (or (not expected) (equal expected members)))
+      (error "standard publication membership changed"))
+    (unless expected
+      (setf (logical-subscription-options-publication-members options) members))))
+
+(defun logical-standard-check-live-publication (runtime)
+  "Check a fresh publisher catalog snapshot before advancing target progress.
+pgoutput has no notification for publication edits, including ones which hide
+all the affected rows. Reuse the slot validation connection outside COPY BOTH."
+  (let* ((options (logical-subscription-runtime-options runtime))
+         (source (logical-subscription-runtime-publication-monitor runtime))
+         (rows (pg-client-query
+                source
+                (format nil "SELECT p.oid,r.prrelid,r.oid,c.relname ~
+                             FROM pg_catalog.pg_publication p ~
+                             JOIN pg_catalog.pg_publication_rel r ON r.prpubid=p.oid ~
+                             JOIN pg_catalog.pg_class c ON c.oid=r.prrelid ~
+                             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ~
+                             WHERE p.pubname=~a AND p.pubinsert AND p.pubupdate AND p.pubdelete ~
+                             AND p.pubtruncate AND NOT p.puballtables AND NOT p.pubviaroot ~
+                             AND n.nspname='public' AND NOT r.prexcept ORDER BY r.prrelid"
+                        (logical-sql-literal (logical-subscription-options-publication options))))))
+    (logical-standard-check-members options (loop for row in rows collect (coerce row 'list)))))
+
 (defun logical-standard-validate-publication (source options)
   "Validate all tables and return source queries in configured copy order."
   (let* ((publication (logical-sql-literal (logical-subscription-options-publication options)))
@@ -176,10 +213,12 @@ literals. A length prefix keeps adjacent queries distinct even with newlines."
          (rows (pg-client-query
                 source
                 (format nil "SELECT n.nspname,c.relname,c.relkind,c.relreplident,gpt.attrs::text,gpt.qual IS NULL,~
-                             c.relnatts,c.relispartition,pg_catalog.pg_get_expr(gpt.qual,gpt.relid),gpt.relid ~
+                             c.relnatts,c.relispartition,pg_catalog.pg_get_expr(gpt.qual,gpt.relid),gpt.relid,gpt.pubid,r.oid ~
                              FROM pg_catalog.pg_get_publication_tables(~a) gpt ~
                              JOIN pg_catalog.pg_class c ON c.oid=gpt.relid ~
-                             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace" publication))))
+                             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ~
+                             LEFT JOIN pg_catalog.pg_publication_rel r ON r.prpubid=gpt.pubid AND r.prrelid=gpt.relid ~
+                             ORDER BY gpt.relid" publication))))
     (unless (equalp actions '(#("f" "t" "t" "t" "t" "f")))
       (error "standard mode requires an explicit-table publication with all four publish actions"))
     (dolist (row rows)
@@ -191,6 +230,9 @@ literals. A length prefix keeps adjacent queries distinct even with newlines."
     (let ((queries (loop for table in tables
                          for row = (find table rows :key (lambda (r) (aref r 1)) :test #'equal)
                          collect (cons table (logical-standard-table-query source row)))))
+      (logical-standard-check-members
+       options (loop for row in rows
+                     collect (list (aref row 10) (aref row 9) (aref row 11) (aref row 1))))
       (logical-standard-bind-filters options (and (some (lambda (row) (aref row 8)) rows) queries))
       queries)))
 
@@ -203,14 +245,13 @@ literals. A length prefix keeps adjacent queries distinct even with newlines."
        (<= (parse-replication-lsn (aref row 5)) marker)
        (<= (parse-replication-lsn (aref row 6)) marker)))
 
-(defun logical-standard-validate-resume-slot (options marker)
+(defun logical-standard-validate-resume-slot (options marker source)
   ;; logical.c starts at max(requested, confirmed_flush). Never let a replaced
   ;; or advanced source slot move past target durability.
-  (with-pg-client (source (logical-startup-source-client options))
-    (logical-standard-validate-publication source options)
-    (unless (logical-standard-resume-slot-safe-p
-             (logical-standard-remote-slot source options) marker)
-      (error "standard source slot cannot safely resume the durable target marker"))))
+  (logical-standard-validate-publication source options)
+  (unless (logical-standard-resume-slot-safe-p
+           (logical-standard-remote-slot source options) marker)
+    (error "standard source slot cannot safely resume the durable target marker")))
 
 (defun logical-standard-start-command (options marker)
   (format nil "START_REPLICATION SLOT ~a LOGICAL ~a (proto_version '1', publication_names ~a, binary 'false', streaming 'off', messages 'false', origin 'any')"

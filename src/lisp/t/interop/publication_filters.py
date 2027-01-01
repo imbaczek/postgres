@@ -12,6 +12,13 @@ EXPRESSION = """SELECT pg_get_expr(qual,relid),pg_get_expr(qual,relid,true)
                 FROM pg_get_publication_tables('pub_ddl')"""
 
 
+MEMBERSHIP = """FROM pg_catalog.pg_publication_rel r
+                JOIN pg_catalog.pg_publication p ON r.prpubid=p.oid"""
+SAME_MEMBER = ("SELECT r.oid::bigint=h.id " + MEMBERSHIP
+               + " CROSS JOIN pub_history h WHERE p.pubname='pub_ddl'")
+INITIAL_FILTER = "ALTER PUBLICATION pub_ddl SET TABLE pub_fixture WHERE (k % 2 = 0 AND k <> 4)"
+
+
 def check(peers):
     query = partial(paired_statement, peers)
     query("CREATE TABLE pub_fixture (k integer PRIMARY KEY, label text, ok boolean)")
@@ -57,7 +64,9 @@ def check(peers):
     query("DELETE FROM pub_fixture", "42P10")
     query("ALTER PUBLICATION pub_ddl SET TABLE pub_fixture WHERE (NULL)")
     assert query(CATALOG)[0][-1] == "NULL::boolean"
-    query("ALTER PUBLICATION pub_ddl SET TABLE pub_fixture WHERE (k % 2 = 0 AND k <> 4)")
+    query(INITIAL_FILTER)
+    query("CREATE TABLE pub_history(id bigint)")
+    query("INSERT INTO pub_history SELECT r.oid::bigint " + MEMBERSHIP + " WHERE p.pubname='pub_ddl'")
     query("ALTER PUBLICATION pub_ddl SET (publish='insert,update,delete,truncate')")
     query("CREATE TABLE pub_no_key (k int NOT NULL UNIQUE)")
     query("ALTER PUBLICATION pub_ddl ADD TABLE pub_no_key")
@@ -71,6 +80,13 @@ def check(peers):
 def check_restart(peers):
     query = partial(paired_statement, peers)
     assert query(CATALOG)[0][-1] == "(((k % 2) = 0) AND (k <> 4))"
+    assert query(SAME_MEMBER) == [["t"]]
+    query(INITIAL_FILTER)
+    assert query(SAME_MEMBER) == [["t"]]
+    query("ALTER PUBLICATION pub_ddl SET TABLE pub_fixture WHERE (k>10)")
+    query(INITIAL_FILTER)
+    assert query(SAME_MEMBER) == [["f"]]
+    query("DROP TABLE pub_history")
     query("UPDATE pub_fixture SET k=5 WHERE k=2")
     assert query("SELECT k FROM pub_fixture") == [["5"]]
     query("DROP TABLE pub_fixture")
