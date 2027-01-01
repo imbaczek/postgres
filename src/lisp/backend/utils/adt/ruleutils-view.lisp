@@ -55,7 +55,7 @@
           ((plusp (pg-class-oid table))
            (when (getf source :only) (write-string "ONLY " stream))
            (format stream "~a.~a"
-                   (if (sql-system-relation-p table) "pg_catalog" "public")
+                   (sql-relation-schema table)
                    (catalog-sql-quote-ident (pg-class-name table))))
           (routine
            (let ((sql (render-view-from-routine routine render-input))

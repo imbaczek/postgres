@@ -3,6 +3,8 @@
 (in-package #:pg)
 
 (defun check-routine-catalog-schema-write (schema)
+  (when (string= schema "information_schema")
+    (ereport "0A000" "information_schema is read-only"))
   ;; pg_catalog has no supported CREATE grants outside the administrator role.
   (when (and (string= schema "pg_catalog") (not (nth-value 1 (sql-current-role-identity))))
     (ereport "42501" "permission denied for schema pg_catalog")))
@@ -716,6 +718,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
               (ereport "0A000" "cannot move objects into or out of TOAST schema"))
             (let ((target-name (or name visible-name))
                   (target-schema (or schema (sql-regnamespace-output namespace))))
+              (check-routine-catalog-schema-write target-schema)
               (check-routine-signature-available transaction target-schema target-name types)
               (stage-native-routine-identity transaction oid namespace target-name canonical-name))))))))
 

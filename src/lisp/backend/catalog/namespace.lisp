@@ -67,10 +67,13 @@
   (split-sql-identifier-list text #\,
                              (lambda () (ereport "22023" "invalid value for parameter ~s: ~s" parameter text))))
 
+(defun sql-search-path-schema-p (name)
+  (member name '("public" "pg_catalog" "information_schema") :test #'string=))
+
 (defun parse-sql-search-path (text)
   "Resolve existing schemas from C-style search_path identifiers."
   (remove-duplicates
-   (remove-if-not (lambda (name) (member name '("public" "pg_catalog") :test #'string=))
+   (remove-if-not #'sql-search-path-schema-p
                   (search-path-identifiers text))
    :test #'string= :from-end t))
 
@@ -104,7 +107,7 @@ setting on every use so SET LOCAL and rollback take effect immediately."
           path))))
 
 (defparameter +sql-namespace-oids+
-  '(("pg_catalog" . 11) ("pg_toast" . 99) ("public" . 2200)))
+  '(("pg_catalog" . 11) ("pg_toast" . 99) ("public" . 2200) ("information_schema" . 12463)))
 
 (defun sql-namespace-oid (name)
   "Return the OID of an admitted schema name, or NIL."
@@ -119,7 +122,9 @@ setting on every use so SET LOCAL and rollback take effect immediately."
                            :dimensions '(2) :lower-bounds '(1))))
     (list (vector (sql-namespace-oid "pg_catalog") "pg_catalog" +bootstrap-role-oid+ (acl +bootstrap-role-oid+))
           (vector (sql-namespace-oid "pg_toast") "pg_toast" +bootstrap-role-oid+ +null+)
-          (vector (sql-namespace-oid "public") "public" 6171 (acl 6171)))))
+          (vector (sql-namespace-oid "public") "public" 6171 (acl 6171))
+          (vector (sql-namespace-oid "information_schema") "information_schema"
+                  +bootstrap-role-oid+ (acl +bootstrap-role-oid+)))))
 
 (defun sql-regnamespace-input (text)
   (cond
@@ -160,18 +165,19 @@ setting on every use so SET LOCAL and rollback take effect immediately."
   table)
 
 (defun lookup-sql-relation (reference)
-  "Resolve SQL schema qualification and search order without changing raw lookup."
+  "Resolve SQL qualification in search order. A non-table name masks
+later schemas. Return it separately for callers that report wrong kind."
   (let* ((name (sql-relation-base-name reference))
          (schemas (if (sql-relation-name-p reference)
                       (list (sql-relation-name-schema reference))
                       (effective-sql-search-path))))
     (loop for schema in schemas
-          for table = (cond
-                        ((string= schema "pg_catalog")
-                         (lookup-sql-system-relation name))
-                        ((string= schema "public")
-                         (lookup-table-by-name name)))
-          when table return (observe-prepared-relation reference table))))
+          for relation = (if (string= schema "public")
+                             (lookup-public-relation-by-name name (current-database))
+                             (lookup-sql-system-relation name schema))
+          when relation return (if (pg-class-p relation)
+                                   (observe-prepared-relation reference relation)
+                                   (values nil relation)))))
 
 (defun missing-sql-relation (reference)
   (ereport "42P01" "relation \"~a\" does not exist"

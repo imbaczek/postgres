@@ -262,7 +262,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
             (syntax-error p "DEFAULT cannot be combined with other search_path values"))
           (format nil "~{~a~^, ~}"
                   (mapcar (lambda (name)
-                            (if (member name '("public" "pg_catalog") :test #'string=)
+                            (if (sql-search-path-schema-p name)
                                 name
                                 (catalog-sql-quote-ident name)))
                           values))))))

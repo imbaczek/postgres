@@ -79,6 +79,10 @@
          (name (or (when type (sql-type-catalog-name type))
                    (third (find oid +sql-catalog-pseudotypes+ :key #'second :test #'=)))))
     (unless name
+      (multiple-value-bind (domain array-p) (information-domain-by-oid oid)
+        (when domain
+          (setf name (if array-p (concatenate 'string "_" (second domain)) (second domain))))))
+    (unless name
       (multiple-value-bind (relation array-p)
           (when *backend* (sql-composite-row-type-by-oid oid t))
         (when relation
@@ -123,6 +127,9 @@
                               (array (and type (sql-array-type type))))
                          (when array (type-oid array)))
                        oid)))))
+      ((equal namespace "information_schema")
+       (let ((oid (information-domain-type-oid name array-syntax-p)))
+         (when oid (return oid))))
       ((and *backend* (equal namespace "public"))
        (multiple-value-bind (oid found-p)
            (call-with-type-catalog-read-lock
@@ -171,6 +178,37 @@
              (visible-p (eql (pg-class-row-type-oid relation) (sql-visible-type-name-oid name nil))))
         (concatenate 'string (if visible-p "" "public.") qualified (if array-p "[]" ""))))))
 
+(defun sql-named-type-output (oid)
+  "Render catalog domains and composite types with search-path qualification."
+  (unless (sql-type-from-oid oid)
+    (multiple-value-bind (domain array-p) (information-domain-by-oid oid)
+      (if domain
+          (let ((name (second domain)))
+            (concatenate 'string (if (eql (first domain) (sql-visible-type-name-oid name nil))
+                                     "" "information_schema.")
+                         name (if array-p "[]" "")))
+          (sql-named-row-type-output oid)))))
+
+(defun sql-type-row (oid name namespace length align storage collation category kind
+                     &key (relation 0) (element 0) (array 0) (owner +bootstrap-role-oid+)
+                       preferred-p (base 0) (typmod -1))
+  "Keep catalog layout identical across scalar, composite, domain and array types."
+  (vector oid name namespace length (char-code align) (char-code storage) collation
+          relation element array owner +null+ (char-code category) preferred-p
+          (char-code kind) nil base typmod))
+
+(defun information-domain-type-rows ()
+  (let ((schema (sql-namespace-oid "information_schema")))
+    (loop for (oid name type typmod array) in +information-schema-domains+
+          for collation = (sql-system-field-collation-oid type)
+          collect (sql-type-row oid name schema (sql-expression-type-length type)
+                                (sql-type-alignment-code type) (sql-type-storage-code type)
+                                collation (sql-type-catalog-category type) #\d
+                                :array array :base (type-oid type) :typmod typmod)
+          collect (sql-type-row array (concatenate 'string "_" name) schema -1
+                                (sql-type-alignment-code (sql-array-type type))
+                                #\x collation #\A #\b :element oid))))
+
 (defun sql-composite-type-rows ()
   "Snapshot the table and view row types visible to the current transaction."
   (with-write-lock
@@ -181,40 +219,42 @@
                (array-oid (pg-class-row-array-type-oid table))
                (array-name (pg-class-row-array-name table)))
            (when oid
-             (push (vector oid name 2200 -1 (char-code #\d) (char-code #\x) 0 (pg-class-oid table)
-                           0 (or (pg-class-row-array-type-oid table) 0) (pg-class-owner table) +null+
-                           (char-code #\C) nil (char-code #\c))
-                   rows))
+             (push (sql-type-row oid name 2200 -1 #\d #\x 0 #\C #\c :relation (pg-class-oid table)
+                                                                    :array (or array-oid 0) :owner (pg-class-owner table)) rows))
            (when (and oid array-oid array-name)
-             (push (vector array-oid array-name 2200 -1 (char-code #\d) (char-code #\x) 0 0
-                           oid 0 (pg-class-owner table) +null+ (char-code #\A) nil (char-code #\b))
-                   rows))))
+             (push (sql-type-row array-oid array-name 2200 -1 #\d #\x 0 #\A #\b
+                                 :element oid :owner (pg-class-owner table)) rows))))
        (current-database) :table)
       (sort rows #'< :key (lambda (row) (aref row 0))))))
 
 (defun sql-type-rows ()
-  "Expose expression types and the pseudotypes used in native signatures."
+  "Expose expression types, native pseudotypes, domains and row types."
   (nconc
    (loop for (type oid length array-element) in +sql-expression-types+
          for element = (or array-element (case type (:int2vector :int2) (:oidvector :oid)
                                                (:name :char)))
          for array = (sql-array-type type)
-         collect (vector oid (sql-type-catalog-name type) 11 length
-                         (char-code (sql-type-alignment-code type))
-                         (char-code (sql-type-storage-code type))
-                         (sql-type-collation-oid type) 0
-                         (if element (type-oid element) 0) (if array (type-oid array) 0)
-                         +bootstrap-role-oid+ +null+
-                         (char-code (sql-type-catalog-category type))
-                         (sql-type-catalog-preferred-p type)
-                         (char-code (if (member type '(:record :record-array :cstring :void)) #\p #\b))))
+         collect (sql-type-row oid (sql-type-catalog-name type) 11 length
+                               (sql-type-alignment-code type) (sql-type-storage-code type)
+                               (sql-type-collation-oid type) (sql-type-catalog-category type)
+                               (if (member type '(:record :record-array :cstring :void)) #\p #\b)
+                               :element (if element (type-oid element) 0)
+                               :array (if array (type-oid array) 0)
+                               :preferred-p (sql-type-catalog-preferred-p type)))
    (loop for (type oid name length alignment storage) in +sql-catalog-pseudotypes+
-         collect (vector oid name 11 length (char-code alignment) (char-code storage)
-                         0 0 0 0 +bootstrap-role-oid+ +null+
-                         (char-code (sql-type-catalog-category type))
-                         (sql-type-catalog-preferred-p type) (char-code #\p)))
+         collect (sql-type-row oid name 11 length alignment storage 0 (sql-type-catalog-category type)
+                               #\p :preferred-p (sql-type-catalog-preferred-p type)))
+   (information-domain-type-rows)
    (when *backend* (sql-composite-type-rows))))
 
 (defun sql-system-field-collation-oid (type)
   "Bootstrap catalog fields use C for every collatable type."
   (if (zerop (sql-type-collation-oid type)) 0 +sql-c-collation-oid+))
+
+(defun sql-descriptor-column-collation (descriptor type)
+  "Bootstrap fields and information_schema identifier and character
+domains use C. Ordinary virtual views use their result types' defaults."
+  (if (or (char= (sql-system-relation-descriptor-kind descriptor) #\r)
+          (equal (sql-system-relation-descriptor-schema descriptor) "information_schema"))
+      (sql-system-field-collation-oid type)
+      (sql-type-collation-oid type)))

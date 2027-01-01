@@ -7,6 +7,18 @@
     (if transaction (catalog-transaction-lookup transaction :table name)
         (gethash name (database-tables (or database (current-database)))))))
 
+(defun lookup-public-relation-by-name (name database)
+  "Use the same unqualified pg_class namespace for FROM and regclass.
+An index or sequence wins over a later schema even if the caller only
+accepts tables. NAME is already parsed, including any quoted dots."
+  (or (lookup-table-by-name name database)
+      (let ((transaction (backend-catalog-transaction *backend*)))
+        (if transaction
+            (or (catalog-transaction-lookup transaction :index name)
+                (catalog-transaction-lookup transaction :sequence name))
+            (or (gethash name (database-indexes database))
+                (gethash name (database-sequences database)))))))
+
 (defun lookup-table (name)
   (lookup-table-by-name (strip-schema name)))
 

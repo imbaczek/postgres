@@ -162,4 +162,4 @@
         ((zerop oid) "-")
         (t (let ((type (or (sql-type-from-oid oid)
                            (first (find oid +sql-catalog-pseudotypes+ :key #'second)))))
-             (if type (sql-format-type-name type typmod) (or (sql-named-row-type-output oid) "???"))))))
+             (if type (sql-format-type-name type typmod) (or (sql-named-type-output oid) "???"))))))

@@ -31,12 +31,7 @@
 
 (defun sql-public-relation-oid (name database &optional observe-definition-p)
   "Find a public relation OID and optionally snapshot its definition."
-  (let* ((transaction (backend-catalog-transaction *backend*))
-         (relation (or (lookup-table-by-name name database)
-                       (if transaction
-                           (catalog-transaction-lookup transaction :index name)
-                           (gethash name (database-indexes database)))
-                       (gethash name (catalog-visible-sequences database)))))
+  (let ((relation (lookup-public-relation-by-name name database)))
     (values (etypecase relation
               (null nil)
               (pg-class (pg-class-oid relation))
@@ -59,9 +54,9 @@
       (pg-sequence (pg-sequence-name relation)))))
 
 (defun sql-public-relation-visible-p (name path)
-  (and (member "public" path :test #'string=)
-       (or (string= (first path) "public")
-           (not (sql-system-relation-definition name)))))
+  (loop for schema in path
+        when (string= schema "public") return t
+          when (sql-system-relation-definition name schema) return nil))
 
 (defun local-relation-cache-key-p (transaction key)
   "Keep private relation definitions out of the committed observation cache."
@@ -195,8 +190,8 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
              (multiple-value-bind (oid version)
                  (cond ((string= schema "public")
                         (cached-public-relation-oid name observe-definition-p))
-                       ((string= schema "pg_catalog")
-                        (let ((entry (sql-system-relation-definition name)))
+                       (t
+                        (let ((entry (sql-system-relation-definition name schema)))
                           (when entry (sql-system-relation-descriptor-oid entry)))))
                (when oid
                  (return-from lookup
@@ -216,6 +211,18 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
           +null+
           (error condition)))))
 
+(defun sql-system-relation-visible-p (entry path database &optional use-session-cache-p)
+  "Stop at the descriptor's schema or an earlier relation of the same name."
+  (let ((name (sql-system-relation-descriptor-name entry)))
+    (loop for schema in path
+          when (string= schema (sql-system-relation-descriptor-schema entry)) return t
+            when (if (string= schema "public")
+                     (if use-session-cache-p
+                         (cached-public-relation-oid name nil)
+                         (sql-public-relation-oid name database))
+                     (sql-system-relation-definition name schema))
+              return nil)))
+
 (defun sql-regclass-output (oid &optional qualify-all-p use-session-cache-p)
   "Render a safely quoted name, optionally qualifying it independently of search path."
   (when (zerop oid) (return-from sql-regclass-output "-"))
@@ -232,15 +239,13 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
           (let ((qualify-p
                   (or qualify-all-p
                       (if catalog
-                          (and (string= (first path) "public")
-                               (if use-session-cache-p
-                                   (cached-public-relation-oid name nil)
-                                   (sql-public-relation-oid name database)))
+                          (not (sql-system-relation-visible-p catalog path database use-session-cache-p))
                           (not (sql-public-relation-visible-p name path))))))
-            (format nil "~a~a" (if qualify-p (if catalog "pg_catalog." "public.") "")
-                    (if use-session-cache-p
-                        (catalog-display-identifier name)
-                        (catalog-sql-quote-ident name))))
+            (format nil "~@[~a.~]~a"
+                    (when qualify-p (if catalog (sql-system-relation-descriptor-schema catalog) "public"))
+                    (if qualify-all-p
+                        (catalog-sql-quote-ident name)
+                        (catalog-display-identifier name))))
           (format nil "~d" oid)))))
 
 (defun sql-table-is-visible (oid)
@@ -252,9 +257,7 @@ look cold and accept peer DDL before PostgreSQL's catcache would."
            (path (effective-sql-search-path)))
       (cond
         (catalog
-         (or (not (string= (first path) "public"))
-             (not (sql-public-relation-oid
-                   (sql-system-relation-descriptor-name catalog) database))))
+         (sql-system-relation-visible-p catalog path database))
         (public-name
          (sql-public-relation-visible-p public-name path))
         ;; Owned TOAST relations exist but their namespace is never in the

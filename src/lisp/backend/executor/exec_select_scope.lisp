@@ -188,8 +188,12 @@
   table)
 
 (defun select-table-or-error (name)
-  (or (open-select-relation (lookup-sql-relation name))
-      (missing-sql-relation name)))
+  (multiple-value-bind (table other) (lookup-sql-relation name)
+    (or (open-select-relation table)
+        (typecase other
+          (pg-index (ereport "42809" "cannot open relation \"~a\"" (pg-index-name other)))
+          (pg-sequence (ereport "0A000" "direct sequence scans are not supported"))
+          (t (missing-sql-relation name))))))
 
 (defun select-virtual-row-source (table)
   (sql-system-row-source table))

@@ -86,17 +86,33 @@
 
 (defstruct (sql-system-relation-descriptor
             (:constructor %make-sql-system-relation-descriptor
-                (oid name kind rows fields attribute-count)))
+                (oid name kind rows fields attribute-count schema)))
   (oid nil :read-only t)
   (name nil :read-only t)
   (kind nil :read-only t)
   (rows nil :read-only t)
   (fields nil :read-only t)
-  (attribute-count nil :read-only t))
+  (attribute-count nil :read-only t)
+  (schema nil :read-only t))
 
-(defun make-sql-system-relation-descriptor (oid name kind rows fields)
+(defun make-sql-system-relation-descriptor (oid name kind rows fields &optional (schema "pg_catalog"))
   (%make-sql-system-relation-descriptor
-   oid name kind rows fields (reduce #'max fields :key #'fourth)))
+   oid name kind rows fields (reduce #'max fields :key #'fourth) schema))
+
+(defun information-schema-descriptor (view)
+  (destructuring-bind (oid name rows &rest columns) view
+    (make-sql-system-relation-descriptor
+     oid name #\v rows
+     (loop for (label type typmod) in columns for number from 1
+           collect (list label type nil number typmod))
+     "information_schema")))
+
+(defun sql-system-relation-key (identity schema)
+  "Keep catalog names and OIDs allocation-free. Other schemas qualify
+names in the same index and never appear in implicit pg_catalog lookups."
+  (if (or (not schema) (integerp identity) (equal schema "pg_catalog"))
+      identity
+      (cons schema identity)))
 
 (defparameter +sql-statement-statistics-fields+
   '(("userid" :oid t 1) ("dbid" :oid t 2) ("toplevel" :bool t 3)
@@ -188,7 +204,7 @@ and per-shard rows append these fields to different identifying columns."
 (defparameter +sql-system-relations+
   ;; Catalog OIDs and original attribute numbers follow the pinned C tree.
   ;; The sequence view OID is from that tree's unmodified initdb catalog.
-  (list
+  (list*
    (make-sql-system-relation-descriptor 15990 "pg_stat_statements" #\v
                                         'sql-statement-statistics-rows
                                         +sql-statement-statistics-fields+)
@@ -403,7 +419,8 @@ and per-shard rows append these fields to different identifying columns."
                                           ("typelem" :oid t 14) ("typarray" :oid t 15)
                                           ("typowner" :oid t 4) ("typacl" :aclitem-array nil 32)
                                           ("typcategory" :char t 8) ("typispreferred" :bool t 9)
-                                          ("typtype" :char t 7)))
+                                          ("typtype" :char t 7) ("typnotnull" :bool t 25)
+                                          ("typbasetype" :oid t 26) ("typtypmod" :int4 t 27)))
    (make-sql-system-relation-descriptor 3501 "pg_enum" #\r 'sql-empty-feature-catalog-rows
                                         '(("oid" :oid t 1) ("enumtypid" :oid t 2)
                                           ("enumsortorder" :float4 t 3) ("enumlabel" :name t 4)))
@@ -450,18 +467,21 @@ and per-shard rows append these fields to different identifying columns."
                                           ("sequencename" :name nil 3)))
    (make-sql-system-relation-descriptor 12283 "pg_replication_slots" #\v
                                         'sql-replication-slot-rows
-                                        +sql-replication-slot-fields+)))
+                                        +sql-replication-slot-fields+)
+   (mapcar #'information-schema-descriptor +information-schema-views+)))
 
 (defparameter *sql-system-relation-index*
   (let ((index (make-hash-table :test #'equal)))
     (dolist (entry +sql-system-relations+ index)
-      (setf (gethash (sql-system-relation-descriptor-name entry) index) entry
+      (setf (gethash (sql-system-relation-key (sql-system-relation-descriptor-name entry)
+                                              (sql-system-relation-descriptor-schema entry))
+                     index) entry
             (gethash (sql-system-relation-descriptor-oid entry) index) entry)))
-  "Index the static pg_catalog descriptors by exact name and OID. Rebuild
+  "Index static relations by qualified name and OID. Rebuild
 with the descriptor list on reload. Public relations use the live catalog.")
 
-(defun sql-system-relation-definition (identity)
-  (values (gethash identity *sql-system-relation-index*)))
+(defun sql-system-relation-definition (identity &optional schema)
+  (values (gethash (sql-system-relation-key identity schema) *sql-system-relation-index*)))
 
 (defun sql-system-row-source (table)
   (let ((descriptor (sql-system-relation-definition (pg-class-oid table))))
@@ -470,6 +490,11 @@ with the descriptor list on reload. Public relations use the live catalog.")
 (defun sql-system-relation-p (table)
   "Identify executor-backed catalogs by identity, not a user table name."
   (not (null (sql-system-relation-definition (pg-class-oid table)))))
+
+(defun sql-relation-schema (table)
+  "Return the namespace of a relation admitted by the SQL resolver."
+  (let ((entry (sql-system-relation-definition (pg-class-oid table))))
+    (if entry (sql-system-relation-descriptor-schema entry) "public")))
 
 (defun sql-result-column-attnum (table-oid slot)
   "Separate dense virtual-row slots from original catalog attribute numbers."
@@ -485,14 +510,15 @@ with the descriptor list on reload. Public relations use the live catalog.")
     (make-pg-class
      :oid oid :name (sql-system-relation-descriptor-name descriptor) :relfilenode (1- oid)
      :columns
-     (coerce (loop for (column-name type notnull) in (sql-system-relation-descriptor-fields descriptor)
+     (coerce (loop for (column-name type notnull nil typmod) in (sql-system-relation-descriptor-fields descriptor)
                    for attnum from 1
-                   collect (make-pg-column :name column-name :type type :typmod -1
-                                           :attnum attnum :notnull notnull))
+                   collect (make-pg-column :name column-name :type type :typmod (or typmod -1)
+                                           :attnum attnum :notnull notnull
+                                           :collation-oid (sql-descriptor-column-collation descriptor type)))
              'vector))))
 
-(defun lookup-sql-system-relation (name)
+(defun lookup-sql-system-relation (name &optional schema)
   "Return read-only supported catalog columns from their shared descriptor."
-  (let ((entry (sql-system-relation-definition name)))
+  (let ((entry (sql-system-relation-definition name schema)))
     (when entry
       (make-sql-system-relation entry))))

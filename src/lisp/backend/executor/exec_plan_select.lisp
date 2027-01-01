@@ -405,6 +405,9 @@ build full child plans in their own relation domains."
                           (setf (getf copy :path) path
                                 (getf copy :environment-width)
                                 (select-scope-width (getf prepared :scope)))
+                          (when (and (getf copy :row-source) (getf prepared :where))
+                            (setf (getf copy :row-source)
+                                  (select-catalog-row-source copy (getf prepared :where))))
                           ;; A partial index can prove part or all of WHERE. A
                           ;; sequential replacement must check the original terms.
                           (when (and (null (rest selected-paths))

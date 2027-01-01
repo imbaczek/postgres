@@ -5,6 +5,7 @@ from subqueries import QueryConnection
 import dml_arbiters
 import dml_copy
 import dml_foreign_keys
+import information_schema
 from dml_resources import check as check_resources
 from dml_concurrency import check as check_concurrency
 from subqueries_concurrency import control
@@ -245,6 +246,7 @@ def check(reference, native, base, socket):
         dml_arbiters.check(peers)
         dml_copy.check(peers)
         dml_foreign_keys.check(peers)
+        information_schema.check(peers)
         print(f"dml: {len(CASES)} C differential cases PASS", flush=True)
     finally:
         for peer in peers:
@@ -262,6 +264,7 @@ def check_restart(reference, native, base, socket):
         dml_arbiters.check_restart(peers)
         dml_copy.check_restart(peers)
         dml_foreign_keys.check_restart(peers)
+        information_schema.check_restart(peers)
         for sql in ("SELECT id,label,v FROM dml_target ORDER BY id",
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
                     "SELECT count(*),sum(id) FROM dml_generated",

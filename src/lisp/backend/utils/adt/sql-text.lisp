@@ -145,7 +145,7 @@
        (if bound (pg::sql-partition-bound-output bound) v)))
     ((eq type :oid8) (format nil "~d" v))
     ((eq type :regtype) (or (pg::sql-catalog-pseudotype-display-name v)
-                            (pg::sql-named-row-type-output v)
+                            (pg::sql-named-type-output v)
                             (pg.sql-types::sql-regtype-output v)))
     ((eq type :regclass) (pg::sql-regclass-output v nil t))
     ((eq type :regnamespace) (pg::sql-regnamespace-output v))
